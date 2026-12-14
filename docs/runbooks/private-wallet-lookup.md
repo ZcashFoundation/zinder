@@ -84,39 +84,119 @@ ordinary wallet traffic.
 
 ## Configure a wallet
 
-**In flight.** These settings describe Vizor v0.0.67 on Mainnet. Released
-wallet qualification is tracked in [#1190](https://github.com/ZcashFoundation/zinder/issues/1190).
-Use a controlled account before offering the pairing to users.
+These steps apply to [Vizor v0.0.67](https://github.com/chainapsis/vizor-wallet/releases/tag/release/v0.0.67)
+on Mainnet. Use a test account. Save the previous choices for both
+services. Each host needs a DNS name and a publicly trusted certificate.
+The sync service must accept gRPC over HTTP/2 and the private service
+must accept HTTPS over HTTP/1.1.
 
-1. Save both previous server choices. Use DNS names and publicly trusted
-   certificates. The sync host must serve gRPC over HTTP/2. The private
-   host must accept HTTPS over HTTP/1.1.
-2. In **Settings → Endpoint**, select **Custom endpoint**, enter
-   `sync.example.org:443`, and save. Check that compact sync advances.
-3. Keep **Private queries** enabled. Open its settings, choose
-   **Private query server → Custom server**, enter `https://pir.example.org`,
-   and select **Use custom server**. The app adds `/enhance/v1`,
-   `/status/v1`, `/transparent/v1`, and `/receiver/v1` to this one origin.
-   The server picker tests reachability of Enhance alone.
-4. Compare a known receipt, spend, remaining unspent outputs, and transaction
-   details at the same height as an independent reference. Follow a new
-   block and repeat. On a controlled test deployment, interrupt private
-   queries and confirm that the wallet reports incomplete data without
-   sending identifying RPCs. Verify recovery and ordinary sync separately.
-
-If the wallet still reports incomplete history at matching heights, keep
-the balance pending. A recovery test with `zakura-pir-client` 0.0.1-rc7
-found the expected receipt but reported `Stalled` because it retained
-unresolved spends from before the requested start height. Check the
-recovery range with the wallet maintainer. Share the client version, start
-and target heights, and counts of unresolved spends. Omit addresses,
-transaction IDs, and wallet files.
+1. Before importing the account, open **Network settings** from the
+   welcome screen. Turn on **Private queries**. Under **Private query
+   server**, choose **Custom server**, enter `https://pir.example.org`,
+   and select **Use custom server**.
+2. Enter `sync.example.org:443` in **Custom endpoint** and select
+   **Update endpoint**. This closes the desktop panel.
+3. Reopen the settings and confirm both selections. The app adds
+   `/enhance/v1`, `/status/v1`, `/transparent/v1`, and `/receiver/v1` to
+   the same private origin. The picker tests Enhance. A successful
+   selection leaves the other operations untested.
 
 To roll back, restore the previous private server and sync endpoint
 independently. Keep private queries enabled during an outage. A private
 status coverage error can pause wallet sync and require a decision in
 Settings. **Turning off private queries can disclose the wallet's addresses
 and transaction IDs.** Do not automate that change.
+
+## Qualify a wallet release
+
+Use an unmodified wallet, a dedicated sync listener, a private query
+endpoint you can interrupt for this device alone, and an independent
+reference node. Record the network, wallet package hash or store build,
+device, Zinder version and deployment profile, PIR build and protocol,
+and who operates each endpoint. Keep a private ledger of the test
+account's birthday, receipts, and spends.
+
+### Check for identifying requests
+
+Isolate the device's traffic before import. Count attempts at the client
+or its network boundary, including retries, rejected requests, and
+alternate endpoints. At the private service, count encrypted query POSTs
+by product separately from setup and map reads. Record aggregate counts
+and byte totals only. Keep request bodies, addresses, transaction IDs,
+wallet files, and seeds out of logs and reports.
+
+On the `zinder serve` ops listener, take a snapshot before and after each
+stage. Wait for in-flight calls to finish. Compare each series, then sum
+the changes by method across all outcomes on the `lightwalletd` surface of
+[`zinder_wallet_rpc_requests_total`](../reference/metrics.md).
+
+```bash
+set -o pipefail
+curl -fsS http://127.0.0.1:9108/metrics |
+  grep '^zinder_wallet_rpc_requests_total{' |
+  grep 'surface="lightwalletd"'
+```
+
+The listener creates each request counter on first completion.
+Before the wallet run, issue a `GetTransaction` for a public test
+transaction to create a sample. Take a snapshot, repeat the call, and
+confirm that the total increased by one. Use the second snapshot as the
+baseline. Count a series absent from that baseline as starting at zero.
+An unused method can remain absent throughout a successful run. A failed
+scrape, a disappearing series, a counter reset, or an unobserved endpoint
+leaves the disclosure check incomplete.
+
+During private recovery and display, require zero calls to
+`GetTransaction`, `GetTaddressTxids`, `GetTaddressTransactions`,
+`GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`,
+and `GetAddressUtxosStream`. Check the wallet attempts as well as the
+listener counts. A zero delta alone cannot prove private retrieval.
+
+### Exercise recovery and failures
+
+First import an empty test account. Verify that compact sync advances,
+interrupt the private connection, and restore it. Record how the wallet
+shows the interruption and whether it resumes without changing settings.
+If it sends no encrypted queries, leave retrieval unqualified.
+
+Repeat with an approved account that received and spent transparent
+funds after its birthday and still has an unspent output. Build the
+expected history from the reference node's blocks and previous outputs.
+Compare at a height where the wallet, the public maps, and the reference
+node's `getblockhash` agree. Check each operation independently against
+the [record limits in ADR-0026](../adrs/0026-private-information-retrieval-sidecar-boundary.md#wallet-operations).
+
+| Stage | Required observation |
+| --- | --- |
+| Restore, follow a block, and reopen | Receipts, spends, unspent outputs, and balance match the reference at each anchor. Encrypted queries reached the test service. |
+| Open transaction details | Fee, counts, supported outputs, and omission flags agree with the reference. Missing details leave confirmed history intact. |
+| Let history lag behind a payment | The wallet shows pending or last-known data until coverage catches up. The payment appears exactly once. |
+| Interrupt private queries, then reconnect | Record the visible state. Ordinary compact reads remain available. No identifying retry occurs and recovery does not double count. |
+| Select a Testnet sync endpoint | The Mainnet wallet refuses it and keeps the previous endpoint. |
+
+For each stage, report a pass, a specific limitation, or an untested
+operation. A wrong balance at a matching anchor or an identifying lookup
+fails the run. Include restore and catch-up times, transferred bytes,
+query counts, failures, and the distance from each publication to the
+wallet target. Raw transaction bytes, private mempool status, memo
+recovery, and IP protection need separate tests.
+
+Use the [empty-account test](https://github.com/ZcashFoundation/zinder/pull/1280)
+to check setup, interruption, recovery, and network selection.
+[Release qualification](https://github.com/ZcashFoundation/zinder/issues/1190)
+also requires funded activity, an independent ledger comparison, and
+request counts across retries. An empty account cannot establish how the
+wallet handles missing transaction details.
+
+### Investigate a stalled restore
+
+Check the wallet's requested start height with its maintainer. With
+`zakura-pir-client` 0.0.1-rc7, an unresolved spend before that height
+can produce `Stalled` if its shard overlaps the requested range.
+Conversely, a `Complete` export can include a spend without its receipt
+when the receipt predates the start height. Check both sides of the
+spend in the wallet's ledger before treating the balance as current.
+Share only versions, heights, and counts when reporting a discrepancy.
 
 ## What each service can observe
 
