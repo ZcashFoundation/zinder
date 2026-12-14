@@ -757,6 +757,84 @@ fn address_seek_checks_prefix_filters(
     Ok(consulted > 0)
 }
 
+fn compact_address_families_without_prefix_filters(
+    wallet_path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let options = rust_rocksdb::Options::default();
+    let families = rust_rocksdb::DB::list_cf(&options, wallet_path)?;
+    let descriptors = families.iter().map(|name| {
+        rust_rocksdb::ColumnFamilyDescriptor::new(name, rust_rocksdb::Options::default())
+    });
+    let db = rust_rocksdb::DB::open_cf_descriptors(&options, wallet_path, descriptors)?;
+    for name in &families {
+        if name.starts_with("transparent_unspent_output_by_address")
+            || name.starts_with("transparent_address_transaction")
+        {
+            let family = db.cf_handle(name).ok_or("wallet column family is absent")?;
+            let mut compact_options = rust_rocksdb::CompactOptions::default();
+            compact_options
+                .set_bottommost_level_compaction(rust_rocksdb::BottommostLevelCompaction::Force);
+            db.compact_range_cf_opt::<&[u8], &[u8]>(&family, None, None, &compact_options);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wallet_built_without_prefix_filters_answers_the_same_once_reopened()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
+    let wallet_path = temporary.path().join("wallet");
+    let outcome = build_wallet_from_canonical(
+        &canonical_store,
+        &wallet_path,
+        RocksDbWalletBuildOptions {
+            max_secondary_sort_memory_bytes_per_sorter: 128,
+            supported_reorg_depth: 2,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?;
+    let expected_source = outcome.report.canonical_source_identity();
+    let expected_outputs =
+        collect_address_unspent_outputs(&outcome.store, fixture.address_a, NonZeroU16::MIN)?;
+    let expected_history =
+        collect_address_transaction_history(&outcome.store, fixture.address_a, NonZeroU16::MIN)?;
+    drop(outcome.store);
+
+    // Rewrite the address-index SSTs without prefix filters to match a store
+    // built before prefix filters were enabled by default.
+    compact_address_families_without_prefix_filters(&wallet_path)?;
+    assert!(!address_seek_checks_prefix_filters(
+        &wallet_path,
+        fixture.address_a
+    )?);
+
+    let reopened = RocksDbWalletStore::open_ready(
+        &wallet_path,
+        Network::ZcashRegtest,
+        expected_source,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+
+    assert_eq!(
+        collect_address_unspent_outputs(&reopened, fixture.address_a, NonZeroU16::MIN)?,
+        expected_outputs
+    );
+    assert_eq!(
+        collect_address_transaction_history(&reopened, fixture.address_a, NonZeroU16::MIN)?
+            .iter()
+            .map(|transaction| transaction.key)
+            .collect::<Vec<_>>(),
+        expected_history
+            .iter()
+            .map(|transaction| transaction.key)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 /// Reads one numeric field of the family's `rocksdb.aggregated-table-properties`.
 ///
 /// The aggregate sums the family's live SST files and never carries a filter
