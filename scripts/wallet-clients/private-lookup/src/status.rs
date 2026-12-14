@@ -125,6 +125,14 @@ fn display(dataset: Dataset, client: &Client, raw: &[u8]) -> Result<Vec<Revision
         .collect())
 }
 
+fn verify_retired(response: Response) -> Result<()> {
+    if response.status() == 409 {
+        return Ok(());
+    }
+    let response = current(response)?;
+    bail!("expected a retired revision, got {}", response.status())
+}
+
 fn verify_manifests(
     client: &Client,
     base: &str,
@@ -161,10 +169,7 @@ fn verify_manifests(
         for previous in serde_json::from_value::<Vec<Revision>>(old.clone())? {
             if !revisions.contains(&previous) {
                 ensure!(!previous.sealed, "sealed revision changed");
-                ensure!(
-                    get(client, &previous.path(base)?)?.status() == 409,
-                    "retired revision still served"
-                );
+                verify_retired(get(client, &previous.path(base)?)?)?;
             }
         }
     }
@@ -250,6 +255,30 @@ fn verify_maps(
 mod tests {
     use super::*;
 
+    fn response(code: u16, state: &str) -> Result<Response> {
+        Ok(axum::http::Response::builder()
+            .status(code)
+            .header("retry-after", "1")
+            .body(json!({"state": state}).to_string())?
+            .into())
+    }
+
+    #[test]
+    fn retired_revisions_require_a_conflict_unless_the_publisher_is_updating() -> Result<()> {
+        verify_retired(response(409, "")?)?;
+        for (code, state, interrupted) in [
+            (200, "", false),
+            (503, "updating", true),
+            (503, "unavailable", false),
+        ] {
+            let error = verify_retired(response(code, state)?)
+                .err()
+                .context("unexpected success")?;
+            assert_eq!(error.is::<Replaced>(), interrupted);
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_a_refresh_or_retired_revision_interrupts_verification() -> Result<()> {
         for (code, state, replaced) in [
@@ -258,11 +287,7 @@ mod tests {
             (503, "unavailable", false),
             (503, "starting", false),
         ] {
-            let response = axum::http::Response::builder()
-                .status(code)
-                .header("retry-after", "1")
-                .body(json!({"state": state}).to_string())?;
-            let error = current(response.into())
+            let error = current(response(code, state)?)
                 .err()
                 .context("unexpected success")?;
             assert_eq!(error.is::<Replaced>(), replaced, "{code} {state}");
