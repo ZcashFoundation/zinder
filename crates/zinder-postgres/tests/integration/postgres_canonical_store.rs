@@ -3743,12 +3743,17 @@ async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> 
         async {
             // The page has planned and waits on segment 1-2 while the writer
             // seals 6-8 and prunes the live rows below it.
-            tokio::time::timeout(Duration::from_secs(5), store.started.notified()).await?;
-            for (block, settled) in later.by_ref() {
-                append_live(&mut writer, &activations, block, settled).await?;
+            let sealed = async {
+                tokio::time::timeout(Duration::from_secs(5), store.started.notified()).await?;
+                for (block, settled) in later.by_ref() {
+                    append_live(&mut writer, &activations, block, settled).await?;
+                }
+                eyre::Ok(())
             }
+            .await;
+            // Release the held read on failure too, or the page never returns.
             store.release.add_permits(1);
-            eyre::Ok(())
+            sealed
         }
     );
     sealed?;
