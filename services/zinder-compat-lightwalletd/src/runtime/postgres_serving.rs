@@ -159,6 +159,7 @@ fn build_server_and_tasks(
             staleness_ceiling: config.storage.serving_pair_staleness_ceiling,
             requires_mempool_heartbeat: true,
             cancel: cancel.clone(),
+            serving_slot: None,
         },
         publish_to_slot(slot.clone(), tip_tx),
     );
@@ -417,6 +418,7 @@ mod tests {
                 staleness_ceiling: Duration::from_secs(30),
                 requires_mempool_heartbeat: true,
                 cancel: CancellationToken::new(),
+                serving_slot: None,
             },
             publish_to_slot(slot.clone(), tip_tx),
         );

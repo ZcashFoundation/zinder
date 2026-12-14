@@ -707,6 +707,12 @@ impl WalletServingPairUpdater {
         self.slot.try_publish(pair, now)
     }
 
+    /// Resolves once a read reports a pair of the slot invalidated or missing
+    /// a table file, including a report made since the last wait.
+    pub(crate) async fn invalidated_pair_reported(&self) {
+        self.slot.signals.missing_table_file.notified().await;
+    }
+
     /// Releases every retained replaced pair immediately while keeping the
     /// current pair published.
     #[must_use]

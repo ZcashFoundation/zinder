@@ -7,7 +7,9 @@ use eyre::{ensure, eyre};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
-use zinder_core::{BlockHeight, NetworkUpgradeActivations};
+use zinder_core::{
+    BlockHeight, BlockId, NetworkUpgradeActivations, wire::decode_rpc_block_hash_hex,
+};
 use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
 use zinder_query::runtime::{QueryConfigOverrides, load_query_config_with_env, serve_supervised};
 use zinder_runtime::{Readiness, ReadinessCause};
@@ -16,7 +18,7 @@ use zinder_testkit::{CanonicalBaseline, sample_regtest_upgrade_activations};
 
 use super::super::{
     ReaderHarness,
-    canonical::{TIP, block_id, chain},
+    canonical::{TIP, block_id, chain, with_coinbases},
 };
 use super::PostgresReaderHarness;
 
@@ -92,6 +94,85 @@ async fn a_postgres_query_serves_each_change_the_writer_commits() -> eyre::Resul
     })
     .await?;
     ensure!(visible_tip_height(&mut client).await? == TIP);
+
+    cancel.cancel();
+    tokio::time::timeout(WAIT, serving).await???;
+    Ok(())
+}
+
+/// A read that finds the served snapshot replaced by a reorg is answered
+/// from the replacement at once, long before the next timed refresh.
+///
+/// The read reports the invalidated pair, and the report starts the refresh
+/// that publishes its replacement while the read waits for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_read_that_finds_a_reorg_is_answered_before_the_next_refresh() -> eyre::Result<()> {
+    let replaced_height = BlockHeight::new(SETTLED + 1);
+    // The writer archives each block a reorg displaces, which must start
+    // with a coinbase.
+    let chain = with_coinbases(chain(RawBlobRetention::None), SETTLED + 1..=TIP)?;
+    let replacement_chain = chain.fork_at(replaced_height)?.extend_blocks(TIP - SETTLED);
+    let mut harness = PostgresReaderHarness::publish(
+        &CanonicalBaseline::new(&chain)
+            .with_settled_tip(BlockHeight::new(SETTLED))
+            .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let mut environment = harness.query_environment()?;
+    environment.extend(
+        [
+            ("ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS", "600000"),
+            (
+                "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS",
+                "1200000",
+            ),
+        ]
+        .map(|(key, setting)| (key.to_owned(), setting.to_owned())),
+    );
+    let config = load_query_config_with_env(
+        None,
+        QueryConfigOverrides {
+            reorg_window_blocks: Some(REORG_WINDOW),
+            ..QueryConfigOverrides::default()
+        },
+        environment,
+    )?;
+    let incoming = TcpListener::bind("127.0.0.1:0").await?;
+    let address = incoming.local_addr()?;
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let _stop = cancel.clone().drop_guard();
+    let serving = tokio::spawn(serve_supervised(
+        config,
+        readiness.clone(),
+        cancel.clone(),
+        incoming,
+    ));
+    eventually("the query to admit traffic", || async {
+        Ok(readiness.report().is_ready)
+    })
+    .await?;
+    let mut client = ChainIndexClient::connect(format!("http://{address}")).await?;
+
+    harness.replace_live_blocks(&replacement_chain, replaced_height)?;
+    let served = client
+        .compact_block(chain::CompactBlockRequest {
+            height: replaced_height.value(),
+            at_epoch_id: None,
+            at_visible_tip: None,
+        })
+        .await?
+        .into_inner()
+        .compact_block
+        .ok_or_else(|| eyre!("the response omitted its compact block"))?;
+    ensure!(
+        BlockId::new(
+            BlockHeight::new(served.height),
+            decode_rpc_block_hash_hex(&served.block_hash)?,
+        ) == block_id(&replacement_chain, replaced_height.value())?,
+        "the read answered from the displaced chain"
+    );
 
     cancel.cancel();
     tokio::time::timeout(WAIT, serving).await???;

@@ -25,8 +25,8 @@ use zinder_segment_store::SegmentBlobError;
 use zinder_store::{CanonicalActivationSchedule, CanonicalReorgPolicy, RawBlobRetention};
 
 use crate::{
-    QueryError, WalletServingPairUpdateError, WalletServingReadiness, build_postgres_pool_config,
-    build_segment_blob_store,
+    QueryError, WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadiness,
+    build_postgres_pool_config, build_segment_blob_store,
 };
 
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -134,6 +134,12 @@ pub struct PostgresCanonicalRefresh {
     pub requires_mempool_heartbeat: bool,
     /// Ends the refresh.
     pub cancel: CancellationToken,
+    /// The slot the refresh publishes to, when it is a wallet-serving slot.
+    ///
+    /// A read that finds the served snapshot invalidated by a reorg reports
+    /// it there, and the report starts the next refresh at once instead of
+    /// after the catch-up interval.
+    pub serving_slot: Option<WalletServingPairUpdater>,
 }
 
 /// Refreshes the snapshot of `reader` until `refresh.cancel` fires, and
@@ -162,6 +168,7 @@ where
         + Send
         + 'static,
 {
+    let serving_slot = refresh.serving_slot.clone();
     let mut params = RefreshTaskParams::from(refresh);
     tokio::spawn(async move {
         let mempool_reader = params
@@ -171,7 +178,10 @@ where
         let interval = params.catchup_interval.min(staleness_ceiling / 2);
         while !params.cancel.is_cancelled() {
             let refreshing = Box::pin(async {
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    () = tokio::time::sleep(interval) => {}
+                    () = invalidated_pair_reported(serving_slot.as_ref()) => {}
+                }
                 reader.refresh_snapshot().await
             });
             let Some(refreshed) = params.within_attestation(&readiness, refreshing).await else {
@@ -256,6 +266,13 @@ pub async fn publish_postgres_storage_readiness(
         }
     })
     .await;
+}
+
+async fn invalidated_pair_reported(serving_slot: Option<&WalletServingPairUpdater>) {
+    match serving_slot {
+        Some(serving_slot) => serving_slot.invalidated_pair_reported().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn publish_storage(readiness: &WalletServingReadiness, storage: ReadinessState) {

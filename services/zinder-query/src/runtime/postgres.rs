@@ -73,7 +73,10 @@ pub(super) async fn serve_postgres_chain_index(
     let refresh_handle = spawn_postgres_canonical_refresh(
         pg_reader,
         serving_readiness.clone(),
-        chain_refresh(&query_config, served, &fence, cancel.clone()),
+        PostgresCanonicalRefresh {
+            serving_slot: Some(pair_updater.clone()),
+            ..chain_refresh(&query_config, served, &fence, cancel.clone())
+        },
         publish_to_slot(pair_updater),
     );
     let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata(&query_config))
@@ -163,6 +166,7 @@ fn chain_refresh(
         staleness_ceiling: query_config.storage.serving_pair_staleness_ceiling,
         requires_mempool_heartbeat: false,
         cancel,
+        serving_slot: None,
     }
 }
 
