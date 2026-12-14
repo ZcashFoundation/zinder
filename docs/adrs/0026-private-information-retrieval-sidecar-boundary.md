@@ -70,6 +70,13 @@ does not establish that status or enhancement works in a given build.
 | [Status][status] | A transaction ID of any type. A 40-byte slot reports mempool, mined height, fork, or no observation. A 12,288-byte row holds 256 slots. | Coverage includes recent complete blocks, the mempool, and retained forks. The target is a source observation no more than 20 seconds old. An expired or uncovered lookup is inconclusive. |
 | [Note enhancement][enhance] | An Ironwood commitment-tree position. A 653-byte schema 11 record supplies the remaining ciphertext and action metadata. A 21,549-byte row holds 33 actions. | The wallet checks the position, block anchor, and Ironwood tree size against its compact scan. The server stops admitting queries when its [five-second lease][authority] expires or is withdrawn. Sapling and Orchard memo recovery are outside this profile. |
 
+A status miss means `NotFound` only if the response is fresh and valid
+and the wallet can establish that the earliest possible inclusion height
+falls within the published interval. The wallet keeps that bound local.
+Import time, scan height, and transaction expiry alone cannot establish
+it. If the bound is unknown or outside the interval, report
+`CoverageIncomplete` and preserve confirmed state.
+
 The rc7 client needs `status-pir-v3-native-two-mask-m29` for status and
 `ironwood-enhance-pir-v9-native-two-mask-m29` for enhancement. The q48
 profiles cannot serve this client. The [status specification][status]
