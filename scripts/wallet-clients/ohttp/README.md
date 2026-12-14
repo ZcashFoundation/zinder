@@ -122,3 +122,23 @@ The client checks the 20-second idle and 80-second total targets for the
 range, including the first message and the final wait for authenticated
 trailers. Each sealed response must stay below 256 MiB. These client times
 include the relay. The gateway applies its own deadlines on the reader hop.
+
+## Check hedging, deadlines, and reader privacy
+
+The same command pauses both disposable readers for one uncached
+`GetTreeState` request. It releases them after the gateway starts a second
+attempt. Each reader must count exactly one call. The reply must match
+both direct answers before and after the hedge at the same chain tip.
+
+An eight-second `Ping` must succeed within the gateway's ten-second
+deadline. The reader must end a twelve-second `Ping` after nine seconds,
+or after 1.75 seconds with a two-second client timeout. Both refusals
+must return `UNAVAILABLE` and retry pushback. These delayed calls require
+the isolated fixture's `Ping` override.
+
+With `RUST_LOG` unset, the check reads both readers' logs and metric
+labels after successful and refused calls. It checks for the gateway and
+synthetic client addresses, per-call identifiers, and fresh request
+parameters. Method and status counters must confirm each call reached a
+reader. The check covers the default listener output. It does not inspect
+a deployed ingress, sampled events, or exported spans.

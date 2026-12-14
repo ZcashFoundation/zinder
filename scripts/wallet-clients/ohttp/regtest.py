@@ -8,7 +8,9 @@ import sys
 import tempfile
 
 import blocks
+import deadlines
 import fleet
+import privacy
 import probe
 import transport
 
@@ -21,6 +23,10 @@ def check_route(readers, binaries, result):
         result['calls'] = route.calls
         result['stage'] = 'blocks'
         result['blocks'] = blocks.check_blocks(readers, route.call)
+        result['stage'] = 'deadlines'
+        result['deadlines'] = deadlines.check_deadlines(readers, route)
+        result['stage'] = 'listener_privacy'
+        result['listener_privacy'] = privacy.check_listener_privacy(readers, route)
         result['stage'] = 'relay_stop'
         result['relay_stop'] = route.stop_control()
         result['stage'] = 'ingress'
