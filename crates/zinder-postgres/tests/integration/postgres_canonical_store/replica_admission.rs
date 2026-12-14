@@ -197,12 +197,24 @@ pub(super) async fn verify_standby_reorg_window_raise(
     standby_url: &str,
 ) -> Result<()> {
     let (primary, primary_task) = connect(env.write_url.expose_secret()).await?;
-    let (standby, standby_task) = connect(standby_url).await?;
+    let (mut standby, standby_task) = connect(standby_url).await?;
     let writer = rebuild_catalog_fixture(env, 4, 28, 2, CURSOR_AUTH_KEY).await?;
     writer.release_lease().await?;
+    // The view blocks after the standby takes its snapshot but before it
+    // samples the replay position. WAL replay itself never takes this lock.
+    let schema = &env.schema_name;
+    primary
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.store_metadata RENAME TO metadata_rows;
+             CREATE VIEW {schema}.store_metadata AS SELECT * FROM {schema}.metadata_rows
+             WHERE NOT pg_is_in_recovery() OR pg_advisory_xact_lock_shared(
+                 '{schema}.metadata_rows'::regclass::oid::bigint
+             ) IS NOT NULL"
+        ))
+        .await?;
     wait_for_replay(&primary, &standby).await?;
     standby.execute("SELECT pg_wal_replay_pause()", &[]).await?;
-    let outcome = check_standby_reorg_window_raise(env, standby_url, &primary, &standby).await;
+    let outcome = check_standby_reorg_window_raise(env, standby_url, &primary, &mut standby).await;
     let resumed = standby.execute("SELECT pg_wal_replay_resume()", &[]).await;
     primary_task.abort();
     standby_task.abort();
@@ -214,13 +226,13 @@ async fn check_standby_reorg_window_raise(
     env: &PostgresTestEnv,
     standby_url: &str,
     primary: &tokio_postgres::Client,
-    standby: &tokio_postgres::Client,
+    standby: &mut tokio_postgres::Client,
 ) -> Result<()> {
     wait_for_pause(standby).await?;
     raise_reorg_window(env, 5).await?;
     let proxy = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
-        let (reader, _, _) = PostgresCanonicalReader::open_with_reorg_policy(
+        let (reader, original, _) = PostgresCanonicalReader::open_with_reorg_policy(
             proxy.config.clone(),
             CanonicalReorgPolicy::new(5)?,
         )
@@ -237,10 +249,14 @@ async fn check_standby_reorg_window_raise(
         proxy.backend.send_replace(proxy.primary_addr);
         let _ = refresh_after_switch(&reader).await?;
 
-        standby.execute("SELECT pg_wal_replay_resume()", &[]).await?;
+        proxy.backend.send_replace(proxy.standby_addr);
+        replay_during_window_refresh(&env.schema_name, primary, standby, &reader).await?;
+        let (recovered, _) = reader.refresh_snapshot().await?;
+        assert_eq!(recovered.chain_epoch(), original.chain_epoch());
+        original.validate_pin().await?;
+
         raise_reorg_window(env, 7).await?;
         wait_for_replay(primary, standby).await?;
-        proxy.backend.send_replace(proxy.standby_addr);
         for _ in 0..2 {
             eyre::ensure!(
                 matches!(
@@ -255,6 +271,44 @@ async fn check_standby_reorg_window_raise(
     .await;
     proxy.task.abort();
     outcome
+}
+
+async fn replay_during_window_refresh(
+    schema: &str,
+    primary: &tokio_postgres::Client,
+    standby: &mut tokio_postgres::Client,
+    reader: &PostgresCanonicalReader,
+) -> Result<()> {
+    let lock = standby.transaction().await?;
+    let pid = lock
+        .query_one(
+            &format!(
+                "SELECT pg_backend_pid(), pg_advisory_xact_lock(
+                    '{schema}.metadata_rows'::regclass::oid::bigint
+                )"
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    let advance = async {
+        wait_for_lock_waiter(&lock, pid).await?;
+        lock.execute("SELECT pg_wal_replay_resume()", &[]).await?;
+        wait_for_replay(primary, lock.client()).await?;
+        lock.rollback().await?;
+        Ok::<(), eyre::Report>(())
+    };
+    let refresh = async {
+        let stale_window = refresh_after_switch(reader).await;
+        eyre::ensure!(
+            matches!(stale_window, Err(PostgresStoreError::StoreNotReady { .. })),
+            "a stale window after replay must stay retryable: {:?}",
+            stale_window.err()
+        );
+        Ok(())
+    };
+    tokio::try_join!(advance, refresh)?;
+    Ok(())
 }
 
 async fn raise_reorg_window(env: &PostgresTestEnv, blocks: u32) -> Result<()> {

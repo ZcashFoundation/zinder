@@ -378,7 +378,7 @@ async fn build_test_writer(
     Ok(writer)
 }
 
-async fn wait_for_fee_test_blocker(lock: &Transaction<'_>, pid: i32) -> Result<()> {
+async fn wait_for_lock_waiter(lock: &Transaction<'_>, pid: i32) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool = lock.query_one(
@@ -425,7 +425,7 @@ async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_us
         tokio::pin!(publication);
         tokio::select! {
             outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
-            blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+            blocked = wait_for_lock_waiter(&lock, pid) => blocked?,
         }
     }
     tokio::time::timeout(Duration::from_secs(5), writer.renew_lease()).await??;
@@ -476,7 +476,7 @@ async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() 
     tokio::pin!(publication);
     tokio::select! {
         outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_lock_waiter(&lock, pid) => blocked?,
     }
 
     switch.send_replace(1);
@@ -517,7 +517,7 @@ async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() ->
     tokio::pin!(renewal);
     tokio::select! {
         outcome = &mut renewal => return Err(eyre!("lease renewal did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_lock_waiter(&lock, pid) => blocked?,
     }
 
     let observation_started_at = Instant::now()
