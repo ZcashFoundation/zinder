@@ -186,10 +186,13 @@ where
         outcome => return outcome,
     };
     // A reorg that replaced a `PostgreSQL` pin's tip leaves no snapshot that
-    // serves it, so a pinned read is refused without waiting for one.
+    // serves it, so a pinned read is refused without waiting for one. The
+    // report keeps the slot from answering a later pin from the pair's
+    // cached epoch.
     if let Some(pinned) = chain_epoch_id
         && error.postgres_pin_lost_to_reorg().is_some()
     {
+        slot.report_missing_table_file(&pair, &error);
         return Err(QueryError::ChainEpochPinUnavailable {
             chain_epoch_id: pinned,
         });

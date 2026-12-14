@@ -294,7 +294,7 @@ pub(crate) async fn a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refus
     };
     harness.replace_live_blocks(&replacement_chain, replaced_height)?;
     // The reorg is committed but its epoch is not published yet.
-    pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
+    let refused = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
     endpoint.publish(&mut harness)?;
 
     let replacement = block_id(&replacement_chain, replaced_height.value())?;
@@ -302,7 +302,13 @@ pub(crate) async fn a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refus
     assert!(chain_epoch_of(current.chain_view)?.chain_epoch_id > pinned.chain_epoch_id);
     assert_eq!(served_block_id(current.compact_block)?, replacement);
 
-    pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
+    // Once a read has found the pinned chain replaced, no read answers the
+    // pin from that epoch's cached tips.
+    let refused_after = pinned_read.keeps_or_refuses(&mut endpoint.clients).await?;
+    assert!(!refused || refused_after, "a refused pin must stay refused");
+    pinned_read
+        .tips_keep_or_refuse(&mut endpoint.clients, refused_after)
+        .await?;
     endpoint.shut_down().await
 }
 
@@ -316,27 +322,71 @@ struct PinnedRead<'a> {
 
 impl PinnedRead<'_> {
     /// Checks that the read answers from the pinned chain, or fails with
-    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`, at once.
-    async fn keeps_or_refuses(&self, clients: &mut NativeIndexClients) -> eyre::Result<()> {
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE`, at once, and returns whether it failed.
+    async fn keeps_or_refuses(&self, clients: &mut NativeIndexClients) -> eyre::Result<bool> {
         let read = compact_block_at(clients, self.height, Some(self.pin.clone()));
         match tokio::time::timeout(Duration::from_secs(1), read).await? {
             Ok(kept) => {
                 assert_eq!(&chain_epoch_of(kept.chain_view)?, self.pinned);
                 assert_eq!(served_block_id(kept.compact_block)?, self.displaced);
+                Ok(false)
             }
             Err(refusal) => {
-                assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal:?}");
-                assert_eq!(
-                    refusal
-                        .get_details_error_info()
-                        .map(|error_info| error_info.reason),
-                    Some("CHAIN_EPOCH_PIN_UNAVAILABLE".to_owned()),
-                    "{refusal:?}"
-                );
+                assert_pin_unavailable(&refusal);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Checks that the visible and settled tips at the pin answer from the
+    /// pinned epoch, or, when `refused`, fail as a block read at the pin did.
+    async fn tips_keep_or_refuse(
+        &self,
+        clients: &mut NativeIndexClients,
+        refused: bool,
+    ) -> eyre::Result<()> {
+        let visible = clients
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest {
+                at_epoch_id: None,
+                at_visible_tip: Some(self.pin.clone()),
+            })
+            .await
+            .map(|response| response.into_inner().chain_view);
+        let settled = clients
+            .chain
+            .settled_tip_block(chain::SettledTipBlockRequest {
+                at_epoch_id: None,
+                at_visible_tip: Some(self.pin.clone()),
+            })
+            .await
+            .map(|response| response.into_inner().chain_view);
+        for tip in [visible, settled] {
+            match tip {
+                Ok(chain_view) if !refused => {
+                    assert_eq!(&chain_epoch_of(chain_view)?, self.pinned);
+                }
+                Ok(chain_view) => {
+                    return Err(eyre!(
+                        "a pin a block read refused answered from {chain_view:?}"
+                    ));
+                }
+                Err(refusal) => assert_pin_unavailable(&refusal),
             }
         }
         Ok(())
     }
+}
+
+fn assert_pin_unavailable(refusal: &Status) {
+    assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal:?}");
+    assert_eq!(
+        refusal
+            .get_details_error_info()
+            .map(|error_info| error_info.reason),
+        Some("CHAIN_EPOCH_PIN_UNAVAILABLE".to_owned()),
+        "{refusal:?}"
+    );
 }
 
 /// Every `ChainIndex` read a canonical store answers alone answers from the
