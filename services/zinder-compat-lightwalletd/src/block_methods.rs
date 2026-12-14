@@ -802,10 +802,11 @@ impl UnaryCompactBlock {
         }
     }
 
-    /// Returns the height of the block, decoding an encoded one.
+    /// Returns the height of the block, decoding only that field of an
+    /// encoded one.
     pub(crate) fn height(&self) -> Result<u64, Status> {
         match self {
-            Self::Encoded(encoded) => lightwalletd::CompactBlock::decode(encoded.payload())
+            Self::Encoded(encoded) => CompactBlockHeight::decode(encoded.payload())
                 .map(|block| block.height)
                 .map_err(|error| compact_block_decode_status(&error)),
             Self::Message(message) => Ok(message.height),
@@ -841,6 +842,14 @@ impl UnaryCompactBlock {
         }
         Ok(())
     }
+}
+
+/// The height of an encoded compact block, decoded without its
+/// transactions.
+#[derive(prost::Message)]
+struct CompactBlockHeight {
+    #[prost(uint64, tag = "2")]
+    height: u64,
 }
 
 #[derive(prost::Message)]
@@ -1404,7 +1413,7 @@ mod tests {
 
     use super::{
         BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, CompactBlockReads,
-        RequestedBlock, lightd_info, resolve_shielded_shape,
+        RequestedBlock, UnaryCompactBlock, lightd_info, resolve_shielded_shape,
     };
     use crate::{compact_block_messages::CompactBlockShape, stale_tip::StaleTipLimit};
 
@@ -1990,5 +1999,27 @@ mod tests {
                 Some(Code::InvalidArgument)
             );
         }
+    }
+
+    #[test]
+    fn an_encoded_block_reports_its_height_without_its_transactions() -> Result<(), Status> {
+        let message = lightwalletd::CompactBlock {
+            height: 3_674_950,
+            hash: vec![7; 32],
+            vtx: vec![lightwalletd::CompactTx {
+                index: 1,
+                txid: vec![9; 32],
+                ..lightwalletd::CompactTx::default()
+            }],
+            ..lightwalletd::CompactBlock::default()
+        };
+        let encoded = UnaryCompactBlock::Message(message.clone()).into_encoded()?;
+
+        assert_eq!(
+            UnaryCompactBlock::Encoded(encoded).height()?,
+            message.height
+        );
+        assert_eq!(UnaryCompactBlock::Message(message).height()?, 3_674_950);
+        Ok(())
     }
 }
