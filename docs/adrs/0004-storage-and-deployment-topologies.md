@@ -125,6 +125,14 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
+- 2026-12-14. Under decision 9 and [ADR-0028](0028-zip317-revision-3-action-counting.md),
+  RocksDB canonical schema 7 and PostgreSQL canonical schema 8 adopt replay
+  format 5, block facts digest version 5, `ZSLVTL01` live tail record version 2,
+  and `ZSTSUP01` Tag 2 section version 2 (Tag 1 stays V1) to store disjoint
+  legacy and post-quantum transparent input byte sizes and keep canonical fee
+  facts schedule-independent. Both engines refuse earlier stores at open.
+  Operators rebuild canonical stores, wallet projections, and Explorer views.
+
 - 2026-12-14. Under decision 9, RocksDB canonical schema 6 and PostgreSQL
   canonical schema 7 require [fee facts](../architecture/storage-backend.md#canonical-fee-facts)
   in live and settled records. Replay format 4 carries those facts and block

@@ -48,7 +48,7 @@ Because Zinder computes `logical_actions` and `zip317_conventional_fee_zat` dire
    | `CanonicalBlockFactsDigestVersion` | `V4` to `V5` | Required; digest encodes `TransactionComponentCounts` and `FeeRecord` |
    | `CanonicalBlockReplayFormatVersion` | `V4` to `V5` | Required; replay protobuf adds disjoint input sizes and changes `FeeRecord` |
    | `ZSLVTL01` `LIVE_TAIL_RECORD_VERSION` | `1` to `2` (`COMPONENT_COUNTS_LEN`: `9 * 4` to `10 * 4`) | Required; fixed-width count record expands by 4 bytes |
-   | `ZSTSUP01` Tag 2 (`SECTION_TAG_CANONICAL_METADATA`) | `V1` to `V2` (Tag 1 stays `V1`) | Chosen for self-describing segment records when `encode_counts` and `FeeRecord` change |
+   | `ZSTSUP01` Tag 2 (`SECTION_TAG_CANONICAL_METADATA`) | `V1` to `V2` (Tag 1 stays `V1`, enforced via separate per-tag version constants `TAG1_SECTION_VERSION_V1` and `TAG2_SECTION_VERSION_V2`) | Chosen for self-describing segment records when `encode_counts` and `FeeRecord` change |
    | RocksDB `CANONICAL_STORE_SCHEMA_VERSION` | `6` to `7` | Required; refuses pre-split canonical stores |
    | Wallet-bound `REQUIRED_CANONICAL_STORE_SCHEMA_VERSION` | `6` to `7` | Required; paired at compile time with RocksDB canonical schema |
    | PostgreSQL `CANONICAL_SCHEMA_FORMAT_VERSION` | `7` to `8` | Required; refuses pre-split PostgreSQL canonical stores |
