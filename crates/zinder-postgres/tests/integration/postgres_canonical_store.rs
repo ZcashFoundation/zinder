@@ -155,6 +155,19 @@ impl PostgresTestEnv {
         Ok(count)
     }
 
+    async fn execute_sql(&self, sql_template: &str) -> Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let full_sql = sql_template.replace("{schema}", &self.schema_name);
+        client.batch_execute(&full_sql).await?;
+        drop(client);
+        driver.abort();
+        Ok(())
+    }
+
     async fn cleanup(self) -> Result<()> {
         drop_schema_if_exists(self.write_url.expose_secret(), &self.schema_name).await
     }
@@ -4494,12 +4507,14 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
     assert_eq!(
         env.count_query(
-            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 1 RETURNING id)
+            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 5 RETURNING id)
              SELECT COUNT(*) FROM older",
         )
         .await?,
         1,
     );
+    env.execute_sql("ALTER TABLE {schema}.canonical_writer_fence DROP COLUMN instance_id")
+        .await?;
     assert!(matches!(
         PostgresCanonicalReader::open(env.reader_config(network, false)).await,
         Err(PostgresStoreError::AdmissionRefused { .. })

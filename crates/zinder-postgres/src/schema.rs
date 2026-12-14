@@ -6,7 +6,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 5;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 6;
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
