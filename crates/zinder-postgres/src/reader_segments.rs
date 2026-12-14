@@ -985,7 +985,10 @@ pub(crate) async fn read_settled_compact_blocks_bounded(
     order: HeightOrder,
     budget: ShieldedRangeByteBudget,
 ) -> Result<Option<BoundedSettledCompactBlocks>, PostgresStoreError> {
-    let (sh_idx, sup_idx) = load_compact_block_indexes(target).await?;
+    let sh_idx = target
+        .cache
+        .shielded_index(target.blob_store, target.network, target.desc)
+        .await?;
     let Some(bounded) = sh_idx
         .plan_bounded_block_range(
             section,
@@ -999,6 +1002,12 @@ pub(crate) async fn read_settled_compact_blocks_bounded(
     else {
         return Ok(None);
     };
+    // The supplement index loads only once the plan keeps a block, so a
+    // segment whose first block does not fit costs one index read.
+    let sup_idx = target
+        .cache
+        .supplement_index(target.blob_store, target.network, target.desc)
+        .await?;
     let kept = BlockHeightRange::inclusive(bounded.lowest_height, bounded.highest_height);
     let blocks = read_planned_compact_blocks(target, (sh_idx, sup_idx), bounded.plan, kept).await?;
     Ok(Some(BoundedSettledCompactBlocks {
