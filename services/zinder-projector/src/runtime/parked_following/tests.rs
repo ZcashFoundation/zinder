@@ -951,6 +951,7 @@ fn park_config(
             max_transition_logical_bytes: NonZeroU64::new(TRANSITION_LIMIT_BYTES)
                 .ok_or("the test transition limit must be nonzero")?,
             poll_interval: Duration::from_millis(DEFAULT_FOLLOW_POLL_INTERVAL_MS),
+            warm_wallet_table_readers: false,
             parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
         },
         ingest_control_addr: canonical_control_endpoint.to_owned(),

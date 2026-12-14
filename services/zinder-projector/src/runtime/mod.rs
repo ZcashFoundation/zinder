@@ -462,6 +462,7 @@ async fn construct_wallet(
         config.network,
         config.wallet_rocksdb_budget,
     )?;
+    warm_wallet_if_configured(&wallet, config);
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_projection_construction_complete",
@@ -938,6 +939,7 @@ fn open_resumable_wallet(
     ) {
         Ok(mut wallet) => {
             raise_wallet_reorg_depth(&mut wallet, canonical_reorg_policy)?;
+            warm_wallet_if_configured(&wallet, config);
             Ok(Some(wallet))
         }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
@@ -956,6 +958,35 @@ fn open_resumable_wallet(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Most threads the wallet table warm-up uses.
+const WALLET_TABLE_WARM_THREADS: usize = 8;
+
+/// Opens every table reader of `wallet` once when
+/// `projector.follow.warm_wallet_table_readers` is set, so the first
+/// transitions after a start find their index and filter blocks cached.
+fn warm_wallet_if_configured(
+    wallet: &RocksDbWalletFollowingStore,
+    config: &config::ProjectorConfig,
+) {
+    if !config.follow.warm_wallet_table_readers {
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, WALLET_TABLE_WARM_THREADS);
+    let report = wallet.warm_table_readers(
+        std::num::NonZeroUsize::new(threads).unwrap_or(std::num::NonZeroUsize::MIN),
+    );
+    tracing::info!(
+        target: "zinder::projector",
+        event = "wallet_table_readers_warmed",
+        table_files = report.table_files,
+        threads,
+        elapsed_seconds = report.elapsed.as_secs_f64(),
+        "opened the wallet's table readers so their index and filter blocks are cached"
+    );
 }
 
 /// Binds a resumed wallet's undo depth to the canonical effective window,
