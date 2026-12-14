@@ -9,7 +9,10 @@
 //! (`ChainView::outpoint_spend_status`) and librustzcash
 //! `TransactionDataRequest::GetSpendingTx`.
 
-use std::{num::NonZeroU16, sync::Arc};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    sync::Arc,
+};
 
 use eyre::eyre;
 use parking_lot::Mutex;
@@ -28,8 +31,9 @@ use zinder_proto::v1::{chain, ops, wallet};
 use zinder_proto::wire::{outpoint_message, transparent_outpoint_spend_status_entry_from_message};
 use zinder_query::{
     NativeIndexGrpcAdapter, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
-    SpendStatusReadEnd, StorageReadError, WalletEndpointMetadata, WalletProjectionReader,
-    WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    SpendStatusReadEnd, StorageReadError, TransparentAddressTxIdsInRangeRequest,
+    WalletEndpointMetadata, WalletProjectionReader, WalletQueryApi, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
@@ -351,6 +355,61 @@ async fn miss_on_checkpointed_history_reports_history_unavailable() -> eyre::Res
             ),
             "expected the history floor for pin {at_epoch_id:?}, got {outcome:?}"
         );
+    }
+    Ok(())
+}
+
+/// A store whose history starts after a checkpoint refuses transparent tx-id
+/// ranges that reach below its first retained height instead of pretending
+/// earlier history is empty.
+#[tokio::test]
+async fn checkpointed_history_rejects_transparent_tx_ids_in_excluded_range() -> eyre::Result<()> {
+    let first_retained_height = BlockHeight::new(2);
+    let spend_chain = spend_chain_created_at(first_retained_height)?;
+    let writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&spend_chain.chain).with_history_floor(BlockHeight::new(1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (wallet_query, _store_fixture) = serving_query_from(writer.into_serving_store_fixture()?)?;
+    let visible_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
+    let lock_hash = TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY);
+
+    for at_epoch_id in [None, Some(visible_epoch.id)] {
+        let excluded = wallet_query
+            .transparent_address_tx_ids_in_range(
+                TransparentAddressTxIdsInRangeRequest {
+                    lock_hash,
+                    start_height: BlockHeight::new(1),
+                    end_height: BlockHeight::new(3),
+                    max_entries: NonZeroU32::MAX,
+                    from_cursor: None,
+                },
+                at_epoch_id,
+            )
+            .await;
+        assert!(
+            matches!(
+                excluded,
+                Err(QueryError::CanonicalHistoryUnavailable {
+                    first_available_height
+                }) if first_available_height == first_retained_height
+            ),
+            "expected the history floor for pin {at_epoch_id:?}, got {excluded:?}"
+        );
+
+        let retained = wallet_query
+            .transparent_address_tx_ids_in_range(
+                TransparentAddressTxIdsInRangeRequest {
+                    lock_hash,
+                    start_height: first_retained_height,
+                    end_height: BlockHeight::new(3),
+                    max_entries: NonZeroU32::MAX,
+                    from_cursor: None,
+                },
+                at_epoch_id,
+            )
+            .await?;
+        assert_eq!(retained.artifacts.len(), 2);
     }
     Ok(())
 }
