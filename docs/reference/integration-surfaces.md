@@ -20,7 +20,7 @@ Zinder serves two wallet protocols on separate endpoints. A client speaks one of
 | A new native application or backend | Native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC | `zinder-query` | 9102 |
 | A new browser wallet or dashboard | gRPC-Web on the configured native query or `ExplorerQuery` listener | `zinder-query` or `zinder-explorer` | 9102 or 9068 |
 | A Rust application | The `zinder-client` crate over `ChainIndex` and `WalletIndex` | `zinder-query` | 9102 |
-| An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, plus `ChainIndex` | `zinder-explorer` (`--preset explorer`) | 9068 |
+| An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, through `zinder-client`'s `ExplorerIndex` in Rust, plus `ChainIndex` | `zinder-explorer` (`--preset explorer`) | 9068 |
 | A Cipherscan frontend | Cipherscan-compatible REST and WebSocket | `zinder-compat-cipherscan` (`--preset explorer`) | 9070 |
 | A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-query` | 9102 |
 | A wallet SDK test suite | `DarksideStreamer` plus `CompactTxStreamer` | `zinder dev darkside` | Not in Compose (`127.0.0.1:9067` by default) |
@@ -420,6 +420,47 @@ Run `observe_mempool_to_confirmed` the same way, with the same three arguments.
 ## Explorer and analytics backends
 
 Use `ExplorerQuery` on `zinder-explorer` for derived views: block and transaction pages, address activity, search, fees, mempool summaries, and value-pool history. Use `ChainIndex` directly for canonical blocks, transactions, tree states, broadcast, and chain events. [Explorer plane](../architecture/explorer-plane.md) covers freshness and privacy refusals, and [Chain data catalog](chain-data-catalog.md) maps data to methods.
+
+Explorer data has three access paths:
+
+| Access path | What it supports |
+| --- | --- |
+| `zinder_client::ExplorerIndex` | The supported Rust SDK path. It refuses a read the endpoint does not advertise before sending it, pins reads to one chain epoch through `snapshot_at`, follows cursors with the `*_pages` streams, and decodes each response's chain epoch, writer-attested `ChainFreshness`, and `DataCoverage`. Responses keep the generated message. |
+| The generated `ExplorerQuery` client | Low-level access to the wire contract, for other languages and for code that needs only the messages. The caller checks `ServerInfo` capabilities, sets `at_epoch_id`, loops over cursors, and decodes `freshness.chain_view` itself. |
+| Cipherscan REST and WebSocket on `zinder-compat-cipherscan` | Cipherscan's own routes and JSON shapes, kept for the Cipherscan frontend ([Cipherscan adapter](../architecture/cipherscan-adapter.md)). Use one of the paths above for anything else. |
+
+Which reads a deployment serves depends on its storage engine:
+
+- **RocksDB.** The `explorer` preset serves every `ExplorerQuery` read its views and `ChainIndex` support, and Cipherscan REST.
+- **PostgreSQL.** The `explorer` preset runs `zinder-explorer` alone over the canonical store. It serves `ServerInfo`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`, and no materialized-view, `ChainIndex`-composed, or Cipherscan reads.
+
+`ExplorerQuery.ServerInfo` lists exactly the reads served now on either engine, and `ExplorerIndex` checks it for you. On both engines, a response that names a chain epoch carries the writer's freshness attestation, and the data coverage behind it when the Explorer or its `ChainIndex` reads exactly that epoch. A response without an attestation reads as `ChainFreshnessState::Unknown`, and coverage the Explorer did not state fails every check.
+
+```rust
+use zinder_client::explorer_messages::{BlockDetailRequest, block_detail_request};
+use zinder_client::{
+    BlockHeight, BlockHeightRange, ChainFreshnessState, DataClass, ExplorerIndex, Network,
+    RemoteOpenOptions,
+};
+
+let explorer = ExplorerIndex::connect(RemoteOpenOptions {
+    endpoint: "http://127.0.0.1:9068".to_owned(),
+    network: Network::ZcashMainnet,
+})?;
+let block = explorer
+    .block_detail(BlockDetailRequest {
+        selector: Some(block_detail_request::Selector::BlockHeight(3_000_000)),
+        at_epoch_id: None,
+    })
+    .await?;
+let stale = block.freshness().state != ChainFreshnessState::Current;
+let height = BlockHeight::new(3_000_000);
+block
+    .coverage()
+    .require(&[DataClass::FullBlocks], BlockHeightRange::inclusive(height, height))?;
+```
+
+To read several answers from one chain state, call `explorer.snapshot_at(epoch)` with the epoch of an earlier response and read through the snapshot. Once the Explorer no longer retains the epoch, a snapshot read fails, and the error depends on the store that resolves the pin, as [Epoch pins](../architecture/explorer-plane.md#epoch-pins) lists. Reads resolved through `ChainIndex` fail with `IndexerError::ChainEpochPinUnavailable`. `block_transactions`, `block_production_series`, and `block_production_in_time_range` fail with `IndexerError::RemoteFailure` and the reason `ExplorerPreconditionUnsatisfied`. Take a new snapshot in either case. An Explorer behind a bearer token needs `ExplorerIndex::with_bearer_token`.
 
 ## Server-side wallets
 

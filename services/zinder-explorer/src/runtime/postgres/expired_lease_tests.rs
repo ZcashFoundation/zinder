@@ -1,18 +1,9 @@
-use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, CompactBlock, ConsensusBranchId, SerializedBytesDigest,
-    UnixTimestampMillis, encode_canonical_block_replay,
-};
-use zinder_postgres::{PostgresCanonicalBuilder, PostgresPoolConfig, PostgresWriterConfig};
+use zinder_core::{BlockHeight, ConsensusBranchId};
+use zinder_postgres::PostgresPoolConfig;
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
-use zinder_store::{
-    CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
-};
-use zinder_testkit::{
-    ChainFixture, postgres::drop_test_schema, sample_regtest_upgrade_activations,
-};
+use zinder_testkit::postgres::drop_test_schema;
 
+use super::test_store::one_block_store;
 use super::*;
 
 #[tokio::test]
@@ -47,56 +38,7 @@ async fn observe_initial_catch_up(
     PostgresWriterUpgradePark,
     bool,
 )> {
-    let schedule = sample_regtest_upgrade_activations();
-    let network = schedule.network();
-    let chain = ChainFixture::new(network).extend_blocks(1);
-    let block = chain
-        .blocks()
-        .first()
-        .ok_or_else(|| eyre::eyre!("missing fixture block"))?;
-    let tip = BlockId::new(block.height, block.hash);
-    let mut header = block.block_header_artifact();
-    header.parent_hash = network.genesis_hash();
-    let facts = CanonicalBlockFacts {
-        block_header: header,
-        serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
-        transactions: Vec::new(),
-    };
-    let prepared = CanonicalBuildBlock {
-        replay_envelope: encode_canonical_block_replay(
-            &facts,
-            CanonicalBlockReplayFormatVersion::CURRENT,
-            CanonicalBlockFactsDigestVersion::CURRENT,
-        )?,
-        compact_block: CompactBlock::empty(
-            tip,
-            facts.block_header.parent_hash,
-            block.block_time_seconds,
-            block.compact_block_artifact().chain_metadata(),
-        ),
-        facts,
-        tip_metadata: ChainTipMetadata::empty(),
-        tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(
-            tip,
-            block.block_time_seconds,
-            CommitmentTreeFrontiers::default(),
-        )),
-        transaction_blobs: Vec::new(),
-        block_blob: None,
-    };
-    let plan = CanonicalStoreBuildPlan::complete(
-        &schedule,
-        0,
-        tip,
-        RawBlobRetention::None,
-        CanonicalReorgPolicy::new(1)?,
-    )?;
-    let config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "writer");
-    let mut builder = PostgresCanonicalBuilder::begin_construction(config, plan, [42; 32]).await?;
-    builder.bulk_load_blocks(vec![prepared], Vec::new()).await?;
-    let (writer, _) = builder
-        .finish_baseline(tip, UnixTimestampMillis::new(1), &schedule)
-        .await?;
+    let (writer, network, _) = one_block_store(pool.clone(), Arc::clone(&blobs)).await?;
     let park = PostgresWriterUpgradePark {
         height: BlockHeight::new(2),
         consensus_branch_id: ConsensusBranchId::new(0xFFFF_FFF0),
@@ -109,6 +51,7 @@ async fn observe_initial_catch_up(
     let state = Arc::new(Mutex::new(PostgresSlotState {
         config: PostgresReaderConfig::new(pool, blobs, network),
         reader: None,
+        writer_freshness: Arc::new(ArcSwapOption::empty()),
         last_epoch_key: None,
         last_active_lease_at: None,
         staleness_ceiling: Duration::from_secs(30),

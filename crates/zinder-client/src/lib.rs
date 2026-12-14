@@ -44,7 +44,9 @@ pub use error_reason::ErrorReason;
 pub use follow::{FollowCheckpoint, FollowFamily, FollowStart, FollowStep, FollowStream};
 #[cfg(feature = "remote")]
 pub use remote::{
+    ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo, ExplorerSnapshot,
     MIN_SUPPORTED_CONTRACT_REVISION, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
+    explorer_messages,
 };
 pub use server_info::{NodeServerInfo, ServerInfo};
 #[cfg(feature = "remote")]

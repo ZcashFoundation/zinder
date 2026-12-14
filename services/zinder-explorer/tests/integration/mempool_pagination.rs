@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use eyre::{Result, eyre};
@@ -18,7 +18,8 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations,
+    BlockHeight, ChainFreshness, ChainFreshnessState, Network, NetworkUpgradeActivations,
+    UpstreamHeights,
     explorer_reasons::VALUE_POOLS_AT_ANOTHER_TIP,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
@@ -47,7 +48,7 @@ use zinder_proto::{
         },
         ops::{ErrorReason, UpgradeNotDecodableDetail},
     },
-    wire::OVERVIEW_VALUE_POOLS_FIELD_PATH,
+    wire::{OVERVIEW_VALUE_POOLS_FIELD_PATH, chain_freshness_message, decode_chain_freshness},
 };
 use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
@@ -832,7 +833,7 @@ impl ChainIndex for ScriptedWalletQuery {
             return unused_wallet_method();
         }
         Ok(Response::new(chain::SettledTipBlockResponse {
-            chain_view: Some(test_chain_view(1)),
+            chain_view: Some(held_chain_view()),
             settled_tip_block: Some(chain::BlockId {
                 height: test_block_tip().height,
                 block_hash: test_block_tip().hash,
@@ -1550,6 +1551,16 @@ async fn a_held_wallet_plane_refuses_explorer_tip_answers_and_serves_its_chain_v
             .map_err(|status| eyre!("block summaries at {at_epoch_id:?} refused: {status:?}"))?
             .into_inner();
         assert_eq!(summaries.summaries.len(), 1, "{summaries:?}");
+        // The held writer's attestation reaches the Explorer's clients.
+        let freshness = summaries
+            .freshness
+            .and_then(|freshness| freshness.chain_view)
+            .and_then(|chain_view| chain_view.freshness)
+            .ok_or_else(|| eyre!("the held response carries no attestation"))?;
+        assert_eq!(
+            decode_chain_freshness(&freshness)?.state,
+            ChainFreshnessState::Parked
+        );
     }
     for query in ["1".to_owned(), test_block_tip().hash] {
         let search = client
@@ -2431,6 +2442,21 @@ fn test_chain_view(epoch_id: u64) -> chain::ChainView {
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+/// The chain view a wallet plane serves while its writer holds below an
+/// undecodable upgrade, attesting that the writer is parked.
+fn held_chain_view() -> chain::ChainView {
+    chain::ChainView {
+        freshness: Some(chain_freshness_message(&ChainFreshness::observed(
+            ChainFreshnessState::Parked,
+            SystemTime::now(),
+            Duration::ZERO,
+            None,
+            UpstreamHeights::default(),
+        ))),
+        ..test_chain_view(1)
     }
 }
 

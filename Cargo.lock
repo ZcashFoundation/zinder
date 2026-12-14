@@ -6680,6 +6680,7 @@ dependencies = [
  "tonic-types",
  "tracing",
  "zebra-chain",
+ "zinder-client",
  "zinder-core",
  "zinder-ingest",
  "zinder-materialized-views",

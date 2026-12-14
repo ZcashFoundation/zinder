@@ -31,12 +31,16 @@ use super::{
 };
 use crate::{
     ExplorerQueryGrpcAdapter, describe_request_metrics,
-    grpc::{CanonicalCatchupFn, ExplorerCanonicalSource, SharedCanonicalReaderSlot},
+    grpc::{
+        CanonicalCatchupFn, ExplorerCanonicalSource, PostgresWriterFreshnessSlot,
+        SharedCanonicalReaderSlot,
+    },
 };
 
 struct PostgresSlotState {
     config: PostgresReaderConfig,
     reader: Option<PgCanonicalReader>,
+    writer_freshness: PostgresWriterFreshnessSlot,
     last_epoch_key: Option<(ChainEpochId, BlockHash)>,
     last_active_lease_at: Option<Instant>,
     staleness_ceiling: Duration,
@@ -100,6 +104,7 @@ pub(super) async fn serve_postgres_explorer(
             return Err(error);
         }
     };
+    let writer_freshness = Arc::clone(&initial_state.writer_freshness);
     let slot_state = Arc::new(Mutex::new(initial_state));
     let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
     let composed_readiness =
@@ -116,8 +121,7 @@ pub(super) async fn serve_postgres_explorer(
     let (fatal_tx, fatal_rx) = mpsc::channel(1);
     let grpc_adapter = build_postgres_adapter(
         &explorer_config,
-        &slot,
-        &slot_state,
+        (&slot, &slot_state, writer_freshness),
         &composed_readiness,
         fatal_tx,
     );
@@ -251,6 +255,7 @@ fn build_slot_state(
     Ok(PostgresSlotState {
         config: reader_cfg,
         reader: None,
+        writer_freshness: Arc::new(ArcSwapOption::empty()),
         last_epoch_key: None,
         last_active_lease_at: None,
         staleness_ceiling: explorer_config.postgres_staleness_ceiling,
@@ -259,8 +264,11 @@ fn build_slot_state(
 
 fn build_postgres_adapter(
     explorer_config: &ExplorerConfig,
-    slot: &SharedCanonicalReaderSlot,
-    slot_state: &Arc<Mutex<PostgresSlotState>>,
+    (slot, slot_state, writer_freshness): (
+        &SharedCanonicalReaderSlot,
+        &Arc<Mutex<PostgresSlotState>>,
+        PostgresWriterFreshnessSlot,
+    ),
     composed_readiness: &ComposedReadiness,
     fatal_tx: mpsc::Sender<PostgresStoreError>,
 ) -> ExplorerQueryGrpcAdapter {
@@ -286,7 +294,9 @@ fn build_postgres_adapter(
     });
     let canonical_source =
         ExplorerCanonicalSource::from_reader_slot(Arc::clone(slot), Some(catch_up_fn));
-    build_grpc_adapter(explorer_config, None).with_canonical_source(canonical_source)
+    build_grpc_adapter(explorer_config, None)
+        .with_canonical_source(canonical_source)
+        .with_postgres_writer_freshness(writer_freshness)
 }
 
 fn spawn_postgres_refresh_task(
@@ -419,6 +429,9 @@ async fn read_or_open_snapshot(
         return reader.refresh_snapshot().await;
     }
     let (reader, snapshot, fence) = PgCanonicalReader::open(state.config.clone()).await?;
+    state
+        .writer_freshness
+        .store(Some(Arc::new(reader.mempool_reader())));
     state.reader = Some(reader);
     Ok((snapshot, fence))
 }
@@ -474,6 +487,7 @@ mod tests {
                 zinder_core::Network::ZcashRegtest,
             ),
             reader: None,
+            writer_freshness: Arc::new(ArcSwapOption::empty()),
             last_epoch_key: None,
             last_active_lease_at: None,
             staleness_ceiling: Duration::from_secs(30),
@@ -630,3 +644,7 @@ mod tests {
 
 #[cfg(test)]
 mod expired_lease_tests;
+#[cfg(test)]
+mod test_store;
+#[cfg(test)]
+mod writer_freshness_tests;

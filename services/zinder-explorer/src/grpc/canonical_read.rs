@@ -7,8 +7,8 @@ use parking_lot::RwLock;
 use prost::Message as _;
 use tonic::Status;
 use zinder_core::{
-    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
-    ChainEpochId, TransactionIntrinsicValueBalances, TransparentOutputFact,
+    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalHistoryBounds, ChainCoverage,
+    ChainEpoch, ChainEpochId, TransactionIntrinsicValueBalances, TransparentOutputFact,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{
@@ -19,7 +19,9 @@ use zinder_proto::v1::{
         TransactionIntrinsicValueBalances as WireIntrinsicValueBalances,
     },
 };
-use zinder_query::{CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError};
+use zinder_query::{
+    CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError, canonical_chain_coverage_at,
+};
 use zinder_store::{CanonicalStoreError, RocksDbCanonicalSecondary};
 
 use super::error::ExplorerError;
@@ -182,6 +184,18 @@ impl ExplorerCanonicalSource {
         } else {
             Ok(None)
         }
+    }
+
+    /// Returns the coverage the canonical reader states for a response at
+    /// `chain_epoch`, catching the reader up first when it is behind that
+    /// epoch. Returns `None` when the reader does not hold exactly that epoch
+    /// or cannot be loaded.
+    pub(crate) async fn coverage_at(&self, chain_epoch: &ChainEpoch) -> Option<ChainCoverage> {
+        let reader = self
+            .load_or_catch_up_reader(Some(chain_epoch.id.value()))
+            .await
+            .ok()?;
+        canonical_chain_coverage_at(reader.as_ref(), chain_epoch)
     }
 
     async fn load_or_catch_up_reader(

@@ -94,6 +94,9 @@ use super::block_view::{query_block_detail, query_block_summaries_in_range};
 use super::canonical_read::{ExplorerCanonicalSource, canonical_store_not_configured};
 use super::chain_epoch::resolve_chain_epoch;
 use super::chain_reorg_history::query_chain_reorg_history;
+use super::chain_view_stamp::{
+    CarriesChainView, ChainViewStamp, PostgresWriterFreshnessSlot, StampSources,
+};
 use super::commitment_root_search::{CommitmentRootSearchContext, query_commitment_root_search};
 use super::conventional_fee_distribution::query_conventional_fee_distribution;
 use super::displaced_blocks::{
@@ -182,6 +185,7 @@ pub struct ExplorerQueryGrpcAdapter {
     prevout_resolution_online: bool,
     upstream_observation_cache: UpstreamObservationCache,
     response_compression: ResponseCompression,
+    chain_view_stamp: ChainViewStamp,
 }
 
 /// The admitted view store and the reader built over it, attached together.
@@ -218,6 +222,7 @@ impl ExplorerQueryGrpcAdapter {
             prevout_resolution_online: false,
             upstream_observation_cache: UpstreamObservationCache::empty(),
             response_compression: ResponseCompression::DISABLED,
+            chain_view_stamp: ChainViewStamp::default(),
         }
     }
 
@@ -258,6 +263,17 @@ impl ExplorerQueryGrpcAdapter {
     #[must_use]
     pub fn with_canonical_source(mut self, canonical_source: ExplorerCanonicalSource) -> Self {
         self.canonical_store = Some(canonical_source);
+        self
+    }
+
+    /// Stamps responses with the freshness attestation the `PostgreSQL`
+    /// store in `slot` serves, in place of the `ChainIndex` endpoint's.
+    #[must_use]
+    pub(crate) fn with_postgres_writer_freshness(
+        mut self,
+        slot: PostgresWriterFreshnessSlot,
+    ) -> Self {
+        self.chain_view_stamp = ChainViewStamp::from_postgres(slot);
         self
     }
 
@@ -1606,18 +1622,22 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "RecentTransactions",
             metric: "recent_transactions",
         };
-        self.serve_view_rpc(OP, async {
-            let materialized_view_store = self.require_materialized_view_store(OP.method)?;
-            let mut client = self.chain_client(OP.method).await?;
-            query_recent_transactions(
-                materialized_view_store,
-                &mut client,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        })
-        .await
+        let chunk = self
+            .serve_view_rpc(OP, async {
+                let materialized_view_store = self.require_materialized_view_store(OP.method)?;
+                let mut client = self.chain_client(OP.method).await?;
+                query_recent_transactions(
+                    materialized_view_store,
+                    &mut client,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            })
+            .await?;
+        let stream: RecentTransactionsStream =
+            Box::pin(tokio_stream::iter(std::iter::once(Ok(chunk))));
+        Ok(Response::new(stream))
     }
 
     async fn overview_snapshot(
@@ -1854,29 +1874,45 @@ impl ExplorerQueryGrpcAdapter {
     /// The views are admitted before `handler` starts, and the response is
     /// refused when they changed state while it read them, so a degraded or
     /// withdrawn view never leaks into a response. Every outcome is recorded.
-    async fn serve_view_rpc<T>(
+    async fn serve_view_rpc<T: CarriesChainView>(
         &self,
         op: OperationNames,
         handler: impl Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
         let started = Instant::now();
         let views_watch = self.views_watch();
-        let outcome = self.confirm_views(views_watch, op.method, handler.await);
+        let outcome = match self.confirm_views(views_watch, op.method, handler.await) {
+            Ok(response) => Ok(self.stamp(response).await),
+            Err(status) => Err(status),
+        };
         record_explorer_request(op.metric, started.elapsed(), outcome.as_ref().err());
         outcome
     }
 
     /// Serves one RPC whose required payload is canonical and records its
     /// outcome. Optional view parts go through `with_optional_views!`.
-    async fn serve_canonical_rpc<T>(
+    async fn serve_canonical_rpc<T: CarriesChainView>(
         &self,
         op: OperationNames,
         handler: impl Future<Output = Result<T, Status>>,
     ) -> Result<T, Status> {
         let started = Instant::now();
-        let outcome = handler.await;
+        let outcome = match handler.await {
+            Ok(response) => Ok(self.stamp(response).await),
+            Err(status) => Err(status),
+        };
         record_explorer_request(op.metric, started.elapsed(), outcome.as_ref().err());
         outcome
+    }
+
+    /// Stamps the writer's freshness attestation and the canonical reader's
+    /// coverage on `response`'s chain view once the response is final.
+    async fn stamp<T: CarriesChainView>(&self, response: T) -> T {
+        let sources = StampSources {
+            chain_index: self.wallet_channel.as_ref(),
+            canonical: self.canonical_store.as_ref(),
+        };
+        self.chain_view_stamp.stamp(sources, response).await
     }
 
     /// Admits the views for one response, before any view read.
@@ -2017,7 +2053,7 @@ impl ExplorerQueryGrpcAdapter {
     }
 }
 
-async fn connect_wallet_client(
+pub(super) async fn connect_wallet_client(
     channel: &LazyZinderGrpcChannel,
 ) -> Result<ChainIndexClient<AuthenticatedChannel>, Status> {
     let channel = channel.channel().await.map_err(|error| {

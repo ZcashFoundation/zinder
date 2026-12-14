@@ -61,7 +61,9 @@ mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
 
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
-pub use data_coverage::{DataCoveragePolicy, MethodOmission};
+pub use data_coverage::{
+    DataCoveragePolicy, MethodOmission, canonical_chain_coverage_at, canonical_coverage_part,
+};
 pub use forwarded_read::{
     DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT, DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS,
     DEFAULT_FORWARDED_READ_MAX_CONCURRENT, DEFAULT_FORWARDED_READ_WAIT,
