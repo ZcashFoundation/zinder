@@ -1,0 +1,7 @@
+kind: added
+body: '`projector.follow.poll_interval_ms` (`ZINDER_PROJECTOR__FOLLOW__POLL_INTERVAL_MS`) sets how often a caught-up wallet projector checks the writer for a new commit. It defaults to the previous fixed 250 ms. A shorter interval applies each new block to the wallet projection sooner, so wallet-serving readers publish it sooner, at one writer status read per interval.'
+time: 2026-12-13T03:13:39Z
+custom:
+    Bump: minor
+    PR: "1176"
+    Upgrade: compatible

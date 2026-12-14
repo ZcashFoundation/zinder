@@ -367,13 +367,17 @@ pub struct ProjectorFollowSection {
     /// Maximum logical bytes processed in a single incremental transition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_transition_logical_bytes: Option<u64>,
+    /// Cadence, in milliseconds, at which a caught-up projector checks the
+    /// writer for a new commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
 }
 
 impl ProjectorFollowSection {
     /// Reports whether every field is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.max_transition_logical_bytes.is_none()
+        self.max_transition_logical_bytes.is_none() && self.poll_interval_ms.is_none()
     }
 }
 
