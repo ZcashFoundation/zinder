@@ -2534,6 +2534,7 @@ async fn verify_opaque_entry_replacement(
             mp_reader
                 .events_after(None, NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN))
                 .await?
+                .events
                 .len(),
         )
     };
@@ -2666,7 +2667,8 @@ async fn verify_mempool_lifecycle(
 async fn assert_membership_history(reader: &zinder_postgres::PostgresMempoolReader) -> Result<()> {
     let events = reader
         .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
-        .await?;
+        .await?
+        .events;
     // Seeds 1-3 join with the first snapshot and 0 and 4 with a delta. The
     // second snapshot drops 0 and 4, and the last delta drops 2 and adds 0.
     assert_eq!(
@@ -2764,7 +2766,8 @@ async fn verify_snapshot_walk_survives_inserts(
         .ok_or_else(|| eyre!("missing event anchor"))?;
     let events = reader
         .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
-        .await?;
+        .await?
+        .events;
     assert_eq!(
         events
             .iter()
@@ -2787,7 +2790,8 @@ async fn verify_snapshot_walk_survives_inserts(
         .await?;
     let repeated = reader
         .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
-        .await?;
+        .await?
+        .events;
     assert_eq!(repeated.len(), added_txids.len());
     let resumed = reader
         .snapshot_page(first.next_cursor.as_ref(), NonZeroU32::MIN, 1_200)

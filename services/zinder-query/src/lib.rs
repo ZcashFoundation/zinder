@@ -47,6 +47,7 @@ mod observed_canonical_reader;
 mod ordered_transactions;
 pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
 mod postgres_canonical_follow;
+mod postgres_mempool_feed;
 mod postgres_serving_readers;
 mod rocksdb_serving_readers;
 pub mod runtime;
@@ -96,6 +97,9 @@ pub use postgres_canonical_follow::{
     OpenedPostgresCanonical, PostgresCanonicalFollowError, PostgresCanonicalRefresh,
     open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
     spawn_postgres_canonical_refresh,
+};
+pub use postgres_mempool_feed::{
+    PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
 };
 pub use postgres_serving_readers::{
     PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,

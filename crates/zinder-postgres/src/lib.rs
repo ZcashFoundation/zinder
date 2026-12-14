@@ -27,8 +27,8 @@ pub use connection::{
 };
 pub use error::{PostgresSnapshotInvalidation, PostgresStoreError, redact_postgres_url};
 pub use mempool::{
-    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolReader, PostgresMempoolReaderConfig,
-    PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,
+    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolEventPage, PostgresMempoolReader,
+    PostgresMempoolReaderConfig, PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup,
 };
 pub use reader::{
     LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,

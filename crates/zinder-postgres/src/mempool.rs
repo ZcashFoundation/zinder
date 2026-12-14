@@ -46,6 +46,16 @@ pub struct PostgresMempoolSnapshotPage {
     pub latest_sequence: u64,
 }
 
+/// One page of the durable mempool event log.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PostgresMempoolEventPage {
+    /// Events in sequence order.
+    pub events: Vec<MempoolEventEnvelope>,
+    /// Whether the log holds events after the last one here, which the page
+    /// left out to stay within its event count or bytes.
+    pub more: bool,
+}
+
 /// Point lookup outcome from `mempool_tx`, gated by an active writer lease.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PostgresMempoolTransactionLookup {
@@ -476,12 +486,13 @@ impl PostgresMempoolReader {
     /// Reads ordered durable events after `after_sequence` (or from oldest) while the visible tip is certified.
     ///
     /// A page holds at most `limit` events and ends early once their stored
-    /// envelopes reach 3.5 MiB, keeping its first event however large.
+    /// envelopes reach 3.5 MiB, keeping its first event however large. It
+    /// reports whether the log holds more events past it.
     pub async fn events_after(
         &self,
         after_sequence: Option<u64>,
         limit: NonZeroU32,
-    ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
+    ) -> Result<PostgresMempoolEventPage, PostgresStoreError> {
         self.read_events_after(after_sequence, limit, None).await
     }
 
@@ -492,7 +503,7 @@ impl PostgresMempoolReader {
         after_sequence: Option<u64>,
         limit: NonZeroU32,
         opening_epoch: ChainEpochId,
-    ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
+    ) -> Result<PostgresMempoolEventPage, PostgresStoreError> {
         self.read_events_after(after_sequence, limit, Some(opening_epoch))
             .await
     }
@@ -502,7 +513,7 @@ impl PostgresMempoolReader {
         after_sequence: Option<u64>,
         limit: NonZeroU32,
         opening_epoch: Option<ChainEpochId>,
-    ) -> Result<Vec<MempoolEventEnvelope>, PostgresStoreError> {
+    ) -> Result<PostgresMempoolEventPage, PostgresStoreError> {
         let schema = self.pool.schema_name().to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
@@ -541,12 +552,15 @@ impl PostgresMempoolReader {
                         state.oldest_retained_sequence
                     };
                     if start_seq > state.latest_sequence {
-                        return Ok((txn, Vec::new()));
+                        return Ok((txn, PostgresMempoolEventPage::default()));
                     }
                     let events =
                         read_event_page(&txn, &schema, (start_seq, limit_i64), network, auth_key)
                             .await?;
-                    Ok((txn, events))
+                    let more = events
+                        .last()
+                        .is_some_and(|last| last.event_sequence < state.latest_sequence);
+                    Ok((txn, PostgresMempoolEventPage { events, more }))
                 })
             })
             .await

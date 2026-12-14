@@ -213,7 +213,7 @@ async fn a_heartbeat_leaves_the_snapshot_age_unchanged() -> Result<()> {
 }
 
 /// An event page stops once its events' stored bytes reach the page budget,
-/// without reading the event after them.
+/// without reading the event after them, and reports that more follow.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_page_of_large_events_reads_only_the_events_it_keeps() -> Result<()> {
@@ -235,7 +235,9 @@ async fn a_page_of_large_events_reads_only_the_events_it_keeps() -> Result<()> {
     .await?;
 
     let page = store.reader.events_after(None, NonZeroU32::MAX).await?;
+    assert!(page.more, "the page left the third event out");
     let added: Vec<u8> = page
+        .events
         .iter()
         .map(|envelope| {
             if let MempoolEvent::Added { entry } = &envelope.event {
@@ -773,6 +775,7 @@ impl MembershipStore {
             .reader
             .events_after(after_sequence, NonZeroU32::MAX)
             .await?
+            .events
             .into_iter()
             .map(|envelope| envelope.event)
             .collect())

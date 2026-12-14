@@ -1,16 +1,17 @@
 //! The live mempool a `PostgreSQL` writer publishes to its mempool tables.
 
-use std::{future::Future, num::NonZeroU32, time::Duration};
+use std::{future::Future, num::NonZeroU32, sync::Arc, time::Duration};
 
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use prost::Message as _;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic_types::ErrorDetails;
 use zinder_core::{ChainEpoch, ChainEpochId, TransactionId};
 use zinder_postgres::{
-    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolReader, PostgresMempoolSnapshotPage,
-    PostgresMempoolTransactionLookup, PostgresStoreError,
+    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolEventPage, PostgresMempoolReader,
+    PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup, PostgresStoreError,
 };
 use zinder_proto::{
     status_for_reason, status_with_reason,
@@ -23,7 +24,10 @@ use zinder_store::{
 };
 
 use super::MempoolEventMessages;
-use crate::{QueryError, grpc::status_from_query_error, map_postgres_store_error};
+use crate::{
+    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, StorageReadError,
+    grpc::status_from_query_error, map_postgres_store_error,
+};
 
 /// The `MempoolSnapshot` page size for a request that names none, as
 /// `zinder-ingest` answers it.
@@ -31,7 +35,6 @@ const DEFAULT_SNAPSHOT_PAGE_ENTRIES: u32 = 256;
 /// The largest `MempoolSnapshot` page, as `zinder-ingest` bounds it.
 const MAX_SNAPSHOT_PAGE_ENTRIES: u32 = 1_024;
 const EVENT_PAGE_ENTRIES: NonZeroU32 = NonZeroU32::MIN.saturating_add(255);
-const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the writer may go without certifying the visible tip before its
 /// mempool reads fail as unavailable, matching the grace `zinder-ingest`
 /// gives its replacement mempool after a new block.
@@ -49,6 +52,7 @@ const SNAPSHOT_ENTRY_BUDGET_BYTES: usize =
 #[derive(Clone, Debug)]
 pub struct PostgresLiveMempool {
     reader: PostgresMempoolReader,
+    events: PostgresMempoolEventFeed,
 }
 
 /// Which cursor a mempool read decoded, which names its refusal.
@@ -59,8 +63,16 @@ enum MempoolCursor {
 }
 
 impl PostgresLiveMempool {
-    pub(crate) const fn new(reader: PostgresMempoolReader) -> Self {
-        Self { reader }
+    /// Starts the poller that every mempool event stream of the query shares,
+    /// which stops when `cancel` fires or the query is dropped.
+    #[must_use]
+    pub fn spawn(
+        reader: PostgresMempoolReader,
+        cancel: CancellationToken,
+    ) -> (Self, JoinHandle<()>) {
+        let (events, poller) =
+            PostgresMempoolEventFeed::spawn(reader.clone(), Some(TIP_TRANSITION_GRACE), cancel);
+        (Self { reader, events }, poller)
     }
 
     /// Looks `transaction_id` up in the mempool tables, answering at the
@@ -146,7 +158,8 @@ impl PostgresLiveMempool {
     }
 
     /// Opens a stream of the events in the mempool tables from the request's
-    /// start, polling for new events once the stream has caught up.
+    /// start, reading new events from the query's shared poller once the
+    /// stream has caught up.
     ///
     /// The first page is read before the stream opens, so an expired cursor
     /// or a writer without a live heartbeat refuses the call itself.
@@ -171,10 +184,14 @@ impl PostgresLiveMempool {
             ),
         };
         let first_page = read_event_page(&self.reader, after_sequence).await?;
-        Ok(spawn_event_stream(
-            self.reader.clone(),
-            after_sequence,
-            first_page,
+        let resume_after = first_page
+            .events
+            .last()
+            .map(|envelope| envelope.event_sequence)
+            .or(after_sequence);
+        let live = self.events.events(resume_after, None).map_err(feed_status);
+        Ok(event_messages(
+            stream::iter(first_page.events.into_iter().map(Ok)).chain(live),
         ))
     }
 }
@@ -217,7 +234,7 @@ fn snapshot_response(
 async fn read_event_page(
     reader: &PostgresMempoolReader,
     after_sequence: Option<u64>,
-) -> Result<Vec<MempoolEventEnvelope>, Status> {
+) -> Result<PostgresMempoolEventPage, Status> {
     match reader
         .events_after(after_sequence, EVENT_PAGE_ENTRIES)
         .await
@@ -228,7 +245,7 @@ async fn read_event_page(
                 Ok(Some(uncertified)) if uncertified >= TIP_TRANSITION_GRACE => {
                     Err(missed_tip_transition_grace())
                 }
-                Ok(_) => Ok(Vec::new()),
+                Ok(_) => Ok(PostgresMempoolEventPage::default()),
                 Err(error) => Err(mempool_status(error, MempoolCursor::Event)),
             }
         }
@@ -236,44 +253,70 @@ async fn read_event_page(
     }
 }
 
-/// Streams the pages after `first_page`, polling once the stream has caught
-/// up.
-fn spawn_event_stream(
-    reader: PostgresMempoolReader,
-    mut after_sequence: Option<u64>,
-    first_page: Vec<MempoolEventEnvelope>,
+/// Encodes `events`, ending the stream after its first failure.
+fn event_messages(
+    events: impl futures_util::Stream<Item = Result<MempoolEventEnvelope, Status>> + Send + 'static,
 ) -> MempoolEventMessages {
-    let (sender, receiver) = mpsc::channel(16);
-    tokio::spawn(async move {
-        let mut page = first_page;
-        loop {
-            if page.is_empty() {
-                tokio::select! {
-                    biased;
-                    () = sender.closed() => return,
-                    () = tokio::time::sleep(EVENT_POLL_INTERVAL) => {}
-                }
-            }
-            for envelope in page {
-                after_sequence = Some(envelope.event_sequence);
-                let message = mempool_event_envelope_message(&envelope).map_err(|_| {
+    let messages = events
+        .map(|event| {
+            event.and_then(|envelope| {
+                mempool_event_envelope_message(&envelope).map_err(|_| {
                     Status::failed_precondition("durable mempool event cannot be encoded")
-                });
-                let unencodable = message.is_err();
-                if sender.send(message).await.is_err() || unencodable {
-                    return;
-                }
-            }
-            page = match read_event_page(&reader, after_sequence).await {
-                Ok(page) => page,
-                Err(status) => {
-                    let _closed = sender.send(Err(status)).await;
-                    return;
-                }
-            };
+                })
+            })
+        })
+        .scan(false, |failed, message| {
+            let emitted = (!*failed).then_some(message);
+            *failed = emitted.as_ref().is_none_or(Result::is_err);
+            std::future::ready(emitted)
+        });
+    Box::pin(messages)
+}
+
+/// Names the failure that ended a stream reading the shared poller.
+fn feed_status(error: PostgresMempoolFeedError) -> Status {
+    match error {
+        PostgresMempoolFeedError::Store(shared) => match Arc::try_unwrap(shared) {
+            Ok(error) => mempool_status(error, MempoolCursor::Event),
+            // Other streams hold the same failure.
+            Err(shared) => shared_mempool_status(shared),
+        },
+        PostgresMempoolFeedError::TipCertificationLapsed => missed_tip_transition_grace(),
+        // The poller stops only when the query shuts down.
+        stopped @ PostgresMempoolFeedError::Stopped => Status::unavailable(stopped.to_string()),
+    }
+}
+
+/// Names a failure several streams share, matching [`mempool_status`] for
+/// the refusals an event stream can meet and reporting any other failure as
+/// unavailable storage.
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "PostgresStoreError is non-exhaustive; every other failure is a storage failure"
+)]
+fn shared_mempool_status(error: Arc<PostgresStoreError>) -> Status {
+    match error.as_ref() {
+        PostgresStoreError::MempoolUnavailable => {
+            mempool_status(PostgresStoreError::MempoolUnavailable, MempoolCursor::Event)
         }
-    });
-    Box::pin(ReceiverStream::new(receiver))
+        PostgresStoreError::EventCursorExpired {
+            event_sequence,
+            oldest_retained_sequence,
+        } => mempool_status(
+            PostgresStoreError::EventCursorExpired {
+                event_sequence: *event_sequence,
+                oldest_retained_sequence: *oldest_retained_sequence,
+            },
+            MempoolCursor::Event,
+        ),
+        PostgresStoreError::EventCursorInvalid { reason } => mempool_status(
+            PostgresStoreError::EventCursorInvalid { reason },
+            MempoolCursor::Event,
+        ),
+        _ => status_from_query_error(&QueryError::canonical_read(StorageReadError::Unavailable {
+            source: Box::new(error),
+        })),
+    }
 }
 
 async fn retained_epoch<Resolve, Resolving>(

@@ -25,10 +25,11 @@ use super::{
 };
 use crate::{
     ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
-    PostgresCanonicalFollowError, PostgresCanonicalReader, PostgresCanonicalRefresh, QueryError,
-    WalletQueryApi as _, WalletServingPairSlot, WalletServingPairUpdater, WalletServingQuery,
-    WalletServingReadPair, WalletServingReadiness, open_postgres_canonical, postgres_reader_config,
-    publish_postgres_storage_readiness, spawn_postgres_canonical_refresh,
+    PostgresCanonicalFollowError, PostgresCanonicalReader, PostgresCanonicalRefresh,
+    PostgresLiveMempool, QueryError, WalletQueryApi as _, WalletServingPairSlot,
+    WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
+    open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
+    spawn_postgres_canonical_refresh,
 };
 
 pub(super) async fn serve_postgres_chain_index(
@@ -53,6 +54,7 @@ pub(super) async fn serve_postgres_chain_index(
     };
 
     let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
+    let (mempool, mempool_poller) = PostgresLiveMempool::spawn(mempool, runtime.stopping());
     let query = WalletServingQuery::postgres_chain_index(pair_slot, mempool)
         .with_node_broadcast(node_broadcast)
         .with_verified_cold_transactions(forwarded_reads.clone())
@@ -108,6 +110,7 @@ pub(super) async fn serve_postgres_chain_index(
             SupervisedTasks::new()
                 .with_fallible("postgres-canonical publisher", refresh_handle)
                 .with("node-readiness probe", node_readiness_handle)
+                .with("postgres mempool poller", mempool_poller)
                 .with("forwarded-read refusal warnings", forwarded_read_warnings)
                 .with_operations_endpoint(ops_handle),
             || serving_readiness.publish_shutting_down(),

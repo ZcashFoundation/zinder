@@ -1901,6 +1901,7 @@ impl PostgresMempoolHarness {
             .reader
             .events_after(Some(sequence), std::num::NonZeroU32::MAX)
             .await?
+            .events
             .into_iter()
             .map(|envelope| (envelope.event.transaction_id(), envelope.event))
             .collect();

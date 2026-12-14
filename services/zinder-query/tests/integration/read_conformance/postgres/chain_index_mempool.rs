@@ -31,8 +31,8 @@ use zinder_proto::{
     wire::TransactionAbsence,
 };
 use zinder_query::{
-    CanonicalReader, NativeIndexGrpcAdapter, OrderedBroadcaster, WalletEndpointMetadata,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    CanonicalReader, NativeIndexGrpcAdapter, OrderedBroadcaster, PostgresLiveMempool,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{RawBlobRetention, chain_value_pools_at_tip_message};
@@ -442,13 +442,15 @@ impl MempoolEndpoint {
             }
             None => None,
         };
-        let query = WalletServingQuery::postgres_chain_index(slot, harness.mempool_reader()?)
-            .with_node_broadcast(nodes);
+        let shutdown = CancellationToken::new();
+        let (mempool, _poller) =
+            PostgresLiveMempool::spawn(harness.mempool_reader()?, shutdown.clone());
+        let query =
+            WalletServingQuery::postgres_chain_index(slot, mempool).with_node_broadcast(nodes);
         let servers =
             NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default()).into_servers();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address: SocketAddr = listener.local_addr()?;
-        let shutdown = CancellationToken::new();
         let server = tokio::spawn(
             Server::builder()
                 .add_service(servers.chain)

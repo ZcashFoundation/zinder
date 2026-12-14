@@ -19,7 +19,6 @@ use zinder_core::{
     TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
-use zinder_postgres::PostgresMempoolReader;
 use zinder_proto::capabilities::{
     self, CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
     CHAIN_READ_FULL_BLOCK_RANGE_V1,
@@ -600,7 +599,7 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
     #[must_use]
     pub fn postgres_chain_index(
         serving_pair_slot: WalletServingPairSlot,
-        mempool: PostgresMempoolReader,
+        mempool: PostgresLiveMempool,
     ) -> Self {
         let raw_blob_retention = serving_pair_slot
             .capture_ephemeral()
@@ -612,7 +611,7 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
                 NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention),
             serving_pair_slot: storage_only.serving_pair_slot,
             broadcaster: (),
-            native_ingest: PostgresLiveMempool::new(mempool),
+            native_ingest: mempool,
             tree_state_replays: storage_only.tree_state_replays,
             compact_block_stream_sub_read_bytes: storage_only.compact_block_stream_sub_read_bytes,
             broadcast_bytes: storage_only.broadcast_bytes,

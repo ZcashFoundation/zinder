@@ -363,7 +363,7 @@ The writer, `zinder-ingest`, owns the live mempool view, and `zinder-query` keep
 Over PostgreSQL storage, the same rules hold with four differences:
 
 - A multi-page walk keeps its entries while new transactions arrive. It fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED` once an entry is removed or replaced, or the writer starts a new view, rather than after 30 seconds.
-- `MempoolEvents` reads the event table every 250 milliseconds once it has caught up, so an event reaches the stream up to 250 milliseconds after the writer commits it.
+- `MempoolEvents` reads the event table every 250 milliseconds once it has caught up, so an event reaches the stream up to 250 milliseconds after the writer commits it. Each `zinder-query` process reads once per interval for all of its streams at the same cursor, so open streams that have caught up cost one read per interval however many there are. Streams at the tip keep receiving new events while another stream replays older ones.
 - The 30-second bound runs from the new tip, or from the moment the writer last lost its certified view, such as when it starts or reconnects to its node. Within the bound, snapshot and transaction reads fail with `CHAIN_EPOCH_PIN_UNAVAILABLE` and the stream delivers nothing. After it, they fail with `NODE_UNAVAILABLE` and the stream ends with it.
 - Every mempool read fails with `NODE_UNAVAILABLE` while the writer's heartbeat has expired.
 
