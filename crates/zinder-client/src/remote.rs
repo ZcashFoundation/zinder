@@ -1109,9 +1109,26 @@ impl ChainIndex for RemoteChainIndex {
     }
 
     async fn current_epoch_and_coverage(&self) -> Result<(ChainEpoch, DataCoverage), IndexerError> {
-        let chain_view = self.visible_tip_chain_view().await?;
+        // Coverage counts only from a channel whose descriptor advertises it.
+        // A failed admission leaves coverage unknown and still captures the
+        // epoch.
+        let admitted = self.admitted_channel().await.ok();
+        let (slot, response) = self
+            .read_rpc_on_optional_admitted(
+                admitted.as_ref(),
+                &[],
+                chain::VisibleTipBlockRequest::default(),
+                async |mut client, request| client.chain.visible_tip_block(request).await,
+            )
+            .await
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let chain_view = response.into_inner().chain_view;
+        let states_coverage = slot
+            .cached_descriptor()
+            .is_some_and(|descriptor| descriptor.supports(Capability::DataCoverage));
         let coverage = chain_view
             .as_ref()
+            .filter(|_| states_coverage)
             .and_then(|chain_view| chain_view.coverage.as_ref())
             .and_then(|coverage| chain_coverage_from_message(coverage).ok());
         let chain_epoch = chain_epoch_from_chain_view_with_network(self.network, chain_view)?;

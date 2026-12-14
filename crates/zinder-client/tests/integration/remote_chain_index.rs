@@ -4,6 +4,7 @@
 )]
 
 mod compact_block_ranges;
+mod coverage_advertisement;
 mod data_coverage;
 mod range_admission;
 mod range_rewind;
