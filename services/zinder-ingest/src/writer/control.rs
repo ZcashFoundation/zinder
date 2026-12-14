@@ -16,7 +16,7 @@ use std::{
 use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
 use zinder_core::{
     BlockHeightRange, ChainEpoch, ShieldedProtocol, UnixTimestampMillis,
@@ -34,7 +34,6 @@ use zinder_proto::v1::ingest::{
     CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
     ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
     ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
-    WalletProjectionFence,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
 };
 use zinder_proto::v1::ops;
@@ -370,7 +369,6 @@ struct CanonicalPhysicalCheckpoint {
 pub struct CanonicalControlHandle {
     sender: mpsc::Sender<CanonicalControlCommand>,
     queued_reads: Arc<QueuedReads>,
-    wallet_projection_fences: Arc<watch::Sender<Option<WalletProjectionFence>>>,
 }
 
 /// The argument-free reads whose callers share one queued command.
@@ -429,35 +427,6 @@ fn owner_stopped_before_replying() -> Status {
 }
 
 impl CanonicalControlHandle {
-    /// Keeps `fence` as the latest one the wallet projector reported, and
-    /// tells every `WalletProjectionFences` subscriber.
-    ///
-    /// The writer neither checks nor stores it: a reader uses it only to
-    /// catch its wallet secondary up sooner, and still authenticates each
-    /// pair against the writer's own status. A repeated fence wakes no one.
-    pub(crate) fn report_wallet_projection_fence(&self, fence: WalletProjectionFence) {
-        self.wallet_projection_fences.send_if_modified(|latest| {
-            if latest.as_ref() == Some(&fence) {
-                return false;
-            }
-            *latest = Some(fence);
-            true
-        });
-    }
-
-    /// Resolves once the follower that owns the canonical primary has stopped
-    /// taking commands.
-    pub(crate) async fn owner_stopped(&self) {
-        self.sender.closed().await;
-    }
-
-    /// Subscribes to the wallet projection fences the projector reports.
-    pub(crate) fn subscribe_wallet_projection_fences(
-        &self,
-    ) -> watch::Receiver<Option<WalletProjectionFence>> {
-        self.wallet_projection_fences.subscribe()
-    }
-
     /// Enqueues a status read against the follower's current primary handle.
     ///
     /// A caller joins a status read the follower has not started yet
@@ -792,7 +761,6 @@ pub fn canonical_control_channel() -> (
         CanonicalControlHandle {
             sender,
             queued_reads: Arc::default(),
-            wallet_projection_fences: Arc::new(watch::Sender::new(None)),
         },
         receiver,
     )

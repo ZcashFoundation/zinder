@@ -25,8 +25,6 @@ const DEFAULT_INITIAL_CATCHUP_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS: u64 = 4;
 const DEFAULT_CANONICAL_SECONDARY_RAW_BLOB_RETENTION: RawBlobRetention = RawBlobRetention::None;
 const DEFAULT_SERVING_PAIR_STALENESS_CEILING_MS: u64 = 300_000;
-/// Most recent compact blocks `storage.recent_block_warm_blocks` may name.
-const MAX_RECENT_BLOCK_WARM_BLOCKS: u32 = 100_000;
 
 /// Raw role-scoped `rocksdb` sub-section.
 ///
@@ -207,11 +205,6 @@ pub struct StorageSection {
     /// after the last writer attestation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving_pair_staleness_ceiling_ms: Option<u64>,
-    /// Most recent compact blocks a `RocksDB` wallet reader reads once after it
-    /// publishes its first serving pair, so recent ranges are in its block
-    /// cache before clients ask for them. `0` turns it off.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recent_block_warm_blocks: Option<u32>,
     /// Canonical store role budget.
     #[serde(default, skip_serializing_if = "StorageRoleSection::is_empty")]
     pub canonical: StorageRoleSection,
@@ -243,21 +236,6 @@ impl StorageSection {
         .map(Duration::from_millis)
     }
 
-    /// Resolves `recent_block_warm_blocks`, `0` unless set.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::Invalid`] for more than 100,000 blocks.
-    pub fn resolve_recent_block_warm_blocks(&self) -> Result<u32, ConfigError> {
-        let blocks = self.recent_block_warm_blocks.unwrap_or(0);
-        if blocks > MAX_RECENT_BLOCK_WARM_BLOCKS {
-            return Err(ConfigError::invalid(format!(
-                "storage.recent_block_warm_blocks must not exceed {MAX_RECENT_BLOCK_WARM_BLOCKS}"
-            )));
-        }
-        Ok(blocks)
-    }
-
     /// Reports whether every field and role subsection in `[storage]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -270,7 +248,6 @@ impl StorageSection {
             && self.initial_catchup_timeout_ms.is_none()
             && self.secondary_replica_lag_threshold_chain_epochs.is_none()
             && self.serving_pair_staleness_ceiling_ms.is_none()
-            && self.recent_block_warm_blocks.is_none()
             && self.canonical.is_empty()
             && self.materialized_views.is_empty()
             && self.engine.is_none()
@@ -324,8 +301,6 @@ impl StorageSection {
             serving_pair_staleness_ceiling_ms: Some(duration_as_millis_u64(
                 resolved.serving_pair_staleness_ceiling,
             )),
-            recent_block_warm_blocks: (resolved.recent_block_warm_blocks > 0)
-                .then_some(resolved.recent_block_warm_blocks),
             canonical: StorageRoleSection::from_resolved(resolved.canonical_rocksdb_budget),
             materialized_views: StorageRoleSection::default(),
             ..Self::default()
@@ -426,9 +401,6 @@ pub struct ResolvedCanonicalSecondaryStorage {
     /// Longest a wallet-serving pair keeps admitting traffic after the last
     /// writer attestation.
     pub serving_pair_staleness_ceiling: Duration,
-    /// Recent compact blocks the reader reads once after its first
-    /// publication; `0` when off.
-    pub recent_block_warm_blocks: u32,
     /// Bounded `RocksDB` resource budget for the canonical store.
     pub canonical_rocksdb_budget: RocksDbResourceBudget,
 }
@@ -607,7 +579,6 @@ pub fn resolve_canonical_secondary_storage(
     section: StorageSection,
 ) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
     let serving_pair_staleness_ceiling = section.resolve_serving_pair_staleness_ceiling()?;
-    let recent_block_warm_blocks = section.resolve_recent_block_warm_blocks()?;
     let data_dir = validate_optional_data_dir(section.data_dir)?;
     let path = validate_optional_path(section.path, "storage.path")?
         .ok_or_else(|| ConfigError::missing_field("storage.path"))?;
@@ -641,7 +612,6 @@ pub fn resolve_canonical_secondary_storage(
         initial_catchup_timeout: Duration::from_millis(initial_catchup_timeout_ms),
         secondary_replica_lag_threshold_chain_epochs,
         serving_pair_staleness_ceiling,
-        recent_block_warm_blocks,
         canonical_rocksdb_budget,
     })
 }
@@ -671,9 +641,7 @@ pub fn resolve_postgres_reader_timing(
     )?;
     let canonical_rocksdb_budget =
         resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
-    let recent_block_warm_blocks = section.resolve_recent_block_warm_blocks()?;
     Ok(ResolvedCanonicalSecondaryStorage {
-        recent_block_warm_blocks,
         data_dir: None,
         path: PathBuf::new(),
         secondary_path: PathBuf::new(),

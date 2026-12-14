@@ -844,18 +844,6 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
                       300000 milliseconds. Must be greater than zero.",
     },
     EnvVarDoc {
-        name: "ZINDER_STORAGE__RECENT_BLOCK_WARM_BLOCKS",
-        toml_path: "storage.recent_block_warm_blocks",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "For RocksDB wallet readers, the most recent compact blocks the reader reads \
-                      once after it publishes its first serving pair, from the visible tip down, so \
-                      the newest ranges are in its block cache before wallets ask for them. It runs \
-                      in the background and only reads; the blocks stay evictable in the canonical \
-                      block cache. `0` turns it off. At most 100000. Defaults to `0`.",
-    },
-    EnvVarDoc {
         name: "ZINDER_WALLET__PATH",
         toml_path: "wallet.path",
         used_by: &[
@@ -1732,36 +1720,6 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       `wallet_transition_limit_exceeded` until it restarts with a larger \
                       value; see [Wallet transition exceeds its logical-byte \
                       limit](../runbooks/deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit).",
-    },
-    EnvVarDoc {
-        name: "ZINDER_PROJECTOR__FOLLOW__POLL_INTERVAL_MS",
-        toml_path: "projector.follow.poll_interval_ms",
-        used_by: &["zinder-projector"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "Milliseconds a caught-up wallet projector waits before it checks the \
-                      writer for a new commit again, and before it converges on the writer \
-                      again after a transition asked it to. A caught-up projector can start \
-                      applying a new block up to this long after the writer commits it, and \
-                      wallet readers publish the block only after it is applied; each check \
-                      reads the writer status once. A projector \
-                      parked at its wallet transition limit waits at most a quarter of its \
-                      retention lease between checks. Must be greater than zero. Defaults to \
-                      250.",
-    },
-    EnvVarDoc {
-        name: "ZINDER_PROJECTOR__FOLLOW__WARM_WALLET_TABLE_READERS",
-        toml_path: "projector.follow.warm_wallet_table_readers",
-        used_by: &["zinder-projector"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "When `true`, the projector opens every table reader of a READY wallet once, on \
-                      up to 8 threads, before it follows the writer, so the index and filter blocks \
-                      of the first transitions after a start are already in the wallet block cache \
-                      instead of read from disk during them. Nothing is pinned: the blocks are \
-                      charged to `wallet.rocksdb.block_cache_bytes` and stay evictable. Startup \
-                      waits for it; on a Mainnet wallet store it takes a few seconds. Defaults to \
-                      `false`.",
     },
     EnvVarDoc {
         name: "ZINDER_INGEST__PHASE_CLASSIFICATION__CATCHUP_THRESHOLD_BLOCKS",

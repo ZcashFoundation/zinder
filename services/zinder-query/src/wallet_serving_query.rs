@@ -977,32 +977,18 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         })
     }
 
-    /// Fills a mined transaction's body from `source` when the store omits
-    /// it, serving `prefetch`'s bytes when they match the committed digest.
-    /// A lookup that needs no body drops `prefetch`, which cancels it.
     async fn fill_transaction_body(
         pair: &WalletServingReadPair,
         lookup: &mut TransactionStatus,
         source: Option<&crate::cold_transaction::ColdTransactionSource>,
-        prefetch: Option<crate::TransactionBytesPrefetch>,
     ) -> Result<(), QueryError> {
         if let (TxStatus::Mined(mined), Some(source)) = (&mut lookup.status, source)
             && mined.raw_transaction_bytes.is_none()
         {
-            let fetch = async {
-                match prefetch {
-                    Some(prefetch) => {
-                        source
-                            .fetch_after_prefetch(pair.canonical(), mined.location, prefetch)
-                            .await
-                    }
-                    None => source.fetch(pair.canonical(), mined.location).await,
-                }
-            };
             let bytes = tokio::select! {
                 biased;
                 () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
-                bytes = fetch => bytes?,
+                bytes = source.fetch(pair.canonical(), mined.location) => bytes?,
             };
             mined.raw_transaction_bytes = Some(bytes);
         }
@@ -1909,12 +1895,6 @@ where
         deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError> {
         serving_read::record("transaction_by_id", None, async {
-            // A store without transaction bodies needs the node's bytes for a
-            // mined transaction, so the node read runs beside the lookup.
-            let prefetch = self
-                .cold_transactions
-                .as_deref()
-                .and_then(|source| source.prefetch(transaction_id));
             let canonical = serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let lookup =
                     Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
@@ -1926,12 +1906,8 @@ where
                     .map_err(|_| QueryError::CanonicalTransactionReadTimedOut)??,
                 None => canonical.await?,
             };
-            let fill = Self::fill_transaction_body(
-                &pair,
-                &mut lookup,
-                self.cold_transactions.as_deref(),
-                prefetch,
-            );
+            let fill =
+                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref());
             match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, fill)
                     .await

@@ -26,9 +26,8 @@ use zinder_proto::{
         chain,
         explorer::{self, explorer_query_client::ExplorerQueryClient},
         ingest::{
-            MempoolTransactionRequest, ReportWalletProjectionFenceRequest,
-            ReportWalletProjectionFenceResponse, ServerInfoRequest, ServerInfoResponse,
-            WalletProjectionFencesRequest, WriterStatusRequest, WriterStatusResponse,
+            MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterStatusRequest,
+            WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
     },
@@ -67,8 +66,6 @@ impl IngestControl for ValuePoolIngestControl {
     type VisibleChainEventsStream =
         <IngestControlFixtureService as IngestControl>::VisibleChainEventsStream;
     type MempoolEventsStream = <IngestControlFixtureService as IngestControl>::MempoolEventsStream;
-    type WalletProjectionFencesStream =
-        <IngestControlFixtureService as IngestControl>::WalletProjectionFencesStream;
 
     async fn server_info(
         &self,
@@ -116,20 +113,6 @@ impl IngestControl for ValuePoolIngestControl {
         request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         self.identity.mempool_events(request).await
-    }
-
-    async fn report_wallet_projection_fence(
-        &self,
-        request: Request<ReportWalletProjectionFenceRequest>,
-    ) -> Result<Response<ReportWalletProjectionFenceResponse>, Status> {
-        self.identity.report_wallet_projection_fence(request).await
-    }
-
-    async fn wallet_projection_fences(
-        &self,
-        request: Request<WalletProjectionFencesRequest>,
-    ) -> Result<Response<Self::WalletProjectionFencesStream>, Status> {
-        self.identity.wallet_projection_fences(request).await
     }
 
     async fn chain_value_pools_at_tip(

@@ -168,9 +168,8 @@ tip reaches readers along separate paths:
   The writer sends a commit's event as soon as the commit returns; an idle
   stream re-reads the event log every 250 milliseconds only as a fallback.
 - The projector subscribes to the same stream and reads the writer's
-  `EventPage` as soon as a commit's event arrives, with its own timer,
-  `projector.follow.poll_interval_ms` (250 milliseconds by default), as the
-  fallback.
+  `EventPage` as soon as a commit's event arrives, with its own 250-millisecond
+  timer as the fallback.
 - A wallet-serving reader publishes a pair only once the projector has applied
   the commit, so its `reader_published` follows `projector_applied`.
 - A light-wallet reader refreshes its canonical secondary on its own timer and

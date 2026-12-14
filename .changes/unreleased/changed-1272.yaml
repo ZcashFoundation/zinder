@@ -1,7 +1,0 @@
-kind: changed
-body: In wallet serving without stored transaction bodies, `GetTransaction` and the native transaction lookup read a mined transaction's body from the node while the store resolves its location, instead of after it. The body is served only when it matches the digest the store committed for that transaction; otherwise the node is asked again as before. This happens only while the node holds archive standing; a lookup of a transaction the store does not hold can then cost one extra node read, bounded by the forwarded-read transaction slots.
-time: 2026-12-14T00:16:29Z
-custom:
-    Bump: patch
-    PR: "1272"
-    Upgrade: compatible
