@@ -126,20 +126,25 @@ and byte totals only. Keep request bodies, addresses, transaction IDs,
 wallet files, and seeds out of logs and reports.
 
 On the `zinder serve` ops listener, take a snapshot before and after each
-stage. Wait for in-flight calls to finish. Sum each method across all
-outcomes on the `lightwalletd` surface of
+stage. Wait for in-flight calls to finish. Compare each series, then sum
+the changes by method across all outcomes on the `lightwalletd` surface of
 [`zinder_wallet_rpc_requests_total`](../reference/metrics.md).
 
 ```bash
+set -o pipefail
 curl -fsS http://127.0.0.1:9108/metrics |
   grep '^zinder_wallet_rpc_requests_total{' |
   grep 'surface="lightwalletd"'
 ```
 
-Outside the wallet run, issue one `GetTransaction` for a public test
-transaction. Confirm that the counter increases by one, then take a new
-baseline. Missing samples, a counter reset, or an unobserved endpoint
-leave the disclosure check incomplete.
+The listener creates each request counter on first completion.
+Before the wallet run, issue a `GetTransaction` for a public test
+transaction to create a sample. Take a snapshot, repeat the call, and
+confirm that the total increased by one. Use the second snapshot as the
+baseline. Count a series absent from that baseline as starting at zero.
+An unused method can remain absent throughout a successful run. A failed
+scrape, a disappearing series, a counter reset, or an unobserved endpoint
+leaves the disclosure check incomplete.
 
 During private recovery and display, require zero calls to
 `GetTransaction`, `GetTaddressTxids`, `GetTaddressTransactions`,
