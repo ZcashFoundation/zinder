@@ -248,7 +248,8 @@ class CheckTransactionsTests(unittest.TestCase):
 
     def test_correct_route_passes_and_leaves_a_clean_node_two_blocks_higher(self):
         sim = Sim()
-        report = self.run_check(sim)
+        report, mined = self.run_check(sim)
+        self.assertEqual(mined, sim.stale[0])
         self.assertEqual((report['start_height'], report['final_height']), (TIP, TIP + 2))
         self.assertEqual(sim.pending, {})
         self.assertEqual(sim.compose_calls, [('stop', 'replica'), ('start', 'replica')])
@@ -270,7 +271,8 @@ class CheckTransactionsTests(unittest.TestCase):
     def test_late_read_of_a_valid_probe_finish_passes(self):
         sim = Sim()
         sim.drain_ns = 10_000 * MS
-        self.assertEqual(self.run_check(sim)['final_height'], TIP + 2)
+        report, _ = self.run_check(sim)
+        self.assertEqual(report['final_height'], TIP + 2)
 
     def test_stream_ending_with_its_snapshot_fails_without_mining(self):
         self.refused_before_mining(Sim('snapshot end'),
@@ -294,12 +296,13 @@ class CheckTransactionsTests(unittest.TestCase):
         self.refused(sim, 'first mempool stream: the probe cannot place the stream end after mining')
         sim = Sim()
         sim.end_ns = sim.dispatch_ns + 1
-        report = self.run_check(sim)
+        report, _ = self.run_check(sim)
         self.assertEqual(report['mempool']['observed']['end_after_mining_min_seconds'], 1e-9)
 
     def test_result_carries_no_transaction_ids_addresses_or_payloads(self):
         sim = Sim()
-        text = json.dumps(self.run_check(sim))
+        report, _ = self.run_check(sim)
+        text = json.dumps(report)
         secrets = [transactions.MINER_ADDRESS] + [u['txid'] for u in sim.utxos]
         for block in sim.blocks.values():
             secrets += [block['hash']] + block['tx'][1:]
@@ -336,7 +339,8 @@ class CheckTransactionsTests(unittest.TestCase):
         self.refused(sim, 'too close to the idle cut')
         sim = Sim()
         sim.end_ns = 2_500 * MS - sim.consume_ns - 200 * MS - sim.mine_ns - 1
-        self.assertEqual(self.run_check(sim)['final_height'], TIP + 2)
+        report, _ = self.run_check(sim)
+        self.assertEqual(report['final_height'], TIP + 2)
 
     def test_cached_stream_without_an_upstream_call_fails_without_mining(self):
         sim = Sim('cached stream')

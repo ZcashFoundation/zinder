@@ -245,9 +245,9 @@ class Route:
 
         fixture.wait(agrees, bool, 45)
 
-    def ingress(self):
+    def ingress(self, *, expected=None):
         logs = self.compose('logs', '--no-log-prefix', '--no-color', 'gateway')
-        return check_relay_headers(logs, len(self.calls))
+        return check_relay_headers(logs, len(self.calls) if expected is None else expected)
 
     def stop_control(self):
         self.call('GetLatestBlock')

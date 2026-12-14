@@ -183,3 +183,28 @@ Zebra. Zebra can resubmit the rejected spend on a new tip and repopulate
 its cache. Only an exact match for the cached rejection allows one more
 empty block and direct check. The report retains codes and lengths and
 omits the transaction and error text.
+
+## Compare pooled and unpooled calls
+
+Add `--load` to the [isolated route](#run-the-isolated-route) command to
+run eight waves after the functional checks. Each wave starts a fresh
+gateway and empty stores. The client sends 32 or 128 requests together,
+with gateway connection pooling off and then on for each workload.
+
+- Each `SendTransaction` carries a freshly sealed copy of the same small
+  transaction mined earlier. Each copy must wait for the replay replica,
+  reach one reader, and return the duplicate code `-27` in under 80 seconds.
+  Late replies count toward the status and latency totals and fail the wave.
+- Each `GetBlockRange` requests 1,000 blocks, starting one block later
+  than the previous request. The gateway can combine overlapping reads.
+  The probe counts messages and enforces the timing and size limits. The
+  earlier functional check compares block contents.
+
+The JSON `load` array reports client concurrency from dispatch through
+completion, latency percentiles, sealed and gRPC bytes, inner statuses,
+and changes in gateway and reader counters. The command keeps results
+from all completed waves and fails if a wave misses its concurrency
+target, loses a response, or fails a check. Compare refusals at each hop
+with the [operator runbook](../../../docs/runbooks/oblivious-http-gateway.md#check-the-listener).
+These small Regtest transactions and overlapping reads cannot establish
+capacity for dense or disjoint ranges.
