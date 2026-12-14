@@ -3681,6 +3681,115 @@ async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()>
     Ok(())
 }
 
+/// A page whose live rows the writer seals and prunes after planning reads
+/// them from the settled segment that now holds them rather than reporting
+/// damage.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> {
+    let env = PostgresTestEnv::setup("sealed_after_planning").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 9, 11, false)?;
+    let ids: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let header = &block.facts.block_header;
+            BlockId::new(header.height, header.block_hash)
+        })
+        .collect();
+    let initial: Vec<_> = blocks.drain(0..3).collect();
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, ids[2], ids[1]).await?;
+    let mut later = blocks.into_iter().zip(ids[2..].iter().copied());
+    // Segments hold heights 1-2 and 3-5, and the live tail still holds 3-6,
+    // so a page through 6 plans to read 3-5 there.
+    for (block, settled) in later.by_ref().take(3) {
+        append_live(&mut writer, &activations, block, settled).await?;
+    }
+    assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let digest: Vec<u8> = client
+        .query_one(
+            &format!(
+                "SELECT shielded_content_sha256 FROM {}.settled_segment_catalog \
+                 WHERE start_height = 1",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    driver.abort();
+    let store = Arc::new(HeldSegmentRead {
+        inner: Arc::clone(&env.blob_store),
+        held: SegmentBlobKey::from_sha256(digest.as_slice().try_into()?),
+        armed: AtomicBool::new(false),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+
+    store.armed.store(true, Ordering::SeqCst);
+    let (page, sealed) = tokio::join!(
+        snap.compact_blocks_in_range_up_to(heights(1, 6), HeightOrder::Ascending, usize::MAX),
+        async {
+            // The page has planned and waits on segment 1-2 while the writer
+            // seals 6-8 and prunes the live rows below it.
+            tokio::time::timeout(Duration::from_secs(5), store.started.notified()).await?;
+            for (block, settled) in later.by_ref() {
+                append_live(&mut writer, &activations, block, settled).await?;
+            }
+            store.release.add_permits(1);
+            eyre::Ok(())
+        }
+    );
+    sealed?;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+            .await?,
+        0,
+        "the writer must prune the live rows the page planned to read"
+    );
+    assert_eq!(
+        page?
+            .iter()
+            .map(|block| block.height().value())
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
+    env.cleanup().await
+}
+
+/// Appends `block` above the writer's tip with `settled` as its settled tip.
+async fn append_live(
+    writer: &mut PostgresCanonicalWriter,
+    activations: &NetworkUpgradeActivations,
+    block: CanonicalBuildBlock,
+    settled: BlockId,
+) -> Result<()> {
+    let created_at = 1_700_000_001_000 + u64::from(block.facts.block_header.height.value());
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block,
+                subtree_roots: Vec::new(),
+                settled_tip: settled,
+                created_at: UnixTimestampMillis::new(created_at),
+            },
+            activations,
+        )
+        .await?;
+    Ok(())
+}
+
 const fn heights(start: u32, end: u32) -> BlockHeightRange {
     BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
 }
@@ -3720,6 +3829,50 @@ impl SegmentBlobStore for SegmentReadRefusal {
                 reason: format!("segment {position} must not be read"),
                 retryable: false,
             });
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
+}
+
+/// Delegates to a real blob store, but holds the first read of `held` after
+/// `armed` is set until the test releases it.
+#[derive(Debug)]
+struct HeldSegmentRead {
+    inner: Arc<dyn SegmentBlobStore>,
+    held: SegmentBlobKey,
+    armed: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for HeldSegmentRead {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        if key == self.held && self.armed.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            let _permit = self.release.acquire().await;
         }
         self.inner.read_range(key, expected_len, offset, len).await
     }

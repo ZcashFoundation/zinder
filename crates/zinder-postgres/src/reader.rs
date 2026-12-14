@@ -857,15 +857,47 @@ impl PostgresCanonicalSnapshot {
             return Ok(Vec::new());
         }
         self.require_retained_compact_blocks(range)?;
-        let (_, (settled_read_end, descriptors, _), _) = self
+        let mut plan = self
             .load_compact_read_plan(CompactReadTarget::SettledRange(range))
             .await?;
+        loop {
+            let (_, (settled_read_end, descriptors, _), _) = plan;
+            let page = self
+                .read_compact_page(range, order, max_bytes, (settled_read_end, &descriptors))
+                .await?;
+            let missing = match page {
+                Ok(blocks) => return Ok(blocks),
+                Err(missing) => missing,
+            };
+            // The writer prunes only live rows an earlier settled segment
+            // holds, so a row sealed after planning lies within the next
+            // plan's settled read, and the page reads it from there.
+            plan = self
+                .load_compact_read_plan(CompactReadTarget::SettledRange(range))
+                .await?;
+            let (_, (settled_read_end, _, _), _) = &plan;
+            if *settled_read_end < missing {
+                return Err(missing_live_compact_block(missing));
+            }
+        }
+    }
+
+    /// Reads one page of `range` from the settled segments the plan names
+    /// through `settled_read_end` and the live tail above it, or returns the
+    /// first live height the page reaches without a row.
+    async fn read_compact_page(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+        (settled_read_end, descriptors): (BlockHeight, &[SettledSegmentDescriptor]),
+    ) -> Result<Result<Vec<CompactBlock>, BlockHeight>, PostgresStoreError> {
         let live_range = settled_read_end
             .next()
             .map(|first_live| BlockHeightRange::inclusive(range.start.max(first_live), range.end))
             .filter(|live| live.start <= live.end);
         let settled = (
-            descriptors.as_slice(),
+            descriptors,
             BlockHeightRange::inclusive(range.start, range.end.min(settled_read_end)),
         );
         // The live tail lies above every settled height, so a descending page
@@ -873,31 +905,34 @@ impl PostgresCanonicalSnapshot {
         let mut page = BoundedCompactPage::new(max_bytes);
         if order == HeightOrder::Descending
             && let Some(live) = live_range
+            && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
         {
-            self.admit_live_compact_rows(&mut page, live, order).await?;
+            return Ok(Err(missing));
         }
         admit_settled_compact_sections(&self.shared, &mut page, settled, order).await?;
         if order == HeightOrder::Ascending
             && let Some(live) = live_range
+            && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
         {
-            self.admit_live_compact_rows(&mut page, live, order).await?;
+            return Ok(Err(missing));
         }
-        Ok(page.into_ascending(order))
+        Ok(Ok(page.into_ascending(order)))
     }
 
-    /// Reads the live-tail rows of `live` that fit `page`, in `order`.
+    /// Reads the live-tail rows of `live` that fit `page`, in `order`, and
+    /// closes the page at the first row that does not fit.
     ///
     /// The budget applies in SQL to the stored encoded rows, so the read
-    /// transfers only the rows the page keeps. A live row absent below the
-    /// pinned tip fails the read as store damage.
+    /// transfers only the rows the page keeps and the height of the row after
+    /// them. Returns the first height the page reaches without a row.
     async fn admit_live_compact_rows(
         &self,
         page: &mut BoundedCompactPage,
         live: BlockHeightRange,
         order: HeightOrder,
-    ) -> Result<(), PostgresStoreError> {
+    ) -> Result<Option<BlockHeight>, PostgresStoreError> {
         if page.is_closed() {
-            return Ok(());
+            return Ok(None);
         }
         let direction = match order {
             HeightOrder::Ascending => "ASC",
@@ -905,18 +940,25 @@ impl PostgresCanonicalSnapshot {
         };
         let schema = self.schema();
         let sql = format!(
-            "SELECT height, compact_block_bytes,
-                    (SELECT COUNT(*) FROM {schema}.live_tail_block
-                     WHERE height BETWEEN $3 AND $4 AND height <= $1) AS live_rows
+            "SELECT height, CASE WHEN kept THEN compact_block_bytes END AS compact_block_bytes
              FROM (
-                 SELECT height, compact_block_bytes,
-                        ROW_NUMBER() OVER live_page AS position,
-                        SUM(octet_length(compact_block_bytes)) OVER live_page AS bytes_through
-                 FROM {schema}.live_tail_block
-                 WHERE height BETWEEN $3 AND $4 AND height <= $1
-                 WINDOW live_page AS (ORDER BY height {direction})
+                 SELECT height, compact_block_bytes, position, kept,
+                        COUNT(*) FILTER (WHERE kept) OVER () AS kept_rows
+                 FROM (
+                     SELECT height, compact_block_bytes, position,
+                            (position = 1 AND $5) OR bytes_through <= $6 AS kept
+                     FROM (
+                         SELECT height, compact_block_bytes,
+                                ROW_NUMBER() OVER live_page AS position,
+                                SUM(octet_length(compact_block_bytes)) OVER live_page
+                                    AS bytes_through
+                         FROM {schema}.live_tail_block
+                         WHERE height BETWEEN $3 AND $4 AND height <= $1
+                         WINDOW live_page AS (ORDER BY height {direction})
+                     ) sized
+                 ) admitted
              ) live
-             WHERE (position = 1 AND $5) OR bytes_through <= $6
+             WHERE position <= kept_rows + 1
              ORDER BY height {direction}"
         );
         let start = i64::from(live.start.value());
@@ -940,29 +982,28 @@ impl PostgresCanonicalSnapshot {
             HeightOrder::Ascending => Some(live.start),
             HeightOrder::Descending => Some(live.end),
         };
-        let expected_rows = i64::from(live.end.value() - live.start.value()) + 1;
         for row in &rows {
             let Some(height) = row.get::<_, Option<i64>>("height") else {
                 continue;
             };
             let height = BlockHeight::new(i64_to_u32(height, family, "height")?);
-            if Some(height) != expected || row.get::<_, i64>("live_rows") != expected_rows {
-                return Err(missing_live_compact_block(expected.unwrap_or(height)));
+            if Some(height) != expected {
+                return Ok(Some(expected.unwrap_or(height)));
+            }
+            let Some(encoded) = row.get::<_, Option<&[u8]>>("compact_block_bytes") else {
+                // The next block exists but does not fit.
+                page.full = true;
+                return Ok(None);
+            };
+            if !page.admit_encoded(encoded)? {
+                return Ok(None);
             }
             expected = match order {
                 HeightOrder::Ascending => height.next(),
                 HeightOrder::Descending => height.value().checked_sub(1).map(BlockHeight::new),
             };
-            if !page.admit_encoded(row.get("compact_block_bytes"))? {
-                return Ok(());
-            }
         }
-        match expected {
-            Some(height) if allow_oversized_first && rows_are_empty(&rows) => {
-                Err(missing_live_compact_block(height))
-            }
-            _ => Ok(()),
-        }
+        Ok(expected.filter(|height| live.start <= *height && *height <= live.end))
     }
 
     /// Fails with [`PostgresStoreError::ArtifactUnavailable`] naming the
@@ -3933,12 +3974,6 @@ fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
             height.value()
         ),
     )
-}
-
-/// Whether a pinned read returned no row of its statement.
-fn rows_are_empty(rows: &[Row]) -> bool {
-    rows.iter()
-        .all(|row| row.get::<_, Option<i64>>("height").is_none())
 }
 
 /// Clips `[start, settled_end]` to each settled segment, in the order a page
