@@ -15,13 +15,11 @@ use anyhow::{Context, Result, ensure};
 use prost::Message;
 use std::{path::Path, sync::Arc};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata,
-    CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, TransactionId,
+    BlockHash, BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
+    CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
+    CompactTransparentInput, CompactTransparentOutput, TransactionId,
 };
-use zinder_proto::compat::lightwalletd::{
-    CompactBlock, CompactOrchardAction, CompactTx, RawTransaction,
-};
+use zinder_proto::compat::lightwalletd::{self, CompactOrchardAction, CompactTx, RawTransaction};
 use zinder_source::decode::decode_transaction;
 
 fn fixed<const N: usize>(v: Vec<u8>) -> Result<[u8; N]> {
@@ -95,9 +93,9 @@ fn transaction(tx: CompactTx) -> Result<CompactTransaction> {
     })
 }
 
-pub(super) fn block(b: CompactBlock) -> Result<CompactBlockArtifact> {
+pub(super) fn block(b: lightwalletd::CompactBlock) -> Result<CompactBlock> {
     let sizes = b.chain_metadata.context("missing compact tree sizes")?;
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(
             BlockHeight::new(b.height.try_into()?),
             BlockHash::from_bytes(fixed(b.hash)?),
@@ -137,7 +135,8 @@ pub(crate) fn replay(path: &Path) -> Result<Arc<Publication>> {
     let wire = std::fs::read(path.join("blocks.pb"))?;
     let mut blocks = wire.as_slice();
     while !blocks.is_empty() {
-        chain.append(block(CompactBlock::decode_length_delimited(&mut blocks)?)?)?;
+        let compact = lightwalletd::CompactBlock::decode_length_delimited(&mut blocks)?;
+        chain.append(block(compact)?)?;
     }
     ensure!(
         chain.tip() == TESTNET_END && chain.hash(TESTNET_END) == TESTNET_HASH,
