@@ -2,7 +2,9 @@
 """Exercise live Testnet publication rotation without network or Docker."""
 import json
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -154,6 +156,70 @@ class VerifyTests(unittest.TestCase):
             runner.request.side_effect = failed("")
             with self.assertRaisesRegex(RuntimeError, "a: missing wallet attempt report"):
                 follow.audit("a", *follow.LiveTestnet.attempt(runner, "a", {"height": 100, "hash": "100"}))
+
+
+class StopTests(unittest.TestCase):
+    def test_an_earlier_exit_cannot_count_as_the_requested_stop(self):
+        for sig, status in ((signal.SIGTERM, 0), (signal.SIGKILL, 7), (signal.SIGKILL, -signal.SIGKILL)):
+            script = "import time; time.sleep(10)" if status < 0 else f"raise SystemExit({status})"
+            with self.subTest(status=status), subprocess.Popen([sys.executable, "-c", script]) as process:
+                if status < 0:
+                    process.kill()
+                self.assertEqual(process.wait(timeout=5), status)
+                runner = SimpleNamespace(process=process)
+                with self.assertRaises(RuntimeError):
+                    follow.LiveTestnet.stop(runner, sig)
+                follow.LiveTestnet.stop(runner)
+
+    def test_stop_checks_the_signal_and_the_final_status(self):
+        for sig, status, accepted in ((signal.SIGTERM, 0, True), (signal.SIGKILL, -signal.SIGKILL, True),
+                                      (signal.SIGTERM, -signal.SIGTERM, False), (signal.SIGKILL, 0, False)):
+            with self.subTest(sig=sig, status=status):
+                process = Mock(returncode=None)
+                process.poll.return_value = None
+                process.wait.return_value = status
+                runner = SimpleNamespace(process=process)
+                if accepted:
+                    follow.LiveTestnet.stop(runner, sig)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        follow.LiveTestnet.stop(runner, sig)
+                process.send_signal.assert_called_once_with(sig)
+                self.assertIsNone(runner.process)
+
+    def test_send_signal_can_discover_an_earlier_kill_after_poll(self):
+        process = Mock(returncode=None)
+        process.poll.return_value = None
+        process.send_signal.side_effect = lambda _: setattr(process, "returncode", -signal.SIGKILL)
+        process.wait.return_value = -signal.SIGKILL
+        with self.assertRaises(RuntimeError):
+            follow.LiveTestnet.stop(SimpleNamespace(process=process), signal.SIGKILL)
+
+    def test_timeout_kills_and_reaps_the_publisher(self):
+        process = Mock(returncode=None)
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired("publisher", 30), -signal.SIGKILL]
+        runner = SimpleNamespace(process=process)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            follow.LiveTestnet.stop(runner)
+        process.kill.assert_called_once()
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertIsNone(runner.process)
+
+    def test_final_stop_fails_a_successful_run_but_preserves_an_earlier_failure(self):
+        for failure in (None, RuntimeError("wallet probe failed"), KeyboardInterrupt()):
+            stopped = RuntimeError("unexpected publisher exit")
+            runner = Mock(owner="fixture", exercise=Mock(side_effect=failure), stop=Mock(side_effect=stopped))
+            with (
+                self.subTest(failure=failure),
+                patch.object(follow, "LiveTestnet", return_value=runner),
+                patch.object(follow, "run", side_effect=["container", ""]) as docker,
+            ):
+                with self.assertRaises(type(failure or stopped)) as raised:
+                    follow.follow(None, None, 0)
+                self.assertIs(raised.exception, failure or stopped)
+                runner.stop.assert_called()
+                docker.assert_called_with("docker", "rm", "-f", "container")
 
 
 class CheckpointTests(unittest.TestCase):

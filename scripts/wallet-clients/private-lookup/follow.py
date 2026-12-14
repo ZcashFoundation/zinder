@@ -1,5 +1,6 @@
 """Verify live Testnet publications with a network-isolated wallet."""
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -102,16 +103,23 @@ class LiveTestnet:
         return first
 
     def stop(self, sig=signal.SIGTERM):
-        if self.process is not None and self.process.poll() is None:
-            self.process.send_signal(sig)
-            try:
-                code = self.process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-                raise
-            require(code == (-sig if sig == signal.SIGKILL else 0), 'unexpected publisher exit')
+        process = self.process
+        if process is None:
+            return
+        if process.poll() is None:
+            process.send_signal(sig)
+        # send_signal polls again and skips the signal if it reaps the child.
+        signalled = process.returncode is None
+        try:
+            code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            self.process = None
+            raise
         self.process = None
+        require(signalled, f'Testnet publisher exited with status {code} before it was stopped')
+        require(code == (-sig if sig == signal.SIGKILL else 0), 'unexpected publisher exit')
 
     def request(self, action, data, *mounts):
         return json.loads(run('docker', 'run', '--pull=missing', '--rm', '-i', '--label', self.owner,
@@ -253,11 +261,15 @@ class LiveTestnet:
 def follow(binaries, directory: Path, updates):
     runner = LiveTestnet(binaries, directory)
     try:
-        return runner.exercise(updates)
-    finally:
-        try:
+        report = runner.exercise(updates)
+        runner.stop()
+        return report
+    except BaseException:
+        # Reap the publisher without letting its exit status replace the original failure.
+        with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
             runner.stop()
-        finally:
-            ids = run('docker', 'ps', '-aq', '--filter', 'label=' + runner.owner)
-            if ids:
-                run('docker', 'rm', '-f', *ids.splitlines())
+        raise
+    finally:
+        ids = run('docker', 'ps', '-aq', '--filter', 'label=' + runner.owner)
+        if ids:
+            run('docker', 'rm', '-f', *ids.splitlines())
