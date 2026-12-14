@@ -53,7 +53,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
-use zinder_core::Network;
+use zinder_core::{BlockHeight, Network};
 use zinder_proto::{
     v1::{
         ingest::{CanonicalWriterFence, CanonicalWriterStatusResponse},
@@ -582,7 +582,11 @@ where
                     if unreachable.is_some() {
                         self.nodes.prefer_after_unreachable(position);
                     }
-                    return Some(observation.map_err(|error| NodeFailure::from(&error)));
+                    return Some(
+                        observation
+                            .map(|(_, health)| health)
+                            .map_err(|error| NodeFailure::from(&error)),
+                    );
                 }
             }
         }
@@ -690,6 +694,21 @@ impl crate::LightWalletNodeQuery {
         interval: Duration,
         cancel: CancellationToken,
     ) -> JoinHandle<()> {
+        self.spawn_node_readiness_probe_with_tip(readiness, interval, cancel, |_| {})
+    }
+
+    /// Reports the tip and health from each verified probe to a tip-dependent caller.
+    ///
+    /// The callback receives `None` if the probe fails. An inconclusive probe
+    /// caused by a changing served view updates neither the caller nor readiness.
+    #[must_use]
+    pub fn spawn_node_readiness_probe_with_tip(
+        self,
+        readiness: WalletServingReadiness,
+        interval: Duration,
+        cancel: CancellationToken,
+        mut observe_tip: impl FnMut(Option<(BlockHeight, &UpstreamHealthSnapshot)>) + Send + 'static,
+    ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut outage = None;
             let mut observed = false;
@@ -714,7 +733,17 @@ impl crate::LightWalletNodeQuery {
                     if let Some(observation) = node_observation(observation) {
                         observed = true;
                         verified = observation.is_ok();
-                        publish_wallet_node_observation(&readiness, observation, &mut outage);
+                        observe_tip(
+                            observation
+                                .as_ref()
+                                .ok()
+                                .map(|(height, health)| (*height, health)),
+                        );
+                        publish_wallet_node_observation(
+                            &readiness,
+                            observation.map(|(_, health)| health),
+                            &mut outage,
+                        );
                     }
                     // Readiness waits for the first observation, so retry an
                     // inconclusive one sooner than the poll interval.
@@ -737,9 +766,9 @@ impl crate::LightWalletNodeQuery {
     }
 }
 
-fn node_observation(
-    observation: Result<UpstreamHealthSnapshot, crate::light_wallet::CurrentVerificationError>,
-) -> Option<Result<UpstreamHealthSnapshot, NodeFailure>> {
+fn node_observation<T>(
+    observation: Result<T, crate::light_wallet::CurrentVerificationError>,
+) -> Option<Result<T, NodeFailure>> {
     match observation {
         Ok(snapshot) => Some(Ok(snapshot)),
         Err(crate::light_wallet::CurrentVerificationError::Node(error)) => {
@@ -751,9 +780,9 @@ fn node_observation(
 
 async fn probe_wallet_node_readiness(
     source: &impl NodeSource,
-) -> Result<UpstreamHealthSnapshot, SourceError> {
-    source.probe_tip_id().await?;
-    source.poll_upstream_health().await
+) -> Result<(BlockHeight, UpstreamHealthSnapshot), SourceError> {
+    let height = source.probe_tip_id().await?.height;
+    Ok((height, source.poll_upstream_health().await?))
 }
 
 #[derive(Clone, Debug)]
