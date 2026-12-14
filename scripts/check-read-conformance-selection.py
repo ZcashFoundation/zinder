@@ -43,8 +43,12 @@ SCOPED_FAMILIES = {
     # These read a wallet projection, which only RocksDB builds.
     "wallet_cases": {"rocksdb"},
     "stateless_serving_cases": {"rocksdb"},
-    # The in-memory reference never seals segments.
+    # The in-memory reference never seals segments, keeps one store lineage,
+    # records no spent outputs, and has no writer attestation to follow.
     "sealed_segment_cases": {"postgres", "rocksdb"},
+    "store_lineage_cases": {"postgres", "rocksdb"},
+    "spent_output_cases": {"postgres", "rocksdb"},
+    "follow_blocks_cases": {"postgres", "rocksdb"},
     # Only a PostgreSQL query reads the mempool from the writer's tables.
     "chain_index_mempool": {"postgres"},
 }

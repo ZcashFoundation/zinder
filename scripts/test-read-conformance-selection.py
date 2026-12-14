@@ -17,9 +17,15 @@ SHARED = {
     "chain_index_cases": ["serves_a_pin"],
     "coverage_cases": ["reports_coverage"],
 }
-SCOPED = [
-    "rocksdb::sealed_segment_cases::seals_a_segment",
-    "postgres::sealed_segment_cases::seals_a_segment",
+# Families only the persistent engines register, with one case each.
+PERSISTENT = {
+    "sealed_segment_cases": "seals_a_segment",
+    "store_lineage_cases": "refuses_a_replaced_store_cursor",
+    "spent_output_cases": "reads_spent_outputs",
+    "follow_blocks_cases": "rewinds_to_the_common_ancestor",
+}
+SCOPED = [f"{engine}::{family}::{case}" for family, case in PERSISTENT.items()
+          for engine in ("rocksdb", "postgres")] + [
     "rocksdb::wallet_cases::pages_outputs",
     "rocksdb::stateless_serving_cases::continues_a_cursor",
     "postgres::chain_index_mempool::serves_the_writer_mempool",
@@ -138,6 +144,28 @@ class SelectionCheck(unittest.TestCase):
         self.assert_faults(inventory - {removed},
                            dict(lanes, **{"ci-postgres": lanes["ci-postgres"] - {removed}}),
                            f"No test for {removed}")
+
+    def test_persistent_engine_families_stay_paired_and_off_the_in_memory_reader(self):
+        inventory, lanes = suite()
+        for family, case in PERSISTENT.items():
+            rocksdb, postgres, in_memory = (f"{engine}::{family}::{case}"
+                                            for engine in ("rocksdb", "postgres", "in_memory"))
+            with self.subTest(family=family, dropped="rocksdb"):
+                self.assert_faults(inventory - {rocksdb},
+                                   dict(lanes, ci=lanes["ci"] - {rocksdb}),
+                                   f"No test for {rocksdb}")
+            with self.subTest(family=family, dropped="postgres"):
+                self.assert_faults(inventory - {postgres},
+                                   dict(lanes, **{"ci-postgres": lanes["ci-postgres"] - {postgres}}),
+                                   f"No test for {postgres}")
+            with self.subTest(family=family, leaked="in_memory"):
+                self.assert_faults(inventory | {in_memory},
+                                   dict(lanes, ci=lanes["ci"] | {in_memory}),
+                                   f"in_memory registers {family}, which runs only on postgres, rocksdb")
+            with self.subTest(family=family, emptied=True):
+                kept = inventory - {rocksdb, postgres}
+                self.assert_faults(kept, {lane: selected & kept for lane, selected in lanes.items()},
+                                   f"No engine registers a {family} case")
 
     def test_a_test_outside_any_engine_fails(self):
         inventory, lanes = suite()

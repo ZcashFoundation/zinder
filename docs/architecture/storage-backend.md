@@ -744,8 +744,8 @@ exactly once, and refuse pruned cursors and cursors from a replaced store. It is
 written only against the interfaces and a harness that stores a chain the
 testkit describes. An engine runs it by implementing the harness and
 registering the shared canonical, chain event, coverage, and `ChainIndex`
-cases with one macro. Both persistent engines also run the segment sealing
-cases. Only an engine with a wallet projection registers the wallet cases. The
+cases with one macro. Both persistent engines also run the segment sealing,
+store lineage, spent-output, and `FollowBlocks` cases. Only an engine with a wallet projection registers the wallet cases. The
 `ChainIndex` cases serve the engine's canonical reader through the
 `ChainIndex` gRPC service, as a deployment without a wallet projection does,
 and require the same wire answers from every engine. The `FollowBlocks` cases
@@ -767,12 +767,12 @@ cases require that outcome for every read:
 The `RocksDB` harness runs every case in the default test tiers. A canonical
 reader that holds its chain in memory runs the shared cases, which shows the
 canonical interface can be implemented without `RocksDB`. The PostgreSQL
-reader runs the shared, store lineage, spent-output, and `FollowBlocks` cases
-in the [PostgreSQL gate](../runbooks/testing.md#postgresql-gate). The
+reader runs its cases in the
+[PostgreSQL gate](../runbooks/testing.md#postgresql-gate). The
 [nextest selector check](../runbooks/testing.md#default-validation-gate) fails
-when an engine lacks a shared case, when `RocksDB` and PostgreSQL register
-different store lineage, spent-output, or `FollowBlocks` cases, or when an
-engine's CI job does not select one of its cases.
+when an engine lacks a shared case, when the persistent engines register
+different cases in a family only they run, or when an engine's CI job does not
+select one of its cases.
 
 ## Resource bounds
 

@@ -91,7 +91,8 @@ arguments belong to a command. It fails when an
 engine lacks a shared case another engine runs, when the canonical, chain
 event, coverage, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
 case, or when the PostgreSQL step does not test PostgreSQL 18. Both persistent
-engines must run the same segment sealing cases. The wallet and
+engines must run the same segment sealing, store lineage, spent-output, and
+`FollowBlocks` cases, which the in-memory reader does not register. The wallet and
 stateless serving families require a wallet projection and run on
 `RocksDB`. Driver-specific tests, such as the PostgreSQL mempool checks,
 live under their engine's directory. The inventory requires every such
@@ -135,7 +136,7 @@ network. The `proto breaking` job runs all three before comparing contracts.
 
 The direct PostgreSQL gate covers the benchmark, canonical store,
 lightwalletd compatibility, ingest lifecycle, explorer startup, and the
-canonical, chain event, `ChainIndex`, and `FollowBlocks` cases of the
+shared, segment sealing, store lineage, spent-output, and `FollowBlocks` cases of the
 [read conformance suite](../architecture/storage-backend.md#read-interfaces)
 against the PostgreSQL reader. Use a disposable database.
 Each test removes what an earlier run left behind, so repeated runs can share
