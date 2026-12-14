@@ -698,16 +698,16 @@ A timed-out `SendTransaction` may already have reached the node. Check transacti
 | `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
 | `GetTreeState` | Up to 3 s for tip catch-up. RocksDB allows up to 2 s for replay admission by default. PostgreSQL allows up to 2 s for preparation admission, then reads storage and allows a fresh 2 s for hashing admission. `compat.tree_state_replay_wait_ms` controls each admission wait. All stages share the 9 s unary limit or the earlier deadline derived from `grpc-timeout`. If that deadline expires first, the listener returns `UNAVAILABLE` with `lightwalletd unary response budget expired` | Same unary budgets |
 | `GetTransaction` | Up to 8 s for forwarded-read admission of a mined body the store omits, up to 8 s for the mempool lookup (including up to 5 s for PostgreSQL tip certification), and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
-| `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
-| `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
+| `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | The OHTTP gateway allows 80 s total. Other clients use their usual unary budgets. |
+| `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | The OHTTP gateway allows 80 s for `SendTransaction` and 10 s for `GetStandardFee`. Other clients use their usual unary budgets. |
 | `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |
 | `GetBlockRange`, `GetBlockRangeNullifiers` | Up to 3 s for tip catch-up plus 10 s for range admission before headers. No fixed server message-gap or total limit | 15 s Zingo message gap, 20 s gateway idle, 30 s Slipstream idle, 90 s legacy ZODL Android and 120 s Zingo finite stream deadlines |
-| `GetTaddressTxids`, `GetTaddressTransactions` | Forwarded history has a 60 s total deadline including slot waits. Wallet serving reads local history with no fixed total limit | Same streaming budgets |
-| `GetAddressUtxosStream` | Up to 8 s to wait for forwarded-read slots, shared with tip catch-up. No fixed server total limit | Same streaming budgets |
-| `GetTaddressBalanceStream` | 20 s to receive each request message. After upload, up to 8 s for forwarded-read admission, shared with tip catch-up. No fixed server total limit | Client-streaming deadline when supplied |
-| `GetMempoolTx` | Up to 15 s per ingest-control snapshot page. No fixed server total limit | Same streaming budgets |
-| `GetMempoolStream` | Up to 15 s per ingest-control snapshot page or to establish the event subscription. The stream can then stay open until a tip change | Streaming idle budgets where applied by the client |
-| `GetSubtreeRoots` | Local paged reads with no fixed server message-gap or total limit | Same streaming budgets |
+| `GetTaddressTxids`, `GetTaddressTransactions` | Forwarded history has a 60 s total deadline including slot waits. Wallet serving reads local history with no fixed total limit | The gateway allows 80 s total and applies its 20 s idle limit after the first complete message. |
+| `GetAddressUtxosStream` | Up to 8 s to wait for forwarded-read slots, shared with tip catch-up. No fixed server total limit | The gateway allows 80 s total and applies its 20 s idle limit after the first complete message. |
+| `GetTaddressBalanceStream` | 20 s to receive each request message. After upload, up to 8 s for forwarded-read admission, shared with tip catch-up. No fixed server total limit | Client-streaming deadline when supplied. The gateway allows 80 s total. |
+| `GetMempoolTx` | Up to 15 s per ingest-control snapshot page. No fixed server total limit | Same streaming budgets as `GetBlockRange` |
+| `GetMempoolStream` | Up to 15 s per ingest-control snapshot page or to establish the event subscription. The stream can then stay open until a tip change | The gateway can end a poll after 25 s without a first message or 3 s of silence after data. |
+| `GetSubtreeRoots` | Local paged reads with no fixed server message-gap or total limit | Same streaming budgets as `GetBlockRange` |
 
 The streaming limits in the table bound specific waits. Whether a response meets a client idle or total deadline also depends on storage, upstream latency, and flow control.
 
@@ -722,7 +722,7 @@ ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-
 | Every unary call answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. |
 | A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
 | The gateway admitted as one aggregator peer | Met when `compat.range_admission.trusted_aggregator_cidrs` names the gateway. Its block ranges then count only against process-wide limits ([Wallet block-range admission](configuration.md#wallet-block-range-admission)) |
-| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. The gateway picks a reader for each call, so behind several readers `GetLatestBlock` can differ by a block between requests. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
+| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. Each gateway process serves `GetLatestBlock` from its chain follower while the tip is fresh. Without a fresh tip, it asks a reader and can expose differences between readers' tips. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
 
 The deployed gateway treats blocks 100 or more below its tip as final and caches them, while Zinder can replace blocks up to its 1,000-block reorg window ([GetBlockRange](#getblockrange-and-getblockrangenullifiers)). The deployed OHTTP clients support Mainnet and Testnet only.
 

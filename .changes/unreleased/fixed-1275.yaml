@@ -1,0 +1,7 @@
+kind: fixed
+body: The OHTTP deployment guide now distinguishes Zinder’s response deadlines and size target from the gateway and client limits. It explains when the gateway answers from its own chain tip and how to require a replay replica to acknowledge writes before forwarding them.
+time: 2026-12-14T00:27:11.204486274Z
+custom:
+    Bump: patch
+    PR: "1275"
+    Upgrade: compatible
