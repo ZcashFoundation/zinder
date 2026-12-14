@@ -366,7 +366,8 @@ fn assert_view_fees(
         .filter(|case| !case.is_coinbase && case.expected_fee_zat.is_none())
         .count();
     eyre::ensure!(
-        block_total.paid_fee_zat == expected_fees.iter().sum::<u64>()
+        block_total.paid_fee_zat
+            == (expected_unavailable == 0).then(|| expected_fees.iter().sum::<u64>())
             && block_total.unavailable_transaction_count == u64::try_from(expected_unavailable)?,
         "paid-fee distribution block total {block_total:?}"
     );

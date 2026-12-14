@@ -1820,7 +1820,9 @@ mod tests {
         CanonicalStoreRequirements, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
         RocksDbOpenResources, SharedBlockCache,
         canonical_store::{
-            live_replacement_tests::{published_store, replacement_block},
+            live_replacement_tests::{
+                published_store, published_store_with_retention, replacement_block,
+            },
             stored_set_tests::STORED_SET_COMPOSITIONS,
         },
     };
@@ -2268,42 +2270,43 @@ mod tests {
     fn another_schema_version_is_refused_without_rewriting_control()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
+        let activations =
+            crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
         for retention in STORED_SET_COMPOSITIONS {
-            let path = temporary
-                .path()
-                .join(format!("wrong-schema-version-{retention}"));
-            let store = RocksDbCanonicalBuilder::create_fresh(
-                &path,
-                complete_build_plan_with_retention(retention)?,
-                RocksDbResourceBudget::for_local_tests(),
-            )?;
-            drop(store);
+            for version in [5_u16, 7] {
+                let path = temporary
+                    .path()
+                    .join(format!("schema-{version}-{retention}"));
+                let store = published_store_with_retention(
+                    &path,
+                    2,
+                    BlockHeight::new(4),
+                    BlockHeight::new(2),
+                    retention,
+                )?;
+                let db = &store.bounded_open.db;
+                let mut control = db.get(STORE_CONTROL_KEY)?.ok_or("control should exist")?;
+                let offset = CANONICAL_STORE_IDENTITY.len();
+                control[offset..offset + 2].copy_from_slice(&version.to_le_bytes());
+                db.put(STORE_CONTROL_KEY, &control)?;
+                drop(store);
 
-            let column_families = DB::list_cf(&Options::default(), &path)?;
-            let db = DB::open_cf(&Options::default(), &path, &column_families)?;
-            let mut control = db.get(STORE_CONTROL_KEY)?.ok_or("control should exist")?;
-            let schema_version_start = CANONICAL_STORE_IDENTITY.len();
-            control[schema_version_start..schema_version_start + 2]
-                .copy_from_slice(&7_u16.to_le_bytes());
-            db.put(STORE_CONTROL_KEY, &control)?;
-            drop(db);
-
-            let error = RocksDbCanonicalStore::open_ready(
-                &path,
-                &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-                retention,
-                CanonicalReorgPolicy::new(100)?,
-                RocksDbResourceBudget::for_local_tests(),
-            )
-            .err()
-            .ok_or("another schema version should be rejected")?;
-            assert!(
-                error
-                    .to_string()
-                    .contains("schema version 7 does not equal required version 5"),
-                "{retention}: {error}"
-            );
-            assert_eq!(read_control(&path)?, control, "{retention}");
+                let error = RocksDbCanonicalStore::open_ready(
+                    &path,
+                    &activations,
+                    retention,
+                    CanonicalReorgPolicy::new(2)?,
+                    RocksDbResourceBudget::for_local_tests(),
+                )
+                .err()
+                .ok_or("another schema version should be rejected")?;
+                assert!(
+                    matches!(&error, CanonicalStoreError::AdmissionRefused { reason, .. }
+                        if reason == &format!("store schema version {version} does not equal required version {CANONICAL_STORE_SCHEMA_VERSION}")),
+                    "{retention}: {error}"
+                );
+                assert_eq!(read_control(&path)?, control, "{retention}");
+            }
         }
         Ok(())
     }
@@ -2408,7 +2411,7 @@ mod tests {
     #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 5);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 6);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

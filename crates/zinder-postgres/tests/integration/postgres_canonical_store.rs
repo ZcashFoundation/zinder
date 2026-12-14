@@ -4750,39 +4750,41 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    assert_eq!(
-        env.count_query(
-            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 5 RETURNING id)
-             SELECT COUNT(*) FROM older",
-        )
-        .await?,
-        1,
-    );
-    env.execute_sql("ALTER TABLE {schema}.canonical_writer_fence DROP COLUMN instance_id")
+    for version in [6, 5] {
+        env.execute_sql(&format!(
+            "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
+        ))
         .await?;
-    assert!(matches!(
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
-    ));
-    assert!(matches!(
-        PostgresCanonicalWriter::open_ready(
-            env.writer_config("version-check", 2, Duration::from_secs(30)),
-            network,
-            RawBlobRetention::None,
-            CanonicalReorgPolicy::new(1)?,
-            &activations,
-        )
-        .await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
-    ));
-    assert_eq!(
-        env.count_query(
-            "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
-             WHERE owner_id = 'catalog-rebuild' AND lease_term = 1",
-        )
-        .await?,
-        1,
-    );
+        if version == 5 {
+            env.execute_sql("ALTER TABLE {schema}.canonical_writer_fence DROP COLUMN instance_id")
+                .await?;
+        }
+        let mismatch = format!("unsupported schema_version {version}");
+        assert!(matches!(
+            PostgresCanonicalReader::open(env.reader_config(network, false)).await,
+            Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason == format!("{mismatch} != {}", zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)
+        ));
+        assert!(matches!(
+            PostgresCanonicalWriter::open_ready(
+                env.writer_config("version-check", 2, Duration::from_secs(30)),
+                network,
+                RawBlobRetention::None,
+                CanonicalReorgPolicy::new(1)?,
+                &activations,
+            )
+            .await,
+            Err(PostgresStoreError::AdmissionRefused { reason }) if reason == mismatch
+        ));
+        assert_eq!(
+            env.count_query(
+                "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
+                 WHERE owner_id = 'catalog-rebuild' AND lease_term = 1",
+            )
+            .await?,
+            1,
+        );
+    }
     env.cleanup().await
 }
 

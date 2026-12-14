@@ -125,6 +125,12 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
+- 2026-12-14. Under decision 9, RocksDB canonical schema 6 and PostgreSQL
+  canonical schema 7 require [fee facts](../architecture/storage-backend.md#canonical-fee-facts)
+  in live and settled records. Replay format 4 carries those facts and block
+  facts digest version 4 authenticates them. Both engines refuse earlier stores at open.
+  Operators rebuild canonical stores and dependent projections.
+
 - 2026-12-14. Decision 6 adds the nullable, rollback-safe mempool columns `mempool_writer_state.snapshot_certified_at`, `mempool_writer_state.snapshot_certified_term`, and `mempool_tx.snapshot_wire_bytes`.
 
 - 2026-12-13. Decision 6 adds the writer-published chain freshness of [ADR-0027](0027-plugin-architecture.md) decision 8, counted only under the current lease term, and its least-privilege grants.

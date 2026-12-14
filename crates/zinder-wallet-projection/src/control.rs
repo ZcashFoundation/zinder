@@ -856,9 +856,9 @@ mod tests {
                 "0005",
                 "0004",
                 "00000003",
-                "0005",
-                "00000003",
-                "0003",
+                "0006",
+                "00000004",
+                "0004",
                 "0001",
                 "00000064",
                 "0102030405060708",
@@ -868,6 +868,24 @@ mod tests {
             )
         );
         assert_eq!(WalletStoreControlRecord::decode(&encoded), Ok(control));
+    }
+
+    #[test]
+    fn ready_control_refuses_the_previous_canonical_schema()
+    -> Result<(), WalletProjectionContractError> {
+        let control = sample_control(WalletProjectionBuildState::Ready(ready_evidence()));
+        let mut encoded = control.encode()?;
+        let offset = WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4;
+        encoded[offset..offset + 2].copy_from_slice(&5_u16.to_be_bytes());
+        assert_eq!(
+            WalletStoreControlRecord::decode(&encoded),
+            Err(WalletProjectionContractError::CanonicalContractMismatch {
+                contract: "store schema",
+                recorded: 5,
+                canonical: u64::from(REQUIRED_CANONICAL_STORE_SCHEMA_VERSION),
+            })
+        );
+        Ok(())
     }
 
     #[test]
@@ -1010,9 +1028,8 @@ mod tests {
             );
         }
 
-        // Earlier releases recorded replay format 1 or 2 and facts digest 1 or 2.
         let replay_offset = encoding_offset + 2 + 4 + 2;
-        for recorded in [1_u32, 2_u32] {
+        for recorded in 1..REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION {
             let mut earlier_replay = encoded.clone();
             earlier_replay[replay_offset..replay_offset + 4]
                 .copy_from_slice(&recorded.to_be_bytes());
@@ -1021,12 +1038,12 @@ mod tests {
                 Err(WalletProjectionContractError::CanonicalContractMismatch {
                     contract: "replay format",
                     recorded: u64::from(recorded),
-                    canonical: 3,
+                    canonical: 4,
                 })
             );
         }
         let facts_digest_offset = replay_offset + 4;
-        for recorded in [1_u16, 2_u16] {
+        for recorded in 1..REQUIRED_CANONICAL_FACTS_DIGEST_VERSION {
             let mut earlier_facts_digest = encoded.clone();
             earlier_facts_digest[facts_digest_offset..facts_digest_offset + 2]
                 .copy_from_slice(&recorded.to_be_bytes());
@@ -1035,7 +1052,7 @@ mod tests {
                 Err(WalletProjectionContractError::CanonicalContractMismatch {
                     contract: "facts digest",
                     recorded: u64::from(recorded),
-                    canonical: 3,
+                    canonical: 4,
                 })
             );
         }

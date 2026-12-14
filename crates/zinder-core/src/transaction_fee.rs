@@ -6,9 +6,137 @@
 //! Every surface that reports either value goes through them.
 
 use crate::{
-    BlockHeight, Network, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-    TransactionVersion, TransparentOutPoint, UnsupportedSection,
+    BlockHeight, CanonicalTransactionFacts, Network, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentOutPoint, UnsupportedSection,
 };
+
+/// A value pool with a transaction-local balance change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum TransactionValuePool {
+    /// Script and post-quantum transparent coins.
+    Transparent = 1,
+    /// Sprout.
+    Sprout = 2,
+    /// Sapling.
+    Sapling = 3,
+    /// Orchard.
+    Orchard = 4,
+    /// Ironwood.
+    Ironwood = 5,
+}
+
+impl TransactionIntrinsicValueBalances {
+    /// Signed amounts entering the transaction from each shielded pool.
+    pub fn shielded_balances(self) -> impl Iterator<Item = (TransactionValuePool, i64)> {
+        let Self {
+            sprout_zat,
+            sapling_zat,
+            orchard_zat,
+            ironwood_zat,
+        } = self;
+        [
+            (TransactionValuePool::Sprout, sprout_zat),
+            (TransactionValuePool::Sapling, sapling_zat),
+            (TransactionValuePool::Orchard, orchard_zat),
+            (TransactionValuePool::Ironwood, ironwood_zat),
+        ]
+        .into_iter()
+    }
+}
+
+/// Transaction-local fee facts. Each absent amount is unknown, distinct from zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CanonicalFeeFacts {
+    /// ZIP 317 actions before the grace floor, independent of the marginal fee.
+    pub logical_actions: Option<u32>,
+    /// Paid fee in zatoshis, before any narrowing for a compact wallet response.
+    pub paid_fee_zat: Option<u64>,
+    /// ZIP 233 removal in zatoshis, zero for a known absence.
+    pub burned_zat: Option<u64>,
+    transparent_delta_zat: Option<i64>,
+    balances: TransactionIntrinsicValueBalances,
+    complete: bool,
+}
+
+impl CanonicalFeeFacts {
+    /// Returns each pool's post-transaction balance minus its prior balance in
+    /// zatoshis. A transparent spend needs its previous outputs to give a delta.
+    pub fn pool_deltas(self) -> impl Iterator<Item = (TransactionValuePool, Option<i64>)> {
+        std::iter::once((
+            TransactionValuePool::Transparent,
+            self.transparent_delta_zat,
+        ))
+        .chain(
+            self.balances
+                .shielded_balances()
+                .map(move |(pool, balance)| {
+                    (
+                        pool,
+                        self.complete.then_some(balance).and_then(i64::checked_neg),
+                    )
+                }),
+        )
+    }
+}
+
+impl CanonicalTransactionFacts {
+    /// Returns the facts committed by canonical storage, without resolving
+    /// previous outputs. Views complete a pending fee with [`transaction_fee_zat`].
+    #[must_use]
+    pub fn fee_facts(&self) -> CanonicalFeeFacts {
+        let public = &self.public_facts;
+        let complete = reads_value_flow(public);
+        let paid_fee_zat = match TransactionFeeBasis::new(
+            public,
+            Some(self.intrinsic_value_balances),
+            self.transparent_inputs
+                .iter()
+                .map(|input| input.spent_outpoint),
+            self.transparent_outputs
+                .iter()
+                .map(|output| output.value_zat),
+        ) {
+            Ok(TransactionFeeBasis::Known { fee_zat }) => Some(fee_zat),
+            Ok(TransactionFeeBasis::Unknown | TransactionFeeBasis::NeedsInputValues(_))
+            | Err(_) => None,
+        };
+        let transparent_delta_zat = if complete
+            && (public.is_coinbase
+                || (self.transparent_inputs.is_empty()
+                    && self.post_quantum_inputs.is_empty()
+                    && !public.counts.has_transparent_input()))
+            && usize::try_from(public.counts.transparent_output_count)
+                == Ok(self.transparent_outputs.len())
+        {
+            self.transparent_outputs
+                .iter()
+                .try_fold(0_i64, |sum, output| {
+                    sum.checked_add(i64::try_from(output.value_zat).ok()?)
+                })
+        } else {
+            None
+        };
+        CanonicalFeeFacts {
+            logical_actions: public.zip317_logical_actions(),
+            paid_fee_zat,
+            burned_zat: complete.then_some(public.zip233_amount_zat.unwrap_or(0)),
+            transparent_delta_zat,
+            balances: self.intrinsic_value_balances,
+            complete,
+        }
+    }
+}
+
+impl TransactionPublicFacts {
+    /// Returns the unpriced ZIP 317 action count when the transaction shape
+    /// is known, including the shape of an unpriced coinbase.
+    #[must_use]
+    pub fn zip317_logical_actions(&self) -> Option<u32> {
+        reads_value_flow(self).then(|| self.counts.logical_actions())
+    }
+}
 
 /// ZIP 317 `grace_actions`: the fewest logical actions a conventional fee
 /// charges for.
@@ -45,7 +173,7 @@ pub enum TransactionFeeError {
 ///
 /// The fee is the value entering the transaction minus the value leaving it:
 /// the transparent input values, plus the Sprout, Sapling, Orchard, and
-/// Ironwood value balances, minus the transparent output values. Pass every
+/// Ironwood value balances, minus the transparent output values and the burned amount. Pass every
 /// transparent input in input order as its spent outpoint and the value of
 /// that previous output, `None` where the value is not known, and every
 /// transparent output value.
@@ -118,7 +246,7 @@ pub enum TransactionFeeBasis {
 /// A fee that the values of a transaction's previous outputs complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingTransactionFee {
-    /// Shielded value balances minus transparent output values.
+    /// Shielded value balances minus transparent output values and burns.
     value_without_inputs_zat: i128,
     /// Transparent inputs whose values complete the fee.
     transparent_input_count: u32,
@@ -175,12 +303,13 @@ impl TransactionFeeBasis {
             }
             transparent_input_count = transparent_input_count.saturating_add(1);
         }
-        let shielded_zat = i128::from(balances.sprout_zat)
-            + i128::from(balances.sapling_zat)
-            + i128::from(balances.orchard_zat)
-            + i128::from(balances.ironwood_zat);
+        let shielded_zat: i128 = balances
+            .shielded_balances()
+            .map(|(_, amount)| i128::from(amount))
+            .sum();
         let mut transparent_output_count = 0_u32;
-        let mut value_without_inputs_zat = shielded_zat;
+        let mut value_without_inputs_zat =
+            shielded_zat - i128::from(public_facts.zip233_amount_zat.unwrap_or(0));
         for output_zat in transparent_output_values_zat {
             transparent_output_count = transparent_output_count.saturating_add(1);
             value_without_inputs_zat = value_without_inputs_zat
@@ -355,11 +484,11 @@ pub fn zip317_conventional_fee_zat(
     network: Network,
     height: BlockHeight,
 ) -> Option<u64> {
-    if public_facts.is_coinbase || !reads_value_flow(public_facts) {
+    if public_facts.is_coinbase {
         return None;
     }
     Some(zip317_fee_for_logical_actions_zat(
-        public_facts.counts.logical_actions(),
+        public_facts.zip317_logical_actions()?,
         network,
         height,
     ))
@@ -458,6 +587,19 @@ mod tests {
         effective_version: 3,
         version_group_id: None,
     };
+
+    #[test]
+    fn a_derived_fee_deducts_burns_once_after_resolving_every_spend() {
+        let mut tx = facts(counts([2, 1, 0, 0, 0, 0, 0]), false);
+        tx.zip233_amount_zat = Some(7);
+        let shielded = Some(balances(0, 11, -3, 0));
+        for (second, expected) in [(Some(4), Some(15)), (None, None)] {
+            assert_eq!(
+                transaction_fee_zat(&tx, shielded, inputs([Some(30), second]), [20]),
+                Ok(expected)
+            );
+        }
+    }
 
     #[test]
     fn transparent_only_fee_is_inputs_minus_outputs() {

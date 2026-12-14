@@ -79,3 +79,7 @@ pub const VALUE_POOLS_AT_ANOTHER_TIP: &str = "Value pools are unavailable becaus
 /// No mempool event counts were recorded for the requested window.
 pub const MEMPOOL_EVENT_COUNTS_NOT_INDEXED: &str =
     "Mempool event counts are unavailable because this window has no indexed event counts.";
+
+/// A block in the requested fee window lacks its indexed summary.
+pub const OVERVIEW_FEES_NOT_INDEXED: &str =
+    "The fee summary is unavailable because a block in this window has no indexed summary.";

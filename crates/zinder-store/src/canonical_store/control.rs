@@ -868,7 +868,8 @@ mod tests {
         for (version, expected_error) in [
             (1_u16, "unsupported canonical block facts digest version 1"),
             (2_u16, "unsupported canonical block facts digest version 2"),
-            (4_u16, "unsupported canonical block facts digest version 4"),
+            (3_u16, "unsupported canonical block facts digest version 3"),
+            (5_u16, "unsupported canonical block facts digest version 5"),
         ] {
             let mut wrong_version = encoded.clone();
             wrong_version[block_digest_version..block_digest_version + 2]
@@ -956,7 +957,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 2 does not equal required version 5",
+                    "store schema version 2 does not equal required version 6",
                 )
             },
             {
@@ -964,7 +965,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&3_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 3 does not equal required version 5",
+                    "store schema version 3 does not equal required version 6",
                 )
             },
             {
@@ -972,7 +973,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&4_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 4 does not equal required version 5",
+                    "store schema version 4 does not equal required version 6",
                 )
             },
             {
@@ -980,7 +981,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 7 does not equal required version 5",
+                    "store schema version 7 does not equal required version 6",
                 )
             },
             {

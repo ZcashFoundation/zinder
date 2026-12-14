@@ -65,13 +65,16 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `ChainEventsResumePoint` | A snapshot, the block it reaches for one event family, and the exclusive cursor after that block, captured from one admission. | `zinder-store`, `zinder-client` |
 | `StoreLineageId` | The 16-byte identity of the store that issued a chain-event cursor. A cursor from another lineage is refused as `STORE_REPLACED`. | `zinder-store`, `zinder-client` |
 | `MempoolEvent` | A live-pool change: added, invalidated, or mined. | `zinder-store`, `zinder-client` |
-| `transaction_fee_zat` | The paid fee: what a transaction paid, from its transparent input and output values and its shielded value balances. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
+| `CanonicalTransactionFacts::fee_facts()` | [Canonical fee facts](storage-backend.md#canonical-fee-facts) for one transaction. `CanonicalFeeFacts::pool_deltas()` returns the signed change for each `TransactionValuePool`. Each unavailable value is `None`. | `zinder-core` |
+| `transaction_fee_zat` | The paid fee: what a transaction paid, from its stated fee or its transparent values, shielded balances, and burn. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
 Native services advertise network contract revision 21. Store admission checks
-the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 5`).
-The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 3)
-and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 3) have
+the [canonical schema](storage-backend.md#schema-admission) independently.
+RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 6`, and PostgreSQL requires
+`CANONICAL_SCHEMA_FORMAT_VERSION = 7`.
+The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 4)
+and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 4) have
 their own versions.
 In 0.x, schema cutovers require fresh canonical, wallet, and materialized-view
 stores. Capture state bundles and recovery archives again after rebuilding.

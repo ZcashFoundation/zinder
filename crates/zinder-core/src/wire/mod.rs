@@ -74,7 +74,7 @@ pub use post_quantum_lookup::{
     PostQuantumLookup, PostQuantumLookupError, encode_post_quantum_lookup,
     has_post_quantum_lookup_prefix, parse_post_quantum_lookup,
 };
-pub use transaction_fee::derive_lightwalletd_compact_fee;
+pub use transaction_fee::{derive_lightwalletd_compact_fee, encode_canonical_fee_facts};
 pub use transaction_id::{
     decode_internal_transaction_id, decode_rpc_transaction_id_bytes, decode_rpc_transaction_id_hex,
     encode_internal_transaction_id, encode_rpc_transaction_id_hex,
