@@ -227,8 +227,7 @@ struct Follower<Q> {
     stream_slots: CompactBlockStreamLimit,
 }
 
-/// One pass's steps and the compact-block stream slot it holds until they
-/// are delivered.
+/// The first pass's steps and the compact-block stream slot it took.
 type FollowPass = (Vec<chain::FollowBlocksStep>, CompactBlockStreamSlot);
 
 /// Opens a follow stream.
@@ -237,13 +236,10 @@ type FollowPass = (Vec<chain::FollowBlocksStep>, CompactBlockStreamSlot);
 /// pass proves it, and otherwise receives the same refusal as the stream's
 /// last item.
 ///
-/// Each pass holds one of `stream_slots` from its first read until its steps
-/// are queued, so an idle stream holds none. Opening fails when every slot is
-/// taken, and a later pass waits for one.
-#[allow(
-    clippy::significant_drop_tightening,
-    reason = "the first pass's stream slot stays taken until its steps are queued"
-)]
+/// The stream holds one of `stream_slots` while it reads and delivers
+/// blocks, until the client has taken every queued step, so a caught-up
+/// stream holds none. Opening fails when every slot is taken, and a later
+/// pass waits for one.
 pub(super) async fn open_follow_blocks<Q>(
     query_api: Q,
     request: FollowRequest,
@@ -286,10 +282,19 @@ where
         last_settled: None,
         unresolved_waits: 0,
     };
-    let first_steps = slot
-        .clone()
-        .hold_during(follower.next_pass(&mut position))
-        .await?;
+    // The first pass runs in a task of its own, so a cancelled request
+    // leaves the slot taken until the pass's storage reads end.
+    let first_pass = tokio::spawn(async move {
+        let steps = follower.next_pass(&mut position).await;
+        (follower, position, steps, slot)
+    });
+    let (follower, position, first_steps, slot) =
+        first_pass
+            .await
+            .map_err(|error| QueryError::BlockingTaskFailed {
+                reason: error.to_string(),
+            })?;
+    let first_steps = first_steps?;
     let (sender, receiver) = mpsc::channel(FOLLOW_STEP_BUFFER);
     tokio::spawn(follower.run(position, (first_steps, slot), publications, sender));
     Ok(ReceiverStream::new(receiver))
@@ -300,32 +305,42 @@ where
     Q: WalletQueryApi + WriterReads + Clone + 'static,
 {
     /// Delivers steps until the client leaves or the stream fails.
-    #[allow(
-        clippy::significant_drop_tightening,
-        reason = "each pass's stream slot stays taken until its steps are queued"
-    )]
+    ///
+    /// The stream keeps its slot from pass to pass while passes find steps.
+    /// Once a pass finds none, it returns the slot after the client has taken
+    /// every queued step, so queued blocks count against the limit, and then
+    /// waits for the next publication.
     async fn run(
         self,
         mut position: FollowPosition,
-        mut pass: FollowPass,
+        first_pass: FollowPass,
         mut publications: Option<watch::Receiver<()>>,
         sender: mpsc::Sender<FollowStepResult>,
     ) {
+        let (mut steps, slot) = first_pass;
+        let mut slot = Some(slot);
         let mut last_step_at = Instant::now();
         loop {
-            let (steps, slot) = pass;
             if steps.is_empty() {
-                drop(slot);
-                let idle_at = last_step_at + self.idle_interval;
-                tokio::select! {
-                    () = sender.closed() => return,
-                    () = sleep_until(idle_at) => {
-                        if sender.send(Ok(self.idle_step().await)).await.is_err() {
-                            return;
-                        }
-                        last_step_at = Instant::now();
+                if let Some(held) = slot.take() {
+                    // A full buffer's capacity is free only once the client
+                    // has taken every queued step.
+                    if sender.reserve_many(FOLLOW_STEP_BUFFER).await.is_err() {
+                        return;
                     }
-                    () = next_publication(&mut publications) => {}
+                    drop(held);
+                }
+                let retry_after_idle = position.unresolved_waits > 0;
+                if !self
+                    .await_publication(
+                        &mut publications,
+                        &sender,
+                        &mut last_step_at,
+                        retry_after_idle,
+                    )
+                    .await
+                {
+                    return;
                 }
             } else {
                 for step in steps {
@@ -333,25 +348,87 @@ where
                         return;
                     }
                 }
-                drop(slot);
                 last_step_at = Instant::now();
             }
-            let slot = tokio::select! {
-                () = sender.closed() => return,
-                slot = self.stream_slots.open() => slot,
-            };
-            match slot
-                .clone()
-                .hold_during(self.next_pass(&mut position))
-                .await
-            {
-                Ok(next_steps) => pass = (next_steps, slot),
+            if slot.is_none() {
+                let Some(opened) = self.await_slot(&sender, &mut last_step_at).await else {
+                    return;
+                };
+                slot = Some(opened);
+            }
+            steps = match self.next_pass(&mut position).await {
+                Ok(next_steps) => next_steps,
                 Err(error) => {
+                    drop(slot);
                     let _ignored = sender.send(Err(status_from_query_error(&error))).await;
                     return;
                 }
+            };
+        }
+    }
+
+    /// Waits for the next publication, sending an `Idle` step whenever the
+    /// stream sent nothing for an idle interval. Returns `false` once the
+    /// client leaves.
+    ///
+    /// Only a publication changes what a pass finds, except that a pass
+    /// that could not place the caller's block counts its waits: with
+    /// `retry_after_idle`, the wait also ends after each `Idle`, so those
+    /// waits run out even when nothing is published.
+    async fn await_publication(
+        &self,
+        publications: &mut Option<watch::Receiver<()>>,
+        sender: &mpsc::Sender<FollowStepResult>,
+        last_step_at: &mut Instant,
+        retry_after_idle: bool,
+    ) -> bool {
+        loop {
+            tokio::select! {
+                () = sender.closed() => return false,
+                () = next_publication(publications) => return true,
+                () = sleep_until(*last_step_at + self.idle_interval) => {
+                    if !self.send_idle(sender, last_step_at).await {
+                        return false;
+                    }
+                    if retry_after_idle {
+                        return true;
+                    }
+                }
             }
         }
+    }
+
+    /// Waits for a stream slot, keeping its place in the queue while it sends
+    /// `Idle` steps on schedule. Returns `None` once the client leaves.
+    async fn await_slot(
+        &self,
+        sender: &mpsc::Sender<FollowStepResult>,
+        last_step_at: &mut Instant,
+    ) -> Option<CompactBlockStreamSlot> {
+        let opening = self.stream_slots.open();
+        tokio::pin!(opening);
+        loop {
+            tokio::select! {
+                () = sender.closed() => return None,
+                slot = &mut opening => return Some(slot),
+                () = sleep_until(*last_step_at + self.idle_interval) => {
+                    if !self.send_idle(sender, last_step_at).await {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends an `Idle` step, returning whether the client still listens.
+    async fn send_idle(
+        &self,
+        sender: &mpsc::Sender<FollowStepResult>,
+        last_step_at: &mut Instant,
+    ) -> bool {
+        let listening = sender.send(Ok(self.idle_step().await)).await.is_ok();
+        *last_step_at = Instant::now();
+        listening
     }
 
     async fn idle_step(&self) -> chain::FollowBlocksStep {

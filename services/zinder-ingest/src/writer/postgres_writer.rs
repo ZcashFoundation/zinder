@@ -420,24 +420,24 @@ async fn stop_background_pass(
 /// The follower's evidence that the active node endpoint's best chain holds
 /// the visible tip.
 pub(crate) struct PostgresTipEvidence {
-    confirmed: watch::Sender<bool>,
+    confirmed: watch::Sender<Option<watch::Receiver<usize>>>,
     switches: watch::Receiver<usize>,
 }
 
 impl PostgresTipEvidence {
     /// Builds unconfirmed evidence and the freshness publisher's view of it.
     pub(crate) fn new(nodes: &NodeSet<IngestNodeEndpoint>) -> (Self, PostgresTipConfirmation) {
-        let (confirmed, evidence) = watch::channel(false);
+        Self::observing(nodes.subscribe_switches())
+    }
+
+    fn observing(switches: watch::Receiver<usize>) -> (Self, PostgresTipConfirmation) {
+        let (confirmed, evidence) = watch::channel(None);
         (
             Self {
                 confirmed,
-                switches: nodes.subscribe_switches(),
+                switches,
             },
-            PostgresTipConfirmation {
-                evidence,
-                switches: nodes.subscribe_switches(),
-                switched: false,
-            },
+            PostgresTipConfirmation { evidence },
         )
     }
 
@@ -447,50 +447,41 @@ impl PostgresTipEvidence {
         self.switches.mark_unchanged();
     }
 
-    /// Records that the observed endpoint holds the visible tip, unless the
-    /// node set switched endpoints since the observation started.
+    /// Records that the observed endpoint holds the visible tip.
+    ///
+    /// The confirmation carries the switch generation the observation
+    /// started at, so it lapses once the node set switches endpoints after
+    /// that, including a switch before this call.
     fn confirm(&self) {
-        // The borrow blocks a switch until the evidence is sent, so the
-        // publisher sees any later switch after this confirmation.
-        let active = self.switches.borrow();
-        if !active.has_changed() {
-            self.confirmed.send_replace(true);
+        self.confirmed.send_replace(Some(self.switches.clone()));
+    }
+
+    /// Confirms the visible tip when the node reported it as its tip.
+    fn confirm_if_at(&self, observed_tip: BlockId, visible_tip: BlockId) {
+        if observed_tip == visible_tip {
+            self.confirm();
         }
-        drop(active);
     }
 
     /// Records that the node's best chain may have abandoned the visible tip.
     fn withdraw(&self) {
-        self.confirmed.send_replace(false);
+        self.confirmed.send_replace(None);
     }
 }
 
-/// The freshness publisher's view of [`PostgresTipEvidence`]: a
-/// confirmation counts until the node set switches endpoints.
+/// The freshness publisher's view of [`PostgresTipEvidence`].
 pub(crate) struct PostgresTipConfirmation {
-    evidence: watch::Receiver<bool>,
-    switches: watch::Receiver<usize>,
-    switched: bool,
+    evidence: watch::Receiver<Option<watch::Receiver<usize>>>,
 }
 
 impl PostgresTipConfirmation {
-    /// Whether the follower confirmed the visible tip on the active
-    /// endpoint.
-    pub(crate) fn tip_confirmed(&mut self) -> bool {
-        // The borrow blocks a switch while the evidence is read.
-        let active = self.switches.borrow_and_update();
-        if active.has_changed() {
-            self.evidence.mark_unchanged();
-            self.switched = true;
-        }
-        let evidence = self.evidence.borrow_and_update();
-        if evidence.has_changed() {
-            self.switched = false;
-        }
-        let confirmed = !self.switched && *evidence;
-        drop(evidence);
-        drop(active);
-        confirmed
+    /// Whether the follower confirmed the visible tip on the endpoint that
+    /// is still active.
+    pub(crate) fn tip_confirmed(&self) -> bool {
+        self.evidence
+            .borrow()
+            .as_ref()
+            .is_some_and(|observed| matches!(observed.has_changed(), Ok(false)))
     }
 }
 
@@ -500,7 +491,7 @@ impl PostgresTipConfirmation {
 async fn publish_postgres_freshness(
     publisher: PostgresWriterFreshnessPublisher,
     readiness: &ComposedReadiness,
-    (epochs, mut tip_confirmation): (watch::Receiver<ChainEpoch>, PostgresTipConfirmation),
+    (epochs, tip_confirmation): (watch::Receiver<ChainEpoch>, PostgresTipConfirmation),
 ) {
     let mut cadence = tokio::time::interval(POSTGRES_FRESHNESS_CADENCE);
     cadence.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1268,9 +1259,9 @@ async fn step_postgres_follow_iteration(
         target.min(observed_tip.height)
     });
     if effective_target <= visible_tip.height {
+        state.tip_evidence.confirm_if_at(observed_tip, visible_tip);
         publish_postgres_follow_epoch(writer, Some(observed_tip), config, readiness, epoch_tx);
-        return wait_postgres_at_tip(writer, (config.poll_interval, observed_tip), state, cancel)
-            .await;
+        return wait_postgres_at_tip(writer, config.poll_interval, state, cancel).await;
     }
     if let Some(boundary) = boundary.filter(|boundary| {
         visible_tip
@@ -1361,17 +1352,13 @@ async fn hold_on_postgres_refusal(
     })
 }
 
-/// Waits one poll interval at the node's tip, after confirming the visible
-/// tip when the node reported it.
+/// Waits one poll interval at the node's tip.
 async fn wait_postgres_at_tip(
     writer: &PostgresCanonicalWriter,
-    (poll_interval, observed_tip): (Duration, BlockId),
+    poll_interval: Duration,
     state: &mut PostgresFollowState,
     cancel: &CancellationToken,
 ) -> Result<PostgresStep, CanonicalFollowError> {
-    if observed_tip == writer.event_fence().visible_tip() {
-        state.tip_evidence.confirm();
-    }
     let proceed = wait_postgres_tip_or_cancel(
         || writer.renew_lease(),
         poll_interval,
@@ -2737,5 +2724,58 @@ mod tests {
                 first_seen_chain_epoch: epoch,
             },
         )?)
+    }
+
+    #[test]
+    fn a_tip_confirmation_counts_until_the_next_endpoint_switch() {
+        let (switch_tx, switches) = watch::channel(0_usize);
+        let (mut evidence, confirmation) = PostgresTipEvidence::observing(switches);
+        assert!(
+            !confirmation.tip_confirmed(),
+            "nothing is confirmed at start"
+        );
+        evidence.observe();
+        evidence.confirm();
+        assert!(confirmation.tip_confirmed());
+
+        switch_tx.send_replace(1);
+        assert!(
+            !confirmation.tip_confirmed(),
+            "a switch after the confirmation voids it"
+        );
+
+        evidence.observe();
+        evidence.confirm();
+        assert!(
+            confirmation.tip_confirmed(),
+            "the new endpoint's confirmation counts"
+        );
+
+        switch_tx.send_replace(0);
+        switch_tx.send_replace(1);
+        assert!(
+            !confirmation.tip_confirmed(),
+            "switching away and back voids the confirmation"
+        );
+    }
+
+    #[test]
+    fn a_switch_during_an_observation_voids_its_confirmation() {
+        let (switch_tx, switches) = watch::channel(0_usize);
+        let (mut evidence, confirmation) = PostgresTipEvidence::observing(switches);
+        evidence.observe();
+        switch_tx.send_replace(1);
+        evidence.confirm();
+        assert!(!confirmation.tip_confirmed());
+    }
+
+    #[test]
+    fn a_withdrawn_tip_confirmation_reads_unconfirmed() {
+        let (_switch_tx, switches) = watch::channel(0_usize);
+        let (mut evidence, confirmation) = PostgresTipEvidence::observing(switches);
+        evidence.observe();
+        evidence.confirm();
+        evidence.withdraw();
+        assert!(!confirmation.tip_confirmed());
     }
 }

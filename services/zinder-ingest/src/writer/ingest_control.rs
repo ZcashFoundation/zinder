@@ -143,8 +143,25 @@ impl CanonicalIngestControlGrpcAdapter {
     async fn attested_chain_epoch(&self) -> Result<(ChainEpoch, bool), Status> {
         let status = self.canonical.writer_status().await?;
         let snapshot = self.current_chain_epoch().await?;
-        Ok((snapshot.chain_epoch, !status.tip_unconfirmed))
+        let tip_confirmed = confirms_epoch(&status, &snapshot.chain_epoch);
+        Ok((snapshot.chain_epoch, tip_confirmed))
     }
+}
+
+/// Whether `status` confirms the visible tip of `chain_epoch`.
+///
+/// The status and the epoch are separate owner reads. A commit between them
+/// leaves the confirmation describing the earlier epoch, so it counts only
+/// when the status names `chain_epoch`.
+fn confirms_epoch(
+    status: &zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+    chain_epoch: &ChainEpoch,
+) -> bool {
+    !status.tip_unconfirmed
+        && status
+            .fence
+            .as_ref()
+            .is_some_and(|fence| fence.chain_epoch_id == chain_epoch.id.value())
 }
 
 #[tonic::async_trait]
@@ -730,7 +747,7 @@ mod tests {
     };
 
     use super::{
-        CanonicalIngestControlGrpcAdapter, canonical_event_message,
+        CanonicalIngestControlGrpcAdapter, canonical_event_message, confirms_epoch,
         spawn_visible_chain_event_stream,
     };
 
@@ -2753,6 +2770,27 @@ mod tests {
             tip_metadata: ChainTipMetadata::empty(),
             created_at: UnixTimestampMillis::new(1_750_000_000_000),
         }
+    }
+
+    #[test]
+    fn a_tip_confirmation_counts_only_for_the_epoch_its_status_names() {
+        let chain_epoch = fixture_epoch(7, 10, 1);
+        let status = |chain_epoch_id, tip_unconfirmed| {
+            zinder_proto::v1::ingest::CanonicalWriterStatusResponse {
+                fence: Some(zinder_proto::v1::ingest::CanonicalWriterFence {
+                    chain_epoch_id,
+                    ..Default::default()
+                }),
+                tip_unconfirmed,
+                ..Default::default()
+            }
+        };
+        assert!(confirms_epoch(&status(7, false), &chain_epoch));
+        assert!(
+            !confirms_epoch(&status(6, false), &chain_epoch),
+            "a commit between the two reads voids the confirmation"
+        );
+        assert!(!confirms_epoch(&status(7, true), &chain_epoch));
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

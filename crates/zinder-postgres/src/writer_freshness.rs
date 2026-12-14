@@ -29,7 +29,7 @@ impl PostgresWriterFreshnessPublisher {
     /// the row was written.
     ///
     /// The row stores the observation time as the database's statement time
-    /// minus `age` plus the time this call waited before sending the
+    /// minus both `age` and the time this call waited before sending the
     /// statement, such as for a pool connection. A publication from an older
     /// lease term never replaces one from a newer term.
     pub async fn publish(

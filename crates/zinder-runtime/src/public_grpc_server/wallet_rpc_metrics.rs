@@ -968,6 +968,42 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_follow_stream_records_requests_without_range_metrics() -> Result<()> {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let service = WalletRpcMetricsLayer::NativeIndex.layer(service_fn(|_| async {
+            let frames = [Frame::data(Bytes::from_static(b"\0\0\0\0\x01x"))];
+            Ok::<_, Status>(Response::new(Body::new(StreamBody::new(
+                tokio_stream::iter(frames.map(Ok::<_, Status>)),
+            ))))
+        }));
+        let mut stream = service
+            .oneshot(Request::post("/zinder.v1.chain.ChainIndex/FollowBlocks").body(Body::empty())?)
+            .await?
+            .into_body();
+        while let Some(frame) = stream.frame().await {
+            frame?;
+        }
+        drop(stream);
+
+        let rendered = handle.render();
+        let follow_samples = |family: &str| {
+            rendered
+                .lines()
+                .filter(|line| {
+                    line.starts_with(family) && line.contains(r#"method="FollowBlocks""#)
+                })
+                .count()
+        };
+        assert!(follow_samples(REQUESTS) > 0, "{rendered}");
+        for family in [RANGE_BLOCKS, RANGE_DURATION] {
+            assert_eq!(follow_samples(family), 0, "{rendered}");
+        }
+        Ok(())
+    }
+
     fn range_request() -> Result<Request<Body>> {
         Ok(
             Request::post("/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange")

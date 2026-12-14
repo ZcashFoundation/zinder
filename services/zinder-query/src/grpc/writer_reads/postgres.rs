@@ -112,7 +112,6 @@ impl PostgresLiveMempool {
         {
             return aged(cached);
         }
-        let read_at = Instant::now();
         let freshness = match self.reader.writer_freshness().await {
             Ok(Some(freshness)) => freshness,
             Ok(None) => ChainFreshness::unknown(),
@@ -121,7 +120,12 @@ impl PostgresLiveMempool {
                 ChainFreshness::unknown()
             }
         };
-        let cached = CachedFreshness { freshness, read_at };
+        // The database aged the attestation when the statement ran, so only
+        // time after the read returns adds to it.
+        let cached = CachedFreshness {
+            freshness,
+            read_at: Instant::now(),
+        };
         *self.freshness.lock() = Some(cached);
         aged(cached)
     }

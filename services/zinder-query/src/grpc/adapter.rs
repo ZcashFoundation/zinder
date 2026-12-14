@@ -229,7 +229,8 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         self
     }
 
-    /// Admits up to `max_streams` active compact-block and nullifier ranges.
+    /// Admits up to `max_streams` active compact-block and nullifier ranges
+    /// and `FollowBlocks` streams that are reading or delivering blocks.
     /// Additional streams fail with `RESOURCE_EXHAUSTED`.
     ///
     /// The default is

@@ -146,7 +146,7 @@ async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds(
         &follower.activations,
     )
     .await?;
-    let (tip_evidence, mut tip_confirmation) =
+    let (tip_evidence, tip_confirmation) =
         crate::writer::postgres_writer::PostgresTipEvidence::new(&follower.fixture.nodes);
     let observe = async {
         while !tip_confirmation.tip_confirmed() {

@@ -129,8 +129,8 @@ struct FollowState {
 }
 
 /// The stream's contract as far as the client can check it: blocks extend
-/// the last applied block, a rewind goes below it, and a settled tip never
-/// passes it.
+/// the last applied block, a rewind goes below it but never below a settled
+/// tip, and a settled tip never passes it or moves back.
 ///
 /// The server never sends a block below the caller's first height, so a
 /// rewind below that height resumes at it. A height start names that height.
@@ -141,6 +141,7 @@ struct FollowProgress {
     first_height: Option<BlockHeight>,
     lowest_applied: Option<BlockHeight>,
     last: Option<BlockId>,
+    settled: Option<BlockId>,
     after_rewind: bool,
 }
 
@@ -154,6 +155,7 @@ impl FollowProgress {
             },
             lowest_applied: None,
             last: None,
+            settled: None,
             after_rewind: false,
         }
     }
@@ -165,19 +167,7 @@ impl FollowProgress {
         match step {
             Step::Apply(apply) => self.apply(apply),
             Step::Rewind(rewind) => self.rewind(rewind),
-            Step::Settle(settle) => {
-                let settled_tip = block_id_from_message(settle.settled_tip)?;
-                if self
-                    .last
-                    .is_some_and(|last| settled_tip.height > last.height)
-                {
-                    return Err(IndexerError::malformed(
-                        "follow_blocks_settle.settled_tip",
-                        "settled tip is above the last applied block",
-                    ));
-                }
-                Ok(FollowStep::Settle { settled_tip })
-            }
+            Step::Settle(settle) => self.settle(settle),
             Step::Idle(idle) => Ok(FollowStep::Idle {
                 freshness: freshness_from_message(idle.freshness)?,
             }),
@@ -244,6 +234,15 @@ impl FollowProgress {
             ));
         }
         let fork_point = block_id_from_message(rewind.fork_point)?;
+        if self
+            .settled
+            .is_some_and(|settled| !at_or_above(fork_point, settled))
+        {
+            return Err(IndexerError::malformed(
+                "follow_blocks_rewind.fork_point",
+                "fork point is below the settled tip",
+            ));
+        }
         // A height start has applied nothing to rewind until its first block.
         let nothing_to_rewind = self.last.is_none() && self.first_height.is_some();
         if nothing_to_rewind
@@ -266,6 +265,36 @@ impl FollowProgress {
             )?,
         })
     }
+
+    fn settle(&mut self, settle: chain::FollowBlocksSettle) -> Result<FollowStep, IndexerError> {
+        let settled_tip = block_id_from_message(settle.settled_tip)?;
+        if self
+            .last
+            .is_some_and(|last| settled_tip.height > last.height)
+        {
+            return Err(IndexerError::malformed(
+                "follow_blocks_settle.settled_tip",
+                "settled tip is above the last applied block",
+            ));
+        }
+        if self
+            .settled
+            .is_some_and(|settled| !at_or_above(settled_tip, settled))
+        {
+            return Err(IndexerError::malformed(
+                "follow_blocks_settle.settled_tip",
+                "settled tip moved below the earlier settled tip",
+            ));
+        }
+        self.settled = Some(settled_tip);
+        Ok(FollowStep::Settle { settled_tip })
+    }
+}
+
+/// Whether `block` is `floor` or above its height. A block at the floor's
+/// height with another hash is on a branch that abandoned the floor.
+fn at_or_above(block: BlockId, floor: BlockId) -> bool {
+    block.height > floor.height || block == floor
 }
 
 fn checkpoint_from_message(
@@ -355,6 +384,7 @@ mod tests {
             first_height: None,
             lowest_applied: None,
             last: None,
+            settled: None,
             after_rewind: false,
         }
     }
@@ -513,13 +543,93 @@ mod tests {
     #[test]
     fn a_settled_tip_never_passes_the_last_applied_block() -> Result<(), IndexerError> {
         let mut follow = progress(FollowFamily::Visible);
-        follow.accept(settle(9, 9))?;
+        follow.accept(settle(4, 4))?;
         follow.accept(apply(5, 5, 4))?;
         follow.accept(settle(5, 5))?;
         assert_eq!(
             malformed_field(&follow.accept(settle(6, 6))),
             Some("follow_blocks_settle.settled_tip")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_settled_tip_never_moves_back() -> Result<(), IndexerError> {
+        let mut follow = from_height(1);
+        apply_chain(&mut follow, 1..=6)?;
+        follow.accept(settle(5, 5))?;
+        for moved_back in [settle(4, 4), settle(5, 15)] {
+            assert_eq!(
+                malformed_field(&follow.accept(moved_back)),
+                Some("follow_blocks_settle.settled_tip")
+            );
+        }
+        follow.accept(settle(6, 6))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_rewind_never_goes_below_the_settled_tip() -> Result<(), IndexerError> {
+        for mut follow in [from_height(1), progress(FollowFamily::Visible)] {
+            apply_chain(&mut follow, 1..=6)?;
+            follow.accept(settle(5, 5))?;
+            for below_settled in [rewind(4, 4), rewind(5, 15)] {
+                assert_eq!(
+                    malformed_field(&follow.accept(below_settled)),
+                    Some("follow_blocks_rewind.fork_point"),
+                    "settled blocks are never undone"
+                );
+            }
+            follow.accept(rewind(5, 5))?;
+            follow.accept(apply(6, 16, 5))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_stream_checks_rewinds_against_a_settled_tip_it_was_sent()
+    -> Result<(), IndexerError> {
+        let mut follow = progress(FollowFamily::Visible);
+        follow.accept(settle(9, 9))?;
+        assert_eq!(
+            malformed_field(&follow.accept(rewind(8, 8))),
+            Some("follow_blocks_rewind.fork_point")
+        );
+        follow.accept(rewind(9, 9))?;
+        follow.accept(apply(10, 10, 9))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_rewind_to_just_below_the_first_height_links_the_first_block() -> Result<(), IndexerError> {
+        let mut follow = from_height(5);
+        apply_chain(&mut follow, 5..=7)?;
+        follow.accept(rewind(4, 4))?;
+        assert_eq!(
+            malformed_field(&follow.accept(apply(5, 15, 14))),
+            Some("follow_blocks_apply.block"),
+            "the first height is right after the fork point, so it must link"
+        );
+        follow.accept(apply(5, 15, 4))?;
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_rewinds_each_go_below_the_last_fork_point() -> Result<(), IndexerError> {
+        let mut follow = from_height(1);
+        apply_chain(&mut follow, 1..=8)?;
+        follow.accept(rewind(6, 6))?;
+        assert_eq!(
+            malformed_field(&follow.accept(rewind(6, 6))),
+            Some("follow_blocks_rewind.fork_point")
+        );
+        follow.accept(rewind(4, 4))?;
+        assert_eq!(
+            malformed_field(&follow.accept(apply(7, 17, 6))),
+            Some("follow_blocks_apply.block"),
+            "the branch continues from the latest fork point"
+        );
+        follow.accept(apply(5, 15, 4))?;
         Ok(())
     }
 
