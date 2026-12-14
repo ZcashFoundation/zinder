@@ -521,12 +521,14 @@ impl LightWalletPublisher {
                 );
             }
         }
+        // The retired generation holds the candidate's secondary path. Once no
+        // request or read in flight holds it, the candidate is that same open
+        // secondary, caught up in place, instead of a new one opened on every
+        // commit.
+        let mut recycled = None;
         if let Some(retired) = self.retired.take() {
-            // A request or a read in flight still holds the retired
-            // generation, whose secondary path the candidate reopens.
-            let retired = match Arc::try_unwrap(retired).map(RocksDbCanonicalReader::into_secondary)
-            {
-                Ok(Ok(secondary)) => secondary,
+            match Arc::try_unwrap(retired).map(RocksDbCanonicalReader::into_secondary) {
+                Ok(Ok(secondary)) => recycled = Some(Box::new(secondary)),
                 Ok(Err(reader)) => {
                     self.retired = Some(Arc::new(reader));
                     return;
@@ -535,14 +537,6 @@ impl LightWalletPublisher {
                     self.retired = Some(retired);
                     return;
                 }
-            };
-            if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
-                tracing::error!(
-                    target: "zinder::compat_lightwalletd",
-                    event = "light_wallet_serving_retired_generation_teardown_failed",
-                    error = %error,
-                    "retired light-wallet serving generation teardown failed"
-                );
             }
         }
         let candidate_generation = (self.active_generation + 1) % GENERATION_COUNT;
@@ -552,6 +546,7 @@ impl LightWalletPublisher {
             CandidateGeneration {
                 resources: &self.resources,
                 generation: candidate_generation,
+                recycled,
             },
             ServedReader {
                 attestation: &mut self.writer_attestation,
@@ -759,6 +754,7 @@ async fn admit_first_generation(
             CandidateGeneration {
                 resources,
                 generation: 0,
+                recycled: None,
             },
             ServedReader {
                 attestation: &mut *attestation,
@@ -871,6 +867,7 @@ async fn open_generation(
     let CandidateGeneration {
         resources,
         generation,
+        ..
     } = candidate;
     let primary = config.canonical_primary_path.clone();
     let secondary_root = config.canonical_secondary_root.clone();
@@ -934,10 +931,13 @@ async fn catch_up_generation(
 }
 
 /// The generation slot a candidate opens in, on the publisher's shared cache.
-#[derive(Clone, Copy)]
 struct CandidateGeneration<'a> {
     resources: &'a SharedSecondaryResources,
     generation: usize,
+    /// The slot's secondary, still open from its last publication and held by
+    /// nothing else, which convergence catches up in place; `None` opens a
+    /// new one.
+    recycled: Option<Box<RocksDbCanonicalSecondary>>,
 }
 
 struct CandidateFenceProbe<'a> {
@@ -1006,6 +1006,16 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
     }
 }
 
+/// Counts a candidate by how it was prepared: `recycled` for the slot's own
+/// secondary caught up in place, `cold` for a newly opened one.
+fn record_candidate_prepared(kind: &'static str) {
+    metrics::counter!(
+        "zinder_compat_light_wallet_candidate_prepared_total",
+        "kind" => kind
+    )
+    .increment(1);
+}
+
 fn candidate_unavailable() -> ConvergenceFailure {
     ConvergenceFailure::Storage(LightWalletServingError::Runtime(
         "light-wallet candidate is unavailable".to_owned(),
@@ -1024,9 +1034,26 @@ async fn converge_candidate<'a>(
 {
     let retry_delay = config.catchup_interval.min(CONVERGENCE_RETRY_DELAY_CAP);
     if shutdown.is_cancelled() {
+        // A recycled secondary is still open: close it on the blocking pool,
+        // never on the async worker.
+        close_unpublished_generation(generation.recycled.map(|secondary| *secondary)).await;
         return Ok(None);
     }
-    let opened = open_generation(config, generation).await;
+    let opened = if let Some(secondary) = generation.recycled {
+        record_candidate_prepared("recycled");
+        Ok(*secondary)
+    } else {
+        record_candidate_prepared("cold");
+        open_generation(
+            config,
+            CandidateGeneration {
+                resources: generation.resources,
+                generation: generation.generation,
+                recycled: None,
+            },
+        )
+        .await
+    };
     if shutdown.is_cancelled() {
         close_unpublished_generation(opened.ok()).await;
         return Ok(None);
