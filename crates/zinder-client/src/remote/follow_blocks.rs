@@ -128,9 +128,11 @@ struct FollowState {
     slot: Arc<RemoteChannelSlot>,
 }
 
-/// The stream's contract as far as the client can check it: blocks extend
-/// the last applied block, a rewind goes below it but never below a settled
-/// tip, and a settled tip never passes it or moves back.
+/// The stream's contract as far as the client can check it.
+///
+/// Blocks extend the last applied block, and a rewind goes below it but
+/// never below a settled tip. A settled tip lies on the applied chain at or
+/// below the last block and never moves back.
 ///
 /// The server never sends a block below the caller's first height, so a
 /// rewind below that height resumes at it. A height start names that height.
@@ -270,11 +272,11 @@ impl FollowProgress {
         let settled_tip = block_id_from_message(settle.settled_tip)?;
         if self
             .last
-            .is_some_and(|last| settled_tip.height > last.height)
+            .is_some_and(|last| !at_or_above(last, settled_tip))
         {
             return Err(IndexerError::malformed(
                 "follow_blocks_settle.settled_tip",
-                "settled tip is above the last applied block",
+                "settled tip is not on the applied chain at or below the last block",
             ));
         }
         if self
@@ -550,6 +552,20 @@ mod tests {
             malformed_field(&follow.accept(settle(6, 6))),
             Some("follow_blocks_settle.settled_tip")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_settled_tip_at_the_last_height_must_be_the_last_block() -> Result<(), IndexerError> {
+        let mut follow = progress(FollowFamily::Visible);
+        follow.accept(apply(5, 5, 4))?;
+        follow.accept(apply(6, 6, 5))?;
+        assert_eq!(
+            malformed_field(&follow.accept(settle(6, 16))),
+            Some("follow_blocks_settle.settled_tip"),
+            "another block at the last height is off the applied chain"
+        );
+        follow.accept(settle(6, 6))?;
         Ok(())
     }
 
