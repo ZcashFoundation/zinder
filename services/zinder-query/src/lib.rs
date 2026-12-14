@@ -133,7 +133,7 @@ pub use wallet_serving_pair::{
 pub use wallet_serving_pair_publisher::{
     WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
     WalletServingPairPublisher, WalletServingPairTeardownError, WalletServingReadiness,
-    spawn_wallet_ingest_control_readiness_probe,
+    probe_reader_stores, spawn_wallet_ingest_control_readiness_probe,
 };
 pub use wallet_serving_query::WalletServingQuery;
 pub use zinder_store::{

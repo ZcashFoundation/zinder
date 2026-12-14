@@ -244,6 +244,81 @@ async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn query_checks_wallet_before_ingest() -> eyre::Result<()> {
+    check_direct_reader_startup("query", "wallet").await
+}
+
+#[tokio::test]
+async fn compat_checks_wallet_before_ingest() -> eyre::Result<()> {
+    check_direct_reader_startup("compat-lightwalletd", "wallet").await
+}
+
+#[tokio::test]
+async fn compat_checks_canonical_before_ingest() -> eyre::Result<()> {
+    check_direct_reader_startup("compat-lightwalletd", "light-wallet").await
+}
+
+async fn check_direct_reader_startup(role: &str, profile: &str) -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let ingest = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let ops = allocate_free_port()?;
+    let mut command = clean_zinder_command(&["run", role]);
+    command
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .env("ZINDER_DEPLOYMENT__PROFILE", profile)
+        .env(
+            "ZINDER_INGEST_CONTROL__ADDR",
+            format!("http://{}", ingest.local_addr()?),
+        )
+        .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:29232")
+        .env("ZINDER_OPS__LISTEN_ADDR", ops.to_string())
+        .env(
+            "ZINDER_STORAGE__SECONDARY_PATH",
+            sandbox.path().join("secondary"),
+        );
+    let canonical;
+    if profile == "wallet" {
+        canonical = publish_canonical_fixture()?;
+        command
+            .env("ZINDER_STORAGE__PATH", canonical.canonical_primary_path())
+            .env("ZINDER_WALLET__PATH", sandbox.path().join("wallet"))
+            .env(
+                "ZINDER_WALLET__SECONDARY_PATH",
+                sandbox.path().join("wallet-secondary"),
+            );
+    } else {
+        command.env("ZINDER_STORAGE__PATH", sandbox.path().join("canonical"));
+    }
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let outcome = async {
+        // Hold the handshake open. The local probe must already have published
+        // its result by the time ingest sees a connection.
+        let (_connection, _) =
+            tokio::time::timeout(Duration::from_secs(10), ingest.accept()).await??;
+        let (status, body) = http_get(ops, "/readyz").await?;
+        let report: serde_json::Value = serde_json::from_str(&body)?;
+        eyre::ensure!(
+            status == 503 && report["cause"] == "storage_unavailable",
+            "{body}"
+        );
+        let (status, body) = http_get(ops, "/healthz").await?;
+        eyre::ensure!(status == 200, "{body}");
+        let health: serde_json::Value = serde_json::from_str(&body)?;
+        eyre::ensure!(health["capabilities"] == serde_json::json!([]), "{body}");
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    outcome
+}
+
+#[tokio::test]
 async fn readers_only_waits_for_missing_canonical_store() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let ops_addr = allocate_free_port()?;

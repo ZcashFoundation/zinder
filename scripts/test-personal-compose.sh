@@ -19,6 +19,11 @@ compose=(
   --file "$scratch/regtest.yaml"
 )
 cleanup() {
+  local status=$?
+  if ((status != 0)); then
+    "${compose[@]}" ps --all >&2 || true
+    "${compose[@]}" logs --no-color --tail 200 >&2 || true
+  fi
   "${compose[@]}" down --volumes >/dev/null
   rm -rf -- "$scratch"
 }

@@ -5,18 +5,18 @@ mod grpc_healthcheck;
 mod listener;
 mod postgres;
 
-use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
-    ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, RoleCommand,
-    RoleProcess, RuntimeSupervisionError, ServiceIdentity, StartupPhase, SupervisedRuntime,
-    SupervisedTasks, WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF, guard_public_grpc_bind,
-    install_metrics_recorder_for_service, load_role_config, run_role_process,
-    spawn_ops_endpoint_for, spawn_wallet_projection_wake,
+    ErrorChain, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError, Readiness,
+    RoleCommand, RoleProcess, RuntimeSupervisionError, ServiceIdentity, StartupPhase,
+    SupervisedRuntime, SupervisedTasks, WALLET_PROJECTION_WAKE_RECONNECT_BACKOFF,
+    guard_public_grpc_bind, install_metrics_recorder_for_service, load_role_config,
+    run_role_process, spawn_ops_endpoint_for, spawn_wallet_projection_wake,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
@@ -24,7 +24,7 @@ use self::listener::{QueryListener, serve_listener};
 use crate::{
     AdmittedIngestControl, ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
     OrderedBroadcaster, WalletEndpointMetadata, WalletQueryApi, WalletServingPairConfig,
-    WalletServingPairPublisher, WalletServingQuery, WalletServingReadiness,
+    WalletServingPairPublisher, WalletServingQuery, WalletServingReadiness, probe_reader_stores,
     spawn_wallet_ingest_control_readiness_probe,
 };
 
@@ -240,9 +240,28 @@ async fn serve_query(
         .await;
     }
     let startup_cancel = runtime.shutdown_requested();
-    let serving_readiness = WalletServingReadiness::new(readiness.clone());
+    let mut ops_handle = spawn_ops_endpoint_for(
+        SERVICE.name,
+        query_config.ops_listen_addr,
+        env!("CARGO_PKG_VERSION"),
+        encode_zinder_native_chain_name(query_config.network),
+        readiness.clone(),
+        Arc::from([]),
+    )
+    .await?;
+    tokio::select! {
+        error = OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
+        () = startup_cancel.cancelled() => return Ok(()),
+        stores = probe_reader_stores(
+            &query_config.storage,
+            Some(&query_config.wallet_primary_path),
+            query_config.network,
+            &readiness,
+        ) => stores?,
+    }
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = tokio::select! {
+        error = OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
         outcome = AdmittedIngestControl::connect(
             &query_config.ingest_control_addr,
             query_config.ingest_control_bearer_token.as_ref(),
@@ -262,6 +281,7 @@ async fn serve_query(
             return Ok(());
         }
     };
+    let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let node_broadcast =
         build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
 
@@ -286,6 +306,7 @@ async fn serve_query(
         epoch_pin_retention: query_config.epoch_pin_retention,
     };
     let (pair_publisher, pair_slot) = tokio::select! {
+        error = OpsEndpointHandle::startup_failure(ops_handle.as_mut()) => return Err(error.into()),
         outcome = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
             pair_config,
             serving_readiness.clone(),
@@ -320,24 +341,15 @@ async fn serve_query(
                 query_config.tree_state_replay_waiters_per_slot,
             );
     let endpoint_metadata = endpoint_metadata(&query_config);
-    // `/healthz` keeps the capabilities it starts with, so a store without
-    // transaction bodies takes its first archive sample of the byte node
-    // before the snapshot. `ServerInfo` follows later samples.
+    // The startup snapshot includes the first sample of the node that
+    // supplies omitted transaction bodies. ServerInfo follows later samples.
     if !take_first_byte_sample(query.refresh_transaction_byte_evidence(), &startup_cancel).await {
         return Ok(());
     }
-    let native_endpoint_capabilities = query.native_endpoint_capabilities().clone();
-    let advertised_capabilities = native_endpoint_capabilities.shared_identifiers();
     let start_api_phase = StartupPhase::StartApi.start();
-    let ops_handle = spawn_ops_endpoint_for(
-        SERVICE.name,
-        query_config.ops_listen_addr,
-        env!("CARGO_PKG_VERSION"),
-        encode_zinder_native_chain_name(query_config.network),
-        readiness.clone(),
-        advertised_capabilities,
-    )
-    .await?;
+    if let Some(handle) = &ops_handle {
+        handle.advertise_capabilities(query.native_endpoint_capabilities().shared_identifiers());
+    }
     let cancel = runtime.stopping();
     let node_readiness_handle = query.spawn_node_readiness_probe(
         serving_readiness.clone(),

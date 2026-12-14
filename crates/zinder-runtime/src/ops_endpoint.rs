@@ -114,6 +114,23 @@ impl OpsEndpointHandle {
         self.local_addr.map_err(Into::into)
     }
 
+    /// Selects against startup work that can wait indefinitely. An endpoint
+    /// that stops before supervision begins has failed, even on a clean exit.
+    /// With operations disabled this stays pending.
+    pub async fn startup_failure(endpoint: Option<&mut Self>) -> crate::RuntimeSupervisionError {
+        let Some(endpoint) = endpoint else {
+            return std::future::pending().await;
+        };
+        let task = "operations endpoint";
+        match endpoint.wait().await {
+            Ok(()) => crate::RuntimeSupervisionError::TaskStopped { task },
+            Err(error) => crate::RuntimeSupervisionError::TaskFailed {
+                task,
+                source: crate::RuntimeTaskFailure::Operations(error),
+            },
+        }
+    }
+
     /// Waits for the operational server task to exit.
     ///
     /// This method is cancellation-safe. A caller may select on it alongside
