@@ -429,6 +429,204 @@ pub(crate) async fn every_stored_chain_read_answers_from_the_served_chain<H: Rea
     endpoint.shut_down().await
 }
 
+/// Every `ChainIndex` answer at the served epoch states the coverage of the
+/// reader that answered it, the coverage `VisibleTipBlock` states.
+pub(crate) async fn every_chain_index_answer_states_its_coverage<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let (chain, _mined) = chain_with_mined_transaction(RawBlobRetention::All)?;
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let mut endpoint = ChainIndexEndpoint::serve(&mut harness).await?;
+    let coverage = endpoint
+        .clients
+        .chain
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
+        .await?
+        .into_inner()
+        .chain_view
+        .and_then(|chain_view| chain_view.coverage)
+        .ok_or_else(|| eyre!("VisibleTipBlock stated no coverage"))?;
+
+    let mut views = unary_answer_views(&mut endpoint.clients.chain).await?;
+    views.extend(streamed_answer_views(&mut endpoint.clients).await?);
+    for (method, chain_view) in views {
+        assert_eq!(
+            chain_view
+                .and_then(|chain_view| chain_view.coverage)
+                .as_ref(),
+            Some(&coverage),
+            "{method}"
+        );
+    }
+    endpoint.shut_down().await
+}
+
+/// The chain view of each unary `ChainIndex` read that answers from storage.
+async fn unary_answer_views(
+    clients: &mut ChainIndexClient<Channel>,
+) -> eyre::Result<Vec<(&'static str, Option<chain::ChainView>)>> {
+    let selector = || chain::BlockSelectorRequest {
+        selector: Some(chain::BlockSelector {
+            selector: Some(chain::block_selector::Selector::Height(MINED_HEIGHT)),
+        }),
+        at_epoch_id: None,
+        at_visible_tip: None,
+    };
+    Ok(vec![
+        (
+            "SettledTipBlock",
+            clients
+                .settled_tip_block(chain::SettledTipBlockRequest::default())
+                .await?
+                .into_inner()
+                .chain_view,
+        ),
+        (
+            "BlockIdBySelector",
+            clients
+                .block_id_by_selector(selector())
+                .await?
+                .into_inner()
+                .chain_view,
+        ),
+        (
+            "BlockHeaderBySelector",
+            clients
+                .block_header_by_selector(selector())
+                .await?
+                .into_inner()
+                .chain_view,
+        ),
+        (
+            "CompactBlock",
+            compact_block_at_height(clients, MINED_HEIGHT).await?,
+        ),
+        (
+            "FullBlock",
+            clients
+                .full_block(chain::FullBlockRequest {
+                    height: MINED_HEIGHT,
+                    at_epoch_id: None,
+                    at_visible_tip: None,
+                })
+                .await?
+                .into_inner()
+                .chain_view,
+        ),
+        (
+            "TreeStateAtHeight",
+            clients
+                .tree_state_at_height(chain::TreeStateAtHeightRequest {
+                    height: TIP,
+                    at_epoch_id: None,
+                    at_visible_tip: None,
+                })
+                .await?
+                .into_inner()
+                .chain_view,
+        ),
+        (
+            "LatestTreeStateCheckpoint",
+            clients
+                .latest_tree_state_checkpoint(chain::LatestTreeStateCheckpointRequest::default())
+                .await?
+                .into_inner()
+                .chain_view,
+        ),
+    ])
+}
+
+async fn compact_block_at_height(
+    clients: &mut ChainIndexClient<Channel>,
+    height: u32,
+) -> eyre::Result<Option<chain::ChainView>> {
+    Ok(clients
+        .compact_block(chain::CompactBlockRequest {
+            height,
+            at_epoch_id: None,
+            at_visible_tip: None,
+        })
+        .await?
+        .into_inner()
+        .chain_view)
+}
+
+/// The chain view of the first message of each `ChainIndex` stream that
+/// answers from storage.
+async fn streamed_answer_views(
+    clients: &mut NativeIndexClients,
+) -> eyre::Result<Vec<(&'static str, Option<chain::ChainView>)>> {
+    let compact_header = clients
+        .chain
+        .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
+            start_height: 1,
+            end_height: TIP,
+            ..chain::CompactBlocksInRangeRequest::default()
+        })
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .and_then(|chunk| {
+            if let Some(chain::compact_blocks_in_range_chunk::Body::Header(chain_view)) = chunk.body
+            {
+                Some(chain_view)
+            } else {
+                None
+            }
+        });
+    let nullifier_header = clients
+        .chain
+        .compact_nullifiers_in_range(chain::CompactNullifiersInRangeRequest {
+            start_height: 1,
+            end_height: TIP,
+            ..chain::CompactNullifiersInRangeRequest::default()
+        })
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .and_then(|chunk| {
+            if let Some(chain::compact_nullifiers_in_range_chunk::Body::Header(chain_view)) =
+                chunk.body
+            {
+                Some(chain_view)
+            } else {
+                None
+            }
+        });
+    let full_block = clients
+        .chain
+        .full_blocks_in_range(chain::FullBlocksInRangeRequest {
+            start_height: 1,
+            end_height: TIP,
+            at_epoch_id: None,
+            at_visible_tip: None,
+        })
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .and_then(|chunk| chunk.chain_view);
+    let mut views = vec![
+        ("CompactBlocksInRange", compact_header),
+        ("CompactNullifiersInRange", nullifier_header),
+        ("FullBlocksInRange", full_block),
+    ];
+    for family in [
+        chain::ChainEventStreamFamily::Visible,
+        chain::ChainEventStreamFamily::Settled,
+    ] {
+        views.push((
+            "ChainEvents",
+            first_streamed_event(clients, family).await?.chain_view,
+        ));
+    }
+    Ok(views)
+}
+
 /// Checks the header, full block, full-block range, and nullifier range
 /// reads against `chain`.
 async fn assert_block_reads(
