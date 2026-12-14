@@ -397,8 +397,8 @@ async fn execute_wallet(
     let (tip_change_watcher, chain_event_wake, tip_publisher_handle) =
         spawn_tip_change_feed(&ingest_control, &cancel);
     let (grpc_adapter, chain_view_publisher_handle) = match chain_view {
-        Some((chain_view_publisher, chain_view_slot)) => (
-            grpc_adapter.with_chain_view(chain_view_slot),
+        Some((chain_view_publisher, chain_view_slot, chain_view_admission)) => (
+            grpc_adapter.with_chain_view(chain_view_slot, chain_view_admission),
             Some(
                 chain_view_publisher
                     .with_chain_event_wake(chain_event_wake.clone())
@@ -480,11 +480,12 @@ async fn execute_wallet(
 /// It follows the same canonical primary as the serving pair, in its own
 /// secondary generations under `<storage.secondary_path>/chain-view`, and
 /// admits each writer commit by the same persisted evidence, without the
-/// wallet projection. Its readiness is detached from the runtime's: a chain
-/// view that stalls only stops being ahead of the pair, so the chain-only
-/// methods fall back to the pair, while a publisher that fails stops the
-/// server as the pair publisher's failure does. Returns `None` once
-/// `shutdown` is cancelled.
+/// wallet projection. Its readiness is detached from the runtime's, and its
+/// canonical admission, returned beside its slot, only decides whether the
+/// adapter reads the chain view: a chain view that stalls or loses admission
+/// stops being read, so the chain-only methods fall back to the pair, while a
+/// publisher that fails stops the server as the pair publisher's failure
+/// does. Returns `None` once `shutdown` is cancelled.
 async fn bootstrap_chain_view(
     lightwalletd_config: &LightwalletdConfig,
     ingest_control: &AdmittedIngestControl,
@@ -493,10 +494,13 @@ async fn bootstrap_chain_view(
     Option<(
         light_wallet_serving::LightWalletPublisher,
         CanonicalReaderSlot,
+        zinder_runtime::ComposedReadiness,
     )>,
     LightwalletdConfigError,
 > {
-    light_wallet_serving::LightWalletPublisher::bootstrap(
+    let readiness = light_wallet_serving::LightWalletServingReadiness::new(Readiness::default());
+    let admission = readiness.dependencies().canonical_admission().clone();
+    let bootstrapped = light_wallet_serving::LightWalletPublisher::bootstrap(
         light_wallet_serving::LightWalletServingConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
             canonical_secondary_root: lightwalletd_config
@@ -514,13 +518,15 @@ async fn bootstrap_chain_view(
             lag_threshold: lightwalletd_config
                 .storage
                 .secondary_replica_lag_threshold_chain_epochs,
+            exports_serving_gauges: false,
         },
-        light_wallet_serving::LightWalletServingReadiness::new(Readiness::default()),
+        readiness,
         zinder_runtime::CanonicalWriterStatusClient::from_channel(ingest_control.channel()),
         shutdown,
     )
     .await
-    .map_err(LightwalletdConfigError::LightWalletServing)
+    .map_err(LightwalletdConfigError::LightWalletServing)?;
+    Ok(bootstrapped.map(|(publisher, slot)| (publisher, slot, admission)))
 }
 
 /// Directory under the canonical secondary root that holds the chain view's
@@ -610,6 +616,7 @@ async fn execute_light_wallet(
             lag_threshold: lightwalletd_config
                 .storage
                 .secondary_replica_lag_threshold_chain_epochs,
+            exports_serving_gauges: true,
         },
         serving_readiness.clone(),
         zinder_runtime::CanonicalWriterStatusClient::from_channel(ingest.channel()),

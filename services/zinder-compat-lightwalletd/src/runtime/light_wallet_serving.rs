@@ -280,6 +280,11 @@ pub(crate) struct LightWalletServingConfig {
     pub(crate) convergence_attempts: u8,
     pub(crate) staleness_ceiling: Duration,
     pub(crate) lag_threshold: u64,
+    /// Whether the publisher exports the `canonical_secondary` resource
+    /// gauges and the `reader_published` visibility stage. The wallet-serving
+    /// chain view leaves them to the serving pair, whose canonical secondary
+    /// reports under the same labels.
+    pub(crate) exports_serving_gauges: bool,
 }
 
 pub(crate) struct LightWalletPublisher {
@@ -528,7 +533,7 @@ impl LightWalletPublisher {
         let mut recycled = None;
         if let Some(retired) = self.retired.take() {
             match Arc::try_unwrap(retired).map(RocksDbCanonicalReader::into_secondary) {
-                Ok(Ok(secondary)) => recycled = Some(secondary),
+                Ok(Ok(secondary)) => recycled = Some(Box::new(secondary)),
                 Ok(Err(reader)) => {
                     self.retired = Some(Arc::new(reader));
                     return;
@@ -634,9 +639,11 @@ impl LightWalletPublisher {
         self.retired = Some(std::mem::replace(&mut self.active, Arc::clone(&reader)));
         self.active_generation = candidate_generation;
         self.readiness.publish_served_epoch(&reader);
-        let served_epoch = reader.chain_epoch();
-        self.visibility
-            .observe_commit(served_epoch.id, served_epoch.created_at);
+        if self.config.exports_serving_gauges {
+            let served_epoch = reader.chain_epoch();
+            self.visibility
+                .observe_commit(served_epoch.id, served_epoch.created_at);
+        }
         // The writer can park between the first fetch and the one that
         // attested the candidate; the attesting status decides, as at bootstrap.
         let visible_height = reader.event_fence().visible_tip().height.value();
@@ -660,6 +667,9 @@ impl LightWalletPublisher {
     /// The memory sample looks up every table file's reader, so it runs on
     /// the blocking pool instead of the publisher task.
     async fn record_resource_gauges(&self) {
+        if !self.config.exports_serving_gauges {
+            return;
+        }
         self.resources
             .record_resource_gauges(StoreRole::CanonicalSecondary);
         if !self.instance_memory_throttle.should_sample() {
@@ -937,7 +947,7 @@ struct CandidateGeneration<'a> {
     /// The slot's secondary, still open from its last publication and held by
     /// nothing else, which convergence catches up in place; `None` opens a
     /// new one.
-    recycled: Option<RocksDbCanonicalSecondary>,
+    recycled: Option<Box<RocksDbCanonicalSecondary>>,
 }
 
 struct CandidateFenceProbe<'a> {
@@ -1036,23 +1046,20 @@ async fn converge_candidate<'a>(
     if shutdown.is_cancelled() {
         return Ok(None);
     }
-    let opened = match generation.recycled {
-        Some(secondary) => {
-            record_candidate_prepared("recycled");
-            Ok(secondary)
-        }
-        None => {
-            record_candidate_prepared("cold");
-            open_generation(
-                config,
-                CandidateGeneration {
-                    resources: generation.resources,
-                    generation: generation.generation,
-                    recycled: None,
-                },
-            )
-            .await
-        }
+    let opened = if let Some(secondary) = generation.recycled {
+        record_candidate_prepared("recycled");
+        Ok(*secondary)
+    } else {
+        record_candidate_prepared("cold");
+        open_generation(
+            config,
+            CandidateGeneration {
+                resources: generation.resources,
+                generation: generation.generation,
+                recycled: None,
+            },
+        )
+        .await
     };
     if shutdown.is_cancelled() {
         close_unpublished_generation(opened.ok()).await;

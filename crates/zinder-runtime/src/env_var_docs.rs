@@ -1413,9 +1413,10 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       serving pair. The trade-off: for a few milliseconds after each block, those \
                       methods can report a tip one block ahead of what UTXO, history and transaction \
                       answers reflect; each answer still reads one pinned epoch, and the chain view \
-                      is used only while its tip is exactly one block above the pair's. Costs one \
-                      more canonical secondary and its block cache. Light-wallet serving ignores \
-                      it. Defaults to `false`.",
+                      is used only while its publisher admits traffic and its tip is exactly one \
+                      block above the pair's, at a newer chain epoch. Costs one more canonical \
+                      secondary and its block cache. Light-wallet serving ignores it. Defaults to \
+                      `false`.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",

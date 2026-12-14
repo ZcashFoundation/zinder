@@ -40,6 +40,7 @@ use zinder_query::{
     OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
     WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair,
 };
+use zinder_runtime::ReadinessState;
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
@@ -867,10 +868,20 @@ async fn recover_after_lean_publication(
 }
 
 /// A wallet adapter that reads its pair from `pair` and, when given, its
-/// chain-only methods from `chain_view`.
+/// chain-only methods from `chain_view`, whose publisher admits traffic.
 fn wallet_with_chain_view(
     pair: &Generation,
     chain_view: Option<&Generation>,
+) -> eyre::Result<LightwalletdGrpcAdapter<WalletServingQuery<()>>> {
+    wallet_with_chain_view_admitting(pair, chain_view, ReadinessState::ready(None))
+}
+
+/// [`wallet_with_chain_view`] with the chain view publisher's admission at
+/// `admission`.
+fn wallet_with_chain_view_admitting(
+    pair: &Generation,
+    chain_view: Option<&Generation>,
+    admission: ReadinessState,
 ) -> eyre::Result<LightwalletdGrpcAdapter<WalletServingQuery<()>>> {
     let (slot, _updater) =
         WalletServingPairSlot::with_updater(pair.read_pair()?, EpochPinRetention::default());
@@ -878,7 +889,13 @@ fn wallet_with_chain_view(
         .with_tip_wait(tip_wait(Duration::from_millis(50)));
     Ok(match chain_view {
         Some(chain_view) => {
-            adapter.with_chain_view(CanonicalReaderSlot::new(Arc::clone(&chain_view.canonical)))
+            let readiness =
+                zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+            readiness.publish_admission(admission);
+            adapter.with_chain_view(
+                CanonicalReaderSlot::new(Arc::clone(&chain_view.canonical)),
+                readiness,
+            )
         }
         None => adapter,
     })
@@ -955,5 +972,101 @@ async fn a_chain_view_more_than_a_block_ahead_is_never_read() -> eyre::Result<()
     // Two blocks ahead means the wallet projection is not keeping up: the
     // chain-only methods stay with the pair rather than run further ahead.
     assert_eq!(latest_block(&wallet).await?.height, u64::from(LAGGING_TIP));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chain_view_whose_publisher_refuses_traffic_is_never_read() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let wallet = wallet_with_chain_view_admitting(
+        &readers.lagging,
+        Some(&readers.leading),
+        ReadinessState::not_ready(zinder_runtime::ReadinessCause::WriterStatusUnavailable),
+    )?;
+
+    // The chain view is a block ahead, but its publisher withdrew admission.
+    assert_eq!(latest_block(&wallet).await?.height, u64::from(LAGGING_TIP));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_chain_view_no_newer_than_the_pair_is_never_read() -> eyre::Result<()> {
+    // The chain view is a block above the pair, but the pair's chain epoch
+    // is newer, as after a reorg to a shorter chain that the pair already
+    // admitted: the chain view's block is a branch the pair has displaced.
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(SERVED_TIP);
+    let mut chain_view_writer = lagging_writer(&chain)?;
+    chain_view_writer.append_live_block(&chain)?;
+    let chain_view = Generation::admit(&mut chain_view_writer)?;
+    let mut pair_writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(LAGGING_TIP - 2)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    pair_writer.append_live_block(&chain)?;
+    pair_writer.append_live_block(&chain)?;
+    let pair = Generation::admit(&mut pair_writer)?;
+    let wallet = wallet_with_chain_view(&pair, Some(&chain_view))?;
+
+    assert_eq!(latest_block(&wallet).await?.height, u64::from(LAGGING_TIP));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_point_read_above_the_chain_view_tip_reads_the_pair() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let with_chain_view = wallet_with_chain_view(&readers.lagging, Some(&readers.leading))?;
+    let pair_only = wallet_with_chain_view(&readers.lagging, None)?;
+    let above = || Request::new(block_id(u64::from(SERVED_TIP + 1), &[]));
+
+    // Neither view has the block: the request waits on the pair, as it does
+    // without a chain view, instead of waiting on the chain view.
+    let with_chain_view = with_chain_view
+        .get_block(above())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a block above every tip must be refused"))?;
+    let pair_only = pair_only
+        .get_block(above())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a block above every tip must be refused"))?;
+    assert_eq!(with_chain_view.code(), pair_only.code());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_served_block_methods_read_the_chain_view() -> eyre::Result<()> {
+    let readers = Readers::new(&NextBlock::Served)?;
+    let wallet = wallet_with_chain_view(&readers.lagging, Some(&readers.leading))?;
+    let tip = latest_block(&wallet).await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(wallet.into_server())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut client = lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(
+        format!("http://{addr}"),
+    )
+    .await?;
+
+    // Through the generated server, block and range requests take the
+    // encoded paths, which read the chain view too.
+    let block = client
+        .get_block(block_id(tip.height, &[]))
+        .await?
+        .into_inner();
+    assert_eq!(block.hash, tip.hash);
+    let mut blocks = client
+        .get_block_range(range(u64::from(LAGGING_TIP), tip.height))
+        .await?
+        .into_inner();
+    let mut heights = Vec::new();
+    while let Some(block) = blocks.next().await {
+        heights.push(block?.height);
+    }
+    assert_eq!(heights, [u64::from(LAGGING_TIP), tip.height]);
+    server.abort();
     Ok(())
 }

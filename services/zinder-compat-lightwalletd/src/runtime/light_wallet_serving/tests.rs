@@ -858,6 +858,7 @@ async fn bootstrap_rejects_a_writer_fence_with_a_different_visible_block_count()
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_millis(50),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
 
     let outcome = LightWalletPublisher::bootstrap_without_shutdown(
@@ -915,6 +916,7 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
         convergence_attempts: 1,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let bootstrap = tokio::spawn(async move {
         LightWalletPublisher::bootstrap_without_shutdown(
@@ -987,6 +989,7 @@ async fn a_writer_that_never_answers_its_status_reaches_the_staleness_ceiling()
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_millis(50),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, _slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -1070,6 +1073,7 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -1170,10 +1174,15 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// After the first replacement, each commit catches the retired generation's
-/// open secondary up in place instead of opening a new one.
-#[tokio::test]
-async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std::error::Error>> {
+/// Bootstraps a publisher on a one-block store, publishes the fixture's two
+/// later commits one refresh each, and returns the rendered metrics.
+#[expect(
+    clippy::future_not_send,
+    reason = "The current-thread tests poll the publisher on the thread that owns the metrics recorder."
+)]
+async fn publish_two_commits(
+    exports_serving_gauges: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let rendered_metrics = recorder.handle();
     let _recorder_guard = metrics::set_default_local_recorder(&recorder);
@@ -1196,8 +1205,10 @@ async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std:
                 .await
         }
     });
-    let config =
-        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let config = LightWalletServingConfig {
+        exports_serving_gauges,
+        ..light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?
+    };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
         LightWalletServingReadiness::with_node_observed(Readiness::default()),
@@ -1221,15 +1232,34 @@ async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std:
         primary = next_primary;
         control.set_writer_status(lifecycle_writer_status(&primary));
         publisher.refresh().await;
+        publisher.record_resource_gauges().await;
         assert_eq!(
             slot.peek_visible_tip_height(),
             block.height,
             "each commit is published"
         );
     }
+    let rendered = rendered_metrics.render();
 
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let publisher_handle = publisher.spawn(cancel.clone(), drained.clone());
+    cancel.cancel();
+    drained.cancel();
+    publisher_handle.await??;
+    drop(slot);
+    let _ = shutdown_sender.send(());
+    server.await??;
+    Ok(rendered)
+}
+
+/// After the first replacement, each commit catches the retired generation's
+/// open secondary up in place instead of opening a new one.
+#[tokio::test]
+async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let rendered = publish_two_commits(true).await?;
     let prepared = |kind: &str| {
-        rendered_metrics.render().lines().find_map(|line| {
+        rendered.lines().find_map(|line| {
             line.strip_prefix("zinder_compat_light_wallet_candidate_prepared_total{kind=\"")?
                 .strip_prefix(kind)?
                 .strip_prefix("\"} ")?
@@ -1241,16 +1271,32 @@ async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std:
     // replacement reuses the slot the first one retired.
     assert_eq!(prepared("cold"), Some(2));
     assert_eq!(prepared("recycled"), Some(1));
+    assert!(rendered.lines().any(|line| {
+        line.starts_with("zinder_store_block_cache_capacity_bytes{")
+            && line.contains("store_role=\"canonical_secondary\"")
+    }));
+    Ok(())
+}
 
-    let cancel = CancellationToken::new();
-    let drained = CancellationToken::new();
-    let publisher_handle = publisher.spawn(cancel.clone(), drained.clone());
-    cancel.cancel();
-    drained.cancel();
-    publisher_handle.await??;
-    drop(slot);
-    let _ = shutdown_sender.send(());
-    server.await??;
+/// A publisher that leaves the serving gauges to the serving pair, as the
+/// wallet-serving chain view does, exports none of them, so it never
+/// overwrites the pair's `canonical_secondary` gauges.
+#[tokio::test]
+async fn a_publisher_without_serving_gauges_exports_none() -> Result<(), Box<dyn std::error::Error>>
+{
+    let rendered = publish_two_commits(false).await?;
+    assert!(
+        !rendered
+            .lines()
+            .any(|line| line.contains("store_role=\"canonical_secondary\"")),
+        "no canonical_secondary series: {rendered}"
+    );
+    assert!(
+        !rendered
+            .lines()
+            .any(|line| line.contains("reader_published")),
+        "no reader_published visibility samples: {rendered}"
+    );
     Ok(())
 }
 
@@ -1305,6 +1351,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -1465,6 +1512,7 @@ async fn publisher_lifecycle_replaces_and_preserves_readiness_while_leased()
         convergence_attempts: 4,
         staleness_ceiling,
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -2216,6 +2264,7 @@ fn light_wallet_serving_config(
         convergence_attempts: 4,
         staleness_ceiling,
         lag_threshold: 0,
+        exports_serving_gauges: true,
     })
 }
 
@@ -2270,6 +2319,7 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -2381,6 +2431,7 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -2466,6 +2517,7 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -2604,6 +2656,7 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
         convergence_attempts: 4,
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 4,
+        exports_serving_gauges: true,
     };
     let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
@@ -2762,6 +2815,7 @@ impl LongRangeHarness {
             convergence_attempts: 4,
             staleness_ceiling: Duration::from_mins(1),
             lag_threshold: 0,
+            exports_serving_gauges: true,
         };
         let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
             config,
