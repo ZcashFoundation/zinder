@@ -190,8 +190,8 @@ class Fixture:
         require(not reply.get('error'), f'Regtest {method} failed')
         return reply['result']
 
-    def fence(self, height):
-        run(*self.fixture, 'status', timeout=240)
+    def fence(self, height, *, timeout=180):
+        run(*self.fixture, 'status', '--timeout', str(timeout), timeout=timeout + 60)
         ready = self.ready()
         require(ready['current_tip'] == height, 'unexpected Regtest height')
         self.anchor = {'height': height, 'hash': ready['current_hash']}
@@ -433,7 +433,7 @@ class Fixture:
         require(block['tx'][1:] == [spend_id] and self.coins() == funds[1:],
                 'the original spend did not mine again on the winning branch')
         self.mine_to(ARCHIVE_TIP)
-        self.fence(ARCHIVE_TIP)
+        self.fence(ARCHIVE_TIP, timeout=900)
         self.start_publisher()
         self.published(ARCHIVE_TIP - 9)
         maps = self.report['publications'][-1]['maps']
@@ -515,7 +515,7 @@ class Fixture:
         print('Mining unrelated Regtest coinbases to reach the display privacy floor', file=sys.stderr)
         self.mine_to(BEFORE - 1)
         parent, replacement = self.prepare_replacement()
-        self.fence(BEFORE)
+        self.fence(BEFORE, timeout=900)
         require(self.coins() == funds, 'another output credited the watched wallet')
         initial = self.expected(funds)
         self.report['expected'] = {'initial': initial}
