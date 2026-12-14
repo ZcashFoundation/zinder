@@ -3,7 +3,7 @@
 //! time.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -44,6 +44,9 @@ struct State {
     /// lookup never blocks a `Transaction` point lookup with reserved slots.
     flights: HashMap<FlightKey, (u64, WeakShared<BoxFuture<'static, FetchOutcome>>)>,
     next_flight: u64,
+    /// Transactions with a body read started before their lookup placed
+    /// them, so a second lookup of the same id does not start another.
+    prefetching: HashSet<TransactionId>,
 }
 
 impl TransactionBytes {
@@ -70,6 +73,26 @@ impl TransactionBytes {
 
     pub(super) fn cache_populated(&self) -> &Notify {
         &self.cache_populated
+    }
+
+    /// Claims an early body read of `transaction_id`, unless its bytes are
+    /// cached under any digest, a fetch of them is running, or another early
+    /// read of it holds the claim. The returned claim gives it back on drop.
+    pub(super) fn claim_prefetch(&self, transaction_id: TransactionId) -> Option<PrefetchClaim> {
+        {
+            let mut state = self.state.lock();
+            let known = state.cache.holds(transaction_id)
+                || state.flights.iter().any(|((id, _, _), (_, weak))| {
+                    *id == transaction_id && weak.upgrade().is_some()
+                });
+            if known || !state.prefetching.insert(transaction_id) {
+                return None;
+            }
+        }
+        Some(PrefetchClaim {
+            state: Arc::clone(&self.state),
+            transaction_id,
+        })
     }
 
     /// Returns the cached bytes of `mined`, joins a fetch of `kind` already
@@ -157,6 +180,18 @@ impl TransactionBytes {
     }
 }
 
+/// An early body read's claim on its transaction id.
+pub(super) struct PrefetchClaim {
+    state: Arc<Mutex<State>>,
+    transaction_id: TransactionId,
+}
+
+impl Drop for PrefetchClaim {
+    fn drop(&mut self) {
+        self.state.lock().prefetching.remove(&self.transaction_id);
+    }
+}
+
 fn key_of(mined: &MinedTransactionDigest) -> CacheKey {
     (mined.location.transaction_id, mined.serialized_bytes_digest)
 }
@@ -173,9 +208,16 @@ pub(super) struct TransactionCache {
     lru: BTreeMap<u64, CacheKey>,
     clock: u64,
     bytes: usize,
+    /// Cached entries per transaction id, across digests.
+    ids: HashMap<TransactionId, usize>,
 }
 
 impl TransactionCache {
+    /// Whether bytes of `transaction_id` are cached under any digest.
+    pub(super) fn holds(&self, transaction_id: TransactionId) -> bool {
+        self.ids.contains_key(&transaction_id)
+    }
+
     pub(super) fn get(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
         let (tick, bytes) = self.entries.get_mut(&key)?;
         self.lru.remove(tick);
@@ -195,12 +237,19 @@ impl TransactionCache {
             };
             if let Some((_, removed)) = self.entries.remove(&oldest) {
                 self.bytes -= removed.len();
+                if let Some(count) = self.ids.get_mut(&oldest.0) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.ids.remove(&oldest.0);
+                    }
+                }
             }
         }
         self.clock += 1;
         self.bytes += bytes.len();
         self.lru.insert(self.clock, key);
         self.entries.insert(key, (self.clock, bytes));
+        *self.ids.entry(key.0).or_default() += 1;
     }
 
     #[cfg(test)]

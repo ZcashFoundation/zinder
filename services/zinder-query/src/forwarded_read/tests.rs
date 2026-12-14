@@ -1503,3 +1503,138 @@ async fn dropping_the_guard_stops_the_warning_task_and_logs_what_is_left() -> Re
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_rate_limited_prefetch_is_counted_like_any_node_call() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let node = TransactionNode::start(true, |_| RpcReply::rate_limited())?;
+    let limit = ForwardedReadLimit::default();
+    let target = mined(6, &[0x55]);
+    let prefetch = limit
+        .prefetch_transaction_bytes(
+            &node.source()?,
+            target.location.transaction_id,
+            ForwardedReadKind::Transaction,
+            limit.deadline(),
+        )
+        .ok_or_else(|| eyre!("an uncached transaction must be prefetched"))?;
+
+    assert!(prefetch.matching(&target).await.is_none());
+    assert!(handle.render().contains(
+        "zinder_forwarded_read_refusals_total{kind=\"transaction\",reason=\"node_rate_limited\"} 1"
+    ));
+    assert_eq!(
+        limit.node_call_counts(ForwardedReadKind::Transaction),
+        (0, 0)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_known_or_already_prefetched_transaction_is_not_prefetched_again() -> Result<()> {
+    let node = TransactionNode::start(false, mined_reply)?;
+    let source = node.source()?;
+    let limit = ForwardedReadLimit::default();
+    let target = mined(0x31, &[0x55]);
+    let id = target.location.transaction_id;
+    let deadline = limit.deadline();
+
+    let first =
+        limit.prefetch_transaction_bytes(&source, id, ForwardedReadKind::Transaction, deadline);
+    assert!(first.is_some());
+    assert!(
+        limit
+            .prefetch_transaction_bytes(&source, id, ForwardedReadKind::Transaction, deadline)
+            .is_none(),
+        "a second lookup of the same id must not start another early read"
+    );
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit
+            .prefetch_transaction_bytes(&source, id, ForwardedReadKind::Transaction, deadline)
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    node.open();
+    let bytes = limit
+        .mined_transaction_bytes(&source, target, ForwardedReadKind::Transaction, deadline)
+        .await?;
+    assert_eq!(bytes.as_ref(), [0x55]);
+    assert!(
+        limit
+            .prefetch_transaction_bytes(&source, id, ForwardedReadKind::Transaction, deadline)
+            .is_none(),
+        "cached bytes need no early read"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_prefetch_waiting_for_a_slot_serves_bytes_another_lookup_caches() -> Result<()> {
+    let mut node = TransactionNode::start(true, mined_reply)?;
+    let source = node.source()?;
+    let limit = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
+        Some(4),
+        Some(5_000),
+        Some(4),
+        None,
+    )?);
+    let mut held = Vec::new();
+    while let Ok(slot) = limit
+        .node_call_slot(
+            ForwardedReadKind::Transaction,
+            Instant::now() + Duration::from_millis(20),
+        )
+        .await
+    {
+        held.push(slot);
+    }
+    let target = mined(0x32, &[0x55]);
+    let prefetch = limit
+        .prefetch_transaction_bytes(
+            &source,
+            target.location.transaction_id,
+            ForwardedReadKind::Transaction,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .ok_or_else(|| eyre!("an uncached transaction must be prefetched"))?;
+    let served = tokio::spawn({
+        let (limit, source) = (limit.clone(), source.clone());
+        async move {
+            limit
+                .mined_transaction_bytes_after_prefetch(&source, target, prefetch)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while limit.node_call_counts(ForwardedReadKind::Transaction).1 != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    let history = limit
+        .mined_transaction_bytes(
+            &source,
+            target,
+            ForwardedReadKind::History,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await?;
+    assert_eq!(history.as_ref(), [0x55]);
+    let bytes = tokio::time::timeout(Duration::from_secs(1), served)
+        .await
+        .map_err(|_| {
+            eyre!("the lookup kept waiting for its prefetch after the body was cached")
+        })???;
+    assert_eq!(bytes.as_ref(), [0x55]);
+    assert_eq!(node.calls().len(), 1);
+    drop(held);
+    Ok(())
+}

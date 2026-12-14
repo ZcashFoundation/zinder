@@ -145,14 +145,15 @@ impl ColdTransactionSource {
         &self,
         transaction_id: zinder_core::TransactionId,
     ) -> Option<crate::TransactionBytesPrefetch> {
-        self.archive_evidence.load(Ordering::Acquire).then(|| {
-            self.reads.prefetch_transaction_bytes(
-                &self.node,
-                transaction_id,
-                ForwardedReadKind::Transaction,
-                self.reads.deadline(),
-            )
-        })
+        if !self.archive_evidence.load(Ordering::Acquire) {
+            return None;
+        }
+        self.reads.prefetch_transaction_bytes(
+            &self.node,
+            transaction_id,
+            ForwardedReadKind::Transaction,
+            self.reads.deadline(),
+        )
     }
 
     /// Returns the verified mined bytes at `location` charged to `kind`.
