@@ -208,6 +208,31 @@ test used an external gateway. In the
 each client requested one dense range. The gateway refused some disjoint
 reads before they reached a reader.
 
+## Tune gateway admission for dense ranges
+
+If `ohttp_lwd_shed_total{class="heavy"}` rises during concurrent restores
+and readers have capacity to spare, try the following limits on one
+`zodl-ohttp` 2.0.0 gateway first. Save the previous values. Set each key
+once in the host file's existing `[settings]` table, keeping the endpoints
+and replay policy intact.
+
+```toml
+max_inflight_lwd = 160
+max_inflight_lwd_heavy = 128
+```
+
+Heavy calls can occupy at most 128 of the 160 slots. Other calls can use
+the remaining 32. Keep the two-second permit wait. Run the gateway with
+its usual `--config` and `--host-config` files, first with `--check-config`,
+then with `--print-effective-config`. Confirm both limits before restarting.
+
+In the [two-reader comparison](../reference/lightwalletd-compatibility.md#refusals-under-concurrency),
+these limits eliminated the observed gateway refusals but increased tail
+latency. Repeat the workload alongside ordinary wallet calls. Check each
+reader's stream waits and refusals, especially if traffic is uneven or a
+reader goes offline. If calls miss their deadlines or refusals shift to
+the readers, restore the previous settings and restart the gateway.
+
 ## Check the listener
 
 - `zinder_grpc_block_range_admission_refusals_total{reason="client_quota"}`

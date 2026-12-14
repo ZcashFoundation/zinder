@@ -758,6 +758,8 @@ The first range met all three targets. Its longest gap between messages was 12.1
 
 The byte count includes the read that crossed the limit. Message counts show what the client decoded before that read. The RocksDB control starting at 1,730,000 also stopped at 2,898 messages. The five shorter calls reproduced both readers' 1,083,157,403 gRPC bytes in order. The single 10,000-block request still failed.
 
+The SDK used by ZODL Android 3.22.0 also stopped at 2,898 blocks when it requested heights 1,730,000 to 1,739,999 in one call. A driver requested the same heights in 102 calls using the Android processor's batch boundaries. In a separate run, the native Slipstream 0.7.0 fetcher split the range into five 2,000-block calls. Both clients used a private test certificate and returned all 10,000 blocks in order, matching both readers byte for byte. These checks cover block downloads only.
+
 ### Refusals under concurrency
 
 Each client made one call. Mainnet ranges started at height 1,730,000. Starting heights advanced by 400 for disjoint 400-block ranges and by one for overlapping 1,000-block ranges. Medians include inner gRPC refusals. Each pair of columns shows results with gateway connection pooling off and on.
@@ -775,6 +777,10 @@ All five pairs reached 128 simultaneous calls. Each burst of 128 successful disj
 
 Every 208-byte Regtest send returned the expected duplicate code `-27`. The table shows a run that reached both concurrency targets. Three earlier bursts of 128 sends peaked at 121 to 123 calls. These results establish no public capacity figure.
 
+A second development deployment used two PostgreSQL readers at the same frozen Mainnet tip. Six bursts of 128 disjoint 400-block ranges ran for each combination of limits and connection pooling. Each burst started with an empty gateway cache and kept the two-second permit wait. With the default limits, the gateway refused 103 of 768 pooled calls and no unpooled calls. With [160 total slots and 128 heavy slots](../runbooks/oblivious-http-gateway.md#tune-gateway-admission-for-dense-ranges), all 1,536 calls completed. Reader refusals stayed at zero.
+
+The highest per-burst 99th percentile, including refusals, rose from 2.55 to 3.37 seconds with pooling and from 2.36 to 2.49 seconds without it. Separate bursts at the higher limits completed all 512 ranges. All 21 `GetBlock` and `GetTreeState` calls issued while ranges were open matched both readers in less than 375 ms each.
+
 ### Live Testnet payment with the Vizor wallet engine
 
 After NU8 activation, a restored wallet running the prerelease [Vizor v0.0.68-bonsai.8](https://github.com/chainapsis/vizor-wallet/tree/d69f98cba57ffd21dd1f0df6527bdf35c3270cb9) engine sent 0.1 TAZ through Zinder v0.40.1 on Testnet. The gateway forwarded the payment once. The recipient saw it pending before it was mined in block 4,743,729. Restoring both wallets from seed into fresh databases reproduced their addresses, balances, and transaction histories.
@@ -789,7 +795,16 @@ In one Regtest run, all 38 posts came from the simulator. The gateway received n
 
 In a separate [Regtest privacy check](../../scripts/wallet-clients/ohttp/README.md#check-hedging-deadlines-and-reader-privacy), each reader served all five success and refusal cases. The scans before and after the probes found none of the tested addresses, request parameters, or per-call identifiers in either reader's default `info` logs or metric labels. The scans covered transaction IDs in hex and Rust debug byte arrays in both byte orders.
 
-The target deployment still needs its own range timings and ingress log checks. On Testnet a released wallet must restore, sync, send, and observe the mempool with private mode required. When its independent relay is unavailable, the wallet must report failure without retrying directly.
+On the frozen Mainnet deployment, both ingress proxies disabled access logs and limited local logs to one 1 MB file each. The readers saw only the gateway on the sampled h2c connections. None of the tested addresses or heights appeared in the inspected logs or metric labels. Repeating a rejected range produced a gateway request ID that appeared in no other component's logs.
+
+Two locally signed builds from the ZODL Android 3.22.0 release tag exercised Private mode. Local listeners counted direct connection attempts and closed them before any traffic could reach public servers.
+
+- On Testnet, the wallet tried both unavailable relays and displayed **Wallet Disconnected**. It made no direct connection attempt, including after a restart.
+- On the frozen Mainnet snapshot, a fresh empty wallet used temporary endpoints, a test configuration signer, and a private certificate issuer. Stopping the relay displayed **Private connection unavailable**. The wallet made no direct connection attempt during 72 seconds of observation. After the user chose **Keep waiting**, requests resumed through the gateway when the relay restarted.
+
+Explicitly selecting public servers triggered the listeners in both cases. One operator controlled the route. These checks leave the store-distributed app, independent relay operation, and reuse of an existing direct connection unverified.
+
+Any public deployment still needs its own range timings and ingress log checks, including access and retention. On Testnet a released wallet must restore, sync, send, and observe the mempool with private mode required. When its independent relay is unavailable, the wallet must report failure without retrying directly.
 
 ## Request limits
 
