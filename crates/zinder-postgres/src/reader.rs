@@ -338,6 +338,26 @@ pub struct PostgresCanonicalReader {
     shared: Arc<PostgresCanonicalShared>,
 }
 
+fn require_reader_window(
+    stored: u32,
+    minimum: u32,
+    policy: Option<zinder_store::CanonicalReorgPolicy>,
+) -> Result<(), PostgresStoreError> {
+    if stored < minimum {
+        return Err(PostgresStoreError::admission(format!(
+            "store reorg_window_blocks {stored} < required {minimum}"
+        )));
+    }
+    if let Some(expected) = policy.map(zinder_store::CanonicalReorgPolicy::reorg_window_blocks)
+        && stored != expected
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "store reorg_window_blocks {stored} != configured {expected}"
+        )));
+    }
+    Ok(())
+}
+
 impl PostgresCanonicalReader {
     /// Validates reader pool and TLS settings without opening network connections.
     pub fn validate_config(config: &PostgresReaderConfig) -> Result<(), PostgresStoreError> {
@@ -398,21 +418,11 @@ impl PostgresCanonicalReader {
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
             ));
         }
-        if init.reorg_window_blocks < config.min_reorg_window_blocks {
-            return Err(PostgresStoreError::admission(format!(
-                "store reorg_window_blocks {} < required {}",
-                init.reorg_window_blocks, config.min_reorg_window_blocks
-            )));
-        }
-        if let Some(policy) = reorg_policy
-            && init.reorg_window_blocks != policy.reorg_window_blocks()
-        {
-            return Err(PostgresStoreError::admission(format!(
-                "store reorg_window_blocks {} != configured {}",
-                init.reorg_window_blocks,
-                policy.reorg_window_blocks()
-            )));
-        }
+        require_reader_window(
+            init.reorg_window_blocks,
+            config.min_reorg_window_blocks,
+            reorg_policy,
+        )?;
         require_stored_history(
             (
                 config.required_history_from,
