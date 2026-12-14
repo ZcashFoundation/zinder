@@ -915,7 +915,10 @@ owner and lease term in the same transaction.
 
 A transaction batch lookup reads its distinct IDs in one read transaction,
 at most 1,000 IDs per statement, and checks the snapshot pin in that
-transaction. It reads settled transaction bytes after the transaction ends.
+transaction. A batch that needs transaction bodies fetches each live block
+once, even when IDs in different statements refer to that block. The reader
+checks each transaction's offset and length against the shared block bytes.
+It reads settled transaction bytes after the transaction ends.
 Object-store reads therefore hold no pooled connection. A batch answers
 `None` for each ID that retained history does not mine, even on history that
 starts after a checkpoint. A single-ID lookup there fails with

@@ -1011,7 +1011,7 @@ pub(crate) async fn a_reorg_is_served_as_a_visible_chain_event<H: ReaderHarness>
 /// Height of the block that mines the transaction the transaction cases read.
 pub(super) const MINED_HEIGHT: u32 = 3;
 /// Raw bytes of that transaction.
-const MINED_BYTES: &[u8] = b"conformance-mined-transaction";
+pub(super) const MINED_BYTES: &[u8] = b"conformance-mined-transaction";
 
 /// A [`TIP`]-block chain that retains `raw_blob_retention`.
 pub(super) fn chain(raw_blob_retention: RawBlobRetention) -> ChainFixture {
@@ -1019,6 +1019,9 @@ pub(super) fn chain(raw_blob_retention: RawBlobRetention) -> ChainFixture {
         .with_raw_blob_retention(raw_blob_retention)
         .extend_blocks(TIP)
 }
+
+/// Coinbase mined alongside the transaction at [`MINED_HEIGHT`].
+pub(super) const MINED_COINBASE: TransactionId = TransactionId::from_bytes([0x5c; 32]);
 
 /// A [`TIP`]-block chain whose block [`MINED_HEIGHT`] mines a coinbase and,
 /// at index 1, the returned transaction.
@@ -1030,7 +1033,7 @@ pub(super) fn chain_with_mined_transaction(
     let mined = TransactionId::from_bytes([0x5a; 32]);
     let chain = chain
         .with_transaction_rows(FixtureTransactionRows::coinbase(
-            TransactionId::from_bytes([0x5c; 32]),
+            MINED_COINBASE,
             block.height,
             block.hash,
             b"conformance-coinbase".to_vec(),

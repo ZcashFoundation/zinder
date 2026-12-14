@@ -25,7 +25,10 @@ use zinder_testkit::{
 
 use super::super::{
     ReaderHarness,
-    canonical::{MINED_HEIGHT, chain_with_mined_transaction, never_mined, with_coinbases},
+    canonical::{
+        MINED_BYTES, MINED_COINBASE, MINED_HEIGHT, chain_with_mined_transaction, never_mined,
+        with_coinbases,
+    },
     rocksdb::RocksDbReaderHarness,
 };
 use super::PostgresReaderHarness;
@@ -152,6 +155,49 @@ async fn a_checkpointed_batch_on_an_invalidated_reader_fails() -> eyre::Result<(
             "expected an invalidated reader, got {outcome:?}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_checkpointed_batch_slices_distinct_bodies_from_one_live_block() -> eyre::Result<()> {
+    let (chain, mined) = chain_with_mined_transaction(RawBlobRetention::All)?;
+    let readers = PublishedReaders::publish(
+        &CanonicalBaseline::new(&chain)
+            .with_history_floor(BlockHeight::new(1))
+            .with_settled_tip(BlockHeight::new(MINED_HEIGHT - 1)),
+    )?;
+    let ids = [mined, never_mined(), MINED_COINBASE, mined];
+    let (answers, work) = batched(&readers.postgres, &ids).await?;
+    readers.assert_rocksdb_answers(&ids, &answers).await?;
+    assert_eq!(work, TransactionWork::per_read(1));
+    let [Some(tx), None, Some(coinbase), Some(again)] = answers.mined.as_slice() else {
+        return Err(eyre!("expected two transactions, a miss, and a repeat"));
+    };
+    assert_eq!(tx, again);
+    for (answer, bytes) in [
+        (tx, MINED_BYTES),
+        (coinbase, b"conformance-coinbase".as_slice()),
+    ] {
+        let body = answer
+            .transaction_blob
+            .as_ref()
+            .ok_or_else(|| eyre!("missing live body"))?;
+        assert_eq!(body.raw_transaction_bytes, bytes);
+    }
+
+    // Sort the two live hits into separate statements.
+    let mut split = vec![MINED_COINBASE, mined];
+    split.extend((1..STATEMENT_IDS).map(|id| {
+        let mut bytes = [0x5b; 32];
+        bytes[28..].copy_from_slice(&id.to_be_bytes());
+        TransactionId::from_bytes(bytes)
+    }));
+    let (split_answers, work) = batched(&readers.postgres, &split).await?;
+    assert_eq!(work, TransactionWork::per_read(2));
+    assert_eq!(split_answers.mined[0].as_ref(), Some(coinbase));
+    assert_eq!(split_answers.mined[1].as_ref(), Some(tx));
+    assert!(split_answers.mined[2..].iter().all(Option::is_none));
     Ok(())
 }
 
