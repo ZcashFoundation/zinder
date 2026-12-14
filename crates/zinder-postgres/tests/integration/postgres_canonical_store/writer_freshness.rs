@@ -25,6 +25,46 @@ async fn the_writer_attestation_reaches_a_select_only_reader_while_its_lease_hol
     env.cleanup().await
 }
 
+/// A reader whose backend `statement_timeout` guards its reads finds no
+/// attestation and no mempool writer, as a reader without that guard does,
+/// and then reads the attestation once the writer publishes one.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn absent_rows_read_as_absent_under_a_backend_statement_timeout() -> Result<()> {
+    let env = PostgresTestEnv::setup("freshness_timeout").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let mut reader_config =
+        env.reader_config(sample_regtest_upgrade_activations().network(), false);
+    reader_config.pool.database_url = env.backend_statement_timeout_url(5_000);
+    let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    let mempool = reader.mempool_reader();
+
+    assert_eq!(mempool.writer_freshness().await?, None);
+    assert!(matches!(
+        mempool.uncertified_for().await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+
+    let published = writer
+        .writer_freshness_publisher()
+        .publish(
+            &attestation(
+                ChainFreshnessState::Disconnected,
+                None,
+                UpstreamHeights::default(),
+            ),
+            Duration::ZERO,
+        )
+        .await?;
+    assert!(published, "the lease holder publishes");
+    assert_eq!(
+        mempool.writer_freshness().await?.map(|read| read.state),
+        Some(ChainFreshnessState::Disconnected)
+    );
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
 /// A store created before `writer_freshness` gains the table from a writer
 /// that may create tables in its schema.
 ///
