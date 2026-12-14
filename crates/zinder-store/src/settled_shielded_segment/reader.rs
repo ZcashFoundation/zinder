@@ -358,6 +358,12 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         }
     }
 
+    /// Marks this reader as backed by a deferred payload scan so unvalidated
+    /// rows do not skip slab reads on nullifiers-only requests.
+    pub(crate) fn defer_payload_verification(&mut self) {
+        self.index.inner.defer_payload_verification();
+    }
+
     /// Times this reader's payload-digest and wire checks in
     /// `zinder_store_settled_segment_frame_check_duration_seconds`.
     pub(crate) fn time_frame_checks(&mut self) {

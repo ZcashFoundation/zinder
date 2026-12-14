@@ -806,9 +806,12 @@ fn verify_single_entry_files(
             supplement,
             raw_block,
         } = readers;
-        // A deferred stride's reads keep the first-read payload digest until
-        // the background scan streams it.
-        if payloads != StridePayloads::Deferred {
+        // A deferred stride's reads keep the first-read payload digest and
+        // cannot skip slabs on unvalidated rows until the background scan
+        // streams it.
+        if payloads == StridePayloads::Deferred {
+            shielded.defer_payload_verification();
+        } else {
             shielded.admit_payloads();
         }
         match pass {

@@ -1282,6 +1282,8 @@ fn open_single_module(
             reader.time_frame_checks();
             if cache.payload_vouchers.read().vouches(entry, stamp) {
                 reader.admit_payloads();
+            } else if reader.kernel_verified() {
+                reader.defer_payload_verification();
             }
             Ok(LoadedModuleReader::Shielded(Arc::new(reader)))
         }
