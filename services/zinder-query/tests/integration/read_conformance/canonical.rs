@@ -22,7 +22,7 @@ use zinder_testkit::{
     sample_regtest_upgrade_activations, with_note_commitments,
 };
 
-use super::ReaderHarness;
+use super::{ReaderHarness, ReplacedFence};
 
 /// Blocks of the chain most cases publish.
 pub(super) const TIP: u32 = 5;
@@ -919,7 +919,7 @@ pub(crate) async fn a_reorg_replaces_blocks_only_for_readers_opened_after_it<H: 
     );
     assert_replacement_resolves_by_hash(&after, displaced, replacement).await?;
     assert_eq!(after.mined_transaction(mined).await?, None);
-    assert_reader_keeps_the_displaced_chain(&before, displaced, mined).await?;
+    assert_replaced_fence_reads::<H>(&before, displaced, mined).await?;
     assert_eq!(
         after
             .compact_blocks_in_range(range(1, chain_tip(&replacement_chain)?))
@@ -966,45 +966,51 @@ async fn assert_replacement_resolves_by_hash(
     Ok(())
 }
 
-/// Requires a reader opened before a reorg to answer each read from the
-/// chain it opened on, or to refuse it as invalidated.
+/// Requires a reader opened before a reorg to answer every read as its
+/// harness declares: each from the chain it opened on, or each refused as
+/// invalidated.
 ///
-/// An engine that keeps only the best chain cannot serve a displaced block
-/// once the reorg commits, so its earlier reader refuses; the query then
-/// refuses a request pinned to that reader's epoch. No engine may answer
-/// from the replacement chain.
-async fn assert_reader_keeps_the_displaced_chain(
-    before: &impl CanonicalReader,
+/// No engine may answer from the replacement chain, or keep some reads while
+/// refusing others.
+async fn assert_replaced_fence_reads<H: ReaderHarness>(
+    before: &H::Canonical,
     displaced: BlockId,
     mined: TransactionId,
 ) -> eyre::Result<()> {
-    if let Some(block) = kept_or_invalidated(before.compact_block_at(displaced.height).await)? {
-        assert_eq!(block.as_ref().map(block_id_of), Some(displaced));
-    }
-    if let Some(lookup) = kept_or_invalidated(before.block_hash_lookup(displaced.hash).await)? {
-        assert_eq!(lookup, BlockHashLookup::Resolved(displaced));
-    }
-    if let Some(header) = kept_or_invalidated(before.block_header_by_hash(displaced.hash).await)? {
-        assert_eq!(
-            header.map(|header| BlockId::new(header.height, header.block_hash)),
-            Some(displaced)
-        );
-    }
-    if let Some(transaction) = kept_or_invalidated(before.mined_transaction(mined).await)? {
-        assert!(transaction.is_some());
+    let block = before.compact_block_at(displaced.height).await;
+    let lookup = before.block_hash_lookup(displaced.hash).await;
+    let header = before.block_header_by_hash(displaced.hash).await;
+    let transaction = before.mined_transaction(mined).await;
+    match H::REPLACED_FENCE {
+        ReplacedFence::Kept => {
+            assert_eq!(block?.as_ref().map(block_id_of), Some(displaced));
+            assert_eq!(lookup?, BlockHashLookup::Resolved(displaced));
+            assert_eq!(
+                header?.map(|header| BlockId::new(header.height, header.block_hash)),
+                Some(displaced)
+            );
+            assert!(transaction?.is_some());
+        }
+        ReplacedFence::Invalidated => {
+            ensure_invalidated("compact_block_at", &block)?;
+            ensure_invalidated("block_hash_lookup", &lookup)?;
+            ensure_invalidated("block_header_by_hash", &header)?;
+            ensure_invalidated("mined_transaction", &transaction)?;
+        }
     }
     Ok(())
 }
 
-/// Returns the answer of a read, or `None` when its reader was invalidated.
-fn kept_or_invalidated<Output>(
-    read: Result<Output, StorageReadError>,
-) -> eyre::Result<Option<Output>> {
-    match read {
-        Ok(answer) => Ok(Some(answer)),
-        Err(StorageReadError::ReaderInvalidated { .. }) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+/// Requires `read` to have failed because its reader was invalidated.
+fn ensure_invalidated<Output: std::fmt::Debug>(
+    read_name: &str,
+    read: &Result<Output, StorageReadError>,
+) -> eyre::Result<()> {
+    ensure!(
+        matches!(read, Err(StorageReadError::ReaderInvalidated { .. })),
+        "{read_name} on a replaced fence must fail as invalidated, got {read:?}"
+    );
+    Ok(())
 }
 
 pub(crate) async fn a_reorg_is_served_as_a_visible_chain_event<H: ReaderHarness>()

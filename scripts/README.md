@@ -8,6 +8,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | --- | --- |
 | [check-crate-file-boundary.py](check-crate-file-boundary.py) | Runs `cargo check --workspace --all-targets --all-features` with JSON messages, reads each reported unit's dep-info, rejects any target that compiled or included another workspace crate's file, and fails when a target was not compiled normally and, with tests, under `cfg(test)` |
 | [check-dependency-boundary.py](check-dependency-boundary.py) | Rejects dependency edges that cross the plugin boundary |
+| [check-read-conformance-selection.py](check-read-conformance-selection.py) | Lists each read conformance lane with the arguments of the `ci-pr` step that runs it, and rejects a shared case an engine lacks, an empty required family, or a case its lane omits or another lane selects |
 | [check-native-proto-closure.sh](check-native-proto-closure.sh) | Verifies the native `zinder-proto` descriptor closure has no missing or drifting imports |
 | [check-sdk-dependency-requirement.sh](check-sdk-dependency-requirement.sh) | Checks dependency requirements for publishable SDK crates |
 | [check-sdk-package-policy.sh](check-sdk-package-policy.sh) | Enforces MSRV, metadata, and workspace policy for publishable SDK crates |
@@ -39,7 +40,8 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
-| [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters |
+| [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters, and runs `check-read-conformance-selection.py` on the listed tests with two negative controls |
+| [test-read-conformance-selection.py](test-read-conformance-selection.py) | Checks that `check-read-conformance-selection.py` rejects missing, misrouted, and unscoped cases, and lanes it cannot list from the workflow |
 | [test-base-proto-compatibility.sh](test-base-proto-compatibility.sh) | Tests `check-base-proto-compatibility.sh` on fixture contracts built with Buf, with and without the label |
 | [test-proto-break-approvals.sh](test-proto-break-approvals.sh) | Tests `check-proto-break-approvals.sh` on a fixture Git history with Buf and a fake `gh` |
 | [test-published-proto-compatibility.sh](test-published-proto-compatibility.sh) | Tests `check-published-proto-compatibility.sh` with Buf and a fake `gh` |

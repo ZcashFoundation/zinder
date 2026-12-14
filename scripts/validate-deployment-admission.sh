@@ -178,6 +178,15 @@ if [[ -n "$ci_pr_workflow" ]]; then
     echo "CI admission rejected: retain SDK and deployment validation and the scoped archive and node checks" >&2
     exit 1
   fi
+  if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \
+    || ! grep -Fxq '      - test' <<< "$ci_gate"; then
+    echo "CI admission rejected: retain both reader test lanes and the read conformance checks" >&2
+    exit 1
+  fi
+  for lane in ci ci-postgres; do
+    python3 -B "$repository_root/scripts/check-read-conformance-selection.py" \
+      lane-args "$ci_pr_workflow" "$lane" >/dev/null
+  done
   query_pin_step="$(awk '
     /^      - name: / { in_step = ($0 == "      - name: Test (PostgreSQL 18 query cache pin)") }
     in_step { print }

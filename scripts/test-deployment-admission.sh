@@ -127,6 +127,47 @@ for pattern in 'path: dist/image-evidence/' 'pattern: signed-manifest-*' 'name: 
     --release-workflow "$temporary_directory/incomplete-image-evidence.yml"
 done
 
+for line in '      - test-tiers' '      - test'; do
+  grep -Fxv "$line" "$ci_pr_workflow" > "$temporary_directory/incomplete-reader-ci.yml"
+  expect_rejected_because "missing reader gate $line" "retain both reader test lanes" \
+    --ci-pr-workflow "$temporary_directory/incomplete-reader-ci.yml"
+done
+
+for step in 'Check configured nextest selectors' 'Test read conformance selection policy'; do
+  for option in 'if: false' 'continue-on-error: true'; do
+    sed "/^      - name: $step$/a\        $option" \
+      "$ci_pr_workflow" > "$temporary_directory/optional-reader-check.yml"
+    expect_rejected_because "$step with $option" "must run unconditionally" \
+      --ci-pr-workflow "$temporary_directory/optional-reader-check.yml"
+  done
+done
+
+sed -e '/^  test:$/a\    defaults:\n      run:\n        shell: "bash -c true {0}"' \
+    -e '/^      - name: Test (unit + integration)$/,/^        env:$/ { /^        shell: bash$/d; }' \
+    "$ci_pr_workflow" > "$temporary_directory/inherited-reader-shell.yml"
+expect_rejected_because "a shard with an inherited shell" "must set shell: bash explicitly" \
+  --ci-pr-workflow "$temporary_directory/inherited-reader-shell.yml"
+
+sed '/^      - name: Test (PostgreSQL 18 driver)$/,/^        run: /s/^        run: .*/&\n      # Driver\n        if: false/' \
+  "$ci_pr_workflow" > "$temporary_directory/disabled-postgres-driver.yml"
+expect_rejected_because "disabled PostgreSQL driver after a comment" "must run unconditionally" \
+  --ci-pr-workflow "$temporary_directory/disabled-postgres-driver.yml"
+
+sed 's/shard: \[1, 2, 3, 4\]/shard: [1, 2, 3]/' \
+  "$ci_pr_workflow" > "$temporary_directory/missing-reader-shard.yml"
+expect_rejected_because "missing reader shard" "must cover partitions" \
+  --ci-pr-workflow "$temporary_directory/missing-reader-shard.yml"
+
+sed '/^      - name: Test (unit + integration)$/,/^        run: |$/s/^        run: |$/        run: >/' \
+  "$ci_pr_workflow" > "$temporary_directory/folded-reader-step.yml"
+expect_rejected_because "folded reader command" "a folded run" \
+  --ci-pr-workflow "$temporary_directory/folded-reader-step.yml"
+
+sed '/^      - name: Test (unit + integration)$/,/^          cargo-nextest nextest run /s/^          cargo-nextest/          exit 0\n          cargo-nextest/' \
+  "$ci_pr_workflow" > "$temporary_directory/skipped-reader-step.yml"
+expect_rejected_because "skipped reader command" "one unconditional nextest command" \
+  --ci-pr-workflow "$temporary_directory/skipped-reader-step.yml"
+
 sed 's/ --ignore-default-filter --run-ignored=all / --run-ignored=all /' \
   "$ci_pr_workflow" > "$temporary_directory/filtered-ci-pr.yml"
 expect_rejected_because \

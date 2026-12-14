@@ -27,12 +27,11 @@ use zinder_testkit::{
 };
 
 use super::{
-    ReaderHarness, WalletReaderHarness, canonical_reader_conformance, chain_event_conformance,
-    chain_index_conformance, coverage_conformance,
+    ReaderHarness, ReplacedFence, WalletReaderHarness,
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
-    follow_blocks_conformance, sealed_segment_conformance, spent_output_conformance,
+    follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
     stateless_serving_conformance, store_lineage_conformance, wallet_reader_conformance,
 };
@@ -51,6 +50,10 @@ pub(crate) struct RocksDbReaderHarness {
 
 impl ReaderHarness for RocksDbReaderHarness {
     type Canonical = RocksDbCanonicalReader;
+
+    // Each reader is a secondary that never catches up, so it answers from
+    // the chain it opened on.
+    const REPLACED_FENCE: ReplacedFence = ReplacedFence::Kept;
 
     fn publish(
         baseline: &CanonicalBaseline<'_>,
@@ -297,14 +300,10 @@ impl WalletReaderHarness for RocksDbReaderHarness {
     }
 }
 
-mod canonical_cases {
-    super::canonical_reader_conformance!(super::RocksDbReaderHarness);
-}
+shared_reader_conformance!(RocksDbReaderHarness);
 
-mod chain_event_cases {
-    super::chain_event_conformance!(super::RocksDbReaderHarness);
-}
-
+// The store lineage, spent-output, and `FollowBlocks` cases need a persistent
+// store, which the in-memory reference lacks.
 mod store_lineage_cases {
     super::store_lineage_conformance!(super::RocksDbReaderHarness);
 }
@@ -313,14 +312,12 @@ mod spent_output_cases {
     super::spent_output_conformance!(super::RocksDbReaderHarness);
 }
 
-mod chain_index_cases {
-    super::chain_index_conformance!(super::RocksDbReaderHarness);
-}
-
 mod follow_blocks_cases {
     super::follow_blocks_conformance!(super::RocksDbReaderHarness);
 }
 
+// The wallet and stateless serving cases need a wallet projection, which only
+// `RocksDB` builds.
 mod wallet_cases {
     super::wallet_reader_conformance!(super::RocksDbReaderHarness);
 }
@@ -329,7 +326,6 @@ mod stateless_serving_cases {
     super::stateless_serving_conformance!(super::RocksDbReaderHarness);
 }
 
-mod coverage_cases {
-    super::coverage_conformance!(super::RocksDbReaderHarness);
-    super::sealed_segment_conformance!(super::RocksDbReaderHarness);
+mod sealed_segment_cases {
+    crate::integration::read_conformance::sealed_segment_conformance!(super::RocksDbReaderHarness);
 }
