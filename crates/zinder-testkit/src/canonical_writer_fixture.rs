@@ -159,6 +159,19 @@ impl<'chain> CanonicalBaseline<'chain> {
         self.settled_tip_height.or_else(|| self.tip_height())
     }
 
+    /// Returns the replacement depth the writer builds this baseline with:
+    /// the one set with [`Self::with_reorg_policy`], or the fixture default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture default window is refused.
+    pub fn reorg_policy(&self) -> eyre::Result<CanonicalReorgPolicy> {
+        match self.reorg_policy {
+            Some(reorg_policy) => Ok(reorg_policy),
+            None => Ok(CanonicalReorgPolicy::new(TEST_REORG_DEPTH)?),
+        }
+    }
+
     /// Returns the subtree roots loaded with [`Self::with_subtree_root`], in
     /// the order they were added.
     #[must_use]
@@ -644,10 +657,7 @@ fn baseline_build_plan(
     trees: &mut FixtureCommitmentTrees<'_>,
 ) -> eyre::Result<(CanonicalStoreBuildPlan, BlockHeight)> {
     let raw_blob_retention = artifacts.chain.raw_blob_retention();
-    let reorg_policy = match baseline.reorg_policy {
-        Some(reorg_policy) => reorg_policy,
-        None => CanonicalReorgPolicy::new(TEST_REORG_DEPTH)?,
-    };
+    let reorg_policy = baseline.reorg_policy()?;
     let Some(floor_height) = baseline.history_floor else {
         let first_block = artifacts.fixture_block(BlockHeight::new(1))?;
         let build_plan = CanonicalStoreBuildPlan::complete(

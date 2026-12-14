@@ -41,7 +41,7 @@ Set `--preset` on `zinder serve` / `zinder index` (or `deployment.profile` / `ZI
 | Preset (`deployment.profile`) | Stores & serves | Best for |
 | --- | --- | --- |
 | `wallet` *(Recommended default)* | Canonical + wallet projection, `ChainIndex` + `WalletIndex` + `CompactTxStreamer`, SHA-256 verified node tx bodies (`raw_blob_policy = "none"`) | Production wallets, backends, and public endpoints needing local transparent indexes |
-| `light-wallet` (`lightwalletd`) | Canonical store only (`ingest` + `compat`); node-forwarded transparent reads and tx bodies | Minimal-footprint `CompactTxStreamer` endpoints focused on shielded wallets |
+| `light-wallet` (`lightwalletd`) | Canonical store only (`ingest` + `compat`, plus a `ChainIndex`-only `zinder-query` on `postgres`); node-forwarded transparent reads and tx bodies | Minimal-footprint `CompactTxStreamer` endpoints focused on shielded wallets |
 | `explorer` | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer` (`ExplorerQuery`), and `zinder-compat-cipherscan` | Block explorers, search, fee/pool analytics, and Cipherscan REST compatibility |
 | Any preset + `--full-blocks` | Adds single-copy full consensus raw block storage (`ZSBLKB01` + `live_tail_raw_block`, `raw_blob_policy = "all"`) to the selected preset | Self-hosted raw transaction bodies or full-block streams (`FullBlocksInRange`) without upstream node fetches |
 

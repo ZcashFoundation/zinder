@@ -410,7 +410,7 @@ async fn a_commit_stalled_on_the_fence_lets_the_writer_renew() -> Result<()> {
     let upstream = url::Url::parse(env.write_url.expose_secret())?;
     let proxy = CommitProxy::start(&upstream).await?;
     let mut config = env.writer_config("writer-spent-outputs", 1, LEASE);
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.proxied_url(upstream)?;
     config.pool.ssl_mode = PostgresSslMode::Disable;
     let activations = sample_regtest_upgrade_activations();
     let (writer, _) = four_block_store(config, &activations).await?;

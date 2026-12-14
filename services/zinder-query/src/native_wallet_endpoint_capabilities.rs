@@ -106,6 +106,24 @@ impl NativeWalletEndpointCapabilities {
         })
     }
 
+    /// Derives the storage capabilities of a query over
+    /// [canonical-only](crate::WalletServingReadPair::canonical_only) pairs,
+    /// which serves `ChainIndex` and no `WalletIndex` method.
+    ///
+    /// Transaction lookup and mempool reads fall back to the writer's ingest
+    /// control, which this query does not admit, so they are not advertised.
+    pub(crate) fn for_chain_index(raw_blob_retention: RawBlobRetention) -> Self {
+        let ordered = capabilities::capabilities_for_surface(CapabilitySurface::Chain)
+            .map(|spec| spec.string)
+            .filter(|capability| Self::wallet_serving_pair_supports(capability, raw_blob_retention))
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            ordered,
+            forwarded_transaction_bytes: None,
+        }
+    }
+
     /// Adds transaction broadcast for a query with a configured node endpoint.
     ///
     /// Broadcast is advertised from configuration, so the set stays fixed for

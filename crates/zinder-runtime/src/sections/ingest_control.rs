@@ -22,6 +22,7 @@ use crate::{
             DEFAULT_INGEST_CONTROL_CHECKPOINT_STAGING_ROOT, DEFAULT_INGEST_CONTROL_LISTEN_ADDR,
             DEFAULT_INGEST_CONTROL_READER_URL,
         },
+        postgres_storage::StorageEngine,
         storage::derive_checkpoints_path,
     },
 };
@@ -236,6 +237,37 @@ pub fn resolve_ingest_control_reader(
         addr,
         bearer_token_path,
         bearer_token,
+    })
+}
+
+/// Resolves the reader-side [`IngestControlSection`] of a reader on
+/// `storage_engine`.
+///
+/// A `rocksdb` reader resolves it as [`resolve_ingest_control_reader`] does.
+/// A `postgres` reader learns writer state from the database and connects to
+/// no ingest control, so any `[ingest_control]` reader setting is an error and
+/// the returned address is empty.
+pub fn resolve_engine_ingest_control_reader(
+    storage_engine: StorageEngine,
+    section: IngestControlSection,
+) -> Result<ResolvedIngestControlReader, ConfigError> {
+    if storage_engine == StorageEngine::Rocksdb {
+        return resolve_ingest_control_reader(section);
+    }
+    let has_any = section.addr.is_some()
+        || section.bearer_token.is_some()
+        || section.bearer_token_path.is_some()
+        || section.checkpoint_bearer_token.is_some()
+        || section.checkpoint_bearer_token_path.is_some();
+    if has_any {
+        return Err(ConfigError::invalid(
+            "storage.engine = \"postgres\" does not use ingest_control; remove [ingest_control] settings",
+        ));
+    }
+    Ok(ResolvedIngestControlReader {
+        addr: String::new(),
+        bearer_token_path: None,
+        bearer_token: None,
     })
 }
 

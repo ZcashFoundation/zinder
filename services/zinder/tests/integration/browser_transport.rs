@@ -24,6 +24,7 @@ use zinder_proto::v1::{
     },
     explorer::{self, explorer_query_client::ExplorerQueryClient, explorer_query_server},
     ingest::{CanonicalWriterStatusResponse, ingest_control_server::IngestControlServer},
+    wallet::{self, wallet_index_server},
 };
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 use zinder_query::runtime::{QueryConfigError, QueryConfigOverrides, load_query_config_with_env};
@@ -127,13 +128,19 @@ async fn wait_for_materialized_views(readiness: &Readiness) -> Result<()> {
     Ok(())
 }
 
-async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Client) -> Result<()> {
+/// Checks the CORS preflight for `method` from the allowed and denied
+/// origins, and that a call from the denied origin is refused.
+async fn assert_preflight_and_denied_post(
+    listener: &NativeListener,
+    http: &Client,
+    method: &str,
+) -> Result<()> {
     for (origin, expected) in [
         (ALLOWED_ORIGIN, StatusCode::OK),
         (DENIED_ORIGIN, StatusCode::FORBIDDEN),
     ] {
         let preflight = http
-            .request(Method::OPTIONS, listener.url("ServerInfo"))
+            .request(Method::OPTIONS, listener.url(method))
             .header(header::ORIGIN, origin)
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
             .header(
@@ -160,12 +167,13 @@ async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Clie
             assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
         }
     }
+    // An empty request encodes the same for every method.
     let denied = listener
         .post(
             http,
             BINARY,
             DENIED_ORIGIN,
-            ("ServerInfo", chain::ServerInfoRequest {}),
+            (method, chain::ServerInfoRequest {}),
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -319,7 +327,7 @@ async fn assert_wallet_browser_compression(
 }
 
 async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Result<()> {
-    assert_preflight_and_denied_post(listener, http).await?;
+    assert_preflight_and_denied_post(listener, http, "ServerInfo").await?;
     for encoding in [BINARY, TEXT] {
         let unary = listener
             .post(
@@ -361,6 +369,69 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
             assert!(matches!(&chunk.body, Some(Body::Item(block)) if block.height == height));
         }
         assert_settled_chain_event_headers(listener, http, encoding).await?;
+    }
+    Ok(())
+}
+
+/// Calls `WalletIndex`, which shares the listener and its gRPC-Web allowlist
+/// with `ChainIndex`, from a browser.
+async fn wallet_index_browser_calls(chain_index: &NativeListener, http: &Client) -> Result<()> {
+    let listener = NativeListener {
+        addr: chain_index.addr,
+        service: wallet_index_server::SERVICE_NAME,
+        bearer_token: None,
+    };
+    assert_preflight_and_denied_post(&listener, http, "TransparentAddressBalances").await?;
+    let addresses = vec![wallet::AddressLookup {
+        selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x11; 32])),
+    }];
+    for encoding in [BINARY, TEXT] {
+        let unary = listener
+            .post(
+                http,
+                encoding,
+                ALLOWED_ORIGIN,
+                (
+                    "TransparentAddressBalances",
+                    wallet::TransparentAddressBalancesRequest {
+                        addresses: addresses.clone(),
+                        ..wallet::TransparentAddressBalancesRequest::default()
+                    },
+                ),
+            )
+            .await?;
+        let balances =
+            read_web_messages::<wallet::TransparentAddressBalancesResponse>(unary, encoding)
+                .await?;
+        ensure!(
+            matches!(balances.as_slice(), [balance]
+                if balance.chain_view.is_some() && balance.address_count == 1),
+            "expected one balance for one address, received {balances:?}"
+        );
+
+        let stream = listener
+            .post(
+                http,
+                encoding,
+                ALLOWED_ORIGIN,
+                (
+                    "TransparentAddressesUnspentOutputs",
+                    wallet::TransparentAddressesUnspentOutputsRequest {
+                        addresses: addresses.clone(),
+                        ..wallet::TransparentAddressesUnspentOutputsRequest::default()
+                    },
+                ),
+            )
+            .await?;
+        let chunks =
+            read_web_messages::<wallet::TransparentUnspentOutputsChunk>(stream, encoding).await?;
+        ensure!(
+            matches!(
+                chunks.first().and_then(|chunk| chunk.body.as_ref()),
+                Some(wallet::transparent_unspent_outputs_chunk::Body::Header(_))
+            ),
+            "an unspent-output stream must open with its epoch header, received {chunks:?}"
+        );
     }
     Ok(())
 }
@@ -575,6 +646,7 @@ async fn wallet_query_serves_browser_unary_and_streaming_when_configured() -> Re
         native.server_info(chain::ServerInfoRequest {}).await?;
         if browser_enabled {
             wallet_browser_calls(&listener, &http).await?;
+            wallet_index_browser_calls(&listener, &http).await?;
             assert_wallet_browser_compression(&listener, expected_encoding).await?;
         } else {
             assert_native_only(&listener, &http).await?;
@@ -586,7 +658,7 @@ async fn wallet_query_serves_browser_unary_and_streaming_when_configured() -> Re
 }
 
 async fn explorer_browser_calls(listener: &NativeListener, http: &Client) -> Result<()> {
-    assert_preflight_and_denied_post(listener, http).await?;
+    assert_preflight_and_denied_post(listener, http, "ServerInfo").await?;
     let unauthenticated = NativeListener {
         bearer_token: None,
         ..*listener

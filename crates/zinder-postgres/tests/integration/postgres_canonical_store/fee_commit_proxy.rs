@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::Mutex;
 use tokio::{
@@ -17,6 +20,7 @@ pub(super) struct CommitProxy {
     address: std::net::SocketAddr,
     intercept: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     request_intercept: Arc<RequestIntercept>,
+    silent: Arc<AtomicBool>,
     relay: JoinHandle<io::Result<()>>,
 }
 
@@ -32,6 +36,8 @@ impl CommitProxy {
         let intercepted_commit = Arc::clone(&intercept);
         let request_intercept = Arc::new(Mutex::new(None));
         let intercepted_request = Arc::clone(&request_intercept);
+        let silent = Arc::new(AtomicBool::new(false));
+        let silenced = Arc::clone(&silent);
         let relay = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -41,6 +47,7 @@ impl CommitProxy {
                         let endpoint = upstream.clone();
                         let intercept = Arc::clone(&intercepted_commit);
                         let request_intercept = Arc::clone(&intercepted_request);
+                        let silent = Arc::clone(&silenced);
                         connections.spawn(async move {
                             let upstream = TcpStream::connect(endpoint).await?;
                             let (client_read, client_write) = client.into_split();
@@ -48,7 +55,7 @@ impl CommitProxy {
                             let armed = Mutex::new(None);
                             tokio::select! {
                                 copied = relay_requests(client_read, upstream_write, &request_intercept, &armed) => copied,
-                                relayed = relay_responses(upstream_read, client_write, &intercept, &armed) => relayed,
+                                relayed = relay_responses(upstream_read, client_write, &intercept, &armed, &silent) => relayed,
                             }
                         });
                     }
@@ -60,6 +67,7 @@ impl CommitProxy {
             address,
             intercept,
             request_intercept,
+            silent,
             relay,
         })
     }
@@ -73,13 +81,19 @@ impl CommitProxy {
         received
     }
 
+    /// Stops relaying any response once a connection reports ready for a
+    /// query, so a connection opens and then gets no answer.
+    pub(super) fn stop_answering_after_startup(&self) {
+        self.silent.store(true, Ordering::Release);
+    }
+
     pub(super) fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
         let (seen_commit, received) = oneshot::channel();
         *self.intercept.lock() = Some(seen_commit);
         received
     }
 
-    pub(super) fn writer_url(&self, mut upstream: url::Url) -> Result<SecretString> {
+    pub(super) fn proxied_url(&self, mut upstream: url::Url) -> Result<SecretString> {
         upstream
             .set_ip_host(self.address.ip())
             .map_err(|()| eyre!("could not set proxy host"))?;
@@ -192,6 +206,7 @@ async fn relay_responses(
     mut client: tcp::OwnedWriteHalf,
     intercept: &Mutex<Option<oneshot::Sender<()>>>,
     armed: &Mutex<Option<oneshot::Sender<()>>>,
+    silent: &AtomicBool,
 ) -> io::Result<()> {
     loop {
         let tag = upstream.read_u8().await?;
@@ -213,6 +228,9 @@ async fn relay_responses(
         client.write_u8(tag).await?;
         client.write_u32(length).await?;
         client.write_all(&payload).await?;
+        if tag == b'Z' && silent.load(Ordering::Acquire) {
+            return std::future::pending().await;
+        }
     }
 }
 
@@ -223,7 +241,7 @@ async fn withheld_standard_fee_commit_response_requires_fencing_before_activatio
     let upstream = url::Url::parse(env.write_url.expose_secret())?;
     let proxy = CommitProxy::start(&upstream).await?;
     let mut config = env.writer_config("fee-test", 2, Duration::from_secs(60));
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.proxied_url(upstream)?;
     config.pool.ssl_mode = PostgresSslMode::Disable;
     let writer = build_fee_test_writer_with_config(config).await?;
     let fence = Arc::new(PostgresFeeCommitFence::default());

@@ -105,6 +105,26 @@ impl CanonicalStoreRequirements {
         self
     }
 
+    /// Returns the height the admitted history must start at or before, when
+    /// one is required.
+    #[must_use]
+    pub const fn first_required_height(&self) -> Option<BlockHeight> {
+        self.first_required_height
+    }
+
+    /// Returns whether every completed subtree root from index zero is
+    /// required.
+    #[must_use]
+    pub const fn requires_complete_subtree_root_prefix(&self) -> bool {
+        self.complete_subtree_root_prefix
+    }
+
+    /// Returns whether `kind` is required.
+    #[must_use]
+    pub fn requires(&self, kind: CanonicalStoredData) -> bool {
+        kind == CanonicalStoredData::BlockHistory || self.additional_data.contains(&kind)
+    }
+
     /// Requires canonical history and the specified raw-blob coverage.
     #[must_use]
     pub fn for_blob_retention(retention: RawBlobRetention) -> Self {

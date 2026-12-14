@@ -68,7 +68,7 @@ pub(super) async fn stalled_writer(
     let upstream = url::Url::parse(env.write_url.expose_secret())?;
     let proxy = CommitProxy::start(&upstream).await?;
     let mut config = env.writer_config("tsv-test", 2, Duration::from_secs(60));
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.proxied_url(upstream)?;
     config.pool.ssl_mode = PostgresSslMode::Disable;
     config.pool.statement_timeout = STATEMENT_TIMEOUT;
     let writer = build_fee_test_writer_with_config(config).await?;

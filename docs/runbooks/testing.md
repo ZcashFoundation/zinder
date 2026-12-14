@@ -105,8 +105,8 @@ network. The `proto breaking` job runs all three before comparing contracts.
 ### PostgreSQL gate
 
 The direct PostgreSQL gate covers the benchmark, canonical store,
-lightwalletd compatibility, ingest lifecycle, explorer startup, and the chain
-event cases of the
+lightwalletd compatibility, ingest lifecycle, explorer startup, and the
+canonical, chain event, and `ChainIndex` cases of the
 [read conformance suite](../architecture/storage-backend.md#read-interfaces)
 against the PostgreSQL reader. Use a disposable database.
 Each test removes what an earlier run left behind, so repeated runs can share

@@ -159,6 +159,8 @@ A spent-output row stores the spending transaction ID, block height, transaction
 
 One `zinder-query` listener serves two services. `ChainIndex` serves canonical chain reads, the mempool, broadcast, and discovery, and runs on every deployment that serves the native protocol. `WalletIndex` serves transparent-address reads from the wallet projection, and runs only where a wallet projection is served. Both share one listener, one `ChainIndex.ServerInfo` capability list, and one set of chain epochs, so a visible-tip pin taken from a `ChainIndex` response pins a `WalletIndex` read to the same chain, and the other way around. A pin that a reader cannot honor fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, whichever service received it. `zinder-client` reaches both through one `RemoteChainIndex` handle.
 
+A `postgres` deployment holds no wallet projection and has no ingest control, so its `zinder-query` serves `ChainIndex` alone and omits the methods that need ingest control: `Transaction`, `MempoolSnapshot`, `MempoolEvents`, and `ChainValuePoolsAtTip`. Its reader keeps only the best chain, so after a reorg a request pinned to the replaced epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, where a `rocksdb` reader can still answer it during the pin retention window. Both answers come from the pinned chain or not at all.
+
 The listener advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
 
 `ChainIndex` methods:

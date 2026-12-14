@@ -6,20 +6,22 @@
 //! [`ReaderHarness`], which builds the stored chain a case describes and
 //! opens readers at its current fence. A storage engine runs the suite by
 //! implementing the harness and instantiating the cases with
-//! [`canonical_reader_conformance`], [`chain_event_conformance`], and
-//! [`wallet_reader_conformance`]; the canonical and chain event cases need no
-//! wallet reader.
+//! [`canonical_reader_conformance`], [`chain_event_conformance`],
+//! [`chain_index_conformance`], and [`wallet_reader_conformance`]; only the
+//! wallet cases need a wallet reader. The `ChainIndex` cases serve the
+//! engine's canonical reader over gRPC, as a deployment without a wallet
+//! projection does.
 //!
 //! Chains come from the testkit's [`ChainFixture`] and [`CanonicalBaseline`],
 //! which describe blocks, transactions, and transparent outputs without
 //! naming an engine.
 //!
-//! The suite runs against the `RocksDB` readers and, for the canonical and
-//! chain event cases, against a reader that keeps its chain in memory and
-//! builds every value from that description, which shows a second engine can
-//! implement the canonical interface. The chain event and spent-output cases
-//! also run against the `PostgreSQL` reader when a test database is
-//! configured.
+//! The suite runs against the `RocksDB` readers and, for the canonical, chain
+//! event, and `ChainIndex` cases, against a reader that keeps its chain in
+//! memory and builds every value from that description, which shows a second
+//! engine can implement the canonical interface. Those cases and the
+//! spent-output cases also run against the `PostgreSQL` reader when a test
+//! database is configured.
 
 use zinder_core::{BlockHeight, BlockId, NetworkUpgradeActivations};
 use zinder_query::{CanonicalReader, WalletProjectionReader};
@@ -27,6 +29,7 @@ use zinder_testkit::{CanonicalBaseline, ChainFixture};
 
 pub(crate) mod canonical;
 pub(crate) mod chain_events;
+pub(crate) mod chain_index;
 pub(crate) mod coverage;
 mod in_memory;
 mod postgres;
@@ -82,10 +85,11 @@ pub(crate) trait WalletReaderHarness: ReaderHarness {
 }
 
 /// Instantiates every canonical conformance case as a test against
-/// `$harness`.
+/// `$harness`, each ignored with `$reason` when given.
 macro_rules! canonical_reader_conformance {
-    ($harness:ty) => {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
         $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
             $harness,
             canonical,
             admitted_identity_matches_the_published_fence,
@@ -175,6 +179,28 @@ macro_rules! spent_output_conformance {
     };
 }
 
+/// Instantiates every `ChainIndex` case as a test against `$harness`, each
+/// ignored with `$reason` when given.
+macro_rules! chain_index_conformance {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            chain_index,
+            server_info_reports_the_served_reorg_window,
+            a_chain_index_listener_advertises_no_wallet_or_ingest_reads,
+            chain_index_reads_answer_from_the_served_fence,
+            chain_events_stream_the_reader_history,
+            a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused,
+            a_cached_tree_state_at_a_replaced_pin_answers_as_a_block_read,
+            an_empty_subtree_root_read_at_a_replaced_pin_answers_as_a_block_read,
+            every_stored_chain_read_answers_from_the_served_chain,
+            every_chain_index_answer_states_its_coverage,
+            subtree_roots_answer_the_completed_range_over_grpc,
+        );
+    };
+}
+
 /// Instantiates every wallet conformance case as a test against
 /// `$harness`.
 macro_rules! wallet_reader_conformance {
@@ -232,7 +258,7 @@ macro_rules! stateless_serving_conformance {
 }
 
 pub(crate) use {
-    canonical_reader_conformance, chain_event_conformance, conformance_cases, coverage_conformance,
-    sealed_segment_conformance, spent_output_conformance, stateless_serving_conformance,
-    wallet_reader_conformance,
+    canonical_reader_conformance, chain_event_conformance, chain_index_conformance,
+    conformance_cases, coverage_conformance, sealed_segment_conformance, spent_output_conformance,
+    stateless_serving_conformance, wallet_reader_conformance,
 };

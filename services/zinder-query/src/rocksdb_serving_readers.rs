@@ -280,6 +280,7 @@ pub struct RocksDbLockedCanonicalReader {
     network: Network,
     activation_schedule: Option<CanonicalActivationSchedule>,
     raw_blob_retention: RawBlobRetention,
+    reorg_window_blocks: u32,
     event_fence: CanonicalEventFence,
     chain_epoch: ChainEpoch,
     epoch_guard: LockedEpochGuard,
@@ -302,6 +303,7 @@ impl RocksDbLockedCanonicalReader {
             network: guard.network(),
             activation_schedule: guard.network_upgrade_schedule().cloned(),
             raw_blob_retention: guard.raw_blob_retention(),
+            reorg_window_blocks: guard.reorg_policy().reorg_window_blocks(),
             event_fence: guard.event_fence(),
             chain_epoch,
             epoch_guard: LockedEpochGuard::Exact(chain_epoch),
@@ -1080,6 +1082,10 @@ impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
         self.raw_blob_retention
     }
 
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.reorg_window_blocks)
+    }
+
     fn event_fence(&self) -> CanonicalEventFence {
         self.event_fence
     }
@@ -1116,6 +1122,10 @@ impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
 
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.secondary.raw_blob_retention()
+    }
+
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.secondary.reorg_policy().reorg_window_blocks())
     }
 
     fn event_fence(&self) -> CanonicalEventFence {

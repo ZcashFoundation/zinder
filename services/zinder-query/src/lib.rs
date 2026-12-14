@@ -46,6 +46,7 @@ mod node_identity;
 mod observed_canonical_reader;
 mod ordered_transactions;
 pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
+mod postgres_canonical_follow;
 mod postgres_serving_readers;
 mod rocksdb_serving_readers;
 pub mod runtime;
@@ -90,6 +91,11 @@ pub use native_wallet_endpoint_capabilities::{
 pub use node_broadcast::OrderedBroadcaster;
 pub use ordered_transactions::{
     CanonicalRefill, CompletedCanonicalRefill, PendingTransaction, TransactionsInOrder,
+};
+pub use postgres_canonical_follow::{
+    OpenedPostgresCanonical, PostgresCanonicalFollowError, PostgresCanonicalRefresh,
+    open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
+    spawn_postgres_canonical_refresh,
 };
 pub use postgres_serving_readers::{
     PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
@@ -201,6 +207,12 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// Returns the cached build identity of the selected upstream node, or
     /// `None` while its identity is unknown. This read never contacts a node.
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        None
+    }
+
+    /// Returns the replacement depth the canonical writer admitted with the
+    /// current serving pair, or `None` when its reader does not expose one.
+    fn served_reorg_window_blocks(&self) -> Option<u32> {
         None
     }
 
@@ -1564,6 +1576,52 @@ impl QueryError {
             Self::CanonicalStore(StorageReadError::ReaderInvalidated { .. })
                 | Self::WalletStore(StorageReadError::ReaderInvalidated { .. })
         )
+    }
+
+    /// Returns the epoch of a `PostgreSQL` snapshot whose read failed because
+    /// a reorg replaced or lowered its pinned tip, which no later snapshot
+    /// serves.
+    pub(crate) fn postgres_pin_lost_to_reorg(&self) -> Option<ChainEpochId> {
+        let zinder_postgres::PostgresStoreError::SnapshotInvalidated { epoch_id, reason } =
+            self.postgres_snapshot_invalidation()?
+        else {
+            return None;
+        };
+        matches!(
+            reason,
+            zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { .. }
+                | zinder_postgres::PostgresSnapshotInvalidation::TipLowered { .. }
+        )
+        .then(|| ChainEpochId::new(*epoch_id))
+    }
+
+    /// Returns the `PostgreSQL` store error behind a reader invalidated
+    /// because its snapshot no longer matches the store.
+    pub(crate) fn postgres_snapshot_invalidation(
+        &self,
+    ) -> Option<&zinder_postgres::PostgresStoreError> {
+        let Self::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = self else {
+            return None;
+        };
+        // Shared replays retain the original storage error in an Arc.
+        let source = if let Some(StorageReadError::ReaderInvalidated {
+            source: replay_source,
+        }) = source
+            .downcast_ref::<Arc<StorageReadError>>()
+            .map(Arc::as_ref)
+        {
+            replay_source
+        } else {
+            source
+        };
+        source
+            .downcast_ref::<zinder_postgres::PostgresStoreError>()
+            .filter(|error| {
+                matches!(
+                    error,
+                    zinder_postgres::PostgresStoreError::SnapshotInvalidated { .. }
+                )
+            })
     }
 
     fn from_storage_read(

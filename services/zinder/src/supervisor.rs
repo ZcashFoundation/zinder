@@ -951,11 +951,14 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
             (ready, ChildReadyzPayload::default(), Some(detail))
         }
     };
+    // A role can answer before it advertises anything: a PostgreSQL
+    // `zinder-query` publishes its capabilities only once it opens the store.
     if !entry.snapshot.capabilities_loaded
+        && entry.spec.role.definition().advertises_capabilities
         && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
     {
+        entry.snapshot.capabilities_loaded = !capabilities.is_empty();
         entry.snapshot.capabilities = capabilities;
-        entry.snapshot.capabilities_loaded = true;
     }
     entry.snapshot.ready = is_ready;
     entry.snapshot.state = if is_ready {
@@ -1620,6 +1623,21 @@ mod tests {
             .is_some_and(|capabilities| capabilities.iter().any(|entry| entry == capability))
     }
 
+    /// Polls `managed` until `role` runs ready again, and returns the
+    /// supervisor's `/healthz` then.
+    async fn await_ready_again(
+        managed: &mut [ManagedChild],
+        shared: &SharedOpsState,
+        role: ServiceRole,
+    ) -> eyre::Result<serde_json::Value> {
+        let index = managed
+            .iter()
+            .position(|entry| entry.spec.role == role)
+            .ok_or_else(|| eyre::eyre!("{} is not planned", role.label()))?;
+        poll_until_state(managed, shared, index, "ready").await??;
+        Ok(supervisor_get(shared, "/healthz").await?.1)
+    }
+
     /// Kills the running `role` in `managed` and polls until the supervisor
     /// holds it down.
     async fn kill_and_await_down(
@@ -1647,25 +1665,6 @@ mod tests {
         Ok(())
     }
 
-    /// Polls `managed` until `shared` advertises `capability` again.
-    async fn await_advertised(
-        managed: &mut [ManagedChild],
-        shared: &SharedOpsState,
-        capability: &str,
-    ) -> eyre::Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            poll_children_and_publish(managed, shared, &CancellationToken::new()).await?;
-            if advertises(&supervisor_get(shared, "/healthz").await?.1, capability) {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(eyre::eyre!("{capability} never came back"));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
     /// Killing the Explorer or Cipherscan in the `RocksDB` `explorer` preset
     /// leaves the wallet ready, and the supervisor restarts the killed role.
     ///
@@ -1684,6 +1683,8 @@ mod tests {
         let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
         let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
         for killed in [ServiceRole::Explorer, ServiceRole::CompatCipherscan] {
+            // Cipherscan advertises no capability, so its exit withdraws none.
+            let advertised = killed.definition().advertises_capabilities;
             let mut managed = Vec::new();
             let mut endpoints = Vec::new();
             for spec in &plan.roles {
@@ -1701,10 +1702,8 @@ mod tests {
             let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
             assert_eq!(status, StatusCode::OK, "{readyz}");
             assert_eq!(readyz_role(&readyz, killed)?["required"], false, "{readyz}");
-            assert!(advertises(
-                &supervisor_get(&shared, "/healthz").await?.1,
-                EXPLORER_SERVER_INFO_V1
-            ));
+            let healthz = supervisor_get(&shared, "/healthz").await?.1;
+            assert_eq!(advertises(&healthz, EXPLORER_SERVER_INFO_V1), advertised);
 
             kill_and_await_down(&mut managed, &shared, killed).await?;
 
@@ -1747,7 +1746,8 @@ mod tests {
                 }
             }
 
-            await_advertised(&mut managed, &shared, EXPLORER_SERVER_INFO_V1).await?;
+            let healthz = await_ready_again(&mut managed, &shared, killed).await?;
+            assert_eq!(advertises(&healthz, EXPLORER_SERVER_INFO_V1), advertised);
             let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
             assert_eq!(status, StatusCode::OK, "{readyz}");
             let restarted = readyz_role(&readyz, killed)?;
@@ -1973,6 +1973,48 @@ mod tests {
                 .is_some_and(|line| line.ends_with(" 3")),
             "{metrics}"
         );
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A role that answers before it advertises anything, as a `PostgreSQL`
+    /// `zinder-query` does until it opens the store, joins `/healthz` once it
+    /// publishes its capabilities.
+    #[tokio::test]
+    async fn capabilities_published_after_startup_reach_healthz() -> eyre::Result<()> {
+        use zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1;
+
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Wallet)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Query)
+            .ok_or_else(|| eyre::eyre!("the wallet preset plans zinder-query"))?;
+        let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
+        let (child, endpoint) = running_role(spec, &program, &[]).await?;
+        let mut managed = [child];
+        let shared = shared_ops(&managed);
+
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        assert_eq!(managed[0].snapshot.state, "ready");
+        let healthz = supervisor_get(&shared, "/healthz").await?.1;
+        assert!(
+            !advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+            "{healthz}"
+        );
+
+        endpoint.advertise_capabilities(Arc::from([CHAIN_READ_VISIBLE_TIP_BLOCK_V1]));
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        let healthz = supervisor_get(&shared, "/healthz").await?.1;
+        assert!(
+            advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+            "{healthz}"
+        );
+
+        if let Some(mut process) = managed[0].process.take() {
+            process.kill().await?;
+        }
         endpoint.shutdown().await?;
         Ok(())
     }

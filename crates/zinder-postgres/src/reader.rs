@@ -13,14 +13,15 @@ use zinder_core::{
     BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues,
     BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
-    SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
-    TransactionLocation, UnixTimestampMillis,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
+    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
+use zinder_segments::ShieldedRangeByteBudget;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
     ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
@@ -50,8 +51,9 @@ use crate::reader_archive::{
 use crate::reader_segments::{
     EncodedRangeAccumulator, PlannedEncodedSection, ReplayBlockCommitments, SegmentIndexCache,
     SegmentReadTarget, SettledSegmentDescriptor, encode_live_compact_block,
-    read_settled_block_blob, read_settled_commitments, read_settled_compact_blocks_section,
-    read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
+    read_settled_block_blob, read_settled_commitments, read_settled_compact_blocks_bounded,
+    read_settled_compact_blocks_section, read_settled_encoded_compact_block,
+    read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
 use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_records};
@@ -75,6 +77,15 @@ pub struct PostgresReaderConfig {
     pub require_raw_blobs: bool,
     /// Minimum canonical reorg retention window required at admission.
     pub min_reorg_window_blocks: u32,
+    /// Refuses a store whose block history starts above this height, as one
+    /// built from a checkpoint does.
+    pub required_history_from: Option<BlockHeight>,
+    /// Refuses a store that lacks completed subtree roots from index zero.
+    ///
+    /// The writer stores the roots its retained history completes, so a
+    /// store built from a checkpoint after a pool completed its first
+    /// subtree lacks them.
+    pub require_complete_subtree_root_prefix: bool,
     /// Optional entry ceiling per segment kind, in addition to the reader's byte budget.
     ///
     /// Defaults to no entry ceiling. A value of zero retains one entry per kind.
@@ -95,6 +106,8 @@ impl PostgresReaderConfig {
             expected_network,
             require_raw_blobs: false,
             min_reorg_window_blocks: 1,
+            required_history_from: None,
+            require_complete_subtree_root_prefix: false,
             index_cache_entries: DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES,
         }
     }
@@ -161,6 +174,10 @@ impl PostgresWriterUpgradePark {
 }
 
 /// Probes whether `pool_config`'s schema exists and holds a READY baseline for `expected_network`.
+///
+/// Each query runs under the pool's read deadline. A schema or metadata row
+/// the writer has not created yet reads as not ready, and a store built for
+/// another network or schema version is refused.
 pub async fn probe_ready_store(
     pool_config: &PostgresPoolConfig,
     expected_network: Network,
@@ -169,38 +186,49 @@ pub async fn probe_ready_store(
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
     let table_name = format!("{schema}.store_metadata");
-    let exists: Option<String> = pool
-        .query_typed_opt(
+    let exists = pool
+        .read_typed(
             "probing store_metadata existence",
             "SELECT to_regclass($1)::text",
             &[(&table_name, Type::TEXT)],
         )
         .await?
-        .and_then(|row| row.get(0));
-    if exists.is_none() {
+        .first()
+        .and_then(|row| row.get::<_, Option<String>>(0))
+        .is_some();
+    if !exists {
         return Ok(false);
     }
     let sql =
         format!("SELECT schema_version, network, ready FROM {schema}.store_metadata WHERE id = 1");
-    let Some(row) = pool
-        .query_typed_opt("probing store_metadata ready flag", &sql, &[])
-        .await?
+    let rows = pool
+        .read_typed("probing store_metadata ready flag", &sql, &[])
+        .await?;
+    // An absent row reads as no row, or as one row of NULL columns.
+    let Some((schema_ver, row)) = rows
+        .first()
+        .and_then(|row| Some((row.get::<_, Option<i32>>(0)?, row)))
     else {
         return Ok(false);
     };
-    let schema_ver: i32 = row.get(0);
     if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
         return Err(PostgresStoreError::admission(format!(
             "unsupported postgres canonical schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
         )));
     }
-    let stored_net: String = row.get(1);
+    let (Some(stored_net), Some(ready)) = (
+        row.get::<_, Option<String>>(1),
+        row.get::<_, Option<bool>>(2),
+    ) else {
+        return Err(PostgresStoreError::admission(
+            "postgres store_metadata has no network or ready flag",
+        ));
+    };
     if stored_net != expected_net {
         return Err(PostgresStoreError::admission(format!(
             "postgres store network '{stored_net}' != expected '{expected_net}'"
         )));
     }
-    let ready: bool = row.get(2);
     Ok(ready)
 }
 
@@ -324,20 +352,7 @@ impl PostgresCanonicalReader {
         let schema = validate_schema_name(pool.schema_name())?.to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
-        let probe_name = format!("{schema}.store_metadata");
-        let exists: Option<String> = pool
-            .query_typed_opt(
-                "checking canonical store table presence",
-                "SELECT to_regclass($1)::text",
-                &[(&probe_name, Type::TEXT)],
-            )
-            .await?
-            .and_then(|row| row.get(0));
-        if exists.is_none() {
-            return Err(PostgresStoreError::admission(format!(
-                "canonical store relation {probe_name} is missing"
-            )));
-        }
+        require_store_relation(&pool, &schema).await?;
 
         let init = load_admitted_state(
             &pool,
@@ -361,6 +376,14 @@ impl PostgresCanonicalReader {
                 init.reorg_window_blocks, config.min_reorg_window_blocks
             )));
         }
+        require_stored_history(
+            (
+                config.required_history_from,
+                config.require_complete_subtree_root_prefix,
+            ),
+            init.history_bounds,
+            init.history_predecessor.tip_metadata(),
+        )?;
 
         let shared = Arc::new(PostgresCanonicalShared {
             pool,
@@ -383,6 +406,7 @@ impl PostgresCanonicalReader {
             history_predecessor: Arc::new(init.history_predecessor),
             history_bounds: init.history_bounds,
             raw_blob_retention: init.raw_blob_retention,
+            reorg_window_blocks: init.reorg_window_blocks,
             shared: Arc::clone(&shared),
             chain_epoch: init.fence_status.epoch,
             event_fence: init.fence_status.fence,
@@ -455,6 +479,7 @@ impl PostgresCanonicalReader {
             history_predecessor: Arc::new(state.history_predecessor),
             history_bounds: state.history_bounds,
             raw_blob_retention: state.raw_blob_retention,
+            reorg_window_blocks: state.reorg_window_blocks,
             shared: Arc::clone(&self.shared),
             chain_epoch: state.fence_status.epoch,
             event_fence: state.fence_status.fence,
@@ -486,6 +511,7 @@ pub struct PostgresCanonicalSnapshot {
     shared: Arc<PostgresCanonicalShared>,
     catalog: Arc<SettledSegmentCatalog>,
     raw_blob_retention: RawBlobRetention,
+    reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
     history_predecessor: Arc<CommitmentTreeCheckpoint>,
     history_predecessor_digest: [u8; 32],
@@ -512,6 +538,13 @@ impl PostgresCanonicalSnapshot {
     #[must_use]
     pub fn raw_blob_retention(&self) -> RawBlobRetention {
         self.raw_blob_retention
+    }
+
+    /// Returns the replacement depth the writer admitted when this snapshot
+    /// was captured.
+    #[must_use]
+    pub const fn reorg_window_blocks(&self) -> u32 {
+        self.reorg_window_blocks
     }
 
     /// Returns the immutable canonical event fence captured with this snapshot.
@@ -844,30 +877,183 @@ impl PostgresCanonicalSnapshot {
         max_bytes: usize,
     ) -> Result<Vec<CompactBlock>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
-        if range.start > range.end
-            || range.start < self.history_bounds.first_available_height()
-            || range.end > self.chain_epoch.visible_tip_height
-        {
-            return Err(PostgresStoreError::ArtifactUnavailable {
-                family: ArtifactFamily::CompactBlock,
-                height: range.start,
-            });
+        if range.start > range.end {
+            return Ok(Vec::new());
         }
-        let (_, (settled_read_end, descriptors, live_rows), _) = self
-            .load_compact_read_plan(CompactReadTarget::Range(range))
+        self.require_retained_compact_blocks(range)?;
+        let mut plan = self
+            .load_compact_read_plan(CompactReadTarget::SettledRange(range))
             .await?;
-        assemble_compact_blocks_up_to(
-            &self.shared,
-            CompactBlockAssemblyInput {
-                range,
-                order,
-                max_bytes,
-                settled_read_end,
-                descriptors,
-                live_rows,
-            },
-        )
-        .await
+        loop {
+            let (_, (settled_read_end, descriptors, _), _) = plan;
+            let page = self
+                .read_compact_page(range, order, max_bytes, (settled_read_end, &descriptors))
+                .await?;
+            let missing = match page {
+                Ok(blocks) => return Ok(blocks),
+                Err(missing) => missing,
+            };
+            // The writer prunes only live rows an earlier settled segment
+            // holds, so a row sealed after planning lies within the next
+            // plan's settled read, and the page reads it from there.
+            plan = self
+                .load_compact_read_plan(CompactReadTarget::SettledRange(range))
+                .await?;
+            let (_, (settled_read_end, _, _), _) = &plan;
+            if *settled_read_end < missing {
+                return Err(missing_live_compact_block(missing));
+            }
+        }
+    }
+
+    /// Reads one page of `range` from the settled segments the plan names
+    /// through `settled_read_end` and the live tail above it, or returns the
+    /// first live height the page reaches without a row.
+    async fn read_compact_page(
+        &self,
+        range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+        (settled_read_end, descriptors): (BlockHeight, &[SettledSegmentDescriptor]),
+    ) -> Result<Result<Vec<CompactBlock>, BlockHeight>, PostgresStoreError> {
+        let live_range = settled_read_end
+            .next()
+            .map(|first_live| BlockHeightRange::inclusive(range.start.max(first_live), range.end))
+            .filter(|live| live.start <= live.end);
+        let settled = (
+            descriptors,
+            BlockHeightRange::inclusive(range.start, range.end.min(settled_read_end)),
+        );
+        // The live tail lies above every settled height, so a descending page
+        // reads it first.
+        let mut page = BoundedCompactPage::new(max_bytes);
+        if order == HeightOrder::Descending
+            && let Some(live) = live_range
+            && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
+        {
+            return Ok(Err(missing));
+        }
+        admit_settled_compact_sections(&self.shared, &mut page, settled, order).await?;
+        if order == HeightOrder::Ascending
+            && let Some(live) = live_range
+            && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
+        {
+            return Ok(Err(missing));
+        }
+        Ok(Ok(page.into_ascending(order)))
+    }
+
+    /// Reads the live-tail rows of `live` that fit `page`, in `order`, and
+    /// closes the page at the first row that does not fit.
+    ///
+    /// `PostgreSQL` walks the rows one height at a time from the end `order`
+    /// names with a running byte total. It stops after the first row that does
+    /// not fit or at the first height without a row, so the read touches only
+    /// the rows the page keeps and the one after them, and transfers only the
+    /// kept rows. Returns the first height the page reaches without a row.
+    async fn admit_live_compact_rows(
+        &self,
+        page: &mut BoundedCompactPage,
+        live: BlockHeightRange,
+        order: HeightOrder,
+    ) -> Result<Option<BlockHeight>, PostgresStoreError> {
+        if page.is_closed() {
+            return Ok(None);
+        }
+        let (direction, first, step) = match order {
+            HeightOrder::Ascending => ("ASC", "$3", "+"),
+            HeightOrder::Descending => ("DESC", "$4", "-"),
+        };
+        let schema = self.schema();
+        let sql = format!(
+            "WITH RECURSIVE walk (height, position, bytes_through) AS (
+                 SELECT height, 1::INT8, octet_length(compact_block_bytes)::INT8
+                 FROM {schema}.live_tail_block
+                 WHERE height = {first} AND height <= $1
+                 UNION ALL
+                 SELECT next.height, walk.position + 1,
+                        walk.bytes_through + octet_length(next.compact_block_bytes)
+                 FROM walk
+                 JOIN {schema}.live_tail_block next ON next.height = walk.height {step} 1
+                 WHERE walk.bytes_through <= $6
+                   AND next.height BETWEEN $3 AND $4 AND next.height <= $1
+             )
+             SELECT walk.height,
+                    CASE WHEN (walk.position = 1 AND $5) OR walk.bytes_through <= $6
+                         THEN block.compact_block_bytes END AS compact_block_bytes
+             FROM walk
+             JOIN {schema}.live_tail_block block ON block.height = walk.height
+             ORDER BY walk.height {direction}"
+        );
+        let start = i64::from(live.start.value());
+        let end = i64::from(live.end.value());
+        let allow_oversized_first = page.kept.is_empty();
+        let remaining = i64::try_from(page.remaining_bytes()).unwrap_or(i64::MAX);
+        let rows = self
+            .read_pinned(
+                "reading live compact blocks",
+                &sql,
+                &[
+                    (&start, Type::INT8),
+                    (&end, Type::INT8),
+                    (&allow_oversized_first, Type::BOOL),
+                    (&remaining, Type::INT8),
+                ],
+            )
+            .await?;
+        let family = ArtifactFamily::CompactBlock;
+        let mut expected = match order {
+            HeightOrder::Ascending => Some(live.start),
+            HeightOrder::Descending => Some(live.end),
+        };
+        for row in &rows {
+            let Some(height) = row.get::<_, Option<i64>>("height") else {
+                continue;
+            };
+            let height = BlockHeight::new(i64_to_u32(height, family, "height")?);
+            if Some(height) != expected {
+                return Ok(Some(expected.unwrap_or(height)));
+            }
+            let Some(encoded) = row.get::<_, Option<&[u8]>>("compact_block_bytes") else {
+                // The next block exists but does not fit.
+                page.full = true;
+                return Ok(None);
+            };
+            if !page.admit_encoded(encoded)? {
+                return Ok(None);
+            }
+            expected = match order {
+                HeightOrder::Ascending => height.next(),
+                HeightOrder::Descending => height.value().checked_sub(1).map(BlockHeight::new),
+            };
+        }
+        Ok(expected.filter(|height| live.start <= *height && *height <= live.end))
+    }
+
+    /// Fails with [`PostgresStoreError::ArtifactUnavailable`] naming the
+    /// lowest height of a non-empty `range` below the first retained block or
+    /// above the visible tip, the height an ascending read of the whole range
+    /// finds absent first.
+    fn require_retained_compact_blocks(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<(), PostgresStoreError> {
+        let visible_tip = self.chain_epoch.visible_tip_height;
+        let unretained = if range.start < self.history_bounds.first_available_height()
+            || range.start > visible_tip
+        {
+            Some(range.start)
+        } else if range.end > visible_tip {
+            visible_tip.next()
+        } else {
+            None
+        };
+        unretained.map_or(Ok(()), |height| {
+            Err(PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::CompactBlock,
+                height,
+            })
+        })
     }
 
     /// Reads one pre-encoded unary `EncodedBlock` at `height`.
@@ -916,14 +1102,7 @@ impl PostgresCanonicalSnapshot {
             return Ok(None);
         }
         let range = request.range;
-        if range.start < self.history_bounds.first_available_height()
-            || range.end > self.chain_epoch.visible_tip_height
-        {
-            return Err(PostgresStoreError::ArtifactUnavailable {
-                family: ArtifactFamily::CompactBlock,
-                height: range.start,
-            });
-        }
+        self.require_retained_compact_blocks(range)?;
         let (_, (settled_read_end, descriptors, live_rows), _) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
@@ -1487,6 +1666,23 @@ impl PostgresCanonicalSnapshot {
         let pin = self.snapshot_pin();
         let tip_i64 = i64::from(pin.tip.height.value());
         let protocol = range.protocol;
+        // Construction loads the roots the retained history completes, so a
+        // root below the history predecessor's count is unavailable, and any
+        // other absent root is damage.
+        let coverage_start = self
+            .history_predecessor
+            .tip_metadata()
+            .completed_subtree_count(protocol);
+        let completed_through = self
+            .chain_epoch
+            .tip_metadata
+            .completed_subtree_count(protocol)
+            .min(
+                range
+                    .start_index
+                    .value()
+                    .saturating_add(range.max_entries.get()),
+            );
 
         self.shared
             .pool
@@ -1515,43 +1711,12 @@ impl PostgresCanonicalSnapshot {
                     },
                 )?;
 
-                let mut out = Vec::with_capacity(rows.len());
-                let mut expected_idx = range.start_index.value();
-                for row in rows {
-                    let raw_idx: i32 = row.get(0);
-                    let idx_u32 = u32::try_from(raw_idx).map_err(|_| {
-                        PostgresStoreError::corrupt(ArtifactFamily::SubtreeRoot, "negative subtree_index")
-                    })?;
-                    if idx_u32 != expected_idx {
-                        return Err(PostgresStoreError::SubtreeRootUnavailable {
-                            protocol,
-                            subtree_index: expected_idx,
-                        });
-                    }
-                    expected_idx = expected_idx.saturating_add(1);
-                    let root_raw: &[u8] = row.get(1);
-                    let completing_h = BlockHeight::new(i64_to_u32(
-                        row.get(2),
-                        ArtifactFamily::SubtreeRoot,
-                        "completing_height",
-                    )?);
-                    let completing_hash_raw: &[u8] = row.get(3);
-                    out.push(SubtreeRootArtifact {
-                        protocol,
-                        subtree_index: SubtreeRootIndex::new(idx_u32),
-                        root_hash: SubtreeRootHash::from_bytes(slice_to_array32(
-                            root_raw,
-                            ArtifactFamily::SubtreeRoot,
-                            "root_hash",
-                        )?),
-                        completing_block_height: completing_h,
-                        completing_block_hash: BlockHash::from_bytes(slice_to_array32(
-                            completing_hash_raw,
-                            ArtifactFamily::SubtreeRoot,
-                            "completing_block_hash",
-                        )?),
-                    });
-                }
+                let out = decode_contiguous_subtree_roots(
+                    &rows,
+                    protocol,
+                    range.start_index.value(),
+                    (coverage_start, completed_through),
+                )?;
                 Ok((txn, out))
             }))
             .await
@@ -2277,7 +2442,7 @@ impl PostgresCanonicalSnapshot {
     ) -> Result<PlannedCompactRead, PostgresStoreError> {
         // A later catalog can only extend this immutable prefix. Keep the newest
         // segment on the SQL path because it may still overlap the live tail.
-        if let CompactReadTarget::Range(range) = target
+        if let CompactReadTarget::Range(range) | CompactReadTarget::SettledRange(range) = target
             && let Some(plan) = self.catalog.historical_plan(range)
         {
             self.validate_pin().await?;
@@ -2291,7 +2456,9 @@ impl PostgresCanonicalSnapshot {
         target: CompactReadTarget,
     ) -> Result<PlannedCompactRead, PostgresStoreError> {
         let (bounds, start, end, hash) = match target {
-            CompactReadTarget::Range(range) | CompactReadTarget::Replay(range) => (
+            CompactReadTarget::Range(range)
+            | CompactReadTarget::SettledRange(range)
+            | CompactReadTarget::Replay(range) => (
                 "SELECT $3 AS lo, $4 AS hi",
                 i64::from(range.start.value()),
                 i64::from(range.end.value()),
@@ -2311,11 +2478,14 @@ impl PostgresCanonicalSnapshot {
                 Some(hash),
             ),
         };
-        let sql = compact_read_plan_sql(
-            self.schema(),
-            bounds,
-            matches!(target, CompactReadTarget::Replay(_)),
-        );
+        let live_rows = match target {
+            CompactReadTarget::Replay(_) => PlannedLiveRows::Replay,
+            CompactReadTarget::SettledRange(_) => PlannedLiveRows::Omitted,
+            CompactReadTarget::Height(_)
+            | CompactReadTarget::Hash(_)
+            | CompactReadTarget::Range(_) => PlannedLiveRows::Compact,
+        };
+        let sql = compact_read_plan_sql(self.schema(), bounds, live_rows);
         let hash = hash.map(BlockHash::as_bytes);
         let hash_bytes = hash.as_ref().map(<[u8; 32]>::as_slice);
         let mut params: Vec<(&(dyn ToSql + Sync), Type)> =
@@ -2615,6 +2785,9 @@ enum CompactReadTarget {
     Height(BlockHeight),
     Hash(BlockHash),
     Range(BlockHeightRange),
+    /// Plans the settled segments of a range; a page reads its live rows as
+    /// it reaches them.
+    SettledRange(BlockHeightRange),
     Replay(BlockHeightRange),
 }
 
@@ -2826,6 +2999,74 @@ enum CatalogRead {
     Skip,
     Open,
     Refresh(Arc<SettledSegmentCatalog>, Arc<StoreAdmission>),
+}
+
+/// Decodes subtree root rows ordered from `start_index`, requiring each index
+/// in turn and every index below `completed_through`.
+///
+/// A missing index below `coverage_start` is a root whose completing block
+/// lies below the retained history, so it fails with
+/// [`PostgresStoreError::SubtreeRootUnavailable`]. A missing index at or above
+/// it is a damaged store.
+fn decode_contiguous_subtree_roots(
+    rows: &[Row],
+    protocol: ShieldedProtocol,
+    start_index: u32,
+    (coverage_start, completed_through): (u32, u32),
+) -> Result<Vec<SubtreeRootArtifact>, PostgresStoreError> {
+    let missing = |subtree_index: u32| {
+        if subtree_index < coverage_start {
+            PostgresStoreError::SubtreeRootUnavailable {
+                protocol,
+                subtree_index,
+            }
+        } else {
+            PostgresStoreError::corrupt(
+                ArtifactFamily::SubtreeRoot,
+                format!(
+                    "{protocol:?} subtree root {subtree_index} is absent within the retained history"
+                ),
+            )
+        }
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    let mut expected_idx = start_index;
+    for row in rows {
+        let raw_idx: i32 = row.get(0);
+        let idx_u32 = u32::try_from(raw_idx).map_err(|_| {
+            PostgresStoreError::corrupt(ArtifactFamily::SubtreeRoot, "negative subtree_index")
+        })?;
+        if idx_u32 != expected_idx {
+            return Err(missing(expected_idx));
+        }
+        expected_idx = expected_idx.saturating_add(1);
+        let root_raw: &[u8] = row.get(1);
+        let completing_h = BlockHeight::new(i64_to_u32(
+            row.get(2),
+            ArtifactFamily::SubtreeRoot,
+            "completing_height",
+        )?);
+        let completing_hash_raw: &[u8] = row.get(3);
+        out.push(SubtreeRootArtifact {
+            protocol,
+            subtree_index: SubtreeRootIndex::new(idx_u32),
+            root_hash: SubtreeRootHash::from_bytes(slice_to_array32(
+                root_raw,
+                ArtifactFamily::SubtreeRoot,
+                "root_hash",
+            )?),
+            completing_block_height: completing_h,
+            completing_block_hash: BlockHash::from_bytes(slice_to_array32(
+                completing_hash_raw,
+                ArtifactFamily::SubtreeRoot,
+                "completing_block_hash",
+            )?),
+        });
+    }
+    if expected_idx < completed_through {
+        return Err(missing(expected_idx));
+    }
+    Ok(out)
 }
 
 fn admission_metadata_sql(schema: &str) -> String {
@@ -3527,7 +3768,20 @@ const SEGMENT_DESCRIPTOR_COLUMNS: &str =
      supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len,
      raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len";
 
-fn compact_read_plan_sql(schema: &str, bounds: &str, replay_only: bool) -> String {
+/// The live-tail rows a compact read plan carries.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PlannedLiveRows {
+    /// Each row's compact block and proto payloads.
+    Compact,
+    /// Each row's proto payload, for replay.
+    Replay,
+    /// No rows.
+    Omitted,
+}
+
+fn compact_read_plan_sql(schema: &str, bounds: &str, live_rows: PlannedLiveRows) -> String {
+    let replay_only = live_rows == PlannedLiveRows::Replay;
+    let include_live = live_rows != PlannedLiveRows::Omitted;
     let (compact, replay_header) = if replay_only {
         (
             "''::BYTEA",
@@ -3576,6 +3830,7 @@ fn compact_read_plan_sql(schema: &str, bounds: &str, replay_only: bool) -> Strin
                       LEFT JOIN {schema}.block_header header
                           ON NOT {replay_only} AND lo = hi AND header.height = live.height
                       WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1
+                          AND {include_live}
                   )
              SELECT tagged.*, catalog.settled_read_end, bounds.lo, {replay_header} AS replay_header
              FROM catalog LEFT JOIN bounds ON true LEFT JOIN tagged ON true"
@@ -3787,15 +4042,6 @@ fn settled_replay_heights(
     settled
 }
 
-struct CompactBlockAssemblyInput {
-    range: BlockHeightRange,
-    order: HeightOrder,
-    max_bytes: usize,
-    settled_read_end: BlockHeight,
-    descriptors: Vec<SettledSegmentDescriptor>,
-    live_rows: Vec<LiveTailCompactRow>,
-}
-
 struct EncodedStreamPlan<'a> {
     settled_read_end: BlockHeight,
     descriptors: &'a [SettledSegmentDescriptor],
@@ -3886,55 +4132,246 @@ async fn load_headers_map_for_heights(
     Ok(hdrs)
 }
 
-async fn assemble_compact_blocks_up_to(
+/// Reads the settled `sections` of a page in `order` until the page closes.
+///
+/// The writer seals settled history into adjacent segments, so a height of
+/// `settled` that the page reaches outside every segment means the catalog
+/// lost one, and the page fails rather than skip it.
+async fn admit_settled_compact_sections(
     shared: &Arc<PostgresCanonicalShared>,
-    input: CompactBlockAssemblyInput,
-) -> Result<Vec<CompactBlock>, PostgresStoreError> {
-    let mut blocks = Vec::new();
-    let settled_end = input.range.end.min(input.settled_read_end);
-    if input.range.start <= settled_end {
-        for desc in &input.descriptors {
-            let s = input.range.start.max(desc.start_height);
-            let e = settled_end.min(desc.end_height);
-            if s <= e {
-                let sec = BlockHeightRange::inclusive(s, e);
-                let decoded = read_settled_compact_blocks_section(
-                    SegmentReadTarget {
-                        cache: &shared.index_cache,
-                        blob_store: shared.blob_store.as_ref(),
-                        network: shared.network,
-                        desc,
-                    },
-                    sec,
-                )
-                .await?;
-                blocks.extend(decoded);
-            }
+    page: &mut BoundedCompactPage,
+    (descriptors, settled): (&[SettledSegmentDescriptor], BlockHeightRange),
+    order: HeightOrder,
+) -> Result<(), PostgresStoreError> {
+    let mut expected = Some(match order {
+        HeightOrder::Ascending => settled.start,
+        HeightOrder::Descending => settled.end,
+    });
+    for (desc, section) in settled_sections(descriptors, settled.start, settled.end, order) {
+        // A page whose kept blocks take its whole budget never opens another
+        // segment, so an unreadable segment past the page cannot fail it.
+        if page.is_closed() {
+            break;
+        }
+        let (first, after) = match order {
+            HeightOrder::Ascending => (section.start, section.end.next()),
+            HeightOrder::Descending => (
+                section.end,
+                section.start.value().checked_sub(1).map(BlockHeight::new),
+            ),
+        };
+        if Some(first) != expected {
+            return Err(missing_settled_compact_block(expected.unwrap_or(first)));
+        }
+        expected = after;
+        let Some(mut kept) = read_settled_compact_blocks_bounded(
+            SegmentReadTarget {
+                cache: &shared.index_cache,
+                blob_store: shared.blob_store.as_ref(),
+                network: shared.network,
+                desc,
+            },
+            section,
+            order,
+            page.settled_budget(),
+        )
+        .await?
+        else {
+            page.full = true;
+            break;
+        };
+        if order == HeightOrder::Descending {
+            kept.blocks.reverse();
+        }
+        page.admit_sized(kept.blocks, kept.encoded_bytes);
+        if !kept.complete {
+            page.full = true;
+            break;
         }
     }
-    for (_, cb_bytes, _, _) in input.live_rows {
-        let cb = decode_compact_block_artifact(&cb_bytes).map_err(|err| {
+    match expected.filter(|height| settled.start <= *height && *height <= settled.end) {
+        Some(missing) if !page.is_closed() => Err(missing_settled_compact_block(missing)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a schema without the store's metadata relation.
+async fn require_store_relation(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let probe_name = format!("{schema}.store_metadata");
+    let exists: Option<String> = pool
+        .read_typed(
+            "checking canonical store table presence",
+            "SELECT to_regclass($1)::text",
+            &[(&probe_name, Type::TEXT)],
+        )
+        .await?
+        .first()
+        .and_then(|row| row.get(0));
+    if exists.is_none() {
+        return Err(PostgresStoreError::admission(format!(
+            "canonical store relation {probe_name} is missing"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a store whose history does not start by `required_from`, or that
+/// lacks a complete subtree-root prefix when `complete_prefix` requires one.
+///
+/// The writer stores only the subtree roots completed after `predecessor`,
+/// the block before the store's history, so the prefix is complete when
+/// `predecessor` completed no subtree in any pool.
+fn require_stored_history(
+    (required_from, complete_prefix): (Option<BlockHeight>, bool),
+    history_bounds: CanonicalHistoryBounds,
+    predecessor: ChainTipMetadata,
+) -> Result<(), PostgresStoreError> {
+    let available_from = history_bounds.first_available_height();
+    if let Some(required_from) = required_from
+        && required_from < available_from
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "store lacks required block history coverage (required from height {}, available from height {})",
+            required_from.value(),
+            available_from.value()
+        )));
+    }
+    if complete_prefix
+        && [
+            ShieldedProtocol::Sapling,
+            ShieldedProtocol::Orchard,
+            ShieldedProtocol::Ironwood,
+        ]
+        .into_iter()
+        .any(|protocol| predecessor.completed_subtree_count(protocol) > 0)
+    {
+        return Err(PostgresStoreError::admission(
+            "store lacks the required complete subtree-root prefix",
+        ));
+    }
+    Ok(())
+}
+
+fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
+    PostgresStoreError::corrupt(
+        ArtifactFamily::CompactBlock,
+        format!(
+            "live tail compact block {} is absent below the pinned tip",
+            height.value()
+        ),
+    )
+}
+
+fn missing_settled_compact_block(height: BlockHeight) -> PostgresStoreError {
+    PostgresStoreError::corrupt(
+        ArtifactFamily::CompactBlock,
+        format!(
+            "settled compact block {} is in no settled segment below the sealed tip",
+            height.value()
+        ),
+    )
+}
+
+/// Clips `[start, settled_end]` to each settled segment, in the order a page
+/// walks them.
+fn settled_sections(
+    descriptors: &[SettledSegmentDescriptor],
+    start: BlockHeight,
+    settled_end: BlockHeight,
+    order: HeightOrder,
+) -> Vec<(&SettledSegmentDescriptor, BlockHeightRange)> {
+    let mut sections: Vec<_> = descriptors
+        .iter()
+        .filter_map(|desc| {
+            let section_start = start.max(desc.start_height);
+            let section_end = settled_end.min(desc.end_height);
+            (section_start <= section_end).then(|| {
+                (
+                    desc,
+                    BlockHeightRange::inclusive(section_start, section_end),
+                )
+            })
+        })
+        .collect();
+    if order == HeightOrder::Descending {
+        sections.reverse();
+    }
+    sections
+}
+
+/// The blocks a byte-bounded page keeps, from the end its order names.
+///
+/// The first block is kept whatever its size; each later block is kept while
+/// the page stays within `max_bytes`.
+struct BoundedCompactPage {
+    max_bytes: usize,
+    used: usize,
+    full: bool,
+    kept: Vec<CompactBlock>,
+}
+
+impl BoundedCompactPage {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used: 0,
+            full: false,
+            kept: Vec::new(),
+        }
+    }
+
+    /// Whether the page reads no further block: one did not fit, or the kept
+    /// blocks take the whole budget.
+    const fn is_closed(&self) -> bool {
+        self.full || (!self.kept.is_empty() && self.used >= self.max_bytes)
+    }
+
+    /// The budget left for a settled section.
+    const fn settled_budget(&self) -> ShieldedRangeByteBudget {
+        ShieldedRangeByteBudget {
+            max_bytes: self.remaining_bytes(),
+            allow_oversized_first: self.kept.is_empty(),
+            enforce_wire_fee_limit: false,
+        }
+    }
+
+    /// Keeps `blocks`, in page order, that a settled read sized against
+    /// [`Self::settled_budget`].
+    fn admit_sized(&mut self, blocks: Vec<CompactBlock>, encoded_bytes: usize) {
+        self.used = self.used.saturating_add(encoded_bytes);
+        self.kept.extend(blocks);
+    }
+
+    /// The bytes the page can still take.
+    const fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used)
+    }
+
+    /// Decodes and keeps one stored encoded block if it fits, returning
+    /// whether the page can take more.
+    fn admit_encoded(&mut self, encoded: &[u8]) -> Result<bool, PostgresStoreError> {
+        if !self.kept.is_empty() && self.used.saturating_add(encoded.len()) > self.max_bytes {
+            self.full = true;
+            return Ok(false);
+        }
+        let block = decode_compact_block_artifact(encoded).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
-        blocks.push(cb);
+        self.used = self.used.saturating_add(encoded.len());
+        self.kept.push(block);
+        Ok(!self.is_closed())
     }
-    if input.order == HeightOrder::Descending {
-        blocks.reverse();
-    }
-    if input.max_bytes < usize::MAX {
-        let mut used = 0_usize;
-        let mut kept = Vec::with_capacity(blocks.len());
-        for cb in blocks {
-            let approx = zinder_store::encode_compact_block_artifact(&cb).len();
-            if !kept.is_empty() && used.saturating_add(approx) > input.max_bytes {
-                break;
-            }
-            used = used.saturating_add(approx);
-            kept.push(cb);
+
+    /// Returns the kept blocks in ascending height order.
+    fn into_ascending(mut self, order: HeightOrder) -> Vec<CompactBlock> {
+        if order == HeightOrder::Descending {
+            self.kept.reverse();
         }
-        return Ok(kept);
+        self.kept
     }
-    Ok(blocks)
 }
 
 async fn wait_for_range_cancellation(cancel: Option<&AtomicBool>) {
@@ -4440,6 +4877,47 @@ fn replay_compact_blocks_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaves in one completed subtree.
+    const SUBTREE_LEAVES: u32 = 1 << 16;
+
+    fn require_prefix(predecessor: ChainTipMetadata) -> Result<(), PostgresStoreError> {
+        require_stored_history(
+            (None, true),
+            CanonicalHistoryBounds::complete(),
+            predecessor,
+        )
+    }
+
+    #[test]
+    fn a_complete_subtree_root_prefix_refuses_a_checkpoint_past_a_completed_subtree()
+    -> Result<(), PostgresStoreError> {
+        require_prefix(ChainTipMetadata::new(
+            SUBTREE_LEAVES - 1,
+            SUBTREE_LEAVES - 1,
+            0,
+        ))?;
+        require_stored_history(
+            (None, false),
+            CanonicalHistoryBounds::complete(),
+            ChainTipMetadata::new(SUBTREE_LEAVES, 0, 0),
+        )?;
+        for predecessor in [
+            ChainTipMetadata::new(SUBTREE_LEAVES, 0, 0),
+            ChainTipMetadata::new(0, SUBTREE_LEAVES, 0),
+            ChainTipMetadata::new(0, 0, SUBTREE_LEAVES),
+        ] {
+            assert!(
+                matches!(
+                    require_prefix(predecessor),
+                    Err(PostgresStoreError::AdmissionRefused { ref reason })
+                        if reason == "store lacks the required complete subtree-root prefix"
+                ),
+                "{predecessor:?} completed a subtree the store does not hold"
+            );
+        }
+        Ok(())
+    }
 
     fn settled_segment(start: u32, end: u32) -> SettledSegmentDescriptor {
         SettledSegmentDescriptor {

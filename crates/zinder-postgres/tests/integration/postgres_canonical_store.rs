@@ -36,6 +36,7 @@ use zinder_store::{
     EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
     SnapshotPageCursorAnchor, StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
+    encode_compact_block_artifact,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -118,6 +119,8 @@ impl PostgresTestEnv {
             expected_network: network,
             require_raw_blobs,
             min_reorg_window_blocks: 1,
+            required_history_from: None,
+            require_complete_subtree_root_prefix: false,
             index_cache_entries: 64,
         }
     }
@@ -539,6 +542,30 @@ fn make_mempool_entry(
             first_seen_chain_epoch: epoch,
         },
     )?)
+}
+
+/// A store probe whose connection opens and then gets no answer fails at
+/// the read deadline instead of holding startup.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_store_probe_that_gets_no_answer_fails_at_its_deadline() -> Result<()> {
+    const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+    let env = PostgresTestEnv::setup("probe_no_answer").await?;
+    let upstream = url::Url::parse(env.read_url.expose_secret())?;
+    let proxy = fee_commit_proxy::CommitProxy::start(&upstream).await?;
+    proxy.stop_answering_after_startup();
+    let mut pool = env.read_pool_config();
+    pool.database_url = proxy.proxied_url(upstream)?;
+    pool.ssl_mode = PostgresSslMode::Disable;
+    pool.statement_timeout = STATEMENT_TIMEOUT;
+
+    let probe = probe_ready_store(&pool, Network::ZcashRegtest);
+    let outcome = tokio::time::timeout(STATEMENT_TIMEOUT * 3, probe).await?;
+    assert!(
+        matches!(outcome, Err(PostgresStoreError::ReadDeadlineElapsed { .. })),
+        "{outcome:?}"
+    );
+    env.cleanup().await
 }
 
 #[tokio::test]
@@ -3750,6 +3777,342 @@ async fn assert_buffered_settled_state(
             .eq((1..=expected_tip).rev())
     );
     Ok(())
+}
+
+/// A byte-bounded compact page reads only the segments holding the blocks
+/// it keeps, from the end its order names, and a page its kept blocks fill
+/// never opens the next segment.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()> {
+    let env = PostgresTestEnv::setup("bounded_compact_page").await?;
+    let (network, keys) = build_prefetch_baseline(&env).await?;
+    let store = Arc::new(SegmentReadRefusal {
+        inner: Arc::clone(&env.blob_store),
+        keys,
+        refused: AtomicUsize::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(6));
+    // Segments hold heights 1-2, 3-4, 5-6, and 7-8. Each one-block page
+    // refuses the segments it must not read.
+    for (order, refused_segments, kept_height) in [
+        (HeightOrder::Ascending, 0b0110, 1),
+        (HeightOrder::Descending, 0b0011, 6),
+    ] {
+        store.refused.store(refused_segments, Ordering::SeqCst);
+        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
+        assert_eq!(
+            page.iter()
+                .map(|block| block.height().value())
+                .collect::<Vec<_>>(),
+            [kept_height],
+            "{order:?}"
+        );
+    }
+    // A one-block section whose block fills the budget exactly, or exceeds
+    // it alone, closes the page before the next segment opens.
+    for (order, range, refused_segments, kept_height) in [
+        (HeightOrder::Ascending, heights(2, 6), 0b0110, 2),
+        (HeightOrder::Descending, heights(1, 5), 0b0011, 5),
+    ] {
+        store.refused.store(0, Ordering::SeqCst);
+        let kept = snap
+            .compact_blocks_in_range(heights(kept_height, kept_height))
+            .await?;
+        let exact_bytes = kept
+            .iter()
+            .map(|block| encode_compact_block_artifact(block).len())
+            .sum();
+        store.refused.store(refused_segments, Ordering::SeqCst);
+        for max_bytes in [1, exact_bytes] {
+            let page = snap
+                .compact_blocks_in_range_up_to(range, order, max_bytes)
+                .await?;
+            assert_eq!(
+                page.iter()
+                    .map(|block| block.height().value())
+                    .collect::<Vec<_>>(),
+                [kept_height],
+                "{order:?} within {max_bytes} bytes"
+            );
+        }
+    }
+    store.refused.store(0, Ordering::SeqCst);
+    let whole = snap
+        .compact_blocks_in_range_up_to(range, HeightOrder::Descending, usize::MAX)
+        .await?;
+    assert!(whole.iter().map(|block| block.height().value()).eq(1..=6));
+    Ok(())
+}
+
+/// A bounded compact page that reaches a height no settled segment holds
+/// fails as corrupt in either order rather than skip it, while a page that
+/// closes before the gap still answers.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_bounded_compact_page_refuses_a_missing_settled_segment() -> Result<()> {
+    let env = PostgresTestEnv::setup("bounded_compact_page_gap").await?;
+    let (network, _) = build_prefetch_baseline(&env).await?;
+    // Segments hold heights 1-2, 3-4, 5-6, and 7-8. The catalog loses 3-4.
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let deleted = client
+        .execute(
+            &format!(
+                "DELETE FROM {}.settled_segment_catalog WHERE start_height = 3",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?;
+    driver.abort();
+    assert_eq!(deleted, 1);
+    let (_reader, snap, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let range = heights(1, 6);
+    for (order, missing, kept_height) in [
+        (HeightOrder::Ascending, 3, 1),
+        (HeightOrder::Descending, 4, 6),
+    ] {
+        let refusal = snap
+            .compact_blocks_in_range_up_to(range, order, usize::MAX)
+            .await;
+        assert!(
+            matches!(
+                &refusal,
+                Err(PostgresStoreError::ArtifactCorrupt {
+                    family: ArtifactFamily::CompactBlock,
+                    reason,
+                }) if reason.starts_with(&format!("settled compact block {missing} "))
+            ),
+            "{order:?}: {refusal:?}"
+        );
+        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
+        assert_eq!(
+            page.iter()
+                .map(|block| block.height().value())
+                .collect::<Vec<_>>(),
+            [kept_height],
+            "{order:?}"
+        );
+    }
+    env.cleanup().await
+}
+
+/// A page whose live rows the writer seals and prunes after planning reads
+/// them from the settled segment that now holds them rather than reporting
+/// damage.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> {
+    let env = PostgresTestEnv::setup("sealed_after_planning").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 9, 11, false)?;
+    let ids: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let header = &block.facts.block_header;
+            BlockId::new(header.height, header.block_hash)
+        })
+        .collect();
+    let initial: Vec<_> = blocks.drain(0..3).collect();
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, ids[2], ids[1]).await?;
+    let mut later = blocks.into_iter().zip(ids[2..].iter().copied());
+    // Segments hold heights 1-2 and 3-5, and the live tail still holds 3-6,
+    // so a page through 6 plans to read 3-5 there.
+    for (block, settled) in later.by_ref().take(3) {
+        append_live(&mut writer, &activations, block, settled).await?;
+    }
+    assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let digest: Vec<u8> = client
+        .query_one(
+            &format!(
+                "SELECT shielded_content_sha256 FROM {}.settled_segment_catalog \
+                 WHERE start_height = 1",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    driver.abort();
+    let store = Arc::new(HeldSegmentRead {
+        inner: Arc::clone(&env.blob_store),
+        held: SegmentBlobKey::from_sha256(digest.as_slice().try_into()?),
+        armed: AtomicBool::new(false),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+
+    store.armed.store(true, Ordering::SeqCst);
+    let (page, sealed) = tokio::join!(
+        snap.compact_blocks_in_range_up_to(heights(1, 6), HeightOrder::Ascending, usize::MAX),
+        async {
+            // The page has planned and waits on segment 1-2 while the writer
+            // seals 6-8 and prunes the live rows below it.
+            let sealed = async {
+                tokio::time::timeout(Duration::from_secs(5), store.started.notified()).await?;
+                for (block, settled) in later.by_ref() {
+                    append_live(&mut writer, &activations, block, settled).await?;
+                }
+                eyre::Ok(())
+            }
+            .await;
+            // Release the held read on failure too, or the page never returns.
+            store.release.add_permits(1);
+            sealed
+        }
+    );
+    sealed?;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+            .await?,
+        0,
+        "the writer must prune the live rows the page planned to read"
+    );
+    assert_eq!(
+        page?
+            .iter()
+            .map(|block| block.height().value())
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
+    env.cleanup().await
+}
+
+/// Appends `block` above the writer's tip with `settled` as its settled tip.
+async fn append_live(
+    writer: &mut PostgresCanonicalWriter,
+    activations: &NetworkUpgradeActivations,
+    block: CanonicalBuildBlock,
+    settled: BlockId,
+) -> Result<()> {
+    let created_at = 1_700_000_001_000 + u64::from(block.facts.block_header.height.value());
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block,
+                subtree_roots: Vec::new(),
+                settled_tip: settled,
+                created_at: UnixTimestampMillis::new(created_at),
+            },
+            activations,
+        )
+        .await?;
+    Ok(())
+}
+
+const fn heights(start: u32, end: u32) -> BlockHeightRange {
+    BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
+}
+
+/// Delegates to a real blob store but refuses reads of the segments whose
+/// bit is set in `refused`, numbered in `keys` order.
+#[derive(Debug)]
+struct SegmentReadRefusal {
+    inner: Arc<dyn SegmentBlobStore>,
+    keys: Vec<SegmentBlobKey>,
+    refused: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for SegmentReadRefusal {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        let refused = self.refused.load(Ordering::SeqCst);
+        if let Some(position) = self.keys.iter().position(|candidate| *candidate == key)
+            && refused & (1 << position) != 0
+        {
+            return Err(SegmentBlobError::Transport {
+                operation: "GET",
+                reason: format!("segment {position} must not be read"),
+                retryable: false,
+            });
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
+}
+
+/// Delegates to a real blob store, but holds the first read of `held` after
+/// `armed` is set until the test releases it.
+#[derive(Debug)]
+struct HeldSegmentRead {
+    inner: Arc<dyn SegmentBlobStore>,
+    held: SegmentBlobKey,
+    armed: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for HeldSegmentRead {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        if key == self.held && self.armed.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            let _permit = self.release.acquire().await;
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
 }
 
 #[derive(Debug)]

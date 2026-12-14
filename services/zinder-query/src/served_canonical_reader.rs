@@ -230,8 +230,16 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, chain_epoch_at(epoch_id)).await
     }
 
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        delegate_served_reader!(self, validate_snapshot()).await
+    }
+
     fn raw_blob_retention(&self) -> RawBlobRetention {
         delegate_served_reader!(self, raw_blob_retention())
+    }
+
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        delegate_served_reader!(self, reorg_window_blocks())
     }
 
     fn event_fence(&self) -> CanonicalEventFence {

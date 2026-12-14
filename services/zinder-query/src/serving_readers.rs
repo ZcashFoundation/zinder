@@ -105,6 +105,16 @@ pub trait CanonicalReader: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Confirms that the snapshot this reader pins still serves its chain
+    /// epoch.
+    ///
+    /// A `PostgreSQL` snapshot pins a tip that a reorg can replace, after
+    /// which this fails with [`StorageReadError::ReaderInvalidated`]. A reader
+    /// whose snapshot cannot be displaced confirms it without a read.
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        Ok(())
+    }
+
     /// Returns a fresh writer-published fee for the pinned tip, if available.
     async fn published_standard_fee(&self) -> Option<StandardFee> {
         None
@@ -112,6 +122,12 @@ pub trait CanonicalReader: Send + Sync + 'static {
 
     /// Returns the raw-blob retention the store was built with.
     fn raw_blob_retention(&self) -> RawBlobRetention;
+
+    /// Returns the replacement depth the canonical writer admitted with this
+    /// fence, or `None` when the reader does not expose it.
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        None
+    }
 
     /// Returns the exact admitted canonical event fence.
     fn event_fence(&self) -> CanonicalEventFence;
@@ -711,10 +727,13 @@ pub enum StorageReadError {
     },
 
     /// The reader's view of storage was invalidated under it, so this reader
-    /// cannot answer, while a reader admitted afresh at the same fence can.
+    /// cannot answer, while a reader admitted afresh can.
     ///
     /// The `RocksDB` reader reports a table file that the writer's compaction
-    /// deleted under its secondary.
+    /// deleted under its secondary; a fresh reader answers at the same fence.
+    /// The `PostgreSQL` reader reports a reorg that replaced its pinned tip; a
+    /// fresh reader answers at the newer fence, so a read pinned to the old
+    /// epoch is refused.
     #[error(transparent)]
     ReaderInvalidated {
         /// Engine-specific failure.

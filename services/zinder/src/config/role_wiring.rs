@@ -41,6 +41,9 @@ pub(crate) struct RoleWiring {
     pub(super) ingest_control_url: Option<String>,
     pub(super) query_listen_addr: Option<SocketAddr>,
     pub(super) query_tls: bool,
+    /// `compat.reorg_window_blocks`, which a `light-wallet` query shares
+    /// because both readers open the same store.
+    pub(super) compat_reorg_window_blocks: Option<u32>,
     pub(super) explorer_tls: bool,
     pub(super) explorer_listen_addr: Option<SocketAddr>,
     pub(super) generated_read_token: Option<String>,
@@ -151,6 +154,13 @@ pub(crate) fn query(
     config: &mut ZinderConfig,
     wiring: &RoleWiring,
 ) -> Result<(), UnifiedConfigError> {
+    if wiring.profile == DeploymentProfile::LightWallet {
+        config.wallet = WalletSection::default();
+        config.query.reorg_window_blocks = config
+            .query
+            .reorg_window_blocks
+            .or(wiring.compat_reorg_window_blocks);
+    }
     fit_wallet_reader(config, wiring, ServiceRole::Query.label())
 }
 

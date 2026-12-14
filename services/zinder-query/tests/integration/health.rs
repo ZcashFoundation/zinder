@@ -22,6 +22,7 @@ use crate::common::native_serving_query_over;
 const CHAIN_SERVICE: &str = "zinder.v1.chain.ChainIndex";
 const WALLET_SERVICE: &str = "zinder.v1.wallet.WalletIndex";
 const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
+const REFLECTION_SERVICE: &str = "grpc.reflection.v1.ServerReflection";
 
 /// The native listener's health follows `/readyz`.
 ///
@@ -114,6 +115,63 @@ async fn native_listener_health_follows_readyz_through_readiness_and_shutdown() 
     watch_ends(&mut watch).await?;
     supervised.await??;
     Ok(())
+}
+
+/// Reflection lists the services a listener serves, beside health and
+/// reflection, though its descriptor set also describes the others.
+#[tokio::test]
+async fn reflection_lists_only_the_services_a_listener_serves() -> Result<()> {
+    let (query, _store, _ingest) =
+        native_serving_query_over(&ChainFixture::new(Network::ZcashRegtest).extend_blocks(1))
+            .await?;
+    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
+    let servers =
+        NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default()).into_servers();
+    let (ops_address, _readyz) = spawn_readyz(&readiness).await?;
+    let chain_only = no_service_like(&servers.wallet);
+    for (wallet, expected) in [
+        (
+            Some(servers.wallet),
+            &[
+                HEALTH_SERVICE,
+                REFLECTION_SERVICE,
+                CHAIN_SERVICE,
+                WALLET_SERVICE,
+            ][..],
+        ),
+        (
+            chain_only,
+            &[HEALTH_SERVICE, REFLECTION_SERVICE, CHAIN_SERVICE][..],
+        ),
+    ] {
+        let router = runtime.public_grpc_router_with_companion_and_transport(
+            (
+                servers.chain.clone(),
+                wallet,
+                zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+            ),
+            zinder_runtime::ClientAddressSource::Connection,
+            &readiness,
+            std::convert::identity,
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener_address = listener.local_addr()?;
+        let server = tokio::spawn(
+            router.serve_with_incoming_shutdown(listener, runtime.grpc_server_shutdown()),
+        );
+        let probe = PublicListenerProbe::connect(listener_address, ops_address).await?;
+        let mut reflected = probe.reflected_services().await?;
+        reflected.sort();
+        assert_eq!(reflected, expected);
+        server.abort();
+    }
+    Ok(())
+}
+
+/// Names the companion type of a listener that serves no companion.
+const fn no_service_like<Service>(_service: &Service) -> Option<Service> {
+    None
 }
 
 async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointHandle)> {
