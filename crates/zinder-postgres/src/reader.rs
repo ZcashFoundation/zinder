@@ -1174,6 +1174,7 @@ impl PostgresCanonicalSnapshot {
                     verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
                     let id_slices: Vec<&[u8]> = ids_raw.iter().map(AsRef::as_ref).collect();
                     let sql = body_read.mined_transaction_rows_sql(&schema);
+                    count_transaction_location_query(TransactionLocationRead::MinedTransactions);
                     let rows = txn
                         .query_typed(
                             &sql,
@@ -1598,6 +1599,7 @@ impl PostgresCanonicalSnapshot {
                 let ((), rows) = tokio::try_join!(
                     verify_pinned_branch_in_txn(&txn, &schema, &pin),
                     async {
+                        count_transaction_location_query(TransactionLocationRead::TransactionLocations);
                         txn.query_typed(&sql, &[(&slices, Type::BYTEA_ARRAY), (&tip_i64, Type::INT8)])
                             .await
                             .map_err(|err| PostgresStoreError::sql("querying transaction_locations", &err))
@@ -2387,6 +2389,29 @@ impl PostgresCanonicalSnapshot {
             predecessor.clone(),
         ))))
     }
+}
+
+/// The batch read that executes a `transaction_location` lookup statement.
+#[derive(Clone, Copy)]
+enum TransactionLocationRead {
+    /// [`PostgresCanonicalSnapshot::transaction_locations`].
+    TransactionLocations,
+    /// [`PostgresCanonicalSnapshot::mined_transactions`] and its variant
+    /// without the body.
+    MinedTransactions,
+}
+
+/// Counts one execution of a `transaction_location` lookup statement, so a
+/// batch that degrades into one statement per ID shows in the metric.
+fn count_transaction_location_query(read: TransactionLocationRead) {
+    let read = match read {
+        TransactionLocationRead::TransactionLocations => "transaction_locations",
+        TransactionLocationRead::MinedTransactions => "mined_transactions",
+    };
+    metrics::counter!(
+        "zinder_postgres_transaction_location_queries_total", "read" => read
+    )
+    .increment(1);
 }
 
 /// Whether a mined transaction read also loads the bytes needed for the body.

@@ -121,6 +121,12 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
     -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query)'
 ```
 
+The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
+on a full-history store. Each read of 32 transaction IDs must use one
+`transaction_location` statement. Reading the same IDs individually must
+produce the same answers and count 32 statements. These counts measure
+database work only.
+
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
 `pool_mode = transaction` in front of the same database to run the segmented
 readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
