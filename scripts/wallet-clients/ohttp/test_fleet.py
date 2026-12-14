@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check the OHTTP reader fleet's Compose model, and with ZINDER_TEST_FLEET=1 run it on Docker."""
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import ipaddress
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -175,13 +176,6 @@ class LifecycleTests(unittest.TestCase):
         instance.close()
         owned.assert_called_once()
 
-    def test_mining_bypasses_http_proxies(self):
-        instance = fleet.Fleet(self.directory)
-        with patch.object(fleet.fixture, 'run') as invoke:
-            instance._mine()
-        for key in ('NO_PROXY', 'no_proxy'):
-            self.assertEqual(invoke.call_args.kwargs['env'][key], '*')
-
     def test_teardown_refuses_foreign_resources(self):
         instance = fleet.Fleet(self.directory)
         instance._started = True
@@ -191,6 +185,105 @@ class LifecycleTests(unittest.TestCase):
                 instance.close()
         self.assertFalse(any(call.args[:3] == ('docker', 'compose', '-p') and 'down' in call.args
                              for call in run.call_args_list))
+
+
+# Stands in for curl: records its pid and proxy bypass, then blocks like a hung RPC.
+BLOCKING_CURL = r'''#!/bin/sh
+printf '%s %s %s\n' "$$" "$NO_PROXY" "$no_proxy" > "$FLEET_TEST_MARKER.part"
+mv "$FLEET_TEST_MARKER.part" "$FLEET_TEST_MARKER"
+exec sleep 60
+'''
+
+# Mines with the real script under the fleet's SIGTERM trap, beside a bystander
+# in the driver's own process group that must survive the miner's cleanup.
+MINING_DRIVER = '''
+import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import fleet
+
+instance = fleet.Fleet(sys.argv[2], tip=10)
+instance.node = 'http://192.0.2.1:9'
+instance._trap_sigterm()
+bystander = subprocess.Popen(['sleep', '60'])
+try:
+    instance._mine(timeout=float(sys.argv[3]))
+except subprocess.TimeoutExpired as error:
+    print('timed out', error.cmd, error.timeout)
+finally:
+    try:
+        bystander.wait(timeout=1)
+        print('bystander killed')
+    except subprocess.TimeoutExpired:
+        bystander.kill()
+        bystander.wait()
+'''
+MINER_ARGV = ('bash', '-s', '--', 'http://192.0.2.1:9', '10')
+
+
+def exited(pidfd, wait):
+    return bool(select.select([pidfd], [], [], wait)[0])
+
+
+def kill_pidfd(pidfd):
+    with suppress(ProcessLookupError):
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    process.stdout.close()
+    process.stderr.close()
+
+
+@unittest.skipUnless(hasattr(os, 'pidfd_open'), 'needs Linux pidfds')
+class MiningCleanupTests(unittest.TestCase):
+    def start_mining(self, timeout):
+        """Start a driver whose mining blocks in curl; return it and a pidfd for that curl."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        (root / 'bin').mkdir()
+        (root / 'bin/curl').write_text(BLOCKING_CURL)
+        (root / 'bin/curl').chmod(0o755)
+        marker = root / 'curl-started'
+        env = dict(os.environ, PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                   FLEET_TEST_MARKER=str(marker), NO_PROXY='', no_proxy='')
+        driver = subprocess.Popen(
+            [sys.executable, '-B', '-c', MINING_DRIVER, str(Path(fleet.__file__).parent), str(root / 'fleet'),
+             str(timeout)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        self.addCleanup(stop, driver)
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            self.assertIsNone(driver.poll(), 'the driver exited before curl started')
+            self.assertLess(time.monotonic(), deadline, 'curl never started')
+            time.sleep(0.05)
+        pid, *proxies = marker.read_text().split()
+        pidfd = os.pidfd_open(int(pid))
+        self.addCleanup(os.close, pidfd)
+        self.addCleanup(kill_pidfd, pidfd)
+        self.assertFalse(exited(pidfd, 0), 'curl must be running before the miner is stopped')
+        self.assertEqual(proxies, ['*', '*'], 'mining must bypass HTTP proxies')
+        return driver, pidfd
+
+    def test_sigterm_to_the_driver_kills_the_blocked_miner(self):
+        driver, curl = self.start_mining(timeout=1200)
+        os.kill(driver.pid, signal.SIGTERM)
+        output, errors = driver.communicate(timeout=30)
+        self.assertEqual((driver.returncode, output, errors), (1, '', 'fleet interrupted\n'))
+        self.assertTrue(exited(curl, 10), 'curl survived the interrupted miner')
+
+    def test_mining_timeout_kills_the_blocked_miner(self):
+        driver, curl = self.start_mining(timeout=3)
+        output, errors = driver.communicate(timeout=30)
+        self.assertEqual((driver.returncode, output, errors), (0, f'timed out {MINER_ARGV} 3.0\n', ''))
+        self.assertTrue(exited(curl, 10), 'curl survived the timed-out miner')
 
 
 def owned_leftovers(project):

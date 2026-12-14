@@ -361,10 +361,21 @@ class Fleet:
         self._mine()
         self._start_storage()
 
-    def _mine(self):
+    def _mine(self, *, timeout=1200):
         script = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes()
-        fixture.run('bash', '-s', '--', self.node, str(self.tip), stdin_bytes=script, timeout=1200,
-                    env=dict(os.environ, NO_PROXY='*', no_proxy='*'))
+        argv = ('bash', '-s', '--', self.node, str(self.tip))
+        miner = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env=dict(os.environ, NO_PROXY='*', no_proxy='*'), start_new_session=True)
+        try:
+            miner.communicate(script, timeout=timeout)
+        except BaseException:
+            # Kill the whole session before reaping the leader, whose pid keeps the group id reserved.
+            with suppress(ProcessLookupError):
+                os.killpg(miner.pid, signal.SIGKILL)
+            miner.wait()
+            raise
+        if miner.returncode:
+            raise subprocess.CalledProcessError(miner.returncode, argv)
 
     def _start_storage(self):
         chain = self._verify_chain()
