@@ -177,6 +177,7 @@ pub(crate) async fn chain_index_reads_answer_from_the_served_fence<H: ReaderHarn
         .clients
         .chain
         .block_id_by_selector(chain::BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(chain::BlockSelector {
                 selector: Some(chain::block_selector::Selector::Hash(
                     encode_rpc_block_hash_hex(middle.hash),
@@ -903,6 +904,7 @@ async fn unary_answer_views(
     clients: &mut ChainIndexClient<Channel>,
 ) -> eyre::Result<Vec<(&'static str, Option<chain::ChainView>)>> {
     let selector = || chain::BlockSelectorRequest {
+        include_consensus_header: false,
         selector: Some(chain::BlockSelector {
             selector: Some(chain::block_selector::Selector::Height(MINED_HEIGHT)),
         }),
@@ -1071,6 +1073,7 @@ async fn assert_block_reads(
     let mined_block = fixture_block(chain, MINED_HEIGHT)?;
     let header = clients
         .block_header_by_selector(chain::BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(chain::BlockSelector {
                 selector: Some(chain::block_selector::Selector::Height(MINED_HEIGHT)),
             }),

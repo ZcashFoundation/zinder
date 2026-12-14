@@ -38,6 +38,7 @@ mod compact_range_stream;
 mod data_coverage;
 mod forwarded_read;
 mod grpc;
+mod history_reads;
 mod ingest_control;
 mod light_wallet;
 mod native_wallet_endpoint_capabilities;
@@ -85,6 +86,7 @@ pub use grpc::{
     address_lookup_to_lock_hash, compact_blocks_in_range_header, compact_blocks_in_range_item,
     parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
+pub use history_reads::HistoryReadMode;
 pub use ingest_control::{
     AdmittedIngestControl, IngestControlAdmissionError, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
     wallet_ingest_control_request, wallet_mempool_events_request,
@@ -316,6 +318,29 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         selector: BlockSelector,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockHeaderAtEpoch, QueryError>;
+
+    /// Reads the typed header and its consensus bytes from a single generation.
+    async fn consensus_header_by_selector(
+        &self,
+        _selector: BlockSelector,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(BlockHeaderAtEpoch, Vec<u8>), QueryError> {
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_READ_CONSENSUS_HEADER_V1,
+        })
+    }
+
+    /// Proves the selected heights against an exact, later block in one view.
+    async fn history_proof(
+        &self,
+        _anchor: BlockId,
+        _heights: Vec<BlockHeight>,
+        _at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(ChainEpoch, zinder_core::history::HistoryProof), QueryError> {
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_READ_HISTORY_PROOF_V1,
+        })
+    }
 
     /// Reads one compact block artifact at a given height.
     async fn compact_block_at(
@@ -912,6 +937,10 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::ServedViewChanged) => "served_view_changed",
         Some(QueryError::EndpointCapabilityUnavailable { .. }) => "endpoint_capability_unavailable",
         Some(QueryError::TreeStateReplayLimitReached { .. }) => "tree_state_replay_limit_reached",
+        Some(QueryError::InvalidHistoryProofRequest) => "invalid_history_proof_request",
+        Some(QueryError::HistoryAnchorUnavailable) => "history_anchor_unavailable",
+        Some(QueryError::HistoryProofTooLarge) => "history_proof_too_large",
+        Some(QueryError::HistoryProofLimitReached) => "history_proof_limit_reached",
         Some(QueryError::CompactBlockStreamLimitReached { .. }) => {
             "compact_block_stream_limit_reached"
         }
@@ -1364,6 +1393,24 @@ pub enum QueryError {
     #[error("block selector resolved to no visible block in the canonical best chain")]
     BlockNotInBestChain,
 
+    /// The caller's exact anchor is absent from the requested view.
+    #[error("the history anchor is unavailable in this chain view")]
+    HistoryAnchorUnavailable,
+
+    /// A proof must have distinct, committed leaves and a complete anchor.
+    #[error(
+        "supply an anchor height and hash and distinct leaf heights from Heartwood through its parent"
+    )]
+    InvalidHistoryProofRequest,
+
+    /// The requested batch exceeds the work or response limits.
+    #[error("history proof exceeds the supported limits, request fewer heights")]
+    HistoryProofTooLarge,
+
+    /// The shared proof and consensus header queue reached its capacity or wait limit.
+    #[error("history reads are busy, retry after a short delay")]
+    HistoryProofLimitReached,
+
     /// Shielded protocol cannot be represented on the native wallet protocol.
     #[error("{protocol:?} is not supported by the native wallet protocol")]
     UnsupportedShieldedProtocol {
@@ -1787,6 +1834,10 @@ impl zinder_proto::BoundaryError for QueryError {
             Self::UnsupportedTransactionStatus { .. } => ErrorReason::UnsupportedTransactionStatus,
             Self::UnsupportedWalletEncoding { .. } => ErrorReason::UnsupportedWalletEncoding,
             Self::TreeStateReplayLimitReached { .. } => ErrorReason::TreeStateReplayLimitReached,
+            Self::HistoryAnchorUnavailable => ErrorReason::HistoryAnchorUnavailable,
+            Self::InvalidHistoryProofRequest => ErrorReason::InvalidHistoryProofRequest,
+            Self::HistoryProofTooLarge => ErrorReason::HistoryProofTooLarge,
+            Self::HistoryProofLimitReached => ErrorReason::HistoryProofLimitReached,
             Self::CompactBlockStreamLimitReached { .. } => {
                 ErrorReason::CompactBlockStreamLimitReached
             }
@@ -1934,6 +1985,10 @@ mod error_reason_tests {
             QueryError::EndpointCapabilityUnavailable {
                 capability: "probe",
             },
+            QueryError::HistoryAnchorUnavailable,
+            QueryError::InvalidHistoryProofRequest,
+            QueryError::HistoryProofTooLarge,
+            QueryError::HistoryProofLimitReached,
             QueryError::TreeStateReplayLimitReached {
                 max_concurrent_replays: NonZeroU32::MIN,
             },

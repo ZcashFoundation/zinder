@@ -3698,6 +3698,7 @@ mod tests {
             )
             .map_err(std::io::Error::other)?;
             Ok::<_, std::io::Error>(CanonicalBuildBlock {
+                proof_input: None,
                 facts: facts.clone(),
                 replay_envelope,
                 compact_block,

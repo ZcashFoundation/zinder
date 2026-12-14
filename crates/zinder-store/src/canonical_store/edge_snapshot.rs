@@ -107,6 +107,7 @@ struct ManifestAnchors {
     genesis_hash: [u8; 32],
     activation_fingerprint: [u8; 32],
     raw_blob_retention: RawBlobRetention,
+    light_client_proofs: bool,
     reorg_window_blocks: u32,
     history_floor: ManifestBlock,
     snapshot: ManifestBlock,
@@ -184,7 +185,8 @@ impl EdgeSnapshotManifest {
     /// # Errors
     ///
     /// Returns a refusal when the network, genesis, activation schedule,
-    /// raw blob retention, or replacement depth differs.
+    /// raw blob retention, light-client proof retention, or replacement depth
+    /// differs.
     pub fn validate_store_config(
         &self,
         config: &EdgeSnapshotStoreConfig<'_>,
@@ -198,6 +200,7 @@ impl EdgeSnapshotManifest {
             || anchors.genesis_hash != network.genesis_hash().as_bytes()
             || anchors.activation_fingerprint != fingerprint.as_bytes()
             || anchors.raw_blob_retention != config.raw_blob_retention
+            || anchors.light_client_proofs != config.light_client_proofs
             || anchors.reorg_window_blocks != config.reorg_policy.reorg_window_blocks()
         {
             return Err(refused(
@@ -294,6 +297,8 @@ pub struct EdgeSnapshotStoreConfig<'a> {
     pub activations: &'a NetworkUpgradeActivations,
     /// Raw block retention expected by the writer.
     pub raw_blob_retention: RawBlobRetention,
+    /// Whether the writer retains light-client proofs.
+    pub light_client_proofs: bool,
     /// Exact configured canonical replacement depth.
     pub reorg_policy: CanonicalReorgPolicy,
     /// Highest first retained block the receiving writer accepts at startup.
@@ -304,12 +309,13 @@ pub struct EdgeSnapshotStoreConfig<'a> {
 
 impl EdgeSnapshotStoreConfig<'_> {
     fn open(&self, path: &Path) -> Result<RocksDbCanonicalStore, EdgeSnapshotError> {
-        Ok(RocksDbCanonicalStore::open_ready(
+        Ok(RocksDbCanonicalStore::open_ready_with_light_client_proofs(
             path,
             self.activations,
             self.raw_blob_retention,
             self.reorg_policy,
             self.resource_budget,
+            self.light_client_proofs,
         )?)
     }
 }
@@ -392,6 +398,7 @@ impl EdgeSnapshotAttestation {
             genesis_hash: store.network().genesis_hash().as_bytes(),
             activation_fingerprint: schedule.activations_fingerprint().as_bytes(),
             raw_blob_retention: store.raw_blob_retention(),
+            light_client_proofs: store.light_client_proofs(),
             reorg_window_blocks: store.reorg_policy().reorg_window_blocks(),
             history_floor: self.history_floor.into(),
             snapshot: self.checkpoint.block_id.into(),
@@ -590,6 +597,7 @@ pub fn export_edge_snapshot(
             .network_upgrade_activations()
             .ok_or_else(|| refused("missing admitted schedule"))?,
         raw_blob_retention: store.raw_blob_retention(),
+        light_client_proofs: store.light_client_proofs(),
         reorg_policy: store.reorg_policy(),
         required_first_available_height: store.ready_evidence().first_retained_block.height,
         resource_budget: RocksDbResourceBudget::read_only_probe_defaults(),

@@ -3747,6 +3747,7 @@ pub(crate) mod test_support {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
+            proof_input: None,
             compact_block: CompactBlock::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,

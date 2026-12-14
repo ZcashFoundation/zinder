@@ -6,10 +6,10 @@ use zinder_proto::capabilities::{
     CHAIN_EVENTS_RESUME_POINT_V1, CHAIN_FOLLOW_BLOCKS_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
     CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
     CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
-    CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_DATA_COVERAGE_V1,
-    CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
-    CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_SERVER_INFO_V2,
-    CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
+    CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_CONSENSUS_HEADER_V1,
+    CHAIN_READ_DATA_COVERAGE_V1, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_READ_HISTORY_PROOF_V1, CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+    CHAIN_READ_SERVER_INFO_V2, CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
     CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
     CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TRANSACTION_BYTES_V1,
     CHAIN_READ_TRANSACTION_BYTES_V2, CHAIN_READ_TRANSACTION_STATUS_V1,
@@ -40,6 +40,10 @@ pub enum Capability {
     SettledTipBlock,
     /// Canonical block identity resolved by height or hash selector.
     BlockIdBySelector,
+    /// Consensus header bytes, including the Equihash solution.
+    ConsensusHeader,
+    /// ZIP 221 history proofs against a caller-named block.
+    HistoryProof,
     /// Stream of compact blocks over a bounded range.
     CompactBlockRange,
     /// Ironwood fields in compact block responses.
@@ -140,6 +144,8 @@ impl Capability {
             Self::BlockIdBySelector => CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
             Self::CompactBlockRange => CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
             Self::CompactBlockIronwood => CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+            Self::ConsensusHeader => CHAIN_READ_CONSENSUS_HEADER_V1,
+            Self::HistoryProof => CHAIN_READ_HISTORY_PROOF_V1,
             Self::TreeState => CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
             Self::SubtreeRoots => CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             Self::SubtreeRootsIronwood => CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
@@ -189,6 +195,8 @@ impl Capability {
             CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1 => Self::BlockIdBySelector,
             CHAIN_READ_COMPACT_BLOCK_RANGE_V2 => Self::CompactBlockRange,
             CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2 => Self::CompactBlockIronwood,
+            CHAIN_READ_CONSENSUS_HEADER_V1 => Self::ConsensusHeader,
+            CHAIN_READ_HISTORY_PROOF_V1 => Self::HistoryProof,
             CHAIN_READ_TREE_STATE_AT_HEIGHT_V2 => Self::TreeState,
             CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1 => Self::SubtreeRoots,
             CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1 => Self::SubtreeRootsIronwood,

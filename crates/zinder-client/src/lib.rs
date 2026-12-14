@@ -15,6 +15,8 @@ mod data_coverage;
 mod error;
 mod error_reason;
 mod follow;
+#[cfg(feature = "history-proofs")]
+mod history;
 #[cfg(feature = "remote")]
 mod proxy;
 #[cfg(feature = "remote")]
@@ -42,6 +44,8 @@ pub use data_coverage::{CoverageError, DataCoverage, DataCoveragePolicy, MethodO
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
 pub use follow::{FollowCheckpoint, FollowFamily, FollowStart, FollowStep, FollowStream};
+#[cfg(feature = "history-proofs")]
+pub use history::{HistoryAnchor, VerifiedTreeState};
 #[cfg(feature = "remote")]
 pub use remote::{
     ChainEventsResumePoint, ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo,
@@ -51,6 +55,9 @@ pub use remote::{
 pub use server_info::{NodeServerInfo, ServerInfo};
 #[cfg(feature = "remote")]
 pub use tip_confirmation::{CurrentTip, TipConfirmation, WithholdReason};
+pub use zinder_core::history::HistoryProof;
+#[cfg(feature = "history-proofs")]
+pub use zinder_core::history::{HistoryVerificationError, VerifiedHistoryBlock};
 pub use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
     BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
@@ -80,4 +87,4 @@ pub use zinder_core::{
 mod server_side_wallet_recipe {}
 
 pub use zinder_core::wire::TransparentAddressError;
-pub use zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
+pub use zinder_proto::{BOUNDED_RANGE_MAX_BLOCKS, MAX_HISTORY_PROOF_LEAVES};

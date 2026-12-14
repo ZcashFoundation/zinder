@@ -4970,11 +4970,13 @@ fn append_old_parseable_blocks(
                 RetainedRawBlobs {
                     block_blob,
                     transaction_blobs,
+                    ..
                 },
             compact_block,
             tip_metadata,
         } = position_canonical_block(prepared, &mut sizes)?;
         let build_block = CanonicalBuildBlock {
+            proof_input: None,
             facts,
             replay_envelope,
             compact_block,

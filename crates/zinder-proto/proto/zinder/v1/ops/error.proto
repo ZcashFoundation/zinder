@@ -202,4 +202,18 @@ enum ErrorReason {
   // submitting the transaction. Resending it after the grpc-retry-pushback-ms
   // delay is safe.
   SERVED_VIEW_CHANGED = 62;
+
+  // FAILED_PRECONDITION. The named height and hash do not identify a
+  // block in this view. Recheck the anchor with the trusted source.
+  HISTORY_ANCHOR_UNAVAILABLE = 66;
+
+  // INVALID_ARGUMENT. Supply distinct leaf heights from Heartwood through
+  // the anchor's parent and a complete anchor identity.
+  INVALID_HISTORY_PROOF_REQUEST = 67;
+
+  // INVALID_ARGUMENT. Reduce the number of requested heights.
+  HISTORY_PROOF_TOO_LARGE = 68;
+
+  // RESOURCE_EXHAUSTED. The proof reader is busy. Retry with backoff.
+  HISTORY_PROOF_LIMIT_REACHED = 69;
 }

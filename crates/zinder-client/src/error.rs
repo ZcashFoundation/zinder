@@ -357,6 +357,23 @@ pub enum IndexerError {
         reason: String,
     },
 
+    /// Proof evidence failed verification against the caller's trusted anchor.
+    #[cfg(feature = "history-proofs")]
+    #[error("history proof verification failed: {source}")]
+    HistoryVerificationFailed {
+        /// The check that rejected the evidence.
+        #[source]
+        source: crate::HistoryVerificationError,
+    },
+
+    /// A tree state did not match the block and roots proven for it.
+    #[cfg(feature = "history-proofs")]
+    #[error("tree state verification failed: {reason}")]
+    TreeStateVerificationFailed {
+        /// Which field or commitment failed to match.
+        reason: String,
+    },
+
     /// Remote service returned data for a different network.
     #[error("network mismatch: expected {expected:?}, actual {actual}")]
     NetworkMismatch {
@@ -528,6 +545,10 @@ impl IndexerError {
                 Some(ErrorReason::CanonicalHistoryUnavailable)
             }
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
+            #[cfg(feature = "history-proofs")]
+            Self::HistoryVerificationFailed { .. } | Self::TreeStateVerificationFailed { .. } => {
+                None
+            }
             Self::NoVisibleChainEpoch
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
@@ -579,6 +600,10 @@ impl IndexerError {
                 | CoverageError::ClassNotServed { .. }
                 | CoverageError::BelowFirstHeight { .. } => RetryPolicy::OperatorActionRequired,
             },
+            #[cfg(feature = "history-proofs")]
+            Self::HistoryVerificationFailed { .. } | Self::TreeStateVerificationFailed { .. } => {
+                RetryPolicy::OperatorActionRequired
+            }
             Self::ReorgWindowExceeded { .. }
             | Self::CanonicalHistoryUnavailable { .. }
             | Self::TransactionAbsenceUnverified { .. }
@@ -673,6 +698,10 @@ impl IndexerError {
             | Self::MalformedResponse { .. }
             | Self::NetworkMismatch { .. }
             | Self::RemoteFailure { .. } => None,
+            #[cfg(feature = "history-proofs")]
+            Self::HistoryVerificationFailed { .. } | Self::TreeStateVerificationFailed { .. } => {
+                None
+            }
         }
     }
 
@@ -685,7 +714,7 @@ impl IndexerError {
         )
     }
 
-    #[cfg(feature = "remote")]
+    #[cfg(any(feature = "remote", feature = "history-proofs"))]
     pub(crate) fn malformed(field: &'static str, reason: impl Into<String>) -> Self {
         Self::MalformedResponse {
             field,
@@ -693,7 +722,7 @@ impl IndexerError {
         }
     }
 
-    #[cfg(feature = "remote")]
+    #[cfg(any(feature = "remote", feature = "history-proofs"))]
     pub(crate) fn invalid_request(reason: impl Into<String>) -> Self {
         Self::InvalidRequest {
             reason: reason.into(),
@@ -749,6 +778,9 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         ErrorReason::ChainEpochPinUnavailable => RetryPolicy::RefreshChainEpoch,
         ErrorReason::ChainEventCursorExpired => RetryPolicy::RestartFromEarliestRetained,
         ErrorReason::InvalidBlockRange
+        | ErrorReason::HistoryAnchorUnavailable
+        | ErrorReason::InvalidHistoryProofRequest
+        | ErrorReason::HistoryProofTooLarge
         | ErrorReason::BlockRangeTooLarge
         | ErrorReason::SubtreeRootRangeTooLarge
         | ErrorReason::ChainEventCursorInvalid
@@ -802,6 +834,7 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::UpstreamUnreachable
         | ErrorReason::ServiceNotReady
         | ErrorReason::TransactionNotFound
+        | ErrorReason::HistoryProofLimitReached
         | ErrorReason::TreeStateReplayLimitReached
         | ErrorReason::CompactBlockStreamLimitReached
         | ErrorReason::BlockRangeAdmissionRefused

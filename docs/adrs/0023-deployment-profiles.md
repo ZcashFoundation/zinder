@@ -48,7 +48,9 @@ A name for a deployment shape must not become a second source of truth. Capabili
    - each block's `hashAuthDataRoot` from NU5 activation on; and
    - each block's Equihash solution, only when `full_blocks` is off. With `full_blocks` on, consensus headers are read from `ZSBLKB01` or `live_tail_raw_block`.
 
-   A consensus header is 1,487 bytes on Mainnet and Testnet, which use Equihash (200, 9), and 177 bytes on Regtest, which uses Equihash (48, 5). A reorg replaces every stored node above the fork point in the same commit that replaces the blocks. The module covers both the RocksDB and PostgreSQL canonical stores, so a deployment can serve proofs from either. The native release boundary is in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 11. This module is ratified and pending implementation.
+   Both stores group each leaf and the internal nodes completed by that leaf under its block height. This lets a reorg replace the losing suffix in the same commit as the blocks. A reader loads only the distinct heights needed for its paths and headers. A writer can resume from the peaks at the fork. Persisting the internal nodes costs disk space and avoids replaying an upgrade on each read. A separate asynchronous projection could lag the tip and would need its own publication and reorg protocol.
+
+   A consensus header is 1,487 bytes on Mainnet and Testnet, which use Equihash (200, 9), and 177 bytes on Regtest, which uses Equihash (48, 5). The module requires complete history. Changing it requires a canonical rebuild on RocksDB and PostgreSQL. Readers advertise capabilities from the opened store. The native release boundary is in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 11.
 
 10. **Qualify Schema v2 before depending on the settled format.** The canonical Schema v2 code cutover shipped in `v0.28.0`. Mainnet rebuild and consumer qualification remain tracked in [#384](https://github.com/ZcashFoundation/zinder/issues/384).
 
@@ -95,6 +97,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
 ## Revision history
 
 - 2026-12-14. Decision 3 runs a native `ChainIndex` query on the PostgreSQL light-wallet readers, and its compatibility reads the mempool from the writer's tables there.
+- 2026-12-13. Decision 9 specifies the height key, rebuild boundary, and capability evidence for light-client proofs.
 - 2026-12-13. Decision 1 selects the preset with `deployment.preset` (`ZINDER_DEPLOYMENT__PRESET`) instead of `deployment.profile`, and decisions 1, 3, and 6 name the roles of [ADR-0027](0027-plugin-architecture.md) decision 16.
 - 2026-12-11. Decision 9 stores every history-tree node with its per-upgrade version, states header sizes per network, replaces nodes on reorg, and covers the PostgreSQL canonical store.
 - 2026-12-01. Retired the deprecated `deployment.profile = "wallet-archive"` alias; full-block wallet deployments use `deployment.profile = "wallet"` with `storage.full_blocks = true` (`--full-blocks`).

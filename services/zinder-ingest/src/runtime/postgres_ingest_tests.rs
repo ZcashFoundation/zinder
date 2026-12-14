@@ -79,15 +79,24 @@ async fn postgres_ingest_reopens_a_store_published_after_its_startup_probe() -> 
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_waits_when_the_node_rewinds_before_it_reorgs() -> eyre::Result<()> {
     // The node reports block 2 of the store's chain, below the visible tip.
-    check_postgres_follower_waits_on_rewind(2, "rewind", "nonempty replacement suffix").await
+    Box::pin(check_postgres_follower_waits_on_rewind(
+        2,
+        "rewind",
+        "nonempty replacement suffix",
+    ))
+    .await
 }
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_waits_when_the_node_tip_is_the_settled_tip() -> eyre::Result<()> {
     // The node is behind on the store's own chain, not on a deeper fork.
-    check_postgres_follower_waits_on_rewind(1, "settled_rewind", "at or below the settled tip")
-        .await
+    Box::pin(check_postgres_follower_waits_on_rewind(
+        1,
+        "settled_rewind",
+        "at or below the settled tip",
+    ))
+    .await
 }
 
 #[tokio::test]
@@ -2775,6 +2784,7 @@ fn test_build_block(
         transactions: Vec::new(),
     };
     Ok(zinder_store::CanonicalBuildBlock {
+        proof_input: None,
         replay_envelope: encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,

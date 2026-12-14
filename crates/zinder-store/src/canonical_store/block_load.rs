@@ -16,6 +16,7 @@ use zinder_core::{
     CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, Network,
     NetworkUpgradeActivations, SerializedBytesDigest, TransactionBlobArtifact, TransactionLocation,
+    history::HistoryTree,
 };
 use zinder_rocksdb_bulk_load::{
     FixedRecordSorter, OrderedSstWriter, SstFileEvidence, SstFileSet, fixed_record_capacity,
@@ -39,9 +40,9 @@ use super::{
     frontier_presence_mismatch,
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CanonicalColumnFamilyOptions,
-        LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
-        SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
-        TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+        LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
+        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
     settled_segments::{
         layout::{SettledSegmentIndexEntry, aligned_segment_end_height},
@@ -118,6 +119,8 @@ const BLOCK_LOAD_FINISH_DURATION_METRIC: &str =
 /// block bytes have one owner and move directly into bounded SST staging.
 #[derive(Debug)]
 pub struct CanonicalBuildBlock {
+    /// Roots and any separately retained solution for opt-in history proofs.
+    pub proof_input: Option<Box<crate::light_client_proofs::ProofInput>>,
     /// Backend-neutral semantic facts used by every later projection.
     pub facts: CanonicalBlockFacts,
     /// Stable version-1 recovery representation of `facts`.
@@ -176,6 +179,8 @@ pub struct CanonicalBlockLoadEvidence {
     pub block_blob_count: u64,
     /// Number of typed commitment-tree checkpoints, including the history predecessor.
     pub tree_state_checkpoint_count: u64,
+    /// Number of height-addressed light-client proof rows, zero unless the plan retains them.
+    pub light_client_proof_count: u64,
     /// Header-family key and value bytes submitted to the SST writers.
     pub block_header_logical_bytes: u64,
     /// Block-hash-index key and value bytes submitted to the SST writers.
@@ -198,7 +203,9 @@ pub struct CanonicalBlockLoadEvidence {
     pub tree_state_checkpoint_logical_bytes: u64,
     /// Physical bytes occupied by the staged tree-state checkpoint SSTs.
     pub tree_state_checkpoint_sst_bytes: u64,
-    /// Total key and value bytes submitted across the 7 staged `RocksDB` SST families.
+    /// Light-client proof key and value bytes submitted to the SST writers.
+    pub light_client_proof_logical_bytes: u64,
+    /// Total key and value bytes submitted across the 8 staged `RocksDB` SST families.
     pub logical_bytes: u64,
     /// Physical bytes occupied by every staged SST.
     pub sst_file_bytes: u64,
@@ -276,6 +283,9 @@ struct CanonicalBlockSstStager<'options> {
     live_tail_raw_block_writer: OrderedSstWriter<'options>,
     settled_segment_index_writer: OrderedSstWriter<'options>,
     tree_state_checkpoint_writer: OrderedSstWriter<'options>,
+    light_client_proof_writer: OrderedSstWriter<'options>,
+    /// Present exactly when the plan retains light-client proofs.
+    history_tree: Option<HistoryTree>,
     block_hash_sorter: FixedRecordSorter<BLOCK_HASH_INDEX_RECORD_LEN>,
     transaction_location_sorter: FixedRecordSorter<TRANSACTION_LOCATION_RECORD_LEN>,
     sealer: BulkSegmentSealer,
@@ -366,6 +376,9 @@ impl<'options> CanonicalBlockSstStager<'options> {
             settled_segment_index_writer: config
                 .ordered_writer("settled-segment-index", SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)?,
             tree_state_checkpoint_writer,
+            light_client_proof_writer: config
+                .ordered_writer("light-client-proof", LIGHT_CLIENT_PROOF_COLUMN_FAMILY)?,
+            history_tree: stored_set.light_client_proofs().then(HistoryTree::default),
             block_hash_sorter: FixedRecordSorter::new(
                 config.staging_path,
                 "block-hash-index",
@@ -400,7 +413,8 @@ impl<'options> CanonicalBlockSstStager<'options> {
         let goes_to_sealer = self
             .sealable_ceiling
             .is_some_and(|ceiling| stride_end <= ceiling);
-        let encoded = EncodedBlockValues::encode(&block, self.stored_set, goes_to_sealer)?;
+        let mut encoded = EncodedBlockValues::encode(&block, self.stored_set, goes_to_sealer)?;
+        encoded.light_client_proof = self.encode_light_client_proof(&block)?;
         let encoded_at = Instant::now();
         self.stage_timers
             .encode
@@ -437,6 +451,28 @@ impl<'options> CanonicalBlockSstStager<'options> {
         validate_tree_state_checkpoint_pools(self.config.network_upgrade_activations, block)?;
         validate_tree_state_checkpoint(checkpoint_required, block)?;
         Ok(checkpoint_required)
+    }
+
+    fn encode_light_client_proof(
+        &mut self,
+        block: &CanonicalBuildBlock,
+    ) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
+        let Some(tree) = &mut self.history_tree else {
+            return Ok(None);
+        };
+        crate::light_client_proofs::encode_proof_row(
+            tree,
+            self.config.network_upgrade_activations,
+            block,
+            self.stored_set.raw_blob_retention(),
+        )
+        .map(Some)
+        .map_err(|source| {
+            CanonicalStoreError::block_load_sequence(format!(
+                "block {} light-client proof row is invalid: {source}",
+                block.facts.block_header.height.value()
+            ))
+        })
     }
 
     fn record_sequence_row(&mut self, row: BlockSequenceRow) -> Result<(), CanonicalStoreError> {
@@ -526,9 +562,17 @@ impl<'options> CanonicalBlockSstStager<'options> {
             self.tree_state_checkpoint_writer
                 .put(&height_key, checkpoint_bytes)?;
         }
+        if let Some(proof_bytes) = &encoded.light_client_proof {
+            self.light_client_proof_writer
+                .put(&height_key, proof_bytes)?;
+        }
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "finishing drains the sealer and closes every staged family in one ordered pass"
+    )]
     fn finish(self) -> Result<PreparedCanonicalBlockLoad, CanonicalStoreError> {
         let Self {
             config,
@@ -537,6 +581,7 @@ impl<'options> CanonicalBlockSstStager<'options> {
             live_tail_raw_block_writer,
             mut settled_segment_index_writer,
             tree_state_checkpoint_writer,
+            light_client_proof_writer,
             block_hash_sorter,
             transaction_location_sorter,
             sealer,
@@ -603,6 +648,11 @@ impl<'options> CanonicalBlockSstStager<'options> {
                 TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
                 || tree_state_checkpoint_writer.finish(),
             )?,
+            light_client_proof: timed_finish_step(
+                "sst_finish",
+                LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+                || light_client_proof_writer.finish(),
+            )?,
         };
         prepare_canonical_block_load(
             config.build_plan.network(),
@@ -651,6 +701,7 @@ struct CanonicalBlockSstArtifacts {
     settled_segment_index: SstFileSet,
     transaction_location: SstFileSet,
     tree_state_checkpoint: SstFileSet,
+    light_client_proof: SstFileSet,
 }
 
 fn prepare_canonical_block_load(
@@ -667,6 +718,7 @@ fn prepare_canonical_block_load(
         settled_segment_index,
         transaction_location,
         tree_state_checkpoint,
+        light_client_proof,
     } = artifacts;
     let sst_file_bytes = [
         header.file_bytes,
@@ -676,6 +728,7 @@ fn prepare_canonical_block_load(
         settled_segment_index.file_bytes,
         transaction_location.file_bytes,
         tree_state_checkpoint.file_bytes,
+        light_client_proof.file_bytes,
     ]
     .into_iter()
     .try_fold(0_u64, checked_add_sst_bytes)?;
@@ -688,6 +741,7 @@ fn prepare_canonical_block_load(
         PreparedColumnFamily::new(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, settled_segment_index),
         PreparedColumnFamily::new(TRANSACTION_LOCATION_COLUMN_FAMILY, transaction_location),
         PreparedColumnFamily::new(TREE_STATE_CHECKPOINT_COLUMN_FAMILY, tree_state_checkpoint),
+        PreparedColumnFamily::new(LIGHT_CLIENT_PROOF_COLUMN_FAMILY, light_client_proof),
     ];
     let sst_file_count = families.iter().try_fold(0_u64, |count, family| {
         let family_count = u64::try_from(family.paths.len()).map_err(|_| {
@@ -730,6 +784,7 @@ enum TailOrSeal {
 struct EncodedBlockValues {
     tail_or_seal: TailOrSeal,
     tree_state_checkpoint: Option<Vec<u8>>,
+    light_client_proof: Option<Vec<u8>>,
 }
 
 impl EncodedBlockValues {
@@ -750,6 +805,7 @@ impl EncodedBlockValues {
             tree_state_checkpoint: block.tree_state_checkpoint.as_ref().map(|checkpoint| {
                 encode_tree_state_checkpoint(checkpoint.block_time_seconds, &checkpoint.frontiers)
             }),
+            light_client_proof: None,
         })
     }
 }
@@ -1155,7 +1211,14 @@ fn validate_block(
     }
     validate_compact_block_payload(block)?;
     validate_transaction_blobs(stored_set, block)?;
-    validate_block_blob(stored_set, block)
+    validate_block_blob(stored_set, block)?;
+    if block.proof_input.is_some() != stored_set.light_client_proofs() {
+        return Err(CanonicalStoreError::block_load_sequence(format!(
+            "block {} light-client proof input presence does not match the store's proof retention",
+            height.value()
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_compact_block_payload(
@@ -1357,6 +1420,7 @@ struct BlockSequence {
     transaction_blob_count: u64,
     block_blob_count: u64,
     tree_state_checkpoint_count: u64,
+    light_client_proof_count: u64,
     family_logical_bytes: BlockFamilyLogicalBytes,
     settled_segment_index_logical_bytes: u64,
     transaction_blob_logical_bytes: u64,
@@ -1383,6 +1447,7 @@ struct BlockSequenceRow {
     transaction_blob_count: u64,
     has_block_blob: bool,
     has_tree_state_checkpoint: bool,
+    has_light_client_proof: bool,
     family_logical_bytes: BlockFamilyLogicalBytes,
     transaction_blob_logical_bytes: u64,
     block_blob_logical_bytes: u64,
@@ -1398,6 +1463,7 @@ struct BlockFamilyLogicalBytes {
     live_tail_raw_block: u64,
     transaction_location: u64,
     tree_state_checkpoint: u64,
+    light_client_proof: u64,
 }
 
 impl BlockSequenceRow {
@@ -1453,12 +1519,10 @@ impl BlockSequenceRow {
             }
             TailOrSeal::Seal(_) => (false, 0, false, 0),
         };
-        let tree_state_checkpoint_logical_bytes = encoded
-            .tree_state_checkpoint
-            .as_ref()
-            .map_or(Ok(0), |checkpoint_bytes| {
-                checked_row_bytes(4, checkpoint_bytes.len())
-            })?;
+        let tree_state_checkpoint_logical_bytes =
+            optional_height_row_bytes(encoded.tree_state_checkpoint.as_deref())?;
+        let light_client_proof_logical_bytes =
+            optional_height_row_bytes(encoded.light_client_proof.as_deref())?;
         Ok(Self {
             height: block.facts.block_header.height,
             block_hash: block.facts.block_header.block_hash,
@@ -1470,6 +1534,7 @@ impl BlockSequenceRow {
             transaction_blob_count,
             has_block_blob: block.block_blob.is_some(),
             has_tree_state_checkpoint: block.tree_state_checkpoint.is_some(),
+            has_light_client_proof: encoded.light_client_proof.is_some(),
             family_logical_bytes: BlockFamilyLogicalBytes {
                 block_header: checked_row_bytes(4, BLOCK_HEADER_VALUE_LEN)?,
                 block_hash_index: checked_row_bytes(32, 4)?,
@@ -1477,6 +1542,7 @@ impl BlockSequenceRow {
                 live_tail_raw_block: live_tail_raw_block_logical_bytes,
                 transaction_location: transaction_location_logical_bytes,
                 tree_state_checkpoint: tree_state_checkpoint_logical_bytes,
+                light_client_proof: light_client_proof_logical_bytes,
             },
             transaction_blob_logical_bytes,
             block_blob_logical_bytes,
@@ -1509,6 +1575,10 @@ impl BlockFamilyLogicalBytes {
                 self.tree_state_checkpoint,
                 row.tree_state_checkpoint,
             )?,
+            light_client_proof: checked_add_logical_bytes(
+                self.light_client_proof,
+                row.light_client_proof,
+            )?,
         })
     }
 
@@ -1520,6 +1590,7 @@ impl BlockFamilyLogicalBytes {
             self.live_tail_raw_block,
             self.transaction_location,
             self.tree_state_checkpoint,
+            self.light_client_proof,
         ]
         .into_iter()
         .try_fold(0_u64, checked_add_logical_bytes)
@@ -1552,6 +1623,7 @@ impl BlockSequence {
             transaction_blob_count: row.transaction_blob_count,
             block_blob_count: u64::from(row.has_block_blob),
             tree_state_checkpoint_count: u64::from(row.has_tree_state_checkpoint),
+            light_client_proof_count: u64::from(row.has_light_client_proof),
             family_logical_bytes: row.family_logical_bytes,
             settled_segment_index_logical_bytes: 0,
             transaction_blob_logical_bytes: row.transaction_blob_logical_bytes,
@@ -1671,6 +1743,14 @@ impl BlockSequence {
                     "tree-state checkpoint count exceeds u64::MAX",
                 )
             })?;
+        self.light_client_proof_count = self
+            .light_client_proof_count
+            .checked_add(u64::from(row.has_light_client_proof))
+            .ok_or_else(|| {
+                CanonicalStoreError::block_load_sequence(
+                    "light-client proof count exceeds u64::MAX",
+                )
+            })?;
         self.transaction_blob_logical_bytes = checked_add_logical_bytes(
             self.transaction_blob_logical_bytes,
             row.transaction_blob_logical_bytes,
@@ -1746,6 +1826,8 @@ impl BlockSequence {
             block_blob_logical_bytes: self.block_blob_logical_bytes,
             tree_state_checkpoint_logical_bytes: family_logical_bytes.tree_state_checkpoint,
             tree_state_checkpoint_sst_bytes,
+            light_client_proof_count: self.light_client_proof_count,
+            light_client_proof_logical_bytes: family_logical_bytes.light_client_proof,
             logical_bytes,
             sst_file_bytes,
             sst_file_count,
@@ -1795,6 +1877,11 @@ fn checked_row_bytes(key_len: usize, value_len: usize) -> Result<u64, CanonicalS
     u64::try_from(row_len).map_err(|_| {
         CanonicalStoreError::block_load_sequence("logical row byte count exceeds u64::MAX")
     })
+}
+
+/// Logical bytes of an optional value keyed by a four-byte block height.
+fn optional_height_row_bytes(encoded: Option<&[u8]>) -> Result<u64, CanonicalStoreError> {
+    encoded.map_or(Ok(0), |bytes| checked_row_bytes(4, bytes.len()))
 }
 
 fn checked_add_row_bytes(

@@ -72,6 +72,13 @@ cargo mutants \
   --file crates/zinder-store/src/canonical_store/served_tree_state.rs \
   --file crates/zinder-store/src/canonical_store/tree_state_replay.rs \
   --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
+  --file crates/zinder-store/src/light_client_proofs.rs \
+  --file crates/zinder-store/src/light_client_proofs/plan.rs \
+  --file crates/zinder-segments/src/raw_block/index/consensus_header.rs \
+  --file crates/zinder-core/src/history/writer/block.rs \
+  --file crates/zinder-core/src/history/verification.rs \
+  --file crates/zinder-core/src/history/verification/node.rs \
+  --file crates/zinder-client/src/history.rs \
   --file crates/zinder-core/src/network_upgrade_activations.rs \
   --file crates/zinder-core/src/wire/transaction_fee.rs \
   --file crates/zinder-core/src/transaction_fee.rs \
@@ -106,6 +113,10 @@ cargo mutants \
   --re 'snapshot\.rs:.*\bEntryReaders::kernel_verified\b|verification_record\.rs:.*\b(payload_scan_failed|payload_scan)\b' \
   --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
   --re 'zinder-postgres/src/reorg_halt\.rs:.*\b(ObservedReorgHalt::(newer|reported_with)|PostgresWriterReorgHalt::readiness_detail)\b' \
+  --re 'light_client_proofs(/plan)?\.rs:.*\b(encode_proof_row|check_epoch|decode_prefix|assemble_from_prefixes)\b' \
+  --re 'consensus_header\.rs:.*\bverify_consensus_header_prefix\b' \
+  --re 'history/(writer/block|verification|verification/node)\.rs:.*\b(auth_data_root|block_commitment|verify_history|combine)\b' \
+  --re 'zinder-client/src/history\.rs:.*\b(bind|check_pool)\b' \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
   --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \

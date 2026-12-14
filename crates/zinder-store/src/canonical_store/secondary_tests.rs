@@ -3548,6 +3548,7 @@ fn boundary_block_with_transaction(
         })
         .transpose()?;
     Ok(crate::CanonicalBuildBlock {
+        proof_input: None,
         compact_block: zinder_core::CompactBlock::new(
             BlockId::new(height, BlockHash::from_bytes(block_hash)),
             BlockHash::from_bytes(parent_hash),

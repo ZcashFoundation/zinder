@@ -190,6 +190,10 @@ pub struct StorageSection {
     /// Orthogonal opt-in for full serialized raw-block retention alongside any preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_blocks: Option<bool>,
+    /// Opt-in for consensus headers and ZIP 221 history proofs, fixed when
+    /// the canonical store is built from genesis. Defaults to `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_client_proofs: Option<bool>,
     /// Catchup tick cadence in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_catchup_interval_ms: Option<u64>,
@@ -244,6 +248,7 @@ impl StorageSection {
             && self.secondary_path.is_none()
             && self.raw_blob_policy.is_none()
             && self.full_blocks.is_none()
+            && self.light_client_proofs.is_none()
             && self.secondary_catchup_interval_ms.is_none()
             && self.initial_catchup_timeout_ms.is_none()
             && self.secondary_replica_lag_threshold_chain_epochs.is_none()

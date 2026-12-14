@@ -756,6 +756,7 @@ fn sparse_blocks(
             None
         };
         blocks.push(CanonicalBuildBlock {
+            proof_input: None,
             compact_block: CompactBlock::new(
                 id,
                 previous_hash,

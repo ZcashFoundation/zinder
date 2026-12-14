@@ -44,8 +44,8 @@ pub use schema::{CANONICAL_SCHEMA_FORMAT_VERSION, render_schema_ddl, validate_sc
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.
 const _: () = {
-    assert!(zinder_store::CANONICAL_STORE_SCHEMA_VERSION == 8);
-    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 11);
+    assert!(zinder_store::CANONICAL_STORE_SCHEMA_VERSION == 9);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 12);
 };
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};

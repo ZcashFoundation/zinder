@@ -159,6 +159,7 @@ async fn probe_block_height(
 ) -> Result<Vec<SearchCandidate>, Status> {
     let response = chain_client
         .block_id_by_selector(Request::new(chain::BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(BlockSelector {
                 selector: Some(block_selector::Selector::Height(height)),
             }),
@@ -227,6 +228,7 @@ async fn resolve_block_by_hash(
 ) -> Result<Option<chain::BlockId>, Status> {
     match chain_client
         .block_id_by_selector(Request::new(chain::BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(BlockSelector {
                 selector: Some(block_selector::Selector::Hash(rpc_hex.to_owned())),
             }),

@@ -15,6 +15,14 @@ pub(super) const MAX_COMPACT_RANGE_POOLS: usize = 4;
 /// Repeated-field bounds for every `ChainIndex` request that carries a list,
 /// applied by [`zinder_runtime::RepeatedFieldGuard`].
 pub const CHAIN_INDEX_FIELD_LIMITS: &[MethodFieldLimits] = &[
+    MethodFieldLimits::new(
+        "HistoryProof",
+        &[RepeatedFieldLimit::varint(
+            "leaf_heights",
+            &[2],
+            2 * zinder_proto::MAX_HISTORY_PROOF_LEAVES,
+        )],
+    ),
     MethodFieldLimits::new("CompactBlocksInRange", &POOL_TYPES_LIMIT),
     MethodFieldLimits::new("CompactNullifiersInRange", &POOL_TYPES_LIMIT),
 ];

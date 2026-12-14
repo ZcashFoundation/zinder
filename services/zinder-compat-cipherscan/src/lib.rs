@@ -3027,6 +3027,7 @@ async fn cipherscan_block_detail_json(
     let header = adapter
         .chain_client()
         .block_header_by_selector(BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(chain::BlockSelector {
                 selector: Some(chain::block_selector::Selector::Height(
                     summary.block_height,
@@ -5924,6 +5925,7 @@ async fn fetch_value_pool_stats_anchor(
     let block_header = adapter
         .chain_client()
         .block_header_by_selector(BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(chain::BlockSelector {
                 selector: Some(chain::block_selector::Selector::Height(source_tip.height)),
             }),
@@ -7276,6 +7278,7 @@ async fn canonical_block_hash_at_height(
     let response = match adapter
         .chain_client()
         .block_id_by_selector(BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(chain::BlockSelector {
                 selector: Some(chain::block_selector::Selector::Height(height)),
             }),

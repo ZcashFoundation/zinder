@@ -274,6 +274,7 @@ async fn epoch_tip_block_time(
     let header = within_wallet_query_deadline(
         "BlockHeaderBySelector",
         chain_client.block_header_by_selector(Request::new(BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(BlockSelector {
                 selector: Some(block_selector::Selector::Hash(tip_hash.clone())),
             }),

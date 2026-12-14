@@ -984,6 +984,31 @@ pub(in crate::canonical_store) fn read_raw_block_split(
     stored_set: CanonicalStoredSet,
     height: BlockHeight,
 ) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
+    read_raw_block_section(ctx, stored_set, height, |reader| {
+        reader.read_raw_block(height)
+    })
+}
+
+/// Settled reads need only the authenticated header prefix. A live row
+/// already contains the full block and is checked as a unit.
+pub(in crate::canonical_store) fn read_raw_header_source(
+    ctx: SegmentStoreContext<'_>,
+    stored_set: CanonicalStoredSet,
+    header: &BlockHeaderArtifact,
+) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
+    read_raw_block_section(ctx, stored_set, header.height, |reader| {
+        reader.read_consensus_header(header)
+    })
+}
+
+fn read_raw_block_section(
+    ctx: SegmentStoreContext<'_>,
+    stored_set: CanonicalStoredSet,
+    height: BlockHeight,
+    read_settled: impl FnOnce(
+        &SettledRawBlockSegmentReader,
+    ) -> Result<Vec<u8>, SettledRawBlockSegmentError>,
+) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
     if !stored_set.contains(CanonicalStoredData::BlockBodies) {
         return Ok(None);
     }
@@ -991,9 +1016,7 @@ pub(in crate::canonical_store) fn read_raw_block_split(
         let Some(raw_reader) = open_raw_block_reader(ctx.db, ctx.segment_cache, &entry)? else {
             return Ok(None);
         };
-        let raw_bytes = raw_reader
-            .read_raw_block(height)
-            .map_err(|err| CanonicalStoreError::from(SettledSegmentsError::RawBlock(err)))?;
+        let raw_bytes = read_settled(&raw_reader).map_err(SettledSegmentsError::RawBlock)?;
         return Ok(Some(raw_bytes));
     }
     Ok(read_live_tail_raw_block(ctx.db, height)?.map(|raw_block| raw_block.raw_block_bytes))
@@ -1692,6 +1715,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let build_block = CanonicalBuildBlock {
+            proof_input: None,
             facts,
             replay_envelope,
             compact_block,

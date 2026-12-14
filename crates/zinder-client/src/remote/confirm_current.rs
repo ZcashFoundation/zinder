@@ -230,6 +230,7 @@ impl RemoteChainIndex {
                 &admitted,
                 REQUIRED,
                 chain::BlockSelectorRequest {
+                    include_consensus_header: false,
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
                     at_visible_tip: at_epoch.map(chain_epoch_pin_message),

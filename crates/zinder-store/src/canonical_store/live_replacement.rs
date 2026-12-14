@@ -9,6 +9,7 @@ use zinder_core::{
     CanonicalBlockReplayFormatVersion, ChainEpochId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootHash,
     UnixTimestampMillis, encode_canonical_block_replay,
+    history::HistoryTree,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 
@@ -24,6 +25,7 @@ use super::{
     displaced_archive::{
         CanonicalDisplacedBlock, DisplacedArchiveEvent, PreparedDisplacedArchiveWrite,
     },
+    light_client_proof_rows::{encode_live_proof_row, resume_history_tree},
     live_commit::{PreparedLiveBlockRows, event_fence_from_ready, next_live_fence},
     publication::{
         advance_ready_replay_tail, column_family, encode_live_chain_epoch, encode_live_event,
@@ -32,9 +34,10 @@ use super::{
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY,
         BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
-        CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
-        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY, SUBTREE_ROOT_COLUMN_FAMILY,
-        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+        CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+        LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY,
+        SUBTREE_ROOT_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
+        TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
     settled_segments::store_access,
     stored_set::required_subtree_root_ranges,
@@ -176,6 +179,9 @@ impl RocksDbCanonicalStore {
             }
         })?;
         self.ready_evidence = prepared.ready_evidence;
+        self.light_client_history = prepared
+            .history_tree
+            .map(|tree| (self.ready_evidence.visible_tip, tree));
         self.announce_canonical_event_head();
         Ok((self, prepared.outcome))
     }
@@ -193,6 +199,8 @@ struct PreparedLiveReplacement {
     reverted_range: BlockHeightRange,
     committed_range: BlockHeightRange,
     outcome: CanonicalEventFence,
+    /// The history tree through the new tip, kept once the commit is verified.
+    history_tree: Option<HistoryTree>,
 }
 
 impl PreparedLiveReplacement {
@@ -321,20 +329,38 @@ impl PreparedLiveReplacement {
         let tip_metadata = last.block.tip_metadata;
         let mut previous_metadata = parent_metadata;
         let mut replacement_rows = Vec::with_capacity(replacement.blocks.len());
+        let mut history_tree = resume_history_tree(
+            &store.bounded_open.db,
+            store.stored_set,
+            network_upgrade_activations,
+            parent_height,
+        )?;
         for replacement_block in replacement.blocks {
             let next_metadata = replacement_block.block.tip_metadata;
-            replacement_rows.push(PreparedLiveBlockRows::from_block(
+            let height = replacement_block.block.facts.block_header.height;
+            let light_client_proof = encode_live_proof_row(
+                history_tree.as_mut(),
+                network_upgrade_activations,
+                &replacement_block.block,
+                store.stored_set,
+            )?;
+            let mut rows = PreparedLiveBlockRows::from_block(
                 replacement_block.block,
                 store.stored_set,
                 previous_metadata,
                 replacement_block.subtree_roots,
                 true,
-            )?);
+            )?;
+            if let Some(encoded) = light_client_proof {
+                rows.push_light_client_proof(height, encoded);
+            }
+            replacement_rows.push(rows);
             previous_metadata = next_metadata;
         }
         let previous_epoch_id = store.ready_evidence.visible_epoch;
         let outcome = event_fence_from_ready(&ready_evidence);
         Ok(Self {
+            history_tree,
             deletions,
             replacement_rows,
             archive,
@@ -690,6 +716,9 @@ impl PreparedCanonicalDeletions {
             }
             for key in super::spent_outputs::recorded_script_chunk_keys(store, height)? {
                 rows.push((BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, key.to_vec()));
+            }
+            if store.stored_set.light_client_proofs() {
+                rows.push((LIGHT_CLIENT_PROOF_COLUMN_FAMILY, height_key));
             }
             rows.push((
                 BLOCK_HASH_INDEX_COLUMN_FAMILY,

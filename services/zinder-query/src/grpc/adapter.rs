@@ -601,15 +601,74 @@ where
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        self.view_response(
-            self.query_api
-                .block_header_by_selector(selector, at_epoch)
-                .await
-                .map(|response| {
-                    build_block_header_response(self.coverage(&response.chain_epoch), &response)
-                }),
-        )
-        .await
+        if request.include_consensus_header {
+            self.require_endpoint_capability(capabilities::CHAIN_READ_CONSENSUS_HEADER_V1)?;
+            self.view_response(
+                self.query_api
+                    .consensus_header_by_selector(selector, at_epoch)
+                    .await
+                    .map(|(header, bytes)| {
+                        build_block_header_response(
+                            self.coverage(&header.chain_epoch),
+                            &header,
+                            Some(bytes),
+                        )
+                    }),
+            )
+            .await
+        } else {
+            self.view_response(
+                self.query_api
+                    .block_header_by_selector(selector, at_epoch)
+                    .await
+                    .map(|header| {
+                        build_block_header_response(
+                            self.coverage(&header.chain_epoch),
+                            &header,
+                            None,
+                        )
+                    }),
+            )
+            .await
+        }
+    }
+
+    async fn history_proof(
+        &self,
+        request: Request<chain::HistoryProofRequest>,
+    ) -> Result<Response<chain::HistoryProofResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_HISTORY_PROOF_V1)?;
+        let request = request.into_inner();
+        if request.leaf_heights.len() > zinder_proto::MAX_HISTORY_PROOF_LEAVES {
+            return Err(query_status(QueryError::HistoryProofTooLarge));
+        }
+        let invalid = || query_status(QueryError::InvalidHistoryProofRequest);
+        let anchor = request.anchor.ok_or_else(invalid)?;
+        let anchor = zinder_core::BlockId::new(
+            BlockHeight::new(anchor.height),
+            decode_rpc_block_hash_hex(&anchor.block_hash).map_err(|_| invalid())?,
+        );
+        let heights = request
+            .leaf_heights
+            .into_iter()
+            .map(BlockHeight::new)
+            .collect();
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
+        let (epoch, proof) = self
+            .query_api
+            .history_proof(anchor, heights, at_epoch)
+            .await
+            .map_err(query_status)?;
+        let response = self
+            .stamped(chain::HistoryProofResponse {
+                chain_view: Some(self.chain_view(epoch)),
+                epochs: zinder_proto::wire::encode_history_proof(proof),
+            })
+            .await;
+        if prost::Message::encoded_len(&response) > zinder_proto::MAX_HISTORY_PROOF_RESPONSE_BYTES {
+            return Err(query_status(QueryError::HistoryProofTooLarge));
+        }
+        Ok(Response::new(response))
     }
 
     async fn transaction(

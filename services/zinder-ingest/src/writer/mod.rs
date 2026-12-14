@@ -46,6 +46,11 @@ pub struct CanonicalWriterConfig {
     pub checkpoint_height: Option<BlockHeight>,
     /// Immutable raw-byte retention contract for fresh construction and reopen.
     pub raw_blob_retention: RawBlobRetention,
+    /// Whether the store keeps consensus headers and history-proof rows.
+    ///
+    /// Fixed when the store is built from genesis; reopening a store built
+    /// with the other setting fails instead of rebuilding it.
+    pub light_client_proofs: bool,
     /// Reorg window depth, which also places fresh construction's build tip,
     /// and so the baseline settled tip, this far below the node's tip.
     pub reorg_window_blocks: u32,
@@ -370,13 +375,7 @@ fn open_existing_store(
     if !path_exists(&config.storage_path)? {
         return Ok(None);
     }
-    let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
-        &config.storage_path,
-        network_upgrade_activations,
-        config.raw_blob_retention,
-        CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
-        config.resource_budget,
-    )?;
+    let mut store = open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
     validate_retained_history_coverage(&store, config)?;
     store.accept_admission();
     tracing::info!(
@@ -406,34 +405,38 @@ fn recover_staged_store(
     if remove_empty_construction_staging(staging_path)? {
         return Ok(None);
     }
-    match RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
-        staging_path,
-        network_upgrade_activations,
-        config.raw_blob_retention,
-        CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
-        config.resource_budget,
-    ) {
+    match open_writer_store(staging_path, network_upgrade_activations, config) {
         Ok(staged_ready) => {
             validate_retained_history_coverage(&staged_ready, config)?;
             drop(staged_ready);
             install_staged_store(staging_path, &config.storage_path)?;
-            let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
-                &config.storage_path,
-                network_upgrade_activations,
-                config.raw_blob_retention,
-                CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
-                config.resource_budget,
-            )?;
+            let mut store =
+                open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
             validate_retained_history_coverage(&store, config)?;
             store.accept_admission();
             Ok(Some(store))
         }
-        Err(CanonicalStoreError::StoreNotReady { .. }) => {
+        Err(CanonicalWriterError::Store(CanonicalStoreError::StoreNotReady { .. })) => {
             remove_unpublished_staging(staging_path)?;
             Ok(None)
         }
-        Err(source) => Err(source.into()),
+        Err(error) => Err(error),
     }
+}
+
+fn open_writer_store(
+    path: &std::path::Path,
+    network_upgrade_activations: &NetworkUpgradeActivations,
+    config: &CanonicalWriterConfig,
+) -> Result<RocksDbCanonicalStore, CanonicalWriterError> {
+    Ok(RocksDbCanonicalStore::open_ready_for_writer(
+        path,
+        network_upgrade_activations,
+        config.raw_blob_retention,
+        CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
+        config.resource_budget,
+        config.light_client_proofs,
+    )?)
 }
 
 fn remove_empty_construction_staging(
@@ -566,13 +569,7 @@ where
     })?;
     let published_fence = publish_constructed_baseline(loaded, build_tip, cancel).await?;
     install_staged_store(staging_path, &config.storage_path)?;
-    let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
-        &config.storage_path,
-        network_upgrade_activations,
-        config.raw_blob_retention,
-        CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
-        config.resource_budget,
-    )?;
+    let mut store = open_writer_store(&config.storage_path, network_upgrade_activations, config)?;
     validate_retained_history_coverage(&store, config)?;
     if store.event_fence() != published_fence {
         return Err(CanonicalWriterError::InstalledFenceMismatch);
@@ -761,6 +758,7 @@ where
                 config.raw_blob_retention,
                 CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
             )
+            .and_then(|plan| plan.with_light_client_proofs(config.light_client_proofs))
             .map_err(CanonicalWriterError::from);
         }
     }
@@ -773,6 +771,7 @@ where
         config.raw_blob_retention,
         CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
     )
+    .and_then(|plan| plan.with_light_client_proofs(config.light_client_proofs))
     .map_err(CanonicalWriterError::from)
 }
 
@@ -1458,6 +1457,7 @@ mod tests {
             ),
             checkpoint_height: None,
             raw_blob_retention: RawBlobRetention::None,
+            light_client_proofs: false,
             reorg_window_blocks: 1,
             tree_state_checkpoint_selection: None,
             follow: CanonicalFollowConfig {
@@ -1556,6 +1556,7 @@ mod tests {
             })
             .transpose()?;
         Ok(CanonicalBuildBlock {
+            proof_input: None,
             compact_block: CompactBlock::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
@@ -1644,6 +1645,7 @@ mod tests {
             ),
             checkpoint_height: Some(BlockHeight::new(0)),
             raw_blob_retention: zinder_store::RawBlobRetention::None,
+            light_client_proofs: false,
             reorg_window_blocks: 100,
             tree_state_checkpoint_selection: None,
             follow: CanonicalFollowConfig {
@@ -1676,6 +1678,56 @@ mod tests {
             plan.history_predecessor().block_id.height,
             BlockHeight::new(0)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn genesis_build_plan_carries_the_light_client_proof_setting()
+    -> Result<(), Box<dyn Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        for light_client_proofs in [false, true] {
+            let config = CanonicalWriterConfig {
+                checkpoint_height: Some(BlockHeight::new(0)),
+                light_client_proofs,
+                ..writer_config(std::path::Path::new(""), &activations)
+            };
+            let plan = resolve_build_plan(
+                &GenesisSource,
+                &activations,
+                &config,
+                BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32])),
+            )
+            .await?;
+            assert_eq!(plan.light_client_proofs(), light_client_proofs);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writer_refuses_a_store_built_under_another_proof_setting() -> Result<(), Box<dyn Error>> {
+        let temporary = tempdir()?;
+        let store_path = temporary.path().join("canonical");
+        let activations = sample_regtest_upgrade_activations();
+        publish_ready_store(&store_path, &activations)?;
+        let manifest_before =
+            RocksDbCanonicalStore::read_construction_manifest_binding(&store_path)?;
+
+        let with_proofs = CanonicalWriterConfig {
+            light_client_proofs: true,
+            ..writer_config(&store_path, &activations)
+        };
+        let error = open_existing_store(&activations, &with_proofs)
+            .err()
+            .ok_or("a store without proofs was admitted for a proof writer")?;
+        assert!(matches!(error, CanonicalWriterError::Store(_)), "{error}");
+        assert_eq!(
+            RocksDbCanonicalStore::read_construction_manifest_binding(&store_path)?,
+            manifest_before
+        );
+        let reopened =
+            open_existing_store(&activations, &writer_config(&store_path, &activations))?
+                .ok_or("the refused store should stay available")?;
+        assert!(!reopened.light_client_proofs());
         Ok(())
     }
 
@@ -1727,6 +1779,7 @@ mod tests {
                 ),
                 checkpoint_height: None,
                 raw_blob_retention: zinder_store::RawBlobRetention::None,
+                light_client_proofs: false,
                 reorg_window_blocks: 100,
                 tree_state_checkpoint_selection: None,
                 follow: CanonicalFollowConfig {
@@ -1808,6 +1861,7 @@ mod tests {
             ),
             checkpoint_height: None,
             raw_blob_retention: zinder_store::RawBlobRetention::None,
+            light_client_proofs: false,
             reorg_window_blocks: 100,
             tree_state_checkpoint_selection: None,
             follow: CanonicalFollowConfig {
@@ -1867,6 +1921,7 @@ mod tests {
             ),
             checkpoint_height: None,
             raw_blob_retention: zinder_store::RawBlobRetention::None,
+            light_client_proofs: false,
             reorg_window_blocks: 100,
             tree_state_checkpoint_selection: None,
             follow: CanonicalFollowConfig {

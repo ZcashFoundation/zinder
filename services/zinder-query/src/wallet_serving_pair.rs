@@ -653,6 +653,9 @@ pub enum WalletServingPairUpdateError {
         /// Retention of the rejected replacement pair.
         replacement: RawBlobRetention,
     },
+    /// Replacing the pair would change the advertised header and proof reads.
+    #[error("replacement serving pair has different light-client proof retention")]
+    LightClientProofsMismatch,
     /// The replacement pair reuses an active chain epoch ID for a different
     /// canonical fence or settlement boundary than the pair already serving it.
     #[error(
@@ -741,6 +744,7 @@ pub struct WalletServingPairSlot {
     published: Arc<ArcSwap<PublishedPairs>>,
     initial_network: Network,
     initial_raw_blob_retention: RawBlobRetention,
+    proof_reads: Option<Arc<crate::history_reads::HistoryReadLimit>>,
     epoch_pin_retention: EpochPinRetention,
     holds: Arc<EpochHolds>,
     pub(crate) signals: Arc<SlotSignals>,
@@ -877,9 +881,14 @@ impl WalletServingPairSlot {
     ) -> Self {
         let initial_network = initial_pair.chain_epoch().network;
         let initial_raw_blob_retention = initial_pair.raw_blob_retention();
+        let proof_reads = initial_pair
+            .canonical()
+            .history_read_mode()
+            .map(|mode| Arc::new(crate::history_reads::HistoryReadLimit::new(mode)));
         Self {
             initial_network,
             initial_raw_blob_retention,
+            proof_reads,
             epoch_pin_retention,
             holds: Arc::default(),
             published: Arc::new(ArcSwap::from_pointee(PublishedPairs {
@@ -956,6 +965,19 @@ impl WalletServingPairSlot {
     #[must_use]
     pub fn capture_ephemeral(&self) -> Arc<WalletServingReadPair> {
         Arc::clone(&self.published.load().current)
+    }
+
+    pub(crate) fn light_client_proofs(&self) -> bool {
+        self.proof_reads.is_some()
+    }
+
+    pub(crate) fn proof_reads(
+        &self,
+        capability: &'static str,
+    ) -> Result<&crate::history_reads::HistoryReadLimit, QueryError> {
+        self.proof_reads
+            .as_deref()
+            .ok_or(QueryError::EndpointCapabilityUnavailable { capability })
     }
 
     /// Runs a synchronous, non-pinning read against the currently published
@@ -1100,6 +1122,10 @@ impl WalletServingPairSlot {
             });
         }
         let replacement_retention = pair.raw_blob_retention();
+        if pair.canonical().history_read_mode() != self.proof_reads.as_ref().map(|limit| limit.mode)
+        {
+            return Err(WalletServingPairUpdateError::LightClientProofsMismatch);
+        }
         if replacement_retention != self.initial_raw_blob_retention {
             return Err(WalletServingPairUpdateError::RawBlobRetentionMismatch {
                 expected: self.initial_raw_blob_retention,

@@ -582,6 +582,7 @@ fn assemble_block(
     let final_roots = build_final_note_roots(height, block_hash, &committed.frontiers);
     let block_len = u64::try_from(blueprint.raw_block_bytes.len())?;
     let build_block = CanonicalBuildBlock {
+        proof_input: None,
         facts,
         replay_envelope,
         compact_block,

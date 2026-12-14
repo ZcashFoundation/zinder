@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-ingest`, `zinder-explorer`, and `zinder-query` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-ingest`, `zinder-explorer`, `zinder-query`, and `zinder-client` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -114,6 +114,7 @@ Run these in addition to the default gate when your change touches the area.
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
 | A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | A read conformance engine or family, a `ci-pr` test step, or `scripts/check-read-conformance-selection.py` | `python3 -B scripts/test-read-conformance-selection.py`, and `scripts/test-nextest-selectors.sh` |
+| Native history proofs, consensus headers, or verified tree states | [Native history proofs](#native-history-proofs) and the [PostgreSQL gate](#postgresql-gate) |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -132,6 +133,34 @@ Buf and serves them as published releases through a fake `gh`.
 answers pull request lookups through a fake `gh`. None of them needs the
 network. The `proto breaking` job runs all three before comparing contracts.
 
+### Native history proofs
+
+Use the solved Regtest fixture to test a client against a RocksDB reader
+over loopback gRPC. The tests cover all eight history epochs through NU7,
+a reorg across an activation, and a displaced anchor. They also replay
+archived Mainnet responses to check how the SDK handles a pin expiring
+partway through a batch.
+
+```bash
+cargo nextest run --locked -p zinder-client --features history-proofs --profile=ci \
+  -E 'test(/^integration::history_proof::/)'
+```
+
+The [PostgreSQL gate](#postgresql-gate) enables the same SDK feature. It
+runs the shared cases against a PostgreSQL reader and compares the proof
+bytes from both stores before and after the reorg. Neither test run needs
+a live Zcash node.
+
+To check an offline client without the gRPC transport, run the verifier
+tests on the host and compile the same feature for WebAssembly.
+
+```bash
+cargo nextest run --locked -p zinder-client --no-default-features --features history-proofs \
+  --lib --profile=ci -E 'test(/^history::/)'
+rustup target add wasm32-unknown-unknown
+cargo check --locked -p zinder-client --no-default-features --features history-proofs --target wasm32-unknown-unknown
+```
+
 ### PostgreSQL gate
 
 The direct PostgreSQL gate covers the benchmark, canonical store,
@@ -147,8 +176,8 @@ shows how to start and remove that database.
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
-  cargo nextest run --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query)'
+  cargo nextest run --locked --workspace --all-features --profile=ci-postgres --run-ignored=all \
+    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client)'
 ```
 
 The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
@@ -1656,6 +1685,8 @@ chain.read.visible_tip_block_v1
 chain.read.settled_tip_block_v1
 chain.read.block_id_by_selector_v1
 chain.read.block_header_by_selector_v1
+chain.read.consensus_header_v1
+chain.read.history_proof_v1
 chain.read.compact_block_at_v2
 chain.read.compact_block_range_v2
 chain.read.compact_block_range_v3

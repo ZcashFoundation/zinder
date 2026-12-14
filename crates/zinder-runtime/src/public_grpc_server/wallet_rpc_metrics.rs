@@ -71,6 +71,7 @@ const CHAIN_INDEX_METHODS: MethodTable = {
         ("SettledTipBlock", Unary),
         ("BlockIdBySelector", Unary),
         ("BlockHeaderBySelector", Unary),
+        ("HistoryProof", Unary),
         ("CompactBlock", Unary),
         ("CompactBlocksInRange", CompactRangeWithHeader),
         ("CompactNullifiersInRange", CompactRangeWithHeader),
