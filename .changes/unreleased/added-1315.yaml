@@ -1,0 +1,7 @@
+kind: added
+body: The OHTTP runbook gives operators tested gateway limits for concurrent wallet syncs and explains when to roll them back. The compatibility guide shows how Android clients downloaded a dense range that exceeded the response limit in one call.
+time: 2026-12-14T11:27:33.573412832Z
+custom:
+    Bump: patch
+    PR: "1315"
+    Upgrade: compatible
