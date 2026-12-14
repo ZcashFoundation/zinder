@@ -1079,28 +1079,26 @@ where
                 source_outage = None;
                 continue;
             }
-            if follower.upgrade_schedules.knows_node_table() {
-                tracing::warn!(
-                    target: "zinder::ingest",
-                    event = "canonical_activation_schedule_mismatch_waiting",
-                    canonical_tip_height = store.event_fence().visible_tip().height.value(),
-                    observed_tip_height = observed_tip.height.value(),
-                    "holding before commit because the next block carries a consensus branch that disagrees with the admitted schedule"
-                );
-                source_outage = None;
-                if follower
-                    .wait_while_holding(
-                        &mut store,
-                        &mut control,
-                        status.context(),
-                        DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
-                    )
-                    .await
-                {
-                    return Ok(store);
-                }
-                continue;
+            tracing::warn!(
+                target: "zinder::ingest",
+                event = "canonical_activation_schedule_mismatch_waiting",
+                canonical_tip_height = store.event_fence().visible_tip().height.value(),
+                observed_tip_height = observed_tip.height.value(),
+                "holding before commit because the next block carries a consensus branch that disagrees with the admitted schedule"
+            );
+            source_outage = None;
+            if follower
+                .wait_while_holding(
+                    &mut store,
+                    &mut control,
+                    status.context(),
+                    DEFAULT_UPGRADE_PARK_RECHECK_INTERVAL,
+                )
+                .await
+            {
+                return Ok(store);
             }
+            continue;
         }
         // An outage ends only once an iteration's reads, including the last
         // sample and any required schedule refresh, all answered, so repeated

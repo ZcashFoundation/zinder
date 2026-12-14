@@ -258,7 +258,7 @@ impl UpgradeSchedules {
     }
 
     /// Whether the writer read the node's table in this run.
-    pub(crate) fn knows_node_table(&self) -> bool {
+    fn knows_node_table(&self) -> bool {
         self.node.lock().current.is_some()
     }
 

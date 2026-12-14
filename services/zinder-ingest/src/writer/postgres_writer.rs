@@ -1070,10 +1070,8 @@ impl PostgresFollowState {
             .await?
         {
             Ok(PostgresScheduleCheck::Adopted)
-        } else if self.upgrade_schedules.knows_node_table() {
-            Ok(PostgresScheduleCheck::UnresolvedMismatch)
         } else {
-            Ok(PostgresScheduleCheck::Matches)
+            Ok(PostgresScheduleCheck::UnresolvedMismatch)
         }
     }
 }

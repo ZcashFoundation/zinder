@@ -3466,7 +3466,19 @@ struct SubtreeCompletingSiblings {
 }
 
 fn subtree_completing_siblings() -> Result<SubtreeCompletingSiblings, Box<dyn std::error::Error>> {
-    let activations = Arc::new(sample_regtest_upgrade_activations());
+    // Both synthetic Orchard siblings carry NU5 transactions at height 4, so
+    // the test schedule keeps NU5 active across that height.
+    let activations = Arc::new(NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .filter(|activation| {
+                activation.activation_height <= BlockHeight::new(2) && activation.name != "NU6"
+            })
+            .cloned()
+            .collect(),
+    )?);
     let parseable = parseable_multi_block_chain()?;
     let predecessor_block = parseable
         .get(&BlockHeight::new(2))
@@ -3494,13 +3506,15 @@ fn subtree_completing_siblings() -> Result<SubtreeCompletingSiblings, Box<dyn st
         SUBTREE_COMPLETION_HEIGHT,
         parent_hash,
         1,
-        shielded_transactions(&fixture_orchard_source_block()?)?,
+        with_nu5_branch(shielded_transactions(&fixture_orchard_source_block()?)?)?,
     )?;
     let second = chained_source_block(
         SUBTREE_COMPLETION_HEIGHT,
         parent_hash,
         2,
-        shielded_transactions(&fixture_zakura_orchard_source_block()?)?,
+        with_nu5_branch(shielded_transactions(
+            &fixture_zakura_orchard_source_block()?,
+        )?)?,
     )?;
     Ok(SubtreeCompletingSiblings {
         activations,
@@ -3509,6 +3523,26 @@ fn subtree_completing_siblings() -> Result<SubtreeCompletingSiblings, Box<dyn st
         first,
         second,
     })
+}
+
+fn with_nu5_branch(
+    transactions: Vec<Arc<zebra_chain::transaction::Transaction>>,
+) -> Result<Vec<Arc<zebra_chain::transaction::Transaction>>, Box<dyn std::error::Error>> {
+    const NU5_BRANCH_ID: u32 = 0xc2d6_d0b4;
+    transactions
+        .into_iter()
+        .map(|transaction| {
+            let mut bytes = Vec::new();
+            transaction.zcash_serialize(&mut bytes)?;
+            // Zcash v5 transactions store the consensus branch ID at bytes 8..12.
+            if bytes.len() >= 12 && bytes[..4] == (5_u32 | (1_u32 << 31)).to_le_bytes() {
+                bytes[8..12].copy_from_slice(&NU5_BRANCH_ID.to_le_bytes());
+            }
+            let rewritten: zebra_chain::transaction::Transaction =
+                bytes.as_slice().zcash_deserialize_into()?;
+            Ok(Arc::new(rewritten))
+        })
+        .collect()
 }
 
 impl SubtreeCompletingSiblings {
