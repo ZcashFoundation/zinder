@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -607,6 +607,14 @@ pub(super) struct ScriptedWalletQuery {
     /// The tip `ChainValuePoolsAtTip` reports its pools at, when the
     /// writer's node is not at `reported_tip`.
     value_pools_tip: Option<chain::BlockTip>,
+    settled_tips: SettledTipScript,
+}
+
+/// How `SettledTipBlock` answers: after `delay`, counting each call.
+#[derive(Clone, Default)]
+struct SettledTipScript {
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
 }
 
 impl ScriptedWalletQuery {
@@ -623,6 +631,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -641,6 +650,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -656,6 +666,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -675,6 +686,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -687,6 +699,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -699,6 +712,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -733,6 +747,12 @@ impl ScriptedWalletQuery {
     /// holds below `park` does, and serves the rest of its chain view.
     fn holding_at(mut self, park: UpgradeNotDecodableDetail) -> Self {
         self.holds_at = Some(park);
+        self
+    }
+
+    /// Answers each `SettledTipBlock` call after `delay`.
+    fn delaying_settled_tips(mut self, delay: Duration) -> Self {
+        self.settled_tips.delay = delay;
         self
     }
 
@@ -774,6 +794,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -786,6 +807,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 }
@@ -829,6 +851,10 @@ impl ChainIndex for ScriptedWalletQuery {
         &self,
         _request: Request<chain::SettledTipBlockRequest>,
     ) -> Result<Response<chain::SettledTipBlockResponse>, Status> {
+        self.settled_tips.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.settled_tips.delay.is_zero() {
+            tokio::time::sleep(self.settled_tips.delay).await;
+        }
         if self.holds_at.is_none() {
             return unused_wallet_method();
         }
@@ -1526,6 +1552,43 @@ const HELD_AT: UpgradeNotDecodableDetail = UpgradeNotDecodableDetail {
     consensus_branch_id: 0x42e1_3092,
     transaction_version: Some(7),
 };
+
+/// Concurrent responses at one epoch share one read of their stamp's
+/// sources, so a burst of reads asks the `ChainIndex` endpoint for its chain
+/// view once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_reads_at_one_epoch_shares_one_stamp_read() -> Result<()> {
+    const BURST: usize = 8;
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .delaying_settled_tips(Duration::from_millis(400));
+    let settled_tip_calls = Arc::clone(&wallet.settled_tips.calls);
+    let (client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..BURST {
+        let mut client = client.clone();
+        reads.spawn(async move {
+            client
+                .block_summaries_in_range(BlockSummariesInRangeRequest {
+                    start_height: 1,
+                    end_height: 1,
+                    at_epoch_id: None,
+                })
+                .await
+                .map(|response| response.into_inner().summaries.len())
+        });
+    }
+    let mut answered = 0;
+    while let Some(read) = reads.join_next().await {
+        assert_eq!(read??, 1);
+        answered += 1;
+    }
+    assert_eq!(answered, BURST);
+    assert_eq!(settled_tip_calls.load(Ordering::SeqCst), 1);
+
+    guard.shutdown().await;
+    Ok(())
+}
 
 /// The Explorer serves the held chain view while the wallet plane's writer
 /// holds at an upgrade.

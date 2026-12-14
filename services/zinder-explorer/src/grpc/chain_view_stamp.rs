@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
+use tokio::sync::OnceCell;
 use tonic::Request;
 use zinder_core::{ChainCoverage, ChainEpoch, ChainFreshness};
 use zinder_postgres::PostgresMempoolReader;
@@ -40,9 +41,10 @@ use super::chain_epoch::within_wallet_query_deadline;
 /// How long one read of the attestation and coverage serves responses at the
 /// same epoch.
 ///
-/// The time since the read is added to the attestation's age. A source that
-/// timed out stays unknown for this long too, so a stalled source delays at
-/// most one response in each interval.
+/// The time since the read is added to the attestation's age. Responses at
+/// an epoch whose read is in flight await that read instead of starting
+/// another. A source that timed out stays unknown for this long too, so a
+/// stalled source delays at most one round of responses in each interval.
 const STAMP_REUSE: Duration = Duration::from_millis(500);
 
 /// Longest a response waits on one source of its stamp. A source slower than
@@ -73,7 +75,14 @@ pub(crate) struct StampSources<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct ChainViewStamp {
     postgres: Option<PostgresWriterFreshnessSlot>,
-    cached: Arc<Mutex<Option<CachedStamp>>>,
+    state: Arc<Mutex<StampState>>,
+}
+
+#[derive(Default)]
+struct StampState {
+    cached: Option<CachedStamp>,
+    /// The read in flight and its epoch, which responses at that epoch share.
+    refreshing: Option<(ChainEpoch, Arc<OnceCell<CachedStamp>>)>,
 }
 
 /// One read of the stamp's sources, reused for [`STAMP_REUSE`].
@@ -111,7 +120,7 @@ impl ChainViewStamp {
     pub(crate) fn from_postgres(slot: PostgresWriterFreshnessSlot) -> Self {
         Self {
             postgres: Some(slot),
-            cached: Arc::default(),
+            state: Arc::default(),
         }
     }
 
@@ -142,22 +151,46 @@ impl ChainViewStamp {
     }
 
     async fn stamp_at(&self, sources: StampSources<'_>, chain_epoch: ChainEpoch) -> CachedStamp {
-        if let Some(cached) = *self.cached.lock()
-            && cached.chain_epoch == chain_epoch
-            && cached.cached_at.elapsed() < STAMP_REUSE
-        {
-            return cached;
-        }
-        // Boxed so every handler's future does not carry the reads' state.
-        let (freshness, coverage) = Box::pin(self.read_stamp(sources, &chain_epoch)).await;
-        let cached = CachedStamp {
-            chain_epoch,
-            freshness,
-            coverage,
-            cached_at: Instant::now(),
+        let refresh = {
+            let mut state = self.state.lock();
+            if let Some(cached) = state.cached
+                && cached.chain_epoch == chain_epoch
+                && cached.cached_at.elapsed() < STAMP_REUSE
+            {
+                return cached;
+            }
+            match &state.refreshing {
+                Some((epoch, refresh)) if *epoch == chain_epoch => Arc::clone(refresh),
+                _ => {
+                    let refresh = Arc::new(OnceCell::new());
+                    state.refreshing = Some((chain_epoch, Arc::clone(&refresh)));
+                    refresh
+                }
+            }
         };
-        *self.cached.lock() = Some(cached);
-        cached
+        // A waiter whose request is dropped hands the read to the next one.
+        // Boxed so every handler's future does not carry the reads' state.
+        let stamp = *refresh
+            .get_or_init(|| async {
+                let (freshness, coverage) = Box::pin(self.read_stamp(sources, &chain_epoch)).await;
+                CachedStamp {
+                    chain_epoch,
+                    freshness,
+                    coverage,
+                    cached_at: Instant::now(),
+                }
+            })
+            .await;
+        let mut state = self.state.lock();
+        if state
+            .refreshing
+            .as_ref()
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, &refresh))
+        {
+            state.refreshing = None;
+            state.cached = Some(stamp);
+        }
+        stamp
     }
 
     async fn read_stamp(
