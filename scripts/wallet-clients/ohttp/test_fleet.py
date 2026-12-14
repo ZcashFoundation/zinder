@@ -218,6 +218,21 @@ class LifecycleTests(unittest.TestCase):
         subnets.assert_called_once_with(fleet.SUBNET_POOL, True, timeout=fleet.COMMAND_TIMEOUT)
         run.assert_called_once_with('docker', 'version', timeout=fleet.COMMAND_TIMEOUT, stdin_bytes=None)
 
+    def test_failed_miner_reports_only_its_name_and_exit_status(self):
+        script = self.directory.parent / 'mine-live-regtest.sh'
+        script.write_text('echo secret-payload\necho secret-reply >&2\nexit 7\n')
+        instance = fleet.Fleet(self.directory, tip=10)
+        instance.node = 'http://example.invalid:9'
+        with patch.object(fleet.fixture, 'MINING_SCRIPT', script), \
+                patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as start, \
+                self.assertRaises(fleet.MiningFailed) as raised:
+            instance._mine(timeout=10)
+        error = raised.exception
+        self.assertEqual((error.cmd, error.returncode, error.output, error.stderr), (script.name, 7, None, None))
+        self.assertNotIn(instance.node, str(error))
+        for stream in ('stdout', 'stderr'):
+            self.assertEqual(start.call_args.kwargs[stream], subprocess.DEVNULL)
+
     def test_leftover_listings_share_the_command_bound(self):
         listed = subprocess.CompletedProcess([], 0, stdout='abc\n')
         with patch.object(subprocess, 'run', return_value=listed) as run:
@@ -240,9 +255,11 @@ exec sleep 60
 # in the driver's own process group that must survive the miner's cleanup.
 MINING_DRIVER = '''
 import subprocess, sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import fleet
 
+fleet.fixture.MINING_SCRIPT = Path(sys.argv[4])
 instance = fleet.Fleet(sys.argv[2], tip=10)
 instance.node = 'http://192.0.2.1:9'
 instance._trap_sigterm()
@@ -294,12 +311,14 @@ class MiningCleanupTests(unittest.TestCase):
         (root / 'bin').mkdir()
         (root / 'bin/curl').write_text(BLOCKING_CURL)
         (root / 'bin/curl').chmod(0o755)
+        script = root / 'mine-live-regtest.sh'
+        script.write_bytes(fleet.fixture.mining_script().replace(b'\n', b'\r\n'))
         marker = root / 'curl-started'
         env = dict(os.environ, PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                    FLEET_TEST_MARKER=str(marker), NO_PROXY='', no_proxy='')
         driver = subprocess.Popen(
             [sys.executable, '-B', '-c', MINING_DRIVER, str(Path(fleet.__file__).parent), str(root / 'fleet'),
-             str(timeout)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+             str(timeout), str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         self.addCleanup(stop, driver)
         deadline = time.monotonic() + 30

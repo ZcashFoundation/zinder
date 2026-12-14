@@ -21,6 +21,7 @@ import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+MINING_SCRIPT = ROOT / 'scripts/mine-live-regtest.sh'
 NODE_IMAGE = 'docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
 MINER_ADDRESS = 'tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx'
 SERVICES = {'index': 5, 'serve': 8}
@@ -36,6 +37,11 @@ def run(*args, env=None, timeout=None, stdin_bytes=None):
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=timeout)
     output = completed.stdout
     return (output.decode(errors='replace') if isinstance(output, bytes) else output).strip()
+
+
+def mining_script():
+    # Bash reads this from binary stdin, where a CRLF checkout would make `set -o pipefail\r` fail.
+    return MINING_SCRIPT.read_bytes().replace(b'\r\n', b'\n')
 
 
 def digest(path):
@@ -457,9 +463,7 @@ def provision(args, directory):
         start_relay(directory, state, direct_bridge=direct_bridge)
         wait(lambda: rpc(state, 'getblockcount', []), lambda h: h == 0, args.timeout)
         if default_schedule:
-            # Binary stdin preserves the shell script's LF line endings on Windows.
-            mining_script = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes().replace(b'\r\n', b'\n')
-            run(bash, '-s', '--', state['node_rpc'], str(args.tip), stdin_bytes=mining_script)
+            run(bash, '-s', '--', state['node_rpc'], str(args.tip), stdin_bytes=mining_script())
         else:
             rpc(state, 'generate', [args.tip])
         mined_tip = rpc(state, 'getblockcount', [])

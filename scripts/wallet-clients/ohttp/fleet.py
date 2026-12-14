@@ -215,6 +215,10 @@ def compose_model(project, owner, net, files, profile):
     return model
 
 
+class MiningFailed(subprocess.CalledProcessError):
+    """Expose the script and status only. Node error responses can echo payloads."""
+
+
 class Fleet:
     """Own one disposable fleet in `directory`, which must not exist yet."""
 
@@ -363,7 +367,7 @@ class Fleet:
         self._start_storage()
 
     def _mine(self, *, timeout=1200):
-        script = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes()
+        script = fixture.mining_script()
         argv = ('bash', '-s', '--', self.node, str(self.tip))
         miner = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  env=dict(os.environ, NO_PROXY='*', no_proxy='*'), start_new_session=True)
@@ -376,7 +380,7 @@ class Fleet:
             miner.wait()
             raise
         if miner.returncode:
-            raise subprocess.CalledProcessError(miner.returncode, argv)
+            raise MiningFailed(miner.returncode, fixture.MINING_SCRIPT.name)
 
     def _start_storage(self):
         chain = self._verify_chain()

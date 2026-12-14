@@ -51,18 +51,19 @@ curl() {
     *) return 1 ;;
   esac
 }
-source "$1" http://127.0.0.1:1 12
 '''
-        script_bytes = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes().replace(b'\r\n', b'\n')
+        script_bytes = operator['mining_script']()
         for line_endings, newline in [('LF', b'\n'), ('CRLF', b'\r\n')]:
             with self.subTest(line_endings=line_endings), tempfile.TemporaryDirectory() as scratch:
-                checkout_bytes = script_bytes.replace(b'\n', newline)
                 mining_script = Path(scratch) / 'mine-live-regtest.sh'
-                mining_script.write_bytes(checkout_bytes.replace(b'\r\n', b'\n'))
+                mining_script.write_bytes(script_bytes.replace(b'\n', newline))
+                with patch.dict(operator, MINING_SCRIPT=mining_script):
+                    normalized = operator['mining_script']()
                 tip_path = Path(scratch) / 'tip'
                 tip_path.write_text('0')
                 output = operator['run'](
-                    shutil.which('bash'), '-c', shell, 'test-mining', mining_script.as_posix(),
+                    shutil.which('bash'), '-s', '--', 'http://127.0.0.1:1', '12',
+                    stdin_bytes=shell.encode() + normalized,
                     env=dict(os.environ, MINED_TIP=tip_path.as_posix()), timeout=10)
                 self.assertEqual(tip_path.read_text().strip(), '12')
                 self.assertEqual(output.splitlines(), [
