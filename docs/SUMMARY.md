@@ -79,6 +79,7 @@
   - [ADR-0025: Terminate Oblivious HTTP at an external gateway](adrs/0025-oblivious-http-gateway-boundary.md)
   - [ADR-0026: Serve single-server PIR from an external sidecar](adrs/0026-private-information-retrieval-sidecar-boundary.md)
   - [ADR-0027: Extend Zinder through external Rust plugins on the published crates](adrs/0027-plugin-architecture.md)
+  - [ADR-0028: Count ZIP 317 Revision 3 logical actions and post-quantum input bytes](adrs/0028-zip317-revision-3-action-counting.md)
 - [Testing](runbooks/testing.md)
   - [Measure a wallet-serving deployment](runbooks/serving-census.md)
   - [Compare wallet reader performance](runbooks/wallet-performance-qualification.md)
