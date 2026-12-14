@@ -122,3 +122,31 @@ The client checks the 20-second idle and 80-second total targets for the
 range, including the first message and the final wait for authenticated
 trailers. Each sealed response must stay below 256 MiB. These client times
 include the relay. The gateway applies its own deadlines on the reader hop.
+
+## Check hedging, deadlines, and reader privacy
+
+With `RUST_LOG` unset, both readers must record fresh calls for five
+outcomes. These cover successful block, tree state, and address balance
+reads, an out-of-range block, and a missing transaction. The gateway
+chooses a reader for each call. The check repeats only missing outcomes
+with new parameters for up to 24 rounds.
+
+The check scans each reader's default logs and metric labels before and
+after the probes. It looks for the gateway and synthetic client addresses,
+per-call identifiers, and every parameter used across all rounds. For
+transaction IDs it checks hex and Rust debug byte arrays in both byte
+orders. The pinned build commit and known histogram bounds are allowed
+only on their own metrics and label keys. A deployed ingress, sampled
+events, and exported spans need separate checks.
+
+The fixture then pauses both disposable readers for one uncached
+`GetTreeState` request. It releases them after the gateway starts a second
+attempt. Each reader must count exactly one call. The reply must match
+both direct answers before and after the hedge at the same chain tip.
+
+An eight-second `Ping` must succeed within the gateway's ten-second
+deadline. The listener must refuse a twelve-second `Ping` after nine
+seconds. With a two-second client timeout, the refusal must arrive at
+least 1.75 seconds after dispatch and before two seconds elapse. Both
+refusals must return `UNAVAILABLE` and retry pushback. These delayed calls
+require the isolated fixture's `Ping` override.
