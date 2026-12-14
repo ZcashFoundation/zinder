@@ -8,14 +8,16 @@ import sys
 import tempfile
 
 import blocks
+import conflict
 import deadlines
 import fleet
 import privacy
 import probe
+import transactions
 import transport
 
 
-def check_route(readers, binaries, result):
+def check_route(readers, binaries, signer, result):
     with transport.Route(readers, binaries) as route:
         result['gateway'] = dict(empty_store=True, connection_pool=route.pool,
                                  hedge_delay_ms=transport.HEDGE_MS, replay_wait_ms=transport.WAIT_MS,
@@ -27,6 +29,10 @@ def check_route(readers, binaries, result):
         result['listener_privacy'] = privacy.check_listener_privacy(readers, route)
         result['stage'] = 'deadlines'
         result['deadlines'] = deadlines.check_deadlines(readers, route)
+        result['stage'] = 'transactions'
+        result['transactions'] = transactions.check_transactions(readers, route, signer)
+        result['stage'] = 'conflict'
+        result['conflict'] = conflict.check_conflict(readers, route, signer)
         result['stage'] = 'relay_stop'
         result['relay_stop'] = route.stop_control()
         result['stage'] = 'ingress'
@@ -36,12 +42,14 @@ def check_route(readers, binaries, result):
 
 def run(result):
     binaries = probe.build()
+    result['stage'] = 'signers'
+    signer = transactions.build_signers()
     result['stage'] = 'readers'
     with tempfile.TemporaryDirectory(dir=probe.SCRATCH) as scratch:
         with fleet.Fleet(Path(scratch) / 'fleet', tip=1152) as readers:
             result['fleet'] = readers.receipt
             result['stage'] = 'gateway'
-            check_route(readers, binaries, result)
+            check_route(readers, binaries, signer, result)
     result['stage'] = 'complete'
 
 

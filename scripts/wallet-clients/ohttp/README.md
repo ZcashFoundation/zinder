@@ -150,3 +150,36 @@ seconds. With a two-second client timeout, the refusal must arrive at
 least 1.75 seconds after dispatch and before two seconds elapse. Both
 refusals must return `UNAVAILABLE` and retry pushback. These delayed calls
 require the isolated fixture's `Ping` override.
+
+## Check broadcasts and the mempool
+
+The command builds the two `zinder-testkit` signing examples with the
+workspace lockfile. It uses only fresh Regtest coinbases and the public
+test seed. No wallet credentials or external account are needed.
+
+With the replay replica stopped, a send must return `UNAVAILABLE` without
+reaching a reader. Reads must still succeed. When the replica catches up,
+a fresh sealed request with the same transaction must reach one reader
+and enter Zebra's mempool unchanged. Each `SendTransaction` with gRPC
+status `OK` must finish in under 80 seconds at the client. This target
+includes the relay and is separate from the gateway's upstream deadline.
+
+After the stream delivers the pending transaction, the fixture waits
+200 ms and checks that the gateway still has a subscriber and an open
+upstream stream. It then mines a block containing the transaction. The
+client must receive the authenticated end after mining and less than
+2.5 seconds after the message, ahead of the three-second idle cutoff.
+A new stream must deliver only the next transaction and pass the same
+checks.
+
+The final check funds one Ironwood note and mines one of two spends with
+the same nullifier. The gateway gets the other spend first, so Zebra must
+validate it. A second sealed request tests Zebra's cached rejection at the
+same tip. Both replies must match the node's direct error codes and UTF-8
+message bytes exactly. Resending the mined transaction must return `-27`.
+
+The check mines an empty block to get a fresh rejection directly from
+Zebra. Zebra can resubmit the rejected spend on a new tip and repopulate
+its cache. Only an exact match for the cached rejection allows one more
+empty block and direct check. The report retains codes and lengths and
+omits the transaction and error text.
