@@ -423,6 +423,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 mod live_pages;
 mod served_runtime;
+mod stalled_open;
 mod store_damage;
 
 mod chain_event_cases {

@@ -88,7 +88,8 @@ pub fn postgres_reader_config(
 ///
 /// Until the writer has created the store's tables and finished
 /// constructing it, the role reports syncing storage and the open is
-/// retried. A store built for another network or schema version is refused
+/// retried, as it is when `PostgreSQL` gives no answer within the read
+/// deadline. A store built for another network or schema version is refused
 /// at once.
 ///
 /// # Errors
@@ -100,12 +101,23 @@ pub async fn open_postgres_canonical(
 ) -> Result<OpenedPostgresCanonical, PostgresStoreError> {
     let mut first_wait = true;
     loop {
-        if probe_ready_store(&reader_config.pool, reader_config.expected_network).await? {
-            match PgCanonicalReader::open(reader_config.clone()).await {
-                Ok(opened) => return Ok(opened),
-                Err(PostgresStoreError::StoreNotReady { .. }) => {}
-                Err(error) => return Err(error),
+        let opened =
+            match probe_ready_store(&reader_config.pool, reader_config.expected_network).await {
+                Ok(true) => Some(PgCanonicalReader::open(reader_config.clone()).await),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            };
+        match opened {
+            Some(Ok(opened)) => return Ok(opened),
+            None | Some(Err(PostgresStoreError::StoreNotReady { .. })) => {}
+            Some(Err(error @ PostgresStoreError::ReadDeadlineElapsed { .. })) => {
+                tracing::debug!(
+                    target: "zinder::postgres_canonical",
+                    %error,
+                    "PostgreSQL gave no answer while opening the store; retrying"
+                );
             }
+            Some(Err(error)) => return Err(error),
         }
         if first_wait {
             tracing::info!(
