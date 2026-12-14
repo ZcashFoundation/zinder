@@ -50,7 +50,7 @@ pub use explorer_field_path::{
     OVERVIEW_VALUE_POOLS_FIELD_PATH, TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
 };
 pub use lightwalletd::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message};
-pub use mempool_entry_size::mempool_entry_encoded_len;
+pub use mempool_entry_size::{mempool_entry_encoded_len, mempool_snapshot_entry_encoded_len};
 pub use node_retained_history::node_retained_history_insufficient_detail;
 pub use privacy_shape::{decode_privacy_shape, encode_privacy_shape};
 pub use reorg_window_exceeded::{

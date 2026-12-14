@@ -26,6 +26,9 @@ use crate::AdmittedIngestControl;
 pub struct NativeWalletEndpointCapabilities {
     ordered: Arc<[&'static str]>,
     forwarded_transaction_bytes: Option<Arc<AtomicBool>>,
+    /// Whether a node endpoint, once installed, answers
+    /// `chain.read.chain_value_pools_at_tip_v1` because the writer does not.
+    node_reads_chain_value_pools: bool,
 }
 
 impl PartialEq for NativeWalletEndpointCapabilities {
@@ -110,21 +113,33 @@ impl NativeWalletEndpointCapabilities {
     /// [canonical-only](crate::WalletServingReadPair::canonical_only) pairs,
     /// which serves `ChainIndex` and no `WalletIndex` method.
     ///
-    /// Transaction lookup and mempool reads fall back to the writer's ingest
-    /// control, which this query does not admit, so they are not advertised.
+    /// Transaction lookup and mempool reads need a live mempool, which this
+    /// query does not have, so they are not advertised.
     pub(crate) fn for_chain_index(raw_blob_retention: RawBlobRetention) -> Self {
-        let ordered = capabilities::capabilities_for_surface(CapabilitySurface::Chain)
-            .map(|spec| spec.string)
-            .filter(|capability| Self::wallet_serving_pair_supports(capability, raw_blob_retention))
-            .collect::<Vec<_>>()
-            .into();
+        Self::chain_index_from_predicate(|capability| {
+            Self::wallet_serving_pair_supports(capability, raw_blob_retention)
+        })
+    }
+
+    /// Derives the capabilities of a `ChainIndex` query over `PostgreSQL`
+    /// storage, which also reads the live mempool from the writer's mempool
+    /// tables.
+    ///
+    /// The `PostgreSQL` writer publishes no chain value pools, so a node
+    /// endpoint the query broadcasts through also answers them.
+    pub(crate) fn for_postgres_chain_index(raw_blob_retention: RawBlobRetention) -> Self {
         Self {
-            ordered,
-            forwarded_transaction_bytes: None,
+            node_reads_chain_value_pools: true,
+            ..Self::chain_index_from_predicate(|capability| {
+                Self::wallet_serving_pair_supports(capability, raw_blob_retention)
+                    || Self::live_mempool_supports(capability, raw_blob_retention)
+            })
         }
     }
 
-    /// Adds transaction broadcast for a query with a configured node endpoint.
+    /// Adds transaction broadcast and the standard fee for a query with a
+    /// configured node endpoint, and chain value pools for a query whose
+    /// writer does not publish them.
     ///
     /// Broadcast is advertised from configuration, so the set stays fixed for
     /// the life of the process even though the endpoint is verified only on
@@ -132,12 +147,15 @@ impl NativeWalletEndpointCapabilities {
     pub(crate) fn with_node_broadcast(&self) -> Self {
         Self {
             forwarded_transaction_bytes: self.forwarded_transaction_bytes.clone(),
+            node_reads_chain_value_pools: self.node_reads_chain_value_pools,
             ..Self::from_predicate(|capability| {
                 matches!(
                     capability,
                     capabilities::CHAIN_BROADCAST_TRANSACTION_V1
                         | capabilities::CHAIN_READ_STANDARD_FEE_V1
-                ) || self.ordered.contains(&capability)
+                ) || (self.node_reads_chain_value_pools
+                    && capability == capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+                    || self.ordered.contains(&capability)
             })
         }
     }
@@ -161,6 +179,7 @@ impl NativeWalletEndpointCapabilities {
                     .ordered
                     .contains(&capabilities::CHAIN_READ_TRANSACTION_BYTES_V2))
             .then_some(archive_evidence),
+            node_reads_chain_value_pools: self.node_reads_chain_value_pools,
         }
     }
 
@@ -173,28 +192,38 @@ impl NativeWalletEndpointCapabilities {
         ingest_control: &AdmittedIngestControl,
     ) -> Self {
         Self::from_predicate(|capability| {
-            let transaction_lookup_supported =
-                ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V3);
+            let served_by_ingest_control = match capability {
+                capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4 => {
+                    capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4
+                }
+                capabilities::CHAIN_EVENTS_MEMPOOL_V3 => {
+                    capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3
+                }
+                _ => capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+            };
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
-                || (matches!(
-                    capability,
-                    capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3
-                        | capabilities::CHAIN_READ_TRANSACTION_STATUS_V1
-                ) && transaction_lookup_supported)
-                || (matches!(
-                    capability,
-                    capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
-                        | capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
-                ) && transaction_lookup_supported
-                    && raw_blob_retention.retains_transaction_blobs())
-                || (capability == capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4
-                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4))
-                || (capability == capabilities::CHAIN_EVENTS_MEMPOOL_V3
-                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3))
+                || (Self::live_mempool_supports(capability, raw_blob_retention)
+                    && ingest_control.supports(served_by_ingest_control))
                 || (capability == capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
                     && ingest_control
                         .supports(capabilities::INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1))
         })
+    }
+
+    /// Returns whether a query whose live mempool serves transaction lookups,
+    /// snapshots, and events supports `capability` through it.
+    fn live_mempool_supports(capability: &str, raw_blob_retention: RawBlobRetention) -> bool {
+        matches!(
+            capability,
+            capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3
+                | capabilities::CHAIN_READ_TRANSACTION_STATUS_V1
+                | capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4
+                | capabilities::CHAIN_EVENTS_MEMPOOL_V3
+        ) || (matches!(
+            capability,
+            capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
+                | capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
+        ) && raw_blob_retention.retains_transaction_blobs())
     }
 
     fn wallet_serving_pair_supports(
@@ -238,6 +267,19 @@ impl NativeWalletEndpointCapabilities {
             ) && raw_blob_retention.retains_block_blobs())
     }
 
+    fn chain_index_from_predicate(mut is_supported: impl FnMut(&str) -> bool) -> Self {
+        let ordered = capabilities::capabilities_for_surface(CapabilitySurface::Chain)
+            .map(|spec| spec.string)
+            .filter(|capability| is_supported(capability))
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            ordered,
+            forwarded_transaction_bytes: None,
+            node_reads_chain_value_pools: false,
+        }
+    }
+
     fn from_predicate(mut is_supported: impl FnMut(&str) -> bool) -> Self {
         let ordered = native_index_capabilities()
             .map(|spec| spec.string)
@@ -247,6 +289,7 @@ impl NativeWalletEndpointCapabilities {
         Self {
             ordered,
             forwarded_transaction_bytes: None,
+            node_reads_chain_value_pools: false,
         }
     }
 }

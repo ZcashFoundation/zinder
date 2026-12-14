@@ -1,5 +1,6 @@
 //! The canonical, chain event, coverage, `ChainIndex`, and spent-output
-//! conformance cases run against the `PostgreSQL` reader.
+//! conformance cases run against the `PostgreSQL` reader, beside the
+//! `ChainIndex` mempool reads only a `PostgreSQL` query serves from storage.
 //!
 //! Each harness keeps its store in its own schema of the database that
 //! `ZINDER_TEST_POSTGRES_DATABASE_URL` names, and drops the schema when it is
@@ -13,9 +14,10 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
+    time::Duration,
 };
 
-use eyre::eyre;
+use eyre::{ensure, eyre};
 use tempfile::TempDir;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use zinder_core::{
@@ -24,8 +26,8 @@ use zinder_core::{
 };
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalSnapshot, PostgresCanonicalWriter,
-    PostgresPoolConfig, PostgresReaderConfig, PostgresSpentOutputSource, PostgresSslMode,
-    PostgresWriterConfig,
+    PostgresMempoolReader, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
+    PostgresSpentOutputSource, PostgresSslMode, PostgresWriterConfig,
 };
 use zinder_query::PostgresCanonicalReader;
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
@@ -170,13 +172,41 @@ impl SpentOutputHarness for PostgresReaderHarness {
 impl PostgresReaderHarness {
     /// Admits a snapshot at the current fence.
     fn snapshot(&self) -> eyre::Result<PostgresCanonicalSnapshot> {
+        Ok(self.open_reader()?.1)
+    }
+
+    /// Admits a fresh reader and the snapshot it opened at the current fence.
+    fn open_reader(
+        &self,
+    ) -> eyre::Result<(
+        zinder_postgres::PostgresCanonicalReader,
+        PostgresCanonicalSnapshot,
+    )> {
         let config = PostgresReaderConfig::new(
             self.schema.reader_pool_config()?,
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
-        let (_, snapshot, _) = block_on(zinder_postgres::PostgresCanonicalReader::open(config))?;
-        Ok(snapshot)
+        let (reader, snapshot, _) =
+            block_on(zinder_postgres::PostgresCanonicalReader::open(config))?;
+        Ok((reader, snapshot))
+    }
+
+    /// Opens a reader of the store's mempool tables.
+    fn mempool_reader(&self) -> eyre::Result<PostgresMempoolReader> {
+        Ok(self.open_reader()?.0.mempool_reader())
+    }
+
+    /// Takes the mempool writer lease that publishes the store's mempool
+    /// tables.
+    fn mempool_writer(&self) -> eyre::Result<PostgresMempoolWriter> {
+        Ok(block_on(self.writer.open_mempool_writer())?)
+    }
+
+    /// Moves the mempool writer's last loss of tip certification, and the
+    /// visible tip's publication, `elapsed` into the past.
+    fn backdate_tip_certification_loss(&self, elapsed: Duration) -> eyre::Result<()> {
+        block_on(self.schema.backdate_tip_certification_loss(elapsed))
     }
 }
 
@@ -403,6 +433,34 @@ impl TestSchema {
         driver.abort();
         Ok(changed?)
     }
+
+    async fn backdate_tip_certification_loss(&self, elapsed: Duration) -> eyre::Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let schema = &self.name;
+        let updated = client
+            .execute(
+                &format!(
+                    "WITH lost AS ( \
+                         UPDATE {schema}.mempool_writer_state \
+                         SET certification_lost_at = clock_timestamp() - make_interval(secs => $1) \
+                         WHERE id = 1 RETURNING id) \
+                     UPDATE {schema}.store_metadata \
+                     SET visible_tip_published_at = clock_timestamp() - make_interval(secs => $1) \
+                     WHERE id = 1 AND EXISTS (SELECT 1 FROM lost)"
+                ),
+                &[&elapsed.as_secs_f64()],
+            )
+            .await;
+        drop(client);
+        driver.abort();
+        ensure!(
+            updated? == 1,
+            "the store must hold a mempool writer to backdate"
+        );
+        Ok(())
+    }
 }
 
 impl Drop for TestSchema {
@@ -423,6 +481,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     tokio::task::block_in_place(|| Handle::current().block_on(future))
 }
 
+mod chain_index_mempool;
 mod live_pages;
 mod served_runtime;
 mod stalled_open;

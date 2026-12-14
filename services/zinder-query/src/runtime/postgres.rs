@@ -1,16 +1,16 @@
 //! Serving `ChainIndex` from a `PostgreSQL` canonical store.
 //!
 //! A `PostgreSQL` deployment has no wallet projection and no ingest control,
-//! so the query serves canonical-only pairs: `ChainIndex` without transaction
-//! lookup or mempool reads, and no `WalletIndex` route.
+//! so the query serves canonical-only pairs and reads the live mempool from
+//! the writer's mempool tables: `ChainIndex`, and no `WalletIndex` route.
 
 use std::sync::Arc;
 
-use tokio::{net::TcpListener, time::Instant};
+use tokio::{net::TcpListener, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot,
+    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
     PostgresWriterFenceStatus,
 };
 use zinder_runtime::{
@@ -21,11 +21,12 @@ use zinder_runtime::{
 use super::{
     QueryConfig, QueryConfigError, SERVICE, build_node_broadcast, endpoint_metadata,
     listener::{QueryListener, serve_chain_listener},
-    node_poll_interval,
+    node_poll_interval, take_first_byte_sample,
 };
 use crate::{
-    NativeIndexGrpcAdapter, PostgresCanonicalFollowError, PostgresCanonicalReader,
-    PostgresCanonicalRefresh, QueryError, WalletQueryApi as _, WalletServingPairSlot,
+    ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
+    PostgresCanonicalFollowError, PostgresCanonicalReader, PostgresCanonicalRefresh,
+    PostgresLiveMempool, QueryError, WalletQueryApi as _, WalletServingPairSlot,
     WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
     open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
     spawn_postgres_canonical_refresh,
@@ -43,21 +44,33 @@ pub(super) async fn serve_postgres_chain_index(
     let Some((
         ops_handle,
         OpenedChainIndexPair {
-            pg_reader,
-            fence,
-            served,
             pair_slot,
-            pair_updater,
+            mempool,
+            refresh,
         },
     )) = open_behind_operations(&query_config, (&readiness, &serving_readiness), &runtime).await?
     else {
         return Ok(());
     };
 
-    let query = WalletServingQuery::chain_index_only(pair_slot)
+    let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
+    let (mempool, mempool_poller) = PostgresLiveMempool::spawn(mempool, runtime.stopping());
+    let query = WalletServingQuery::postgres_chain_index(pair_slot, mempool)
         .with_node_broadcast(node_broadcast)
+        .with_verified_cold_transactions(forwarded_reads.clone())
         .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
         .with_tree_state_replay_waiters_per_slot(query_config.tree_state_replay_waiters_per_slot);
+    // `/healthz` keeps the capabilities advertised here, so a store without
+    // transaction bodies takes its first archive sample of the byte node
+    // before advertising them. `ServerInfo` follows later samples.
+    if !take_first_byte_sample(
+        query.refresh_transaction_byte_evidence(),
+        &runtime.shutdown_requested(),
+    )
+    .await
+    {
+        return Ok(());
+    }
     let start_api_phase = StartupPhase::StartApi.start();
     if let Some(ops_handle) = &ops_handle {
         ops_handle
@@ -69,16 +82,8 @@ pub(super) async fn serve_postgres_chain_index(
         node_poll_interval(&query_config),
         cancel.clone(),
     );
-    let visible_height = served.chain_epoch().visible_tip_height.value();
-    let refresh_handle = spawn_postgres_canonical_refresh(
-        pg_reader,
-        serving_readiness.clone(),
-        PostgresCanonicalRefresh {
-            serving_slot: Some(pair_updater.clone()),
-            ..chain_refresh(&query_config, served, &fence, cancel.clone())
-        },
-        publish_to_slot(pair_updater),
-    );
+    let visible_height = refresh.served.chain_epoch().visible_tip_height.value();
+    let refresh_handle = refresh.spawn(&query_config, &serving_readiness, cancel.clone());
     let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata(&query_config))
         .with_traffic_readiness(readiness.clone())
         .with_shutdown(cancel)
@@ -90,16 +95,13 @@ pub(super) async fn serve_postgres_chain_index(
         &QueryListener::new(&query_config),
         &readiness,
     )?;
+    let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
+        .spawn_refusal_warnings(
+            ForwardedReadConfigSection::Query,
+            &runtime.serving_drained(),
+        );
 
-    tracing::info!(
-        target: "zinder::query",
-        event = "query_started",
-        storage_engine = "postgres",
-        network = encode_zinder_native_chain_name(query_config.network),
-        listen_addr = %query_config.listen_addr,
-        visible_height,
-        "native ChainIndex gRPC server started against PostgreSQL + segment store"
-    );
+    log_query_started(&query_config, visible_height);
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
     runtime
@@ -108,6 +110,8 @@ pub(super) async fn serve_postgres_chain_index(
             SupervisedTasks::new()
                 .with_fallible("postgres-canonical publisher", refresh_handle)
                 .with("node-readiness probe", node_readiness_handle)
+                .with("postgres mempool poller", mempool_poller)
+                .with("forwarded-read refusal warnings", forwarded_read_warnings)
                 .with_operations_endpoint(ops_handle),
             || serving_readiness.publish_shutting_down(),
         )
@@ -151,32 +155,60 @@ async fn operations_stopped(handle: Option<&mut OpsEndpointHandle>) -> Result<()
     }
 }
 
-/// How the reader follows the store. It serves no mempool, so the writer's
-/// lease alone decides its writer dependency.
-fn chain_refresh(
-    query_config: &QueryConfig,
-    served: PostgresCanonicalSnapshot,
-    fence: &PostgresWriterFenceStatus,
-    cancel: CancellationToken,
-) -> PostgresCanonicalRefresh {
-    PostgresCanonicalRefresh {
-        served,
-        last_active_lease_at: fence.lease_active.then(Instant::now),
-        catchup_interval: query_config.storage.secondary_catchup_interval,
-        staleness_ceiling: query_config.storage.serving_pair_staleness_ceiling,
-        requires_mempool_heartbeat: false,
-        cancel,
-        serving_slot: None,
-    }
+fn log_query_started(query_config: &QueryConfig, visible_height: u32) {
+    tracing::info!(
+        target: "zinder::query",
+        event = "query_started",
+        storage_engine = "postgres",
+        network = encode_zinder_native_chain_name(query_config.network),
+        listen_addr = %query_config.listen_addr,
+        visible_height,
+        "native ChainIndex gRPC server started against PostgreSQL + segment store"
+    );
 }
 
-/// The first served pair, with the reader and fence that refresh it.
+/// The first served pair, the writer's mempool tables, and the reader that
+/// refreshes the pair.
 struct OpenedChainIndexPair {
+    pair_slot: WalletServingPairSlot,
+    mempool: PostgresMempoolReader,
+    refresh: ChainIndexPairRefresh,
+}
+
+/// The reader and fence that publish each refreshed snapshot as the served
+/// pair.
+struct ChainIndexPairRefresh {
     pg_reader: PgCanonicalReader,
     fence: PostgresWriterFenceStatus,
     served: PostgresCanonicalSnapshot,
-    pair_slot: WalletServingPairSlot,
     pair_updater: WalletServingPairUpdater,
+}
+
+impl ChainIndexPairRefresh {
+    /// Follows the store. Mempool reads refuse on their own while the writer
+    /// has not certified the mempool, so the writer's lease alone decides
+    /// the reader's writer dependency.
+    fn spawn(
+        self,
+        query_config: &QueryConfig,
+        serving_readiness: &WalletServingReadiness,
+        cancel: CancellationToken,
+    ) -> JoinHandle<Result<(), PostgresCanonicalFollowError>> {
+        spawn_postgres_canonical_refresh(
+            self.pg_reader,
+            serving_readiness.clone(),
+            PostgresCanonicalRefresh {
+                served: self.served,
+                last_active_lease_at: self.fence.lease_active.then(Instant::now),
+                catchup_interval: query_config.storage.secondary_catchup_interval,
+                staleness_ceiling: query_config.storage.serving_pair_staleness_ceiling,
+                requires_mempool_heartbeat: false,
+                cancel,
+                serving_slot: Some(self.pair_updater.clone()),
+            },
+            publish_to_slot(self.pair_updater),
+        )
+    }
 }
 
 /// Opens the `PostgreSQL` reader and publishes its first pair and storage
@@ -227,11 +259,14 @@ async fn open_chain_index_pair(
     .await;
     open_storage_phase.complete();
     Ok(Some(OpenedChainIndexPair {
-        pg_reader,
-        fence,
-        served: snapshot,
         pair_slot,
-        pair_updater,
+        mempool: pg_reader.mempool_reader(),
+        refresh: ChainIndexPairRefresh {
+            pg_reader,
+            fence,
+            served: snapshot,
+            pair_updater,
+        },
     }))
 }
 

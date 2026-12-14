@@ -40,6 +40,13 @@ pub fn mempool_entry_encoded_len(entry: &MempoolEntry) -> usize {
     len
 }
 
+/// Returns the bytes `entry` takes in the repeated `entries` field of a
+/// `MempoolSnapshotResponse`, including its field key and length prefix.
+#[must_use]
+pub fn mempool_snapshot_entry_encoded_len(entry: &MempoolEntry) -> usize {
+    delimited(4, mempool_entry_encoded_len(entry))
+}
+
 fn chain_epoch_len(epoch: ChainEpoch) -> usize {
     let tip_len =
         |height: BlockHeight| uint(1, height.value().into()) + delimited(2, RPC_HASH_HEX_BYTES);

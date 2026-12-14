@@ -241,7 +241,7 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.latest_tree_state_checkpoint_v2` | `LatestTreeStateCheckpoint` | Always |
 | `chain.read.subtree_roots_in_range_v1` | `SubtreeRoots` | Always |
 | `chain.read.subtree_roots_ironwood_v1` | Ironwood protocol on `SubtreeRoots` | Always |
-| `chain.read.transaction_by_id_v3` | `Transaction` | Ingest control serves mempool transaction lookups |
+| `chain.read.transaction_by_id_v3` | `Transaction` | The live mempool serves transaction lookups |
 | `chain.read.transaction_status_v1` | `status_only` on `Transaction`, which answers a mined transaction without reading its body | As above |
 | `chain.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction`, for the life of the process | As above, and the admitted query retains every transaction body itself |
 | `chain.read.transaction_bytes_v2` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` currently passes verification against the served chain and reports archive storage, re-evaluated once per `[node.health].poll_interval` |
@@ -249,20 +249,23 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `chain.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |
 | `chain.events.chain_v1` | `ChainEvents` | Always |
-| `chain.snapshot.mempool_v4` | `MempoolSnapshot` | Ingest control serves mempool snapshots |
-| `chain.events.mempool_v3` | `MempoolEvents` | Ingest control serves mempool events |
-| `chain.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Ingest control serves chain value pools, which it does when its node lists `getblockchaininfo` ([Node source boundary](../architecture/node-source-boundary.md#capabilities)) |
+| `chain.snapshot.mempool_v4` | `MempoolSnapshot` | The live mempool serves snapshots |
+| `chain.events.mempool_v3` | `MempoolEvents` | The live mempool serves events |
+| `chain.read.chain_value_pools_at_tip_v1` | `ChainValuePoolsAtTip` | Ingest control serves chain value pools, which it does when its node lists `getblockchaininfo` ([Node source boundary](../architecture/node-source-boundary.md#capabilities)). On PostgreSQL storage, a `[node]` endpoint is configured |
 | `wallet.address.transparent_unspent_outputs_v2` | `TransparentAddressUnspentOutputs` | With `WalletIndex` |
 | `wallet.address.transparent_unspent_output_tx_index_v1` | `tx_index_in_block` on `TransparentAddressUnspentOutputs` and `TransparentAddressesUnspentOutputs` outputs | With `WalletIndex` |
 | `wallet.address.transparent_history_v2` | `TransparentAddressTxIdsInRange` | With `WalletIndex` |
 | `wallet.read.transparent_outpoint_spend_status_v2` | `TransparentOutpointSpendStatus` | With `WalletIndex` |
 | `wallet.events.transparent_address_chain_v1` | `TransparentAddressChainEvents` | With `WalletIndex` |
 
-`zinder-ingest` serves every mempool lookup, so the three mempool
-conditions hold in a RocksDB deployment. The query reads which methods ingest
-control serves once, when it admits ingest control at startup. A query over
-PostgreSQL storage admits no ingest control, so it advertises none of the
-ingest-control conditions.
+The live mempool is the writer's ingest control over RocksDB storage and
+the writer's mempool tables over PostgreSQL storage. `zinder-ingest` serves
+every mempool read through both, so the three live-mempool conditions hold in
+every deployment that runs `zinder-query`. The query reads which methods
+ingest control serves once, when it admits ingest control at startup. A query
+over PostgreSQL storage admits no ingest control, so it reads chain value pools
+from its own node instead. It advertises
+`chain.read.chain_value_pools_at_tip_v1` only when a `[node]` is configured.
 
 The four `wallet.address.*_v2` capabilities accept a post-quantum address
 as well as a script address, and their unspent outputs carry a post-quantum
@@ -372,17 +375,16 @@ See [Features](../features.md#deployment-profiles) for what each preset stores.
 | Preset | Advertised strings |
 | --- | --- |
 | `light-wallet` on `rocksdb` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
-| `light-wallet` on `postgres` | The `chain.*` strings the canonical store answers alone, and no `wallet.*` string. Its `zinder-query` serves `ChainIndex` without `WalletIndex`. |
+| `light-wallet` on `postgres` | The `chain.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table, and no `wallet.*` string. Its `zinder-query` serves `ChainIndex` without `WalletIndex`. |
 | `wallet` | The `chain.*` and `wallet.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table. |
 | `explorer` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
 
-A PostgreSQL deployment has no wallet projection and no ingest control, so
-its `ChainIndex` omits the strings that need them:
-`chain.read.transaction_by_id_v3`, `chain.read.transaction_status_v1`,
-`chain.read.transaction_bytes_v1`, `chain.read.transaction_bytes_v2`,
-`chain.snapshot.mempool_v4`, `chain.events.mempool_v3`, and
-`chain.read.chain_value_pools_at_tip_v1`. With a `[node]`, it advertises
-`chain.read.standard_fee_v1` and `chain.broadcast.transaction_v1`.
+A PostgreSQL deployment has no wallet projection, so it advertises no
+`wallet.*` string. It reads the live mempool from the writer's mempool tables,
+so it advertises the transaction and mempool strings as a RocksDB deployment
+does. It has no ingest control, so it reads chain value pools from its own
+node. With a `[node]`, it advertises `chain.read.chain_value_pools_at_tip_v1`,
+`chain.read.standard_fee_v1`, and `chain.broadcast.transaction_v1`.
 
 On `wallet` and `explorer`, a default store retains no raw blobs, and these
 presets then require a `[node]`. As a result:

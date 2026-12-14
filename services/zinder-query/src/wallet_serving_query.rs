@@ -13,8 +13,8 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers,
-    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip,
+    CompactBlockNullifiers, CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
     MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
     TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
@@ -39,15 +39,15 @@ use crate::{
     CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
     DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
-    NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError, ServedTipSnapshot,
-    ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus,
-    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
+    ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
+    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
     TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
     VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
     compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
-    node_broadcast::EndpointVerifications,
+    node_broadcast::{EndpointVerifications, NodeChainValuePools},
     serving_read,
     tree_state_replay_limit::{
         CachedTreeState, DEFAULT_TREE_STATE_REPLAY_WAIT, ReaderGeneration, ReadyState, ReplayKey,
@@ -562,11 +562,12 @@ impl WalletServingQuery<()> {
 
 impl WalletServingQuery<()> {
     /// Builds a storage-only `ChainIndex` query over a slot of
-    /// [canonical-only](WalletServingReadPair::canonical_only) pairs, for a
-    /// deployment that runs no wallet projection and no ingest control.
+    /// [canonical-only](WalletServingReadPair::canonical_only) pairs.
     ///
     /// It advertises no `WalletIndex` capability, and no transaction lookup
-    /// or mempool read, which need ingest control. Like
+    /// or mempool read, which need a live mempool;
+    /// [`WalletServingQuery::postgres_chain_index`] adds the one a
+    /// `PostgreSQL` writer publishes. Like
     /// [`WalletServingQuery::from_serving_pair_slot`], it advertises no
     /// transaction broadcast until
     /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
@@ -582,6 +583,68 @@ impl WalletServingQuery<()> {
             ),
             ..Self::from_serving_pair_slot(serving_pair_slot)
         }
+    }
+}
+
+impl WalletServingQuery<(), PostgresLiveMempool> {
+    /// Builds the `ChainIndex` query of a deployment on `PostgreSQL` storage
+    /// over a slot of [canonical-only](WalletServingReadPair::canonical_only)
+    /// pairs.
+    ///
+    /// It reads the live mempool from the writer's mempool tables through
+    /// `mempool`, so it serves transaction lookup and mempool reads without
+    /// ingest control, and advertises no `WalletIndex` capability. It
+    /// advertises no transaction broadcast until
+    /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
+    #[must_use]
+    pub fn postgres_chain_index(
+        serving_pair_slot: WalletServingPairSlot,
+        mempool: PostgresLiveMempool,
+    ) -> Self {
+        let raw_blob_retention = serving_pair_slot
+            .capture_ephemeral()
+            .canonical()
+            .raw_blob_retention();
+        let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
+        Self {
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention),
+            serving_pair_slot: storage_only.serving_pair_slot,
+            broadcaster: (),
+            native_ingest: mempool,
+            tree_state_replays: storage_only.tree_state_replays,
+            compact_block_stream_sub_read_bytes: storage_only.compact_block_stream_sub_read_bytes,
+            broadcast_bytes: storage_only.broadcast_bytes,
+            node_verifications: None,
+            cold_transactions: None,
+        }
+    }
+}
+
+impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {
+    pub(crate) const fn postgres_live_mempool(&self) -> &PostgresLiveMempool {
+        &self.native_ingest
+    }
+
+    /// Reads the chain value pools from the query's node, bound to the epoch
+    /// the query served when the read started.
+    pub(crate) async fn node_chain_value_pools_at_tip(
+        &self,
+    ) -> Result<ChainValuePoolsAtTip, QueryError>
+    where
+        Broadcaster: NodeChainValuePools,
+    {
+        serving_read::record("chain_value_pools_at_tip", None, async {
+            let chain_epoch = self.capture_pair().chain_epoch();
+            self.track_broadcast_height();
+            let value_pools = self
+                .broadcaster
+                .chain_value_pools_at_tip()
+                .await
+                .map_err(QueryError::Node)?;
+            Ok(ChainValuePoolsAtTip::from_source(chain_epoch, value_pools))
+        })
+        .await
     }
 }
 
@@ -974,6 +1037,28 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
     /// Captures the current pair for a read that exposes no chain epoch.
     fn capture_pair(&self) -> Arc<WalletServingReadPair> {
         self.serving_pair_slot.capture_ephemeral()
+    }
+
+    /// Reads the retained chain epoch `chain_epoch_id`, answering from the
+    /// current pair without a read when it serves that epoch.
+    pub(crate) async fn retained_chain_epoch(
+        &self,
+        chain_epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, QueryError>
+    where
+        Self: Sync,
+    {
+        let pair = self.capture_pair();
+        if pair.chain_epoch().id == chain_epoch_id {
+            return Ok(Some(pair.chain_epoch()));
+        }
+        serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, move |pair| async move {
+            pair.canonical()
+                .chain_epoch_at(chain_epoch_id)
+                .await
+                .map_err(QueryError::canonical_read)
+        })
+        .await
     }
 
     /// Records the served height a broadcast node must reach, holding the

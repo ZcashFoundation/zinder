@@ -673,6 +673,24 @@ fn mempool_entry_size_matches_prost_for_opaque_and_empty_entries() -> eyre::Resu
 }
 
 #[test]
+fn snapshot_entry_size_matches_the_encoded_response_field() -> eyre::Result<()> {
+    use zinder_proto::wire::{mempool_entry_message, mempool_snapshot_entry_encoded_len};
+
+    let entry = post_quantum_mempool_entry()?;
+    let empty = chain::MempoolSnapshotResponse::default().encoded_len();
+    let with_entry = chain::MempoolSnapshotResponse {
+        entries: vec![mempool_entry_message(&entry)],
+        ..chain::MempoolSnapshotResponse::default()
+    }
+    .encoded_len();
+    assert_eq!(
+        mempool_snapshot_entry_encoded_len(&entry),
+        with_entry - empty
+    );
+    Ok(())
+}
+
+#[test]
 fn mempool_entry_size_matches_prost_for_every_decoded_field() -> eyre::Result<()> {
     use zinder_core::{
         ArtifactSchemaVersion, ChainEpochId, ChainTipMetadata, MAX_RAW_TRANSACTION_BYTES,

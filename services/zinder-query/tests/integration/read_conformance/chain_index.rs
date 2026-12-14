@@ -5,6 +5,8 @@
 //! canonical reader and no `WalletIndex`. These cases serve that listener
 //! over each engine's reader and require the same wire answers from every
 //! engine, including how a request pinned to a replaced epoch is answered.
+//! The listener here has no live mempool; `postgres::chain_index_mempool`
+//! serves a `PostgreSQL` listener's mempool reads from the writer's tables.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -77,7 +79,7 @@ pub(crate) async fn server_info_reports_the_served_reorg_window<H: ReaderHarness
     endpoint.shut_down().await
 }
 
-pub(crate) async fn a_chain_index_listener_advertises_no_wallet_or_ingest_reads<
+pub(crate) async fn a_canonical_only_listener_advertises_no_wallet_or_mempool_reads<
     H: ReaderHarness,
 >() -> eyre::Result<()> {
     let (_harness, _chain, mut endpoint) = published::<H>().await?;
@@ -110,7 +112,7 @@ pub(crate) async fn a_chain_index_listener_advertises_no_wallet_or_ingest_reads<
             "a ChainIndex listener must advertise {served}, got {advertised:?}"
         );
     }
-    for ingest_read in [
+    for mempool_read in [
         capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
         capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4,
         capabilities::CHAIN_EVENTS_MEMPOOL_V3,
@@ -118,8 +120,8 @@ pub(crate) async fn a_chain_index_listener_advertises_no_wallet_or_ingest_reads<
         ensure!(
             !advertised
                 .iter()
-                .any(|capability| capability == ingest_read),
-            "a listener without ingest control advertised {ingest_read}"
+                .any(|capability| capability == mempool_read),
+            "a listener without a live mempool advertised {mempool_read}"
         );
     }
 
@@ -132,7 +134,7 @@ pub(crate) async fn a_chain_index_listener_advertises_no_wallet_or_ingest_reads<
         })
         .await
         .err()
-        .ok_or_else(|| eyre!("a listener without ingest control answered MempoolSnapshot"))?;
+        .ok_or_else(|| eyre!("a listener without a live mempool answered MempoolSnapshot"))?;
     assert_eq!(mempool.code(), Code::FailedPrecondition, "{mempool:?}");
     let wallet = endpoint
         .clients

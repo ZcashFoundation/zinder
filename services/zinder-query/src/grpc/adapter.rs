@@ -9,7 +9,6 @@ use tonic::{Code, Request, Response, Status, codec::CompressionEncoding, service
 use tonic_types::ErrorDetails;
 use zinder_core::wire::{
     decode_rpc_block_hash_hex, decode_rpc_transaction_id_hex, decode_zinder_native_chain_name,
-    encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, ChainCoverage, ChainEpoch, ChainEpochId,
@@ -20,7 +19,6 @@ use zinder_proto::{
     capabilities, status_for_reason, status_with_reason,
     v1::{
         chain::{self, chain_index_server},
-        ingest::{MempoolTransactionRequest, ingest_control_client::IngestControlClient},
         ops::ErrorReason,
         wallet::{self, wallet_index_server},
     },
@@ -32,8 +30,8 @@ use zinder_proto::{
     },
 };
 use zinder_runtime::{
-    AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression,
-    WalletRpcMetricsLayer, end_chain_tip_stream_on_upgrade_hold,
+    Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer,
+    end_chain_tip_stream_on_upgrade_hold,
 };
 
 use crate::record_proxy_outcome;
@@ -42,15 +40,9 @@ use zinder_store::{
     chain_event_stream_family_from_request, event_stream_start_from_request,
 };
 
-type AuthenticatedIngestControlClient = IngestControlClient<AuthenticatedChannel>;
-
 use crate::{
     QueryError, TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    WalletQueryApi, WalletServingQuery,
-    ingest_control::{
-        WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, typed_ingest_control_status,
-        wallet_ingest_control_request,
-    },
+    WalletQueryApi,
 };
 
 use super::chain_events::{chain_event_stream, decode_address_filter};
@@ -72,6 +64,7 @@ use super::encode::{
 use super::request_limits::MAX_COMPACT_RANGE_POOLS;
 use super::shutdown_stream::end_on_shutdown;
 use super::status_from_query_error;
+use super::writer_reads::WriterReads;
 
 type WalletGrpcStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
 type ChainEventsStream = WalletGrpcStream<chain::ChainEventEnvelope>;
@@ -86,24 +79,8 @@ const TRANSACTION_NOT_FOUND_IN_CHAIN: &str =
 const TRANSACTION_NOT_FOUND_IN_CHAIN_OR_MEMPOOL: &str =
     "transaction is not in the canonical chain or the live mempool";
 
-/// Looks `transaction_id` up in the writer's live mempool.
-async fn mempool_transaction(
-    mut client: AuthenticatedIngestControlClient,
-    transaction_id: TransactionId,
-) -> Result<chain::TransactionStatusResponse, Status> {
-    let started_at = Instant::now();
-    let proxy_outcome = client
-        .mempool_transaction(wallet_ingest_control_request(MempoolTransactionRequest {
-            transaction_id: encode_rpc_transaction_id_hex(transaction_id),
-        }))
-        .await
-        .map_err(typed_ingest_control_status);
-    record_proxy_outcome("mempool_transaction", started_at, &proxy_outcome);
-    proxy_outcome.map(Response::into_inner)
-}
-
 /// Completes an unpinned transaction lookup whose canonical read missed at
-/// `chain_epoch` by consulting the writer's live mempool.
+/// `chain_epoch` with the live mempool's `mempool_answer`.
 ///
 /// The answer is an absence only when the mempool view proves the miss at the
 /// same epoch. A mempool view at a different epoch may have dropped the
@@ -111,12 +88,11 @@ async fn mempool_transaction(
 /// fails with `CHAIN_EPOCH_MISSING` for the writer's epoch and the caller
 /// retries. A writer that answers a miss without the typed absence keeps the
 /// legacy ambiguous `ARTIFACT_UNAVAILABLE` shape, never an absence.
-async fn mempool_transaction_after_canonical_miss(
-    client: AuthenticatedIngestControlClient,
-    transaction_id: TransactionId,
+fn mempool_transaction_after_canonical_miss(
+    mempool_answer: Result<chain::TransactionStatusResponse, Status>,
     chain_epoch: ChainEpoch,
 ) -> Result<chain::TransactionStatusResponse, Status> {
-    let status = match mempool_transaction(client, transaction_id).await {
+    let status = match mempool_answer {
         Ok(response) => return Ok(response),
         Err(status) => status,
     };
@@ -152,19 +128,19 @@ async fn mempool_transaction_after_canonical_miss(
 }
 
 /// Completes an unpinned transaction lookup whose canonical read missed on a
-/// store whose history starts after a checkpoint.
+/// store whose history starts after a checkpoint, with the live mempool's
+/// `mempool_answer`.
 ///
 /// A pending transaction needs no proof of absence, so a mempool hit answers
 /// the lookup as it would on a store with complete history. A mempool miss
 /// leaves `history_floor` standing, because the transaction may be mined below
 /// the floor. Any other mempool failure keeps its own status, so a caller that
 /// retries a transient one can still learn that the transaction is pending.
-async fn mempool_transaction_below_history_floor(
-    client: AuthenticatedIngestControlClient,
-    transaction_id: TransactionId,
+fn mempool_transaction_below_history_floor(
+    mempool_answer: Result<chain::TransactionStatusResponse, Status>,
     history_floor: Status,
 ) -> Result<chain::TransactionStatusResponse, Status> {
-    match mempool_transaction(client, transaction_id).await {
+    match mempool_answer {
         Err(status) if status.code() == Code::NotFound => Err(history_floor),
         outcome => outcome,
     }
@@ -411,30 +387,10 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     }
 }
 
-/// The writer's ingest-control client a composed query proxies live mempool
-/// and chain value-pool reads through, when the composition includes one.
-trait IngestControlClientAccess {
-    fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient>;
-}
-
-impl<Broadcaster> IngestControlClientAccess
-    for WalletServingQuery<Broadcaster, crate::AdmittedIngestControl>
-{
-    fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient> {
-        Some(self.admitted_native_ingest().client())
-    }
-}
-
-impl<Broadcaster> IngestControlClientAccess for WalletServingQuery<Broadcaster, ()> {
-    fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient> {
-        None
-    }
-}
-
 #[tonic::async_trait]
 impl<QueryApi> chain_index_server::ChainIndex for NativeIndexGrpcAdapter<QueryApi>
 where
-    QueryApi: Clone + WalletQueryApi + IngestControlClientAccess + Send + Sync + 'static,
+    QueryApi: Clone + WalletQueryApi + WriterReads + Send + Sync + 'static,
 {
     type CompactNullifiersInRangeStream = WalletGrpcStream<chain::CompactNullifiersInRangeChunk>;
     type CompactBlocksInRangeStream = CompactBlocksInRangeStream;
@@ -642,13 +598,10 @@ where
                 if at_epoch_id.is_none() =>
             {
                 self.admit_chain_tip_answer("Transaction")?;
-                let client = self.ingest_control_client()?;
                 return mempool_transaction_below_history_floor(
-                    client,
-                    transaction_id,
+                    self.mempool_transaction(transaction_id).await,
                     query_status(error),
                 )
-                .await
                 .map(|mut response| {
                     self.state_coverage(response.chain_view.as_mut());
                     Response::new(response)
@@ -666,13 +619,14 @@ where
         // A transaction the store does not hold may be in the mempool or in
         // a block above the held one, so no answer is current.
         self.admit_chain_tip_answer("Transaction")?;
-        let client = self.ingest_control_client()?;
-        mempool_transaction_after_canonical_miss(client, transaction_id, chain_epoch)
-            .await
-            .map(|mut response| {
-                self.state_coverage(response.chain_view.as_mut());
-                Response::new(response)
-            })
+        mempool_transaction_after_canonical_miss(
+            self.mempool_transaction(transaction_id).await,
+            chain_epoch,
+        )
+        .map(|mut response| {
+            self.state_coverage(response.chain_view.as_mut());
+            Response::new(response)
+        })
     }
 
     #[allow(
@@ -878,16 +832,14 @@ where
     ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4)?;
         let started_at = Instant::now();
-        let outcome = async {
-            let mut client = self.ingest_control_client()?;
-            let mut response = client
-                .mempool_snapshot(wallet_ingest_control_request(request.into_inner()))
-                .await
-                .map_err(typed_ingest_control_status)?;
-            self.state_coverage(response.get_mut().chain_view.as_mut());
-            Ok(response)
-        }
-        .await;
+        let outcome = self
+            .query_api
+            .mempool_snapshot(request.into_inner())
+            .await
+            .map(|mut response| {
+                self.state_coverage(response.chain_view.as_mut());
+                Response::new(response)
+            });
         record_proxy_outcome("mempool_snapshot", started_at, &outcome);
         outcome
     }
@@ -899,27 +851,9 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_EVENTS_MEMPOOL_V3)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
-            let mut client = self.ingest_control_client()?;
-            // A gRPC deadline applies to the entire server stream. Bound only
-            // response establishment here so a healthy long-lived event
-            // stream is not cancelled after the unary request timeout.
-            let response = tokio::time::timeout(
-                WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
-                client.mempool_events(crate::wallet_mempool_events_request(request.into_inner())),
-            )
-            .await
-            .map_err(|_| {
-                status_for_reason(
-                    ErrorReason::UpstreamUnreachable,
-                    "ingest-control mempool event stream establishment timed out",
-                )
-            })?
-            .map_err(typed_ingest_control_status)?;
-            let events = response
-                .into_inner()
-                .map(|event| event.map_err(typed_ingest_control_status));
+            let events = self.query_api.mempool_events(request.into_inner()).await?;
             Ok(self.server_stream(end_chain_tip_stream_on_upgrade_hold(
-                Box::pin(events),
+                events,
                 self.traffic_readiness.as_ref(),
                 WalletRpcMetricsLayer::NativeIndex,
                 "MempoolEvents",
@@ -936,16 +870,14 @@ where
     ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
         let started_at = Instant::now();
-        let outcome = async {
-            let mut client = self.ingest_control_client()?;
-            let mut response = client
-                .chain_value_pools_at_tip(wallet_ingest_control_request(request.into_inner()))
-                .await
-                .map_err(typed_ingest_control_status)?;
-            self.state_coverage(response.get_mut().chain_view.as_mut());
-            Ok(response)
-        }
-        .await;
+        let outcome = self
+            .query_api
+            .chain_value_pools_at_tip(request.into_inner())
+            .await
+            .map(|mut response| {
+                self.state_coverage(response.chain_view.as_mut());
+                Response::new(response)
+            });
         record_proxy_outcome("chain_value_pools_at_tip", started_at, &outcome);
         outcome
     }
@@ -1003,7 +935,7 @@ where
 #[tonic::async_trait]
 impl<QueryApi> wallet_index_server::WalletIndex for NativeIndexGrpcAdapter<QueryApi>
 where
-    QueryApi: Clone + WalletQueryApi + IngestControlClientAccess + Send + Sync + 'static,
+    QueryApi: Clone + WalletQueryApi + WriterReads + Send + Sync + 'static,
 {
     type TransparentAddressChainEventsStream = ChainEventsStream;
     type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
@@ -1327,14 +1259,22 @@ impl<QueryApi> NativeIndexGrpcAdapter<QueryApi> {
             })
     }
 
-    /// Returns the client owned by the already-composed query.
-    fn ingest_control_client(&self) -> Result<AuthenticatedIngestControlClient, Status>
+    /// Looks `transaction_id` up in the composed query's live mempool.
+    async fn mempool_transaction(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<chain::TransactionStatusResponse, Status>
     where
-        QueryApi: IngestControlClientAccess,
+        QueryApi: WriterReads + Sync,
     {
-        self.query_api.ingest_control_client().ok_or_else(|| {
-            Status::unavailable("query composition does not include admitted ingest control")
-        })
+        let started_at = Instant::now();
+        let outcome = self
+            .query_api
+            .mempool_transaction(transaction_id)
+            .await
+            .map(Response::new);
+        record_proxy_outcome("mempool_transaction", started_at, &outcome);
+        outcome.map(Response::into_inner)
     }
 }
 

@@ -17,6 +17,7 @@ use zinder_store::{
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
+use zinder_proto::wire::mempool_snapshot_entry_encoded_len;
 use zinder_store::ArtifactFamily;
 
 /// One mempool write batch against `mempool_writer_state`, `mempool_tx`, and `mempool_event`.
@@ -250,7 +251,9 @@ impl PostgresMempoolWriter {
                          SET snapshot_epoch = $1, latest_sequence = $2, \
                              heartbeat_expires_at = clock_timestamp() + make_interval(secs => $3), \
                              updated_at = clock_timestamp(), \
-                             certified_tip_height = $5, certified_tip_hash = $6 \
+                             certified_tip_height = $5, certified_tip_hash = $6, \
+                             snapshot_certified_at = clock_timestamp(), \
+                             snapshot_certified_term = writer_term \
                          WHERE id = 1 AND writer_term = $4 AND writer_identity = $7 \
                            AND heartbeat_expires_at >= clock_timestamp()"
                     );
@@ -541,9 +544,19 @@ impl MempoolEventEncoder {
 struct MempoolRowChanges {
     latest_sequence: u64,
     removals: Vec<[u8; 32]>,
-    additions: Vec<([u8; 32], i64, Vec<u8>)>,
+    additions: Vec<MempoolRowAddition>,
     envelopes: Vec<(i64, Vec<u8>)>,
     opaque_live: BTreeMap<TransactionId, MempoolObservation>,
+}
+
+/// One inserted `mempool_tx` row.
+struct MempoolRowAddition {
+    transaction_id: [u8; 32],
+    added_sequence: i64,
+    entry_bytes: Vec<u8>,
+    /// Bytes the entry takes in a `MempoolSnapshotResponse`, which bound a
+    /// snapshot page before its entries are read.
+    snapshot_wire_bytes: i64,
 }
 
 impl MempoolRowChanges {
@@ -594,7 +607,7 @@ impl MempoolRowChanges {
         // The opaque row may be one this write inserts, and `mempool_tx` holds one row per
         // transaction.
         self.additions
-            .retain(|(added_transaction_id, _, _)| *added_transaction_id != transaction_id);
+            .retain(|addition| addition.transaction_id != transaction_id);
         self.removals.push(transaction_id);
         self.add(
             encoder,
@@ -618,11 +631,13 @@ impl MempoolRowChanges {
                 entry: entry.clone(),
             },
         )?;
-        self.additions.push((
-            transaction_id.as_bytes(),
-            sequence,
-            encode_mempool_entry(entry),
-        ));
+        self.additions.push(MempoolRowAddition {
+            transaction_id: transaction_id.as_bytes(),
+            added_sequence: sequence,
+            entry_bytes: encode_mempool_entry(entry),
+            snapshot_wire_bytes: i64::try_from(mempool_snapshot_entry_encoded_len(entry))
+                .unwrap_or(i64::MAX),
+        });
         if entry.is_opaque() {
             self.opaque_live.insert(transaction_id, entry.observation());
         } else {
@@ -973,20 +988,24 @@ async fn apply_mempool_rows_txn(
         let mut txids: Vec<&[u8]> = Vec::with_capacity(changes.additions.len());
         let mut seqs = Vec::with_capacity(changes.additions.len());
         let mut blobs: Vec<&[u8]> = Vec::with_capacity(changes.additions.len());
-        for (txid, seq, blob) in &changes.additions {
-            txids.push(txid.as_slice());
-            seqs.push(*seq);
-            blobs.push(blob.as_slice());
+        let mut wire_sizes = Vec::with_capacity(changes.additions.len());
+        for addition in &changes.additions {
+            txids.push(addition.transaction_id.as_slice());
+            seqs.push(addition.added_sequence);
+            blobs.push(addition.entry_bytes.as_slice());
+            wire_sizes.push(addition.snapshot_wire_bytes);
         }
         txn.execute_typed(
             &format!(
-                "INSERT INTO {schema}.mempool_tx (transaction_id, added_sequence, entry_bytes) \
-                 SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[])"
+                "INSERT INTO {schema}.mempool_tx \
+                     (transaction_id, added_sequence, entry_bytes, snapshot_wire_bytes) \
+                 SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[], $4::int8[])"
             ),
             &[
                 (&txids, Type::BYTEA_ARRAY),
                 (&seqs, Type::INT8_ARRAY),
                 (&blobs, Type::BYTEA_ARRAY),
+                (&wire_sizes, Type::INT8_ARRAY),
             ],
         )
         .await

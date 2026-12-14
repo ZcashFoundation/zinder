@@ -47,6 +47,7 @@ mod observed_canonical_reader;
 mod ordered_transactions;
 pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
 mod postgres_canonical_follow;
+mod postgres_mempool_feed;
 mod postgres_serving_readers;
 mod rocksdb_serving_readers;
 pub mod runtime;
@@ -77,7 +78,7 @@ pub use forwarded_read::{
 };
 pub use grpc::{
     CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, NativeIndexGrpcAdapter,
-    NativeIndexServers, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
+    NativeIndexServers, PostgresLiveMempool, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
     address_lookup_to_lock_hash, compact_blocks_in_range_header, compact_blocks_in_range_item,
     parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
@@ -96,6 +97,9 @@ pub use postgres_canonical_follow::{
     OpenedPostgresCanonical, PostgresCanonicalFollowError, PostgresCanonicalRefresh,
     open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
     spawn_postgres_canonical_refresh,
+};
+pub use postgres_mempool_feed::{
+    PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
 };
 pub use postgres_serving_readers::{
     PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
@@ -1616,6 +1620,11 @@ impl QueryError {
         };
         source
             .downcast_ref::<zinder_postgres::PostgresStoreError>()
+            .or_else(|| {
+                source
+                    .downcast_ref::<Arc<zinder_postgres::PostgresStoreError>>()
+                    .map(Arc::as_ref)
+            })
             .filter(|error| {
                 matches!(
                     error,
