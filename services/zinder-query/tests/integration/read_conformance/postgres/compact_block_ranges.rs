@@ -32,7 +32,7 @@ const BOTH_ORDERS: [HeightOrder; 2] = [HeightOrder::Ascending, HeightOrder::Desc
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_missing_live_tail_block_fails_every_range_that_reaches_it() -> eyre::Result<()> {
-    let mut harness = damaged_store(1, &[3]).await?;
+    let mut harness = damaged_store(1).await?;
     // The missing height is first, in the middle, last, and alone.
     for (start, end) in [(3, 4), (2, 4), (2, 3), (3, 3)] {
         for order in BOTH_ORDERS {
@@ -50,9 +50,8 @@ async fn a_missing_live_tail_block_fails_every_range_that_reaches_it() -> eyre::
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_missing_block_above_a_settled_segment_fails_the_range() -> eyre::Result<()> {
-    // Removing the live copy of height 2 makes the read take it from the
-    // settled segment, so height 3 sits on the tier boundary.
-    let mut harness = damaged_store(2, &[2, 3]).await?;
+    // Baseline construction prunes height 2 from the live tail when it seals it.
+    let mut harness = damaged_store(2).await?;
     for order in BOTH_ORDERS {
         assert_reads_refuse_height(&mut harness, (2, 4), order, 3).await?;
     }
@@ -66,8 +65,8 @@ async fn a_missing_block_above_a_settled_segment_fails_the_range() -> eyre::Resu
 
 /// Publishes the five-block conformance chain settled through
 /// `settled_tip`, checks that a healthy read serves heights 2 through 4, and
-/// then deletes the live-tail rows at `missing` outside the writer.
-async fn damaged_store(settled_tip: u32, missing: &[u32]) -> eyre::Result<PostgresReaderHarness> {
+/// then deletes live height 3 outside the writer.
+async fn damaged_store(settled_tip: u32) -> eyre::Result<PostgresReaderHarness> {
     let chain = chain(RawBlobRetention::None);
     let activations = sample_regtest_upgrade_activations();
     let baseline = CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(settled_tip));
@@ -86,15 +85,8 @@ async fn damaged_store(settled_tip: u32, missing: &[u32]) -> eyre::Result<Postgr
         );
     }
     drop(reader);
-    let heights = missing
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let deleted = harness.execute(&format!(
-        "DELETE FROM {{schema}}.live_tail_block WHERE height IN ({heights})"
-    ))?;
-    assert_eq!(usize::try_from(deleted)?, missing.len());
+    let deleted = harness.execute("DELETE FROM {schema}.live_tail_block WHERE height = 3")?;
+    assert_eq!(deleted, 1);
     Ok(harness)
 }
 
