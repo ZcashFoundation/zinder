@@ -31,7 +31,7 @@ use zinder_store::{
     TreeStateReplay, TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
-use crate::connection::{PostgresClientPool, PostgresPoolConfig};
+use crate::connection::{PostgresClientPool, PostgresPoolConfig, check_read_cancellation};
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
     decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention,
@@ -1280,7 +1280,7 @@ impl PostgresCanonicalSnapshot {
         &self,
         height: BlockHeight,
     ) -> Result<Option<ServedTreeState>, PostgresStoreError> {
-        self.read_checkpoint_seed(height)
+        self.read_checkpoint_seed(height, None)
             .await?
             .as_ref()
             .map(TreeStateSeed::serve)
@@ -1319,16 +1319,21 @@ impl PostgresCanonicalSnapshot {
     }
 
     /// Looks up exact stored checkpoint or prepares a bounded replay seed from the nearest checkpoint below `height`.
+    ///
+    /// Checks `cancel` before reading the checkpoint and again before
+    /// validating it.
     pub async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<TreeStateLookup>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
+        check_read_cancellation(cancel)?;
         let pred_h = self.history_predecessor.block_id.height.value();
         if height.value() < pred_h || height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
-        let Some(seed) = self.read_replay_seed(height).await? else {
+        let Some(seed) = self.read_replay_seed(height, cancel).await? else {
             return Ok(None);
         };
         if seed.height() == height {
@@ -1344,24 +1349,23 @@ impl PostgresCanonicalSnapshot {
     /// Reconstructs the replay height from the checkpoint and commitments in this snapshot.
     ///
     /// The replay may have come from another reader, so this method selects a seed
-    /// from this snapshot before reconstructing.
+    /// from this snapshot before reconstructing. The hashing worker checks
+    /// `cancel` between replayed blocks.
     pub async fn replay_tree_state(
         &self,
         replay: &TreeStateReplay,
-        cancel: Option<&AtomicBool>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
-        match self.prepare_tree_state(replay.height(), cancel).await? {
+        match self
+            .prepare_tree_state(replay.height(), cancel.as_deref())
+            .await?
+        {
             Some(PreparedTreeState::Stored(state)) => {
                 Ok(Some(TreeStateReplayOutcome::Stored(state)))
             }
             Some(PreparedTreeState::Replay(prepared)) => {
-                check_replay_cancellation(cancel)?;
-                tokio::task::spawn_blocking(move || prepared.reconstruct(None).map(Some))
-                    .await
-                    .map_err(|err| PostgresStoreError::SegmentCodec {
-                        reason: format!("tree state replay worker failed: {err}"),
-                    })?
+                prepared.reconstruct_on_worker(cancel).await.map(Some)
             }
             None => Ok(None),
         }
@@ -1379,11 +1383,11 @@ impl PostgresCanonicalSnapshot {
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<PreparedTreeState>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
-        check_replay_cancellation(cancel)?;
+        check_read_cancellation(cancel)?;
         if height > self.chain_epoch.visible_tip_height {
             return Ok(None);
         }
-        let Some(seed) = self.read_replay_seed(height).await? else {
+        let Some(seed) = self.read_replay_seed(height, cancel).await? else {
             return Ok(None);
         };
         if seed.height() == height {
@@ -1436,7 +1440,7 @@ impl PostgresCanonicalSnapshot {
         }
         let mut blocks = Vec::new();
         for desc in &descriptors {
-            check_replay_cancellation(cancel)?;
+            check_read_cancellation(cancel)?;
             let start = span.start.max(desc.start_height);
             let end = span.end.min(settled_read_end).min(desc.end_height);
             blocks.extend(
@@ -1452,7 +1456,7 @@ impl PostgresCanonicalSnapshot {
                 .await?,
             );
         }
-        check_replay_cancellation(cancel)?;
+        check_read_cancellation(cancel)?;
         if !live_rows.is_empty() {
             blocks = tokio::task::spawn_blocking(move || {
                 for (_, _, proto, _) in live_rows {
@@ -2104,6 +2108,17 @@ impl PostgresCanonicalSnapshot {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, PostgresStoreError> {
+        self.read_pinned_with_cancel(operation, statement, params, None)
+            .await
+    }
+
+    async fn read_pinned_with_cancel(
+        &self,
+        operation: &'static str,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<Row>, PostgresStoreError> {
         let schema = self.schema();
         let tip = self.pinned_tip();
         let height = i64::from(tip.height.value());
@@ -2129,7 +2144,7 @@ impl PostgresCanonicalSnapshot {
         let rows = self
             .shared
             .pool
-            .read_typed(operation, &sql, &all_params)
+            .read_typed_with_cancel(operation, &sql, &all_params, cancel)
             .await?;
         verify_observed_pin(rows.first(), &self.snapshot_pin())?;
         Ok(rows)
@@ -2332,8 +2347,9 @@ impl PostgresCanonicalSnapshot {
     async fn read_replay_seed(
         &self,
         height: BlockHeight,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<TreeStateSeed>, PostgresStoreError> {
-        let seed = self.read_checkpoint_seed(height).await?;
+        let seed = self.read_checkpoint_seed(height, cancel).await?;
         let cadence_height = height.value() - height.value() % TREE_STATE_CHECKPOINT_STRIDE;
         let required = cadence_height.max(self.history_predecessor.block_id.height.value());
         if seed
@@ -2350,6 +2366,7 @@ impl PostgresCanonicalSnapshot {
     async fn read_checkpoint_seed(
         &self,
         height: BlockHeight,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<TreeStateSeed>, PostgresStoreError> {
         self.shared.pool.check_admission()?;
         let predecessor = self.history_predecessor.as_ref();
@@ -2365,12 +2382,14 @@ impl PostgresCanonicalSnapshot {
             self.schema()
         );
         let rows = self
-            .read_pinned(
+            .read_pinned_with_cancel(
                 "reading tree_state_checkpoint at or before",
                 &sql,
                 &[(&h_i64, Type::INT8)],
+                cancel,
             )
             .await?;
+        check_read_cancellation(cancel)?;
         if let Some(row) = rows.into_iter().next()
             && let Some(raw_height) = row.get::<_, Option<i64>>(0)
         {
@@ -4302,6 +4321,18 @@ pub struct PreparedTreeStateReplay {
 }
 
 impl PreparedTreeStateReplay {
+    async fn reconstruct_on_worker(
+        self: Box<Self>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<TreeStateReplayOutcome, PostgresStoreError> {
+        check_read_cancellation(cancel.as_deref())?;
+        tokio::task::spawn_blocking(move || self.reconstruct(cancel.as_deref()))
+            .await
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("tree state replay worker failed: {err}"),
+            })?
+    }
+
     /// Hashes the commitments on the calling thread without reading storage.
     ///
     /// # Errors
@@ -4311,7 +4342,7 @@ impl PreparedTreeStateReplay {
         self,
         cancel: Option<&AtomicBool>,
     ) -> Result<TreeStateReplayOutcome, PostgresStoreError> {
-        check_replay_cancellation(cancel)?;
+        check_read_cancellation(cancel)?;
         let replay = TreeStateReplay::new(self.seed.into_checkpoint()?, self.header.height)
             .ok_or_else(|| {
                 PostgresStoreError::tree_state_unavailable("invalid replay seed height")
@@ -4330,13 +4361,6 @@ impl PreparedTreeStateReplay {
     }
 }
 
-fn check_replay_cancellation(cancel: Option<&AtomicBool>) -> Result<(), PostgresStoreError> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(PostgresStoreError::Cancelled);
-    }
-    Ok(())
-}
-
 fn replay_compact_blocks_sync(
     seed: &CommitmentTreeCheckpoint,
     blocks: &[ReplayBlockCommitments],
@@ -4352,7 +4376,7 @@ fn replay_compact_blocks_sync(
     .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))?;
     let mut expected_prev = seed.block_id.hash;
     for cb in blocks {
-        check_replay_cancellation(cancel)?;
+        check_read_cancellation(cancel)?;
         if cb.previous_hash != expected_prev {
             return Err(PostgresStoreError::tree_state_unavailable(format!(
                 "replayed compact block {} does not link to previous block",
@@ -4484,6 +4508,48 @@ mod tests {
             heights.sort_unstable();
             assert_eq!(heights, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_cancelled_after_dispatch_stops_on_the_hashing_worker() -> eyre::Result<()> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let chain = zinder_testkit::ChainFixture::new(activations.network()).extend_blocks(1);
+        let prepare = || {
+            let header = chain.blocks()[0].block_header_artifact();
+            let seed = CommitmentTreeCheckpoint::new(
+                BlockId::new(BlockHeight::new(0), header.parent_hash),
+                0,
+                zinder_core::CommitmentTreeFrontiers::default(),
+            );
+            Box::new(PreparedTreeStateReplay {
+                seed: TreeStateSeed::Predecessor(Box::new(seed)),
+                blocks: vec![ReplayBlockCommitments {
+                    block: BlockId::new(header.height, header.block_hash),
+                    previous_hash: header.parent_hash,
+                    tree_sizes: zinder_core::ChainTipMetadata::empty(),
+                    sapling: Vec::new(),
+                    orchard: Vec::new(),
+                    ironwood: Vec::new(),
+                }],
+                activations: activations.clone(),
+                header,
+            })
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let on_start = Arc::clone(&cancelled);
+        // Only the hashing worker starts a thread on this runtime. Its start
+        // hook runs after the dispatch check and before the worker takes the job.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || on_start.store(true, Ordering::SeqCst))
+            .build()?;
+        assert!(!cancelled.load(Ordering::SeqCst));
+        let outcome = runtime.block_on(prepare().reconstruct_on_worker(Some(cancelled)));
+        assert!(matches!(outcome, Err(PostgresStoreError::Cancelled)));
+        assert!(matches!(
+            runtime.block_on(prepare().reconstruct_on_worker(None))?,
+            TreeStateReplayOutcome::Replayed { .. }
+        ));
         Ok(())
     }
 
