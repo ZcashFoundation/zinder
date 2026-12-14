@@ -10,7 +10,7 @@ from prometheus_client.parser import text_string_to_metric_families
 import probe
 from blocks import SERVICE, decode, direct
 from probe import CheckFailed, require
-from fleet import COMPAT_PORT, HTTP, OWNER_LABEL, READERS_ALIAS, fixture, verify_removed
+from fleet import COMMAND_TIMEOUT, COMPAT_PORT, HTTP, OWNER_LABEL, READERS_ALIAS, fixture, verify_removed
 
 REDIS = 'redis@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2'
 RUNTIME = 'debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0'
@@ -145,7 +145,7 @@ class Route:
 
     def compose(self, *args):
         return fixture.run('docker', 'compose', '-p', self.project, '-f', self.directory / 'compose.json',
-                           *args, timeout=120)
+                           *args, timeout=COMMAND_TIMEOUT)
 
     def __enter__(self):
         self.directory.mkdir(mode=0o700)
@@ -176,7 +176,7 @@ class Route:
             return
         try:
             if (self.directory / 'compose.json').exists():
-                fixture.verify_owner(dict(project=self.project, owner=self.owner))
+                fixture.verify_owner(dict(project=self.project, owner=self.owner), timeout=COMMAND_TIMEOUT)
                 self.compose('down', '-v', '--remove-orphans', '--timeout', '3')
                 verify_removed(self.project)
         finally:

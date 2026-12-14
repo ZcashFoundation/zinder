@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from blocks import SERVICE, _METHODS
+from fleet import COMMAND_TIMEOUT
 from probe import CheckFailed
 from transport import Route, check_relay_headers, composition, settings
 
@@ -52,8 +54,22 @@ class Isolation(unittest.TestCase):
                         patch('fleet.run', side_effect=lambda *args: 'leftover' if args[1] == listing else ''):
                     with self.assertRaisesRegex(RuntimeError, 'resources remain'):
                         route.close()
-                verify.assert_called_once_with(dict(project=route.project, owner=route.owner))
+                verify.assert_called_once_with(dict(project=route.project, owner=route.owner),
+                                               timeout=COMMAND_TIMEOUT)
                 self.assertFalse(route.directory.exists())
+
+    def test_incomplete_ownership_check_preserves_resources_and_removes_secrets(self):
+        with tempfile.TemporaryDirectory() as name:
+            route = Route(SimpleNamespace(directory=Path(name) / 'fleet', gateway_ip='unused'), None)
+            route.directory.mkdir()
+            (route.directory / 'compose.json').touch()
+            (route.directory / 'relay_secrets').touch()
+            timeout = subprocess.TimeoutExpired(['docker', 'ps'], COMMAND_TIMEOUT)
+            with patch('transport.fixture.verify_owner', side_effect=timeout), \
+                    patch.object(route, 'compose') as compose, self.assertRaises(subprocess.TimeoutExpired):
+                route.close()
+            compose.assert_not_called()
+            self.assertFalse(route.directory.exists())
 
     def test_names_are_checked_for_every_gateway_post(self):
         def event(names):

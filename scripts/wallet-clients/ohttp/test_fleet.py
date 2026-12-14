@@ -197,7 +197,7 @@ class LifecycleTests(unittest.TestCase):
         instance._started = True
         hung = subprocess.TimeoutExpired(['docker', 'ps'], fleet.COMMAND_TIMEOUT)
         with patch.object(fleet.fixture, 'verify_owner', side_effect=hung) as verify, \
-                patch.object(fleet, 'run') as run, patch.object(fleet.Fleet, '_owned_resources') as owned:
+                patch.object(fleet, 'run') as run, patch.object(fleet, 'verify_removed') as owned:
             with self.assertRaises(subprocess.TimeoutExpired) as raised:
                 instance.close()
         self.assertIs(raised.exception, hung)
