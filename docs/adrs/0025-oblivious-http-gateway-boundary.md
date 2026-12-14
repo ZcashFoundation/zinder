@@ -22,7 +22,8 @@ therefore sits behind a gateway that Zinder neither builds nor operates.
 This decision defines Zinder's side of that boundary for
 [#707](https://github.com/ZcashFoundation/zinder/issues/707): what a
 gateway-fronted Zinder serves, and what it leaves to the gateway.
-Qualification of Zinder behind a gateway is pending.
+The [compatibility reference](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
+records which configurations have been tested and which checks remain.
 
 ## Decision
 
@@ -164,8 +165,11 @@ The `zodl-ohttp` citations are to
   encoding, applies `grpc-timeout` on every public listener, and sends a
   range response's headers within the tip wait plus the 10-second slot wait
   ([`GetBlockRange`](../reference/lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers)).
-  Whether a dense 10,000-block Mainnet range finishes within 80 seconds is
-  unmeasured. Reopen the stream bounds if qualification shows one cannot.
+  The [Mainnet range results](../reference/lightwalletd-compatibility.md#mainnet-range-results)
+  show that some dense ranges exceed the sealed byte limit before a
+  deadline expires. The client stops reading, so the time to complete the
+  stream remains unknown. Reopen the deadlines if a response below the
+  sealed byte target misses either deadline.
 - Decision 3: Judgment over an external constraint. With connection pooling
   on, every wallet behind the gateway shares a few connections
   ([`gateway/src/lwd.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/lwd.rs#L37-L60)),
@@ -313,6 +317,8 @@ The `zodl-ohttp` citations are to
 
 ## Revision history
 
+- 2026-12-14. The evidence for decision 2 distinguishes the client byte
+  limit from the upstream deadlines and links to the measured configurations.
 - 2026-12-13. Decisions 4 and 8 distinguish the 256 MiB qualification
   target from the client's 257 MiB sealed limit. Decision 6 records when
   the gateway waits for a replay replica to acknowledge a write.
