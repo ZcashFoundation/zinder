@@ -42,8 +42,8 @@ async fn a_missing_live_tail_block_fails_every_range_that_reaches_it() -> eyre::
     for (order, kept) in [(HeightOrder::Ascending, 2), (HeightOrder::Descending, 4)] {
         assert_budget_keeps_the_page_before_the_gap(&mut harness, order, kept).await?;
     }
-    assert_wire_refuses_height(&mut harness, (2, 4), 3).await?;
-    assert_wire_refuses_height(&mut harness, (4, 2), 3).await?;
+    assert_first_page_fails(&mut harness, (2, 4)).await?;
+    assert_first_page_fails(&mut harness, (4, 2)).await?;
     Ok(())
 }
 
@@ -58,8 +58,8 @@ async fn a_missing_block_above_a_settled_segment_fails_the_range() -> eyre::Resu
     for (order, kept) in [(HeightOrder::Ascending, 2), (HeightOrder::Descending, 4)] {
         assert_budget_keeps_the_page_before_the_gap(&mut harness, order, kept).await?;
     }
-    assert_wire_refuses_height(&mut harness, (2, 4), 3).await?;
-    assert_wire_refuses_height(&mut harness, (4, 2), 3).await?;
+    assert_first_page_fails(&mut harness, (2, 4)).await?;
+    assert_first_page_fails(&mut harness, (4, 2)).await?;
     Ok(())
 }
 
@@ -185,27 +185,18 @@ fn is_absent_at<T>(outcome: &Result<T, StorageReadError>, height: u32) -> bool {
     )
 }
 
-/// Requires `ChainIndex.CompactBlocksInRange` from `start` to `end` to end
-/// with `UNAVAILABLE` and `STORAGE_UNAVAILABLE` before it streams a block
-/// past `missing`.
-async fn assert_wire_refuses_height(
+/// The opening read fits all three heights in one page, even across the
+/// settled tip. Only later reads split at that boundary.
+async fn assert_first_page_fails(
     harness: &mut PostgresReaderHarness,
     (start, end): (u32, u32),
-    missing: u32,
 ) -> eyre::Result<()> {
     let mut endpoint = MempoolEndpoint::serve(harness).await?;
     let (streamed, failure) = stream_range(&mut endpoint, start, end).await;
     endpoint.shut_down().await?;
-    let past_missing = |height: &u32| {
-        if start <= end {
-            *height >= missing
-        } else {
-            *height <= missing
-        }
-    };
     ensure!(
-        !streamed.iter().any(past_missing),
-        "{start} to {end} streamed {streamed:?} past missing height {missing}"
+        streamed.is_empty(),
+        "{start} to {end} streamed {streamed:?} from a failed first page"
     );
     let status = failure.ok_or_else(|| eyre!("{start} to {end} ended successfully"))?;
     assert_eq!(status.code(), Code::Unavailable, "{status:?}");
