@@ -533,8 +533,8 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
         "a fresh attestation carries its observation time and age: {idle:?}"
     );
 
-    // Every age the endpoint measures from this attestation is at most the
-    // time since `attested_at`.
+    // Every age the endpoint measures from this attestation is less than the
+    // time since `attested_at` plus `OBSERVATION_RESOLUTION`.
     let attested_at = Instant::now();
     writer
         .attest(&observed_now(
@@ -573,7 +573,7 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
         "an expired attestation keeps its age: {expired:?}"
     );
     ensure!(
-        expired_after >= 2 * IDLE && expired_after < 3 * IDLE + STALE_SLACK,
+        expired_after + OBSERVATION_RESOLUTION > 2 * IDLE && expired_after < 3 * IDLE + STALE_SLACK,
         "the attestation expired {expired_after:?} after it was made"
     );
     drop(stream);
@@ -582,6 +582,11 @@ pub(crate) async fn a_quiet_stream_reports_the_writer_attestation_until_it_expir
 
 /// Scheduling slack for an `Idle` step sent at the end of its interval.
 const STALE_SLACK: Duration = Duration::from_millis(600);
+
+/// Resolution of the observation time or age a reader measures from, in
+/// whole milliseconds, which can make an attestation read up to this much
+/// older than it is.
+const OBSERVATION_RESOLUTION: Duration = Duration::from_millis(1);
 
 fn observed_now(
     state: ChainFreshnessState,
