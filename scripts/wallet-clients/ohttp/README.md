@@ -69,3 +69,52 @@ The client only contacts the simulator named `relay` on the isolated network.
 It fetches a plain key configuration there and never retries a request. This
 setup cannot establish who operates a public relay or how a released wallet
 verifies the gateway's signing key.
+
+## Run the isolated route
+
+Use the same Linux host and pinned images as the reader check. Install the
+Python dependencies and pull the Redis and runtime images once. The command
+builds the [streaming client](#build-and-test-the-streaming-client) and both
+external services.
+
+```bash
+mkdir -p .tmp/ohttp
+python3 -m venv .tmp/ohttp/venv
+. .tmp/ohttp/venv/bin/activate
+python -m pip install grpcio==1.78.0 protobuf==6.33.5 prometheus-client==0.23.1
+(
+  cd scripts/wallet-clients/ohttp
+  python -B -c 'import subprocess, transport
+for image in (transport.REDIS, transport.RUNTIME):
+    subprocess.run(["docker", "pull", image], check=True)'
+)
+python -B -m unittest discover -s scripts/wallet-clients/ohttp
+python -B scripts/wallet-clients/ohttp/regtest.py --output .tmp/ohttp/result.json
+```
+
+Choose a new output file for each run. A successful run exits zero and
+writes `"outcome": "passed"` after teardown. On failure, check the last
+stage and the counts in the JSON file. The result omits payloads, private
+addresses, and keys.
+
+The client can reach only the relay simulator. The gateway starts with an
+empty Redis cache and a separate replay database on the same Redis server,
+with one replica. Only the gateway side of this route joins the private
+reader network. The host checks both readers directly against the same
+frozen Zebra tip.
+
+The first calls compare the latest block, a 1,152-block range across
+Ironwood activation, and the first Ironwood subtree with the readers and
+Zebra. This short chain has too few notes to complete a subtree. The check
+expects an empty stream and rejects an invented root. An unknown shielded
+protocol and a 10,001-block range must both return `INVALID_ARGUMENT`.
+
+The simulator must strip the synthetic address headers before the gateway
+records the names of the incoming headers. After the relay stops, the
+client must fail to fetch the key configuration. This checks the isolated
+client's path. A released wallet needs its own interruption test.
+
+The client checks the 20-second idle and 80-second total targets for the
+range, including the first message and the final wait for authenticated
+trailers. Each sealed response must stay below 256 MiB. These client times
+include the relay. The gateway applies its own deadlines on the reader hop.

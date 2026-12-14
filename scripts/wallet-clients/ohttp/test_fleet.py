@@ -167,11 +167,11 @@ class LifecycleTests(unittest.TestCase):
             raise KeyboardInterrupt
 
         with patch.object(fleet.Fleet, '_preflight'), patch.object(fleet.Fleet, '_start', start), \
-                patch.object(fleet.Fleet, '_owned_resources', return_value={}) as owned:
+                patch.object(fleet, 'verify_removed') as owned:
             instance = fleet.Fleet(self.directory)
             with self.assertRaises(KeyboardInterrupt):
                 instance.__enter__()
-        owned.assert_called_once()
+        owned.assert_called_once_with(instance.project)
         self.assertFalse((self.directory / 'secrets').exists())
         instance.close()
         owned.assert_called_once()

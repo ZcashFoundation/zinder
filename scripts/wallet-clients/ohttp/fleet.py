@@ -80,6 +80,12 @@ def run(*args, timeout=COMMAND_TIMEOUT, stdin_bytes=None):
     return fixture.run(*args, timeout=timeout, stdin_bytes=stdin_bytes)
 
 
+def verify_removed(project):
+    for listing in (('ps', '-aq'), ('network', 'ls', '-q'), ('volume', 'ls', '-q')):
+        if run('docker', *listing, '--filter', 'label=com.docker.compose.project=' + project):
+            raise RuntimeError('fixture resources remain after teardown')
+
+
 def read_profile(path=GATEWAY_PROFILE):
     """Return the profile's settings in file order, refusing duplicates."""
     settings = {}
@@ -285,9 +291,7 @@ class Fleet:
             if self._started:
                 fixture.verify_owner(dict(project=self.project, owner=self.owner), timeout=COMMAND_TIMEOUT)
                 self.compose('down', '-v', '--remove-orphans', '--timeout', '10')
-            leftovers = self._owned_resources()
-            if leftovers:
-                raise RuntimeError('fleet resources remain after teardown')
+            verify_removed(self.project)
             self._closed = True
         finally:
             for path in self._secrets:
@@ -438,15 +442,6 @@ class Fleet:
         if observed != expected:
             raise RuntimeError(f'{name} reports {observed}, expected {expected}')
         return health
-
-    def _owned_resources(self):
-        found = {}
-        for kind, listing in (('container', ('ps', '-aq')), ('network', ('network', 'ls', '-q')),
-                              ('volume', ('volume', 'ls', '-q'))):
-            for identifier in run('docker', *listing, '--filter',
-                                  'label=com.docker.compose.project=' + self.project).split():
-                found[f'{kind}:{identifier[:12]}'] = kind
-        return found
 
     def _network_name(self, key):
         names = run('docker', 'network', 'ls', '--format', '{{.Name}}',

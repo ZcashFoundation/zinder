@@ -186,7 +186,7 @@ See [Restoring the Mainnet benchmark fixture](../docs/runbooks/mainnet-benchmark
 ### Wallet certification docs & baseline fixtures (`scripts/wallet-clients/`)
 
 - [README.md](wallet-clients/README.md): overview, preconditions, and usage for wallet client qualification harnesses
-- [OHTTP Regtest checks](wallet-clients/ohttp/README.md) exercise the private PostgreSQL readers from the gateway's network.
+- [OHTTP Regtest checks](wallet-clients/ohttp/README.md#run-the-isolated-route) compare blocks through the relay simulator and gateway with two private PostgreSQL readers and Zebra.
 - [mobile-qualification.md](wallet-clients/mobile-qualification.md): qualification steps for mobile wallet builds (YWallet, Zashi/Zally, Cake, etc.)
 - [cake-regtest.md](wallet-clients/cake-regtest.md): Cake Wallet Regtest payment harness usage
 - [payment-recovery.md](wallet-clients/payment-recovery.md): payment recovery matrix contract and scenarios
