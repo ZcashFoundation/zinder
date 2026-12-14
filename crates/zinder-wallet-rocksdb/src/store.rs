@@ -1309,7 +1309,52 @@ impl RocksDbWalletStore {
     }
 }
 
+/// What [`RocksDbWalletFollowingStore::warm_table_readers`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalletTableWarmReport {
+    /// Live table files sought, each opening its reader.
+    pub table_files: usize,
+    /// Wall time the warm-up took.
+    pub elapsed: std::time::Duration,
+}
+
 impl RocksDbWalletFollowingStore {
+    /// Opens the table reader of every live file once, on up to `threads`
+    /// threads, so the index and filter blocks a point read needs are in the
+    /// block cache before the first transition instead of read from disk
+    /// during it. It stops early once `stop` returns `true`.
+    ///
+    /// See [`zinder_store::open_live_table_readers`]: each file is sought at
+    /// its first key, which opens it even when newer data shadows that key.
+    /// Nothing is pinned: the blocks are charged to the store's block cache
+    /// and stay evictable, so the store's memory bound is unchanged.
+    #[must_use]
+    pub fn warm_table_readers(
+        &self,
+        threads: std::num::NonZeroUsize,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> WalletTableWarmReport {
+        let started = std::time::Instant::now();
+        let table_files =
+            zinder_store::open_live_table_readers(&self.store.bounded_open.db, threads, stop);
+        WalletTableWarmReport {
+            table_files,
+            elapsed: started.elapsed(),
+        }
+    }
+
+    /// Returns the store's live table files and the bytes its block cache
+    /// holds.
+    #[cfg(test)]
+    pub(crate) fn test_table_cache_state(&self) -> Result<(usize, usize), RocksDbWalletError> {
+        let open = &self.store.bounded_open;
+        let files = open
+            .db
+            .live_files()
+            .map_err(|source| RocksDbWalletError::rocksdb("live files", source))?;
+        Ok((files.len(), open.block_cache.get_usage()))
+    }
+
     /// Cold-admits a restored READY wallet checkpoint without granting serving
     /// or mutation authority.
     ///

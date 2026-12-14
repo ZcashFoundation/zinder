@@ -1770,6 +1770,20 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       250.",
     },
     EnvVarDoc {
+        name: "ZINDER_PROJECTOR__FOLLOW__WARM_WALLET_TABLE_READERS",
+        toml_path: "projector.follow.warm_wallet_table_readers",
+        used_by: &["zinder-projector"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "When `true`, the projector opens every table reader of a READY wallet once, on \
+                      up to 8 threads, before it follows the writer, so the index and filter blocks \
+                      of the first transitions after a start are already in the wallet block cache \
+                      instead of read from disk during them. Nothing is pinned: the blocks are \
+                      charged to `wallet.rocksdb.block_cache_bytes` and stay evictable. Startup \
+                      waits for it; on a Mainnet wallet store it takes a few seconds. Defaults to \
+                      `false`.",
+    },
+    EnvVarDoc {
         name: "ZINDER_INGEST__PHASE_CLASSIFICATION__CATCHUP_THRESHOLD_BLOCKS",
         toml_path: "ingest.phase_classification.catchup_threshold_blocks",
         used_by: &["zinder-ingest"],

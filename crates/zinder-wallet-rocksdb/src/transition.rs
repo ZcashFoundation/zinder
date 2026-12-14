@@ -3544,6 +3544,31 @@ mod tests {
 
     /// Publishes a canonical store checkpointed at height 100 under
     /// `root/canonical` and an empty READY wallet under `root/wallet`.
+    #[test]
+    fn warming_a_following_wallet_opens_every_live_table_reader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempfile::tempdir()?;
+        let _published = publish_checkpointed_wallet(temporary.path())?;
+        let following = RocksDbWalletStore::open_ready_for_following(
+            temporary.path().join("wallet"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let (live_files, cached_before) = following.test_table_cache_state()?;
+        assert!(live_files > 0, "the published wallet must hold table files");
+
+        let report =
+            following.warm_table_readers(std::num::NonZeroUsize::new(4).ok_or("4")?, &|| false);
+
+        let (_, cached_after) = following.test_table_cache_state()?;
+        assert_eq!(report.table_files, live_files);
+        assert!(
+            cached_after > cached_before,
+            "opening the table readers must load their index and filter blocks into the cache"
+        );
+        Ok(())
+    }
+
     fn publish_checkpointed_wallet(
         root: &Path,
     ) -> Result<PublishedCheckpointedWallet, Box<dyn std::error::Error>> {

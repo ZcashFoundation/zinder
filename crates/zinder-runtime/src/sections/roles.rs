@@ -371,13 +371,19 @@ pub struct ProjectorFollowSection {
     /// writer for a new commit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_interval_ms: Option<u64>,
+    /// Whether the projector opens every wallet table reader once when it
+    /// opens a READY wallet, before it follows the writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warm_wallet_table_readers: Option<bool>,
 }
 
 impl ProjectorFollowSection {
     /// Reports whether every field is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.max_transition_logical_bytes.is_none() && self.poll_interval_ms.is_none()
+        self.max_transition_logical_bytes.is_none()
+            && self.poll_interval_ms.is_none()
+            && self.warm_wallet_table_readers.is_none()
     }
 }
 
