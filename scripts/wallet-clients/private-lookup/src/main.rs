@@ -47,9 +47,21 @@ async fn main() -> Result<()> {
         "fixture requires an isolated network"
     );
     let attempts = Attempts::default();
+    let outcome = run(&attempts).await;
+    if outcome.is_err() {
+        // A failed pass still reports what it attempted, and nothing else.
+        println!(
+            "{}",
+            json!({"error": "failed", "attempts": attempts.counts()})
+        );
+    }
+    outcome
+}
+
+async fn run(attempts: &Attempts) -> Result<()> {
     let action = std::env::args().nth(1).context("missing action")?;
     match action.as_str() {
-        "wait" => wait_for_anchor(&attempts).await?,
+        "wait" => wait_for_anchor(attempts).await?,
         "status" | "status-live" | "verify" | "verify-testnet" | "verify-live" => {
             let dataset = match action.as_str() {
                 "status-live" | "verify-live" => Dataset::LiveTestnet,
@@ -69,7 +81,7 @@ async fn main() -> Result<()> {
                 "sync-relayed" => Chain::relayed(&std::fs::read("/compact.grpc")?)?,
                 "sync-testnet" => Chain::testnet(&std::fs::read("/wallet.pb")?)?,
                 "sync-live" => Chain::live(&std::fs::read("/wallet.pb")?)?,
-                _ => Chain::read(&attempts).await?,
+                _ => Chain::read(attempts).await?,
             };
             let height = chain.tip();
             let hash = chain.hash(height);

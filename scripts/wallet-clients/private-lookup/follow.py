@@ -13,19 +13,30 @@ from regtest import HERE, RUNTIME, SCRATCH, require, run, sha, tx_digest, watch_
 
 VECTORS = HERE / 'testnet-live-vectors.json'
 CHECKPOINT = SCRATCH / 'private-lookup-testnet-live' / 'publisher.sqlite'
+# The publisher checks the Testnet tip this often.
+POLL = 15
+INTERRUPTED = ('anchor_conflict', 'unavailable')
 
 
 class PublicationInterrupted(RuntimeError):
-    """The wallet could not finish against its original publication."""
+    """The wallet met a documented outage or conflict instead of its publication."""
+
+
+def audit(name, result, failure=None):
+    """Fail on a missing report, an ordinary or identifying attempt, or a failed probe."""
+    calls = result.get('attempts') if isinstance(result, dict) else None
+    require(isinstance(calls, dict), f'{name}: missing wallet attempt report')
+    require(not calls['grpc'] and not calls['refused'], f'{name}: unexpected wallet transport')
+    if failure is not None:
+        raise RuntimeError(f'{name}: wallet probe failed') from failure
 
 
 def check_wallet(name, watch, result, target, status):
     require((result['height'], result['hash']) == (target['height'], target['hash']),
             f'{name}: incorrect wallet anchor')
     wallet, calls = result['wallet'], result['attempts']
-    require(not calls['grpc'] and not calls['refused'] and calls['pir_get'] > 0,
-            f'{name}: unexpected wallet transport')
-    if status == 'complete' and wallet['status'] in ('anchor_conflict', 'unavailable'):
+    require(calls['pir_get'] > 0, f'{name}: missing private request')
+    if status == 'complete' and wallet['status'] in INTERRUPTED:
         require('state' not in wallet and 'display' not in wallet, f'{name}: returned a stale ledger')
         raise PublicationInterrupted(f"{name}: {wallet['status']}")
     require(wallet['status'] == status, f"{name}: expected {status}, got {wallet['status']}")
@@ -117,18 +128,31 @@ class LiveTestnet:
             if lines and lines[-1].endswith('\n'):
                 info = json.loads(lines[-1])
                 if after is None or info['publication']['height'] > after:
-                    try:
-                        verified = self.request('verify-live', self.previous)
-                    except subprocess.CalledProcessError:
-                        if not self.rotated(info['publication']['generation']):
-                            raise
-                        time.sleep(1)
-                        continue
-                    if verified['state'] == 'ready' and verified['publication'] == info['publication']:
+                    verified = self.request('verify-live', self.previous)
+                    if verified['state'] == 'interrupted':
+                        require(self.rotated(info['publication']['generation']),
+                                'verification interrupted without a new publication')
+                    elif verified['state'] == 'ready' and verified['publication'] == info['publication']:
                         self.previous = verified['maps']
                         return dict(info, maps=self.previous)
             time.sleep(1)
         raise TimeoutError('no confirmed Testnet publication within 15 minutes')
+
+    def replaced(self, published):
+        """Wait up to two publisher polls for a successor that rebuilt the published tip."""
+        deadline = time.monotonic() + 2 * POLL
+        while True:
+            for line in self.log.read_text().splitlines(keepends=True):
+                successor = json.loads(line)['publication'] if line.endswith('\n') else None
+                # A successor that only appended blocks does not explain another hash.
+                if (successor and successor['generation'] > published['generation']
+                        and successor['read_from'] is not None
+                        and successor['read_from'] <= published['height']):
+                    return successor
+            if time.monotonic() >= deadline:
+                return None
+            require(self.process.poll() is None, 'Testnet publisher exited')
+            time.sleep(1)
 
     def advance_scan(self, height):
         scan = json.loads(run(self.binary, 'scan', '--output', self.scan, '--through', str(height), timeout=180))
@@ -136,14 +160,26 @@ class LiveTestnet:
                 and scan['reads']['GetTransaction'] == 0, 'incorrect wallet scan')
         return scan
 
-    def sync(self, name, target, status='complete'):
+    def attempt(self, name, target):
+        """Run one wallet case, keeping the redacted counts a failed probe reports."""
         watch = self.watches[name]
         wallet = self.directory / name
         wallet.mkdir(exist_ok=True)
         ids = [e['txid'] for e in watch['events'] if e['height'] <= target['height']]
         data = watch_input(watch['script'], ids, display_txid=ids[-1])
-        result = self.request('sync-live', data, '-v', f'{wallet}:/wallet', '-v', f'{self.scan}:/wallet.pb:ro')
-        check_wallet(name, watch, result, target, status)
+        try:
+            return self.request('sync-live', data, '-v', f'{wallet}:/wallet',
+                                '-v', f'{self.scan}:/wallet.pb:ro'), None
+        except subprocess.CalledProcessError as failed:
+            try:
+                return json.loads(failed.stdout), failed
+            except (TypeError, ValueError):
+                return None, failed
+
+    def sync(self, name, target, status='complete'):
+        result, failure = self.attempt(name, target)
+        audit(name, result, failure)
+        check_wallet(name, self.watches[name], result, target, status)
         return result
 
     def verify(self, phase, names, after=None):
@@ -152,16 +188,28 @@ class LiveTestnet:
             info = self.publication(after, deadline)
             published = info['publication']
             scan = self.advance_scan(published['height'])
-            require(published['hash'] == scan['hash'], 'wallet and publisher saw different Testnet branches')
-            try:
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    cases = dict(zip(names, pool.map(lambda name: self.sync(name, scan), names), strict=True))
+            if published['hash'] != scan['hash']:
+                successor = self.replaced(published)
+                require(successor is not None, 'wallet and publisher saw different Testnet branches')
+                self.report['superseded'].append(dict(info, phase=phase, scan=scan, successor=successor))
+                continue
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                outcomes = dict(zip(names, pool.map(lambda name: self.attempt(name, scan), names), strict=True))
+            # Audit every case before a new publication can excuse any of them.
+            interrupted = []
+            for name, (result, failure) in outcomes.items():
+                audit(name, result, failure)
+                try:
+                    check_wallet(name, self.watches[name], result, scan, 'complete')
+                except PublicationInterrupted:
+                    interrupted.append(name)
+            if not interrupted:
+                cases = {name: result for name, (result, _) in outcomes.items()}
                 break
-            except (subprocess.CalledProcessError, PublicationInterrupted):
-                # The publisher can rotate the map between history and display.
-                if not self.rotated(published['generation']):
-                    raise
-                self.report['superseded'].append(dict(info, phase=phase, scan=scan))
+            require(self.rotated(published['generation']), 'wallet interrupted without a new publication')
+            self.report['superseded'].append(dict(info, phase=phase, scan=scan, cases={
+                name: dict(status=result['wallet']['status'], attempts=result['attempts'])
+                for name, (result, _) in outcomes.items()}))
         if info['restored']:
             require(published['read_from'] is None and info['reads']['GetTransaction'] == 0
                     and all(published[k]['loaded'] == len(info['maps'][k]) and published[k]['built'] == 0

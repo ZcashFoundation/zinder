@@ -2016,8 +2016,15 @@ The wallet scan and publisher must agree on each block hash. Each requested
 new tip must arrive within 15 minutes. The report records publications,
 wallet scans, source reads, and outage results. Check
 `resumed_from_checkpoint` to see whether the run skipped the initial
-one-block gap. If a publication changes during a query, the runner records
-the interrupted attempt under `superseded` and retries against the new tip.
+one-block gap.
+
+The runner checks every wallet's request counts before retrying. An
+identifying request, a missing report, or a failed probe ends the run.
+If the publisher changes during an outage or an anchor conflict, the
+runner saves each wallet's status and counts under `superseded` and
+tries the new publication. A scan on a different branch needs a replacement
+that rebuilt the disputed height within two publisher polls. An ordinary
+tip advance cannot explain a different hash at an earlier height.
 
 This covers six fixed scripts and their known events from the pinned parent
 at height 4,723,999 through observed tips. Live recovery keeps script events
