@@ -122,13 +122,34 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
     let pq_outcome = adapter
         .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
             exclude_txid_suffixes: Vec::new(),
-            pool_types: vec![5],
+            pool_types: vec![zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM],
         }))
         .await;
     let pq_status = pq_outcome
         .err()
         .ok_or_else(|| eyre!("expected unimplemented PoolType 5"))?;
     assert_eq!(pq_status.code(), Code::Unimplemented);
+
+    for mixed in [
+        vec![
+            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
+            lightwalletd::PoolType::Invalid as i32,
+        ],
+        vec![
+            lightwalletd::PoolType::Invalid as i32,
+            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
+        ],
+    ] {
+        let mixed_status = adapter
+            .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+                exclude_txid_suffixes: Vec::new(),
+                pool_types: mixed.clone(),
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected INVALID_ARGUMENT for {mixed:?}"))?;
+        assert_eq!(mixed_status.code(), Code::InvalidArgument);
+    }
     Ok(())
 }
 

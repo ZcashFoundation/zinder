@@ -1301,7 +1301,7 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
 )]
 async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Result<()> {
     let mut pq_range = block_range_request(1, 8);
-    pq_range.pool_types = vec![5];
+    pq_range.pool_types = vec![zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM];
     let range_status = wallet
         .client
         .get_block_range(pq_range.clone())
@@ -1309,6 +1309,27 @@ async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Resul
         .err()
         .ok_or_else(|| eyre::eyre!("expected PoolType 5 GetBlockRange to return UNIMPLEMENTED"))?;
     assert_eq!(range_status.code(), tonic::Code::Unimplemented);
+
+    for mixed in [
+        vec![
+            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
+            PoolType::Invalid as i32,
+        ],
+        vec![
+            PoolType::Invalid as i32,
+            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
+        ],
+    ] {
+        let mut req = block_range_request(1, 8);
+        req.pool_types = mixed.clone();
+        let status = wallet
+            .client
+            .get_block_range(req)
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected UNKNOWN for {mixed:?}"))?;
+        assert_eq!(status.code(), tonic::Code::Unknown);
+    }
 
     let default_nf = drain_slowly(
         wallet

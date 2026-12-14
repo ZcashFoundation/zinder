@@ -5,14 +5,11 @@
 //! `tutest1…` on Testnet, and `turegtest1…` on Regtest.
 //! [`parse_post_quantum_lookup`] states which strings name a key.
 //!
-//! The receiver is specified by the draft ZIP *Post-Quantum Transparent
-//! Protocol* ([zcash/zips#1518]). The lookup rule and the test vectors follow
-//! `zcash_address::unified::pq_lookup` in Zakura Common (`zakura-core/common`)
-//! at commit `f5805b7c12ed3b83f3a758103091cefb2eb5fe82`, from which
-//! `zakura-address` 7.0.0-alpha.5 was published. Both the vectors and Zinder
-//! enforce the strict single-receiver rule: only a single post-quantum
-//! receiver (`0x04`) plus valid metadata may be present. Companion Orchard or
-//! unrecognized data receivers are refused alongside P2PKH, P2SH, and Sapling.
+//! The receiver and strict single-receiver lookup rule follow
+//! `lightwallet-protocol` v0.7.0 and [zcash/zips#1530] (amending [zcash/zips#1518]):
+//! only a single post-quantum receiver (`0x04`) plus valid metadata may be
+//! present. Companion Orchard or unrecognized data receivers are refused
+//! alongside P2PKH, P2SH, and Sapling.
 //!
 //! `zcash_address` decodes the receiver and refuses a P2PKH, P2SH, or Sapling
 //! receiver beside it. It still accepts the receiver under a `zu` prefix,
@@ -23,6 +20,7 @@
 //!
 //! [ZIP 316]: https://zips.z.cash/zip-0316
 //! [zcash/zips#1518]: https://github.com/zcash/zips/pull/1518
+//! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
 use bech32::Hrp;
 use bech32::primitives::decode::{

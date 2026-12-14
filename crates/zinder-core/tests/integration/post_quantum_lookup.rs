@@ -1,16 +1,12 @@
 //! Post-quantum lookup strings against the shared lookup vectors.
 //!
-//! `tests/fixtures/pq_ua_lookup_vectors.json` is copied unchanged from
-//! `crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json` in Zakura
-//! Common (`zakura-core/common`) at commit
-//! `f5805b7c12ed3b83f3a758103091cefb2eb5fe82` (SHA-256
-//! `a231c16a0f22dfaaf3fc8d0c845d2dbfd3c9b4c37bd619cb8013c468b269c793`). An
-//! independent encoder wrote the vectors from the specifications.
-//!
-//! Both the vectors and Zinder enforce the strict single-receiver rule: a
-//! lookup string contains only a single post-quantum receiver (`0x04`) plus
+//! `tests/fixtures/pq_ua_lookup_vectors.json` follows the `lightwallet-protocol`
+//! v0.7.0 / [zcash/zips#1530] strict single-receiver lookup rule (`lookup_eligible`):
+//! a lookup string contains only a single post-quantum receiver (`0x04`) plus
 //! valid metadata. Companion Orchard or unrecognized receivers are refused
 //! alongside P2PKH, P2SH, and Sapling receivers.
+//!
+//! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
 use eyre::{Result, eyre};
 use serde_json::Value;

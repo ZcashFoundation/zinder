@@ -1069,7 +1069,7 @@ async fn version_six_ironwood_fee_is_served_from_live_and_settled_storage()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wide_fee_above_u32_serves_identically_in_live_and_settled_storage()
+async fn ingested_wide_fee_above_u32_caps_compact_fee_and_preserves_canonical_fee()
 -> Result<(), Box<dyn Error>> {
     let wide_fee = i64::from(u32::MAX) + 77;
     let wide_fee_u64 = u64::try_from(wide_fee)?;
@@ -1104,27 +1104,18 @@ async fn wide_fee_above_u32_serves_identically_in_live_and_settled_storage()
             &CancellationToken::new(),
         )
         .await?;
-        let full = store
-            .encoded_compact_block_at(height, CompactBlockSpliceSelection::FULL_BLOCK)?
-            .ok_or("missing FULL_BLOCK")?;
-        let nullifiers = store
-            .encoded_compact_block_at(height, CompactBlockSpliceSelection::BLOCK_NULLIFIERS)?
-            .ok_or("missing BLOCK_NULLIFIERS")?;
-        full_blocks.push(full.payload().to_vec());
-        nullifier_blocks.push(nullifiers.payload().to_vec());
-
-        let facts = store
-            .scan_canonical_replay()?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
-            .find(|block| block.block_header.height == height)
-            .ok_or("missing canonical block facts")?;
-        let tx_facts = facts
-            .transactions
-            .get(1)
-            .ok_or("missing wide-fee tx facts")?;
-        assert_eq!(tx_facts.fee_facts().paid_fee_zat, Some(wide_fee_u64));
+        let manifest: Value = serde_json::from_slice(&std::fs::read(
+            config.storage_path.join(SEGMENTS_MANIFEST_FILE_NAME),
+        )?)?;
+        assert_eq!(
+            manifest
+                .pointer("/sealed_tip/height")
+                .and_then(Value::as_u64),
+            (reorg_window == 1).then_some(u64::from(height.value()))
+        );
+        let (full, nullifiers) = read_wide_fee_outputs(&store, height, wide_fee_u64)?;
+        full_blocks.push(full);
+        nullifier_blocks.push(nullifiers);
     }
 
     assert_eq!(full_blocks[0], full_blocks[1]);
@@ -1137,6 +1128,39 @@ async fn wide_fee_above_u32_serves_identically_in_live_and_settled_storage()
         .ok_or("the wide-fee transaction must be served")?;
     assert_eq!(served_tx.fee, 0);
     Ok(())
+}
+
+fn read_wide_fee_outputs(
+    store: &zinder_store::RocksDbCanonicalStore,
+    height: BlockHeight,
+    wide_fee_u64: u64,
+) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
+    let compact = store
+        .compact_block_at(height)?
+        .ok_or("missing compact block")?;
+    assert_eq!(compact.transactions()[1].data.fee_zat, None);
+    let full = store
+        .encoded_compact_block_at(height, CompactBlockSpliceSelection::FULL_BLOCK)?
+        .ok_or("missing FULL_BLOCK")?
+        .payload()
+        .to_vec();
+    let nullifiers = store
+        .encoded_compact_block_at(height, CompactBlockSpliceSelection::BLOCK_NULLIFIERS)?
+        .ok_or("missing BLOCK_NULLIFIERS")?
+        .payload()
+        .to_vec();
+    let replay = store
+        .scan_canonical_replay()?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(zinder_core::ValidatedCanonicalBlockReplay::into_facts)
+        .find(|block| block.block_header.height == height)
+        .ok_or("missing canonical block facts")?;
+    assert_eq!(
+        replay.transactions[1].fee_facts().paid_fee_zat,
+        Some(wide_fee_u64)
+    );
+    Ok((full, nullifiers))
 }
 
 #[test]

@@ -5,6 +5,11 @@ use zinder_core::{
 
 use crate::compat::lightwalletd::{GetAddressUtxosReply, PqOutputData};
 
+/// Raw `PoolType` enum number for post-quantum transparent outputs in `lightwallet-protocol` v0.7.0.
+///
+/// Defined here while the vendored compatibility `.proto` pin remains at v0.6.0.
+pub const LIGHTWALLETD_POOL_TYPE_POST_QUANTUM: i32 = 5;
+
 /// Why an indexed output cannot be encoded for a lightwalletd address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LightwalletdAddressUtxoError {

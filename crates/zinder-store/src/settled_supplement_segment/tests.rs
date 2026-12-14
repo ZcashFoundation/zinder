@@ -3290,17 +3290,6 @@ fn assert_wide_fee_shielded_and_splice_behavior(
             range_err,
             Err(SettledSupplementSegmentError::PayloadIntegrity(_))
         ));
-
-        let relaxed = mode.without_wire_fee_limit();
-        for (block, wire) in blocks.iter().zip(wires.iter()) {
-            let spliced_block = sup_reader.splice_block_wire(block.height(), wire, relaxed)?;
-            let decoded = zinder_proto::compat::lightwalletd::CompactBlock::decode(
-                spliced_block.payload().as_ref(),
-            )?;
-            assert!(decoded.vtx.iter().all(|tx| tx.fee == 0));
-        }
-        let relaxed_range = sup_reader.splice_range_wire(BlockHeight::new(530), &wires, relaxed)?;
-        assert_eq!(relaxed_range.len(), wires.len());
     }
     Ok(())
 }
