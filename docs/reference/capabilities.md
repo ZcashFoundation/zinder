@@ -263,8 +263,9 @@ the writer's mempool tables over PostgreSQL storage. `zinder-ingest` serves
 every mempool read through both, so the three live-mempool conditions hold in
 every deployment that runs `zinder-query`. The query reads which methods
 ingest control serves once, when it admits ingest control at startup. A query
-over PostgreSQL storage admits no ingest control, so it never advertises
-`chain.read.chain_value_pools_at_tip_v1`.
+over PostgreSQL storage admits no ingest control, so it reads chain value pools
+from its own node instead. It advertises
+`chain.read.chain_value_pools_at_tip_v1` only when a `[node]` is configured.
 
 The four `wallet.address.*_v2` capabilities accept a post-quantum address
 as well as a script address, and their unspent outputs carry a post-quantum
