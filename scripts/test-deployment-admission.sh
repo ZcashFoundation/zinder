@@ -144,6 +144,26 @@ if grep -Eq 'zinder[^[:space:]]*:latest' \
   fail "the deployment Compose file or Kubernetes manifest defaults Zinder to :latest"
 fi
 
+pir_compose="$temporary_directory/pir-compose.json"
+docker compose --env-file /dev/null -f "$repository_root/deploy/pir/compose.yaml" config --format json >"$pir_compose"
+bash "$validator" --pir-compose-contract "$pir_compose"
+for mutation in '.ports[0].host_ip = "0.0.0.0"' '.ports[0].target = 18081' \
+                '.ports[0].published = "8080"' '.volumes[0].type = "bind"' '.volumes[0].read_only = true' \
+                'del(.tmpfs)' 'del(.stop_grace_period)' '.environment.ZINDER_NETWORK = "zcash-mainnet"' \
+                '.user = "0:0"' 'del(.healthcheck)' '.healthcheck.disable = true' 'del(.mem_limit)' \
+                'del(.restart)' '.healthcheck.start_period = "3h0m0s"' \
+                '.healthcheck.test = ["CMD", "pir-replica", "ready"]'; do
+  jq ".services.pir |= ($mutation)" "$pir_compose" >"$temporary_directory/invalid-pir.json"
+  expect_rejected_because "PIR service with $mutation" "PIR admission rejected" \
+    --pir-compose-contract "$temporary_directory/invalid-pir.json"
+done
+for mutation in '.soft = 1024' '.hard = 1024' 'del(.hard)' '.soft = "65536"'; do
+  jq ".services.pir.ulimits.nofile |= ($mutation)" "$pir_compose" >"$temporary_directory/invalid-pir.json"
+  expect_rejected_because "PIR file limits with $mutation" "soft and hard open-file limits" \
+    --pir-compose-contract "$temporary_directory/invalid-pir.json"
+done
+python3 -B "$repository_root/scripts/test-pir-replica.py"
+
 personal_compose="$repository_root/deploy/personal/compose.yaml"
 personal_compose_env=(
   env -u DEPLOY_IMAGE -u DEPLOY_VERSION -u DEPLOY_SERVE_MEMORY_LIMIT

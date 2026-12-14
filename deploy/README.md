@@ -56,6 +56,10 @@ Stop or restart the stack with the same `--env-file` and `-f` arguments. Check r
 
 The [Tor overlay](docker-compose.tor.yml) adds a Tor v3 sidecar on the shared Zinder loopback. Follow [Serve wallets over Tor](../docs/runbooks/tor-onion-service.md) to configure access and verify the wallet endpoints, including [wallet connection patterns over Tor](../docs/runbooks/tor-onion-service.md#wallet-connection-patterns-over-tor).
 
+## Private wallet queries
+
+The [Mainnet PIR replica](pir/README.md) serves private queries from published data in a separate Compose project. To use an existing service, [check its coverage against Zinder](../docs/runbooks/private-wallet-lookup.md).
+
 ## Oblivious HTTP gateway backend
 
 [profiles/ohttp-gateway.env](profiles/ohttp-gateway.env) holds the settings for a lightwalletd-compatible listener behind an Oblivious HTTP gateway such as `zodl-ohttp`. Add them to your runtime env file and follow [Serve wallets behind an Oblivious HTTP gateway](../docs/runbooks/oblivious-http-gateway.md), which links the [configuration reference](../docs/reference/configuration.md#wallet-block-range-admission).
