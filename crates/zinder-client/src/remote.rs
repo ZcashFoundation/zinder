@@ -812,11 +812,15 @@ impl RemoteChainIndex {
         for attempt in 1..=max_attempts {
             let slot = self.channel_slot.load_full();
             let observed_invalidation = slot.invalidation_epoch();
-            match slot
-                .client()
-                .chain
-                .server_info(Request::new(chain::ServerInfoRequest {}))
-                .await
+            // Admission also bounds the whole probe, but a direct
+            // `server_info` read has only this deadline.
+            match within_call_deadline(
+                self.call_deadline,
+                slot.client()
+                    .chain
+                    .server_info(Request::new(chain::ServerInfoRequest {})),
+            )
+            .await
             {
                 Ok(response) => {
                     let descriptor = match self.decode_server_info(response.into_inner()) {

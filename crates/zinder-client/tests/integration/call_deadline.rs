@@ -121,6 +121,39 @@ async fn remote_chain_index_bounds_stalled_reads_and_stream_openings() -> eyre::
 }
 
 #[tokio::test]
+async fn remote_chain_index_bounds_a_stalled_server_info_read() -> eyre::Result<()> {
+    for (options, attempts, bound) in [
+        (
+            RemoteClientOptions::default().with_call_deadline(CALL_DEADLINE),
+            1,
+            CALL_DEADLINE * 3,
+        ),
+        (
+            RemoteClientOptions::default()
+                .with_call_deadline(CALL_DEADLINE)
+                .with_read_retries(),
+            4,
+            RETRIED_CALL_BOUND,
+        ),
+    ] {
+        let stalled = StalledEndpoint {
+            stall_server_info: true,
+            ..StalledEndpoint::default()
+        };
+        let (endpoint, server) = stalled.spawn().await?;
+        let index = RemoteChainIndex::connect_with_options(open_options(endpoint), options)?;
+
+        // An explicit `server_info` read skips admission, so its own
+        // deadline is the only bound on it.
+        let (outcome, elapsed) = bounded(index.server_info()).await?;
+        assert_deadline_failure(outcome, elapsed, bound)?;
+        assert_eq!(stalled.stalled_calls(), attempts);
+        server.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explorer_index_bounds_stalled_reads_and_stream_openings() -> eyre::Result<()> {
     for (options, attempts_per_call, bound) in [
         (
@@ -207,6 +240,8 @@ async fn call_deadline_does_not_cut_an_open_stream() -> eyre::Result<()> {
 #[derive(Clone, Default)]
 struct StalledEndpoint {
     stalled: Arc<AtomicUsize>,
+    /// Also accept `ChainIndex/ServerInfo` without ever answering it.
+    stall_server_info: bool,
 }
 
 type ServerTask = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
@@ -251,7 +286,9 @@ impl Service<http::Request<TonicBody>> for StalledChainIndex {
     }
 
     fn call(&mut self, request: http::Request<TonicBody>) -> Self::Future {
-        if request.uri().path() == "/zinder.v1.chain.ChainIndex/ServerInfo" {
+        if !self.0.stall_server_info
+            && request.uri().path() == "/zinder.v1.chain.ChainIndex/ServerInfo"
+        {
             return chain_server_info(request);
         }
         self.0.stall()

@@ -342,13 +342,13 @@ connection, one attempt per RPC, and a 60-second deadline per call.
   Range and history streams can retry their opening request. The caller
   handles failures after the stream opens and resumes event subscriptions
   from a cursor. Broadcast makes one attempt.
-- `with_call_deadline` replaces the 60-second deadline on each read attempt
-  and each stream opening, including event subscriptions. An attempt with no
-  response by then, such as one to a server that accepted the call and never
-  answered it, fails with `IndexerError::DeadlineExceeded` and
-  `RetryPolicy::RetryWithBackoff`, so `with_read_retries` retries it. The
-  deadline does not bound a stream after it opens, or a broadcast. A zero
-  deadline fails when the handle is built.
+- `with_call_deadline` replaces the 60-second deadline on each read attempt,
+  including a `server_info` read, and each stream opening, including event
+  subscriptions. An attempt with no response by then, such as one to a server
+  that accepted the call and never answered it, fails with
+  `IndexerError::DeadlineExceeded` and `RetryPolicy::RetryWithBackoff`, so
+  `with_read_retries` retries it. The deadline does not bound a stream after
+  it opens, or a broadcast. A zero deadline fails when the handle is built.
 
 For domain types, codecs, and `ChainIndex` without the native gRPC adapter,
 depend on `zinder-client` with `default-features = false`. This configuration
