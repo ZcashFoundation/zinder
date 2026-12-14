@@ -19,12 +19,13 @@
 //!
 //! A refused transaction format, version 7 bundle, or post-quantum output
 //! format and scheme under a branch this build decodes holds the writer too,
-//! when that branch admits the version. ZIP 248 has fixed neither the version
-//! 7 version group ID nor its bundle registry, and only one post-quantum
-//! scheme is defined, so a node can mine version 7 under NU8 in a draft this
-//! build does not decode. No upgrade table names such a hold, so the writer reads the
-//! refused block again on each recheck, and only a commit at or above it ends
-//! the hold.
+//! when that branch admits the version. ZIP 248 assigns version group ID
+//! `0x8787A320` and has an open bundle registry, NU8 is a draft, and only
+//! one post-quantum scheme is defined, so a node can mine version 7 under NU8
+//! using another version group ID, bundle, or post-quantum scheme that this
+//! build does not decode. No upgrade table names such a hold, so the writer
+//! reads the refused block again on each recheck, and only a commit at or
+//! above it ends the hold.
 
 use std::{sync::Arc, time::Duration};
 
@@ -610,7 +611,7 @@ mod tests {
     const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
     const NU7_BRANCH: u32 = 0x7719_0AD9;
     const SAPLING_BRANCH: u32 = 0x76B8_09BB;
-    /// The draft NU8 branch, which this build decodes through Zakura's library.
+    /// The draft NU8 branch, which this build decodes.
     const NU8_BRANCH: u32 = 0x42E1_3092;
 
     fn activations(entries: &[(u32, u32)]) -> Result<NetworkUpgradeActivations, String> {
@@ -987,7 +988,7 @@ mod tests {
             first_undecodable_activation(&activations(&[(SAPLING_BRANCH, 1), (NU7_BRANCH, 5)])?),
             None
         );
-        // NU8 is decodable through Zakura's library, so it never holds, and
+        // NU8 is decodable by this build, so it never holds, and
         // an unknown branch above it still does.
         assert_eq!(
             first_undecodable_activation(&activations(&[
