@@ -511,7 +511,8 @@ impl PostgresClientPool {
         body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
     ) -> Result<Output, PostgresStoreError> {
         // Until COMMIT succeeds, cancellation discards the checked-out connection.
-        tokio::time::timeout(budget, self.with_transaction(operation, None, body))
+        let write = Box::pin(self.with_transaction(operation, None, body));
+        tokio::time::timeout(budget, write)
             .await
             .map_err(|_| PostgresStoreError::WriteDeadlineElapsed { operation })?
     }
