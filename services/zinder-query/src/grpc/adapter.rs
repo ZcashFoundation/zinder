@@ -757,16 +757,28 @@ where
             .full_blocks_in_range(block_range, at_epoch)
             .await
             .map_err(query_status)?;
-        let mut chain_view = self.chain_view(full_block_stream.chain_epoch);
-        chain_view.freshness = Some(self.chain_freshness().await);
-        let full_block_chunks = ReceiverStream::new(full_block_stream.blocks).map(move |block| {
-            block
-                .map(|block_blob| chain::FullBlocksInRangeChunk {
-                    chain_view: Some(chain_view.clone()),
-                    full_block: Some(build_full_block_message(block_blob)),
-                })
-                .map_err(query_status)
-        });
+        let chain_view = self.chain_view(full_block_stream.chain_epoch);
+        let freshness_source = self.query_api.clone();
+        let max_age = freshness_max_age(self.follow_idle_interval);
+        // Each chunk carries the attestation as of its send, so a long range
+        // never repeats one that has since gone stale.
+        let full_block_chunks = futures_util::StreamExt::then(
+            ReceiverStream::new(full_block_stream.blocks),
+            move |block| {
+                let freshness_source = freshness_source.clone();
+                let chain_view = chain_view.clone();
+                async move {
+                    let mut chunk = chain::FullBlocksInRangeChunk {
+                        chain_view: Some(chain_view),
+                        full_block: Some(build_full_block_message(block.map_err(query_status)?)),
+                    };
+                    chunk.stamp_freshness(
+                        &writer_freshness_message(&freshness_source, max_age).await,
+                    );
+                    Ok(chunk)
+                }
+            },
+        );
 
         Ok(self.server_stream(Box::pin(full_block_chunks)))
     }
