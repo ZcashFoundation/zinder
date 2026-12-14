@@ -36,8 +36,9 @@ class Sim:
 
     readers, ops, tip = READERS, OPS, TIP
 
-    def __init__(self, *faults):
+    def __init__(self, *faults, client_end_ns=None):
         self.faults = set(faults)
+        self.client_end_ns = client_end_ns
         self.calls, self.compose_calls = [], []
         self.gateway = dict(started=0, upstream=0, miss=0, hit=0, retries=0)
         self.requests = [0, 0]
@@ -117,8 +118,10 @@ class Sim:
             status, end, pushback = (14, 10.02, None) if 'gateway cut' in self.faults else (14, 9.02, 900)
         if 'no pushback' in self.faults and status:
             pushback = None
-        self.calls.append(dict(status=status, head_ns=int(end * 1e9) - 5_000, total_ns=int(end * 1e9),
-                               pushback_ms=pushback))
+        head_ns, total_ns = int(end * 1e9) - 5_000, int(end * 1e9)
+        if timeout == '2S' and self.client_end_ns is not None:
+            head_ns, total_ns = 1_770_000_000, self.client_end_ns
+        self.calls.append(dict(status=status, head_ns=head_ns, total_ns=total_ns, pushback_ms=pushback))
         if status != expected:
             raise CheckFailed(f'Ping ended with {status}, expected {expected}')
         return [encode('PingResponse', entry=1, exit=0)] if status == 0 else []
@@ -175,6 +178,15 @@ class DeadlineChecks(unittest.TestCase):
         self.fails('gateway cut', r'listener cap: head 10\.0')
         self.fails('deadline exceeded', 'ended with 4, expected 14')
         self.fails('no pushback', 'retry pushback is missing')
+
+    def test_client_deadline_must_end_strictly_before_two_seconds(self):
+        report = self.check(Sim(client_end_ns=1_999_999_999))['unary_deadlines']['client deadline']
+        self.assertEqual((report['status'], report['head_seconds'], report['pushback_ms']), (14, 1.77, 900))
+        self.assertEqual(report['end_seconds'], 1.999999999)
+        for end_ns in (2_000_000_000, 2_100_000_000):
+            with self.subTest(end_ns=end_ns):
+                with self.assertRaisesRegex(CheckFailed, 'expected before the 2S client deadline'):
+                    self.check(Sim(client_end_ns=end_ns))
 
 
 if __name__ == '__main__':

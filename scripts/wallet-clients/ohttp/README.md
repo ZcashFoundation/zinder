@@ -131,10 +131,11 @@ attempt. Each reader must count exactly one call. The reply must match
 both direct answers before and after the hedge at the same chain tip.
 
 An eight-second `Ping` must succeed within the gateway's ten-second
-deadline. The reader must end a twelve-second `Ping` after nine seconds,
-or after 1.75 seconds with a two-second client timeout. Both refusals
-must return `UNAVAILABLE` and retry pushback. These delayed calls require
-the isolated fixture's `Ping` override.
+deadline. The listener must refuse a twelve-second `Ping` after nine
+seconds. With a two-second client timeout, the refusal must arrive at
+least 1.75 seconds after dispatch and before two seconds elapse. Both
+refusals must return `UNAVAILABLE` and retry pushback. These delayed calls
+require the isolated fixture's `Ping` override.
 
 With `RUST_LOG` unset, the check reads both readers' logs and metric
 labels after successful and refused calls. It checks for the gateway and

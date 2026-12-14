@@ -8,10 +8,8 @@ one `GetTreeState` at each reader, and no retry, so neither a cache hit, a
 retry, nor a follower call can pass for the hedge. The relayed winning reply
 must equal both readers' direct answers before and after, at an unchanged tip.
 
-It then times delayed `Ping` calls: one completing inside the gateway's
-10-second unary deadline, one held past the listener's 9-second unary cap, and
-one under a client `grpc-timeout` the listener answers 250 ms early. Results
-carry counts, heights, statuses, and seconds only.
+Delayed `Ping` calls check the 9-second listener cap and a shorter client
+deadline. The client must receive the refusal before its deadline expires.
 """
 
 import threading
@@ -23,10 +21,11 @@ from fleet import READERS
 from transport import HEDGE_MS, count, samples
 
 UNAVAILABLE = 14
+CLIENT_TIMEOUT_SECONDS = 2
 # Ping intervals, client timeout, expected status, and the earliest end in seconds.
 PINGS = (('completion', 8_000_000, '-', OK, 8.0),
          ('listener cap', 12_000_000, '-', UNAVAILABLE, 9.0),
-         ('client deadline', 12_000_000, '2S', UNAVAILABLE, 1.75))
+         ('client deadline', 12_000_000, f'{CLIENT_TIMEOUT_SECONDS}S', UNAVAILABLE, 1.75))
 LATE_SECONDS = 0.5
 PUSHBACK_MS = range(500, 1_501)
 # Readers stay paused at most this long, well inside the 10-second head deadline.
@@ -140,6 +139,9 @@ def _ping(route, label, interval_us, timeout, status, bound):
     head, end = result['head_ns'] / 1e9, result['total_ns'] / 1e9
     require(bound <= head <= end <= bound + LATE_SECONDS,
             f'{label}: head {head:.3f} s, end {end:.3f} s, expected within {LATE_SECONDS} s after {bound} s')
+    if timeout != '-':
+        require(result['total_ns'] < CLIENT_TIMEOUT_SECONDS * 1_000_000_000,
+                f"{label}: end {result['total_ns']} ns, expected before the {timeout} client deadline")
     if status == OK:
         require(len(replies) == 1 and decode('PingResponse', replies[0]).entry >= 1,
                 f'{label}: Ping must send one response')
@@ -148,7 +150,7 @@ def _ping(route, label, interval_us, timeout, status, bound):
         require(not replies, f'{label}: a refused call sent a message')
         require(result['pushback_ms'] in PUSHBACK_MS, f'{label}: the listener retry pushback is missing')
     return dict(status=status, interval_seconds=interval_us / 1e6, grpc_timeout=timeout,
-                bound_seconds=bound, head_seconds=round(head, 3), end_seconds=round(end, 3),
+                bound_seconds=bound, head_seconds=head, end_seconds=end,
                 pushback_ms=result['pushback_ms'])
 
 
