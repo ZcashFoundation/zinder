@@ -167,11 +167,11 @@ class LifecycleTests(unittest.TestCase):
             raise KeyboardInterrupt
 
         with patch.object(fleet.Fleet, '_preflight'), patch.object(fleet.Fleet, '_start', start), \
-                patch.object(fleet.Fleet, '_owned_resources', return_value={}) as owned:
+                patch.object(fleet, 'verify_removed') as owned:
             instance = fleet.Fleet(self.directory)
             with self.assertRaises(KeyboardInterrupt):
                 instance.__enter__()
-        owned.assert_called_once()
+        owned.assert_called_once_with(instance.project)
         self.assertFalse((self.directory / 'secrets').exists())
         instance.close()
         owned.assert_called_once()
@@ -197,7 +197,7 @@ class LifecycleTests(unittest.TestCase):
         instance._started = True
         hung = subprocess.TimeoutExpired(['docker', 'ps'], fleet.COMMAND_TIMEOUT)
         with patch.object(fleet.fixture, 'verify_owner', side_effect=hung) as verify, \
-                patch.object(fleet, 'run') as run, patch.object(fleet.Fleet, '_owned_resources') as owned:
+                patch.object(fleet, 'run') as run, patch.object(fleet, 'verify_removed') as owned:
             with self.assertRaises(subprocess.TimeoutExpired) as raised:
                 instance.close()
         self.assertIs(raised.exception, hung)
