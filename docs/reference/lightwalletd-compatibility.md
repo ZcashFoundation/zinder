@@ -718,7 +718,7 @@ The streaming limits in the table bound specific waits. Whether a response meets
 
 ## Behind an Oblivious HTTP gateway
 
-**No public route is qualified.** Zinder v0.40.1 served the simulated route. Some dense Mainnet ranges exceeded the client limit. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) defines the backend profile for the third-party gateway that ZODL wallets use by default. The [operator runbook](../runbooks/oblivious-http-gateway.md#qualify-a-route) describes how to qualify a deployment.
+**No public route is qualified.** Zinder v0.40.1 served Regtest, a frozen Mainnet snapshot, and a live Testnet payment through a relay simulator. Some dense Mainnet ranges exceeded the client limit. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) defines the backend profile for the third-party gateway that ZODL wallets use by default. The [operator runbook](../runbooks/oblivious-http-gateway.md#qualify-a-route) describes how to qualify a deployment.
 
 | Profile requirement | Current behavior |
 | --- | --- |
@@ -775,9 +775,19 @@ All five pairs reached 128 simultaneous calls. Each burst of 128 successful disj
 
 Every 208-byte Regtest send returned the expected duplicate code `-27`. The table shows a run that reached both concurrency targets. Three earlier bursts of 128 sends peaked at 121 to 123 calls. These results establish no public capacity figure.
 
+### Live Testnet payment with the Vizor wallet engine
+
+After NU8 activation, a restored wallet running the prerelease [Vizor v0.0.68-bonsai.8](https://github.com/chainapsis/vizor-wallet/tree/d69f98cba57ffd21dd1f0df6527bdf35c3270cb9) engine sent 0.1 TAZ through Zinder v0.40.1 on Testnet. The gateway forwarded the payment once. The recipient saw it pending before it was mined in block 4,743,729. Restoring both wallets from seed into fresh databases reproduced their addresses, balances, and transaction histories.
+
+A local driver called the engine's wallet and mempool APIs. A loopback gRPC adapter sealed each request with the ZODL 2.6.0 client. The same operator ran the relay simulator and gateway 2.0.0 on one development host with Zebra 8.0.0-rc.1 and two Zinder readers on PostgreSQL. The gateway started with fresh keys and empty stores.
+
+Stopping the relay made the wallet's tip lookup fail while it fetched the key configuration. The gateway received no request during the outage, and the lookup succeeded after the relay restarted. Network isolation blocked every direct connection, so the run leaves a released app's fallback behavior unverified.
+
 ### Privacy and qualification limits
 
-In one Regtest run, all 38 posts came from the simulator. The gateway received no forwarded address header. All six observed backend connections came from the gateway and used h2c. No forwarded client address reached a reader. Neither reader's default `info` logs nor its metric labels exposed the tested addresses, identifiers, or request parameters.
+In one Regtest run, all 38 posts came from the simulator. The gateway received no forwarded address header. All six observed backend connections came from the gateway and used h2c. No forwarded client address reached a reader.
+
+In a separate [Regtest privacy check](../../scripts/wallet-clients/ohttp/README.md#check-hedging-deadlines-and-reader-privacy), each reader served all five success and refusal cases. The scans before and after the probes found none of the tested addresses, request parameters, or per-call identifiers in either reader's default `info` logs or metric labels. The scans covered transaction IDs in hex and Rust debug byte arrays in both byte orders.
 
 The target deployment still needs its own range timings and ingress log checks. On Testnet a released wallet must restore, sync, send, and observe the mempool with private mode required. When its independent relay is unavailable, the wallet must report failure without retrying directly.
 

@@ -257,10 +257,13 @@ on the target deployment before claiming support for a wallet and route.
    configured to require private mode. Record its version and fallback
    policy. Verify that an independently operated relay reaches this gateway.
    Send once, observe the pending transaction, and check that mining closes
-   the stream. Block this wallet's access to every configured relay during
-   a retry window. Confirm the wallet reports failure and neither opens nor
-   reuses a direct gRPC connection. Restore the route and check transaction
-   status before considering a resubmission.
+   the stream. Block access to every configured relay during a retry
+   window. Monitor attempted connections and traffic on existing connections
+   at the test network boundary. Keep the wallet's routing policy unchanged
+   and block direct requests before they reach a public server. Confirm
+   that the wallet reports failure without attempting a direct gRPC
+   connection or reusing one. Restore the route and check transaction status
+   before considering a resubmission.
 5. On the target Mainnet deployment, use a release build. Request a dense
    10,000-block range in one call. Time dispatch to the first message, gaps
    between messages, and the last message to authenticated completion.
