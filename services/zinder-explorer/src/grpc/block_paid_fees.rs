@@ -6,7 +6,7 @@ use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalTransactionFacts, ChainEpoch, PendingTransactionFee,
-    TransactionFeeBasis, TransparentOutPoint, block_spent_outpoints,
+    TransactionFeeBasis, TransparentOutPoint, TransparentOutputFact, block_spent_outpoints,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
 use zinder_query::CanonicalReader;
@@ -124,8 +124,53 @@ impl RetainedBlockFees {
     }
 }
 
+/// The transparent outputs a block's transactions create, keyed by outpoint,
+/// with the position of the transaction that creates each.
+///
+/// Both fee paths and `BlockTransactions` resolve a spend of an output
+/// created earlier in the same block through this one index.
+pub(crate) struct BlockOutputs<'block>(
+    HashMap<TransparentOutPoint, (usize, &'block TransparentOutputFact)>,
+);
+
+impl<'block> BlockOutputs<'block> {
+    /// Indexes the outputs `transactions` create.
+    pub(crate) fn index(transactions: &'block [CanonicalTransactionFacts]) -> Self {
+        let mut outputs = HashMap::with_capacity(
+            transactions
+                .iter()
+                .map(|transaction| transaction.transparent_outputs.len())
+                .sum(),
+        );
+        for (position, transaction) in transactions.iter().enumerate() {
+            let transaction_id = transaction.public_facts.transaction_id;
+            for output in &transaction.transparent_outputs {
+                outputs.insert(
+                    TransparentOutPoint::new(transaction_id, output.output_index),
+                    (position, output),
+                );
+            }
+        }
+        Self(outputs)
+    }
+
+    /// Returns the output at `outpoint` when a transaction before position
+    /// `spender` in the block creates it.
+    pub(crate) fn created_before(
+        &self,
+        outpoint: &TransparentOutPoint,
+        spender: usize,
+    ) -> Option<&'block TransparentOutputFact> {
+        self.0
+            .get(outpoint)
+            .filter(|(position, _)| *position < spender)
+            .map(|(_, output)| *output)
+    }
+}
+
 /// Extracted per-block transparent inputs, intra-block outputs, and fee bases.
 pub(crate) struct BlockFeeInputs {
+    /// Values of the same-block outputs the fee inputs spend.
     intra_block_outputs: HashMap<TransparentOutPoint, u64>,
     non_coinbase_txs: Vec<TxFeeInputs>,
     external_outpoints: Vec<TransparentOutPoint>,
@@ -152,27 +197,29 @@ impl BlockFeeInputs {
     /// [`TransactionFeeBasis::Unknown`] or refused as an impossible fee. A transaction whose
     /// fee is known without previous outputs adds no outpoint and spends no input budget.
     pub(crate) fn from_transactions(transactions: &[CanonicalTransactionFacts]) -> Option<Self> {
+        Self::from_outputs(transactions, &BlockOutputs::index(transactions))
+    }
+
+    /// Collects the fee inputs as [`from_transactions`](Self::from_transactions)
+    /// does, with `outputs` indexing the outputs `transactions` create.
+    pub(crate) fn from_outputs(
+        transactions: &[CanonicalTransactionFacts],
+        outputs: &BlockOutputs<'_>,
+    ) -> Option<Self> {
         let mut intra_block_outputs = HashMap::new();
         let mut non_coinbase_txs = Vec::new();
         let mut external_outpoints = Vec::new();
         let mut transparent_input_count = 0_usize;
 
-        for transaction in transactions {
-            let txid = transaction.public_facts.transaction_id;
+        for (position, transaction) in transactions.iter().enumerate() {
             if !transaction.public_facts.is_coinbase {
                 let parsed = collect_non_coinbase_tx_fee_inputs(
                     transaction,
-                    &intra_block_outputs,
-                    &mut external_outpoints,
+                    |outpoint| outputs.created_before(outpoint, position),
+                    (&mut intra_block_outputs, &mut external_outpoints),
                     &mut transparent_input_count,
                 )?;
                 non_coinbase_txs.push(parsed);
-            }
-            for output in &transaction.transparent_outputs {
-                intra_block_outputs.insert(
-                    TransparentOutPoint::new(txid, output.output_index),
-                    output.value_zat,
-                );
             }
         }
 
@@ -236,10 +283,13 @@ impl BlockFeeInputs {
     }
 }
 
-fn collect_non_coinbase_tx_fee_inputs(
+fn collect_non_coinbase_tx_fee_inputs<'block>(
     transaction: &CanonicalTransactionFacts,
-    intra_block_outputs: &HashMap<TransparentOutPoint, u64>,
-    external_outpoints: &mut Vec<TransparentOutPoint>,
+    created_earlier: impl Fn(&TransparentOutPoint) -> Option<&'block TransparentOutputFact>,
+    (intra_block_outputs, external_outpoints): (
+        &mut HashMap<TransparentOutPoint, u64>,
+        &mut Vec<TransparentOutPoint>,
+    ),
     transparent_input_count: &mut usize,
 ) -> Option<TxFeeInputs> {
     let basis = TransactionFeeBasis::new(
@@ -263,8 +313,11 @@ fn collect_non_coinbase_tx_fee_inputs(
     let mut spent_outpoints = Vec::with_capacity(transaction.transparent_inputs.len());
     for input in &transaction.transparent_inputs {
         *transparent_input_count = transparent_input_count.saturating_add(1);
-        if !intra_block_outputs.contains_key(&input.spent_outpoint) {
-            external_outpoints.push(input.spent_outpoint);
+        match created_earlier(&input.spent_outpoint) {
+            Some(output) => {
+                intra_block_outputs.insert(input.spent_outpoint, output.value_zat);
+            }
+            None => external_outpoints.push(input.spent_outpoint),
         }
         spent_outpoints.push(input.spent_outpoint);
     }

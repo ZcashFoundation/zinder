@@ -6,7 +6,7 @@ use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
     BlockId, CanonicalBlockFacts, CanonicalTransactionFacts, ChainEpoch, NetworkUpgradeActivations,
-    TransactionId, TransparentLock, TransparentOutPoint, block_spent_outpoints,
+    TransparentLock, TransparentOutPoint, block_spent_outpoints,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
 use zinder_materialized_views::MaterializedViewRead;
@@ -23,7 +23,7 @@ use zinder_proto::v1::{
 use zinder_query::CanonicalReader;
 use zinder_store::{BlockHashLookup, chain_epoch_message};
 
-use super::block_paid_fees::BlockFeeInputs;
+use super::block_paid_fees::{BlockFeeInputs, BlockOutputs};
 use super::canonical_read::{
     ExplorerCanonicalSource, internal_storage_error, join_block_summary_with_header,
 };
@@ -162,18 +162,21 @@ async fn read_block_transactions_with_budget(
         ExplorerError::internal(format!("materialized view read task failed: {error}"))
     })??;
 
+    let block_transactions = &initial.facts.transactions;
+    let outputs = BlockOutputs::index(block_transactions);
     // A block above the recorded heights reports only the outputs it spends
     // from earlier in the block, so only fees those outputs settle are known.
     let prevouts = initial.recorded_prevouts.take().unwrap_or_else(|| {
-        same_block_prevouts(&initial.facts.transactions, query.max_prevout_script_bytes)
+        same_block_prevouts(block_transactions, &outputs, query.max_prevout_script_bytes)
     });
-    summary.paid_fees_collected_zat =
-        BlockFeeInputs::from_transactions(&initial.facts.transactions).and_then(|fee_inputs| {
+    summary.paid_fees_collected_zat = BlockFeeInputs::from_outputs(block_transactions, &outputs)
+        .and_then(|fee_inputs| {
             fee_inputs.compute_paid_fees(|outpoint| {
                 prevouts.get(outpoint).map(|(amount_zat, _)| *amount_zat)
             })
         });
-    let transactions = encode_block_transactions(&initial.facts.transactions, &prevouts)?;
+    drop(outputs);
+    let transactions = encode_block_transactions(block_transactions, &prevouts)?;
 
     Ok(BlockTransactionsOutcome {
         epoch: initial.epoch,
@@ -259,18 +262,19 @@ async fn read_recorded_block_prevouts(
 }
 
 /// Returns the outputs created earlier in the same block that the block's
-/// inputs spend, with scripts while they fit `max_script_bytes`.
+/// inputs spend, looked up in `outputs`, with scripts while they fit
+/// `max_script_bytes`.
 ///
 /// Scripts are copied in block order, as a record read copies them, and from
 /// the first script that does not fit, outputs carry only their values.
 fn same_block_prevouts(
     transactions: &[CanonicalTransactionFacts],
+    outputs: &BlockOutputs<'_>,
     max_script_bytes: u64,
 ) -> HashMap<TransparentOutPoint, ResolvedPrevout> {
-    let mut earlier: HashMap<TransactionId, &CanonicalTransactionFacts> = HashMap::new();
     let mut prevouts = HashMap::new();
     let mut script_budget = Some(max_script_bytes);
-    for transaction in transactions {
+    for (position, transaction) in transactions.iter().enumerate() {
         let spent = transaction
             .transparent_inputs
             .iter()
@@ -282,22 +286,16 @@ fn same_block_prevouts(
                     .map(|input| input.spent_outpoint),
             );
         for outpoint in spent {
-            let Some(output) = earlier.get(&outpoint.transaction_id).and_then(|creating| {
-                creating
-                    .transparent_outputs
-                    .iter()
-                    .find(|output| output.output_index == outpoint.output_index)
-            }) else {
+            let Some(output) = outputs.created_before(&outpoint, position) else {
                 continue;
             };
-            let script = output.script_pub_key().and_then(|script| {
-                let left = script_budget?.checked_sub(u64::try_from(script.len()).ok()?);
-                script_budget = left;
-                left.map(|_| script.to_vec())
+            let script = script_budget.and_then(|budget| {
+                let script = output.script_pub_key()?;
+                script_budget = budget.checked_sub(u64::try_from(script.len()).ok()?);
+                script_budget.map(|_| script.to_vec())
             });
             prevouts.insert(outpoint, (output.value_zat, script));
         }
-        earlier.insert(transaction.public_facts.transaction_id, transaction);
     }
     prevouts
 }
@@ -484,10 +482,11 @@ mod tests {
     use prost::Message as _;
     use tempfile::TempDir;
     use zinder_core::{
-        LockTime, Network, PrivacyShape, TransactionComponentCounts, TransactionId,
-        TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentLockHash, TransparentOutPoint, TransparentSpendFact,
-        TransparentUnspentOutput, wire::encode_rpc_block_hash_hex,
+        LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+        TransactionId, TransactionIntrinsicValueBalances, TransactionLocation,
+        TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLockHash,
+        TransparentOutPoint, TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
+        wire::encode_rpc_block_hash_hex,
     };
     use zinder_materialized_views::{
         BlockSummaryConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
@@ -1006,5 +1005,80 @@ mod tests {
             [Some(10_000), Some(10_000)]
         );
         Ok(())
+    }
+
+    fn outpoint(tag: u8, output_index: u32) -> TransparentOutPoint {
+        TransparentOutPoint::new(TransactionId::from_bytes([tag; 32]), output_index)
+    }
+
+    /// A transaction tagged `tag` that spends `spent` and creates one script
+    /// output per entry of `outputs`.
+    fn transaction(
+        tag: u8,
+        spent: &[TransparentOutPoint],
+        outputs: &[(u64, &[u8])],
+    ) -> CanonicalTransactionFacts {
+        CanonicalTransactionFacts {
+            public_facts: supported_tx_facts(TransactionId::from_bytes([tag; 32]), false),
+            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0; 32]),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+            transparent_inputs: spent
+                .iter()
+                .zip(0_u32..)
+                .map(|(spent, index)| TransparentInputFact::new(index, *spent))
+                .collect(),
+            transparent_outputs: outputs
+                .iter()
+                .zip(0_u32..)
+                .map(|((value_zat, script), index)| {
+                    TransparentOutputFact::script(index, *value_zat, script.to_vec())
+                })
+                .collect(),
+            post_quantum_inputs: Vec::new(),
+            lockbox_deposits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn same_block_inputs_resolve_earlier_outputs_with_scripts_within_the_budget() {
+        let transactions = [
+            transaction(
+                0x71,
+                &[],
+                &[
+                    (1_000, &[1, 2, 3]),
+                    (2_000, &[4, 5, 6]),
+                    (3_000, &[7, 8, 9]),
+                ],
+            ),
+            transaction(
+                0x72,
+                &[
+                    outpoint(0x71, 0),
+                    outpoint(0x71, 1),
+                    outpoint(0x71, 2),
+                    outpoint(0x73, 0),
+                    outpoint(0x71, 9),
+                ],
+                &[],
+            ),
+            transaction(0x73, &[], &[(4_000, &[0])]),
+        ];
+        let outputs = BlockOutputs::index(&transactions);
+        let prevouts = same_block_prevouts(&transactions, &outputs, 7);
+        assert_eq!(
+            [0, 1, 2].map(|index| prevouts.get(&outpoint(0x71, index)).cloned()),
+            [
+                Some((1_000, Some(vec![1, 2, 3]))),
+                Some((2_000, Some(vec![4, 5, 6]))),
+                Some((3_000, None)),
+            ],
+            "scripts stop at the first that does not fit, and values continue"
+        );
+        assert_eq!(
+            prevouts.len(),
+            3,
+            "an output created later in the block, or never, resolves nothing"
+        );
     }
 }
