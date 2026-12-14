@@ -1,6 +1,7 @@
 //! Typed errors and URL credential redaction for `zinder-postgres`.
 
 use thiserror::Error;
+use tokio_postgres::error::SqlState;
 use url::Url;
 use zinder_core::{BlockHeight, ShieldedProtocol};
 use zinder_segment_store::SegmentBlobError;
@@ -161,6 +162,22 @@ pub enum PostgresStoreError {
         reason: String,
     },
 
+    /// The node's activation table differs from the admitted schedule at or
+    /// below the visible tip, so the writer refuses the store unchanged.
+    ///
+    /// A chain that shares this network's genesis but activates upgrades
+    /// differently needs its own store.
+    #[error(
+        "postgres canonical admission refused: node activation table differs from admitted schedule revision {admitted_revision} at or below canonical tip {tip}; a chain that activates upgrades differently needs its own store",
+        tip = .canonical_tip_height.value()
+    )]
+    NetworkUpgradeScheduleConflict {
+        /// Schedule revision the store admitted.
+        admitted_revision: u64,
+        /// Visible tip height through which the tables must agree.
+        canonical_tip_height: BlockHeight,
+    },
+
     /// Writer fence lease was preempted or expired while executing a write transition.
     #[error("canonical writer fence term {expected_term} lost: {reason}")]
     WriterFenceLost {
@@ -230,6 +247,13 @@ pub enum PostgresStoreError {
         reason: &'static str,
     },
 
+    /// A chain-event cursor was issued by a store this one replaced.
+    #[error("stream cursor was issued by a replaced store: {reason}")]
+    EventCursorStoreReplaced {
+        /// Validation failure reason.
+        reason: &'static str,
+    },
+
     /// Cursor references an event sequence pruned below the retention floor.
     #[error(
         "stream cursor expired: event sequence {event_sequence}, oldest retained {oldest_retained_sequence}"
@@ -267,6 +291,20 @@ pub enum PostgresStoreError {
     /// Operation aborted via cooperative cancellation.
     #[error("postgres operation cancelled")]
     Cancelled,
+
+    /// A spent-output record or run broke the record's rules.
+    #[error("spent-output record: {source}")]
+    SpentOutputRecord {
+        /// The rule the record or run broke.
+        #[source]
+        source: zinder_store::CanonicalStoreError,
+    },
+}
+
+impl From<zinder_store::CanonicalStoreError> for PostgresStoreError {
+    fn from(source: zinder_store::CanonicalStoreError) -> Self {
+        Self::SpentOutputRecord { source }
+    }
 }
 
 impl PostgresStoreError {
@@ -296,8 +334,31 @@ impl PostgresStoreError {
     }
 
     pub(crate) fn sql(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        if error.is_closed()
+            || std::error::Error::source(error)
+                .and_then(<dyn std::error::Error>::downcast_ref::<std::io::Error>)
+                .is_some_and(|source| {
+                    matches!(
+                        source.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::NotConnected
+                            // A restarting server removes its Unix socket until it listens again.
+                            | std::io::ErrorKind::NotFound
+                    )
+                })
+        {
+            return Self::Connect {
+                operation,
+                detail: error.to_string(),
+            };
+        }
         if let Some(db_error) = error.as_db_error()
-            && db_error.code() == &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+            && db_error.code() == &SqlState::T_R_SERIALIZATION_FAILURE
         {
             let mut detail = db_error.message().to_owned();
             if let Some(context) = db_error.detail() {
@@ -314,6 +375,32 @@ impl PostgresStoreError {
         }
     }
 
+    /// Whether a new connection can recover a disconnected or stalled writer. SQL errors
+    /// unrelated to connection loss, including authentication refusals, fail closed.
+    #[must_use]
+    pub fn is_connection_failure(&self) -> bool {
+        let Self::Sql {
+            code: Some(code), ..
+        } = self
+        else {
+            return matches!(
+                self,
+                Self::Connect { .. } | Self::ReadDeadlineElapsed { .. }
+            );
+        };
+        matches!(
+            SqlState::from_code(code),
+            SqlState::CONNECTION_EXCEPTION
+                | SqlState::CONNECTION_DOES_NOT_EXIST
+                | SqlState::CONNECTION_FAILURE
+                | SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
+                | SqlState::TRANSACTION_RESOLUTION_UNKNOWN
+                | SqlState::ADMIN_SHUTDOWN
+                | SqlState::CRASH_SHUTDOWN
+                | SqlState::CANNOT_CONNECT_NOW
+        )
+    }
+
     /// Returns whether this error is non-recoverable for a stateless reader runtime.
     #[must_use]
     pub const fn is_fatal_for_reader(&self) -> bool {
@@ -322,6 +409,7 @@ impl PostgresStoreError {
             Self::Config { .. }
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
+                | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::ArtifactCorrupt { .. }
         )
     }
@@ -334,8 +422,55 @@ impl PostgresStoreError {
             Self::Config { .. }
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
+                | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_reconnects_only_for_connection_failures() {
+        let sql = |code: &str| PostgresStoreError::Sql {
+            operation: "opening writer",
+            code: Some(code.to_owned()),
+            detail: String::new(),
+        };
+        assert!(sql("08006").is_connection_failure());
+        assert!(sql("57P03").is_connection_failure());
+        assert!(!sql("28P01").is_connection_failure());
+        assert!(!sql("42P01").is_connection_failure());
+        assert!(!sql("57014").is_connection_failure());
+        assert!(!PostgresStoreError::admission("wrong network").is_connection_failure());
+        assert!(
+            !PostgresStoreError::WriteDeadlineElapsed {
+                operation: "publishing standard fees",
+            }
+            .is_connection_failure()
+        );
+        assert!(
+            !PostgresStoreError::WriterFenceLost {
+                expected_term: 1,
+                reason: "preempted".to_owned(),
+            }
+            .is_connection_failure()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_unix_socket_is_a_connection_failure() -> Result<(), String> {
+        let missing = std::env::temp_dir().join("zinder-missing-postgres-socket-directory");
+        let config = format!("host={} user=zinder dbname=zinder", missing.display());
+        let Err(error) = tokio_postgres::connect(&config, tokio_postgres::NoTls).await else {
+            return Err("connected to a socket that does not exist".to_owned());
+        };
+        let classified = PostgresStoreError::sql("opening writer", &error);
+        assert!(classified.is_connection_failure(), "{classified}");
+        assert!(!classified.is_fatal_for_writer(), "{classified}");
+        Ok(())
     }
 }

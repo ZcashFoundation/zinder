@@ -1,7 +1,0 @@
-kind: changed
-body: 'In wallet and light-wallet modes, a RocksDB `zinder-compat-lightwalletd` reader starts catch-up as soon as ingest announces a commit and publishes the new tip once the usual admission checks pass. The configured catch-up interval remains the fallback while the subscription reconnects.'
-time: 2026-12-12T05:40:00Z
-custom:
-    Bump: patch
-    PR: "1119"
-    Upgrade: compatible

@@ -28,8 +28,8 @@ use zinder_ingest::{
     run_canonical_writer_with_control,
 };
 use zinder_proto::v1::{
+    chain::{ChainEventEnvelope, chain_event_envelope},
     ingest::ingest_control_client::IngestControlClient,
-    wallet::{ChainEventEnvelope, chain_event_envelope},
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::NodeSource;
@@ -98,6 +98,7 @@ async fn canonical_writer_publishes_visible_reorg_for_invalidated_zebra_suffix()
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
     };
     let (canonical, commands) = canonical_control_channel();
@@ -239,7 +240,7 @@ async fn wait_for_visible_height(
 
 async fn wait_for_reorg(
     events: &mut tonic::Streaming<ChainEventEnvelope>,
-) -> Result<zinder_proto::v1::wallet::ChainReorged> {
+) -> Result<zinder_proto::v1::chain::ChainReorged> {
     let started = Instant::now();
     while started.elapsed() < OBSERVE_TIMEOUT {
         let remaining = OBSERVE_TIMEOUT.saturating_sub(started.elapsed());
@@ -269,5 +270,6 @@ fn visible_event_end_height(envelope: &ChainEventEnvelope) -> Option<u32> {
         chain_event_envelope::Event::ChainReorged(reorged) => {
             reorged.committed.as_ref().map(|range| range.end_height)
         }
+        chain_event_envelope::Event::CursorAdvanced(_) => None,
     }
 }

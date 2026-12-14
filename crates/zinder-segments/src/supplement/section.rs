@@ -2,12 +2,12 @@
 //! `Tag 2` extensible canonical metadata) inside `ZSTSUP01` decompressed records.
 
 use zinder_core::{
-    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts,
-    CompactBlockArtifact, CompactTransaction, CompactTransparentInput, CompactTransparentOutput,
-    ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
-    TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
+    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
+    CompactTransaction, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
+    LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
+    UnsupportedSection,
     wire::{
         STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
         decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
@@ -215,7 +215,7 @@ pub struct CanonicalBlockSupplement {
 
 impl CanonicalBlockSupplement {
     /// Builds a [`CanonicalBlockSupplement`] from [`CanonicalBlockFacts`] and an
-    /// optional matching [`CompactBlockArtifact`] for `fee_zat` and Tag-1 matching.
+    /// optional matching [`CompactBlock`] for `fee_zat` and Tag-1 matching.
     ///
     /// # Errors
     ///
@@ -224,9 +224,9 @@ impl CanonicalBlockSupplement {
     /// on index conversion overflow.
     pub fn from_canonical_facts(
         facts: &CanonicalBlockFacts,
-        compact_block: Option<&CompactBlockArtifact>,
+        compact_block: Option<&CompactBlock>,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let compact_txs = compact_block.map_or(&[][..], CompactBlockArtifact::transactions);
+        let compact_txs = compact_block.map_or(&[][..], CompactBlock::transactions);
         check_compact_facts_alignment(facts, compact_txs)?;
         let mut transactions = Vec::with_capacity(facts.transactions.len());
         let mut compact_cursor = 0_usize;
@@ -613,10 +613,10 @@ fn derive_transparent_output_facts(
     Ok(derived)
 }
 
-/// Extracts Tag-1 compact transparent supplement entries from a [`CompactBlockArtifact`].
+/// Extracts Tag-1 compact transparent supplement entries from a [`CompactBlock`].
 #[must_use]
 pub fn transparent_supplement_from_compact(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
 ) -> Vec<CompactTransparentSupplementTx> {
     block
         .transactions()

@@ -17,7 +17,7 @@ use zinder_core::{
     UnixTimestampMillis,
     wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
-use zinder_proto::{v1::wallet, wire::mempool_entry_message};
+use zinder_proto::{v1::chain, wire::mempool_entry_message};
 use zinder_testkit::{FixtureBlock, completed_subtree_frontier};
 
 use super::{
@@ -445,24 +445,24 @@ async fn mempool_snapshot_events_and_broadcast_reach_the_backend() -> eyre::Resu
 }
 
 /// The writer's mempool events for `entry`: observed, then mined at `tip`.
-fn mempool_event_messages(entry: &MempoolEntry, tip: BlockId) -> [wallet::MempoolEventEnvelope; 2] {
+fn mempool_event_messages(entry: &MempoolEntry, tip: BlockId) -> [chain::MempoolEventEnvelope; 2] {
     [
-        wallet::MempoolEventEnvelope {
+        chain::MempoolEventEnvelope {
             cursor: vec![1],
             event_sequence: 1,
             source_observed_unix_millis: 1_774_670_400_001,
-            event: Some(wallet::mempool_event_envelope::Event::Added(
-                wallet::MempoolAddedEvent {
+            event: Some(chain::mempool_event_envelope::Event::Added(
+                chain::MempoolAddedEvent {
                     entry: Some(mempool_entry_message(entry)),
                 },
             )),
         },
-        wallet::MempoolEventEnvelope {
+        chain::MempoolEventEnvelope {
             cursor: vec![2],
             event_sequence: 2,
             source_observed_unix_millis: 1_774_670_400_002,
-            event: Some(wallet::mempool_event_envelope::Event::Mined(
-                wallet::MempoolMinedEvent {
+            event: Some(chain::mempool_event_envelope::Event::Mined(
+                chain::MempoolMinedEvent {
                     transaction_id: encode_rpc_transaction_id_hex(entry.transaction_id()),
                     mined_height: tip.height.value(),
                     block_hash: encode_rpc_block_hash_hex(tip.hash),

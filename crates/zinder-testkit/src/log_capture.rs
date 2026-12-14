@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use tracing::field::{Field, Visit};
@@ -166,6 +166,13 @@ impl LogCapture {
         target_filter: Option<String>,
         dispatch: impl FnOnce(CaptureLayer) -> Dispatch,
     ) -> Self {
+        // With a single dispatcher, a thread outside the capture can disable
+        // a callsite for every thread (tokio-rs/tracing#3611). Register the
+        // uncaptured case without installing a global subscriber.
+        static UNCAPTURED: LazyLock<Dispatch> =
+            LazyLock::new(|| Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        LazyLock::force(&UNCAPTURED);
+
         let events: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let spans: Arc<Mutex<Vec<CapturedSpan>>> = Arc::new(Mutex::new(Vec::new()));
         let dispatch = dispatch(CaptureLayer {
@@ -387,11 +394,14 @@ mod tests {
 
     #[test]
     fn unscoped_capture_records_only_where_it_is_installed() {
+        fn emit(message: &'static str) {
+            info!(target: "zinder::test", "{message}");
+        }
+
         let capture = LogCapture::unscoped();
-        info!(target: "zinder::test", "not installed yet");
-        tracing::dispatcher::with_default(&capture.dispatch(), || {
-            info!(target: "zinder::test", "installed");
-        });
+        emit("not installed yet");
+        tracing::dispatcher::with_default(&capture.dispatch(), || emit("installed"));
+        emit("no longer installed");
         let events = capture.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].message(), "installed");

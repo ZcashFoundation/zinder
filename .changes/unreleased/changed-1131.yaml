@@ -1,7 +1,0 @@
-kind: changed
-body: 'In wallet mode, `zinder-compat-lightwalletd` keeps a replaced view only while a request still needs it, for at most 60 seconds. Concurrent long-running requests can still occupy all serving generations and delay publication, while native `zinder-query` retains exposed epochs for its configured window.'
-time: 2026-12-12T07:24:10Z
-custom:
-    Bump: patch
-    PR: "1131"
-    Upgrade: compatible

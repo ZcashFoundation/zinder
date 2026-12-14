@@ -13,13 +13,15 @@ use tokio::net::TcpListener;
 use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{Network, TransactionId};
-use zinder_proto::v1::wallet::{
-    self, address_lookup::Selector, wallet_query_client::WalletQueryClient,
+use zinder_proto::v1::{
+    chain,
+    wallet::{self, address_lookup::Selector},
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
-    ReadinessState, RuntimeService, SupervisedRuntime, install_runtime_tracing_from_sources,
+    ReadinessState, SupervisedRuntime, install_runtime_tracing_from_sources,
 };
+use zinder_testkit::NativeIndexClients;
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     client_address_privacy::{
@@ -31,8 +33,8 @@ use zinder_testkit::{
 
 use super::{QueryListener, serve_listener};
 use crate::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 
@@ -94,7 +96,7 @@ impl CapturedListener {
         .await?;
         let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control)
             .with_node_broadcast(Some(broadcaster));
-        let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+        let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
         let server = CapturingServerRuntime::start()?;
         let (client_address, proxy_protocol) = match origin {
@@ -113,7 +115,7 @@ impl CapturedListener {
         };
         let runtime = server.runtime()?;
         let _entered = runtime.enter();
-        let supervision = SupervisedRuntime::new(RuntimeService::Query);
+        let supervision = SupervisedRuntime::new(crate::runtime::SERVICE.name);
         let readiness = Readiness::new(ReadinessState::ready(Some(TIP)));
         let incoming = std::net::TcpListener::bind("127.0.0.1:0")?;
         incoming.set_nonblocking(true)?;
@@ -128,9 +130,10 @@ impl CapturedListener {
             tls: None,
             range_admission: RangeAdmissionPolicy::default(),
         };
+        let servers = adapter.into_servers();
         runtime.spawn(serve_listener(
             &supervision,
-            adapter.into_server(),
+            (servers.chain, Some(servers.wallet)),
             Some(incoming),
             &listener,
             &readiness,
@@ -196,10 +199,10 @@ async fn settle<T>(call: impl Future<Output = Result<tonic::Response<T>, Status>
 
 /// Calls every transparent and transaction method.
 async fn drive_transparent_and_transaction_methods(
-    wallet: &mut WalletQueryClient<OriginChannel>,
+    wallet: &mut NativeIndexClients<OriginChannel>,
 ) -> Result<()> {
     let [start_height, utxo_height, end_height] = REQUESTED_HEIGHTS;
-    settle(wallet.transparent_address_unspent_outputs(
+    settle(wallet.wallet.transparent_address_unspent_outputs(
         wallet::TransparentAddressUnspentOutputsRequest {
             address: Some(by_address()),
             start_height: utxo_height,
@@ -209,14 +212,16 @@ async fn drive_transparent_and_transaction_methods(
     ))
     .await;
     settle(
-        wallet.transparent_address_balances(wallet::TransparentAddressBalancesRequest {
-            addresses: vec![by_address(), by_lock_hash()],
-            at_epoch_id: None,
-            at_visible_tip: None,
-        }),
+        wallet
+            .wallet
+            .transparent_address_balances(wallet::TransparentAddressBalancesRequest {
+                addresses: vec![by_address(), by_lock_hash()],
+                at_epoch_id: None,
+                at_visible_tip: None,
+            }),
     )
     .await;
-    if let Some(mut pages) = settle(wallet.transparent_addresses_unspent_outputs(
+    if let Some(mut pages) = settle(wallet.wallet.transparent_addresses_unspent_outputs(
         wallet::TransparentAddressesUnspentOutputsRequest {
             addresses: vec![by_lock_hash()],
             start_height: utxo_height,
@@ -228,7 +233,7 @@ async fn drive_transparent_and_transaction_methods(
     {
         while let Ok(Some(Ok(_))) = tokio::time::timeout(CALL_LIMIT, pages.next()).await {}
     }
-    settle(wallet.transparent_address_tx_ids_in_range(
+    settle(wallet.wallet.transparent_address_tx_ids_in_range(
         wallet::TransparentAddressTxIdsInRangeRequest {
             address: Some(by_address()),
             start_height,
@@ -238,9 +243,9 @@ async fn drive_transparent_and_transaction_methods(
         },
     ))
     .await;
-    settle(wallet.transparent_outpoint_spend_status(
+    settle(wallet.wallet.transparent_outpoint_spend_status(
         wallet::TransparentOutpointSpendStatusRequest {
-            outpoints: vec![wallet::OutPoint {
+            outpoints: vec![chain::OutPoint {
                 transaction_id: SPENT_TRANSACTION.to_owned(),
                 output_index: 3,
             }],
@@ -249,18 +254,18 @@ async fn drive_transparent_and_transaction_methods(
         },
     ))
     .await;
-    settle(wallet.transaction(wallet::TransactionRequest {
+    settle(wallet.chain.transaction(chain::TransactionRequest {
         transaction_id: LOOKED_UP_TRANSACTION.to_owned(),
         at_epoch_id: None,
         at_visible_tip: None,
         status_only: false,
     }))
     .await;
-    let broadcast = settle(
-        wallet.broadcast_transaction(wallet::BroadcastTransactionRequest {
+    let broadcast = settle(wallet.chain.broadcast_transaction(
+        chain::BroadcastTransactionRequest {
             raw_transaction: SENT_TRANSACTION.to_vec(),
-        }),
-    )
+        },
+    ))
     .await;
     ensure!(
         broadcast.is_some(),
@@ -278,10 +283,12 @@ async fn records_no_client_address_beside_request_parameters(
     if !is_trace_export_child() {
         return run_with_trace_export(module_path!(), test).await;
     }
-    let (_tracing, _merged) = install_runtime_tracing_from_sources(RuntimeService::Query, None)?;
+    let (_tracing, _merged) =
+        install_runtime_tracing_from_sources(crate::runtime::SERVICE.name, None)?;
     let listener = CapturedListener::start(origin).await?;
     let channel = OriginChannel::connect(listener.address, origin).await?;
-    drive_transparent_and_transaction_methods(&mut WalletQueryClient::new(channel.clone())).await?;
+    drive_transparent_and_transaction_methods(&mut NativeIndexClients::new(channel.clone()))
+        .await?;
     ensure!(
         listener.node.call_count() == 1,
         "the node must receive the broadcast"
@@ -345,13 +352,13 @@ async fn a_served_tree_state_names_no_requested_height_in_a_metric_label() -> Re
     let listener = CapturedListener::start(ClientOrigin::Peer).await?;
     let channel = OriginChannel::connect(listener.address, ClientOrigin::Peer).await?;
     let served = settle(
-        WalletQueryClient::new(channel.clone()).tree_state_at_height(
-            wallet::TreeStateAtHeightRequest {
+        NativeIndexClients::new(channel.clone())
+            .chain
+            .tree_state_at_height(chain::TreeStateAtHeightRequest {
                 height: GENESIS,
                 at_epoch_id: None,
                 at_visible_tip: None,
-            },
-        ),
+            }),
     )
     .await;
     ensure!(

@@ -54,8 +54,7 @@ use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonic
 
 use crate::common::regtest_activation_records;
 
-const REGTEST_BLOCK_1: &str =
-    include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
+const REGTEST_BLOCK_1: &str = zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1;
 /// Byte offsets inside the z3 Regtest block-1 fixture that let one captured
 /// block become a connected chain: the header's parent hash, and the
 /// coinbase script's `OP_N` height push.
@@ -492,7 +491,7 @@ async fn tip_replay_cli_replays_fixture_blocks_and_matches_a_rebuilt_wallet() ->
     let scratch = inputs.directory.path().join("scratch");
     let report_path = inputs.directory.path().join("report.json");
 
-    let output = run_tip_replay(
+    let output = tip_replay_command(
         &inputs,
         &inputs.fixture(),
         &[
@@ -504,8 +503,17 @@ async fn tip_replay_cli_replays_fixture_blocks_and_matches_a_rebuilt_wallet() ->
             "2",
             "--keep-scratch",
         ],
-    )?;
+    )
+    .env("RUST_LOG", "zinder::store=info")
+    .output()?;
     require_success(&output, "tip replay")?;
+    let admissions = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| {
+            line.contains("canonical_store_admission_timed") && line.contains("canonical_primary")
+        })
+        .count();
+    assert_eq!(admissions, 2, "each repeat accepts its canonical writer");
 
     assert_eq!(tree_digest(&inputs.canonical_store())?, canonical_before);
     assert_eq!(tree_digest(&inputs.wallet_store())?, wallet_before);

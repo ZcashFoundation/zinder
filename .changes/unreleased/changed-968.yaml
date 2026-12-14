@@ -1,7 +1,0 @@
-kind: changed
-body: '`CompactBlockSyncCheckpoint` is now an opaque token. Save `checkpoint.to_bytes()` with each applied block and restore it with `CompactBlockSyncCheckpoint::from_bytes`. Discard pre-token checkpoints and restart from a trusted wallet state. Tokens work across replicas on the same network. The checksum detects corruption but does not authenticate the token. After a reorg, `sync_compact_blocks` can rewind to the highest recorded locator block still on the chain, even after a restart.'
-time: 2026-12-02T12:53:08Z
-custom:
-    Bump: major
-    PR: "968"
-    Upgrade: compatible

@@ -12,7 +12,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -50,7 +50,7 @@ pub enum ReadinessInput {
     CanonicalCatchup,
     /// Outcome of the latest materialized-view secondary catch-up.
     MaterializedViewCatchup,
-    /// Whether the `WalletQuery` a composing runtime calls confirms the
+    /// Whether the `ChainIndex` a composing runtime calls confirms the
     /// canonical tip it serves, as [`follow_wallet_upgrade_hold`] records it.
     WalletQueryTip,
 }
@@ -77,12 +77,14 @@ impl ReadinessInput {
 /// canonical-writer readiness and carries the reported heights. An input is
 /// either required, so its refusing cause closes the traffic gate, or a
 /// dependency, declared with [`Self::with_dependency_inputs`], whose refusing
-/// cause is reported as degraded while the runtime keeps serving.
+/// cause is reported as degraded while the runtime keeps serving. A dependency
+/// passed to [`Self::holding_traffic_while_starting`] refuses traffic like a
+/// required input until its first cause other than `starting`.
 ///
 /// Precedence is fixed: shutdown first, then any input, required or
 /// dependency, reporting a canonical writer's `reorg_window_exceeded` halt,
-/// then a refusing admission state, then refusing required inputs in
-/// [`ReadinessInput`] declaration order. Otherwise the admission state,
+/// then a refusing admission state, then refusing required inputs and held
+/// starting dependencies in [`ReadinessInput`] declaration order. Otherwise the admission state,
 /// including a warning that still admits traffic, is the projection, unless
 /// a reader recorded a writer held at an undecodable upgrade with
 /// [`Self::publish_writer_upgrade_park`], whose `upgrade_not_decodable`
@@ -100,7 +102,11 @@ struct Composition {
     admission: ReadinessState,
     inputs: BTreeMap<ReadinessInput, ReadinessCause>,
     dependency_inputs: BTreeSet<ReadinessInput>,
+    /// Dependency inputs that refuse traffic while they report `starting`.
+    startup_held_inputs: BTreeSet<ReadinessInput>,
     writer_upgrade_park: Option<UpgradeNotDecodableDetail>,
+    /// When an admission owner last wrote the admission state, parked or not.
+    admission_written_at: Option<Instant>,
 }
 
 impl ComposedReadiness {
@@ -122,7 +128,9 @@ impl ComposedReadiness {
     /// [`ReadinessReport::degraded`](crate::ReadinessReport::degraded)
     /// instead. A canonical writer's `reorg_window_exceeded` halt is the
     /// exception, because it is the cause of the admission failures that
-    /// follow it, and it refuses traffic from any input.
+    /// follow it, and it refuses traffic from any input. A dependency can also
+    /// refuse traffic until its first observation with
+    /// [`Self::holding_traffic_while_starting`].
     #[must_use]
     pub fn with_dependency_inputs(
         runtime: Readiness,
@@ -170,11 +178,34 @@ impl ComposedReadiness {
                     .map(|input| (*input, ReadinessCause::Starting))
                     .collect(),
                 dependency_inputs,
+                startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
+                admission_written_at: None,
             })),
         };
         composed.publish_with(|_| {});
         composed
+    }
+
+    /// Refuses traffic while the dependency `input` still reports `starting`.
+    ///
+    /// For a dependency whose first observation prepares what traffic needs,
+    /// such as the node connection behind node-backed reads. The first cause
+    /// the dependency publishes other than `starting` releases the hold for
+    /// the rest of the process, so one that fails at startup degrades the
+    /// runtime as a later failure would instead of keeping it out of traffic.
+    #[must_use]
+    pub fn holding_traffic_while_starting(self, input: ReadinessInput) -> Self {
+        self.publish_with(|composition| {
+            let cause = composition
+                .inputs
+                .entry(input)
+                .or_insert(ReadinessCause::Starting);
+            if *cause == ReadinessCause::Starting {
+                composition.startup_held_inputs.insert(input);
+            }
+        });
+        self
     }
 
     /// Returns the projected handle served by `/readyz` and gRPC traffic gates.
@@ -192,6 +223,7 @@ impl ComposedReadiness {
     /// A [parked](Self::park_admission) admission ignores the write.
     pub fn publish_admission(&self, admission: ReadinessState) {
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 composition.admission = admission.replacing(&composition.admission);
             }
@@ -210,7 +242,10 @@ impl ComposedReadiness {
     /// progress keeps its cause. A park that must not replace another uses
     /// [`Self::park_admission_unless_parked`].
     pub fn park_admission(&self, admission: ReadinessState) {
-        self.publish_with(|composition| composition.park(admission));
+        self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
+            composition.park(admission);
+        });
     }
 
     /// Parks the admission state as [`Self::park_admission`] does unless it
@@ -223,6 +258,7 @@ impl ComposedReadiness {
     pub fn park_admission_unless_parked(&self, admission: ReadinessState) -> bool {
         let mut parked = false;
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 composition.park(admission);
                 parked = true;
@@ -240,6 +276,7 @@ impl ComposedReadiness {
     /// A [parked](Self::park_admission) admission ignores the update.
     pub fn update_admission(&self, update: impl FnOnce(&mut ReadinessState)) {
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 update(&mut composition.admission);
             }
@@ -271,11 +308,25 @@ impl ComposedReadiness {
         self.composition.lock().admission.clone()
     }
 
+    /// Returns the admission state with the time an admission owner last
+    /// wrote it, read under one lock.
+    ///
+    /// A canonical writer writes its admission after every node observation,
+    /// so the time dates its latest observation. A parked admission ignores
+    /// later writes but still records their time. The time is `None` before
+    /// the first write.
+    #[must_use]
+    pub fn admission_observation(&self) -> (ReadinessState, Option<Instant>) {
+        let composition = self.composition.lock();
+        (
+            composition.admission.clone(),
+            composition.admission_written_at,
+        )
+    }
+
     /// Replaces one input's latest cause.
     pub fn publish_input(&self, input: ReadinessInput, cause: ReadinessCause) {
-        self.publish_with(|composition| {
-            composition.inputs.insert(input, cause);
-        });
+        self.publish_with(|composition| composition.record_input(input, cause));
     }
 
     /// Irreversibly drains readiness before graceful task and server shutdown.
@@ -326,6 +377,7 @@ impl ComposedReadiness {
         park: Option<UpgradeNotDecodableDetail>,
     ) {
         self.publish_with(|composition| {
+            composition.admission_written_at = Some(Instant::now());
             if !composition.is_parked {
                 update(&mut composition.admission);
             }
@@ -347,7 +399,7 @@ impl ComposedReadiness {
         park: Option<UpgradeNotDecodableDetail>,
     ) {
         self.publish_with(|composition| {
-            composition.inputs.insert(input, cause);
+            composition.record_input(input, cause);
             composition.writer_upgrade_park = park;
         });
     }
@@ -387,6 +439,22 @@ impl ComposedReadiness {
 }
 
 impl Composition {
+    /// Records `input`'s latest cause; any cause other than `starting` ends
+    /// its startup hold for good.
+    fn record_input(&mut self, input: ReadinessInput, cause: ReadinessCause) {
+        if cause != ReadinessCause::Starting {
+            self.startup_held_inputs.remove(&input);
+        }
+        self.inputs.insert(input, cause);
+    }
+
+    /// Whether `input`, reporting `cause`, closes the traffic gate.
+    fn gates_traffic(&self, input: ReadinessInput, cause: &ReadinessCause) -> bool {
+        let held = !self.dependency_inputs.contains(&input)
+            || (*cause == ReadinessCause::Starting && self.startup_held_inputs.contains(&input));
+        held && !cause.permits_traffic()
+    }
+
     /// Replaces the admission with the terminal `admission`, keeping the last
     /// ingest phase when `admission` carries none.
     fn park(&mut self, admission: ReadinessState) {
@@ -415,9 +483,7 @@ fn project(composition: &Composition) -> ReadinessState {
         composition
             .inputs
             .iter()
-            .find(|(input, cause)| {
-                !composition.dependency_inputs.contains(input) && !cause.permits_traffic()
-            })
+            .find(|(input, cause)| composition.gates_traffic(**input, cause))
             .map(|(_, cause)| cause.clone())
     };
     if let Some(cause) = overriding_cause {
@@ -444,15 +510,15 @@ fn dependencies(composition: &Composition) -> Vec<ReadinessDependency> {
         .collect()
 }
 
-/// How often [`follow_wallet_upgrade_hold`] asks the composed `WalletQuery`
+/// How often [`follow_wallet_upgrade_hold`] asks the composed `ChainIndex`
 /// for its visible tip.
 pub const WALLET_UPGRADE_HOLD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Records on `readiness`, until `stopping` is cancelled, whether the
-/// canonical writer behind a `WalletQuery` this runtime composes holds below
+/// canonical writer behind a `ChainIndex` this runtime composes holds below
 /// a block it cannot decode.
 ///
-/// A runtime that reads its chain through another runtime's `WalletQuery`,
+/// A runtime that reads its chain through another runtime's `ChainIndex`,
 /// such as the Explorer or the Cipherscan adapter, learns the hold from the
 /// service it calls. Every `poll_interval`, `visible_tip` asks for the
 /// unpinned visible tip. A refusal with readiness cause
@@ -683,8 +749,10 @@ mod tests {
                 is_shutting_down,
                 is_parked: false,
                 admission,
+                admission_written_at: None,
                 inputs: inputs.into_iter().collect(),
                 dependency_inputs: BTreeSet::new(),
+                startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
             };
             assert_eq!(project(&composition).cause, expected, "case: {name}");
@@ -793,11 +861,13 @@ mod tests {
                 is_shutting_down,
                 is_parked: false,
                 admission,
+                admission_written_at: None,
                 inputs: inputs.into_iter().collect(),
                 dependency_inputs: BTreeSet::from([
                     ReadinessInput::NodeSource,
                     ReadinessInput::IngestControl,
                 ]),
+                startup_held_inputs: BTreeSet::new(),
                 writer_upgrade_park: None,
             };
             assert_eq!(project(&composition).cause, expected, "case: {name}");
@@ -879,14 +949,67 @@ mod tests {
     }
 
     #[test]
+    fn a_held_dependency_refuses_traffic_until_its_first_cause() {
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::with_dependency_inputs(
+            runtime.clone(),
+            &[ReadinessInput::NodeSource, ReadinessInput::IngestControl],
+        )
+        .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        composed.publish_admission(ReadinessState::ready(Some(5)));
+        let warming = runtime.report();
+        assert!(!warming.is_ready);
+        assert_eq!(warming.cause, ReadinessCause::Starting);
+        assert_eq!(warming.degraded.len(), 2);
+
+        // A failed first observation releases the hold and degrades instead.
+        composed.publish_input(ReadinessInput::NodeSource, node_unavailable());
+        let degraded = runtime.report();
+        assert!(degraded.is_ready);
+        assert_eq!(degraded.current_height, Some(5));
+        assert_eq!(
+            degraded.degraded.first(),
+            Some(&ReadinessDependency {
+                input: ReadinessInput::NodeSource,
+                cause: node_unavailable(),
+            })
+        );
+
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        assert!(runtime.report().is_ready);
+
+        // The hold applies only at startup.
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Starting);
+        assert!(runtime.report().is_ready);
+    }
+
+    #[test]
+    fn a_held_dependency_refuses_traffic_before_its_first_publication() {
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::with_required_and_dependency_inputs(
+            runtime.clone(),
+            &[],
+            &[ReadinessInput::NodeSource],
+        )
+        .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        composed.publish_admission(ReadinessState::ready(Some(5)));
+        assert_eq!(runtime.report().cause, ReadinessCause::Starting);
+
+        composed.publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
+        assert!(runtime.report().is_ready);
+    }
+
+    #[test]
     fn projection_keeps_admission_heights_and_clears_target_on_override() {
         let ready_admission = ReadinessState::ready_with_target(Some(10), Some(12));
         let mut composition = Composition {
             is_shutting_down: false,
             is_parked: false,
             admission: ready_admission.clone(),
+            admission_written_at: None,
             inputs: BTreeMap::from([(ReadinessInput::NodeSource, ReadinessCause::Ready)]),
             dependency_inputs: BTreeSet::new(),
+            startup_held_inputs: BTreeSet::new(),
             writer_upgrade_park: None,
         };
         assert_eq!(project(&composition), ready_admission);
@@ -976,7 +1099,7 @@ mod tests {
         assert_eq!(composed.writer_upgrade_park(), None);
     }
 
-    /// A composing runtime records the hold its `WalletQuery` refuses with,
+    /// A composing runtime records the hold its `ChainIndex` refuses with,
     /// including the refused transaction version, keeps it through an
     /// unrelated failure, and clears it on an answer.
     #[tokio::test(start_paused = true)]
@@ -1028,11 +1151,11 @@ mod tests {
         assert!(follower.await.is_ok());
     }
 
-    /// A runtime serving its own chain copy refuses while its `WalletQuery`
+    /// A runtime serving its own chain copy refuses while its `ChainIndex`
     /// reports the held writer's tip unconfirmed.
     ///
     /// It keeps the hold through that refusal and an unrelated failure, and
-    /// admits again once the `WalletQuery` confirms the tip. A runtime that
+    /// admits again once the `ChainIndex` confirms the tip. A runtime that
     /// forwards every call reports the same input as degraded.
     #[tokio::test(start_paused = true)]
     async fn an_unconfirmed_wallet_query_tip_refuses_until_the_wallet_query_confirms_it() {
@@ -1132,7 +1255,7 @@ mod tests {
                     if times_out {
                         std::future::pending().await
                     } else {
-                        Err(Status::unavailable("WalletQuery is unreachable"))
+                        Err(Status::unavailable("ChainIndex is unreachable"))
                     }
                 },
             ));
@@ -1151,7 +1274,7 @@ mod tests {
         }
     }
 
-    /// Follows a `WalletQuery` that gives `answers` from the last.
+    /// Follows a `ChainIndex` that gives `answers` from the last.
     fn spawn_scripted_follower(
         composed: ComposedReadiness,
         stopping: &CancellationToken,

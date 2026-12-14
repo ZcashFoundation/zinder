@@ -8,48 +8,20 @@ name: live-tests
 #     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml).
 #     The Zebra leg reads the indexer over plaintext and the Zakura leg over
 #     mutual TLS. Both legs must pass on a release commit.
+#   - the NU8 verifier runs whenever regtest does, against the Zebra
+#     8.0.0-rc.1 release candidate on the NU8 chain fixture's schedule
+#     (deploy/zebra/regtest-nu8.toml)
 #   - testnet runs weekly against a hosted testnet node
 #   - mainnet is workflow_dispatch-only until runner topology and trigger
 #     ownership are settled.
 # CI secrets mirror the env-var schema: NODE_<NETWORK>_JSON_RPC_ADDR etc.
 
 on:
-  pull_request:
-    # Keep this list identical in live-tests.yml and parity-compat.yml. It
-    # covers every crate the live and parity tests exercise, the workspace
-    # manifest and lockfile that pin the consensus cohort, the node
-    # configurations, the mining and indexer TLS scripts, the CBB report
-    # validator, the CI tool installer and its lock (which pins cargo-nextest),
-    # the shared Rust setup action, and both workflows.
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".config/nextest.toml"
-      - "crates/**"
-      - "services/zinder/**"
-      - "services/zinder-bench/**"
-      - "services/zinder-compat-cipherscan/**"
-      - "services/zinder-compat-lightwalletd/**"
-      - "services/zinder-explorer/**"
-      - "services/zinder-ingest/**"
-      - "services/zinder-projector/**"
-      - "services/zinder-query/**"
-      - "deploy/systemd/**"
-      - "deploy/zakura/**"
-      - "deploy/zebra/**"
-      - "scripts/build-release-binary-archive.sh"
-      - "scripts/release-binary-platform.sh"
-      - "scripts/test-native-systemd-regtest.sh"
-      - "scripts/mine-live-regtest.sh"
-      - "scripts/test-light-wallet-qualification.sh"
-      - "scripts/generate-live-indexer-tls.sh"
-      - "scripts/validate-cbb-interop-report.sh"
-      - "scripts/install-ci-tool.sh"
-      - ".github/ci-tools.lock"
-      - ".github/actions/setup-rust/**"
-      - ".github/workflows/live-tests.yml"
-      - ".github/workflows/parity-compat.yml"
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ["CHANGELOG.md"]
+
   schedule:
     # Nightly regtest at 02:17 UTC.
     - cron: "17 2 * * *"
@@ -71,7 +43,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: live-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key.
@@ -87,7 +59,7 @@ jobs:
   regtest:
     name: live regtest (${{ matrix.node }}${{ matrix.burst && ', NU7 burst' || '' }})
     if: |
-      github.event_name == 'pull_request'
+      github.event_name == 'pull_request' || github.event_name == 'push'
         || github.event_name == 'workflow_dispatch' && inputs.network == 'zcash-regtest'
         || (github.event_name == 'schedule' && github.event.schedule == '17 2 * * *')
     runs-on: ubuntu-latest
@@ -363,6 +335,110 @@ jobs:
       - name: Dump node logs on failure
         if: failure()
         run: docker logs ${{ matrix.container }} 2>&1 | tail -n 100 || true
+
+  # Neither certified node runs an NU8 chain, so this job runs the Zebra
+  # release candidate that speaks the draft NU8 encoding the decoder pin reads.
+  # It loads the NU8 chain fixture, runs every outcome of
+  # scripts/verify-nu8-regtest.sh against the Zinder built from this commit,
+  # and then the live NU8 ingest tests on the chain the verifier leaves behind.
+  # It runs whenever the regtest legs above run: the verifier drives ingest,
+  # storage, and every serving surface, so any Rust change can break it.
+  nu8-regtest:
+    name: live regtest (zebra, NU8 verifier)
+    if: |
+      github.event_name == 'pull_request' || github.event_name == 'push'
+        || github.event_name == 'workflow_dispatch' && inputs.network == 'zcash-regtest'
+        || (github.event_name == 'schedule' && github.event.schedule == '17 2 * * *')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ZINDER_NODE__JSON_RPC_ADDR: http://127.0.0.1:39232
+      ZINDER_NODE__INDEXER_GRPC_ADDR: http://127.0.0.1:39155
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+          tools: cargo-nextest grpcurl
+
+      # One build produces target/debug/zinder, the fixture example the
+      # loader runs, and the live NU8 ingest tests, while the node starts.
+      - name: Start compiling Zinder and the NU8 tests
+        run: |
+          # The inner shell expands its own variables.
+          # shellcheck disable=SC2016
+          nohup bash -c '
+            cargo nextest run --locked -p zinder -p zinder-ingest -p zinder-testkit \
+              --profile=ci-live --no-run
+            echo "$?" > "$RUNNER_TEMP/nu8-build.status"
+          ' > "$RUNNER_TEMP/nu8-build.log" 2>&1 < /dev/null &
+
+      # deploy/zebra/regtest-nu8.toml puts every upgrade at the fixture's
+      # height. Cookie auth is off, and the loader mines with `generate`, which
+      # needs a miner address.
+      - name: Start Zebra on Regtest through NU8
+        run: |
+          docker run -d --name zebra-nu8-regtest \
+            -p 127.0.0.1:39232:39232 -p 127.0.0.1:39155:8155 \
+            -v "${GITHUB_WORKSPACE}/deploy/zebra/regtest-nu8.toml:/etc/zebrad/zebrad.toml:ro" \
+            -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+            -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
+            -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
+            -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+            -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+            docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
+
+      - name: Wait for Zinder and the NU8 tests to compile
+        timeout-minutes: 40
+        run: |
+          for _ in $(seq 1 480); do
+            [[ -f "$RUNNER_TEMP/nu8-build.status" ]] && break
+            sleep 5
+          done
+          cat "$RUNNER_TEMP/nu8-build.log"
+          if [[ ! -f "$RUNNER_TEMP/nu8-build.status" ]]; then
+            echo "::error::Zinder and the NU8 tests did not finish compiling within 40 minutes"
+            exit 1
+          fi
+          exit "$(cat "$RUNNER_TEMP/nu8-build.status")"
+
+      - name: Load the NU8 chain fixture
+        timeout-minutes: 5
+        env:
+          NU8_FIXTURE_TRANSACTIONS_BIN: target/debug/examples/print_nu8_fixture_transactions
+        run: scripts/load-nu8-regtest-chain.sh "${ZINDER_NODE__JSON_RPC_ADDR}"
+
+      - name: Run the NU8 Regtest verifier
+        timeout-minutes: 30
+        env:
+          VERIFY_NU8_WORK_DIR: ${{ runner.temp }}/verify-nu8-regtest
+          VERIFY_NU8_POSTGRES_IMAGE: postgres:17.6-alpine@sha256:ef257d85f76e48da1c64832459b59fcaba1a4dac97bf5d7450c77753542eee94
+        run: scripts/verify-nu8-regtest.sh
+
+      - name: Run the live NU8 ingest tests
+        timeout-minutes: 15
+        env:
+          ZINDER_TEST_LIVE: "1"
+          ZINDER_NETWORK: zcash-regtest
+        run: |
+          cargo nextest run --locked -p zinder -p zinder-ingest -p zinder-testkit \
+            --profile=ci-live --run-ignored=all -E 'test(/^live::nu8_chain::/)'
+
+      - name: Upload the verifier logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-nu8-regtest
+          path: ${{ runner.temp }}/verify-nu8-regtest/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Dump node logs on failure
+        if: failure()
+        run: docker logs zebra-nu8-regtest 2>&1 | tail -n 100 || true
 
   testnet:
     name: live testnet

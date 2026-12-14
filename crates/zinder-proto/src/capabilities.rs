@@ -1,7 +1,7 @@
 //! Zinder capability strings and registry metadata.
 //!
-//! Every served RPC on `WalletQuery`, `ExplorerQuery`, and `IngestControl`
-//! has one row in [`CAPABILITIES`]. Each row binds a capability string to its
+//! Every served RPC on `ChainIndex`, `WalletIndex`, `ExplorerQuery`, and
+//! `IngestControl` has one row in [`CAPABILITIES`]. Each row binds a capability string to its
 //! surface, the fully qualified proto method it gates, and a declarative
 //! [`AdvertisePolicy`]. The registry defines vocabulary, stable ordering, and
 //! descriptive requirements; it does not discover the capabilities of a
@@ -15,29 +15,29 @@
 //! capability is a separate string from its `_v1` predecessor and may
 //! coexist during a deprecation window.
 
+use crate::v1::chain::IndexServerInfo;
 use crate::v1::explorer::ExplorerServerInfo;
 use crate::v1::ops::ServerInfo as OpsServerInfo;
-use crate::v1::wallet::WalletServerInfo;
 
-/// Capability advertised for `WalletQuery.VisibleTipBlock`.
-pub const WALLET_READ_VISIBLE_TIP_BLOCK_V1: &str = "wallet.read.visible_tip_block_v1";
-/// Capability advertised for `WalletQuery.SettledTipBlock`.
-pub const WALLET_READ_SETTLED_TIP_BLOCK_V1: &str = "wallet.read.settled_tip_block_v1";
-/// Capability advertised for `WalletQuery.BlockIdBySelector`.
-pub const WALLET_READ_BLOCK_ID_BY_SELECTOR_V1: &str = "wallet.read.block_id_by_selector_v1";
-/// Capability advertised for `WalletQuery.BlockHeaderBySelector`.
-pub const WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1: &str = "wallet.read.block_header_by_selector_v1";
-/// Capability advertised for `WalletQuery.CompactBlock`.
-pub const WALLET_READ_COMPACT_BLOCK_AT_V2: &str = "wallet.read.compact_block_at_v2";
-/// Capability advertised for `WalletQuery.CompactBlocksInRange`.
+/// Capability advertised for `ChainIndex.VisibleTipBlock`.
+pub const CHAIN_READ_VISIBLE_TIP_BLOCK_V1: &str = "chain.read.visible_tip_block_v1";
+/// Capability advertised for `ChainIndex.SettledTipBlock`.
+pub const CHAIN_READ_SETTLED_TIP_BLOCK_V1: &str = "chain.read.settled_tip_block_v1";
+/// Capability advertised for `ChainIndex.BlockIdBySelector`.
+pub const CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1: &str = "chain.read.block_id_by_selector_v1";
+/// Capability advertised for `ChainIndex.BlockHeaderBySelector`.
+pub const CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1: &str = "chain.read.block_header_by_selector_v1";
+/// Capability advertised for `ChainIndex.CompactBlock`.
+pub const CHAIN_READ_COMPACT_BLOCK_AT_V2: &str = "chain.read.compact_block_at_v2";
+/// Capability advertised for `ChainIndex.CompactBlocksInRange`.
 ///
 /// Since contract revision 7, the stream sends one leading `ChainView` header
 /// and then one bare compact block per requested height.
-pub const WALLET_READ_COMPACT_BLOCK_RANGE_V2: &str = "wallet.read.compact_block_range_v2";
-/// Descending ranges and pool selection on `WalletQuery.CompactBlocksInRange`.
-pub const WALLET_READ_COMPACT_BLOCK_RANGE_V3: &str = "wallet.read.compact_block_range_v3";
+pub const CHAIN_READ_COMPACT_BLOCK_RANGE_V2: &str = "chain.read.compact_block_range_v2";
+/// Descending ranges and pool selection on `ChainIndex.CompactBlocksInRange`.
+pub const CHAIN_READ_COMPACT_BLOCK_RANGE_V3: &str = "chain.read.compact_block_range_v3";
 /// Ranges of any width up to the visible tip on
-/// `WalletQuery.CompactBlocksInRange`.
+/// `ChainIndex.CompactBlocksInRange`.
 ///
 /// Since contract revision 17, one call streams every requested height of
 /// retained history. Heights at or below the header epoch's settled tip are
@@ -50,9 +50,9 @@ pub const WALLET_READ_COMPACT_BLOCK_RANGE_V3: &str = "wallet.read.compact_block_
 /// cutoff can belong to a replaced branch. A server without this
 /// capability refuses a range wider than
 /// [`crate::BOUNDED_RANGE_MAX_BLOCKS`] with `BLOCK_RANGE_TOO_LARGE`.
-pub const WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "wallet.read.wide_compact_block_range_v1";
-/// Capability advertised when every pinnable `WalletQuery` request accepts
-/// `at_visible_tip`.
+pub const CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "chain.read.wide_compact_block_range_v1";
+/// Capability advertised when every pinnable `ChainIndex` and `WalletIndex`
+/// request accepts `at_visible_tip`.
 ///
 /// The server answers such a request from its current or a retained epoch
 /// whose visible tip has exactly that height and hash, and otherwise fails
@@ -60,16 +60,25 @@ pub const WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "wallet.read.wide_comp
 /// epochs within one canonical store, the pin names the same chain on every
 /// reader. A server without this capability ignores the field and answers
 /// from its visible epoch.
-pub const WALLET_READ_VISIBLE_TIP_PIN_V1: &str = "wallet.read.visible_tip_pin_v1";
-/// Capability advertised for `WalletQuery.CompactNullifiersInRange`.
-pub const WALLET_READ_COMPACT_NULLIFIER_RANGE_V1: &str = "wallet.read.compact_nullifier_range_v1";
-/// Capability advertised for `WalletQuery.StandardFee`.
-pub const WALLET_READ_STANDARD_FEE_V1: &str = "wallet.read.standard_fee_v1";
-/// Capability advertised for `WalletQuery.TransparentAddressBalances`.
+pub const CHAIN_READ_VISIBLE_TIP_PIN_V1: &str = "chain.read.visible_tip_pin_v1";
+/// Capability advertised when `ChainIndex` and `WalletIndex` reads state the
+/// `coverage` of each `ChainView` they return, and `ServerInfo` states the
+/// deployment's `data_coverage` policy.
+///
+/// Coverage names the data classes a read covers from which height, the
+/// sealed tip, and the chain-event floors. A server leaves it out when the
+/// reader that answered cannot vouch for the response's epoch. A consumer
+/// treats a class missing from it, or a response without it, as not covered.
+pub const CHAIN_READ_DATA_COVERAGE_V1: &str = "chain.read.data_coverage_v1";
+/// Capability advertised for `ChainIndex.CompactNullifiersInRange`.
+pub const CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1: &str = "chain.read.compact_nullifier_range_v1";
+/// Capability advertised for `ChainIndex.StandardFee`.
+pub const CHAIN_READ_STANDARD_FEE_V1: &str = "chain.read.standard_fee_v1";
+/// Capability advertised for `WalletIndex.TransparentAddressBalances`.
 ///
 /// Address text may name a script address or a post-quantum key.
 pub const WALLET_ADDRESS_TRANSPARENT_BALANCES_V2: &str = "wallet.address.transparent_balances_v2";
-/// Capability advertised for `WalletQuery.TransparentAddressesUnspentOutputs`.
+/// Capability advertised for `WalletIndex.TransparentAddressesUnspentOutputs`.
 pub const WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2: &str =
     "wallet.address.transparent_batch_unspent_outputs_v2";
 /// Field capability gating native `ironwood_actions` and
@@ -80,38 +89,38 @@ pub const WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2: &str =
 /// Ironwood actions. A server that does not advertise this capability
 /// predates Ironwood wallet-plane support, so a missing field is not
 /// authoritative and must not be read as "no Ironwood activity".
-pub const WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2: &str = "wallet.read.compact_block_ironwood_v2";
-/// Capability advertised for `WalletQuery.FullBlock`.
+pub const CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2: &str = "chain.read.compact_block_ironwood_v2";
+/// Capability advertised for `ChainIndex.FullBlock`.
 ///
 /// The serialized block bytes are present only when the writer deployment
 /// retains block blobs (ingest `raw_blob_policy` is `all`). Reads for
 /// unretained heights return `ArtifactUnavailable` (gRPC `NOT_FOUND`). A
 /// wallet composition claims this capability only when its admitted read path
 /// retains and serves block blobs.
-pub const WALLET_READ_FULL_BLOCK_AT_V1: &str = "wallet.read.full_block_at_v1";
-/// Capability advertised for `WalletQuery.FullBlocksInRange`.
+pub const CHAIN_READ_FULL_BLOCK_AT_V1: &str = "chain.read.full_block_at_v1";
+/// Capability advertised for `ChainIndex.FullBlocksInRange`.
 ///
 /// Same block-blob retention requirement as
-/// [`WALLET_READ_FULL_BLOCK_AT_V1`]: the stream yields serialized blocks only
+/// [`CHAIN_READ_FULL_BLOCK_AT_V1`]: the stream yields serialized blocks only
 /// when the writer deployment sets `raw_blob_policy = "all"`. A wallet
 /// composition claims this capability only when its admitted range-read path
 /// retains and serves block blobs.
-pub const WALLET_READ_FULL_BLOCK_RANGE_V1: &str = "wallet.read.full_block_range_v1";
-/// Capability advertised for `WalletQuery.TreeStateAtHeight`.
-pub const WALLET_READ_TREE_STATE_AT_HEIGHT_V2: &str = "wallet.read.tree_state_at_height_v2";
-/// Capability advertised for `WalletQuery.LatestTreeStateCheckpoint`.
-pub const WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2: &str =
-    "wallet.read.latest_tree_state_checkpoint_v2";
-/// Capability advertised for `WalletQuery.SubtreeRoots`.
-pub const WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1: &str = "wallet.read.subtree_roots_in_range_v1";
-/// Field capability gating the Ironwood protocol on `WalletQuery.SubtreeRoots`
+pub const CHAIN_READ_FULL_BLOCK_RANGE_V1: &str = "chain.read.full_block_range_v1";
+/// Capability advertised for `ChainIndex.TreeStateAtHeight`.
+pub const CHAIN_READ_TREE_STATE_AT_HEIGHT_V2: &str = "chain.read.tree_state_at_height_v2";
+/// Capability advertised for `ChainIndex.LatestTreeStateCheckpoint`.
+pub const CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2: &str =
+    "chain.read.latest_tree_state_checkpoint_v2";
+/// Capability advertised for `ChainIndex.SubtreeRoots`.
+pub const CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1: &str = "chain.read.subtree_roots_in_range_v1";
+/// Field capability gating the Ironwood protocol on `ChainIndex.SubtreeRoots`
 /// (and the lightwalletd-compat `GetSubtreeRoots` ironwood arm).
 ///
 /// A server that does not advertise this capability rejects Ironwood
 /// subtree-root requests; clients must fall back to linear scanning for the
 /// Ironwood tree rather than treating an empty response as authoritative.
-pub const WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "wallet.read.subtree_roots_ironwood_v1";
-/// Capability advertised for `WalletQuery.Transaction`.
+pub const CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "chain.read.subtree_roots_ironwood_v1";
+/// Capability advertised for `ChainIndex.Transaction`.
 ///
 /// Covers the complete typed transaction-status response, whose `in_mempool`
 /// arm can carry an opaque `MempoolEntry` without `compact_transaction_data`
@@ -119,11 +128,11 @@ pub const WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "wallet.read.subtree_roo
 /// advertises it only when its admitted canonical and live providers can
 /// distinguish every supported status. The optional `raw_transaction_bytes`
 /// field on the mined arm is described separately by
-/// [`WALLET_READ_TRANSACTION_BYTES_V1`] and
-/// [`WALLET_READ_TRANSACTION_BYTES_V2`]. Mempool entries carry tagged output
+/// [`CHAIN_READ_TRANSACTION_BYTES_V1`] and
+/// [`CHAIN_READ_TRANSACTION_BYTES_V2`]. Mempool entries carry tagged output
 /// lock hashes, as every lock hash is from contract revision 18.
-pub const WALLET_READ_TRANSACTION_BY_ID_V3: &str = "wallet.read.transaction_by_id_v3";
-/// `status_only` on `WalletQuery.Transaction`.
+pub const CHAIN_READ_TRANSACTION_BY_ID_V3: &str = "chain.read.transaction_by_id_v3";
+/// `status_only` on `ChainIndex.Transaction`.
 ///
 /// Since contract revision 19, a request that sets `status_only` gets the
 /// mined location and chain context without `raw_transaction_bytes`, so a
@@ -131,68 +140,78 @@ pub const WALLET_READ_TRANSACTION_BY_ID_V3: &str = "wallet.read.transaction_by_i
 /// instead of failing with `TRANSACTION_BODY_UNAVAILABLE`. Mempool and
 /// absence answers are unchanged. A server without this capability ignores
 /// the field, so a client checks it before setting `status_only`.
-pub const WALLET_READ_TRANSACTION_STATUS_V1: &str = "wallet.read.transaction_status_v1";
+pub const CHAIN_READ_TRANSACTION_STATUS_V1: &str = "chain.read.transaction_status_v1";
 /// Field capability promising `raw_transaction_bytes` for every mined
-/// transaction on the mined arm of `WalletQuery.Transaction`, for the life of
+/// transaction on the mined arm of `ChainIndex.Transaction`, for the life of
 /// the process.
 ///
 /// A composition advertises this only together with
-/// [`WALLET_READ_TRANSACTION_BY_ID_V3`] and only when its admitted store
+/// [`CHAIN_READ_TRANSACTION_BY_ID_V3`] and only when its admitted store
 /// retains every transaction body itself, so the promise never depends on a
 /// node and never goes away while the process runs. A store that reads
-/// omitted bodies from a node advertises [`WALLET_READ_TRANSACTION_BYTES_V2`]
+/// omitted bodies from a node advertises [`CHAIN_READ_TRANSACTION_BYTES_V2`]
 /// instead. A client that checks capabilities once and caches the answer for
 /// its process lifetime requires this version. Other clients that need bytes
-/// require [`WALLET_READ_TRANSACTION_BYTES_V2`] and read it from `ServerInfo`
+/// require [`CHAIN_READ_TRANSACTION_BYTES_V2`] and read it from `ServerInfo`
 /// per request.
-pub const WALLET_READ_TRANSACTION_BYTES_V1: &str = "wallet.read.transaction_bytes_v1";
+pub const CHAIN_READ_TRANSACTION_BYTES_V1: &str = "chain.read.transaction_bytes_v1";
 /// Field capability saying every mined transaction's `raw_transaction_bytes`
-/// is available now on the mined arm of `WalletQuery.Transaction`.
+/// is available now on the mined arm of `ChainIndex.Transaction`.
 ///
 /// A composition advertises this only together with
-/// [`WALLET_READ_TRANSACTION_BY_ID_V3`], while its admitted store retains
+/// [`CHAIN_READ_TRANSACTION_BY_ID_V3`], while its admitted store retains
 /// transaction bodies or the node that supplies omitted bodies passes
 /// verification against the served chain and reports archive storage. A
 /// node-backed endpoint can gain or lose it while it runs, so read it from
 /// `ServerInfo` rather than caching it. Without it the field can still be
 /// present for a body the node returns, and a located body the node does
 /// not return fails with `TRANSACTION_BODY_UNAVAILABLE`. A store that retains
-/// every body advertises it together with [`WALLET_READ_TRANSACTION_BYTES_V1`].
-pub const WALLET_READ_TRANSACTION_BYTES_V2: &str = "wallet.read.transaction_bytes_v2";
-/// Capability advertised for `WalletQuery.ServerInfo`.
-pub const WALLET_READ_SERVER_INFO_V2: &str = "wallet.read.server_info_v2";
-/// Capability advertised for `WalletQuery.NetworkUpgradeActivations`.
-pub const WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1: &str =
-    "wallet.read.network_upgrade_activations_v1";
-/// Capability advertised for `WalletQuery.ChainValuePoolsAtTip`.
+/// every body advertises it together with [`CHAIN_READ_TRANSACTION_BYTES_V1`].
+pub const CHAIN_READ_TRANSACTION_BYTES_V2: &str = "chain.read.transaction_bytes_v2";
+/// Capability advertised for `ChainIndex.ServerInfo`.
+pub const CHAIN_READ_SERVER_INFO_V2: &str = "chain.read.server_info_v2";
+/// Capability advertised for `ChainIndex.NetworkUpgradeActivations`.
+pub const CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1: &str =
+    "chain.read.network_upgrade_activations_v1";
+/// Capability advertised for `ChainIndex.ChainValuePoolsAtTip`.
 ///
 /// The response binds the upstream pool snapshot to one source tip height and
 /// hash.
-pub const WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1: &str = "wallet.read.chain_value_pools_at_tip_v1";
-/// Capability advertised for `WalletQuery.BroadcastTransaction`.
-pub const WALLET_BROADCAST_TRANSACTION_V1: &str = "wallet.broadcast.transaction_v1";
-/// Capability advertised for `WalletQuery.ChainEvents`.
-pub const WALLET_EVENTS_CHAIN_V1: &str = "wallet.events.chain_v1";
-/// Capability advertised for `WalletQuery.MempoolSnapshot`.
+pub const CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1: &str = "chain.read.chain_value_pools_at_tip_v1";
+/// Capability advertised for `ChainIndex.BroadcastTransaction`.
+pub const CHAIN_BROADCAST_TRANSACTION_V1: &str = "chain.broadcast.transaction_v1";
+/// Capability advertised for `ChainIndex.ChainEvents`.
+pub const CHAIN_EVENTS_CHAIN_V1: &str = "chain.events.chain_v1";
+/// Capability advertised for `ChainIndex.ChainEventsResumePoint`.
+///
+/// The response pairs a snapshot with the chain-event cursor that resumes
+/// exactly after it, from one admission.
+pub const CHAIN_EVENTS_RESUME_POINT_V1: &str = "chain.events.resume_point_v1";
+/// Capability advertised for `ChainIndex.FollowBlocks`.
+///
+/// The stream resolves forks against the writer's chain and reports
+/// writer-attested freshness on its idle steps.
+pub const CHAIN_FOLLOW_BLOCKS_V1: &str = "chain.follow.blocks_v1";
+/// Capability advertised for `ChainIndex.MempoolSnapshot`.
 ///
 /// Snapshot entries can be opaque: a `MempoolEntry` without
 /// `compact_transaction_data` for a transaction this build does not decode.
 /// Mempool entries carry tagged output lock hashes, as every lock hash is from
 /// contract revision 18.
-pub const WALLET_SNAPSHOT_MEMPOOL_V4: &str = "wallet.snapshot.mempool_v4";
-/// Capability advertised for `WalletQuery.MempoolEvents`.
+pub const CHAIN_SNAPSHOT_MEMPOOL_V4: &str = "chain.snapshot.mempool_v4";
+/// Capability advertised for `ChainIndex.MempoolEvents`.
 ///
 /// An `Added` event can carry an opaque `MempoolEntry`, and a later `Added`
 /// for the same transaction replaces it with the decoded entry.
 /// Mempool entries carry tagged output lock hashes, as every lock hash is from
 /// contract revision 18.
-pub const WALLET_EVENTS_MEMPOOL_V3: &str = "wallet.events.mempool_v3";
-/// Capability advertised for `WalletQuery.TransparentAddressUnspentOutputs`.
+pub const CHAIN_EVENTS_MEMPOOL_V3: &str = "chain.events.mempool_v3";
+/// Capability advertised for `WalletIndex.TransparentAddressUnspentOutputs`.
 pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2: &str =
     "wallet.address.transparent_unspent_outputs_v2";
 /// `tx_index_in_block` on every `TransparentUnspentOutput` that
-/// `WalletQuery.TransparentAddressUnspentOutputs` and
-/// `WalletQuery.TransparentAddressesUnspentOutputs` stream.
+/// `WalletIndex.TransparentAddressUnspentOutputs` and
+/// `WalletIndex.TransparentAddressesUnspentOutputs` stream.
 ///
 /// Since contract revision 19, the field names the position of the creating
 /// transaction inside its block, the same position
@@ -200,18 +219,24 @@ pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2: &str =
 /// coinbase output. A server without this capability leaves the field absent.
 pub const WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1: &str =
     "wallet.address.transparent_unspent_output_tx_index_v1";
-/// Capability advertised for `WalletQuery.TransparentAddressTxIdsInRange`.
+/// Capability advertised for `WalletIndex.TransparentAddressTxIdsInRange`.
 ///
 /// The read is ascending only. Address text may name a script address or a
 /// post-quantum key.
 pub const WALLET_ADDRESS_TRANSPARENT_HISTORY_V2: &str = "wallet.address.transparent_history_v2";
-/// Capability advertised for `WalletQuery.TransparentOutpointSpendStatus`.
+/// Capability advertised for `WalletIndex.TransparentOutpointSpendStatus`.
 ///
 /// Signals that the endpoint classifies each requested outpoint as unspent,
 /// spent by a named mined input, or not found, at one chain epoch. A spend by
 /// a post-quantum input numbers that input among the post-quantum inputs.
 pub const WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2: &str =
     "wallet.read.transparent_outpoint_spend_status_v2";
+/// Capability advertised for `WalletIndex.TransparentAddressChainEvents`.
+///
+/// The stream carries the `ChainIndex.ChainEvents` envelopes whose committed
+/// range touches a requested address, plus every reorg, as invalidation hints.
+pub const WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1: &str =
+    "wallet.events.transparent_address_chain_v1";
 /// Capability advertised for `ExplorerQuery.ServerInfo`.
 pub const EXPLORER_SERVER_INFO_V1: &str = "explorer.server_info_v1";
 /// Capability advertised for `ExplorerQuery.TransactionDetail`.
@@ -221,8 +246,8 @@ pub const EXPLORER_SERVER_INFO_V1: &str = "explorer.server_info_v1";
 /// transaction bytes. The explorer materialized-view store supplies projected
 /// input values, paid fees, and epoch-covered canonical output-spend state.
 /// The wallet capability for typed transaction lookup remains
-/// [`WALLET_READ_TRANSACTION_BY_ID_V3`], while mined bytes require
-/// [`WALLET_READ_TRANSACTION_BYTES_V2`]. A mempool location carries tagged
+/// [`CHAIN_READ_TRANSACTION_BY_ID_V3`], while mined bytes require
+/// [`CHAIN_READ_TRANSACTION_BYTES_V2`]. A mempool location carries tagged
 /// output lock hashes.
 ///
 /// The response lists a version 7 transaction's post-quantum inputs and
@@ -291,7 +316,7 @@ pub const EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1: &str = "explorer.block.activi
 /// The classifier short-circuits shielded receivers and viewing keys
 /// into the typed `NotPubliclyIndexable` refusal arm before any storage
 /// read; gated on `wallet_query_endpoint.is_some()` because hash
-/// disambiguation routes through `WalletQuery`. A transparent candidate
+/// disambiguation routes through `ChainIndex`. A transparent candidate
 /// carries a tagged lock hash, and a post-quantum lookup string is a
 /// transparent candidate.
 pub const EXPLORER_SEARCH_V2: &str = "explorer.search_v2";
@@ -315,12 +340,12 @@ pub const EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1: &str =
 /// Signals that the explorer plane aggregates the live mempool snapshot
 /// into the explorer-shaped page (total counts, privacy-shape and
 /// version distributions, freshness extremes) at request time. Composed
-/// from `WalletQuery.MempoolSnapshot`; no materialized-view consumer required.
+/// from `ChainIndex.MempoolSnapshot`; no materialized-view consumer required.
 pub const EXPLORER_MEMPOOL_SUMMARY_V1: &str = "explorer.mempool.summary_v1";
 /// Capability advertised for `ExplorerQuery.MempoolSnapshot`.
 ///
 /// Signals that the explorer derives one global summary and one requested page
-/// from the same `WalletQuery.MempoolSnapshot` observation. This avoids the
+/// from the same `ChainIndex.MempoolSnapshot` observation. This avoids the
 /// cross-request race inherent in composing `MempoolSummary` and
 /// `MempoolActivity` independently. No materialized-view consumer is required.
 pub const EXPLORER_MEMPOOL_SNAPSHOT_V1: &str = "explorer.mempool.snapshot_v1";
@@ -328,7 +353,7 @@ pub const EXPLORER_MEMPOOL_SNAPSHOT_V1: &str = "explorer.mempool.snapshot_v1";
 ///
 /// Signals that the explorer plane projects the live mempool entries
 /// into the typed `MempoolActivityEntry` rows ordered by newest-first
-/// observation time. Composed from `WalletQuery.MempoolSnapshot`.
+/// observation time. Composed from `ChainIndex.MempoolSnapshot`.
 pub const EXPLORER_MEMPOOL_ACTIVITY_V1: &str = "explorer.mempool.activity_v1";
 /// Capability advertised for `ExplorerQuery.TransparentAddressActivity`.
 ///
@@ -575,7 +600,9 @@ pub const INGEST_WRITER_PHASE_V1: &str = "ingest.writer.phase_v1";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CapabilitySurface {
-    /// Served by `zinder-query` on `WalletQuery`.
+    /// Served by `zinder-query` on `ChainIndex`, over the canonical store.
+    Chain,
+    /// Served by `zinder-query` on `WalletIndex`, over the wallet projection.
     Wallet,
     /// Served by `zinder-explorer` on `ExplorerQuery`.
     Explorer,
@@ -606,26 +633,26 @@ pub enum AdvertisePolicy {
     /// corresponding admitted upstream read path. Explorer requires the wallet
     /// endpoint to advertise [`Capability::ChainValuePools`].
     RequiresChainValuePools,
-    /// Explorer: advertised when a `WalletQuery` endpoint is wired.
-    RequiresWalletQuery,
+    /// Explorer: advertised when a native `ChainIndex` endpoint is wired.
+    RequiresChainIndex,
     /// Explorer: advertised when the canonical secondary store is online.
     RequiresCanonicalStore,
     /// Explorer: advertised when the materialized-view store is online.
     RequiresMaterializedViewStore,
-    /// Explorer: advertised when both a `WalletQuery` endpoint and the
+    /// Explorer: advertised when both a native `ChainIndex` endpoint and the
     /// canonical store are online.
-    RequiresWalletQueryAndCanonicalStore,
-    /// Explorer: advertised when both the materialized-view store and a `WalletQuery`
-    /// endpoint are online.
-    RequiresMaterializedViewStoreAndWalletQuery,
+    RequiresChainIndexAndCanonicalStore,
+    /// Explorer: advertised when both the materialized-view store and a native
+    /// `ChainIndex` endpoint are online.
+    RequiresMaterializedViewStoreAndChainIndex,
     /// Explorer: advertised when both the materialized-view store and canonical secondary
     /// store are online.
     RequiresMaterializedViewStoreAndCanonicalStore,
     /// Explorer: advertised when the materialized-view store, canonical secondary store,
-    /// and `WalletQuery` endpoint are all online.
-    RequiresMaterializedViewStoreWalletQueryAndCanonicalStore,
+    /// and `ChainIndex` endpoint are all online.
+    RequiresMaterializedViewStoreChainIndexAndCanonicalStore,
     /// Explorer: advertised when the transparent-output prevout resolution
-    /// path is online (which itself requires a `WalletQuery` endpoint).
+    /// path is online (which itself requires a native `ChainIndex` endpoint).
     RequiresPrevoutResolution,
     /// Explorer: advertised when transaction history has materialized a typed
     /// projection position and the wallet-query dependency is online.
@@ -652,50 +679,51 @@ impl AdvertisePolicy {
     /// Resolves an `ExplorerQuery` capability against the adapter's readiness.
     ///
     /// `prevout_resolution_online` is expected to already fold in the
-    /// `WalletQuery`-endpoint precondition.
+    /// `ChainIndex`-endpoint precondition.
     #[must_use]
     pub fn explorer_satisfied(self, readiness: ExplorerReadiness) -> bool {
-        self.explorer_satisfied_with_wallet(readiness, None)
+        self.explorer_satisfied_with_chain_index(readiness, None)
     }
 
-    /// Resolves an Explorer capability using the connected wallet's advertised
-    /// methods. An absent descriptor leaves wallet capability claims unconfirmed.
+    /// Resolves an Explorer capability using the connected `ChainIndex`
+    /// endpoint's advertised methods. An absent descriptor leaves claims that
+    /// depend on that endpoint unconfirmed.
     #[must_use]
-    pub fn explorer_satisfied_with_wallet(
+    pub fn explorer_satisfied_with_chain_index(
         self,
         readiness: ExplorerReadiness,
-        wallet: Option<&WalletServerInfo>,
+        chain_index: Option<&IndexServerInfo>,
     ) -> bool {
         match self {
             Self::AlwaysOn => true,
-            Self::RequiresWalletQuery => readiness.wallet_query_online,
+            Self::RequiresChainIndex => readiness.chain_index_online,
             Self::RequiresChainValuePools => {
-                readiness.wallet_query_online
-                    && wallet
+                readiness.chain_index_online
+                    && chain_index
                         .is_some_and(|descriptor| descriptor.supports(Capability::ChainValuePools))
             }
             Self::RequiresCanonicalStore => readiness.canonical_store_online,
             Self::RequiresMaterializedViewStore => readiness.materialized_view_store_online,
-            Self::RequiresWalletQueryAndCanonicalStore => {
-                readiness.wallet_query_online && readiness.canonical_store_online
+            Self::RequiresChainIndexAndCanonicalStore => {
+                readiness.chain_index_online && readiness.canonical_store_online
             }
-            Self::RequiresMaterializedViewStoreAndWalletQuery => {
-                readiness.materialized_view_store_online && readiness.wallet_query_online
+            Self::RequiresMaterializedViewStoreAndChainIndex => {
+                readiness.materialized_view_store_online && readiness.chain_index_online
             }
             Self::RequiresMaterializedViewStoreAndCanonicalStore => {
                 readiness.materialized_view_store_online && readiness.canonical_store_online
             }
-            Self::RequiresMaterializedViewStoreWalletQueryAndCanonicalStore => {
+            Self::RequiresMaterializedViewStoreChainIndexAndCanonicalStore => {
                 readiness.materialized_view_store_online
-                    && readiness.wallet_query_online
+                    && readiness.chain_index_online
                     && readiness.canonical_store_online
             }
             Self::RequiresPrevoutResolution => readiness.prevout_resolution_online,
             Self::RequiresTransactionHistory => {
-                readiness.transaction_history_available && readiness.wallet_query_online
+                readiness.transaction_history_available && readiness.chain_index_online
             }
             Self::RequiresCompleteTransactionHistory => {
-                readiness.transaction_history_complete && readiness.wallet_query_online
+                readiness.transaction_history_complete && readiness.chain_index_online
             }
             Self::RequiresBroadcaster
             | Self::RequiresChainEvents
@@ -721,11 +749,11 @@ impl AdvertisePolicy {
             | Self::RequiresChainEvents
             | Self::RequiresCanonicalStore
             | Self::RequiresMaterializedViewStore
-            | Self::RequiresWalletQuery
-            | Self::RequiresWalletQueryAndCanonicalStore
-            | Self::RequiresMaterializedViewStoreAndWalletQuery
+            | Self::RequiresChainIndex
+            | Self::RequiresChainIndexAndCanonicalStore
+            | Self::RequiresMaterializedViewStoreAndChainIndex
             | Self::RequiresMaterializedViewStoreAndCanonicalStore
-            | Self::RequiresMaterializedViewStoreWalletQueryAndCanonicalStore
+            | Self::RequiresMaterializedViewStoreChainIndexAndCanonicalStore
             | Self::RequiresPrevoutResolution
             | Self::RequiresBlockBlobs
             | Self::RequiresTransactionBlobs
@@ -741,7 +769,7 @@ impl AdvertisePolicy {
 ///
 /// Each field mirrors an online/offline gate the `ExplorerQuery` adapter
 /// already tracks. `prevout_resolution_online` folds in the
-/// `WalletQuery`-endpoint precondition at the call site. The explorer
+/// `ChainIndex`-endpoint precondition at the call site. The explorer
 /// constructs this directly per request, so it is not `#[non_exhaustive]`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[allow(
@@ -749,15 +777,15 @@ impl AdvertisePolicy {
     reason = "Each bool is an independent explorer readiness gate, not a state machine."
 )]
 pub struct ExplorerReadiness {
-    /// A `WalletQuery` endpoint is wired.
-    pub wallet_query_online: bool,
+    /// A `ChainIndex` endpoint is wired.
+    pub chain_index_online: bool,
     /// The canonical secondary store is open.
     pub canonical_store_online: bool,
     /// A materialized-view store with the exact Explorer view manifest is
     /// open.
     pub materialized_view_store_online: bool,
     /// Transparent-output prevout resolution is online (implies
-    /// `wallet_query_online`).
+    /// `chain_index_online`).
     pub prevout_resolution_online: bool,
     /// Transaction history has a typed materialized projection position.
     pub transaction_history_available: bool,
@@ -812,195 +840,213 @@ impl CapabilitySpec {
 /// against the compiled `FileDescriptorSet`.
 pub const CAPABILITIES: &[CapabilitySpec] = &[
     CapabilitySpec::new(
-        WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.VisibleTipBlock"),
+        CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.VisibleTipBlock"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_SETTLED_TIP_BLOCK_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.SettledTipBlock"),
+        CHAIN_READ_SETTLED_TIP_BLOCK_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.SettledTipBlock"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.BlockIdBySelector"),
+        CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.BlockIdBySelector"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.BlockHeaderBySelector"),
+        CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.BlockHeaderBySelector"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_COMPACT_BLOCK_AT_V2,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.CompactBlock"),
+        CHAIN_READ_COMPACT_BLOCK_AT_V2,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.CompactBlock"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.CompactBlocksInRange"),
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.CompactBlocksInRange"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_COMPACT_BLOCK_RANGE_V3,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.CompactBlocksInRange"),
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.CompactBlocksInRange"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.CompactBlocksInRange"),
+        CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.CompactBlocksInRange"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_VISIBLE_TIP_PIN_V1,
-        CapabilitySurface::Wallet,
+        CHAIN_READ_VISIBLE_TIP_PIN_V1,
+        CapabilitySurface::Chain,
         None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.CompactNullifiersInRange"),
+        CHAIN_READ_DATA_COVERAGE_V1,
+        CapabilitySurface::Chain,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_STANDARD_FEE_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.StandardFee"),
+        CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.CompactNullifiersInRange"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        CHAIN_READ_STANDARD_FEE_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.StandardFee"),
         AdvertisePolicy::RequiresBroadcaster,
     ),
     CapabilitySpec::new(
         WALLET_ADDRESS_TRANSPARENT_BALANCES_V2,
         CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.TransparentAddressBalances"),
+        Some("zinder.v1.wallet.WalletIndex.TransparentAddressBalances"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
         WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
         CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.TransparentAddressesUnspentOutputs"),
+        Some("zinder.v1.wallet.WalletIndex.TransparentAddressesUnspentOutputs"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
-        CapabilitySurface::Wallet,
+        CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+        CapabilitySurface::Chain,
         None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_FULL_BLOCK_AT_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.FullBlock"),
+        CHAIN_READ_FULL_BLOCK_AT_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.FullBlock"),
         AdvertisePolicy::RequiresBlockBlobs,
     ),
     CapabilitySpec::new(
-        WALLET_READ_FULL_BLOCK_RANGE_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.FullBlocksInRange"),
+        CHAIN_READ_FULL_BLOCK_RANGE_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.FullBlocksInRange"),
         AdvertisePolicy::RequiresBlockBlobs,
     ),
     CapabilitySpec::new(
-        WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.TreeStateAtHeight"),
+        CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.TreeStateAtHeight"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.LatestTreeStateCheckpoint"),
+        CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.LatestTreeStateCheckpoint"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.SubtreeRoots"),
+        CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.SubtreeRoots"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-        CapabilitySurface::Wallet,
+        CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
+        CapabilitySurface::Chain,
         None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_TRANSACTION_BY_ID_V3,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.Transaction"),
+        CHAIN_READ_TRANSACTION_BY_ID_V3,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.Transaction"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_TRANSACTION_STATUS_V1,
-        CapabilitySurface::Wallet,
+        CHAIN_READ_TRANSACTION_STATUS_V1,
+        CapabilitySurface::Chain,
         None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_TRANSACTION_BYTES_V1,
-        CapabilitySurface::Wallet,
+        CHAIN_READ_TRANSACTION_BYTES_V1,
+        CapabilitySurface::Chain,
         None,
         AdvertisePolicy::RequiresTransactionBlobs,
     ),
     CapabilitySpec::new(
-        WALLET_READ_TRANSACTION_BYTES_V2,
-        CapabilitySurface::Wallet,
+        CHAIN_READ_TRANSACTION_BYTES_V2,
+        CapabilitySurface::Chain,
         None,
         AdvertisePolicy::RequiresTransactionBodies,
     ),
     CapabilitySpec::new(
-        WALLET_READ_SERVER_INFO_V2,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.ServerInfo"),
+        CHAIN_READ_SERVER_INFO_V2,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.ServerInfo"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.NetworkUpgradeActivations"),
+        CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.NetworkUpgradeActivations"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.ChainValuePoolsAtTip"),
+        CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.ChainValuePoolsAtTip"),
         AdvertisePolicy::RequiresChainValuePools,
     ),
     CapabilitySpec::new(
-        WALLET_BROADCAST_TRANSACTION_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.BroadcastTransaction"),
+        CHAIN_BROADCAST_TRANSACTION_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.BroadcastTransaction"),
         AdvertisePolicy::RequiresBroadcaster,
     ),
     CapabilitySpec::new(
-        WALLET_EVENTS_CHAIN_V1,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.ChainEvents"),
+        CHAIN_EVENTS_CHAIN_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.ChainEvents"),
         AdvertisePolicy::RequiresChainEvents,
     ),
     CapabilitySpec::new(
-        WALLET_SNAPSHOT_MEMPOOL_V4,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.MempoolSnapshot"),
+        CHAIN_EVENTS_RESUME_POINT_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.ChainEventsResumePoint"),
+        AdvertisePolicy::RequiresChainEvents,
+    ),
+    CapabilitySpec::new(
+        CHAIN_FOLLOW_BLOCKS_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.FollowBlocks"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
-        WALLET_EVENTS_MEMPOOL_V3,
-        CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.MempoolEvents"),
+        CHAIN_SNAPSHOT_MEMPOOL_V4,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.MempoolSnapshot"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        CHAIN_EVENTS_MEMPOOL_V3,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.MempoolEvents"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
         WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
         CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.TransparentAddressUnspentOutputs"),
+        Some("zinder.v1.wallet.WalletIndex.TransparentAddressUnspentOutputs"),
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
@@ -1012,14 +1058,20 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
     CapabilitySpec::new(
         WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
         CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.TransparentAddressTxIdsInRange"),
+        Some("zinder.v1.wallet.WalletIndex.TransparentAddressTxIdsInRange"),
         AdvertisePolicy::RequiresTransparentAddressHistory,
     ),
     CapabilitySpec::new(
         WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
         CapabilitySurface::Wallet,
-        Some("zinder.v1.wallet.WalletQuery.TransparentOutpointSpendStatus"),
+        Some("zinder.v1.wallet.WalletIndex.TransparentOutpointSpendStatus"),
         AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
+        CapabilitySurface::Wallet,
+        Some("zinder.v1.wallet.WalletIndex.TransparentAddressChainEvents"),
+        AdvertisePolicy::RequiresChainEvents,
     ),
     CapabilitySpec::new(
         EXPLORER_SERVER_INFO_V1,
@@ -1031,13 +1083,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_TRANSACTION_DETAIL_V5,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransactionDetail"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_BLOCK_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.BlockSummariesInRange"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
@@ -1055,31 +1107,31 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_BLOCK_DETAIL_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.BlockDetail"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_BLOCK_TRANSACTIONS_V2,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.BlockTransactions"),
-        AdvertisePolicy::RequiresMaterializedViewStoreWalletQueryAndCanonicalStore,
+        AdvertisePolicy::RequiresMaterializedViewStoreChainIndexAndCanonicalStore,
     ),
     CapabilitySpec::new(
         EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1,
         CapabilitySurface::Explorer,
         None,
-        AdvertisePolicy::RequiresMaterializedViewStoreWalletQueryAndCanonicalStore,
+        AdvertisePolicy::RequiresMaterializedViewStoreChainIndexAndCanonicalStore,
     ),
     CapabilitySpec::new(
         EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.BlockActivityDistribution"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_SEARCH_V2,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.Search"),
-        AdvertisePolicy::RequiresWalletQuery,
+        AdvertisePolicy::RequiresChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
@@ -1097,43 +1149,43 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_MEMPOOL_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.MempoolSummary"),
-        AdvertisePolicy::RequiresWalletQuery,
+        AdvertisePolicy::RequiresChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_MEMPOOL_SNAPSHOT_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.MempoolSnapshot"),
-        AdvertisePolicy::RequiresWalletQuery,
+        AdvertisePolicy::RequiresChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_MEMPOOL_ACTIVITY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.MempoolActivity"),
-        AdvertisePolicy::RequiresWalletQuery,
+        AdvertisePolicy::RequiresChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransparentAddressActivity"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransparentAddressDeltas"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_FEE_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.FeeSummary"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.ConventionalFeeDistribution"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_PAID_FEE_DISTRIBUTION_V1,
@@ -1145,13 +1197,13 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransactionComponentSummary"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_TRANSPARENT_ADDRESS_RANKING_V2,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.TransparentAddressRanking"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_SUMMARY_V1,
@@ -1163,37 +1215,37 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_NETWORK_UPGRADE_STATUS_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.NetworkUpgradeStatus"),
-        AdvertisePolicy::RequiresWalletQuery,
+        AdvertisePolicy::RequiresChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.ValuePoolFlowHistory"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.ValuePoolFlowEventsInRange"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.ValuePoolFlowSummary"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.ValuePoolFlowAmountThresholdSummary"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.ValuePoolFlowRoundedAmountSummary"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
@@ -1235,7 +1287,7 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_TRANSACTION_RECENT_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.RecentTransactions"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_TRANSACTION_HISTORY_V1,
@@ -1253,31 +1305,31 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
         CapabilitySurface::Explorer,
         None,
-        AdvertisePolicy::RequiresMaterializedViewStoreWalletQueryAndCanonicalStore,
+        AdvertisePolicy::RequiresMaterializedViewStoreChainIndexAndCanonicalStore,
     ),
     CapabilitySpec::new(
         EXPLORER_OVERVIEW_SNAPSHOT_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.OverviewSnapshot"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_MIGRATION_OVERVIEW_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.MigrationOverview"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_MIGRATION_COHORTS_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.MigrationCohorts"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         EXPLORER_MIGRATION_DENOMINATIONS_V1,
         CapabilitySurface::Explorer,
         Some("zinder.v1.explorer.ExplorerQuery.MigrationDenominations"),
-        AdvertisePolicy::RequiresMaterializedViewStoreAndWalletQuery,
+        AdvertisePolicy::RequiresMaterializedViewStoreAndChainIndex,
     ),
     CapabilitySpec::new(
         INGEST_CONTROL_SERVER_INFO_V1,
@@ -1353,10 +1405,10 @@ pub fn always_on_capability_strings(surface: CapabilitySurface) -> Vec<&'static 
         .collect()
 }
 
-/// A typed wallet-plane capability a client probes before issuing a call.
+/// A typed native-index capability a client probes before issuing a call.
 ///
-/// Each variant names one advertised capability on the `WalletQuery` surface
-/// whose presence a consumer checks to decide whether a feature is reachable.
+/// Each variant names one advertised capability on the `ChainIndex` or
+/// `WalletIndex` surface whose presence a consumer checks to decide whether a feature is reachable.
 /// [`Self::as_str`] returns the exact wire string, which is the same constant
 /// the [`CAPABILITIES`] table advertises, so a typed probe and the wire stay
 /// in lockstep. Prefer [`CapabilityDescriptor::supports`] over comparing raw
@@ -1364,20 +1416,28 @@ pub fn always_on_capability_strings(surface: CapabilitySurface) -> Vec<&'static 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Capability {
-    /// Raw transaction broadcast (`wallet.broadcast.transaction_v1`).
+    /// Raw transaction broadcast (`chain.broadcast.transaction_v1`).
     Broadcast,
-    /// Cursor-resumable chain-event stream (`wallet.events.chain_v1`).
+    /// Cursor-resumable chain-event stream (`chain.events.chain_v1`).
     ChainEvents,
-    /// Tip-certified bounded mempool snapshot (`wallet.snapshot.mempool_v4`).
+    /// Snapshot paired with the chain-event cursor that resumes after it
+    /// (`chain.events.resume_point_v1`).
+    ChainEventsResumePoint,
+    /// Fork-resolving block follow stream (`chain.follow.blocks_v1`).
+    FollowBlocks,
+    /// Tip-certified bounded mempool snapshot (`chain.snapshot.mempool_v4`).
     MempoolSnapshot,
-    /// Replayable mempool-event stream (`wallet.events.mempool_v3`).
+    /// Replayable mempool-event stream (`chain.events.mempool_v3`).
     MempoolEvents,
     /// Chain value-pool totals at the upstream tip
-    /// (`wallet.read.chain_value_pools_at_tip_v1`).
+    /// (`chain.read.chain_value_pools_at_tip_v1`).
     ChainValuePools,
     /// Immutable network-upgrade activation metadata
-    /// (`wallet.read.network_upgrade_activations_v1`).
+    /// (`chain.read.network_upgrade_activations_v1`).
     NetworkUpgradeActivations,
+    /// Chain events narrowed to transparent addresses
+    /// (`wallet.events.transparent_address_chain_v1`).
+    TransparentAddressChainEvents,
 }
 
 impl Capability {
@@ -1385,19 +1445,22 @@ impl Capability {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Broadcast => WALLET_BROADCAST_TRANSACTION_V1,
-            Self::ChainEvents => WALLET_EVENTS_CHAIN_V1,
-            Self::MempoolSnapshot => WALLET_SNAPSHOT_MEMPOOL_V4,
-            Self::MempoolEvents => WALLET_EVENTS_MEMPOOL_V3,
-            Self::ChainValuePools => WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-            Self::NetworkUpgradeActivations => WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            Self::Broadcast => CHAIN_BROADCAST_TRANSACTION_V1,
+            Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
+            Self::ChainEventsResumePoint => CHAIN_EVENTS_RESUME_POINT_V1,
+            Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
+            Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
+            Self::MempoolEvents => CHAIN_EVENTS_MEMPOOL_V3,
+            Self::ChainValuePools => CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+            Self::NetworkUpgradeActivations => CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            Self::TransparentAddressChainEvents => WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
         }
     }
 }
 
 /// Helpers for client-side capability discovery.
 ///
-/// Implemented by every per-service descriptor (`WalletServerInfo`,
+/// Implemented by every per-service descriptor (`IndexServerInfo`,
 /// `ExplorerServerInfo`) plus the cross-service `ops::ServerInfo` they embed.
 /// Capability discovery always reads from the embedded `ops::ServerInfo`;
 /// per-service descriptors delegate.
@@ -1423,7 +1486,7 @@ impl CapabilityDescriptor for OpsServerInfo {
     }
 }
 
-impl CapabilityDescriptor for WalletServerInfo {
+impl CapabilityDescriptor for IndexServerInfo {
     fn has(&self, capability: &str) -> bool {
         self.common
             .as_ref()

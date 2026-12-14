@@ -1,7 +1,7 @@
 # Serve wallets over a Tor v3 onion service
 
-Use the reference Compose profile to reach `CompactTxStreamer` and
-`WalletQuery` over Tor from outside the host's network. For a home server,
+Use the reference Compose profile to reach `CompactTxStreamer`,
+`ChainIndex`, and `WalletIndex` over Tor from outside the host's network. For a home server,
 configure Tor client authorization before you start the onion service. Tor
 hides the client's IP address from Zinder. The [privacy boundary
 matrix](#privacy-boundary-matrix) shows what the operator can still learn.
@@ -143,7 +143,7 @@ grpc_probe() {
 }
 
 grpc_probe 9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
-grpc_probe 9102 zinder.v1.wallet.WalletQuery/ServerInfo
+grpc_probe 9102 zinder.v1.chain.ChainIndex/ServerInfo
 ```
 
 Repeat from a Tor client with no authorization for a private service.
@@ -261,9 +261,9 @@ Availability depends on the [compatibility serving mode](../reference/lightwalle
 | `SendTransaction` | Full serialized transaction and submission time. Zinder forwards it to the configured node. Broadcast via your own node to avoid disclosing origination to a third-party wallet indexer. Node peers can still correlate propagation. |
 | `Ping` | Requested test delay. Refused by default. Keep it disabled on wallet deployments. |
 
-### WalletQuery
+### ChainIndex and WalletIndex
 
-See the [native method availability](../reference/capabilities.md#wallet-capabilities).
+See the [native method availability](../reference/capabilities.md#native-index-capabilities).
 
 | RPC | What the operator learns and how to reduce disclosure |
 | --- | --- |
@@ -273,19 +273,21 @@ See the [native method availability](../reference/capabilities.md#wallet-capabil
 | `CompactBlock`, `CompactBlocksInRange`, `FullBlock`, `FullBlocksInRange`, `TreeStateAtHeight` | Block height or range and any epoch pin. Prefer shared checkpoints and contiguous ranges, and match locally. Full blocks require retained block blobs. |
 | `SubtreeRoots` | Shielded protocol, starting index, entry limit, and any epoch pin. |
 | `MempoolSnapshot`, `MempoolEvents` | A page limit or start position, including cursors that link pages or resumed streams. These methods carry no address or transaction-ID filter. |
-| `ChainEvents` | Stream family and start or resume position. An address filter discloses every selected transparent address and their grouping. Use an unfiltered stream and match locally. |
+| `ChainEvents` | Stream family and start or resume position. |
+| `TransparentAddressChainEvents` | Stream family, start or resume position, and every selected transparent address and their grouping. Use unfiltered `ChainEvents` and match locally. |
 | `Transaction` | One transaction ID and any epoch pin, even when the response carries only status. If you need mined bytes, keep the body lookup within your infrastructure. |
 | `TransparentAddressUnspentOutputs` | One transparent address, post-quantum lookup string, or lock hash, a minimum mined height, and an optional epoch pin (`at_visible_tip`). A lock hash can be matched against public scripts and post-quantum keys. Use your own indexer or scan locally. |
 | `TransparentAddressTxIdsInRange` | One transparent address, post-quantum lookup string, or lock hash, inclusive height bounds, a page limit, and an optional cursor. The cursor can link resumed calls, and the request has no explicit epoch field. Use your own indexer or scan locally. |
 | `TransparentOutpointSpendStatus` | Exact transaction IDs and output indices, co-queried outpoints, and any epoch pin. Use your own indexer or track spends locally. |
 | `BroadcastTransaction` | Full serialized transaction and submission time, as with `SendTransaction`. Use your own node to avoid third-party origination disclosure. |
-| `ChainValuePoolsAtTip` | The release endpoint refuses this method as unavailable. The request carries no wallet-specific selector. |
+| `ChainValuePoolsAtTip` | General read with no wallet-specific selector. |
 
 [Oblivious HTTP (OHTTP)](https://www.rfc-editor.org/rfc/rfc9458.html#section-6)
 can separate client addressing at a relay from request contents at a gateway
 when they do not collude. The gateway still sees selectors. Private
-information retrieval (PIR) can hide a selected record from an indexer if
-the wallet and server implement a compatible PIR protocol. Neither is
-provided by this profile. Self-hosting gives you control over the indexer.
+information retrieval (PIR) can hide a selected record from a
+[separate private query server](private-wallet-lookup.md). Configure
+that connection independently of this onion service. Self-hosting gives
+you control over the indexer.
 Third-party nodes can still see the requests Zinder forwards to them, and
 public chain data and network broadcast observations remain visible.

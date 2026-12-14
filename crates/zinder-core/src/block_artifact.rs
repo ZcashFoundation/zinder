@@ -187,7 +187,7 @@ pub struct CompactTransaction {
 
 /// Wallet-oriented structured compact block artifact.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CompactBlockArtifact {
+pub struct CompactBlock {
     /// Height of the source block.
     height: BlockHeight,
     /// Hash of the full block this compact artifact was built from.
@@ -202,7 +202,7 @@ pub struct CompactBlockArtifact {
     chain_metadata: CompactChainMetadata,
 }
 
-impl CompactBlockArtifact {
+impl CompactBlock {
     /// Creates an artifact with no wallet-relevant transactions.
     #[must_use]
     pub const fn empty(
@@ -228,12 +228,12 @@ impl CompactBlockArtifact {
         time: u32,
         transactions: Vec<CompactTransaction>,
         chain_metadata: CompactChainMetadata,
-    ) -> Result<Self, CompactBlockArtifactError> {
+    ) -> Result<Self, CompactBlockError> {
         if transactions
             .windows(2)
             .any(|pair| pair[0].index >= pair[1].index)
         {
-            return Err(CompactBlockArtifactError::InvalidTransactionOrder);
+            return Err(CompactBlockError::InvalidTransactionOrder);
         }
         Ok(Self {
             height: block_id.height,
@@ -283,8 +283,8 @@ impl CompactBlockArtifact {
 
     /// Consumes the artifact into its validated constituent fields.
     #[must_use]
-    pub fn into_parts(self) -> CompactBlockArtifactParts {
-        CompactBlockArtifactParts {
+    pub fn into_parts(self) -> CompactBlockParts {
+        CompactBlockParts {
             block_id: BlockId::new(self.height, self.block_hash),
             previous_block_hash: self.previous_block_hash,
             time: self.time,
@@ -296,7 +296,7 @@ impl CompactBlockArtifact {
 
 /// Validated constituent fields of a compact block artifact.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CompactBlockArtifactParts {
+pub struct CompactBlockParts {
     /// Block identity.
     pub block_id: BlockId,
     /// Parent block hash.
@@ -312,7 +312,7 @@ pub struct CompactBlockArtifactParts {
 /// Invalid structured compact block artifact.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum CompactBlockArtifactError {
+pub enum CompactBlockError {
     /// Transaction indexes are duplicated or decrease.
     #[error("compact transaction indexes are not strictly increasing")]
     InvalidTransactionOrder,

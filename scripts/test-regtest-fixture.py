@@ -51,18 +51,19 @@ curl() {
     *) return 1 ;;
   esac
 }
-source "$1" http://127.0.0.1:1 12
 '''
-        script_bytes = (ROOT / 'scripts/mine-live-regtest.sh').read_bytes().replace(b'\r\n', b'\n')
+        script_bytes = operator['mining_script']()
         for line_endings, newline in [('LF', b'\n'), ('CRLF', b'\r\n')]:
             with self.subTest(line_endings=line_endings), tempfile.TemporaryDirectory() as scratch:
-                checkout_bytes = script_bytes.replace(b'\n', newline)
                 mining_script = Path(scratch) / 'mine-live-regtest.sh'
-                mining_script.write_bytes(checkout_bytes.replace(b'\r\n', b'\n'))
+                mining_script.write_bytes(script_bytes.replace(b'\n', newline))
+                with patch.dict(operator, MINING_SCRIPT=mining_script):
+                    normalized = operator['mining_script']()
                 tip_path = Path(scratch) / 'tip'
                 tip_path.write_text('0')
                 output = operator['run'](
-                    shutil.which('bash'), '-c', shell, 'test-mining', mining_script.as_posix(),
+                    shutil.which('bash'), '-s', '--', 'http://127.0.0.1:1', '12',
+                    stdin_bytes=shell.encode() + normalized,
                     env=dict(os.environ, MINED_TIP=tip_path.as_posix()), timeout=10)
                 self.assertEqual(tip_path.read_text().strip(), '12')
                 self.assertEqual(output.splitlines(), [
@@ -72,29 +73,43 @@ source "$1" http://127.0.0.1:1 12
 
     def test_successful_miner_below_requested_tip_does_not_start_indexer(self):
         model = {'services': {
-            'state-init': {},
-            'zinder-index': {'environment': {}, 'healthcheck': {'test': ['CMD']}},
-            'zinder-serve': {'environment': {}, 'healthcheck': {}},
+            'state-init': {'user': '0:0'},
+            'zinder-index': {'environment': {}, 'healthcheck': {'test': ['CMD']}, 'volumes': []},
+            'zinder-serve': {'environment': {}, 'healthcheck': {}, 'volumes': []},
         }}
-        with tempfile.TemporaryDirectory() as scratch:
-            directory = Path(scratch) / 'fixture'
-            images = Path(scratch) / 'images.json'
-            images.write_text('{"zinder":"test-image"}')
-            args = SimpleNamespace(node_config=ROOT / 'deploy/zebra/regtest.toml', port_base=34100,
-                                   project=directory.name, images=images, subnet_pool='10.253.0.0/16',
-                                   bin_dir=None, raw_blob_policy='none', revision='0' * 40, tip=12, timeout=1)
-            compose = Mock(side_effect=['', 'node-id'])
-            cleanup = Mock()
-            with (patch.object(socket, 'socket'), patch.object(shutil, 'which', return_value='test-command'),
-                  patch.dict(operator, compose=compose, tear_down_fixture=cleanup, image_id=Mock(return_value='image'),
-                             direct_bridge_access=Mock(return_value=True), fixture_subnets=Mock(return_value=[]),
-                             run=Mock(side_effect=['', '', '', json.dumps(model), 'regtest tip: 0']),
-                             start_relay=Mock(), wait=Mock(), rpc=Mock(return_value=0))):
-                with self.assertRaisesRegex(RuntimeError, 'node reached height 0. Expected height 12'):
-                    operator['provision'](args, directory)
-            self.assertEqual(compose.call_args_list, [call(directory, 'up', '-d', 'node'),
-                                                     call(directory, 'ps', '-q', 'node')])
-            cleanup.assert_called_once()
+        for mounted in (False, True):
+            with self.subTest(mounted=mounted), tempfile.TemporaryDirectory() as scratch:
+                directory = Path(scratch) / 'fixture'
+                images = Path(scratch) / 'images.json'
+                images.write_text('{"zinder":"test-image"}')
+                bin_dir = Path(scratch) / 'bin' if mounted else None
+                if mounted:
+                    bin_dir.mkdir()
+                    (bin_dir / 'zinder').write_bytes(b'candidate')
+                    (bin_dir / 'zinder').chmod(0o700)
+                args = SimpleNamespace(node_config=ROOT / 'deploy/zebra/regtest.toml', port_base=34100,
+                                       project=directory.name, images=images, subnet_pool='10.253.0.0/16',
+                                       bin_dir=bin_dir, raw_blob_policy='none', revision='0' * 40, tip=12, timeout=1)
+                compose = Mock(side_effect=['', 'node-id'])
+                cleanup = Mock()
+                with (patch.object(socket, 'socket'), patch.object(shutil, 'which', return_value='test-command'),
+                      patch.dict(operator, compose=compose, tear_down_fixture=cleanup,
+                                 image_id=Mock(return_value='image'), direct_bridge_access=Mock(return_value=True),
+                                 fixture_subnets=Mock(return_value=[]),
+                                 run=Mock(side_effect=['', '', '', json.dumps(model), 'regtest tip: 0']),
+                                 start_relay=Mock(), wait=Mock(), rpc=Mock(return_value=0))):
+                    with self.assertRaisesRegex(RuntimeError, 'node reached height 0. Expected height 12'):
+                        operator['provision'](args, directory)
+                self.assertEqual(compose.call_args_list, [call(directory, 'up', '-d', 'node'),
+                                                         call(directory, 'ps', '-q', 'node')])
+                cleanup.assert_called_once()
+                runtime_user = '10001:10001' if mounted else None
+                services = json.loads((directory / 'compose.json').read_text())['services']
+                self.assertEqual({name: service.get('user') for name, service in services.items()}, {
+                    'state-init': '0:0', 'zinder-index': runtime_user, 'zinder-serve': runtime_user, 'node': None})
+                if mounted and os.name != 'nt':
+                    self.assertEqual((bin_dir / 'zinder').stat().st_mode & 0o777, 0o700)
+                    self.assertEqual((directory / 'binaries/zinder').stat().st_mode & 0o777, 0o755)
 
     def test_cleanup_stops_relay_when_docker_is_unavailable(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -169,6 +184,47 @@ source "$1" http://127.0.0.1:1 12
             self.assertEqual(operator['run'].call_count, 2)
         self.assertEqual(len(set(subnets)), 2)
         self.assertNotIn('10.253.0.0/28', subnets)
+
+    def test_ownership_and_subnet_lookups_bound_every_command_only_when_asked(self):
+        def answer(args, **options):
+            commands.append((args[:3], options['timeout']))
+            if args[0] == 'ip':
+                output = '[{"dst": "10.253.0.16/28"}, {"dst": "default"}]'
+            elif '--format' in args:
+                output = '[{"Subnet": "10.253.0.0/28"}]'
+            elif 'inspect' in args:
+                output = json.dumps([{'Labels': {'io.zinder.fixture.owner': 'owner'}}])
+            else:
+                output = 'resource-id'
+            return subprocess.CompletedProcess(args, 0, stdout=output)
+
+        state = dict(project='fixture', owner='owner')
+        for options, expected in [({}, None), ({'timeout': 7}, 7)]:
+            commands = []
+            with (self.subTest(options=options), patch.object(subprocess, 'run', answer),
+                  patch.object(shutil, 'which', return_value='/usr/sbin/ip')):
+                operator['verify_owner'](state, **options)
+                subnets = operator['fixture_subnets']('10.253.0.0/26', direct_bridge=True, **options)
+                self.assertEqual(sorted(subnets), ['10.253.0.32/28', '10.253.0.48/28'])
+                self.assertEqual([command for command, _ in commands], [
+                    ('docker', 'ps', '-aq'), ('docker', 'container', 'inspect'),
+                    ('docker', 'network', 'ls'), ('docker', 'network', 'inspect'),
+                    ('docker', 'volume', 'ls'), ('docker', 'volume', 'inspect'),
+                    ('docker', 'network', 'ls'), ('docker', 'network', 'inspect'), ('ip', '-j', '-4'),
+                ])
+                self.assertEqual({timeout for _, timeout in commands}, {expected})
+
+    @unittest.skipUnless(os.name == 'posix', 'uses a POSIX shell stand-in for Docker')
+    def test_ownership_check_timeout_stops_a_hung_docker_command(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            docker = Path(scratch) / 'docker'
+            docker.write_text('#!/bin/sh\nexec sleep 60\n')
+            docker.chmod(0o755)
+            started = time.monotonic()
+            with (patch.dict(os.environ, PATH=scratch + os.pathsep + os.environ.get('PATH', '')),
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                operator['verify_owner'](dict(project='fixture', owner='owner'), timeout=0.5)
+            self.assertLess(time.monotonic() - started, 30)
 
     def test_relay_starts_detached_on_each_host(self):
         for platform, direct_bridge, launch_options in [
@@ -328,8 +384,8 @@ def main():
         assert receipt(projects[1])['current_tip'] == peer['current_tip'] == 150
         assert receipt(projects[1])['current_hash'] == peer['current_hash']
         capabilities = peer['health']['serve']['capabilities']
-        assert 'wallet.read.full_block_at_v1' in capabilities
-        assert 'wallet.read.full_block_range_v1' in capabilities
+        assert 'chain.read.full_block_at_v1' in capabilities
+        assert 'chain.read.full_block_range_v1' in capabilities
         invoke('down', projects[0])
         # Fresh repeat after teardown, with the same ports and a delayed activation schedule.
         invoke('up', projects[2], *common, '--port-base', str(args.port_base),

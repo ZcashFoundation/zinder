@@ -42,8 +42,8 @@ pub use canonical_store::{
     CanonicalActivationSchedule, CanonicalAppendAnchor, CanonicalBaselinePublication,
     CanonicalBlockLoadEvidence, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
     CanonicalCheckpointBlock, CanonicalConstructionManifestBinding, CanonicalEventCursor,
-    CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalEventKind,
-    CanonicalEventRetentionReport, CanonicalEventRetentionStepBudget,
+    CanonicalEventFence, CanonicalEventHeadSubscription, CanonicalEventHistoryRequest,
+    CanonicalEventKind, CanonicalEventRetentionReport, CanonicalEventRetentionStepBudget,
     CanonicalEventRetentionStepOutcome, CanonicalEventRetentionStepStop, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
     CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence,
@@ -57,21 +57,25 @@ pub use canonical_store::{
     CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
     ConstructionTreeStateCheckpointPolicy, DEFAULT_CANONICAL_EVENT_RETENTION_MAX_DELETED_EVENTS,
     DEFAULT_CANONICAL_EVENT_RETENTION_MAX_INSPECTED_EVENTS, DEFAULT_REORG_WINDOW_BLOCKS,
-    DEFAULT_SETTLED_SEGMENT_BLOCKS, DensifiedTreeStateStride, DisplacedBlockCursor,
+    DEFAULT_SETTLED_SEGMENT_BLOCKS, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
+    DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES, DensifiedTreeStateStride, DisplacedBlockCursor,
     DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
     EncodedCompactBlockLink, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, HeightOrder,
-    InadmissibleActivationSchedule, LocatedTransactionBlob,
-    MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS, MAX_TREE_STATE_STRIDE_SCAN_READS,
-    MempoolEventHeadSubscription, MempoolEventReadCounts, ObservedCanonicalReplaySequence,
-    PreparedCanonicalBaselinePublication, ProjectionBuildAnchor, ProjectionBuildLease,
-    ProjectionBuildLeaseId, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
-    RocksDbCanonicalStore, RocksDbTreeStateVerifier, ServedTreeState, StoredCheckpointFrontier,
-    StoredTreeStateCheckpoint, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointMismatch,
-    TreeStateCheckpointMismatchKind, TreeStateCheckpointRowVerification,
-    TreeStateCheckpointSelection, TreeStateCheckpointVerification, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome, TreeStateStride, TreeStateStrideCommit,
-    TreeStateStrideScan, TreeStateVerificationError, ValidatedRocksDbCanonicalBuild,
+    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EncodedSpentOutputRecord,
+    HeightOrder, InadmissibleActivationSchedule, LocatedTransactionBlob,
+    MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS, MAX_SPENT_OUTPUT_RUN_BLOCKS,
+    MAX_TREE_STATE_STRIDE_SCAN_READS, MempoolEventHeadSubscription, MempoolEventReadCounts,
+    ObservedCanonicalReplaySequence, PreparedCanonicalBaselinePublication, ProjectionBuildAnchor,
+    ProjectionBuildLease, ProjectionBuildLeaseId, RocksDbCanonicalBuilder,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbTreeStateVerifier,
+    SPENT_OUTPUT_READ_BATCH_BLOCKS, ServedTreeState, SpentOutputBlockVisitor, SpentOutputCommit,
+    SpentOutputRecordRow, SpentOutputResolutionCounts, SpentOutputResolver, SpentOutputRun,
+    SpentOutputSource, StoredCheckpointFrontier, StoredTreeStateCheckpoint,
+    TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
+    TreeStateCheckpointRowVerification, TreeStateCheckpointSelection,
+    TreeStateCheckpointVerification, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
+    TreeStateStride, TreeStateStrideCommit, TreeStateStrideScan, TreeStateVerificationError,
+    ValidatedRocksDbCanonicalBuild, next_spent_output_run_range, spent_output_run_start,
     verify_stored_tree_state_checkpoint,
 };
 pub use cgroup_memory::{
@@ -79,7 +83,8 @@ pub use cgroup_memory::{
 };
 pub use chain_event::{
     ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventHistoryRequest,
-    ChainRangeReverted, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS,
+    ChainEventsResumePoint, ChainRangeReverted, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS,
+    chain_event_family_tip,
 };
 pub use event_stream::{
     ChainEventStreamResume, EventEnvelope, EventStreamStartPosition, run_event_stream,
@@ -90,8 +95,9 @@ pub use event_stream_wire::{
 pub use format::{
     AddressOutputCursorPayload, CHAIN_EVENT_LOCATOR_MAX, ChainEventCursorAnchor,
     ChainEventCursorPayload, ChainEventLocator, ChainEventStreamFamily, MempoolEventCursorPayload,
-    SNAPSHOT_PAGE_CURSOR_LEN, STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor,
-    SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
+    SNAPSHOT_PAGE_CURSOR_LEN, STORE_LINEAGE_ID_LEN, STREAM_CURSOR_TOKEN_V1_LEN,
+    SnapshotPageCursorAnchor, SnapshotPageCursorPayload, StoreLineageId, StreamCursorError,
+    StreamCursorTokenV1, StreamTokenAuthenticator, decode_mempool_entry,
     decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
     encode_mempool_event_envelope,
 };
@@ -101,7 +107,7 @@ pub use kv::{
     SharedSecondaryResources, StoreRole, build_block_based_table_factory,
     build_point_lookup_block_based_table_factory, is_missing_table_file_error,
     keep_blocks_of_dropped_table_files, open_bounded_rocksdb, open_bounded_rocksdb_read_only_probe,
-    record_instance_memory_gauges, record_rocksdb_resource_gauges,
+    open_live_table_readers, record_instance_memory_gauges, record_rocksdb_resource_gauges,
     record_shared_block_cache_gauges,
 };
 pub use mempool_event::{MempoolEvent, MempoolEventEnvelope, MempoolEventPosition};
@@ -114,11 +120,11 @@ pub use positional_source::{ByteRange, PositionalByteSource};
 pub use proto_codec::{
     ChainEventEncodeError, MempoolDecodeError, block_tip_message, chain_epoch_from_message,
     chain_epoch_message, chain_event_envelope_message, chain_event_stream_family_from_message,
-    chain_view_message, compact_block_from_message, compact_block_message,
-    decode_compact_block_artifact, encode_compact_block_artifact, event_stream_start_from_message,
-    event_stream_start_message, mempool_entry_from_message, mempool_entry_message,
-    mempool_event_envelope_from_message, mempool_event_envelope_message, outpoint_message,
-    stream_cursor_from_message_bytes, transparent_spend_message,
+    chain_value_pools_at_tip_message, chain_view_message, compact_block_from_message,
+    compact_block_message, decode_compact_block_artifact, encode_compact_block_artifact,
+    event_stream_start_from_message, event_stream_start_message, mempool_entry_from_message,
+    mempool_entry_message, mempool_event_envelope_from_message, mempool_event_envelope_message,
+    outpoint_message, stream_cursor_from_message_bytes, transparent_spend_message,
 };
 pub use raw_blob_retention::RawBlobRetention;
 pub use rocksdb_resource_budget::{RocksDbResourceBudget, RocksDbStatisticsLevel};

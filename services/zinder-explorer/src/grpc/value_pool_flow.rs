@@ -20,6 +20,7 @@ use zinder_proto::capabilities::{
     EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1, EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
     EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1, EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
 };
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     TransactionIntrinsicValueBalances, ValuePoolFlowAmountThresholdSummaryRequest,
     ValuePoolFlowAmountThresholdSummaryResponse, ValuePoolFlowAmountThresholdSummaryRow,
@@ -30,7 +31,6 @@ use zinder_proto::v1::explorer::{
     ValuePoolFlowRoundedAmountSummaryRow, ValuePoolFlowSummaryBucket, ValuePoolFlowSummaryRequest,
     ValuePoolFlowSummaryResolution, ValuePoolFlowSummaryResponse,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{resolve_chain_epoch, visible_tip_height};
@@ -39,7 +39,7 @@ use super::error::ExplorerError;
 use super::error::validate_time_range;
 use super::freshness::{
     UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
-    indexed_tip_matches_chain_epoch,
+    materialized_tip_matches_chain_epoch,
 };
 
 const DEFAULT_HISTORY_PAGE_SIZE: u32 = 64;
@@ -60,7 +60,7 @@ const CURSOR_LEN: usize = CURSOR_PREFIX.len()
 /// Executes one `ExplorerQuery.ValuePoolFlowHistory` request.
 pub(crate) async fn query_value_pool_flow_history(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowHistoryRequest>,
 ) -> Result<Response<ValuePoolFlowHistoryResponse>, Status> {
@@ -81,7 +81,7 @@ pub(crate) async fn query_value_pool_flow_history(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let count_domain_complete = should_compute_total_matching_events(
         request.include_total_count,
@@ -99,7 +99,7 @@ pub(crate) async fn query_value_pool_flow_history(
             materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )
@@ -131,7 +131,7 @@ pub(crate) async fn query_value_pool_flow_history(
 /// Executes one `ExplorerQuery.ValuePoolFlowEventsInRange` request.
 pub(crate) async fn query_value_pool_flow_events_in_range(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowEventsInRangeRequest>,
 ) -> Result<Response<ValuePoolFlowEventsInRangeResponse>, Status> {
@@ -150,7 +150,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
         minimum_amount_zat: request.minimum_amount_zat,
     })?;
     for _ in 0..MAX_EPOCH_STABILIZATION_ATTEMPTS {
-        let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+        let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
         let visible_tip_height = visible_tip_height(&chain_epoch)?;
         let backfill_coverage =
             ValuePoolFlowHistoryConsumer::backfill_coverage(materialized_view_store)
@@ -168,7 +168,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
             },
         )
         .await?;
-        let observed_chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+        let observed_chain_epoch = resolve_chain_epoch(chain_client, None).await?;
         if observed_chain_epoch != chain_epoch {
             continue;
         }
@@ -180,14 +180,14 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
                 materialized_view_store,
                 EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
                 chain_epoch.clone(),
-                wallet_client,
+                chain_client,
             )
             .await?,
         )
         .await;
         let requested_range_complete =
             coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height)
-                && indexed_tip_matches_chain_epoch(&freshness, &chain_epoch);
+                && materialized_tip_matches_chain_epoch(&freshness, &chain_epoch);
 
         return Ok(Response::new(ValuePoolFlowEventsInRangeResponse {
             freshness: Some(freshness),
@@ -216,7 +216,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
 /// Executes one `ExplorerQuery.ValuePoolFlowSummary` request.
 pub(crate) async fn query_value_pool_flow_summary(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowSummaryResponse>, Status> {
@@ -232,7 +232,7 @@ pub(crate) async fn query_value_pool_flow_summary(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let requested_range_complete =
         coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height);
@@ -250,7 +250,7 @@ pub(crate) async fn query_value_pool_flow_summary(
             materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )
@@ -269,7 +269,7 @@ pub(crate) async fn query_value_pool_flow_summary(
 /// Executes one `ExplorerQuery.ValuePoolFlowAmountThresholdSummary` request.
 pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowAmountThresholdSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowAmountThresholdSummaryResponse>, Status> {
@@ -285,7 +285,7 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let requested_range_complete =
         coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height);
@@ -303,7 +303,7 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
             materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )
@@ -323,7 +323,7 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
 /// Executes one `ExplorerQuery.ValuePoolFlowRoundedAmountSummary` request.
 pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowRoundedAmountSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowRoundedAmountSummaryResponse>, Status> {
@@ -340,7 +340,7 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let requested_range_complete =
         coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height);
@@ -362,7 +362,7 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
             materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )
@@ -1262,7 +1262,11 @@ mod tests {
             block_time_unix_seconds: time,
             transaction_index_in_block: 1,
             pool_balances: balances,
-            zip233_amount_zat: 0,
+            // A feeless flow: a withdrawal credits all of it to the transparent pool.
+            transparent_credit_zat: balances.sprout_zat
+                + balances.sapling_zat
+                + balances.orchard_zat
+                + balances.ironwood_zat,
         }
     }
 
@@ -1374,14 +1378,15 @@ mod tests {
     }
 
     #[test]
-    fn flow_event_range_completeness_requires_the_indexed_tip_identity() {
-        let visible_tip = zinder_proto::v1::wallet::BlockTip {
+    fn flow_event_range_completeness_requires_the_materialized_tip_identity() {
+        let visible_tip = zinder_proto::v1::chain::BlockTip {
             height: 42,
             hash: "00".repeat(32),
         };
         let freshness = zinder_proto::v1::explorer::ExplorerFreshness {
-            chain_view: Some(zinder_proto::v1::wallet::ChainView {
-                indexed_tip: Some(zinder_proto::v1::wallet::IndexedTip {
+            chain_view: Some(zinder_proto::v1::chain::ChainView {
+                coverage: None,
+                materialized_tip: Some(zinder_proto::v1::chain::MaterializedTip {
                     tip: Some(visible_tip.clone()),
                     block_time_unix_seconds: 100,
                 }),
@@ -1389,20 +1394,23 @@ mod tests {
             }),
             ..Default::default()
         };
-        let matching_epoch = zinder_proto::v1::wallet::ChainEpoch {
+        let matching_epoch = zinder_proto::v1::chain::ChainEpoch {
             visible_tip: Some(visible_tip.clone()),
             ..Default::default()
         };
-        assert!(indexed_tip_matches_chain_epoch(&freshness, &matching_epoch));
+        assert!(materialized_tip_matches_chain_epoch(
+            &freshness,
+            &matching_epoch
+        ));
 
-        let displaced_epoch = zinder_proto::v1::wallet::ChainEpoch {
-            visible_tip: Some(zinder_proto::v1::wallet::BlockTip {
+        let displaced_epoch = zinder_proto::v1::chain::ChainEpoch {
+            visible_tip: Some(zinder_proto::v1::chain::BlockTip {
                 hash: "11".repeat(32),
                 ..visible_tip
             }),
             ..Default::default()
         };
-        assert!(!indexed_tip_matches_chain_epoch(
+        assert!(!materialized_tip_matches_chain_epoch(
             &freshness,
             &displaced_epoch
         ));
@@ -1722,18 +1730,19 @@ mod tests {
     }
 
     #[test]
-    fn wire_mapping_and_summaries_exclude_zip233_nsm_while_preserving_pool_balances()
+    fn wire_mapping_and_summaries_report_the_transparent_credit_while_preserving_pool_balances()
     -> Result<(), Status> {
         let mut deshield = event(
             7_200,
             TransactionIntrinsicValueBalances::new(0, 0, 0, 80_000),
         );
-        deshield.zip233_amount_zat = 800;
+        // 800 goes to the NSM and 1,000 pays the fee.
+        deshield.transparent_credit_zat = 78_200;
 
         let wire = map_event(deshield)?;
         assert_eq!(wire.direction, ValuePoolFlowDirection::Deshield as i32);
         assert_eq!(wire.pool, ValuePoolFlowPool::Ironwood as i32);
-        assert_eq!(wire.amount_zat, 79_200);
+        assert_eq!(wire.amount_zat, 78_200);
         assert_eq!(
             wire.pool_balances,
             Some(
@@ -1749,7 +1758,7 @@ mod tests {
         let buckets = summarize_events(vec![deshield], PoolFilter(0), SummaryResolution::Hour)?;
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].deshield_event_count, 1);
-        assert_eq!(buckets[0].deshield_amount_zat, 79_200);
+        assert_eq!(buckets[0].deshield_amount_zat, 78_200);
         Ok(())
     }
 }

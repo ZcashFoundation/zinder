@@ -1,60 +1,20 @@
 name: binary-archives
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/binary-archives.yml"
-      - ".github/workflows/release.yml"
-      - ".dockerignore"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "LICENSE"
-      - "README.md"
-      - "crates/**"
-      - "deploy/Dockerfile"
-      - ".github/actions/build-macos-release-binary/**"
-      - ".github/actions/setup-rust/**"
-      - ".github/actions/buildkit-cargo-cache/**"
-      - "deploy/release-images.json"
-      - "rust-toolchain.toml"
-      - "scripts/release-binary-platform.sh"
-      - "deploy/systemd/native/**"
-      - "scripts/build-release-binary-archive.sh"
-      - "scripts/check-release-binary-archive.sh"
-      - "scripts/check-release-sbom.sh"
-      - "scripts/generate-release-sbom.sh"
-      - "scripts/test-release-binary-archive.sh"
-      - "scripts/test-release-sbom.sh"
-      - "services/**"
-      - "tools/**"
-  # Pushes to main build the same archives to save the BuildKit Cargo cache
-  # that pull requests restore. This workflow alone saves it.
+  workflow_call:
+
   push:
     branches:
       - main
     paths:
       - ".github/workflows/binary-archives.yml"
-      - ".github/workflows/release.yml"
+      - ".github/actions/buildkit-cargo-cache/**"
       - ".dockerignore"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "LICENSE"
-      - "README.md"
       - "crates/**"
       - "deploy/Dockerfile"
-      - ".github/actions/build-macos-release-binary/**"
-      - ".github/actions/setup-rust/**"
-      - ".github/actions/buildkit-cargo-cache/**"
-      - "deploy/release-images.json"
       - "rust-toolchain.toml"
-      - "scripts/release-binary-platform.sh"
-      - "deploy/systemd/native/**"
-      - "scripts/build-release-binary-archive.sh"
-      - "scripts/check-release-binary-archive.sh"
-      - "scripts/check-release-sbom.sh"
-      - "scripts/generate-release-sbom.sh"
-      - "scripts/test-release-binary-archive.sh"
-      - "scripts/test-release-sbom.sh"
       - "services/**"
       - "tools/**"
   workflow_dispatch:
@@ -65,12 +25,90 @@ permissions:
 concurrency:
   # Pull requests cancel their superseded run. Other runs queue per branch, so
   # two main runs never race to save the same cache key.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name }}
+  group: binary-archives-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  warm-cargo-cache:
+    name: warm cargo cache (${{ matrix.platform.docker }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - arch: amd64
+            docker: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            docker: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check BuildKit Cargo cache
+        id: cache-lookup
+        uses: ./.github/actions/buildkit-cargo-cache
+        with:
+          mode: lookup
+          arch: ${{ matrix.platform.arch }}
+
+      # `docker buildx build --cache-from/--cache-to type=gha` and the cache
+      # action read the Actions cache service from ACTIONS_* variables, which
+      # run steps do not see unless an action exports them.
+      - name: Expose the Actions cache runtime
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+
+      - name: Set up Docker Buildx
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Restore the BuildKit Cargo cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: ./.github/actions/buildkit-cargo-cache
+        with:
+          mode: restore
+          arch: ${{ matrix.platform.arch }}
+          cache-scope: shared
+
+      - name: Warm release-binaries BuildKit Cargo cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        env:
+          BUILD_BASE_CACHE: zinder-build-base-${{ matrix.platform.arch }}
+          TARGET_PLATFORM: ${{ matrix.platform.docker }}
+        run: |
+          set -euo pipefail
+
+          commit="$(git rev-parse HEAD)"
+          source_date_epoch="$(git show -s --format=%ct HEAD)"
+          docker buildx build \
+            --platform "$TARGET_PLATFORM" \
+            --target release-binaries \
+            --build-arg "RELEASE_CACHE_SCOPE=shared" \
+            --build-arg "ZINDER_X86_64_CPU_BASELINE=x86-64-v3" \
+            --build-arg "ZINDER_PASTA_ASM=1" \
+            --cache-from "type=gha,scope=${BUILD_BASE_CACHE}" \
+            --build-arg "SOURCE_DATE_EPOCH=${source_date_epoch}" \
+            --build-arg "ZINDER_BUILD_GIT_COMMIT=${commit}" \
+            --output "type=local,dest=${RUNNER_TEMP}/binary-export" \
+            --file deploy/Dockerfile \
+            .
+          rm -rf "${RUNNER_TEMP}/binary-export"
+
+      - name: Save the BuildKit Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: ./.github/actions/buildkit-cargo-cache
+        with:
+          mode: save
+          arch: ${{ matrix.platform.arch }}
+          cache-scope: shared
+
   archive:
     name: binary archive (${{ matrix.platform.name }})
+    if: github.event_name != 'push'
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 45
     strategy:
@@ -127,6 +165,7 @@ jobs:
         with:
           mode: restore
           arch: ${{ matrix.platform.arch }}
+          cache-scope: ${{ matrix.platform.cpu_baseline || 'shared' }}
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -214,6 +253,13 @@ jobs:
               '
           fi
 
+      - name: Smoke test the runtime image from the verified binary
+        if: github.event_name == 'pull_request' && runner.os == 'Linux' && matrix.platform.cpu_baseline == ''
+        env:
+          PLATFORM_REF: ${{ matrix.platform.docker }}
+          IMAGE_TAG: pr-${{ github.event.pull_request.number }}-${{ matrix.platform.arch }}
+        run: scripts/test-runtime-images.sh "$PLATFORM_REF" "$IMAGE_TAG" "$RUNNER_TEMP/binary-export"
+
       - name: Check baseline x86-64 without AVX2 or ADX
         if: matrix.platform.cpu_baseline == 'x86-64'
         env:
@@ -235,15 +281,7 @@ jobs:
               qemu-x86_64 -cpu qemu64 /opt/zinder/bin/zinder run ingest --print-config >/dev/null
             '
 
-      - name: Save the BuildKit Cargo cache
-        if: github.ref == 'refs/heads/main' && runner.os == 'Linux' && matrix.platform.cpu_baseline == ''
-        uses: ./.github/actions/buildkit-cargo-cache
-        with:
-          mode: save
-          arch: ${{ matrix.platform.arch }}
-
       - name: Upload binary archive and SBOM
-        if: github.event_name != 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.platform.name }}

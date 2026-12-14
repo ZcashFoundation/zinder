@@ -144,7 +144,7 @@ impl CorsOrigins {
     }
 }
 
-/// Builds the HTTP adapter that admits gRPC-Web for `service_name` and
+/// Builds the HTTP adapter that admits gRPC-Web for `service_names` and
 /// `grpc.health.v1.Health` when `grpc_web` is set, and applies `cors_origins`
 /// to browser requests.
 ///
@@ -154,7 +154,7 @@ impl CorsOrigins {
 pub fn grpc_web_transport_layer<S>(
     grpc_web: bool,
     cors_origins: &CorsOrigins,
-    service_name: &'static str,
+    service_names: &'static [&'static str],
 ) -> impl Layer<
     S,
     Service: Service<
@@ -175,7 +175,7 @@ where
     ServiceBuilder::new()
         .layer(ValidateRequestHeaderLayer::custom(GrpcWebRequestPolicy {
             grpc_web,
-            service_name,
+            service_names,
             cors_origins: cors_origins.clone(),
         }))
         .option_layer(cors.then(|| browser_cors(&cors_origins.0)))
@@ -184,7 +184,7 @@ where
 }
 
 impl<L, T> PublicGrpcServer<L, T> {
-    /// Accepts gRPC-Web for `service_name` and `grpc.health.v1.Health` when
+    /// Accepts gRPC-Web for `service_names` and `grpc.health.v1.Health` when
     /// `grpc_web` is set, and grants browser access to `cors_origins`.
     ///
     /// Native gRPC, health, and reflection remain available over HTTP/2.
@@ -197,7 +197,7 @@ impl<L, T> PublicGrpcServer<L, T> {
         self,
         grpc_web: bool,
         cors_origins: &CorsOrigins,
-        service_name: &'static str,
+        service_names: &'static [&'static str],
     ) -> PublicGrpcServer<
         L,
         Stack<
@@ -224,7 +224,7 @@ impl<L, T> PublicGrpcServer<L, T> {
             .transport_layer(grpc_web_transport_layer(
                 grpc_web,
                 cors_origins,
-                service_name,
+                service_names,
             ))
     }
 }
@@ -271,7 +271,7 @@ fn browser_cors(origins: &[HeaderValue]) -> CorsLayer {
 #[derive(Clone)]
 struct GrpcWebRequestPolicy {
     grpc_web: bool,
-    service_name: &'static str,
+    service_names: &'static [&'static str],
     cors_origins: CorsOrigins,
 }
 
@@ -300,7 +300,7 @@ impl ValidateRequest<Body> for GrpcWebRequestPolicy {
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
             .is_none_or(|(service_name, _)| {
-                service_name != self.service_name && service_name != HEALTH_SERVICE_NAME
+                service_name != HEALTH_SERVICE_NAME && !self.service_names.contains(&service_name)
             })
         {
             return Err(rejection(StatusCode::NOT_FOUND));
@@ -376,9 +376,11 @@ mod tests {
         origins: &CorsOrigins,
     ) -> impl Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Clone + use<>
     {
-        grpc_web_transport_layer(grpc_web, origins, "wallet.Query").layer(service_fn(
-            |_: Request<Body>| async { Ok::<_, Infallible>(Response::new(Body::empty())) },
-        ))
+        grpc_web_transport_layer(grpc_web, origins, &["wallet.Query", "wallet.Index"]).layer(
+            service_fn(|_: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            }),
+        )
     }
 
     fn grpc_web_post(path: &str) -> http::request::Builder {
@@ -420,7 +422,11 @@ mod tests {
             crate::section_defaults::DEFAULT_GRPC_WEB,
             &CorsOrigins::default(),
         );
-        for path in ["/wallet.Query/ServerInfo", "/grpc.health.v1.Health/Check"] {
+        for path in [
+            "/wallet.Query/ServerInfo",
+            "/wallet.Index/Balances",
+            "/grpc.health.v1.Health/Check",
+        ] {
             let response = service
                 .clone()
                 .oneshot(grpc_web_post(path).body(Body::empty())?)
@@ -526,7 +532,7 @@ mod tests {
     fn only_native_http2_requests_reach_reflection() -> eyre::Result<()> {
         let mut policy = GrpcWebRequestPolicy {
             grpc_web: true,
-            service_name: "wallet.Query",
+            service_names: &["wallet.Query"],
             cors_origins: cors_origins(&["*"])?,
         };
         for (version, content_type, admitted) in [

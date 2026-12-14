@@ -13,7 +13,7 @@ Each host serves one Zcash network over HTTPS on port 443 with the `light-wallet
 
 Pick the network as [Choose a network](integration-surfaces.md#choose-a-network) describes. Each host reports its preset in `GET /status`; [Choose a preset](../runbooks/deploying.md#step-1-choose-a-preset) describes what each preset serves.
 
-The Foundation does not host native `WalletQuery` or `ExplorerQuery` endpoints. To use `zinder-client`, run your own deployment with the `wallet` preset; for `ExplorerQuery` or Cipherscan REST, use the `explorer` preset. [Deploying Zinder](../runbooks/deploying.md) covers both.
+The Foundation does not host native `ChainIndex`, `WalletIndex`, or `ExplorerQuery` endpoints. To use `zinder-client`, run your own deployment with the `wallet` preset; for `ExplorerQuery` or Cipherscan REST, use the `explorer` preset. [Deploying Zinder](../runbooks/deploying.md) covers both.
 
 The hosts run stateless readers on the `postgres` topology, as [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql) describes.
 

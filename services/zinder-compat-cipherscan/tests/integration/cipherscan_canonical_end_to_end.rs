@@ -32,7 +32,7 @@ use zinder_core::{
     BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpoch, ChainTipMetadata,
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, LockTime, Network,
     NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
@@ -51,23 +51,25 @@ use zinder_materialized_views::{
     TransparentSpendFacts,
 };
 use zinder_proto::capabilities::{
-    EXPLORER_TRANSACTION_HISTORY_V2, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V3,
-    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_SNAPSHOT_MEMPOOL_V4,
+    CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+    CHAIN_SNAPSHOT_MEMPOOL_V4, EXPLORER_TRANSACTION_HISTORY_V2,
+};
+use zinder_proto::v1::chain::{
+    self,
+    chain_index_server::{ChainIndex, ChainIndexServer},
 };
 use zinder_proto::v1::explorer::{ServerInfoRequest, explorer_query_client::ExplorerQueryClient};
-use zinder_proto::v1::wallet::{
-    self, wallet_query_server::WalletQuery, wallet_query_server::WalletQueryServer,
-};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{HttpListenerLimits, connect_zinder_grpc, serve_http};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalStoreBuildPlan, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalBuilder,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget, chain_epoch_message,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputResolver,
+    chain_epoch_message,
 };
 use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
@@ -75,7 +77,7 @@ use zinder_testkit::{
     with_fixture_transparent_sizes,
 };
 
-use super::nu8_store::build_tailer;
+use zinder_testkit::nu8_serving_store::build_tailer;
 
 mod nu8_chain;
 
@@ -93,25 +95,25 @@ const VALUE_POOL_IDS: [&str; 6] = [
     "lockbox",
 ];
 
-type InnerWalletAdapter = WalletQueryGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
-type MempoolSender = mpsc::Sender<std::result::Result<wallet::MempoolEventEnvelope, Status>>;
-/// Pending transactions `WalletQuery.Transaction` reports, by transaction ID.
-type PendingTransactions = Arc<RwLock<BTreeMap<String, wallet::MempoolEntry>>>;
-/// Transparent chain value `WalletQuery.ChainValuePoolsAtTip` reports, in
+type InnerWalletAdapter = NativeIndexGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>;
+type MempoolSender = mpsc::Sender<std::result::Result<chain::MempoolEventEnvelope, Status>>;
+/// Pending transactions `ChainIndex.Transaction` reports, by transaction ID.
+type PendingTransactions = Arc<RwLock<BTreeMap<String, chain::MempoolEntry>>>;
+/// Transparent chain value `ChainIndex.ChainValuePoolsAtTip` reports, in
 /// zatoshis.
 type TransparentChainValue = Arc<RwLock<i64>>;
 
 #[derive(Clone)]
 struct TestWalletQuery {
     inner: Arc<InnerWalletAdapter>,
-    chain_events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
+    chain_events_tx: broadcast::Sender<chain::ChainEventEnvelope>,
     mempool_senders: Arc<RwLock<Vec<MempoolSender>>>,
     pending_transactions: PendingTransactions,
     transparent_chain_value_zat: TransparentChainValue,
 }
 
 impl TestWalletQuery {
-    fn new(inner: InnerWalletAdapter) -> (Self, broadcast::Sender<wallet::ChainEventEnvelope>) {
+    fn new(inner: InnerWalletAdapter) -> (Self, broadcast::Sender<chain::ChainEventEnvelope>) {
         let (chain_events_tx, _) = broadcast::channel(32);
         let service = Self {
             inner: Arc::new(inner),
@@ -125,113 +127,92 @@ impl TestWalletQuery {
 }
 
 #[tonic::async_trait]
-impl WalletQuery for TestWalletQuery {
+impl ChainIndex for TestWalletQuery {
     type CompactNullifiersInRangeStream =
-        <InnerWalletAdapter as WalletQuery>::CompactNullifiersInRangeStream;
-    type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
+        <InnerWalletAdapter as ChainIndex>::CompactNullifiersInRangeStream;
 
     async fn compact_nullifiers_in_range(
         &self,
-        request: Request<wallet::CompactNullifiersInRangeRequest>,
+        request: Request<chain::CompactNullifiersInRangeRequest>,
     ) -> std::result::Result<Response<Self::CompactNullifiersInRangeStream>, Status> {
         self.inner.compact_nullifiers_in_range(request).await
     }
 
     async fn standard_fee(
         &self,
-        request: Request<wallet::StandardFeeRequest>,
-    ) -> std::result::Result<Response<wallet::StandardFeeResponse>, Status> {
+        request: Request<chain::StandardFeeRequest>,
+    ) -> std::result::Result<Response<chain::StandardFeeResponse>, Status> {
         self.inner.standard_fee(request).await
     }
 
-    async fn transparent_address_balances(
-        &self,
-        request: Request<wallet::TransparentAddressBalancesRequest>,
-    ) -> std::result::Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        self.inner.transparent_address_balances(request).await
-    }
-
-    async fn transparent_addresses_unspent_outputs(
-        &self,
-        request: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
-    ) -> std::result::Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
-        self.inner
-            .transparent_addresses_unspent_outputs(request)
-            .await
-    }
-
     type CompactBlocksInRangeStream =
-        <InnerWalletAdapter as WalletQuery>::CompactBlocksInRangeStream;
-    type FullBlocksInRangeStream = <InnerWalletAdapter as WalletQuery>::FullBlocksInRangeStream;
-    type ChainEventsStream =
-        ReceiverStream<std::result::Result<wallet::ChainEventEnvelope, Status>>;
+        <InnerWalletAdapter as ChainIndex>::CompactBlocksInRangeStream;
+    type FullBlocksInRangeStream = <InnerWalletAdapter as ChainIndex>::FullBlocksInRangeStream;
+    type FollowBlocksStream = <InnerWalletAdapter as ChainIndex>::FollowBlocksStream;
+    type ChainEventsStream = ReceiverStream<std::result::Result<chain::ChainEventEnvelope, Status>>;
     type MempoolEventsStream =
-        ReceiverStream<std::result::Result<wallet::MempoolEventEnvelope, Status>>;
-    type TransparentAddressUnspentOutputsStream =
-        <InnerWalletAdapter as WalletQuery>::TransparentAddressUnspentOutputsStream;
-    type TransparentAddressTxIdsInRangeStream =
-        <InnerWalletAdapter as WalletQuery>::TransparentAddressTxIdsInRangeStream;
+        ReceiverStream<std::result::Result<chain::MempoolEventEnvelope, Status>>;
 
     async fn visible_tip_block(
         &self,
-        request: Request<wallet::VisibleTipBlockRequest>,
-    ) -> std::result::Result<Response<wallet::VisibleTipBlockResponse>, Status> {
+        request: Request<chain::VisibleTipBlockRequest>,
+    ) -> std::result::Result<Response<chain::VisibleTipBlockResponse>, Status> {
         self.inner.visible_tip_block(request).await
     }
 
     async fn settled_tip_block(
         &self,
-        request: Request<wallet::SettledTipBlockRequest>,
-    ) -> std::result::Result<Response<wallet::SettledTipBlockResponse>, Status> {
+        request: Request<chain::SettledTipBlockRequest>,
+    ) -> std::result::Result<Response<chain::SettledTipBlockResponse>, Status> {
         self.inner.settled_tip_block(request).await
     }
 
     async fn block_id_by_selector(
         &self,
-        request: Request<wallet::BlockSelectorRequest>,
-    ) -> std::result::Result<Response<wallet::BlockIdResponse>, Status> {
+        request: Request<chain::BlockSelectorRequest>,
+    ) -> std::result::Result<Response<chain::BlockIdResponse>, Status> {
         self.inner.block_id_by_selector(request).await
     }
 
     async fn block_header_by_selector(
         &self,
-        request: Request<wallet::BlockSelectorRequest>,
-    ) -> std::result::Result<Response<wallet::BlockHeaderResponse>, Status> {
+        request: Request<chain::BlockSelectorRequest>,
+    ) -> std::result::Result<Response<chain::BlockHeaderResponse>, Status> {
         self.inner.block_header_by_selector(request).await
     }
 
     async fn compact_block(
         &self,
-        request: Request<wallet::CompactBlockRequest>,
-    ) -> std::result::Result<Response<wallet::CompactBlockResponse>, Status> {
+        request: Request<chain::CompactBlockRequest>,
+    ) -> std::result::Result<Response<chain::CompactBlockResponse>, Status> {
         self.inner.compact_block(request).await
     }
 
     async fn compact_blocks_in_range(
         &self,
-        request: Request<wallet::CompactBlocksInRangeRequest>,
+        request: Request<chain::CompactBlocksInRangeRequest>,
     ) -> std::result::Result<Response<Self::CompactBlocksInRangeStream>, Status> {
         self.inner.compact_blocks_in_range(request).await
     }
 
     async fn full_block(
         &self,
-        request: Request<wallet::FullBlockRequest>,
-    ) -> std::result::Result<Response<wallet::FullBlockResponse>, Status> {
+        request: Request<chain::FullBlockRequest>,
+    ) -> std::result::Result<Response<chain::FullBlockResponse>, Status> {
         self.inner.full_block(request).await
     }
 
     async fn full_blocks_in_range(
         &self,
-        request: Request<wallet::FullBlocksInRangeRequest>,
+        request: Request<chain::FullBlocksInRangeRequest>,
     ) -> std::result::Result<Response<Self::FullBlocksInRangeStream>, Status> {
         self.inner.full_blocks_in_range(request).await
     }
 
     async fn transaction(
         &self,
-        request: Request<wallet::TransactionRequest>,
-    ) -> std::result::Result<Response<wallet::TransactionStatusResponse>, Status> {
+        request: Request<chain::TransactionRequest>,
+    ) -> std::result::Result<Response<chain::TransactionStatusResponse>, Status> {
         let pending = self
             .pending_transactions
             .read()
@@ -242,48 +223,62 @@ impl WalletQuery for TestWalletQuery {
         };
         let tip = self
             .inner
-            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
+            .visible_tip_block(Request::new(chain::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
-        Ok(Response::new(wallet::TransactionStatusResponse {
+        Ok(Response::new(chain::TransactionStatusResponse {
             chain_view: tip.chain_view,
-            location: Some(wallet::TransactionLocation {
-                location: Some(wallet::transaction_location::Location::InMempool(entry)),
+            location: Some(chain::TransactionLocation {
+                location: Some(chain::transaction_location::Location::InMempool(entry)),
             }),
         }))
     }
 
     async fn tree_state_at_height(
         &self,
-        request: Request<wallet::TreeStateAtHeightRequest>,
-    ) -> std::result::Result<Response<wallet::TreeStateResponse>, Status> {
+        request: Request<chain::TreeStateAtHeightRequest>,
+    ) -> std::result::Result<Response<chain::TreeStateResponse>, Status> {
         self.inner.tree_state_at_height(request).await
     }
 
     async fn latest_tree_state_checkpoint(
         &self,
-        request: Request<wallet::LatestTreeStateCheckpointRequest>,
-    ) -> std::result::Result<Response<wallet::TreeStateResponse>, Status> {
+        request: Request<chain::LatestTreeStateCheckpointRequest>,
+    ) -> std::result::Result<Response<chain::TreeStateResponse>, Status> {
         self.inner.latest_tree_state_checkpoint(request).await
     }
 
     async fn subtree_roots(
         &self,
-        request: Request<wallet::SubtreeRootsRequest>,
-    ) -> std::result::Result<Response<wallet::SubtreeRootsResponse>, Status> {
+        request: Request<chain::SubtreeRootsRequest>,
+    ) -> std::result::Result<Response<chain::SubtreeRootsResponse>, Status> {
         self.inner.subtree_roots(request).await
     }
 
     async fn broadcast_transaction(
         &self,
-        request: Request<wallet::BroadcastTransactionRequest>,
-    ) -> std::result::Result<Response<wallet::BroadcastTransactionResponse>, Status> {
+        request: Request<chain::BroadcastTransactionRequest>,
+    ) -> std::result::Result<Response<chain::BroadcastTransactionResponse>, Status> {
         self.inner.broadcast_transaction(request).await
+    }
+
+    async fn follow_blocks(
+        &self,
+        request: Request<chain::FollowBlocksRequest>,
+    ) -> std::result::Result<Response<Self::FollowBlocksStream>, Status> {
+        self.inner.follow_blocks(request).await
+    }
+
+    async fn chain_events_resume_point(
+        &self,
+        request: Request<chain::ChainEventsResumePointRequest>,
+    ) -> std::result::Result<Response<chain::ChainEventsResumePointResponse>, Status> {
+        self.inner.chain_events_resume_point(request).await
     }
 
     async fn chain_events(
         &self,
-        _request: Request<wallet::ChainEventsRequest>,
+        _request: Request<chain::ChainEventsRequest>,
     ) -> std::result::Result<Response<Self::ChainEventsStream>, Status> {
         let mut rx = self.chain_events_tx.subscribe();
         let (tx, out_rx) = mpsc::channel(16);
@@ -299,14 +294,14 @@ impl WalletQuery for TestWalletQuery {
 
     async fn mempool_snapshot(
         &self,
-        _request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> std::result::Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        _request: Request<chain::MempoolSnapshotRequest>,
+    ) -> std::result::Result<Response<chain::MempoolSnapshotResponse>, Status> {
         let tip = self
             .inner
-            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
+            .visible_tip_block(Request::new(chain::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
-        Ok(Response::new(wallet::MempoolSnapshotResponse {
+        Ok(Response::new(chain::MempoolSnapshotResponse {
             chain_view: tip.chain_view,
             entries: Vec::new(),
             next_cursor: Vec::new(),
@@ -318,55 +313,30 @@ impl WalletQuery for TestWalletQuery {
 
     async fn mempool_events(
         &self,
-        _request: Request<wallet::MempoolEventsRequest>,
+        _request: Request<chain::MempoolEventsRequest>,
     ) -> std::result::Result<Response<Self::MempoolEventsStream>, Status> {
         let (tx, out_rx) = mpsc::channel(1);
         self.mempool_senders.write().push(tx);
         Ok(Response::new(ReceiverStream::new(out_rx)))
     }
 
-    async fn transparent_address_unspent_outputs(
-        &self,
-        request: Request<wallet::TransparentAddressUnspentOutputsRequest>,
-    ) -> std::result::Result<Response<Self::TransparentAddressUnspentOutputsStream>, Status> {
-        self.inner
-            .transparent_address_unspent_outputs(request)
-            .await
-    }
-
-    async fn transparent_address_tx_ids_in_range(
-        &self,
-        request: Request<wallet::TransparentAddressTxIdsInRangeRequest>,
-    ) -> std::result::Result<Response<Self::TransparentAddressTxIdsInRangeStream>, Status> {
-        self.inner
-            .transparent_address_tx_ids_in_range(request)
-            .await
-    }
-
-    async fn transparent_outpoint_spend_status(
-        &self,
-        request: Request<wallet::TransparentOutpointSpendStatusRequest>,
-    ) -> std::result::Result<Response<wallet::TransparentOutpointSpendStatusResponse>, Status> {
-        self.inner.transparent_outpoint_spend_status(request).await
-    }
-
     async fn chain_value_pools_at_tip(
         &self,
-        _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> std::result::Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        _request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> std::result::Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         let tip = self
             .inner
-            .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest::default()))
+            .visible_tip_block(Request::new(chain::VisibleTipBlockRequest::default()))
             .await?
             .into_inner();
-        let source_tip = tip.visible_tip_block.map(|block_id| wallet::BlockTip {
+        let source_tip = tip.visible_tip_block.map(|block_id| chain::BlockTip {
             height: block_id.height,
             hash: block_id.block_hash,
         });
         let transparent_chain_value_zat = *self.transparent_chain_value_zat.read();
         let pools = VALUE_POOL_IDS
             .iter()
-            .map(|pool_id| wallet::ChainValuePool {
+            .map(|pool_id| chain::ChainValuePool {
                 id: (*pool_id).to_owned(),
                 monitored: true,
                 chain_value_zat: Some(if *pool_id == "transparent" {
@@ -376,7 +346,7 @@ impl WalletQuery for TestWalletQuery {
                 }),
             })
             .collect();
-        Ok(Response::new(wallet::ChainValuePoolsAtTipResponse {
+        Ok(Response::new(chain::ChainValuePoolsAtTipResponse {
             chain_view: tip.chain_view,
             pools,
             source_tip,
@@ -385,15 +355,15 @@ impl WalletQuery for TestWalletQuery {
 
     async fn server_info(
         &self,
-        request: Request<wallet::ServerInfoRequest>,
-    ) -> std::result::Result<Response<wallet::ServerInfoResponse>, Status> {
+        request: Request<chain::ServerInfoRequest>,
+    ) -> std::result::Result<Response<chain::ServerInfoResponse>, Status> {
         let mut response = self.inner.server_info(request).await?.into_inner();
         if let Some(descriptor) = response.info.as_mut().and_then(|srv| srv.common.as_mut()) {
             for extra in [
-                WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-                WALLET_SNAPSHOT_MEMPOOL_V4,
-                WALLET_EVENTS_CHAIN_V1,
-                WALLET_EVENTS_MEMPOOL_V3,
+                CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+                CHAIN_SNAPSHOT_MEMPOOL_V4,
+                CHAIN_EVENTS_CHAIN_V1,
+                CHAIN_EVENTS_MEMPOOL_V3,
             ] {
                 if !descriptor.capabilities.iter().any(|cap| cap == extra) {
                     descriptor.capabilities.push(extra.to_owned());
@@ -405,8 +375,8 @@ impl WalletQuery for TestWalletQuery {
 
     async fn network_upgrade_activations(
         &self,
-        request: Request<wallet::NetworkUpgradeActivationsRequest>,
-    ) -> std::result::Result<Response<wallet::NetworkUpgradeActivationsResponse>, Status> {
+        request: Request<chain::NetworkUpgradeActivationsRequest>,
+    ) -> std::result::Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
         self.inner.network_upgrade_activations(request).await
     }
 }
@@ -831,7 +801,7 @@ fn assemble_block(
     let block_id = BlockId::new(height, block_hash);
     let block_time_u32 = u32::try_from(blueprint.block_time)?;
     let committed = accumulate_commitments(&blueprint, activations, accumulator)?;
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         block_id,
         parent_hash,
         block_time_u32,
@@ -1083,6 +1053,7 @@ fn publish_baseline(
         UnixTimestampMillis::new(u64::try_from(base_time)? * 1_000),
     ))?;
     let primary = validated.publish_baseline(publication)?;
+    primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     let mv_primary = open_test_materialized_view_store_for_canonical(canonical_path)?;
     let tail_canonical = Arc::new(RwLock::new(RocksDbCanonicalSecondary::open_ready(
         canonical_path,
@@ -1176,6 +1147,7 @@ fn apply_reorg_and_append(
         ),
         activations,
     )?;
+    final_primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
 
     base.tail_canonical.write().try_catch_up()?;
     build_tailer(
@@ -1196,7 +1168,7 @@ fn apply_reorg_and_append(
 /// A running `WalletQuery` server and the handles tests drive it through.
 struct WalletGrpc {
     addr: SocketAddr,
-    events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
+    events_tx: broadcast::Sender<chain::ChainEventEnvelope>,
     pending_transactions: PendingTransactions,
     transparent_chain_value_zat: TransparentChainValue,
     task: JoinHandle<()>,
@@ -1222,7 +1194,7 @@ async fn spawn_wallet_grpc(
         WalletServingPairSlot::new(serving_pair),
         ingest_control,
     );
-    let (wallet_service, wallet_events_tx) = TestWalletQuery::new(WalletQueryGrpcAdapter::new(
+    let (wallet_service, wallet_events_tx) = TestWalletQuery::new(NativeIndexGrpcAdapter::new(
         wallet_query,
         WalletEndpointMetadata::default(),
     ));
@@ -1234,7 +1206,7 @@ async fn spawn_wallet_grpc(
     let task = tokio::spawn(async move {
         let _keep = (wallet_fixture, ingest_control_fixture);
         let _ = Server::builder()
-            .add_service(WalletQueryServer::new(wallet_service))
+            .add_service(ChainIndexServer::new(wallet_service))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),
@@ -1325,7 +1297,7 @@ struct E2eEnv {
     explorer_server_addr: SocketAddr,
     http_addr: SocketAddr,
     router: axum::Router,
-    wallet_events_tx: broadcast::Sender<wallet::ChainEventEnvelope>,
+    wallet_events_tx: broadcast::Sender<chain::ChainEventEnvelope>,
     pending_transactions: PendingTransactions,
     tip_epoch: ChainEpoch,
     cancel: CancellationToken,
@@ -1551,6 +1523,12 @@ async fn assert_cipherscan_analytics_and_uncles(
 ) -> Result<()> {
     let network_stats = get_json(client, &format!("{base}/api/network/stats")).await?;
     assert_eq!(network_stats["success"], json!(true));
+    let migration_overview = get_json(client, &format!("{base}/api/migration/overview")).await?;
+    assert_eq!(migration_overview["success"], json!(true));
+    assert_eq!(
+        migration_overview["tipHeight"],
+        network_stats["blockchain"]["height"]
+    );
 
     let fee_dist = get_json(
         client,
@@ -1742,17 +1720,17 @@ async fn emit_block3_chain_event(env: &E2eEnv) -> Result<()> {
     );
     let epoch_msg = chain_epoch_message(env.tip_epoch);
     let chain_view = zinder_store::chain_view_message(env.tip_epoch);
-    let committed = wallet::ChainEpochCommitted {
+    let committed = chain::ChainEpochCommitted {
         chain_epoch: Some(epoch_msg),
         start_height: 3,
         end_height: 3,
     };
-    let _ = env.wallet_events_tx.send(wallet::ChainEventEnvelope {
+    let _ = env.wallet_events_tx.send(chain::ChainEventEnvelope {
         cursor: vec![3, 0, 0, 0],
         event_sequence: env.tip_epoch.id.value(),
         chain_view: Some(chain_view),
-        event: Some(wallet::chain_event_envelope::Event::ChainCommitted(
-            wallet::ChainCommitted {
+        event: Some(chain::chain_event_envelope::Event::ChainCommitted(
+            chain::ChainCommitted {
                 committed: Some(committed),
             },
         )),
@@ -1988,6 +1966,7 @@ fn publish_long_fee_chain_stores(
         UnixTimestampMillis::new(u64::try_from(base_time)? * 1_000),
     ))?;
     let primary = validated.publish_baseline(publication)?;
+    primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     let mv_primary = open_test_materialized_view_store_for_canonical(canonical_path)?;
     let tail_canonical = Arc::new(RwLock::new(RocksDbCanonicalSecondary::open_ready(
         canonical_path,
@@ -2292,17 +2271,17 @@ async fn transaction_routes_answer_pending_transactions_consistently() -> Result
         let mut pending = env.pending_transactions.write();
         pending.insert(
             decoded_id.clone(),
-            wallet::MempoolEntry {
+            chain::MempoolEntry {
                 transaction_id: decoded_id.clone(),
                 raw_transaction_bytes: decoded_bytes,
-                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                compact_transaction_data: Some(chain::CompactTransactionData::default()),
                 first_seen_unix_millis: 1_700_000_000_000,
                 ..Default::default()
             },
         );
         pending.insert(
             opaque_id.clone(),
-            wallet::MempoolEntry {
+            chain::MempoolEntry {
                 transaction_id: opaque_id.clone(),
                 raw_transaction_bytes: vec![0xff; 12],
                 compact_transaction_data: None,

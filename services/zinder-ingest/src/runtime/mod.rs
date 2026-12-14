@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
 use zinder_runtime::{
-    ComposedReadiness, ConfigError, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs,
-    OpsServerError, Readiness, ReadinessInput, ReadinessState, RoleCommand, RoleProcess,
-    RuntimeService, StartupPhase, cancel_on_terminating_signal, emit_runtime_error,
+    ComposedReadiness, ConfigError, ErrorChain, MergedConfig, OpsEndpointHandle,
+    OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessInput, ReadinessState, RoleCommand,
+    RoleProcess, ServiceIdentity, StartupPhase, cancel_on_terminating_signal, emit_runtime_error,
     load_role_config, run_role_process, spawn_ops_endpoint_for,
 };
 use zinder_source::{
@@ -26,7 +26,10 @@ use zinder_source::{
     SourceSubtreeRoots, UpstreamHealthSnapshot, ZebraIndexerBlockSource, ZebraIndexerSourceTarget,
     ZebraJsonRpcSource, validate_zebra_indexer_endpoint,
 };
-use zinder_store::{CanonicalReorgPolicy, MempoolEventRetentionConfig, RocksDbResourceBudget};
+use zinder_store::{
+    CanonicalReorgPolicy, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS, MempoolEventRetentionConfig,
+    RocksDbResourceBudget,
+};
 
 use crate::{
     CanonicalCheckpointStagingRoot, CanonicalConstructionConfig, CanonicalControlCommand,
@@ -35,12 +38,12 @@ use crate::{
     CanonicalWriterConfig, DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, EndpointAdmission,
     FailoverReadiness, HistoricalWorkGate, IngestError, LiveMempoolOwner, MempoolReadySignal,
     MempoolRetentionSettings, NoNodeEndpointAdmitted, NodeEndpointAdmissions, NodeEndpointMonitor,
-    NodeFailover, NodeFailoverPolicy, NodeSourceKind, TreeStateDensificationContext,
-    TreeStateVerificationContext, admit_canonical_store, canonical_control_channel,
-    check_single_endpoint_genesis, classify_phase, follow_admitted_canonical_store,
-    mempool_ready_channel, missing_required_capability, run_live_mempool_owner,
-    run_mempool_retention, spawn_node_endpoint_monitor, spawn_runtime_memory_metrics_task,
-    spawn_upstream_health_probe_task,
+    NodeFailover, NodeFailoverPolicy, NodeSourceKind, SpentOutputRecordingContext,
+    TreeStateDensificationContext, TreeStateVerificationContext, admit_canonical_store,
+    canonical_control_channel, check_single_endpoint_genesis, classify_phase,
+    follow_admitted_canonical_store, mempool_ready_channel, missing_required_capability,
+    run_live_mempool_owner, run_mempool_retention, spawn_node_endpoint_monitor,
+    spawn_runtime_memory_metrics_task, spawn_upstream_health_probe_task,
 };
 
 pub use config::{
@@ -160,6 +163,22 @@ enum IngestSubcommand {
     Snapshot(edge_snapshot::SnapshotCommand),
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: zinder_runtime::INGEST_SERVICE_NAME,
+    default_ops_listen_addr: "127.0.0.1:9105",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::ingest",
+        event = "ingest_run_failed",
+        error = %error,
+        "ingest run failed"
+    );
+}
+
 struct IngestRole;
 
 impl RoleProcess for IngestRole {
@@ -167,7 +186,7 @@ impl RoleProcess for IngestRole {
     type Subcommand = IngestSubcommand;
     type Error = IngestConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::Ingest;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli, IngestSubcommand> {
         match cli.command.take() {
@@ -207,7 +226,7 @@ impl RoleProcess for IngestRole {
         match subcommand {
             IngestSubcommand::Probe => match run_probe(config_path, overrides).await {
                 Ok(()) => ExitCode::SUCCESS,
-                Err(error) => emit_runtime_error(RuntimeService::Ingest, &error),
+                Err(error) => emit_runtime_error(SERVICE, &error),
             },
             IngestSubcommand::Snapshot(command) => {
                 match Box::pin(edge_snapshot::run(command, config_path, overrides)).await {
@@ -312,7 +331,7 @@ async fn run_ingest(
     let _signal_handle = cancel_on_terminating_signal(termination.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Ingest,
+        SERVICE.name,
         command_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(command_config.runtime_config.node.network),
@@ -352,13 +371,19 @@ async fn execute_ingest(
     let (nodes, node_switch) = connect_node_set(&command_config.runtime_config)?;
     connect_node_phase.complete();
     let check_schema_phase = StartupPhase::CheckSchema.start();
-    let (network_upgrade_activations, node_failover) = admit_node_endpoints(
-        &command_config,
-        nodes.clone(),
-        node_switch,
-        &writer_readiness,
-    )
-    .await?;
+    let Some(admission) = termination
+        .run_until_cancelled(admit_node_endpoints(
+            &command_config,
+            nodes.clone(),
+            node_switch,
+            &writer_readiness,
+        ))
+        .await
+    else {
+        shutdown_ops_endpoint(ops_handle).await?;
+        return Ok(());
+    };
+    let (network_upgrade_activations, node_failover) = admission?;
     check_schema_phase.complete();
     let (node_failover, node_endpoint_monitor) = node_failover.unzip();
 
@@ -396,6 +421,7 @@ async fn execute_ingest(
             worker_cancel.clone(),
         ),
         tree_state_densification: None,
+        spent_output_recording: None,
         // The PostgreSQL pass runs under the writer, which holds the store.
         tree_state_verification: (!on_postgres).then(|| {
             crate::spawn_tree_state_verification_task(
@@ -462,11 +488,26 @@ async fn execute_ingest(
                     &command_config,
                     Arc::clone(&network_upgrade_activations),
                     canonical_reorg_policy,
-                    (writer, historical_work_gate),
+                    (writer, historical_work_gate.clone()),
                 ),
                 worker_cancel.clone(),
             )
         });
+    worker_tasks.spent_output_recording =
+        canonical_control_tasks
+            .spent_output_writer
+            .take()
+            .map(|writer| {
+                crate::spawn_spent_output_recording_task(
+                    spent_output_recording_context(
+                        &command_config,
+                        Arc::clone(&network_upgrade_activations),
+                        canonical_reorg_policy,
+                        (writer, historical_work_gate),
+                    ),
+                    worker_cancel.clone(),
+                )
+            });
     log_canonical_writer_start(&command_config, &writer_config);
     let admission = Box::pin(supervise_canonical_writer(
         admit_canonical_store(
@@ -493,6 +534,11 @@ async fn execute_ingest(
                 })
             });
             let control_commands = canonical_control_tasks.commands.take();
+            let source_tip_subscription = start_source_tip_wake(
+                &command_config.runtime_config.node,
+                &mut writer_config.follow,
+                &worker_cancel,
+            );
             let writer = follow_admitted_canonical_store(
                 store,
                 &nodes,
@@ -501,13 +547,17 @@ async fn execute_ingest(
                 &worker_cancel,
                 control_commands,
             );
-            Box::pin(supervise_canonical_writer(
+            let followed = Box::pin(supervise_canonical_writer(
                 writer,
                 &worker_cancel,
                 &mut canonical_control_tasks,
             ))
             .await
-            .map(drop)
+            .map(drop);
+            if let Some(subscription) = source_tip_subscription {
+                subscription.abort();
+            }
+            followed
         }
         Err(crate::CanonicalWriterError::Cancelled) => Ok(()),
         Err(error) => Err(error),
@@ -537,6 +587,8 @@ struct CanonicalControlTasks {
     commands: Option<mpsc::Receiver<CanonicalControlCommand>>,
     /// Command handle the tree-state densification pass commits through.
     densification_writer: Option<CanonicalControlHandle>,
+    /// Command handle the spent-output recording pass commits through.
+    spent_output_writer: Option<CanonicalControlHandle>,
     pending_mempool: Option<PendingMempoolTasks>,
     mempool_owner: Option<JoinHandle<()>>,
     mempool_retention: Option<JoinHandle<()>>,
@@ -590,6 +642,7 @@ fn spawn_canonical_control_tasks(
     if let Some(listen_addr) = command_config.ingest_control_listen_addr {
         let (canonical_control_handle, canonical_control_commands) = canonical_control_channel();
         let densification_writer = densification_enabled.then(|| canonical_control_handle.clone());
+        let spent_output_writer = Some(canonical_control_handle.clone());
         let mempool = command_config.runtime_config.mempool;
         let mempool_owner =
             LiveMempoolOwner::with_reconciliation_batch_target_raw_transaction_bytes(
@@ -652,6 +705,7 @@ fn spawn_canonical_control_tasks(
             server: Some(canonical_control_server),
             commands: Some(canonical_control_commands),
             densification_writer,
+            spent_output_writer,
             pending_mempool: Some(pending_mempool),
             mempool_owner: None,
             mempool_retention: None,
@@ -664,10 +718,12 @@ fn spawn_canonical_control_tasks(
 
 /// Control tasks for a writer no other process reaches.
 ///
-/// The background tree-state densification pass commits through the writer's
-/// command queue, which exists only with a control listener, so it does not
-/// run here. Fresh construction still writes per-block checkpoints directly
-/// when every-block construction is explicitly enabled.
+/// The background tree-state densification pass needs a control listener, so
+/// it does not run here. Fresh construction still writes per-block
+/// checkpoints directly when every-block construction is explicitly enabled.
+/// Materialized views read the outputs each block spends, so the writer
+/// still serves a command queue that only the spent-output recording pass
+/// reaches.
 fn control_tasks_without_listener(densification_enabled: bool) -> CanonicalControlTasks {
     if densification_enabled {
         tracing::info!(
@@ -676,10 +732,12 @@ fn control_tasks_without_listener(densification_enabled: bool) -> CanonicalContr
             "tree-state densification needs ingest_control.listen_addr, so it does not run"
         );
     }
+    let (spent_output_writer, commands) = canonical_control_channel();
     CanonicalControlTasks {
         server: None,
-        commands: None,
+        commands: Some(commands),
         densification_writer: None,
+        spent_output_writer: Some(spent_output_writer),
         pending_mempool: None,
         mempool_owner: None,
         mempool_retention: None,
@@ -852,6 +910,7 @@ struct IngestWorkerTaskHandles {
     upstream_health_probe: Option<JoinHandle<()>>,
     node_endpoint_monitor: Option<JoinHandle<()>>,
     tree_state_densification: Option<JoinHandle<()>>,
+    spent_output_recording: Option<JoinHandle<()>>,
     tree_state_verification: Option<JoinHandle<()>>,
 }
 
@@ -877,6 +936,9 @@ async fn shutdown_ingest_worker_tasks(
     if let Some(tree_state_densification) = worker_tasks.tree_state_densification {
         await_worker_task("tree_state_densification", tree_state_densification).await;
     }
+    if let Some(spent_output_recording) = worker_tasks.spent_output_recording {
+        await_worker_task("spent_output_recording", spent_output_recording).await;
+    }
     if let Some(tree_state_verification) = worker_tasks.tree_state_verification {
         await_worker_task("tree_state_verification", tree_state_verification).await;
     }
@@ -884,6 +946,7 @@ async fn shutdown_ingest_worker_tasks(
 
 const TREE_STATE_DENSIFICATION_SECONDARY_PATH_SUFFIX: &str = ".tree-state-densification-secondary";
 const TREE_STATE_VERIFICATION_SECONDARY_PATH_SUFFIX: &str = ".tree-state-verification-secondary";
+const SPENT_OUTPUT_RECORDING_SECONDARY_PATH_SUFFIX: &str = ".spent-output-recording-secondary";
 /// Each tree-state pass reads a stride or row once, so its secondary needs
 /// only a small block cache beside the writer's own. Open files stay at the
 /// canonical budget, as for the other ingest secondaries.
@@ -925,6 +988,29 @@ fn tree_state_densification_context(
         writer,
         gate,
         config: command_config.tree_state_densification,
+    }
+}
+
+fn spent_output_recording_context(
+    command_config: &IngestCommandConfig,
+    network_upgrade_activations: Arc<NetworkUpgradeActivations>,
+    reorg_policy: CanonicalReorgPolicy,
+    (writer, gate): (CanonicalControlHandle, HistoricalWorkGate),
+) -> SpentOutputRecordingContext<CanonicalControlHandle> {
+    let runtime_config = &command_config.runtime_config;
+    SpentOutputRecordingContext {
+        canonical_primary_path: runtime_config.storage_path.clone(),
+        secondary_path: sibling_secondary_path(
+            command_config,
+            SPENT_OUTPUT_RECORDING_SECONDARY_PATH_SUFFIX,
+        ),
+        network_upgrade_activations,
+        raw_blob_retention: runtime_config.raw_blob_policy.to_retention(),
+        reorg_policy,
+        resource_budget: tree_state_pass_secondary_budget(runtime_config.canonical_rocksdb_budget),
+        writer,
+        gate,
+        cache_max_outputs: DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,
     }
 }
 
@@ -1022,8 +1108,30 @@ fn canonical_writer_config(
                     |health| health.poll_interval,
                 ),
             ),
+            source_tip_wake: None,
         },
     }
+}
+
+/// Wakes the canonical follower on the primary node's chain-tip stream.
+///
+/// Returns the subscription task when that node's indexer endpoint is
+/// configured. Without the endpoint the follow poll alone finds new tips.
+/// The PostgreSQL writer keeps its own poll and does not use the wake.
+fn start_source_tip_wake(
+    node: &NodeTarget,
+    follow: &mut CanonicalFollowConfig,
+    cancel: &CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let target = ZebraIndexerSourceTarget::from_node_target(node)?;
+    let wake = crate::SourceTipWake::new();
+    follow.source_tip_wake = Some(wake.clone());
+    Some(crate::spawn_source_tip_subscription(
+        zinder_source::ZebraIndexerChainTipSource::new(target),
+        wake,
+        crate::SourceTipResubscribeBackoff::default(),
+        cancel.clone(),
+    ))
 }
 
 fn log_canonical_writer_start(
@@ -1282,7 +1390,16 @@ async fn admit_node_endpoints(
     readiness: &ComposedReadiness,
 ) -> Result<(Arc<NetworkUpgradeActivations>, AdmittedNodeFailover), IngestConfigError> {
     let node = &command_config.runtime_config.node;
-    let store = read_node_admission_store_summary(&command_config.runtime_config).await?;
+    let store = loop {
+        match read_node_admission_store_summary(&command_config.runtime_config).await {
+            Err(IngestConfigError::CanonicalWriter(error))
+                if crate::writer::postgres_writer::connection_failed(&error) =>
+            {
+                crate::writer::postgres_writer::wait_for_postgres(&error, readiness).await;
+            }
+            outcome => break outcome?,
+        }
+    };
     if !nodes.has_fallbacks() {
         ensure_node_capabilities(
             &nodes,
@@ -2238,6 +2355,7 @@ source = "zebra-json-rpc"
             >())),
             commands: None,
             densification_writer: None,
+            spent_output_writer: None,
             pending_mempool: None,
             mempool_owner: Some(tokio::spawn(std::future::pending())),
             mempool_retention: Some(mempool_retention),

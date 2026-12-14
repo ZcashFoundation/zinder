@@ -190,6 +190,18 @@ impl LightWalletServingReadiness {
         }
     }
 
+    /// Starts as [`Self::new`] does, with the node probe's first observation
+    /// already reported, for tests of the storage admission alone.
+    #[cfg(test)]
+    pub(crate) fn with_node_observed(runtime: Readiness) -> Self {
+        let readiness = Self::new(runtime);
+        readiness.inputs.canonical_admission().publish_input(
+            zinder_runtime::ReadinessInput::NodeSource,
+            ReadinessCause::Ready,
+        );
+        readiness
+    }
+
     pub(crate) fn dependencies(&self) -> zinder_query::WalletServingReadiness {
         self.inputs.clone()
     }
@@ -355,7 +367,7 @@ impl LightWalletPublisher {
             #[cfg(test)]
             metrics_recorder: None,
         };
-        publisher.record_resource_gauges().await;
+        publisher.maintain_readers().await;
         Ok(Some((publisher, slot)))
     }
 
@@ -408,7 +420,7 @@ impl LightWalletPublisher {
                     break;
                 }
                 self.writer_attestation.end_lapsed_allowance();
-                self.record_resource_gauges().await;
+                self.maintain_readers().await;
             }
             serving_drained.cancelled().await;
             tear_down_on_blocking_thread(self).await
@@ -645,14 +657,13 @@ impl LightWalletPublisher {
         );
     }
 
-    /// Publishes shared cache usage, cumulative tickers, and once per throttle
-    /// interval the cache composition, per-column-family properties of the
-    /// active generation, and the summed memory of the active generation and
-    /// of a replaced one that requests still hold.
+    /// Publishes shared resource gauges. The periodic sweep also picks up
+    /// verified segments when the writer's fence has not moved, and samples
+    /// the active generation and any retired one that requests still hold.
     ///
     /// The memory sample looks up every table file's reader, so it runs on
     /// the blocking pool instead of the publisher task.
-    async fn record_resource_gauges(&self) {
+    async fn maintain_readers(&self) {
         self.resources
             .record_resource_gauges(StoreRole::CanonicalSecondary);
         if !self.instance_memory_throttle.should_sample() {
@@ -663,6 +674,7 @@ impl LightWalletPublisher {
         #[cfg(test)]
         let metrics_recorder = self.metrics_recorder.clone();
         let sampled = tokio::task::spawn_blocking(move || {
+            active.secondary().refresh_segment_verification();
             let sample = || {
                 active.secondary().record_block_cache_entry_gauges();
                 active.secondary().record_column_family_property_gauges();

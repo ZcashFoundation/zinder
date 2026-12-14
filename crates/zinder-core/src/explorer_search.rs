@@ -7,12 +7,12 @@
 //! ([`SearchClassification::ShieldedAddress`],
 //! [`SearchClassification::ViewingKey`], shielded receivers inside
 //! [`SearchClassification::UnifiedAddress`]) short-circuit before the
-//! handler in `zinder-explorer` issues any `WalletQuery` lookup, which is
+//! handler in `zinder-explorer` issues any `ChainIndex` lookup, which is
 //! the structural invariant required by
 //! [ADR-0019](../../../docs/adrs/0019-explorer-plane.md).
 //!
 //! The handler in `services/zinder-explorer/src/grpc/search.rs` composes
-//! the classifier output with optional `WalletQuery` confirmations:
+//! the classifier output with optional `ChainIndex` confirmations:
 //! [`SearchClassification::Block`] and
 //! [`SearchClassification::HashCandidate`] route to existence probes;
 //! transparent and unified-address arms route through without probing,
@@ -61,8 +61,8 @@ pub enum SearchClassification {
     /// 64-character lowercase or uppercase hex the user pasted in
     /// canonical RPC byte order (matching `zcash-cli`, wallets, and every
     /// block explorer). The handler resolves whether it names a block or
-    /// a transaction by probing both `WalletQuery.BlockIdBySelector` and
-    /// `WalletQuery.Transaction`.
+    /// a transaction by probing both `ChainIndex.BlockIdBySelector` and
+    /// `ChainIndex.Transaction`.
     HashCandidate {
         /// User-provided hex in RPC byte order, lowercase, exactly 64
         /// characters. Forwarded verbatim to the upstream wallet plane

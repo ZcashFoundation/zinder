@@ -25,7 +25,7 @@ use zinder_runtime::{
     ServedChainStatus, install_metrics_recorder, serve_http,
 };
 
-use crate::cli::ServiceRole;
+use crate::roles::ServiceRole;
 
 const OPS_MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
 const OPS_MAX_CONNECTIONS: usize = 64;
@@ -71,7 +71,8 @@ pub struct RoleOpsSnapshot {
     pub role: &'static str,
     /// Whether this role must report ready before `/readyz` returns HTTP 200.
     pub required: bool,
-    /// Current lifecycle state (`starting`, `ready`, `not_ready`, `exited`, `stopped`).
+    /// Current lifecycle state (`starting`, `ready`, `not_ready`,
+    /// `restarting`, `exited`, or `stopped`).
     pub state: String,
     /// Whether `/readyz` on this role returned HTTP 200 on the latest poll.
     pub ready: bool,
@@ -90,6 +91,17 @@ pub struct RoleOpsSnapshot {
     /// Diagnostic detail when exited or unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// How many times the supervisor has restarted the role.
+    pub restarts: u32,
+    /// The restart, counted within the current run of failures, that the
+    /// supervisor makes next while the role is `restarting`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_attempt: Option<u32>,
+    /// How the role last stopped, kept after the supervisor restarts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<String>,
+    #[serde(skip)]
+    pub(crate) last_exit_code: Option<i32>,
     #[serde(skip)]
     pub(crate) ops_addr: Option<SocketAddr>,
     #[serde(skip)]
@@ -116,6 +128,10 @@ impl RoleOpsSnapshot {
             current_height: None,
             target_height: None,
             detail: None,
+            restarts: 0,
+            restart_attempt: None,
+            last_exit: None,
+            last_exit_code: None,
             ops_addr,
             role_kind: role,
             capabilities: Vec::new(),
@@ -196,7 +212,7 @@ impl SharedOpsState {
             .roles
             .iter()
             .filter_map(|snapshot| {
-                (snapshot.state != "exited" && snapshot.state != "stopped")
+                matches!(snapshot.state.as_str(), "starting" | "ready" | "not_ready")
                     .then_some(snapshot.ops_addr.map(|addr| (snapshot.role_kind, addr)))
                     .flatten()
             })
@@ -229,8 +245,11 @@ impl SharedOpsState {
 
     fn public_status(&self) -> OpsStatus {
         let guard = self.inner.read();
-        let served_chain = [ServiceRole::Query, ServiceRole::CompatLightwalletd]
+        // The role table's order decides which reader's chain the
+        // supervisor reports when several report one.
+        let served_chain = ServiceRole::ALL
             .iter()
+            .filter(|role| role.definition().reports_served_chain)
             .find_map(|role| {
                 guard
                     .roles
@@ -304,11 +323,21 @@ pub enum SupervisorOpsError {
 
 /// Owned handle to the running T=0 supervisor operational HTTP server.
 pub struct SupervisorOpsHandle {
+    local_addr: Result<SocketAddr, std::io::ErrorKind>,
     cancel: CancellationToken,
     join: Option<JoinHandle<Result<(), SupervisorOpsError>>>,
 }
 
 impl SupervisorOpsHandle {
+    /// Returns the bound address, including the port assigned when binding to port zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error kind if the address lookup failed at startup.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.local_addr.map_err(Into::into)
+    }
+
     /// Requests shutdown of the operational HTTP server and awaits exit.
     pub async fn shutdown(mut self) -> Result<(), SupervisorOpsError> {
         self.cancel.cancel();
@@ -377,8 +406,10 @@ pub struct ChildReadyzPayload {
     pub target_height: Option<u32>,
 }
 
-/// Binds the operational HTTP listener immediately at T=0 and serves `/healthz`,
-/// `/readyz`, and `/metrics` in the background.
+/// Binds the supervisor’s operational HTTP listener at startup.
+///
+/// When binding to port zero, read the assigned address from
+/// [`SupervisorOpsHandle::local_addr`].
 pub async fn spawn_supervisor_ops(
     listen_addr: SocketAddr,
     shared: SharedOpsState,
@@ -390,6 +421,7 @@ pub async fn spawn_supervisor_ops(
                 listen_addr,
                 source,
             })?;
+    let local_addr = listener.local_addr().map_err(|error| error.kind());
     let server_descriptor = OpsServer {
         service_name: "zinder",
         service_version: env!("CARGO_PKG_VERSION"),
@@ -416,6 +448,7 @@ pub async fn spawn_supervisor_ops(
     let task_cancel = cancel.clone();
     let join = tokio::spawn(async move { serve_loop(listener, state, task_cancel).await });
     Ok(SupervisorOpsHandle {
+        local_addr,
         cancel,
         join: Some(join),
     })
@@ -501,6 +534,20 @@ async fn handle_metrics(State(state): State<SupervisorHttpState>) -> (StatusCode
             "network" => summary.network
         )
         .set(if role_snap.ready { 1.0 } else { 0.0 });
+        metrics::counter!(
+            "zinder_supervisor_role_restarts_total",
+            "role" => role_snap.role,
+            "network" => summary.network
+        )
+        .absolute(u64::from(role_snap.restarts));
+        if let Some(code) = role_snap.last_exit_code {
+            metrics::gauge!(
+                "zinder_supervisor_role_last_exit_code",
+                "role" => role_snap.role,
+                "network" => summary.network
+            )
+            .set(f64::from(code));
+        }
     }
 
     let local_metrics = state.metrics.render();
@@ -520,7 +567,7 @@ async fn aggregate_prometheus_metrics(
     for &(role, addr) in targets {
         if let Ok((StatusCode::OK, body)) = http_get_localhost(addr, "/metrics").await {
             let _ = writeln!(output, "# child_role: {}", role.label());
-            append_prometheus_section(&mut output, &body, role.binary_name(), &mut seen_headers);
+            append_prometheus_section(&mut output, &body, role.service_name(), &mut seen_headers);
         }
     }
     output
@@ -758,7 +805,7 @@ async fn http_get_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_AT_V1;
+    use zinder_proto::capabilities::CHAIN_READ_FULL_BLOCK_AT_V1;
 
     #[test]
     fn aggregated_metrics_inject_service_labels_without_clobbering_existing_ones() {
@@ -838,7 +885,7 @@ mod tests {
         query.current_height = Some(150);
         query.target_height = Some(151);
         query.capabilities = vec![
-            WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
+            CHAIN_READ_FULL_BLOCK_AT_V1.to_owned(),
             "wallet.read.address_txids_v1".to_owned(),
         ];
 
@@ -847,7 +894,7 @@ mod tests {
         compat.current_height = Some(148);
         compat.target_height = Some(150);
         compat.capabilities = vec![
-            WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
+            CHAIN_READ_FULL_BLOCK_AT_V1.to_owned(),
             "lightwalletd.compat.v1".to_owned(),
         ];
 
@@ -870,9 +917,9 @@ mod tests {
         assert_eq!(
             shared.capabilities_snapshot(),
             vec![
+                CHAIN_READ_FULL_BLOCK_AT_V1.to_owned(),
                 "lightwalletd.compat.v1".to_owned(),
                 "wallet.read.address_txids_v1".to_owned(),
-                WALLET_READ_FULL_BLOCK_AT_V1.to_owned(),
             ]
         );
     }

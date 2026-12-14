@@ -8,8 +8,13 @@ mod projector_control;
 pub mod recovery;
 
 use std::{
-    ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf, process::ExitCode, sync::Arc,
-    time::Duration,
+    ffi::OsString,
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use clap::{Parser, Subcommand};
@@ -23,18 +28,19 @@ use zinder_core::{
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
 use zinder_runtime::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
-    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainTipVisibilityStage,
-    MergedConfig, OpsHealthcheckArgs, OpsServer, OpsServerError, Readiness, ReadinessState,
-    RoleCommand, RoleProcess, RuntimeService, StartupPhase, StartupPhaseGuard,
-    cancel_on_terminating_signal, classify_canonical_writer_fence, compare_canonical_writer_fences,
-    converge_on_canonical_writer_fence, expected_writer_fence, install_metrics_recorder,
-    run_role_process, spawn_ops_endpoint, writer_attests_network_upgrade_schedule,
+    CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation, ChainEventWake,
+    ChainTipVisibilityStage, ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServer,
+    OpsServerError, Readiness, ReadinessState, RoleCommand, RoleProcess, ServiceIdentity,
+    StartupPhase, StartupPhaseGuard, cancel_on_terminating_signal, classify_canonical_writer_fence,
+    compare_canonical_writer_fences, converge_on_canonical_writer_fence, expected_writer_fence,
+    install_metrics_recorder, run_role_process, spawn_ops_endpoint,
+    writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalEventCursor, CanonicalEventFence,
-    CanonicalEventHistoryRequest, CanonicalReorgPolicy, CanonicalRetainedEvent,
-    CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
-    SharedSecondaryResources,
+    CanonicalEventHistoryRequest, CanonicalReorgPolicy, CanonicalReplayRangeScan,
+    CanonicalRetainedEvent, CanonicalStoreError, CanonicalStoreReadyEvidence,
+    RocksDbCanonicalSecondary, SharedSecondaryResources,
 };
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 use zinder_wallet_rocksdb::{
@@ -74,7 +80,6 @@ const CANONICAL_FENCE_CONVERGENCE_MAX_DELAY: Duration = Duration::from_secs(1);
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS: u32 = 1_024;
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS_USIZE: usize =
     CANONICAL_CONTROL_EVENT_PAGE_EVENTS as usize;
-const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the projector waits before it opens its canonical secondary
 /// again while the writer has yet to raise the store's reorg window.
 const REORG_WINDOW_RAISE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -159,6 +164,22 @@ impl From<Cli> for ProjectorConfigOverrides {
     }
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-projector",
+    default_ops_listen_addr: "127.0.0.1:9110",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::projector",
+        event = "projector_run_failed",
+        error = %error,
+        "projector failed"
+    );
+}
+
 struct ProjectorRole;
 
 impl RoleProcess for ProjectorRole {
@@ -166,7 +187,7 @@ impl RoleProcess for ProjectorRole {
     type Subcommand = recovery::RecoveryCommand;
     type Error = ProjectorError;
 
-    const SERVICE: RuntimeService = RuntimeService::Projector;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli, recovery::RecoveryCommand> {
         match cli.command.take() {
@@ -339,7 +360,7 @@ async fn project_wallet(
     // Admission needs the wallet cursor to choose a fence. Only the phase
     // performing the current operation owns its failure.
     let admission = active_phase.replace(StartupPhase::RecoverState.start());
-    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy())?;
+    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy(), &cancel).await?;
     let recovery = std::mem::replace(active_phase, admission);
     let resumable_source = resumable_wallet
         .as_ref()
@@ -442,6 +463,7 @@ async fn construct_wallet(
         config.network,
         config.wallet_rocksdb_budget,
     )?;
+    let wallet = warm_wallet_if_configured(wallet, config, cancel).await?;
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_projection_construction_complete",
@@ -478,9 +500,10 @@ async fn run_continuous_wallet_following(
     canonical: RocksDbCanonicalSecondary,
     mut canonical_control: CanonicalWriterControlClient,
     mut wallet: RocksDbWalletFollowingStore,
-    mut control: ProjectorControlTasks,
+    control: ProjectorControlTasks,
 ) -> Result<(), ProjectorError> {
     let mut canonical = CanonicalSecondarySlot(Some(canonical));
+    let mut control = control.with_commit_wake(canonical_control.spawn_commit_wake(&cancel));
     let mut parked_lease = ParkedRetentionLeaseState::new(parked_following_lease_id(
         &wallet.database_identity()?,
         &config.wallet_path,
@@ -509,13 +532,16 @@ async fn run_continuous_wallet_following(
         let wallet_source =
             WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
         let wallet_event_sequence = wallet_source.source_position().event_sequence;
-        let Some(writer_fence) = converge_on_writer_fence(
-            &mut canonical,
-            &mut canonical_control,
-            &mut following_readiness,
-            Some(wallet_event_sequence),
-            &cancel,
-            config.fence_convergence_timeout,
+        let Some(writer_fence) = timed_following_stage(
+            FollowingStage::Converge,
+            converge_on_writer_fence(
+                &mut canonical,
+                &mut canonical_control,
+                &mut following_readiness,
+                Some(wallet_event_sequence),
+                &cancel,
+                config.fence_convergence_timeout,
+            ),
         )
         .await?
         else {
@@ -528,7 +554,10 @@ async fn run_continuous_wallet_following(
         if wallet_source == target_source {
             wallet.record_resource_gauges();
             following_readiness.caught_up(wallet_source.source_position().tip.height.value());
-            if let Some(command) = control.next_command_or_poll(&cancel).await? {
+            if let Some(command) = control
+                .next_command_or_poll(&cancel, config.follow.poll_interval)
+                .await?
+            {
                 apply_projector_control_command(
                     config,
                     readiness,
@@ -555,16 +584,19 @@ async fn run_continuous_wallet_following(
             wallet_source.source_position().tip.height.value(),
             writer_fence.writer_tip_height(),
         );
-        let retained_events = match fetch_retained_event_page_to_target(
-            &mut canonical_control,
-            canonical.get()?,
-            wallet_source,
-            target_fence,
+        let retained_events = match timed_following_stage(
+            FollowingStage::EventPage,
+            fetch_retained_event_page_to_target(
+                &mut canonical_control,
+                canonical.get()?,
+                wallet_source,
+                target_fence,
+            ),
         )
         .await
         {
             Ok(RetainedEventPageValidation::Reconverge) => {
-                if wait_for_follow_poll(&cancel).await {
+                if wait_for_follow_poll(&cancel, config.follow.poll_interval).await {
                     return Ok(());
                 }
                 continue;
@@ -572,15 +604,20 @@ async fn run_continuous_wallet_following(
             Ok(RetainedEventPageValidation::Events(events)) => events,
             Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
         };
-        let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
-        let reconciled_source = match apply_wallet_transition_with_recovery(
-            &mut wallet,
-            &mut canonical,
-            &mut canonical_control,
-            wallet_source,
-            transition,
-            config,
-            &cancel,
+        let transition = timed_following_step(FollowingStage::Plan, || {
+            plan_next_wallet_transition(canonical.get()?, &retained_events)
+        })?;
+        let reconciled_source = match timed_following_stage(
+            FollowingStage::Apply,
+            apply_wallet_transition_with_recovery(
+                &mut wallet,
+                &mut canonical,
+                &mut canonical_control,
+                wallet_source,
+                transition,
+                config,
+                &cancel,
+            ),
         )
         .await?
         {
@@ -590,6 +627,10 @@ async fn run_continuous_wallet_following(
                     source.source_position().chain_epoch_id,
                     applied.committed_at,
                 );
+                // Readers can already see the transition; its log sync waits
+                // until it is recorded, and before the retention lease that
+                // protects its events is released.
+                wallet.sync_published_transitions()?;
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
@@ -601,7 +642,7 @@ async fn run_continuous_wallet_following(
             }
             WalletTransitionOutcome::Cancelled => return Ok(()),
             WalletTransitionOutcome::Reconverge => {
-                if wait_for_follow_poll(&cancel).await {
+                if wait_for_follow_poll(&cancel, config.follow.poll_interval).await {
                     return Ok(());
                 }
                 continue;
@@ -694,6 +735,8 @@ async fn clear_parked_retention_lease_after_advance(
 struct ProjectorControlTasks {
     commands: Option<mpsc::Receiver<ProjectorControlCommand>>,
     server: Option<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>>,
+    /// Ends the wait for the next poll when the writer announces a commit.
+    commit_wake: ChainEventWake,
 }
 
 impl ProjectorControlTasks {
@@ -738,6 +781,7 @@ impl ProjectorControlTasks {
         Ok(Self {
             commands: Some(commands),
             server: Some(server),
+            commit_wake: ChainEventWake::none(),
         })
     }
 
@@ -747,7 +791,16 @@ impl ProjectorControlTasks {
         Self {
             commands: None,
             server: None,
+            commit_wake: ChainEventWake::none(),
         }
+    }
+
+    /// Ends each wait for the next follow poll as soon as `commit_wake`
+    /// announces a writer commit. The poll interval stays the fallback.
+    #[must_use]
+    fn with_commit_wake(mut self, commit_wake: ChainEventWake) -> Self {
+        self.commit_wake = commit_wake;
+        self
     }
 
     fn require_running(&self, cancel: &CancellationToken) -> Result<(), ProjectorError> {
@@ -765,9 +818,13 @@ impl ProjectorControlTasks {
     async fn next_command_or_poll(
         &mut self,
         cancel: &CancellationToken,
+        poll_interval: Duration,
     ) -> Result<Option<ProjectorControlCommand>, ProjectorError> {
         let (Some(commands), Some(server)) = (self.commands.as_mut(), self.server.as_mut()) else {
-            let _cancelled = wait_for_follow_poll(cancel).await;
+            tokio::select! {
+                _cancelled = wait_for_follow_poll(cancel, poll_interval) => {}
+                () = self.commit_wake.announced() => {}
+            }
             return Ok(None);
         };
         tokio::select! {
@@ -783,7 +840,8 @@ impl ProjectorControlTasks {
                     Err(error) => Err(ProjectorError::ProjectorControlServer(error)),
                 }
             },
-            () = tokio::time::sleep(FOLLOW_POLL_INTERVAL) => Ok(None),
+            () = tokio::time::sleep(poll_interval) => Ok(None),
+            () = self.commit_wake.announced() => Ok(None),
         }
     }
 }
@@ -885,9 +943,10 @@ fn state_bundle_status(error: &StateBundleError) -> tonic::Status {
     tonic::Status::failed_precondition(error.to_string())
 }
 
-fn open_resumable_wallet(
+async fn open_resumable_wallet(
     config: &config::ProjectorConfig,
     canonical_reorg_policy: CanonicalReorgPolicy,
+    cancel: &CancellationToken,
 ) -> Result<Option<RocksDbWalletFollowingStore>, ProjectorError> {
     if !config.wallet_path.exists() {
         return Ok(None);
@@ -899,7 +958,9 @@ fn open_resumable_wallet(
     ) {
         Ok(mut wallet) => {
             raise_wallet_reorg_depth(&mut wallet, canonical_reorg_policy)?;
-            Ok(Some(wallet))
+            Ok(Some(
+                warm_wallet_if_configured(wallet, config, cancel).await?,
+            ))
         }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
             RocksDbWalletBuildStore::open(
@@ -917,6 +978,46 @@ fn open_resumable_wallet(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Most threads the wallet table warm-up uses.
+const WALLET_TABLE_WARM_THREADS: usize = 8;
+
+/// Opens every table reader of `wallet` once when
+/// `projector.follow.warm_wallet_table_readers` is set, so the first
+/// transitions after a start find their index and filter blocks cached.
+///
+/// It runs on the blocking pool right after the wallet opens, before
+/// following starts, and stops between files once `cancel` fires.
+async fn warm_wallet_if_configured(
+    wallet: RocksDbWalletFollowingStore,
+    config: &config::ProjectorConfig,
+    cancel: &CancellationToken,
+) -> Result<RocksDbWalletFollowingStore, ProjectorError> {
+    if !config.follow.warm_wallet_table_readers {
+        return Ok(wallet);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, WALLET_TABLE_WARM_THREADS);
+    let cancel = cancel.clone();
+    let (wallet, report) = tokio::task::spawn_blocking(move || {
+        let report = wallet.warm_table_readers(
+            std::num::NonZeroUsize::new(threads).unwrap_or(std::num::NonZeroUsize::MIN),
+            &|| cancel.is_cancelled(),
+        );
+        (wallet, report)
+    })
+    .await?;
+    tracing::info!(
+        target: "zinder::projector",
+        event = "wallet_table_readers_warmed",
+        table_files = report.table_files,
+        threads,
+        elapsed_seconds = report.elapsed.as_secs_f64(),
+        "opened the wallet's table readers so their index and filter blocks are cached"
+    );
+    Ok(wallet)
 }
 
 /// Binds a resumed wallet's undo depth to the canonical effective window,
@@ -1242,12 +1343,12 @@ fn apply_next_wallet_transition(
         resulting_epoch_for_transition(canonical, transition)?;
     let expected_result =
         wallet_source_identity_from_fence(transition_fence, resulting_settled_tip);
-    let transition_result = match transition {
+    let (transition_result, replay_open) = match transition {
         NextWalletTransition::ApplyOne(event) => {
             let replay_range = event.committed_range();
             require_bounded_reconciliation_replay(replay_range)?;
-            let replay_rows = canonical.scan_canonical_replay_range(replay_range)?;
-            wallet.apply_canonical_event_range_cancellable(
+            let (replay_rows, replay_open) = open_timed_replay_scan(canonical, replay_range)?;
+            let applied = wallet.apply_canonical_event_range_cancellable(
                 wallet_source,
                 *event,
                 transition_fence,
@@ -1255,7 +1356,8 @@ fn apply_next_wallet_transition(
                 max_logical_bytes,
                 replay_rows,
                 || cancel.is_cancelled(),
-            )
+            );
+            (applied, replay_open)
         }
         NextWalletTransition::ReconcileOverwritten { events, .. } => {
             let common_ancestor = discover_common_ancestor(
@@ -1270,8 +1372,8 @@ fn apply_next_wallet_transition(
                 transition_fence.visible_tip(),
             )?;
             require_bounded_reconciliation_replay(replay_range)?;
-            let replay_rows = canonical.scan_canonical_replay_range(replay_range)?;
-            wallet.reconcile_canonical_event_sequence_cancellable(
+            let (replay_rows, replay_open) = open_timed_replay_scan(canonical, replay_range)?;
+            let reconciled = wallet.reconcile_canonical_event_sequence_cancellable(
                 wallet_source,
                 events,
                 transition_fence,
@@ -1281,11 +1383,12 @@ fn apply_next_wallet_transition(
                 max_logical_bytes,
                 replay_rows,
                 || cancel.is_cancelled(),
-            )
+            );
+            (reconciled, replay_open)
         }
     };
     match transition_result {
-        Ok(()) => wallet.record_resource_gauges(),
+        Ok(()) => record_applied_transition(wallet, replay_open),
         Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionTransitionCancelled)
             if cancel.is_cancelled() =>
         {
@@ -1317,6 +1420,141 @@ fn apply_next_wallet_transition(
     }))
 }
 
+/// Histogram of the wall time of each step of continuous wallet following.
+const FOLLOWING_STAGE_DURATION_METRIC: &str = "zinder_projector_following_stage_duration_seconds";
+
+/// One step of a continuous-following iteration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FollowingStage {
+    /// Converging the canonical secondary on the writer's fence, including
+    /// its writer status read and catch-up rounds.
+    Converge,
+    /// Reading and validating the retained event page past the wallet.
+    EventPage,
+    /// Planning the next wallet transition from the page.
+    Plan,
+    /// Applying and verifying a planned transition.
+    Apply,
+}
+
+impl FollowingStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Converge => "converge",
+            Self::EventPage => "event_page",
+            Self::Plan => "plan",
+            Self::Apply => "apply",
+        }
+    }
+}
+
+fn record_following_stage(stage: FollowingStage, started: Instant) {
+    metrics::histogram!(FOLLOWING_STAGE_DURATION_METRIC, "stage" => stage.as_str())
+        .record(started.elapsed());
+}
+
+/// Runs `step` and records its wall time as `stage`, whatever it returns,
+/// like [`timed_following_stage`] for a step that does not wait.
+fn timed_following_step<T>(stage: FollowingStage, step: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let output = step();
+    record_following_stage(stage, started);
+    output
+}
+
+/// Awaits `step` and records its wall time as `stage`, whatever it returns,
+/// so retries, refusals, and errors count toward the stage too.
+async fn timed_following_stage<F: std::future::Future>(
+    stage: FollowingStage,
+    step: F,
+) -> F::Output {
+    let started = Instant::now();
+    let output = step.await;
+    record_following_stage(stage, started);
+    output
+}
+
+/// Histogram of the wall time of each step of one applied wallet transition.
+const TRANSITION_STEP_DURATION_METRIC: &str =
+    "zinder_projector_wallet_transition_step_duration_seconds";
+
+/// Histogram of the durable point reads one applied wallet transition made.
+const TRANSITION_POINT_READS_METRIC: &str = "zinder_projector_wallet_transition_point_reads";
+
+/// One step inside an applied wallet transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransitionStep {
+    /// Opening the canonical replay scan for the transition's range.
+    ReplayOpen,
+    /// Planning the transition, from its start until its write batch is
+    /// built, waiting on replay rows included.
+    Plan,
+    /// The part of planning spent waiting on canonical replay rows.
+    ReplayRead,
+    /// Re-reading the wallet control right before the write.
+    Admission,
+    /// The synchronous write of the batch.
+    Write,
+    /// Reading the published control back after the write.
+    Readback,
+    /// Sampling the wallet store's resource gauges after the transition.
+    ResourceGauges,
+}
+
+impl TransitionStep {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReplayOpen => "replay_open",
+            Self::Plan => "plan",
+            Self::ReplayRead => "replay_read",
+            Self::Admission => "admission",
+            Self::Write => "write",
+            Self::Readback => "readback",
+            Self::ResourceGauges => "resource_gauges",
+        }
+    }
+}
+
+/// Opens the canonical replay scan of `range` and returns how long the open
+/// took, which is recorded only once the transition is applied.
+fn open_timed_replay_scan(
+    canonical: &RocksDbCanonicalSecondary,
+    range: BlockHeightRange,
+) -> Result<(CanonicalReplayRangeScan<'_>, Duration), CanonicalStoreError> {
+    let started = Instant::now();
+    let rows = canonical.scan_canonical_replay_range(range)?;
+    Ok((rows, started.elapsed()))
+}
+
+/// Records the steps of the transition `wallet` just applied, its replay
+/// open included, then samples its resource gauges, timing that too.
+fn record_applied_transition(wallet: &RocksDbWalletFollowingStore, replay_open: Duration) {
+    record_transition_step(TransitionStep::ReplayOpen, replay_open);
+    if let Some(footprint) = wallet.last_transition_footprint() {
+        record_transition_footprint(&footprint);
+    }
+    let started = Instant::now();
+    wallet.record_resource_gauges();
+    record_transition_step(TransitionStep::ResourceGauges, started.elapsed());
+}
+
+fn record_transition_step(step: TransitionStep, elapsed: Duration) {
+    metrics::histogram!(TRANSITION_STEP_DURATION_METRIC, "step" => step.as_str()).record(elapsed);
+}
+
+fn record_transition_footprint(footprint: &zinder_wallet_rocksdb::WalletTransitionFootprint) {
+    record_transition_step(TransitionStep::Plan, footprint.plan_duration);
+    record_transition_step(TransitionStep::ReplayRead, footprint.replay_read_duration);
+    record_transition_step(TransitionStep::Admission, footprint.admission_duration);
+    record_transition_step(TransitionStep::Write, footprint.write_duration);
+    record_transition_step(TransitionStep::Readback, footprint.readback_duration);
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a histogram of point reads needs no precision beyond 2^53"
+    )]
+    metrics::histogram!(TRANSITION_POINT_READS_METRIC).record(footprint.durable_point_reads as f64);
+}
+
 /// The settled tip and creation time of the epoch a transition results in.
 fn resulting_epoch_for_transition(
     canonical: &RocksDbCanonicalSecondary,
@@ -1339,10 +1577,10 @@ fn resulting_epoch_for_transition(
     ))
 }
 
-async fn wait_for_follow_poll(cancel: &CancellationToken) -> bool {
+async fn wait_for_follow_poll(cancel: &CancellationToken, poll_interval: Duration) -> bool {
     tokio::select! {
         () = cancel.cancelled() => true,
-        () = tokio::time::sleep(FOLLOW_POLL_INTERVAL) => false,
+        () = tokio::time::sleep(poll_interval) => false,
     }
 }
 
@@ -2212,24 +2450,24 @@ mod tests {
         CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
         CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
-        CompactChainMetadata, LockTime, Network, PrivacyShape, SerializedBytesDigest,
-        ShieldedProtocol, TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
+        CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+        LockTime, Network, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
+        TransactionBlobArtifact, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionLocation, TransactionPublicFacts,
         TransactionVersion, UnixTimestampMillis, UnsupportedSection, encode_canonical_block_replay,
     };
 
     use super::{
         CANONICAL_CONTROL_EVENT_PAGE_EVENTS, CanonicalBlockFactsSequenceDigest,
-        CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe,
-        FollowingConvergence, FollowingFenceProbe, FollowingReadiness, NextWalletTransition,
-        ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
-        WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
+        CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe, ChainEventWake,
+        FollowingConvergence, FollowingFenceProbe, FollowingReadiness, FollowingStage,
+        NextWalletTransition, ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
+        TransitionStep, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
         converge_without_deadline_exit, encode_zinder_native_chain_name, expected_writer_fence,
-        plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
-        require_bounded_reconciliation_replay, resulting_epoch_for_transition,
-        secondary_holds_unapplied_events, validate_one_retained_event_page,
-        wallet_source_identity_from_fence,
+        plan_next_wallet_transition, reconciliation_ranges, record_following_stage,
+        record_transition_step, report_writer_fence_lag, require_bounded_reconciliation_replay,
+        resulting_epoch_for_transition, secondary_holds_unapplied_events, timed_following_stage,
+        timed_following_step, validate_one_retained_event_page, wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
@@ -2374,6 +2612,134 @@ mod tests {
         assert_eq!(
             resulting_epoch_for_transition(&secondary, &transition)?.0,
             block_one_id,
+        );
+        Ok(())
+    }
+
+    /// Each following step records its wall time under its own `stage`.
+    #[test]
+    fn following_stages_record_their_wall_time_by_stage() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            for stage in [
+                FollowingStage::Converge,
+                FollowingStage::EventPage,
+                FollowingStage::Plan,
+                FollowingStage::Apply,
+            ] {
+                record_following_stage(stage, std::time::Instant::now());
+            }
+        });
+        let rendered = handle.render();
+        for stage in ["converge", "event_page", "plan", "apply"] {
+            assert!(
+                rendered.contains(&format!(
+                    "zinder_projector_following_stage_duration_seconds_count{{stage=\"{stage}\"}} 1"
+                )),
+                "missing {stage} in {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_following_stage_records_a_step_that_fails() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let output: Result<(), &str> =
+            timed_following_stage(FollowingStage::EventPage, async { Err("reconverge") }).await;
+        assert_eq!(output, Err("reconverge"));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "zinder_projector_following_stage_duration_seconds_count{stage=\"event_page\"} 1"
+            ),
+            "missing the failed step in {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_timed_following_step_records_a_plan_that_fails() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let output: Result<(), &str> = metrics::with_local_recorder(&recorder, || {
+            timed_following_step(FollowingStage::Plan, || Err("invalid event page"))
+        });
+        assert_eq!(output, Err("invalid event page"));
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                "zinder_projector_following_stage_duration_seconds_count{stage=\"plan\"} 1"
+            ),
+            "missing the failed plan in {rendered}"
+        );
+    }
+
+    #[test]
+    fn transition_steps_record_their_wall_time_by_step() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let steps = [
+            TransitionStep::ReplayOpen,
+            TransitionStep::Plan,
+            TransitionStep::ReplayRead,
+            TransitionStep::Admission,
+            TransitionStep::Write,
+            TransitionStep::Readback,
+            TransitionStep::ResourceGauges,
+        ];
+        metrics::with_local_recorder(&recorder, || {
+            for step in steps {
+                record_transition_step(step, std::time::Duration::from_millis(1));
+            }
+        });
+        let rendered = handle.render();
+        for step in steps {
+            assert!(
+                rendered.contains(&format!(
+                    "zinder_projector_wallet_transition_step_duration_seconds_count{{step=\"{}\"}} 1",
+                    step.as_str()
+                )),
+                "missing {} in {rendered}",
+                step.as_str()
+            );
+        }
+    }
+
+    /// A writer commit announced on the commit wake ends the wait for the
+    /// next follow poll at once.
+    #[tokio::test(start_paused = true)]
+    async fn an_announced_writer_commit_ends_the_follow_poll_wait_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (event_sequences, receiver) = tokio::sync::watch::channel(0_u64);
+        let mut control = ProjectorControlTasks::disabled()
+            .with_commit_wake(ChainEventWake::from_event_sequences(receiver));
+        let cancel = CancellationToken::new();
+        let poll_interval =
+            std::time::Duration::from_millis(super::config::DEFAULT_FOLLOW_POLL_INTERVAL_MS);
+        event_sequences.send_replace(1);
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let started = tokio::time::Instant::now();
+        assert!(
+            control
+                .next_command_or_poll(&cancel, poll_interval)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            started.elapsed(),
+            poll_interval,
+            "without a newer commit the wait lasts the poll interval"
         );
         Ok(())
     }
@@ -3202,7 +3568,7 @@ mod tests {
         Ok(CanonicalBuildBlock {
             facts,
             replay_envelope,
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 BlockId::new(height, block_hash),
                 parent_hash,
                 height.value(),

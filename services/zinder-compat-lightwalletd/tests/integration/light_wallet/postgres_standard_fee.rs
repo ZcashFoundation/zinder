@@ -201,7 +201,7 @@ fn empty_block(
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?,
-        compact_block: zinder_core::CompactBlockArtifact::empty(
+        compact_block: zinder_core::CompactBlock::empty(
             tip,
             facts.block_header.parent_hash,
             block.block_time_seconds,

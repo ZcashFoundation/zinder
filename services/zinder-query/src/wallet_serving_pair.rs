@@ -111,7 +111,7 @@ impl<'reader> CanonicalAdmission<'reader> {
 /// current pair only until the publisher publishes its replacement.
 pub struct WalletServingReadPair {
     canonical: Arc<dyn CanonicalReader>,
-    wallet: Arc<dyn WalletProjectionReader>,
+    wallet: Option<Arc<dyn WalletProjectionReader>>,
     canonical_fence: CanonicalEventFence,
     wallet_source: WalletCanonicalSourceIdentity,
     network_upgrade_activations: NetworkUpgradeActivations,
@@ -135,6 +135,29 @@ impl WalletServingReadPair {
             wallet.ready_evidence(),
         )
         .map_err(|error| pair_admission_query_error(&error))?;
+        let wallet_source =
+            WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
+        Self::admitted(canonical, Some(wallet), chain_epoch, wallet_source)
+    }
+
+    /// Creates a pair that serves canonical reads only, for a deployment
+    /// that runs no wallet projection.
+    ///
+    /// Every wallet read on the pair fails with
+    /// [`QueryError::EndpointCapabilityUnavailable`].
+    pub fn canonical_only(canonical: Arc<dyn CanonicalReader>) -> Result<Self, QueryError> {
+        let (chain_epoch, canonical_source) =
+            Self::admitted_canonical_source(CanonicalAdmission::of(canonical.as_ref()))
+                .map_err(|error| pair_admission_query_error(&error))?;
+        Self::admitted(canonical, None, chain_epoch, canonical_source)
+    }
+
+    fn admitted(
+        canonical: Arc<dyn CanonicalReader>,
+        wallet: Option<Arc<dyn WalletProjectionReader>>,
+        chain_epoch: ChainEpoch,
+        wallet_source: WalletCanonicalSourceIdentity,
+    ) -> Result<Self, QueryError> {
         let network_upgrade_activations = canonical
             .network_upgrade_schedule()
             .map(|schedule| schedule.activations().clone())
@@ -145,9 +168,7 @@ impl WalletServingReadPair {
             })?;
         Ok(Self {
             canonical_fence: canonical.event_fence(),
-            wallet_source: WalletCanonicalSourceIdentity::from_ready_evidence(
-                wallet.ready_evidence(),
-            ),
+            wallet_source,
             network_upgrade_activations,
             chain_epoch,
             canonical,
@@ -178,6 +199,28 @@ impl WalletServingReadPair {
                 wallet: wallet_network,
             });
         }
+        let (canonical_epoch, canonical_source) = Self::admitted_canonical_source(canonical)?;
+        if canonical.event_fence.schema_version()
+            != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+        {
+            return Err(WalletServingAdmissionError::CanonicalFenceMismatch);
+        }
+        let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet_evidence);
+        if wallet_source != canonical_source {
+            return Err(WalletServingAdmissionError::WalletSourceMismatch {
+                canonical: Box::new(canonical_source),
+                wallet: Box::new(wallet_source),
+            });
+        }
+        Ok(canonical_epoch)
+    }
+
+    /// Checks that a canonical reader admitted as `canonical` carries a
+    /// network-upgrade schedule and an epoch that matches its fence, and
+    /// returns that epoch with the source identity the fence proves.
+    fn admitted_canonical_source(
+        canonical: CanonicalAdmission<'_>,
+    ) -> Result<(ChainEpoch, WalletCanonicalSourceIdentity), WalletServingAdmissionError> {
         if canonical.network_upgrade_schedule.is_none() {
             return Err(WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted);
         }
@@ -187,9 +230,7 @@ impl WalletServingReadPair {
             canonical_epoch.visible_tip_height,
             canonical_epoch.visible_tip_hash,
         );
-        if canonical_fence.schema_version()
-            != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
-            || canonical_epoch.network != canonical.network
+        if canonical_epoch.network != canonical.network
             || canonical_epoch.id != canonical_fence.chain_epoch_id()
             || canonical_visible_tip != canonical_fence.visible_tip()
         {
@@ -207,14 +248,7 @@ impl WalletServingReadPair {
                 canonical_epoch.settled_tip_hash,
             ),
         );
-        let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet_evidence);
-        if wallet_source != canonical_source {
-            return Err(WalletServingAdmissionError::WalletSourceMismatch {
-                canonical: Box::new(canonical_source),
-                wallet: Box::new(wallet_source),
-            });
-        }
-        Ok(canonical_epoch)
+        Ok((canonical_epoch, canonical_source))
     }
 
     /// Returns the canonical reader frozen for this pair's entire lifetime.
@@ -229,10 +263,21 @@ impl WalletServingReadPair {
         Arc::clone(&self.canonical)
     }
 
-    /// Returns the wallet reader frozen for this pair's entire lifetime.
+    /// Returns the wallet reader frozen for this pair's entire lifetime, or
+    /// `None` for a [canonical-only](Self::canonical_only) pair.
     #[must_use]
-    pub fn wallet(&self) -> &(dyn WalletProjectionReader + 'static) {
-        self.wallet.as_ref()
+    pub fn wallet(&self) -> Option<&(dyn WalletProjectionReader + 'static)> {
+        self.wallet.as_deref()
+    }
+
+    /// Returns the wallet reader for a read that needs `capability`, which a
+    /// canonical-only pair refuses.
+    pub(crate) fn wallet_for(
+        &self,
+        capability: &'static str,
+    ) -> Result<&(dyn WalletProjectionReader + 'static), QueryError> {
+        self.wallet()
+            .ok_or(QueryError::EndpointCapabilityUnavailable { capability })
     }
 
     /// Returns the exact canonical fence admitted for this pair.
@@ -241,7 +286,8 @@ impl WalletServingReadPair {
         self.canonical_fence
     }
 
-    /// Returns the exact wallet source admitted for this pair.
+    /// Returns the exact wallet source admitted for this pair. A
+    /// canonical-only pair takes it from its canonical fence.
     #[must_use]
     pub const fn wallet_source(&self) -> WalletCanonicalSourceIdentity {
         self.wallet_source
@@ -661,6 +707,12 @@ impl WalletServingPairUpdater {
         self.slot.try_publish(pair, now)
     }
 
+    /// Resolves once a read reports a pair of the slot invalidated or missing
+    /// a table file, including a report made since the last wait.
+    pub(crate) async fn invalidated_pair_reported(&self) {
+        self.slot.signals.missing_table_file.notified().await;
+    }
+
     /// Releases every retained replaced pair immediately while keeping the
     /// current pair published.
     #[must_use]
@@ -916,6 +968,23 @@ impl WalletServingPairSlot {
         read(&published.current)
     }
 
+    /// Runs a synchronous, non-pinning read against the pair that answers a
+    /// pin on `chain_epoch_id`, and the current pair.
+    ///
+    /// The first pair is the current one, a retained one at that epoch, or
+    /// the current one again when no readable pair holds the epoch. Neither
+    /// pair is kept readable for later pins.
+    pub(crate) fn with_pinned_and_current<Output>(
+        &self,
+        chain_epoch_id: ChainEpochId,
+        read: impl FnOnce(&WalletServingReadPair, &WalletServingReadPair) -> Output,
+    ) -> Output {
+        let published = self.published.load();
+        let pinned =
+            published.pinned_pair(chain_epoch_id, Instant::now(), self.epoch_pin_retention);
+        read(&pinned, &published.current)
+    }
+
     /// Subscribes to the slot's publications.
     ///
     /// The receiver reports a change for every pair published after this
@@ -1164,7 +1233,8 @@ impl WalletServingPairSlot {
     }
 
     /// Marks `pair` after a read through it failed with `error` because one
-    /// of its table files was deleted.
+    /// of its table files was deleted, or because a `PostgreSQL` reorg
+    /// invalidated its snapshot.
     ///
     /// The first report for a pair counts and logs it and wakes the publisher
     /// to replace it. Later reports change nothing: when no replacement can be
@@ -1181,14 +1251,24 @@ impl WalletServingPairSlot {
         if !pair.mark_table_file_missing() {
             return;
         }
-        metrics::counter!("zinder_wallet_serving_missing_table_file_pairs_total").increment(1);
-        tracing::warn!(
-            target: "zinder::wallet_serving",
-            event = "wallet_serving_pair_table_file_missing",
-            chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
-            error = %error_with_sources(error),
-            "a read found a table file of the wallet-serving pair deleted by the writer's compaction; replacing the pair"
-        );
+        if error.postgres_snapshot_invalidation().is_some() {
+            tracing::info!(
+                target: "zinder::wallet_serving",
+                event = "wallet_serving_pair_snapshot_invalidated",
+                chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
+                error = %error_with_sources(error),
+                "a PostgreSQL reorg invalidated the snapshot of the wallet-serving pair; replacing the pair"
+            );
+        } else {
+            metrics::counter!("zinder_wallet_serving_missing_table_file_pairs_total").increment(1);
+            tracing::warn!(
+                target: "zinder::wallet_serving",
+                event = "wallet_serving_pair_table_file_missing",
+                chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
+                error = %error_with_sources(error),
+                "a read found a table file of the wallet-serving pair deleted by the writer's compaction; replacing the pair"
+            );
+        }
         self.signals.missing_table_file.notify_one();
     }
 
@@ -1266,7 +1346,8 @@ mod tests {
         EpochPinRetention, WalletServingPairSlot, WalletServingPairUpdateError,
         WalletServingReadPair,
     };
-    use crate::{RocksDbCanonicalReader, RocksDbWalletReader};
+    use crate::data_coverage::chain_coverage_at;
+    use crate::{NativeWalletEndpointCapabilities, RocksDbCanonicalReader, RocksDbWalletReader};
 
     fn serving_pair_from_writer(
         writer: &mut CanonicalWriterFixture,
@@ -1539,6 +1620,52 @@ mod tests {
             &slot.capture_at(Some(initial.chain_epoch().id)),
             &initial
         ));
+        Ok(())
+    }
+
+    /// A read pinned to a retained epoch states coverage from the pair that
+    /// answered it, though a reorg to a shorter branch left the current pair
+    /// below that epoch's visible tip.
+    #[test]
+    fn coverage_comes_from_the_retained_pair_after_a_reorg_to_a_shorter_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(4);
+        let chain = with_coinbase(with_coinbase(chain, 3, 0x41)?, 4, 0x42)?;
+        let shorter = chain.fork_at(BlockHeight::new(3))?.extend_blocks(1);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2)),
+            &sample_regtest_upgrade_activations(),
+        )?;
+        let (_s1, original) = serving_pair_from_writer(&mut writer)?;
+        writer.replace_live_blocks(&shorter, BlockHeight::new(3))?;
+        let (_s2, reorged) = serving_pair_from_writer(&mut writer)?;
+        let (slot, updater) = WalletServingPairSlot::with_updater(
+            Arc::clone(&original),
+            EpochPinRetention::default(),
+        );
+        let _observed_original = slot.capture();
+        assert!(updater.publish(Arc::clone(&reorged))?.is_empty());
+
+        let pinned = original.chain_epoch();
+        assert!(reorged.chain_epoch().visible_tip_height < pinned.visible_tip_height);
+        let capabilities =
+            NativeWalletEndpointCapabilities::for_wallet_serving_pair(RawBlobRetention::None);
+        let coverage_from = |answering: &WalletServingReadPair, current: &WalletServingReadPair| {
+            chain_coverage_at(
+                answering.canonical(),
+                current.canonical(),
+                &capabilities,
+                &pinned,
+            )
+        };
+        let coverage = slot.with_pinned_and_current(pinned.id, coverage_from);
+        assert_eq!(
+            coverage.map(|coverage| coverage.history_floor()),
+            Some(BlockHeight::new(1))
+        );
+        assert_eq!(slot.with_ephemeral(|pair| coverage_from(pair, pair)), None);
         Ok(())
     }
 

@@ -31,8 +31,8 @@ use zinder_ingest::{
     load_fresh_canonical, load_fresh_canonical_blocks,
 };
 use zinder_runtime::{
-    ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, RuntimeService,
-    emit_runtime_error, install_metrics_recorder,
+    ComposedReadiness, IngestPhase, OpsServer, Readiness, ReadinessCause, emit_runtime_error,
+    install_metrics_recorder,
 };
 use zinder_source::{
     NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceChainSegment,
@@ -46,10 +46,11 @@ use zinder_testkit::{
     LogCapture, MockNodeSource, frontier_from_note_commitments, recompute_block_merkle_root,
 };
 
+use zinder_testkit::construction_fixture::shielded_transactions_with_lock_time;
+
 use crate::common::construction_fixture::{
     GatedConstructionSource, MultiBlockConstructionSource, gated_construction_writer_config,
     held_construction_writer_config, multi_block_writer_config, regtest_activations,
-    shielded_transactions_with_lock_time,
 };
 
 use super::fixture_block::{
@@ -1056,7 +1057,7 @@ fn commitment_budget_construction_source(
                 _ => return Ok(Vec::new()),
             };
             // Distinct lock times give repeated shielded bundles distinct transaction IDs.
-            shielded_transactions_with_lock_time(fixture, Some(height))
+            Ok(shielded_transactions_with_lock_time(fixture, Some(height))?)
         })?;
     let sizes_at = |height| {
         source
@@ -1813,7 +1814,7 @@ fn dense_multi_pool_source(
     let sapling = fixture_sapling_source_block()?;
     let orchard = fixture_orchard_source_block()?;
     MultiBlockConstructionSource::build_with_transactions(8, activations, |height| match height {
-        3 => shielded_transactions_with_lock_time(&sapling, Some(300)),
+        3 => Ok(shielded_transactions_with_lock_time(&sapling, Some(300))?),
         4 => {
             let mut transactions = shielded_transactions_with_lock_time(&sapling, Some(400))?;
             transactions.extend(shielded_transactions_with_lock_time(&orchard, Some(401))?);
@@ -1829,7 +1830,7 @@ fn dense_multi_pool_source(
             }
             Ok(transactions)
         }
-        7 => shielded_transactions_with_lock_time(&orchard, Some(700)),
+        7 => Ok(shielded_transactions_with_lock_time(&orchard, Some(700))?),
         _ => Ok(Vec::new()),
     })
 }
@@ -2285,7 +2286,7 @@ async fn an_indexer_status_message_is_redacted_in_the_fatal_log()
         return Err("construction must fail while the indexer refuses a block".into());
     };
     let capture = LogCapture::install_for_target("zinder::ingest");
-    let exit = emit_runtime_error(RuntimeService::Ingest, &error);
+    let exit = emit_runtime_error(zinder_ingest::runtime::SERVICE, &error);
     let logged = capture
         .events()
         .iter()
@@ -2364,8 +2365,14 @@ fn batched_multi_pool_source(
             return Ok(transactions);
         }
         match height % 7 {
-            1 => shielded_transactions_with_lock_time(&sapling, Some(height)),
-            3 => shielded_transactions_with_lock_time(&orchard, Some(height)),
+            1 => Ok(shielded_transactions_with_lock_time(
+                &sapling,
+                Some(height),
+            )?),
+            3 => Ok(shielded_transactions_with_lock_time(
+                &orchard,
+                Some(height),
+            )?),
             5 => {
                 let mut transactions =
                     shielded_transactions_with_lock_time(&sapling, Some(2_000 + height))?;

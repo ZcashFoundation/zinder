@@ -10,14 +10,14 @@
 //! Fixture artifacts are *not* parseable by `zebra_chain`; they exist for
 //! tests that bypass the artifact builder (validating storage, query, or
 //! protocol surfaces). Tests that exercise `derive_*_artifact` should pull
-//! real Zcash bytes from `services/zinder-ingest/tests/fixtures/`.
+//! real Zcash bytes from `crates/zinder-testkit/fixtures/`.
 
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockId,
     BlockTransactionIndexArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
     CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpoch, ChainEpochId,
-    ChainTipMetadata, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    ChainTipMetadata, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     CompactTransaction, CompactTransactionData, CompactTransparentInput, CompactTransparentOutput,
     LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
     TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
@@ -90,8 +90,8 @@ impl FixtureBlock {
     /// The compact block carries native structured scan data with an empty
     /// transaction list and zero commitment-tree sizes.
     #[must_use]
-    pub fn compact_block_artifact(&self) -> CompactBlockArtifact {
-        CompactBlockArtifact::empty(
+    pub fn compact_block_artifact(&self) -> CompactBlock {
+        CompactBlock::empty(
             BlockId::new(self.height, self.hash),
             self.parent_hash,
             self.block_time_seconds,
@@ -541,7 +541,7 @@ pub struct ChainFixture {
     raw_blob_retention: RawBlobRetention,
     branch_salt: u32,
     blocks: Vec<FixtureBlock>,
-    compact_block_overrides: Vec<CompactBlockArtifact>,
+    compact_block_overrides: Vec<CompactBlock>,
     commitment_tree_frontier_overrides: Vec<(BlockHeight, CommitmentTreeFrontiers)>,
     tip_metadata_override: Option<ChainTipMetadata>,
     transaction_rows: Vec<FixtureTransactionRows>,
@@ -695,7 +695,7 @@ impl ChainFixture {
 
     /// Overrides the structured compact artifact at its matching fixture height.
     #[must_use]
-    pub fn with_compact_block_artifact(mut self, compact_block: CompactBlockArtifact) -> Self {
+    pub fn with_compact_block_artifact(mut self, compact_block: CompactBlock) -> Self {
         self.compact_block_overrides
             .retain(|existing| existing.height() != compact_block.height());
         self.compact_block_overrides.push(compact_block);
@@ -915,9 +915,9 @@ impl ChainFixture {
         )
     }
 
-    /// Returns every block as a [`CompactBlockArtifact`] in ascending height order.
+    /// Returns every block as a [`CompactBlock`] in ascending height order.
     #[must_use]
-    pub fn compact_block_artifacts(&self) -> Vec<CompactBlockArtifact> {
+    pub fn compact_block_artifacts(&self) -> Vec<CompactBlock> {
         let canonical_transaction_rows = self.canonical_transaction_rows();
         self.blocks
             .iter()
@@ -968,7 +968,7 @@ impl ChainFixture {
                                 })
                             })
                             .collect();
-                        CompactBlockArtifact::new(
+                        CompactBlock::new(
                             BlockId::new(block.height, block.hash),
                             block.parent_hash,
                             block.block_time_seconds,

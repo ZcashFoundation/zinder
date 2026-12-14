@@ -8,7 +8,10 @@ use tonic::Request;
 use zinder_core::{
     BlockHeight, BlockId, Network, TransactionId, TransparentOutPoint, TransparentUnspentOutput,
 };
-use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as _};
+use zinder_proto::v1::{
+    chain::{self, chain_index_server::ChainIndex as _},
+    wallet::{self, wallet_index_server::WalletIndex as _},
+};
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 use zinder_store::{
     DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS, EventStreamStartPosition, StreamCursorTokenV1,
@@ -20,8 +23,8 @@ use zinder_testkit::{
 };
 
 use crate::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 
 fn pair(writer: &mut CanonicalWriterFixture) -> eyre::Result<Arc<WalletServingReadPair>> {
@@ -32,14 +35,23 @@ fn pair(writer: &mut CanonicalWriterFixture) -> eyre::Result<Arc<WalletServingRe
     )?))
 }
 
-fn request(
-    start: &EventStreamStartPosition,
-    address: Option<String>,
-) -> Request<wallet::ChainEventsRequest> {
-    Request::new(wallet::ChainEventsRequest {
+fn request(start: &EventStreamStartPosition) -> Request<chain::ChainEventsRequest> {
+    Request::new(chain::ChainEventsRequest {
         start: Some(event_stream_start_message(start)),
-        family: wallet::ChainEventStreamFamily::Visible as i32,
-        address_filter: address.into_iter().collect(),
+        family: chain::ChainEventStreamFamily::Visible as i32,
+    })
+}
+
+fn filtered_request(
+    start: &EventStreamStartPosition,
+    address: String,
+) -> Request<wallet::TransparentAddressChainEventsRequest> {
+    Request::new(wallet::TransparentAddressChainEventsRequest {
+        start: Some(event_stream_start_message(start)),
+        family: chain::ChainEventStreamFamily::Visible as i32,
+        addresses: vec![wallet::AddressLookup {
+            selector: Some(wallet::address_lookup::Selector::Address(address)),
+        }],
     })
 }
 
@@ -76,19 +88,16 @@ async fn filtered_subscription_crosses_a_quiet_page_and_resumes_its_delivered_cu
     let slot = WalletServingPairSlot::new(pair(&mut writer)?);
     let control = IngestControlFixture::spawn(network).await?;
     let ingest = AdmittedIngestControl::connect(control.endpoint(), None, network).await?;
-    let adapter = WalletQueryGrpcAdapter::new(
+    let adapter = NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), ingest),
         WalletEndpointMetadata::default(),
     );
     let tail = EventStreamStartPosition::LiveTail;
     let mut filtered = adapter
-        .chain_events(request(&tail, Some(key.address_base58())))
+        .transparent_address_chain_events(filtered_request(&tail, key.address_base58()))
         .await?
         .into_inner();
-    let mut unfiltered = adapter
-        .chain_events(request(&tail, None))
-        .await?
-        .into_inner();
+    let mut unfiltered = adapter.chain_events(request(&tail)).await?.into_inner();
 
     writer.append_settled_blocks(&chain)?;
     slot.publish_for_test(pair(&mut writer)?);
@@ -101,7 +110,7 @@ async fn filtered_subscription_crosses_a_quiet_page_and_resumes_its_delivered_cu
     ));
     drop(filtered);
     let mut resumed = adapter
-        .chain_events(request(&resume, Some(key.address_base58())))
+        .transparent_address_chain_events(filtered_request(&resume, key.address_base58()))
         .await?
         .into_inner();
     let next_match = tokio::time::timeout(Duration::from_secs(5), resumed.next())
@@ -136,18 +145,17 @@ async fn newly_settled_blocks_are_streamed_with_visible_tip_ahead() -> eyre::Res
     let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let ingest =
         AdmittedIngestControl::connect(control.endpoint(), None, Network::ZcashRegtest).await?;
-    let adapter = WalletQueryGrpcAdapter::new(
+    let adapter = NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), ingest),
         WalletEndpointMetadata::default(),
     );
 
     let response = adapter
-        .chain_events(Request::new(wallet::ChainEventsRequest {
+        .chain_events(Request::new(chain::ChainEventsRequest {
             start: Some(event_stream_start_message(
                 &EventStreamStartPosition::LiveTail,
             )),
-            family: wallet::ChainEventStreamFamily::Settled as i32,
-            address_filter: Vec::new(),
+            family: chain::ChainEventStreamFamily::Settled as i32,
         }))
         .await?;
     assert_eq!(
@@ -173,7 +181,7 @@ async fn newly_settled_blocks_are_streamed_with_visible_tip_ahead() -> eyre::Res
         .await?
         .ok_or_else(|| eyre!("settled stream closed before the new settlement"))??;
     let committed = match event.event {
-        Some(wallet::chain_event_envelope::Event::ChainCommitted(committed)) => committed,
+        Some(chain::chain_event_envelope::Event::ChainCommitted(committed)) => committed,
         other => return Err(eyre!("expected ChainCommitted event, got {other:?}")),
     };
     let committed = committed

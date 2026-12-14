@@ -39,13 +39,14 @@ use zinder_proto::v1::ingest::{
 use zinder_proto::v1::ops;
 use zinder_runtime::{BearerToken, BearerTokenServerInterceptor, ReadinessCause, not_ready_status};
 use zinder_store::{
-    CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalEventKind,
-    CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
-    CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence, CanonicalStoreError,
-    EventStreamStartPosition, MempoolEvent, MempoolEventEnvelope, MempoolEventHistoryRequest,
-    MempoolEventPosition, MempoolEventRetentionConfig, MempoolEventRetentionStepBudget,
-    MempoolEventRetentionStepOutcome, ProjectionBuildAnchor, ProjectionBuildLease,
-    ProjectionBuildLeaseId, RocksDbCanonicalStore, RocksDbResourceBudget, StreamCursorTokenV1,
+    CanonicalEventCursor, CanonicalEventFence, CanonicalEventHeadSubscription,
+    CanonicalEventHistoryRequest, CanonicalEventKind, CanonicalMempoolEventStreamStart,
+    CanonicalMempoolSnapshotStart, CanonicalOwnerCheckpointAdmission,
+    CanonicalOwnerCheckpointEvidence, CanonicalStoreError, EventStreamStartPosition, MempoolEvent,
+    MempoolEventEnvelope, MempoolEventHistoryRequest, MempoolEventPosition,
+    MempoolEventRetentionConfig, MempoolEventRetentionStepBudget, MempoolEventRetentionStepOutcome,
+    ProjectionBuildAnchor, ProjectionBuildLease, ProjectionBuildLeaseId, RocksDbCanonicalStore,
+    RocksDbResourceBudget, SpentOutputCommit, SpentOutputRun, StreamCursorTokenV1,
     TreeStateStrideCommit,
 };
 
@@ -79,7 +80,7 @@ impl CanonicalReadDeadline {
     }
 
     pub(super) fn for_mempool_events(
-        request: &Request<zinder_proto::v1::wallet::MempoolEventsRequest>,
+        request: &Request<zinder_proto::v1::chain::MempoolEventsRequest>,
     ) -> Self {
         let open_timeout = request
             .metadata()
@@ -348,6 +349,9 @@ pub(crate) struct CanonicalIngestEventPage {
     pub(crate) events: Vec<CanonicalIngestEvent>,
     pub(crate) writer: CanonicalWriterSnapshot,
     pub(crate) oldest_retained_event_sequence: u64,
+    /// Taken with the page from the same store handle, so it sees every
+    /// commit after the page was read.
+    pub(crate) event_head: CanonicalEventHeadSubscription,
 }
 
 /// Result returned from the short owner-queue portion of a checkpoint RPC.
@@ -557,6 +561,21 @@ impl CanonicalControlHandle {
     ) -> Result<TreeStateStrideCommit, Status> {
         self.request(|reply| CanonicalControlCommand::CommitTreeStateStride {
             stride: Box::new(stride),
+            reply,
+        })
+        .await
+    }
+
+    /// Records one resolved run of spent-output rows through the writer.
+    ///
+    /// A run that no longer extends the recorded heights on the chain the
+    /// writer holds fails with `ABORTED`; any other refusal is transient.
+    pub(crate) async fn commit_spent_outputs(
+        &self,
+        run: SpentOutputRun,
+    ) -> Result<Option<SpentOutputCommit>, Status> {
+        self.request(|reply| CanonicalControlCommand::CommitSpentOutputs {
+            run: Box::new(run),
             reply,
         })
         .await
@@ -841,6 +860,14 @@ pub enum CanonicalControlCommand {
         /// One-shot response carrying the rows written.
         reply: oneshot::Sender<Result<TreeStateStrideCommit, Status>>,
     },
+    /// Record one resolved run of the outputs blocks spend.
+    CommitSpentOutputs {
+        /// Rows resolved on a canonical secondary for consecutive blocks.
+        run: Box<SpentOutputRun>,
+        /// One-shot response carrying the recorded height, or `None` for an
+        /// empty run.
+        reply: oneshot::Sender<Result<Option<SpentOutputCommit>, Status>>,
+    },
     /// Read one ordered bounded retained-event page.
     EventPage {
         /// Validated bounded-page input received from the gRPC adapter.
@@ -958,6 +985,10 @@ pub(crate) fn apply_following_canonical_control_command(
         }
         CanonicalControlCommand::CommitTreeStateStride { stride, reply } => {
             commit_tree_state_stride(store, &stride, reply);
+            return CanonicalControlScheduling::YieldToCanonical;
+        }
+        CanonicalControlCommand::CommitSpentOutputs { run, reply } => {
+            commit_spent_outputs(store, &run, reply);
             return CanonicalControlScheduling::YieldToCanonical;
         }
         CanonicalControlCommand::PruneMempoolEvents {
@@ -1084,6 +1115,7 @@ pub(crate) fn answer_canonical_control_read(
         write @ (CanonicalControlCommand::AppendMempoolEvent { .. }
         | CanonicalControlCommand::AppendMempoolEvents { .. }
         | CanonicalControlCommand::CommitTreeStateStride { .. }
+        | CanonicalControlCommand::CommitSpentOutputs { .. }
         | CanonicalControlCommand::PruneMempoolEvents { .. }
         | CanonicalControlCommand::CreateOwnerCheckpoint { .. }
         | CanonicalControlCommand::AcquireLease { .. }
@@ -1171,6 +1203,7 @@ pub(crate) fn apply_parked_canonical_control_command(
         }
         CanonicalControlCommand::PruneMempoolEvents { reply, .. } => refuse_parked(reply, halt),
         CanonicalControlCommand::CommitTreeStateStride { reply, .. } => refuse_parked(reply, halt),
+        CanonicalControlCommand::CommitSpentOutputs { reply, .. } => refuse_parked(reply, halt),
         command @ (CanonicalControlCommand::ChainEpoch { .. }
         | CanonicalControlCommand::IngestEventPage { .. }
         | CanonicalControlCommand::EventPage { .. }
@@ -1199,6 +1232,21 @@ fn commit_tree_state_stride(
                 map_store_error(&error)
             }
         });
+    send_control_response(reply, outcome);
+}
+
+fn commit_spent_outputs(
+    store: &RocksDbCanonicalStore,
+    run: &SpentOutputRun,
+    reply: oneshot::Sender<Result<Option<SpentOutputCommit>, Status>>,
+) {
+    let outcome = store.commit_spent_outputs(run).map_err(|error| {
+        if matches!(error, CanonicalStoreError::SpentOutputCommitRefused { .. }) {
+            Status::aborted(error.to_string())
+        } else {
+            map_store_error(&error)
+        }
+    });
     send_control_response(reply, outcome);
 }
 
@@ -1528,6 +1576,7 @@ fn ingest_event_page_response(
         events,
         writer: chain_epoch_response(store)?,
         oldest_retained_event_sequence,
+        event_head: store.subscribe_canonical_event_head(),
     })
 }
 
@@ -1910,7 +1959,7 @@ pub(crate) mod test_support {
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-        CanonicalTransactionFacts, ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata,
+        CanonicalTransactionFacts, ChainTipMetadata, CompactBlock, CompactChainMetadata,
         CompactTransactionData, LockTime, MempoolEntry, MempoolEvictionReason, MempoolObservation,
         Network, PrivacyShape, RawTransactionBytes, SerializedBytesDigest,
         TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
@@ -3698,7 +3747,7 @@ pub(crate) mod test_support {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
                 1,

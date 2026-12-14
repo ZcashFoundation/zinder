@@ -24,10 +24,7 @@ use zinder_proto::v1::{
 };
 use zinder_query::wallet_ingest_control_request;
 use zinder_runtime::{AuthenticatedChannel, BearerToken, connect_zinder_grpc};
-use zinder_source::{
-    UPSTREAM_HEALTH_REASON_INSUFFICIENT_PEERS, UPSTREAM_HEALTH_REASON_NO_TIP,
-    UPSTREAM_HEALTH_REASON_SYNCING, UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
-};
+use zinder_source::upstream_health_shows_node_behind_peers;
 
 /// Shortest time one `WriterStatus` reading vouches for a served tip.
 ///
@@ -264,21 +261,11 @@ pub fn node_tip_from_writer_status(
 }
 
 /// Returns whether a node's not-ready report shows it behind its peers.
-///
-/// Zebra's `/ready` reports `syncing` while its syncer still downloads blocks
-/// from peers, `insufficient peers` without enough of them, and `no tip`
-/// before it has a chain. Its other reasons, `tip_age=…` and `lag=…`, and both
-/// reasons of the JSON-RPC fallback derive the lag from how old the node's tip
-/// is, so a quiet chain raises them too, and they cannot tell a stopped chain
-/// from one that has produced no block.
 fn node_reports_it_is_behind_its_peers(detail: &UpstreamNotReadyDetail) -> bool {
-    detail.upstream_health_source == UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT
-        && [
-            UPSTREAM_HEALTH_REASON_SYNCING,
-            UPSTREAM_HEALTH_REASON_INSUFFICIENT_PEERS,
-            UPSTREAM_HEALTH_REASON_NO_TIP,
-        ]
-        .contains(&detail.upstream_health_reason.as_str())
+    upstream_health_shows_node_behind_peers(
+        &detail.upstream_health_source,
+        &detail.upstream_health_reason,
+    )
 }
 
 /// Starts polling the `WriterStatus` of the `network` writer every
@@ -354,9 +341,9 @@ mod tests {
 
     use zinder_core::{BlockHeight, Network, wire::encode_zinder_native_chain_name};
     use zinder_proto::v1::{
+        chain::{ChainView, UpstreamTip},
         ingest::WriterStatusResponse,
         ops::{ReorgWindowExceededDetail, UpstreamNotReadyDetail},
-        wallet::{ChainView, UpstreamTip},
     };
 
     use zinder_runtime::DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT;
@@ -371,6 +358,7 @@ mod tests {
     fn writer_status(upstream_committed_height: Option<u32>) -> WriterStatusResponse {
         WriterStatusResponse {
             chain_view: Some(ChainView {
+                coverage: None,
                 upstream_tip: upstream_committed_height.map(|committed_height| UpstreamTip {
                     committed_height: Some(committed_height),
                     estimated_height: None,

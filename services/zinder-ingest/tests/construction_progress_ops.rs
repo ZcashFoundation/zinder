@@ -14,7 +14,6 @@ mod common;
 mod integration {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-    use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
     use zinder_ingest::{admit_canonical_store, follow_admitted_canonical_store};
     use zinder_runtime::{
@@ -29,11 +28,8 @@ mod integration {
     async fn spawn_ingest_ops_endpoint(
         readiness: Readiness,
     ) -> Result<(SocketAddr, zinder_runtime::OpsEndpointHandle), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let ops_addr = listener.local_addr()?;
-        drop(listener);
         let handle = spawn_ops_endpoint(
-            ops_addr,
+            "127.0.0.1:0".parse()?,
             OpsServer {
                 service_name: "zinder-ingest",
                 service_version: "0.0.0",
@@ -43,7 +39,7 @@ mod integration {
             readiness,
         )
         .await?;
-        Ok((ops_addr, handle))
+        Ok((handle.local_addr()?, handle))
     }
 
     async fn fetch_readyz_json(

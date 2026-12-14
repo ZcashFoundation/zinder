@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, SubtreeRootArtifact,
+    CanonicalHistoryBounds, ChainEpoch, CompactBlock, Network, SubtreeRootArtifact,
     SubtreeRootRange, TransactionId,
 };
 use zinder_query::{CanonicalReader, IndexedTransaction, RocksDbCanonicalReader, StorageReadError};
@@ -84,6 +84,17 @@ impl CanonicalReader for GatedBatchCanonicalReader {
         self.inner.history_bounds()
     }
 
+    fn sealed_tip_at_or_below(
+        &self,
+        height: zinder_core::BlockHeight,
+    ) -> Option<zinder_core::BlockId> {
+        self.inner.sealed_tip_at_or_below(height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.inner.oldest_retained_event_sequence()
+    }
+
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         self.inner.history_predecessor_digest()
     }
@@ -112,14 +123,14 @@ impl CanonicalReader for GatedBatchCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.inner.compact_block_by_hash(block_hash).await
     }
 
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.inner.compact_block_at(height).await
     }
 
@@ -144,7 +155,7 @@ impl CanonicalReader for GatedBatchCanonicalReader {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.inner.compact_blocks_in_range(range).await
     }
 
@@ -153,7 +164,7 @@ impl CanonicalReader for GatedBatchCanonicalReader {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.inner
             .compact_blocks_in_range_up_to(range, order, max_bytes)
             .await
@@ -248,6 +259,14 @@ impl CanonicalReader for GatedBatchCanonicalReader {
         self.inner
             .wallet_chain_event_history(from_cursor, family, max_events)
             .await
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+
+        family: ChainEventStreamFamily,
+    ) -> Result<zinder_store::ChainEventsResumePoint, StorageReadError> {
+        self.inner.wallet_chain_event_resume_point(family).await
     }
 
     async fn resolve_wallet_chain_event_stream_start(

@@ -18,10 +18,10 @@ use zinder_runtime::{
     IngestPhaseClassificationSection, IngestRunOverridesSection, IngestSection,
     IngestTreeStateDensificationSection, IngestTreeStateVerificationSection, NetworkSection,
     OpsSection, OpsServerError, PostgresStorageSection, ResolvedIngestControlWriter,
-    ResolvedRetention, RetentionSection, RuntimeService, SecuritySection, SegmentStoreSection,
-    StorageEngine, StorageRoleSection, StorageSection, Toggle, TreeStateSelectionName,
-    ZinderConfig, derive_canonical_path, duration_as_millis_u64, guard_optional_serving_bind,
-    require_field, resolve_allow_public_bind, resolve_canonical_writer_rocksdb_budget,
+    ResolvedRetention, RetentionSection, SecuritySection, SegmentStoreSection, StorageEngine,
+    StorageRoleSection, StorageSection, Toggle, TreeStateSelectionName, ZinderConfig,
+    derive_canonical_path, duration_as_millis_u64, guard_optional_serving_bind, require_field,
+    resolve_allow_public_bind, resolve_canonical_writer_rocksdb_budget,
     resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
     resolve_ops_listen_addr, resolve_postgres_writer_storage, resolve_retention,
     resolve_segment_store_settings, section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir,
@@ -214,7 +214,7 @@ fn load_ingest_config_from_loader(
     overrides: IngestConfigOverrides,
 ) -> Result<IngestCommandConfig, IngestConfigError> {
     let raw_config: ZinderConfig = loader
-        .with_ops_section(RuntimeService::Ingest)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_if("ingest.source", overrides.node_source)?
@@ -1413,6 +1413,43 @@ mod tests {
         assert!(!rendered.contains("key-secret-id"), "{rendered}");
         assert!(!rendered.contains("key-secret-val"), "{rendered}");
         assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_writer_id_round_trips_and_rejects_ambiguous_names() -> eyre::Result<()> {
+        let load = |id: &str| {
+            let env = postgres_ingest_env().into_iter().chain([
+                (
+                    "ZINDER_DEPLOYMENT__PROFILE".to_owned(),
+                    "light-wallet".to_owned(),
+                ),
+                (
+                    "ZINDER_STORAGE__POSTGRES__WRITER_ID".to_owned(),
+                    id.to_owned(),
+                ),
+            ]);
+            load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)
+        };
+        let config = load("index-0")?;
+        assert_eq!(
+            config.storage_postgres.writer_id.as_deref(),
+            Some("index-0")
+        );
+        let rendered = redacted_ingest_config_toml(&config)?;
+        let parsed: toml::Value = toml::from_str(&rendered)?;
+        assert_eq!(
+            parsed["storage"]["postgres"]["writer_id"].as_str(),
+            Some("index-0")
+        );
+        let from_file: ZinderConfig = toml::from_str("[storage.postgres]\nwriter_id = 'index-0'")?;
+        assert_eq!(
+            from_file.storage.postgres.writer_id,
+            config.storage_postgres.writer_id
+        );
+        for invalid in ["", " ", " index-0", "index-0 ", "a\nb"] {
+            assert!(load(invalid).is_err(), "{invalid:?}");
+        }
         Ok(())
     }
 

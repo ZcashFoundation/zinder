@@ -1,7 +1,0 @@
-kind: fixed
-body: '`ExplorerQuery.OverviewSnapshot` reports a recent block as canonical, with confirmations, only when it is the chain epoch''s block at its height. A block the views still hold after a reorg replaced it reports `is_canonical` false and zero confirmations, and `tip_block_time_unix_seconds` comes from the header of the chain epoch''s tip, read through `WalletQuery`, so views that trail the tip or still hold a replaced block no longer report an older block''s time as the tip''s. Earlier releases marked every recent block at or below the tip as canonical.'
-time: 2026-12-02T01:38:48Z
-custom:
-    Bump: patch
-    PR: "955"
-    Upgrade: compatible

@@ -28,8 +28,7 @@ use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
 use tonic::{Code, Status};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlockArtifact,
-    NetworkUpgradeActivations,
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlock, NetworkUpgradeActivations,
     wire::{
         WireDecodeError, decode_internal_block_hash, encode_bip70_chain_name, encode_branch_id_hex,
         encode_internal_block_hash,
@@ -233,7 +232,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
         &self,
         view: &Self::View,
         block: RequestedBlock,
-    ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send;
+    ) -> impl Future<Output = Result<CompactBlock, Status>> + Send;
 
     /// Reads one pre-encoded unary compact block directly from canonical
     /// `ZSHRNG02` + `ZSTSUP01` or `live_tail_block` when supported, or returns
@@ -275,7 +274,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static;
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static;
 }
 
 /// The Unix time in seconds that tip calls judge a tip's age at.
@@ -1070,7 +1069,7 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
 type LaterChunks = Option<(BlockRangeChunks, BlockRangeContinuity)>;
 
 impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
-    type Chunk = Vec<CompactBlockArtifact>;
+    type Chunk = Vec<CompactBlock>;
     type Message = lightwalletd::CompactBlock;
 
     fn read<Output, Convert>(
@@ -1095,7 +1094,7 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
     /// no message, so a stream never sends part of a chunk.
     fn messages(
         &self,
-        mut blocks: Vec<CompactBlockArtifact>,
+        mut blocks: Vec<CompactBlock>,
     ) -> Result<ChunkMessages<Self::Message>, Status> {
         if self.is_descending {
             blocks.reverse();
@@ -1388,7 +1387,7 @@ mod tests {
     use tonic::{Code, Status};
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
-        CompactBlockArtifact, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+        CompactBlock, Network, NetworkUpgradeActivations, UnixTimestampMillis,
         wire::encode_branch_id_hex,
     };
     use zinder_proto::compat::lightwalletd;
@@ -1472,7 +1471,7 @@ mod tests {
             &self,
             _view: &ChainEpoch,
             _block: RequestedBlock,
-        ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send {
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
             std::future::ready(Err(Status::unimplemented("the test serves no block")))
         }
 
@@ -1483,7 +1482,7 @@ mod tests {
         ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
         where
             Output: Send + 'static,
-            Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
         {
             std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
                 Status::unimplemented("the test serves no block range"),
@@ -1624,7 +1623,7 @@ mod tests {
             &self,
             _view: &Self::View,
             _block: RequestedBlock,
-        ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send {
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
             std::future::ready(Err(Status::unimplemented("the test serves no block")))
         }
 
@@ -1635,7 +1634,7 @@ mod tests {
         ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
         where
             Output: Send + 'static,
-            Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
         {
             std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
                 Status::unimplemented("the test serves no block range"),

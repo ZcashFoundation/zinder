@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::{NetworkUpgradeActivations, wire::encode_zinder_native_chain_name};
 use zinder_materialized_views::MaterializedViewStore;
 use zinder_runtime::{
-    ComposedReadiness, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness, ReadinessCause,
-    ReadinessState, RoleCommand, RoleProcess, RuntimeService, StartupPhase,
+    ComposedReadiness, ErrorChain, MergedConfig, OpsHealthcheckArgs, OpsServerError, Readiness,
+    ReadinessCause, ReadinessState, RoleCommand, RoleProcess, ServiceIdentity, StartupPhase,
     cancel_on_terminating_signal, install_metrics_recorder_for_service, load_role_config,
     run_role_process, spawn_ops_endpoint_for,
 };
@@ -23,10 +23,10 @@ use zinder_store::{
 
 use crate::{
     DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, MaterializedViewReplayConfig,
-    MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
-    SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
-    open_primary_materialized_view_store, require_genesis_complete_history,
-    seed_backfill_owned_consumer_cursors, spawn_conventional_fee_distribution_backfill_task,
+    MaterializedViewTailer, MaterializerError, SettledBackfillConfig, SettledBackfillContext,
+    ViewBackfillGate, VolumeSpaceGuard, open_primary_materialized_view_store,
+    require_genesis_complete_history, seed_backfill_owned_consumer_cursors,
+    spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
     spawn_transaction_component_backfill_task, spawn_undo_index_pruning_task,
     spawn_writer_phase_observer, wait_for_view_work_admission,
@@ -96,6 +96,22 @@ impl From<Cli> for MaterializerConfigOverrides {
     }
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-materializer",
+    default_ops_listen_addr: "127.0.0.1:9111",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::materializer",
+        event = "materializer_run_failed",
+        error = %error,
+        "materialized-view writer run failed"
+    );
+}
+
 struct MaterializerRole;
 
 impl RoleProcess for MaterializerRole {
@@ -103,7 +119,7 @@ impl RoleProcess for MaterializerRole {
     type Subcommand = ();
     type Error = MaterializerRunError;
 
-    const SERVICE: RuntimeService = RuntimeService::Materializer;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli> {
         if let Some(Command::Healthcheck(args)) = cli.command.take() {
@@ -150,12 +166,8 @@ pub async fn run_materializer(config: MaterializerConfig) -> Result<(), Material
     prefer_materializer_as_oom_victim();
     let network_name = encode_zinder_native_chain_name(config.network);
     if config.ops_listen_addr.is_some() {
-        install_metrics_recorder_for_service(
-            RuntimeService::Materializer,
-            env!("CARGO_PKG_VERSION"),
-            network_name,
-        )
-        .map_err(OpsServerError::from)?;
+        install_metrics_recorder_for_service(SERVICE.name, env!("CARGO_PKG_VERSION"), network_name)
+            .map_err(OpsServerError::from)?;
     }
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
@@ -163,7 +175,7 @@ pub async fn run_materializer(config: MaterializerConfig) -> Result<(), Material
         ReadinessCause::StorageUnavailable,
     ));
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Materializer,
+        SERVICE.name,
         config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         network_name,
@@ -310,7 +322,6 @@ async fn materialize(
             reorg_window_blocks: reorg_policy.reorg_window_blocks(),
             chain_event_retention_window: config.retention.chain_event_window(),
             cursor_at_risk_warning: config.retention.cursor_at_risk_warning(),
-            prevout_caches: ReplayPrevoutCaches::default(),
             volume_space_guard,
         },
         DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,

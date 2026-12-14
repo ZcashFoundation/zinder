@@ -23,8 +23,8 @@ use zinder_ingest::{
     follow_canonical_tip_with_control, mempool_ready_channel, run_live_mempool_owner,
 };
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{MempoolSourceEntry, NodeSource};
@@ -263,9 +263,9 @@ impl WalletFixture {
             let admitted = AdmittedIngestControl::connect(&ingest_endpoint, None, network).await?;
             let query =
                 WalletServingQuery::from_admitted_native_serving_pair(self.slot.clone(), admitted);
-            let wallet = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+            let wallet = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
             Server::builder()
-                .add_service(wallet.into_server())
+                .add_routes(wallet.into_routes())
                 .serve_with_incoming(TcpListenerStream::new(wallet_listener))
                 .await?;
             Err("wallet gRPC server stopped".into())

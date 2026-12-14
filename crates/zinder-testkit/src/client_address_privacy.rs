@@ -341,7 +341,12 @@ fn sampling_trace_layer() -> impl Layer<Registry> + Send + Sync + 'static {
 impl Drop for CapturingServerRuntime {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            // The test can drop this handle inside another Tokio runtime.
+            // Join outside it so listener tasks release their RocksDB readers
+            // before the fixture or the test process tears down.
+            std::thread::scope(|scope| {
+                scope.spawn(move || drop(runtime));
+            });
         }
     }
 }
@@ -607,7 +612,27 @@ impl tower::Service<http::Request<Body>> for OriginChannel {
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestParameter, label_values};
+    use super::{CapturingServerRuntime, RequestParameter, label_values};
+
+    #[tokio::test]
+    async fn dropping_the_capture_stops_listener_tasks_before_returning() -> eyre::Result<()> {
+        let server = CapturingServerRuntime::start()?;
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (reader, released) = tokio::sync::oneshot::channel::<()>();
+        let listener = server.runtime()?.spawn(async move {
+            let _reader = reader;
+            std::future::pending::<()>().await;
+        });
+        let close = server.runtime()?.spawn_blocking(move || {
+            let _ = started.send(());
+            released.blocking_recv()
+        });
+        running.await?;
+        drop(server);
+        assert!(listener.is_finished());
+        assert!(close.is_finished());
+        Ok(())
+    }
 
     #[test]
     fn label_values_reads_every_label_of_a_sample() {

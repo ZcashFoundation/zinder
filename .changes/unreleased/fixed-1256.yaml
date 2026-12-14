@@ -1,0 +1,7 @@
+kind: fixed
+body: On PostgreSQL, the `light-wallet` lightwalletd and `zinder-query` readers now refuse at startup a canonical store built from a checkpoint, as `light-wallet` readers of a RocksDB store already do, because the profile serves block history from height 1 and every subtree root. Rebuild such a store from genesis to serve it with the `light-wallet` profile.
+time: 2026-12-14T05:45:08.804342397Z
+custom:
+    Bump: patch
+    PR: "1256"
+    Upgrade: compatible

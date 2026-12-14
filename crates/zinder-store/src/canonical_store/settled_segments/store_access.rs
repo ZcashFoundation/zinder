@@ -10,8 +10,8 @@ use rust_rocksdb::{BoundColumnFamily, DB, DBPinnableSlice, Direction, IteratorMo
 use zinder_core::{
     BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
-    ChainTipMetadata, CompactBlockArtifact, Network, SerializedBytesDigest,
-    TransactionBlobArtifact, ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
+    ChainTipMetadata, CompactBlock, Network, SerializedBytesDigest, TransactionBlobArtifact,
+    ValidatedCanonicalBlockReplay, encode_canonical_block_replay,
     wire::{decode_height_key_ascending, decode_internal_block_hash, encode_height_key_ascending},
 };
 
@@ -782,7 +782,7 @@ pub(in crate::canonical_store) fn read_replay_step_split(
 fn read_compact_block_from_segment(
     readers: &SegmentReplayReaders,
     height: BlockHeight,
-) -> Result<CompactBlockArtifact, CanonicalStoreError> {
+) -> Result<CompactBlock, CanonicalStoreError> {
     let range = BlockHeightRange::inclusive(height, height);
     let encoded_blocks = if readers.supplement.is_some() {
         readers
@@ -828,7 +828,7 @@ fn reconstruct_compact_from_shielded(
     readers: &SegmentReplayReaders,
     height: BlockHeight,
     shielded_payload: &[u8],
-) -> Result<CompactBlockArtifact, CanonicalStoreError> {
+) -> Result<CompactBlock, CanonicalStoreError> {
     if let Some(sup_reader) = &readers.supplement
         && segment_needs_supplement(sup_reader, height)?
     {
@@ -847,11 +847,11 @@ fn reconstruct_compact_from_shielded(
     })
 }
 
-/// Reads and reconstructs one [`CompactBlockArtifact`] across settled segments and `live_tail_block`.
+/// Reads and reconstructs one [`CompactBlock`] across settled segments and `live_tail_block`.
 pub(in crate::canonical_store) fn read_compact_block_split(
     ctx: SegmentStoreContext<'_>,
     height: BlockHeight,
-) -> Result<Option<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Option<CompactBlock>, CanonicalStoreError> {
     read_compact_block_split_with_options(ctx, height, &verified_read_options())
 }
 
@@ -859,7 +859,7 @@ fn read_compact_block_split_with_options(
     ctx: SegmentStoreContext<'_>,
     height: BlockHeight,
     read_options: &ReadOptions,
-) -> Result<Option<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Option<CompactBlock>, CanonicalStoreError> {
     if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
         let readers = open_replay_segment_readers(ctx.db, ctx.segment_cache, &entry)?;
         return Ok(Some(read_compact_block_from_segment(&readers, height)?));
@@ -876,7 +876,7 @@ fn read_compact_block_split_with_options(
 pub(in crate::canonical_store) fn reconstruct_segment_compact_range(
     readers: &SegmentReplayReaders,
     range: BlockHeightRange,
-) -> Result<Vec<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Vec<CompactBlock>, CanonicalStoreError> {
     if range.start > range.end {
         return Ok(Vec::new());
     }
@@ -928,7 +928,7 @@ fn reconstruct_range_with_optional_supplement(
     range: BlockHeightRange,
     encoded_blocks: &[zinder_proto::compat::lightwalletd::EncodedBlock],
     empty_sup: &BlockSupplementRecord,
-) -> Result<Vec<CompactBlockArtifact>, CanonicalStoreError> {
+) -> Result<Vec<CompactBlock>, CanonicalStoreError> {
     let mut needs = Vec::with_capacity(encoded_blocks.len());
     for height in range {
         needs.push(segment_needs_supplement(sup_reader, height)?);
@@ -1343,7 +1343,7 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
         });
     }
     let segment_cache = SettledSegmentReaderCache::with_admitted_corpus(store_root, &entries)?;
-    verify_pinned_segments_into_cache(store_root, &entries, false, &segment_cache)?;
+    verify_pinned_segments_into_cache(&entries, false, &segment_cache)?;
     Ok((entries, segment_cache))
 }
 
@@ -1508,6 +1508,7 @@ mod tests {
         },
         settled_segments::{
             layout::SettledSegmentFilePaths,
+            replace_segment_file,
             sealer::{SettledSegmentBlockInput, SettledSegmentSealer, SettledSegmentSealerConfig},
         },
         stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
@@ -1615,7 +1616,7 @@ mod tests {
         block_hash: BlockHash,
         parent_hash: BlockHash,
         compact_txs: Vec<zinder_core::CompactTransaction>,
-    ) -> Result<(CompactBlockArtifact, ChainTipMetadata), Box<dyn std::error::Error>> {
+    ) -> Result<(CompactBlock, ChainTipMetadata), Box<dyn std::error::Error>> {
         let height = BlockHeight::new(height_num);
         let tip_metadata = ChainTipMetadata::new(height_num, height_num * 2, height_num * 3);
         let compact_meta = zinder_core::CompactChainMetadata {
@@ -1623,7 +1624,7 @@ mod tests {
             orchard_commitment_tree_size: tip_metadata.orchard_commitment_tree_size,
             ironwood_commitment_tree_size: tip_metadata.ironwood_commitment_tree_size,
         };
-        let compact_block = CompactBlockArtifact::new(
+        let compact_block = CompactBlock::new(
             BlockId::new(height, block_hash),
             parent_hash,
             1_700_000_000 + height_num,
@@ -1795,6 +1796,16 @@ mod tests {
         let partial =
             CanonicalReplayRangeScan::new(ctx, &ready, range)?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(partial, expected[1..274]);
+        // A smaller settled batch reconstructs only that many blocks ahead
+        // and still yields the same connected range.
+        let mut batched =
+            CanonicalReplayRangeScan::new(ctx, &ready, range)?.with_settled_batch_blocks(8);
+        let first_batched = batched.next().ok_or("the batched scan yielded nothing")??;
+        assert_eq!(batched.buffered_blocks(), 7);
+        let batched = std::iter::once(Ok(first_batched))
+            .chain(batched)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(batched, expected[1..274]);
         assert_eq!(
             read_replay_step_split(ctx, range.end)?.replay,
             expected[273]
@@ -2315,6 +2326,10 @@ mod tests {
         seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
         let entries = read_all_settled_segment_entries(&db)?;
         let first = entries.first().ok_or("expected a settled segment")?;
+        let paths = SettledSegmentFilePaths::for_entry(dir.path(), first)?;
+        for path in std::iter::once(paths.shielded).chain(paths.supplement) {
+            replace_segment_file(&path, &std::fs::read(&path)?)?;
+        }
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Suffix("_duration_seconds".to_owned()), &[1.0])?
             .build_recorder();
@@ -2416,6 +2431,60 @@ mod tests {
         };
         assert_eq!(phase_count(&bound.handle().render()), Some(1));
         assert_eq!(phase_count(&later.handle().render()), None);
+        Ok(())
+    }
+
+    /// Concurrent cold `GetBlock` reads of one stride open each reader once
+    /// and start at most one thread between them to open the supplement.
+    #[test]
+    fn concurrent_cold_reads_of_one_stride_start_at_most_one_open_thread() -> TestResult {
+        use super::super::layout::SettledSegmentKind;
+
+        const READS: usize = 16;
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seed_segment_and_live_tail_db(dir.path(), &db, stored_all, 4)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        let first = entries.first().ok_or("expected a settled segment")?;
+        let cache = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+        // Slow opens keep the first one in flight while the other reads arrive.
+        cache.set_on_disk_open_hook(Some(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        })));
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: None,
+        };
+        let barrier = std::sync::Barrier::new(READS);
+        let reads = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..READS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                            ctx,
+                            first.start_height,
+                            crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(std::thread::ScopedJoinHandle::join)
+                .collect::<Vec<_>>()
+        });
+        for read in reads {
+            read.map_err(|_| "a read thread panicked")??;
+        }
+        assert!(cache.open_helper_threads() <= 1);
+        assert_eq!(cache.open_count(SettledSegmentKind::Shielded), 1);
+        assert_eq!(cache.open_count(SettledSegmentKind::Supplement), 1);
         Ok(())
     }
 
@@ -2891,5 +2960,153 @@ mod tests {
         assert_eq!(manifest.entries.len(), 0);
         assert_eq!(read_sealed_tip(&db)?, None);
         Ok(())
+    }
+
+    /// Cold first-touch `GetBlock` latency through the store's single-block
+    /// read path, with every segment file's pages evicted and a fresh reader
+    /// cache before each round. Run it on the filesystem under test:
+    ///
+    /// ```text
+    /// ZINDER_TEST_FIRST_TOUCH_DIR=/path/on/target/filesystem \
+    ///   cargo test --release -p zinder-store --lib -- --ignored --nocapture \
+    ///   first_touch_unary_read_latency
+    /// ```
+    ///
+    /// Eviction uses `fadvise(DONTNEED)`, which may leave an fs-verity Merkle
+    /// tree cached, so kernel-verified rounds can understate the cold cost.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "local latency measurement; set ZINDER_TEST_FIRST_TOUCH_DIR"]
+    fn first_touch_unary_read_latency() -> TestResult {
+        let Some(root) = std::env::var_os("ZINDER_TEST_FIRST_TOUCH_DIR") else {
+            return Ok(());
+        };
+        let segments = first_touch_env("ZINDER_TEST_FIRST_TOUCH_SEGMENTS", 16)?;
+        let rounds = first_touch_env("ZINDER_TEST_FIRST_TOUCH_ROUNDS", 8)?;
+        let dir = TempDir::new_in(root)?;
+        let db = open_bridge_test_db(dir.path())?;
+        let entries = seed_first_touch_segments(&db, segments)?;
+        let mut samples = Vec::new();
+        for round in 0..rounds {
+            for entry in &entries {
+                let paths = SettledSegmentFilePaths::for_entry(dir.path(), entry)?;
+                for path in std::iter::once(paths.shielded).chain(paths.supplement) {
+                    let file = std::fs::File::open(path)?;
+                    rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)?;
+                }
+            }
+            let cache = SettledSegmentReaderCache::new(dir.path(), 1_024, false)?;
+            let ctx = SegmentStoreContext {
+                db: &db,
+                segment_cache: Some(&cache),
+                sealed_segments: Some(&entries),
+            };
+            for (position, entry) in (0_u32..).zip(&entries) {
+                let span = entry.end_block.height.value() - entry.start_height.value() + 1;
+                let offset = round
+                    .wrapping_mul(7_919)
+                    .wrapping_add(position.wrapping_mul(104_729))
+                    % span;
+                let height = BlockHeight::new(entry.start_height.value() + offset);
+                let started = std::time::Instant::now();
+                super::super::super::encoded_compact_range::encoded_compact_block_at_for_context(
+                    ctx,
+                    height,
+                    crate::settled_supplement_segment::CompactBlockSpliceSelection::FULL_BLOCK,
+                )?;
+                samples.push(started.elapsed());
+            }
+        }
+        samples.sort_unstable();
+        let percentile = |quantile: usize| samples[(samples.len() - 1) * quantile / 100];
+        let total: std::time::Duration = samples.iter().sum();
+        #[allow(
+            clippy::print_stderr,
+            reason = "an ignored local benchmark reports its percentiles on stderr"
+        )]
+        {
+            eprintln!(
+                "first-touch GetBlock over {} reads: p50 {:?}, p90 {:?}, mean {:?}",
+                samples.len(),
+                percentile(50),
+                percentile(90),
+                total / u32::try_from(samples.len())?,
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn first_touch_env(name: &str, default: u32) -> Result<u32, Box<dyn std::error::Error>> {
+        std::env::var(name).map_or(Ok(default), |raw| Ok(raw.parse()?))
+    }
+
+    /// Seals `segments` full-size segment pairs whose blocks carry Sapling
+    /// outputs and Orchard actions as well as transparent outputs.
+    #[cfg(target_os = "linux")]
+    fn seed_first_touch_segments(
+        db: &DB,
+        segments: u32,
+    ) -> Result<Vec<SettledSegmentIndexEntry>, Box<dyn std::error::Error>> {
+        let index_cf = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("index cf missing")?;
+        let modules = SettledSegmentModules {
+            supplement: true,
+            raw_bodies: false,
+        };
+        let config = SettledSegmentSealerConfig::new(Network::ZcashRegtest, 1, modules);
+        let mut sealer = SettledSegmentSealer::new(db.path(), config, None)?;
+        let mut entries = Vec::new();
+        let mut height = 1;
+        while entries.len() < usize::try_from(segments)? {
+            let (block, _) = bridge_block_fixture(height, 3)?;
+            let seed = u8::try_from(height % 251)?;
+            let compact = block.compact_block;
+            let transactions = compact
+                .transactions()
+                .iter()
+                .cloned()
+                .map(|mut transaction| {
+                    transaction.data.sapling_outputs = vec![
+                        zinder_core::CompactSaplingOutput {
+                            commitment: [seed; 32],
+                            ephemeral_key: [seed; 32],
+                            ciphertext: [seed; 52],
+                        };
+                        2
+                    ];
+                    transaction.data.orchard_actions = vec![zinder_core::CompactShieldedAction {
+                        nullifier: [seed; 32],
+                        commitment: [seed; 32],
+                        ephemeral_key: [seed; 32],
+                        ciphertext: [seed; 52],
+                    }];
+                    transaction
+                })
+                .collect();
+            let compact_block = CompactBlock::new(
+                BlockId::new(compact.height(), compact.block_hash()),
+                compact.previous_block_hash(),
+                compact.time(),
+                transactions,
+                compact.chain_metadata(),
+            )?;
+            for entry in sealer.push_block(SettledSegmentBlockInput {
+                compact_block,
+                native_bytes: 512,
+                canonical_facts: block.facts,
+                raw_block: None,
+            })? {
+                db.put_cf(
+                    &index_cf,
+                    encode_height_key_ascending(entry.start_height),
+                    entry.encode_v1()?,
+                )?;
+                entries.push(entry);
+            }
+            height += 1;
+        }
+        Ok(entries)
     }
 }

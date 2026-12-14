@@ -1,0 +1,449 @@
+//! The live mempool a `PostgreSQL` writer publishes to its mempool tables.
+
+use std::{
+    borrow::Borrow,
+    future::Future,
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use parking_lot::Mutex;
+use prost::Message as _;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tonic::Status;
+use tonic_types::ErrorDetails;
+use zinder_core::{ChainEpoch, ChainEpochId, ChainFreshness, TransactionId};
+use zinder_postgres::{
+    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolEventPage, PostgresMempoolReader,
+    PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup, PostgresStoreError,
+};
+use zinder_proto::{
+    status_for_reason, status_with_reason,
+    v1::{chain, ops::ErrorReason},
+    wire::{TransactionAbsence, mempool_entry_message},
+};
+use zinder_store::{
+    EventStreamStartPosition, MempoolEventEnvelope, StreamCursorTokenV1, block_tip_message,
+    chain_view_message, event_stream_start_from_message, mempool_event_envelope_message,
+};
+
+use super::MempoolEventMessages;
+use crate::{
+    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, grpc::status_from_query_error,
+    postgres_serving_readers::map_shared_postgres_store_error,
+};
+
+/// The `MempoolSnapshot` page size for a request that names none, as
+/// `zinder-ingest` answers it.
+const DEFAULT_SNAPSHOT_PAGE_ENTRIES: u32 = 256;
+/// The largest `MempoolSnapshot` page, as `zinder-ingest` bounds it.
+const MAX_SNAPSHOT_PAGE_ENTRIES: u32 = 1_024;
+const EVENT_PAGE_ENTRIES: NonZeroU32 = NonZeroU32::MIN.saturating_add(255);
+/// How long responses reuse one read of the writer's freshness attestation.
+const FRESHNESS_REUSE: Duration = Duration::from_millis(500);
+/// How long the writer may go without certifying the visible tip before its
+/// mempool reads fail as unavailable, matching the grace `zinder-ingest`
+/// gives its replacement mempool after a new block.
+const TIP_TRANSITION_GRACE: Duration = Duration::from_secs(30);
+/// Bytes a snapshot page reserves for its chain view, cursors, source tip,
+/// and age, as `zinder-ingest` reserves them.
+const SNAPSHOT_ENVELOPE_HEADROOM_BYTES: usize = 4 * 1_024;
+/// Bytes a snapshot page's entries may take.
+const SNAPSHOT_ENTRY_BUDGET_BYTES: usize =
+    DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES - SNAPSHOT_ENVELOPE_HEADROOM_BYTES;
+
+/// The live mempool a `PostgreSQL` writer publishes to its mempool tables,
+/// which a `ChainIndex` query over `PostgreSQL` storage reads in place of the
+/// writer's ingest control.
+#[derive(Clone, Debug)]
+pub struct PostgresLiveMempool {
+    reader: PostgresMempoolReader,
+    events: PostgresMempoolEventFeed,
+    freshness: Arc<Mutex<Option<CachedFreshness>>>,
+}
+
+/// One database read of the writer's attestation, reused for
+/// [`FRESHNESS_REUSE`] with its age advanced by the reader's monotonic clock.
+#[derive(Clone, Copy, Debug)]
+struct CachedFreshness {
+    freshness: ChainFreshness,
+    read_at: Instant,
+}
+
+/// Which cursor a mempool read decoded, which names its refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MempoolCursor {
+    SnapshotPage,
+    Event,
+}
+
+impl PostgresLiveMempool {
+    /// Starts the poller that every mempool event stream of the query shares,
+    /// which stops when `cancel` fires or the query is dropped.
+    #[must_use]
+    pub fn spawn(
+        reader: PostgresMempoolReader,
+        cancel: CancellationToken,
+    ) -> (Self, JoinHandle<()>) {
+        let (events, poller) =
+            PostgresMempoolEventFeed::spawn(reader.clone(), Some(TIP_TRANSITION_GRACE), cancel);
+        (
+            Self {
+                reader,
+                events,
+                freshness: Arc::default(),
+            },
+            poller,
+        )
+    }
+
+    /// Reads the writer's freshness attestation from the writer's table,
+    /// aged by the database clock.
+    ///
+    /// Responses within [`FRESHNESS_REUSE`] of one read share it, with the
+    /// time since the read added to its age. A failed read or a store whose
+    /// writer has published nothing returns [`ChainFreshness::unknown`].
+    pub(super) async fn writer_freshness(&self) -> ChainFreshness {
+        if let Some(cached) = *self.freshness.lock()
+            && cached.read_at.elapsed() < FRESHNESS_REUSE
+        {
+            return aged(cached);
+        }
+        let freshness = match self.reader.writer_freshness().await {
+            Ok(Some(freshness)) => freshness,
+            Ok(None) => ChainFreshness::unknown(),
+            Err(error) => {
+                tracing::debug!(%error, "could not read postgres writer freshness");
+                ChainFreshness::unknown()
+            }
+        };
+        // The database aged the attestation when the statement ran, so only
+        // time after the read returns adds to it.
+        let cached = CachedFreshness {
+            freshness,
+            read_at: Instant::now(),
+        };
+        *self.freshness.lock() = Some(cached);
+        aged(cached)
+    }
+
+    /// Looks `transaction_id` up in the mempool tables, answering at the
+    /// epoch `resolve_epoch` returns for the mempool's visible epoch.
+    pub(super) async fn transaction<Resolve, Resolving>(
+        &self,
+        transaction_id: TransactionId,
+        resolve_epoch: Resolve,
+    ) -> Result<chain::TransactionStatusResponse, Status>
+    where
+        Resolve: FnOnce(ChainEpochId) -> Resolving,
+        Resolving: Future<Output = Result<Option<ChainEpoch>, QueryError>>,
+    {
+        let lookup = match self.reader.transaction_lookup(transaction_id).await {
+            Ok(lookup) => lookup,
+            Err(error) => return Err(refusal(&self.reader, error, MempoolCursor::Event).await),
+        };
+        match lookup {
+            PostgresMempoolTransactionLookup::Pending {
+                entry,
+                chain_epoch_id,
+            } => {
+                let chain_epoch = retained_epoch(resolve_epoch, chain_epoch_id).await?;
+                Ok(chain::TransactionStatusResponse {
+                    chain_view: Some(chain_view_message(chain_epoch)),
+                    location: Some(chain::TransactionLocation {
+                        location: Some(chain::transaction_location::Location::InMempool(
+                            mempool_entry_message(&entry),
+                        )),
+                    }),
+                })
+            }
+            PostgresMempoolTransactionLookup::Absent { chain_epoch_id } => {
+                let chain_epoch = retained_epoch(resolve_epoch, chain_epoch_id).await?;
+                Err(TransactionAbsence::at_epoch(chain_epoch, true)
+                    .into_status("transaction is not visible in the live mempool"))
+            }
+        }
+    }
+
+    /// Reads one page of the mempool tables, answering at the epoch
+    /// `resolve_epoch` returns for the page's visible epoch.
+    pub(super) async fn snapshot<Resolve, Resolving>(
+        &self,
+        request: chain::MempoolSnapshotRequest,
+        resolve_epoch: Resolve,
+    ) -> Result<chain::MempoolSnapshotResponse, Status>
+    where
+        Resolve: FnOnce(ChainEpochId) -> Resolving,
+        Resolving: Future<Output = Result<Option<ChainEpoch>, QueryError>>,
+    {
+        let max_entries = snapshot_page_entries(request.max_entries);
+        let page = if request.from_cursor.is_empty() {
+            self.reader
+                .snapshot_page_waiting_for_tip(max_entries, SNAPSHOT_ENTRY_BUDGET_BYTES)
+                .await
+        } else {
+            let cursor = StreamCursorTokenV1::from_bytes(request.from_cursor);
+            self.reader
+                .snapshot_page(Some(&cursor), max_entries, SNAPSHOT_ENTRY_BUDGET_BYTES)
+                .await
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(error) => {
+                return Err(refusal(&self.reader, error, MempoolCursor::SnapshotPage).await);
+            }
+        };
+        let chain_epoch = retained_epoch(resolve_epoch, page.chain_epoch_id).await?;
+        let response = snapshot_response(page, chain_epoch);
+        // The reader bounds a page's entries by their encoded size, so only an
+        // entry too large for an otherwise empty page can exceed the budget.
+        if response.encoded_len() > DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES {
+            return Err(status_for_reason(
+                ErrorReason::UnsupportedWalletEncoding,
+                format!(
+                    "mempool snapshot response ({} bytes) exceeds the {DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES}-byte response budget",
+                    response.encoded_len(),
+                ),
+            ));
+        }
+        Ok(response)
+    }
+
+    /// Opens a stream of the events in the mempool tables from the request's
+    /// start, reading new events from the query's shared poller once the
+    /// stream has caught up.
+    ///
+    /// The first page is read before the stream opens, so an expired cursor
+    /// or a writer without a live heartbeat refuses the call itself.
+    pub(super) async fn events(
+        &self,
+        request: chain::MempoolEventsRequest,
+    ) -> Result<MempoolEventMessages, Status> {
+        let start = event_stream_start_from_message(request.start)
+            .ok_or_else(|| Status::invalid_argument("event stream start is required"))?;
+        let after_sequence = match start {
+            EventStreamStartPosition::AfterCursor(cursor) => Some(
+                self.reader
+                    .decode_event_cursor(&cursor)
+                    .map_err(|error| mempool_status(error, MempoolCursor::Event))?,
+            ),
+            EventStreamStartPosition::EarliestRetained => None,
+            EventStreamStartPosition::LiveTail => Some(
+                self.reader
+                    .latest_event_sequence()
+                    .await
+                    .map_err(|error| mempool_status(error, MempoolCursor::Event))?,
+            ),
+        };
+        let first_page = read_event_page(&self.reader, after_sequence).await?;
+        let resume_after = first_page
+            .events
+            .last()
+            .map(|envelope| envelope.event_sequence)
+            .or(after_sequence);
+        let live = self.events.events(resume_after, None).map_err(feed_status);
+        Ok(event_messages(
+            stream::iter(first_page.events.into_iter().map(Ok)).chain(live),
+        ))
+    }
+}
+
+fn snapshot_page_entries(requested: u32) -> NonZeroU32 {
+    let entries = match requested {
+        0 => DEFAULT_SNAPSHOT_PAGE_ENTRIES,
+        requested => requested.min(MAX_SNAPSHOT_PAGE_ENTRIES),
+    };
+    NonZeroU32::new(entries).unwrap_or(NonZeroU32::MIN)
+}
+
+fn snapshot_response(
+    page: PostgresMempoolSnapshotPage,
+    chain_epoch: ChainEpoch,
+) -> chain::MempoolSnapshotResponse {
+    let cursor_bytes = |cursor: Option<StreamCursorTokenV1>| {
+        cursor.map_or_else(Vec::new, |cursor| cursor.as_bytes().to_vec())
+    };
+    chain::MempoolSnapshotResponse {
+        chain_view: Some(chain_view_message(chain_epoch)),
+        events_resume_cursor: cursor_bytes(page.events_resume_cursor),
+        snapshot_age_millis: page.snapshot_age_millis,
+        entries: page.entries.iter().map(mempool_entry_message).collect(),
+        next_cursor: cursor_bytes(page.next_cursor),
+        source_tip: Some(block_tip_message(
+            chain_epoch.visible_tip_height,
+            chain_epoch.visible_tip_hash,
+        )),
+    }
+}
+
+/// Reads the events after `after_sequence`, or from the oldest retained
+/// event.
+///
+/// A writer certifies each new tip shortly after it is published, so within
+/// [`TIP_TRANSITION_GRACE`] of the tip change an uncertified tip reads as no
+/// new events. After the grace it refuses with `NODE_UNAVAILABLE`, so silence
+/// never looks like an unchanged mempool.
+async fn read_event_page(
+    reader: &PostgresMempoolReader,
+    after_sequence: Option<u64>,
+) -> Result<PostgresMempoolEventPage, Status> {
+    match reader
+        .events_after(after_sequence, EVENT_PAGE_ENTRIES)
+        .await
+    {
+        Ok(page) => Ok(page),
+        Err(PostgresStoreError::MempoolTipCertificationPending) => {
+            match reader.uncertified_for().await {
+                Ok(Some(uncertified)) if uncertified >= TIP_TRANSITION_GRACE => {
+                    Err(missed_tip_transition_grace())
+                }
+                Ok(_) => Ok(PostgresMempoolEventPage::default()),
+                Err(error) => Err(mempool_status(error, MempoolCursor::Event)),
+            }
+        }
+        Err(error) => Err(mempool_status(error, MempoolCursor::Event)),
+    }
+}
+
+/// Encodes `events`, ending the stream after its first failure.
+fn event_messages(
+    events: impl futures_util::Stream<Item = Result<MempoolEventEnvelope, Status>> + Send + 'static,
+) -> MempoolEventMessages {
+    let messages = events
+        .map(|event| {
+            event.and_then(|envelope| {
+                mempool_event_envelope_message(&envelope).map_err(|_| {
+                    Status::failed_precondition("durable mempool event cannot be encoded")
+                })
+            })
+        })
+        .scan(false, |failed, message| {
+            let emitted = (!*failed).then_some(message);
+            *failed = emitted.as_ref().is_none_or(Result::is_err);
+            std::future::ready(emitted)
+        });
+    Box::pin(messages)
+}
+
+/// Names the failure that ended a stream reading the shared poller.
+fn feed_status(error: PostgresMempoolFeedError) -> Status {
+    match error {
+        PostgresMempoolFeedError::Store(shared) => mempool_status(shared, MempoolCursor::Event),
+        PostgresMempoolFeedError::TipCertificationLapsed => missed_tip_transition_grace(),
+        // The poller stops only when the query shuts down.
+        stopped @ PostgresMempoolFeedError::Stopped => Status::unavailable(stopped.to_string()),
+    }
+}
+
+async fn retained_epoch<Resolve, Resolving>(
+    resolve_epoch: Resolve,
+    chain_epoch_id: ChainEpochId,
+) -> Result<ChainEpoch, Status>
+where
+    Resolve: FnOnce(ChainEpochId) -> Resolving,
+    Resolving: Future<Output = Result<Option<ChainEpoch>, QueryError>>,
+{
+    resolve_epoch(chain_epoch_id)
+        .await
+        .map_err(|error| status_from_query_error(&error))?
+        .ok_or_else(|| {
+            status_with_reason(
+                ErrorReason::ChainEpochMissing,
+                format!(
+                    "the live mempool answered at chain epoch {}, which this reader does not retain; retry",
+                    chain_epoch_id.value()
+                ),
+                ErrorDetails::with_resource_info(
+                    zinder_core::artifact_family::CHAIN_EPOCH,
+                    format!("chain_epoch:{}", chain_epoch_id.value()),
+                    "zinder-query",
+                    "the live mempool's epoch is not retained by this reader",
+                ),
+            )
+        })
+}
+
+/// Names the refusal of a mempool read, measuring how long the writer has
+/// gone uncertified when it refused for the visible tip.
+///
+/// Within [`TIP_TRANSITION_GRACE`] of the tip change the replacement mempool
+/// is still expected, so the read fails as an incoherent pin; after it, the
+/// read fails with `NODE_UNAVAILABLE`, as `zinder-ingest` answers both.
+async fn refusal(
+    reader: &PostgresMempoolReader,
+    error: PostgresStoreError,
+    cursor: MempoolCursor,
+) -> Status {
+    if !matches!(error, PostgresStoreError::MempoolTipCertificationPending) {
+        return mempool_status(error, cursor);
+    }
+    match reader.uncertified_for().await {
+        Ok(Some(uncertified)) if uncertified >= TIP_TRANSITION_GRACE => {
+            missed_tip_transition_grace()
+        }
+        Ok(_) => mempool_status(error, cursor),
+        Err(probe_error) => mempool_status(probe_error, cursor),
+    }
+}
+
+fn missed_tip_transition_grace() -> Status {
+    status_for_reason(
+        ErrorReason::NodeUnavailable,
+        "the live mempool has not certified the visible tip within the tip-transition grace",
+    )
+}
+
+/// Names the refusal of a mempool read. A failure the shared poller hands
+/// to several streams arrives in an `Arc` and maps the same way.
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "PostgresStoreError is non-exhaustive; every other failure is a storage failure"
+)]
+fn mempool_status<E>(error: E, cursor: MempoolCursor) -> Status
+where
+    E: Borrow<PostgresStoreError> + std::error::Error + Send + Sync + 'static,
+{
+    match error.borrow() {
+        PostgresStoreError::MempoolUnavailable => status_for_reason(
+            ErrorReason::NodeUnavailable,
+            "the PostgreSQL mempool writer has no live heartbeat",
+        ),
+        PostgresStoreError::MempoolTipCertificationPending => status_for_reason(
+            ErrorReason::ChainEpochPinUnavailable,
+            "the live mempool did not certify the visible tip within the read bound",
+        ),
+        PostgresStoreError::SnapshotCursorExpired => status_for_reason(
+            ErrorReason::SnapshotPageCursorExpired,
+            "mempool snapshot page cursor has expired",
+        ),
+        PostgresStoreError::EventCursorExpired { .. } => status_for_reason(
+            ErrorReason::MempoolEventCursorExpired,
+            "mempool event cursor has expired",
+        ),
+        PostgresStoreError::EventCursorInvalid { .. } if cursor == MempoolCursor::SnapshotPage => {
+            status_for_reason(
+                ErrorReason::SnapshotPageCursorInvalid,
+                "mempool snapshot page cursor is invalid",
+            )
+        }
+        PostgresStoreError::EventCursorInvalid { .. } => {
+            Status::invalid_argument("mempool event cursor is invalid")
+        }
+        _ => status_from_query_error(&QueryError::canonical_read(
+            map_shared_postgres_store_error(error),
+        )),
+    }
+}
+
+/// Returns the cached attestation with the time since its read added to its
+/// age.
+fn aged(cached: CachedFreshness) -> ChainFreshness {
+    let mut freshness = cached.freshness;
+    freshness.age = freshness
+        .age
+        .map(|age| age.saturating_add(cached.read_at.elapsed()));
+    freshness
+}

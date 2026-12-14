@@ -13,16 +13,28 @@
 )]
 
 use std::sync::Arc;
-use zinder_core::Network;
+use zinder_core::{ChainFreshness, Network};
 
-use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+use zinder_proto::v1::{
+    chain::{self, chain_index_server::ChainIndexServer},
+    wallet::wallet_index_server::WalletIndexServer,
 };
+use zinder_proto::wire::chain_freshness_message;
+use zinder_query::{
+    AdmittedIngestControl, NativeIndexServers, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+};
+use zinder_runtime::RepeatedFieldGuard;
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
 };
+
+/// `view` as a reader serves it while no writer attestation has arrived.
+pub fn with_unattested_freshness(mut view: chain::ChainView) -> chain::ChainView {
+    view.freshness = Some(chain_freshness_message(&ChainFreshness::unknown()));
+    view
+}
 
 /// Admits the standard in-process ingest-control identity for serving-query tests.
 pub async fn admitted_ingest_control_fixture()
@@ -128,4 +140,23 @@ pub async fn verified_node_query_over(
     node.verify(&slot).await?;
     let query = WalletServingQuery::from_serving_pair_slot(slot).with_node_broadcast(Some(node));
     Ok((query, store_fixture))
+}
+
+/// The two native servers and the descriptor set reflection describes them
+/// from, in the shape a companion router takes.
+pub type NativeListenerServices<Adapter> = (
+    RepeatedFieldGuard<ChainIndexServer<Adapter>>,
+    Option<RepeatedFieldGuard<WalletIndexServer<Adapter>>>,
+    &'static [u8],
+);
+
+/// Arranges `servers` for a companion router.
+pub fn native_listener_services<Adapter>(
+    servers: NativeIndexServers<Adapter>,
+) -> NativeListenerServices<Adapter> {
+    (
+        servers.chain,
+        Some(servers.wallet),
+        zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
+    )
 }

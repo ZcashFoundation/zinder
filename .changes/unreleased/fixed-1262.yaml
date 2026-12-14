@@ -1,0 +1,7 @@
+kind: fixed
+body: PostgreSQL canonical readers now stop cancelled tree-state requests before issuing a queued lookup, validating a seed, or replaying more blocks. An active SQL statement can finish so the connection stays reusable. Upgrade or roll back by restarting with the desired binary on the same store.
+time: 2026-12-13T23:10:52.139836334Z
+custom:
+    Bump: patch
+    PR: "1262"
+    Upgrade: compatible

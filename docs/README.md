@@ -17,6 +17,7 @@ Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, which
 - [Deploying the single-volume container](runbooks/deploying-single-volume.md): single-volume `zinder serve` deployments on PaaS platforms (e.g., Railway) and Kubernetes `StatefulSet`.
 - [Exposing over TLS](runbooks/exposing-over-tls.md): Caddy TLS proxy template (HTTP/2 and HTTP/3), per-client limits, PROXY protocol, and browser origins.
 - [Serve wallets over Tor](runbooks/tor-onion-service.md) with public or private access and see what wallet RPCs disclose.
+- [Pair Zinder with a private query server](runbooks/private-wallet-lookup.md) and check transparent history and transaction display against the chain.
 - [Serve wallets behind an Oblivious HTTP gateway](runbooks/oblivious-http-gateway.md): the backend profile, trusted-aggregator admission, deadlines, and sizing for a gateway such as `zodl-ohttp`.
 - [Initial sync](runbooks/initial-sync.md): first-sync phases, progress metrics, and recovery.
 - [Bulk-catchup resource tuning](runbooks/bulk-catchup-resource-tuning.md): tuning CPU, memory, and sort budgets during construction.
@@ -29,7 +30,7 @@ Start with [Integration surfaces](reference/integration-surfaces.md) for protoco
 
 - [Public endpoints](reference/public-endpoints.md): the Zcash Foundation's public hosts, their transports, and how clients should use them.
 - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md): `CompactTxStreamer` serving modes, claim boundaries, and method behavior.
-- [Wallet data plane](architecture/wallet-data-plane.md): native `WalletQuery` methods, epoch pinning, and range limits.
+- [Wallet data plane](architecture/wallet-data-plane.md): native `ChainIndex` and `WalletIndex` methods, epoch pinning, and range limits.
 - [Chain events](architecture/chain-events.md): the resumable, reorg-aware event stream.
 - [Explorer plane](architecture/explorer-plane.md): `ExplorerQuery` setup, freshness, privacy refusals, and how Zinder derives paid and conventional fees.
 - [Cipherscan adapter](architecture/cipherscan-adapter.md): REST and WebSocket compatibility for an unchanged Cipherscan UI.

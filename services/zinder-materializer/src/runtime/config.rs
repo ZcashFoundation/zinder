@@ -10,9 +10,9 @@ use zinder_core::Network;
 use zinder_runtime::{
     ConfigError, ConfigLoader, IngestControlSection, MaterializerSection, NetworkSection,
     ObservabilityConfig, OpsSection, OpsServerError, RedactedUrl, ResolvedIngestControlReader,
-    ResolvedRetention, RetentionSection, RuntimeService, SecretInput, SecuritySection,
-    StorageRoleSection, StorageSection, ZinderConfig, derive_canonical_path,
-    derive_canonical_secondary_path, guard_optional_serving_bind, resolve_allow_public_bind,
+    ResolvedRetention, RetentionSection, SecretInput, SecuritySection, StorageRoleSection,
+    StorageSection, ZinderConfig, derive_canonical_path, derive_canonical_secondary_path,
+    guard_optional_serving_bind, resolve_allow_public_bind,
     resolve_canonical_reader_rocksdb_budget, resolve_ingest_control_reader,
     resolve_materialized_view_writer_rocksdb_budget, resolve_ops_listen_addr, resolve_retention,
     section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
@@ -129,7 +129,7 @@ fn load_materializer_config_from_loader(
     overrides: MaterializerConfigOverrides,
 ) -> Result<MaterializerConfig, MaterializerRunError> {
     let raw: ZinderConfig = loader
-        .with_ops_section(RuntimeService::Materializer)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.storage_path)?

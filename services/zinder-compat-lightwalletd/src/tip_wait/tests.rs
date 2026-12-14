@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status};
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    CompactBlockArtifact, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+    CompactBlock, Network, NetworkUpgradeActivations, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd;
 
@@ -140,7 +140,7 @@ impl CompactBlockReads for FakeReads {
         &self,
         _view: &CountedView,
         _block: RequestedBlock,
-    ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send {
+    ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
         std::future::ready(Err(Status::unimplemented("the test serves no block")))
     }
 
@@ -151,7 +151,7 @@ impl CompactBlockReads for FakeReads {
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
     {
         std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
             Status::unimplemented("the test serves no block range"),
@@ -192,7 +192,7 @@ impl CompactBlockReads for SilentReads {
         &self,
         view: &CountedView,
         block: RequestedBlock,
-    ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send {
+    ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
         self.0.read_compact_block(view, block)
     }
 
@@ -203,7 +203,7 @@ impl CompactBlockReads for SilentReads {
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
     {
         self.0.read_compact_block_chunk(read, convert)
     }

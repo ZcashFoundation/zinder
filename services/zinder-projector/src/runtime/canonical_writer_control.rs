@@ -14,7 +14,7 @@ use zinder_proto::v1::ingest::{
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenConnectError, CanonicalWriterStatusClient,
-    bearer_metadata, connect_zinder_grpc_at_startup,
+    ChainEventWake, bearer_metadata, connect_zinder_grpc_at_startup,
 };
 
 /// Computes a restart-stable canonical retention lease identity unique to this wallet store.
@@ -154,6 +154,7 @@ impl CanonicalRetentionLease {
 
 #[derive(Clone)]
 pub(crate) struct CanonicalWriterControlClient {
+    channel: AuthenticatedChannel,
     client: CanonicalControlClient<AuthenticatedChannel>,
     writer_status: CanonicalWriterStatusClient,
     checkpoint_bearer_token: Option<BearerToken>,
@@ -193,9 +194,36 @@ impl CanonicalWriterControlClient {
     ) -> Self {
         Self {
             writer_status: CanonicalWriterStatusClient::from_channel(channel.clone()),
-            client: CanonicalControlClient::new(channel),
+            client: CanonicalControlClient::new(channel.clone()),
+            channel,
             checkpoint_bearer_token: checkpoint_bearer_token.cloned(),
         }
+    }
+
+    /// Subscribes to the writer's `VisibleChainEvents` stream on this
+    /// connection until `cancel` fires, and returns a wake that resolves once
+    /// per newer event the stream delivers.
+    ///
+    /// The subscription starts at the writer's live tail and reconnects after
+    /// [`COMMIT_WAKE_RECONNECT_BACKOFF`] when it fails or ends. While it is
+    /// down the wake stays quiet, and the follow poll alone paces the loop.
+    pub(crate) fn spawn_commit_wake(&self, cancel: &CancellationToken) -> ChainEventWake {
+        let (event_sequences, receiver) = tokio::sync::watch::channel(0_u64);
+        // Built before the task starts, so it misses no event the task receives.
+        let wake = ChainEventWake::from_event_sequences(receiver);
+        let channel = self.channel.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            while cancel
+                .run_until_cancelled(async {
+                    follow_writer_commits(channel.clone(), &event_sequences).await;
+                    tokio::time::sleep(COMMIT_WAKE_RECONNECT_BACKOFF).await;
+                })
+                .await
+                .is_some()
+            {}
+        });
+        wake
     }
 
     /// Reads the writer fence used to authenticate the canonical secondary.
@@ -421,6 +449,49 @@ pub enum CanonicalWriterControlError {
     InvalidRequest(String),
 }
 
+/// Wait before the projector subscribes to the writer's chain events again.
+pub(crate) const COMMIT_WAKE_RECONNECT_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(500);
+
+/// Forwards the event sequence of every chain event the writer sends on one
+/// subscription into `event_sequences`, until the subscription fails or ends.
+async fn follow_writer_commits(
+    channel: AuthenticatedChannel,
+    event_sequences: &tokio::sync::watch::Sender<u64>,
+) {
+    let mut client =
+        zinder_proto::v1::ingest::ingest_control_client::IngestControlClient::new(channel);
+    let response = match client
+        .visible_chain_events(tonic::Request::new(
+            zinder_store::event_stream_start_message(
+                &zinder_store::EventStreamStartPosition::LiveTail,
+            ),
+        ))
+        .await
+    {
+        Ok(response) => response,
+        Err(status) => {
+            tracing::debug!(
+                target: "zinder::projector",
+                event = "commit_wake_subscribe_failed",
+                code = ?status.code(),
+                "the writer's chain-event subscription failed; the follow poll paces the projector until it reconnects"
+            );
+            return;
+        }
+    };
+    let mut events = response.into_inner();
+    while let Ok(Some(envelope)) = events.message().await {
+        event_sequences.send_if_modified(|latest| {
+            let newer = envelope.event_sequence > *latest;
+            if newer {
+                *latest = envelope.event_sequence;
+            }
+            newer
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -430,6 +501,54 @@ mod tests {
     };
     use tempfile::TempDir;
     use zinder_core::UnixTimestampMillis;
+
+    /// Each chain event the writer sends on its `VisibleChainEvents` stream
+    /// announces the projector's commit wake.
+    #[tokio::test]
+    async fn a_writer_chain_event_announces_the_commit_wake()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            zinder_testkit::IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
+        fixture.set_chain_events(&[zinder_proto::v1::chain::ChainEventEnvelope {
+            event_sequence: 7,
+            ..Default::default()
+        }]);
+        let client =
+            super::CanonicalWriterControlClient::connect(fixture.endpoint(), None, None).await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut wake = client.spawn_commit_wake(&cancel);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), wake.announced())
+            .await
+            .map_err(|_| "a writer chain event did not announce the commit wake")?;
+
+        cancel.cancel();
+        fixture.shutdown().await?;
+        Ok(())
+    }
+
+    /// Without chain events from the writer, the commit wake stays quiet, so
+    /// the follow poll alone paces the projector.
+    #[tokio::test]
+    async fn a_writer_without_chain_events_never_announces_the_commit_wake()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture =
+            zinder_testkit::IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
+        let client =
+            super::CanonicalWriterControlClient::connect(fixture.endpoint(), None, None).await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut wake = client.spawn_commit_wake(&cancel);
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1_200), wake.announced())
+                .await
+                .is_err()
+        );
+
+        cancel.cancel();
+        fixture.shutdown().await?;
+        Ok(())
+    }
 
     #[test]
     fn parked_following_lease_id_is_stable_across_path_spellings_and_isolated_per_wallet()

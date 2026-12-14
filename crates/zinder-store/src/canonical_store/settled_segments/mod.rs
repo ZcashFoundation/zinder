@@ -2,6 +2,7 @@
 //! canonical store settled segments (`ZSHRNG02`, `ZSTSUP01`, and `ZSBLKB01`).
 
 pub(crate) mod cache;
+pub(crate) mod deferred_payload_scan;
 pub(crate) mod file_container;
 pub(crate) mod layout;
 pub(super) mod page_cache;
@@ -27,6 +28,15 @@ use crate::{
     settled_shielded_segment::SettledShieldedSegmentError,
     settled_supplement_segment::SettledSupplementSegmentError,
 };
+
+/// Sealed files are immutable on fs-verity. Replacing the directory entry
+/// also preserves the original bytes in hard-linked snapshots.
+#[cfg(test)]
+pub(super) fn replace_segment_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, bytes)?;
+    fs::rename(replacement, path)
+}
 
 /// Errors returned by canonical settled segment lifecycle operations.
 #[derive(Debug, Error)]
@@ -276,6 +286,25 @@ impl VerifiedDir {
     #[must_use]
     pub(super) fn display_path(&self) -> &Path {
         &self.display_path
+    }
+
+    /// True only when both handles prove the same directory identity at
+    /// the same path. Non-Unix handles cannot establish that identity.
+    pub(super) fn still_opens(&self, current: &Self) -> bool {
+        if self.display_path != current.display_path {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            matches!(
+                (rustix::fs::fstat(&self.fd), rustix::fs::fstat(&current.fd)),
+                (Ok(opened), Ok(now)) if opened.st_dev == now.st_dev && opened.st_ino == now.st_ino
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub(super) fn try_clone(&self) -> Result<Self, SettledSegmentsError> {
@@ -570,9 +599,10 @@ impl VerifiedDir {
         &self,
         name: &str,
         max_bytes: usize,
-    ) -> Result<Vec<u8>, SettledSegmentsError> {
+    ) -> Result<(Vec<u8>, fs::Metadata), SettledSegmentsError> {
         let mut file = self.open_regular_file_nofollow(name)?;
-        let file_len = file.metadata()?.len();
+        let metadata = file.metadata()?;
+        let file_len = metadata.len();
         let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if file_len > max_u64 {
             return Err(SettledSegmentsError::InvalidFormat(format!(
@@ -592,7 +622,7 @@ impl VerifiedDir {
                 self.display_path.join(name).display()
             )));
         }
-        Ok(buf)
+        Ok((buf, metadata))
     }
 
     pub(super) fn create_named_exclusive_rw(

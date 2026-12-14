@@ -78,6 +78,7 @@ mod role_process;
 mod rpc_metrics;
 mod runtime_supervision;
 mod sections;
+mod service_identity;
 mod startup_phase;
 mod transport;
 mod upgrade_hold_stream;
@@ -194,22 +195,25 @@ pub use sections::{
     ProjectorFollowSection, ProjectorSection, QuerySection, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedIngestControlWriter, ResolvedPostgresPoolSettings,
     ResolvedProjectorControl, ResolvedRetention, ResolvedSecondaryStorage,
-    ResolvedSegmentStoreSettings, RetentionSection, RocksDbResourceBudgetSection, RuntimeService,
+    ResolvedSegmentStoreSettings, RetentionSection, RocksDbResourceBudgetSection,
     S3AddressingStyleSetting, SecuritySection, SegmentStoreSection, StorageEngine,
     StorageRoleSection, StorageSection, TreeStateSelectionName, WalletSection,
     defaults as section_defaults, derive_canonical_path, derive_canonical_secondary_path,
     derive_checkpoints_path, derive_explorer_secondary_path, derive_wallet_path,
     derive_wallet_secondary_path, resolve_allow_public_bind,
     resolve_canonical_reader_rocksdb_budget, resolve_canonical_secondary_storage,
-    resolve_canonical_writer_rocksdb_budget, resolve_ingest_control_reader,
-    resolve_ingest_control_writer, resolve_ingest_control_writer_with_data_dir,
-    resolve_manual_raw_blob_retention, resolve_materialized_view_reader_rocksdb_budget,
+    resolve_canonical_writer_rocksdb_budget, resolve_engine_ingest_control_reader,
+    resolve_ingest_control_reader, resolve_ingest_control_writer,
+    resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
+    resolve_materialized_view_reader_rocksdb_budget,
     resolve_materialized_view_writer_rocksdb_budget, resolve_ops_listen_addr,
-    resolve_postgres_reader_storage, resolve_postgres_writer_storage, resolve_projector_control,
+    resolve_postgres_reader_storage, resolve_postgres_reader_timing,
+    resolve_postgres_writer_storage, resolve_projector_control,
     resolve_projector_control_with_data_dir, resolve_retention, resolve_secondary_storage,
     resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
     resolve_wallet_projection_writer_rocksdb_budget, validate_optional_data_dir,
 };
+pub use service_identity::{INGEST_SERVICE_NAME, ServiceIdentity};
 pub use startup_phase::{StartupPhase, StartupPhaseGuard};
 pub use transport::{
     DEFAULT_ZINDER_GRPC_CONNECT_TIMEOUT, InvalidZinderGrpcEndpoint, LazyZinderGrpcChannel,

@@ -1,10 +1,12 @@
 mod address_lookup;
 mod broadcast_failover;
 mod compact_block_range;
+mod cross_service_pin;
 mod full_block_range;
 mod health;
 mod native_grpc;
 mod node_backed_capabilities;
+mod query_config;
 mod query_request_metrics;
 mod read_conformance;
 mod reflection;

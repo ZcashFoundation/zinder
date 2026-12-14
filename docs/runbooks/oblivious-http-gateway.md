@@ -2,9 +2,9 @@
 
 ZODL wallets sync through an Oblivious HTTP (OHTTP) gateway by default. An
 independent relay sees each wallet's network address but only sealed bytes.
-The gateway, such as `zodl-ohttp`, opens each request and forwards it as
-lightwalletd gRPC to one backend. This page makes Zinder's
-lightwalletd-compatible listener that backend. Zinder runs no OHTTP itself.
+The gateway, such as `zodl-ohttp`, opens each request. When it needs an
+upstream answer, it calls a backend over lightwalletd gRPC. This page makes
+Zinder's lightwalletd-compatible listener that backend. Zinder runs no OHTTP itself.
 [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the
 boundary, and [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
 lists how the listener meets it and whether it is qualified behind a running
@@ -83,19 +83,25 @@ pooled connection carries.
 
 ## Stay inside the gateway's deadlines
 
-[ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) sets the
-backend's target: answer or refuse a unary call within 10 seconds, send each
-stream message within 20 seconds of the last, and end a stream within 80
-seconds. `zodl-ohttp` enforces those bounds by default, through
-`lwd_unary_timeout_secs`, `lwd_stream_idle_secs`, and `lwd_timeout_secs`.
-Some methods have timers of their own there. `SendTransaction` keeps the
-80-second total, `GetMempoolStream` follows the gateway's long-poll settings,
-and transparent-address methods get 80 seconds for their first answer. Zinder
-honors the `grpc-timeout` the gateway forwards from the wallet.
+[ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) targets a
+unary answer or refusal within 10 seconds, at most 20 seconds to the first
+stream message and between messages, and completion within 80 seconds.
+Measure through the final status. The gateway applies its timers to the
+upstream call. A wallet also waits for the relay and for sealing.
 
-- The listener gives each unary method up to 9 seconds to start its
+| Upstream call | Default `zodl-ohttp` deadline |
+| --- | --- |
+| Ordinary unary | 10 seconds for the whole call (`lwd_unary_timeout_secs`) |
+| Block ranges and other ordinary streams | 20 seconds for the response headers and each next frame (`lwd_stream_idle_secs`), 80 seconds total (`lwd_timeout_secs`) |
+| `SendTransaction` | `lwd_send_timeout_secs` inherits the 80-second total. Check transaction status before resubmitting after a timeout. |
+| Transparent-address methods | 80 seconds total, including the first complete answer. The 20-second gap applies to subsequent frames of a server stream. |
+| `GetMempoolStream` | A long poll may end successfully after 25 seconds of initial silence or 3 seconds of silence after data, as well as on a new block. |
+
+- The listener gives each unary method, including sends and address reads,
+  up to 9 seconds to start its
   response, as [RPC wait budgets](../reference/lightwalletd-compatibility.md#rpc-wait-budgets)
-  describes. A call that runs out of that time, such as a stalled
+  describes. A forwarded `grpc-timeout` can shorten that wait.
+  A call that runs out of that time, such as a stalled
   `GetTransaction` mempool lookup, returns `UNAVAILABLE` with retry pushback
   before the gateway's 10-second deadline.
 - The profile pins `ZINDER_COMPAT__FORWARDED_READ_WAIT_MS` at its 8,000 ms
@@ -104,15 +110,16 @@ honors the `grpc-timeout` the gateway forwards from the wallet.
 - A block-range request sends its response headers within the 3-second tip
   wait plus the 10-second stream-slot wait, inside the 20-second bound.
   Slipstream and the ZODL Swift SDK request at most 2,000 blocks per range
-  over OHTTP.
+  over OHTTP. Count sealed bytes on the relay path. Keep each response
+  below 256 MiB even when the client accepts a larger response.
 
 ## Classify read-only methods at the gateway
 
-The gateway holds any method missing from the `read_routes` of its
-`[hosts.lwd]` table as a write until its replay store has replicated the
-request. Every `CompactTxStreamer` method Zinder serves is free of side
-effects except `SendTransaction`, so list every other method. A list replaces
-the gateway's default, so put the whole list in the common file:
+The gateway counts any method missing from the `read_routes` of its
+`[hosts.lwd]` table as a write. Every `CompactTxStreamer` method Zinder serves
+is free of side effects except `SendTransaction`, so list every other method.
+The gateway replaces its default list with the one in the common file.
+Include all the reads there.
 
 ```toml
 [hosts.lwd]
@@ -142,6 +149,18 @@ read_routes = [
 
 `Ping` is refused with `FAILED_PRECONDITION` unless `compat.ping_very_insecure`
 is set.
+
+`read_routes` classifies requests. The gateway defaults to zero required
+replica acknowledgements for writes. To require one, configure a replica
+of the gateway's security Redis and set `replay_write_wait_replicas = 1`
+in the host file's `[settings]` table. The `replay_write_wait_ms` timeout
+defaults to 100 ms.
+
+With this setting and no replay peers, the gateway waits for the replica
+to acknowledge the request digest before it forwards a write. If the wait
+expires, the gateway returns `UNAVAILABLE` (grpc-status 14) without sending
+the write to Zinder. Reads skip the wait. The gateway owns this check under
+[ADR-0025 decision 6](../adrs/0025-oblivious-http-gateway-boundary.md#decision).
 
 ## Leave response compression off
 
@@ -181,6 +200,39 @@ refusal, the receive limit's included. Run
 `ZINDER_TEST_BENCH_REPORT_PATH=<file> cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd -E 'test(/ohttp_gateway_capacity/)'`
 to record the numbers on your own hardware.
 
+Compare refusals for the same workload and limit. With the earlier receive
+limit, the pooled mix saw up to 65 refusals in 832 calls (7.8%). A burst
+of 128 small duplicate sends over separate connections saw none. Neither
+test used an external gateway. In the
+[development range tests](../reference/lightwalletd-compatibility.md#refusals-under-concurrency)
+each client requested one dense range. The gateway refused some disjoint
+reads before they reached a reader.
+
+## Tune gateway admission for dense ranges
+
+If `ohttp_lwd_shed_total{class="heavy"}` rises during concurrent restores
+and readers have capacity to spare, try the following limits on one
+`zodl-ohttp` 2.0.0 gateway first. Save the previous values. Set each key
+once in the host file's existing `[settings]` table, keeping the endpoints
+and replay policy intact.
+
+```toml
+max_inflight_lwd = 160
+max_inflight_lwd_heavy = 128
+```
+
+Heavy calls can occupy at most 128 of the 160 slots. Other calls can use
+the remaining 32. Keep the two-second permit wait. Run the gateway with
+its usual `--config` and `--host-config` files, first with `--check-config`,
+then with `--print-effective-config`. Confirm both limits before restarting.
+
+In the [two-reader comparison](../reference/lightwalletd-compatibility.md#refusals-under-concurrency),
+these limits eliminated the observed gateway refusals but increased tail
+latency. Repeat the workload alongside ordinary wallet calls. Check each
+reader's stream waits and refusals, especially if traffic is uneven or a
+reader goes offline. If calls miss their deadlines or refusals shift to
+the readers, restore the previous settings and restart the gateway.
+
 ## Check the listener
 
 - `zinder_grpc_block_range_admission_refusals_total{reason="client_quota"}`
@@ -191,4 +243,63 @@ to record the numbers on your own hardware.
   limits refusing calls. Lower the gateway's in-flight limits or raise the
   Zinder stream limit, as the table above describes.
 
-[Metrics](../reference/metrics.md) describes each metric.
+For a gateway refusal, check `ohttp_lwd_shed_total` by class. The gateway
+takes a heavy permit before a general permit for any upstream range over
+`lwd_heavy_block_range` (100 blocks by default). Each class allows four
+waiters per permit by default. When the queue fills or the wait reaches
+`lwd_permit_wait_ms` (2,000 ms by default), the gateway can return
+`UNAVAILABLE` without reaching Zinder.
+
+Read the inner gRPC status. The gateway can record a block range as an HTTP
+success before it starts streaming. It increments `ohttp_upstream_calls_total`
+after cache lookup and request coalescing, before admission. This includes
+refused attempts. Hedges, retries, and background tip checks can change the
+number of calls readers see. Compare deltas over the same interval at both
+layers.
+
+[Metrics](../reference/metrics.md) describes the Zinder counters.
+
+## Qualify a route
+
+The [compatibility reference](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
+records the measured configurations and remaining limits. Repeat these checks
+on the target deployment before claiming support for a wallet and route.
+
+1. Run the [isolated Regtest check](../../scripts/wallet-clients/ohttp/README.md#run-the-isolated-route).
+   Add `--load` to compare 32 and 128 calls with and without connection
+   pooling. The relay simulator and gateway share one host.
+2. Get operator approval for the live tests. Record the network, versions of
+   all components, storage and reader topology, and effective settings.
+   Verify the trusted ranges against the gateway addresses. Check that
+   `zinder config print` redacts the ranges and shows disabled proxy address
+   trust. Record the gateway's read routes, connection pooling, permits,
+   wait limits, hedge delay, and replay replica policy.
+3. Start with an empty response and block cache. Preserve replay protection.
+   The gateway treats blocks 100 deep as final. Zinder can replace up to
+   1,000 blocks. A fresh cache leaves deep reorganizations through a warm
+   cache and reuse across backends untested.
+4. On Testnet, restore and sync a funded test account in a released wallet
+   configured to require private mode. Record its version and fallback
+   policy. Verify that an independently operated relay reaches this gateway.
+   Send once, observe the pending transaction, and check that mining closes
+   the stream. Block access to every configured relay during a retry
+   window. Monitor attempted connections and traffic on existing connections
+   at the test network boundary. Keep the wallet's routing policy unchanged
+   and block direct requests before they reach a public server. Confirm
+   that the wallet reports failure without attempting a direct gRPC
+   connection or reusing one. Restore the route and check transaction status
+   before considering a resubmission.
+5. On the target Mainnet deployment, use a release build. Request a dense
+   10,000-block range in one call. Time dispatch to the first message, gaps
+   between messages, and the last message to authenticated completion.
+   Require each interval below 20 seconds, total time below 80 seconds,
+   status OK, 10,000 blocks, and fewer than 268,435,456 sealed bytes. If the
+   client stops at its byte limit, record a failure. Report shorter requests
+   separately.
+6. Verify that only the relay posts to the gateway and only the gateway
+   opens h2c connections to Zinder. Check both hops for forwarded client
+   identity. Check successful and refused calls against default listener
+   logs and metric labels. Inspect ingress access logs, trace exports,
+   and downstream sinks separately for addresses, request parameters, and
+   identifiers that link the hops. Record access and retention policies.
+   Keep only redacted observations.

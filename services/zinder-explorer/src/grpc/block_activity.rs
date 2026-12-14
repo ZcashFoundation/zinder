@@ -12,11 +12,11 @@ use zinder_core::{BlockHeight, wire::encode_height_key_ascending};
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     BlockActivityBucket, BlockActivityDistributionRequest, BlockActivityDistributionResponse,
     BlockSummary, BlockSummaryRecord,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_visible_tip;
@@ -37,18 +37,18 @@ const ACTIVITY_BUCKET_COUNT: usize = WEEKDAYS_PER_WEEK * HOURS_PER_DAY;
 /// Executes one `ExplorerQuery.BlockActivityDistribution` request.
 pub(crate) async fn query_block_activity_distribution(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<BlockActivityDistributionRequest>,
 ) -> Result<Response<BlockActivityDistributionResponse>, Status> {
     let request = request.into_inner();
     let requested_block_count = validate_requested_range(request.start_height, request.end_height)?;
-    let (chain_epoch, _) = resolve_visible_tip(wallet_client).await?;
+    let (chain_epoch, _) = resolve_visible_tip(chain_client).await?;
     let fenced = view_freshness_through(
         materialized_view_store,
         EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
         chain_epoch,
-        wallet_client,
+        chain_client,
         request.end_height,
     )
     .await?;

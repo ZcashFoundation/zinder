@@ -17,10 +17,10 @@ pub struct ExplorerServerInfo {
     /// canonical tip, catching up, or paused. Lets an operator distinguish a
     /// transient catch-up from a stalled materialized-view plane without scraping metrics.
     /// Absent until the ingest plane writes its first status record. See
-    /// `zinder.v1.wallet.MaterializedViewStatus`.
+    /// `zinder.v1.chain.MaterializedViewStatus`.
     #[prost(message, optional, tag = "3")]
     pub materialized_view_status: ::core::option::Option<
-        super::wallet::MaterializedViewStatus,
+        super::chain::MaterializedViewStatus,
     >,
     /// Consumer identities of the admitted Explorer view store. Empty when no
     /// view store is admitted. Order is not significant; compare as a set.
@@ -86,7 +86,7 @@ pub struct UnavailableField {
 pub struct ExplorerFreshness {
     /// Cross-plane chain-state envelope the response was produced from.
     #[prost(message, optional, tag = "1")]
-    pub chain_view: ::core::option::Option<super::wallet::ChainView>,
+    pub chain_view: ::core::option::Option<super::chain::ChainView>,
     /// Milliseconds since the current mempool source generation was certified;
     /// zero for responses that do not touch mempool state.
     #[prost(uint64, tag = "2")]
@@ -242,7 +242,7 @@ pub struct TransparentInput {
     #[prost(uint32, tag = "1")]
     pub input_index: u32,
     #[prost(message, optional, tag = "2")]
-    pub spent_outpoint: ::core::option::Option<super::wallet::OutPoint>,
+    pub spent_outpoint: ::core::option::Option<super::chain::OutPoint>,
     #[prost(uint64, optional, tag = "3")]
     pub value_zat: ::core::option::Option<u64>,
     #[prost(bytes = "vec", optional, tag = "4")]
@@ -263,9 +263,9 @@ pub struct TransparentOutput {
     #[prost(uint32, tag = "1")]
     pub output_index: u32,
     #[prost(message, optional, tag = "2")]
-    pub output: ::core::option::Option<super::wallet::TransparentOutput>,
+    pub output: ::core::option::Option<super::chain::TransparentOutput>,
     #[prost(message, optional, tag = "3")]
-    pub spent_by: ::core::option::Option<super::wallet::TransparentSpend>,
+    pub spent_by: ::core::option::Option<super::chain::TransparentSpend>,
 }
 /// One post-quantum input of a version 7 transaction.
 ///
@@ -280,7 +280,7 @@ pub struct PostQuantumInput {
     #[prost(uint32, tag = "1")]
     pub input_index: u32,
     #[prost(message, optional, tag = "2")]
-    pub spent_outpoint: ::core::option::Option<super::wallet::OutPoint>,
+    pub spent_outpoint: ::core::option::Option<super::chain::OutPoint>,
     #[prost(uint64, optional, tag = "3")]
     pub value_zat: ::core::option::Option<u64>,
 }
@@ -299,9 +299,9 @@ pub struct PostQuantumOutput {
     #[prost(uint64, tag = "2")]
     pub value_zat: u64,
     #[prost(message, optional, tag = "3")]
-    pub lock: ::core::option::Option<super::wallet::PostQuantumLock>,
+    pub lock: ::core::option::Option<super::chain::PostQuantumLock>,
     #[prost(message, optional, tag = "4")]
-    pub spent_by: ::core::option::Option<super::wallet::TransparentSpend>,
+    pub spent_by: ::core::option::Option<super::chain::TransparentSpend>,
 }
 /// `ExplorerQuery.TransactionDetail` request.
 ///
@@ -325,8 +325,8 @@ pub struct TransactionDetailRequest {
 /// transaction bytes so consumers can keep parsed and raw forms together
 /// (per the PRD's user story 16).
 ///
-/// `location` is the same `zinder.v1.wallet.TransactionLocation` oneof
-/// `WalletQuery.Transaction` returns, so a consumer writes one match shape
+/// `location` is the same `zinder.v1.chain.TransactionLocation` oneof
+/// `ChainIndex.Transaction` returns, so a consumer writes one match shape
 /// for both surfaces.
 ///
 /// `transparent_inputs` is populated for mined transactions from retained raw
@@ -382,7 +382,7 @@ pub struct TransactionDetailResponse {
     #[prost(message, optional, tag = "2")]
     pub facts: ::core::option::Option<TransactionPublicFacts>,
     #[prost(message, optional, tag = "3")]
-    pub location: ::core::option::Option<super::wallet::TransactionLocation>,
+    pub location: ::core::option::Option<super::chain::TransactionLocation>,
     #[prost(uint64, optional, tag = "5")]
     pub paid_fee_zat: ::core::option::Option<u64>,
     #[prost(enumeration = "PrevoutResolutionStatus", tag = "6")]
@@ -556,7 +556,7 @@ pub struct BlockProductionPoint {
     pub summary: ::core::option::Option<BlockSummary>,
     /// Compact difficulty target (`nBits`) from the canonical block header.
     /// This is the same unsigned integer exposed as
-    /// `zinder.v1.wallet.BlockHeader.bits`.
+    /// `zinder.v1.chain.BlockHeader.bits`.
     #[prost(uint32, tag = "2")]
     pub bits: u32,
     /// Canonical coinbase facts when the transaction fact artifact is retained.
@@ -575,7 +575,7 @@ pub struct CoinbaseTransactionSummary {
     pub transaction_id: ::prost::alloc::string::String,
     /// Intrinsic transparent coinbase outputs in ascending output-index order.
     #[prost(message, repeated, tag = "2")]
-    pub transparent_outputs: ::prost::alloc::vec::Vec<super::wallet::TransparentOutput>,
+    pub transparent_outputs: ::prost::alloc::vec::Vec<super::chain::TransparentOutput>,
     /// True when the coinbase also creates Sapling, Orchard, Ironwood, or Sprout
     /// shielded outputs. Absent when unsupported transaction sections prevent a
     /// complete classification. Shielded values and receivers remain encrypted.
@@ -709,7 +709,7 @@ pub struct BlockProductionTimeRangeReadFence {
     #[prost(uint64, tag = "2")]
     pub materialized_view_revision: u64,
     #[prost(message, optional, tag = "3")]
-    pub materialized_view_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub materialized_view_tip: ::core::option::Option<super::chain::BlockTip>,
 }
 /// `ExplorerQuery.BlockActivityDistribution` request.
 ///
@@ -775,7 +775,7 @@ pub struct BlockActivityDistributionResponse {
 ///
 /// Either `block_height` or `block_hash` resolves the target block. Hash
 /// lookups consult the upstream wallet plane's
-/// `WalletQuery.BlockIdBySelector` indirection so the materialized-view store keeps a
+/// `ChainIndex.BlockIdBySelector` indirection so the materialized-view store keeps a
 /// single height-keyed schema.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -845,12 +845,15 @@ pub struct BlockTransaction {
     /// zero-based position in this array; each entry carries its amount and raw
     /// scriptPubKey but no inferred address label.
     #[prost(message, repeated, tag = "4")]
-    pub transparent_outputs: ::prost::alloc::vec::Vec<super::wallet::TransparentOutput>,
+    pub transparent_outputs: ::prost::alloc::vec::Vec<super::chain::TransparentOutput>,
     /// Transparent inputs in ascending input-index order. Each entry identifies
-    /// the spent outpoint and independently carries its retained value and
-    /// scriptPubKey when the parent transaction fact is available. Missing parent
-    /// facts remain absent, never zero or an empty script. Address decoding stays
-    /// at the product edge.
+    /// the spent outpoint and carries the spent output's value and scriptPubKey
+    /// once ingest has recorded the outputs the block spends; until then only
+    /// an entry that spends an output created earlier in the same block carries
+    /// them. A response copies scriptPubKeys in block order while they
+    /// fit in 32,000,000 bytes, and from the first script that does not fit,
+    /// inputs carry only their values. Missing facts remain absent, never zero
+    /// or an empty script. Address decoding stays at the product edge.
     #[prost(message, repeated, tag = "6")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<TransparentInput>,
     /// Post-quantum outputs of a version 7 transaction, in output order, without
@@ -982,7 +985,7 @@ pub struct TransparentAddressMatch {
     pub is_p2pkh: bool,
     /// The post-quantum key a lookup string names; unset for a script address.
     #[prost(message, optional, tag = "4")]
-    pub post_quantum: ::core::option::Option<super::wallet::PostQuantumLock>,
+    pub post_quantum: ::core::option::Option<super::chain::PostQuantumLock>,
 }
 /// ZIP-320 TEX address candidate.
 ///
@@ -1345,7 +1348,7 @@ pub struct MempoolSnapshotRequest {
 /// `ExplorerQuery.MempoolSnapshot` response.
 ///
 /// `summary`, `entries`, and `next_cursor` are all derived from one
-/// `WalletQuery.MempoolSnapshot` response. This avoids combining global totals
+/// `ChainIndex.MempoolSnapshot` response. This avoids combining global totals
 /// with a page that may have been read after a transaction was mined or added.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1439,7 +1442,7 @@ pub struct MempoolActivityResponse {
 /// Returns confirmed transparent-address activity from the materialized view.
 /// ExplorerQuery has no per-address mempool read: `MempoolActivity` entries
 /// carry no outputs or scripts. Pending activity for an address comes from
-/// filtering `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+/// filtering `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
 /// `transparent_outputs` and `transparent_spends`.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1566,7 +1569,7 @@ pub struct TransparentAddressSummary {
     pub script_pub_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     /// Lock of a post-quantum address.
     #[prost(message, optional, tag = "8")]
-    pub post_quantum: ::core::option::Option<super::wallet::PostQuantumLock>,
+    pub post_quantum: ::core::option::Option<super::chain::PostQuantumLock>,
     #[prost(uint64, tag = "2")]
     pub balance_zat: u64,
     #[prost(uint64, optional, tag = "3")]
@@ -1602,7 +1605,7 @@ pub struct TransparentAddressActivityResponse {
 /// output and per resolved spend, so the series is strictly finer than
 /// `TransparentAddressActivity`, which folds the same events into one net row
 /// per transaction. Pending deltas for an address come from filtering
-/// `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+/// `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
 /// `transparent_outputs` and `transparent_spends`; ExplorerQuery has no
 /// per-address mempool read.
 #[allow(clippy::all)]
@@ -2223,7 +2226,7 @@ pub mod transparent_address_ranking_entry {
         ScriptPubKey(::prost::alloc::vec::Vec<u8>),
         /// Lock of a post-quantum address.
         #[prost(message, tag = "9")]
-        PostQuantum(super::super::wallet::PostQuantumLock),
+        PostQuantum(super::super::chain::PostQuantumLock),
     }
 }
 /// Recovery coverage for transparent-address ranking and lifetime facts.
@@ -2279,7 +2282,7 @@ pub struct TransparentAddressRankingResponse {
 pub struct ValuePoolSummaryRequest {}
 /// `ExplorerQuery.ValuePoolSummary` response.
 ///
-/// Mirrors `WalletQuery.ChainValuePoolsAtTipResponse` with the explorer's
+/// Mirrors `ChainIndex.ChainValuePoolsAtTipResponse` with the explorer's
 /// cross-cutting `ExplorerFreshness` envelope at field tag 1. Values are
 /// the cumulative chain totals reported by the upstream node, not
 /// per-block deltas.
@@ -2291,10 +2294,10 @@ pub struct ValuePoolSummaryResponse {
     /// Upstream value-pool entries, preserved in upstream order so unknown
     /// future pools can flow through without a wire-shape change.
     #[prost(message, repeated, tag = "2")]
-    pub pools: ::prost::alloc::vec::Vec<super::wallet::ChainValuePool>,
+    pub pools: ::prost::alloc::vec::Vec<super::chain::ChainValuePool>,
     /// Source tip returned by the same upstream observation as `pools`.
     #[prost(message, optional, tag = "4")]
-    pub source_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub source_tip: ::core::option::Option<super::chain::BlockTip>,
 }
 /// Typed filters applied to a value-pool flow history page.
 #[allow(clippy::all)]
@@ -2327,6 +2330,11 @@ pub struct ValuePoolFlowEvent {
     pub direction: i32,
     #[prost(enumeration = "ValuePoolFlowPool", tag = "6")]
     pub pool: i32,
+    /// Value that crossed the boundary, in zatoshis. For `SHIELD`, the value
+    /// entering the shielded pools. For `DESHIELD`, the net transparent credit:
+    /// the transaction's transparent and post-quantum output values minus the
+    /// values its inputs spend, which excludes the fee and any ZIP 233 NSM
+    /// removal.
     #[prost(uint64, tag = "7")]
     pub amount_zat: u64,
     /// Signed transaction-intrinsic balances for every shielded pool.
@@ -3118,16 +3126,16 @@ pub struct ChainReorgHistoryEvent {
     pub chain_epoch_created_at_millis: u64,
     /// Best visible block after the reorg.
     #[prost(message, optional, tag = "5")]
-    pub visible_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub visible_tip: ::core::option::Option<super::chain::BlockTip>,
     /// Highest settled block after the reorg.
     #[prost(message, optional, tag = "6")]
-    pub settled_tip: ::core::option::Option<super::wallet::BlockTip>,
+    pub settled_tip: ::core::option::Option<super::chain::BlockTip>,
     /// Previously visible range invalidated by this reorg.
     #[prost(message, optional, tag = "7")]
-    pub reverted: ::core::option::Option<super::wallet::ChainRangeReverted>,
+    pub reverted: ::core::option::Option<super::chain::ChainRangeReverted>,
     /// Replacement range committed by this reorg.
     #[prost(message, optional, tag = "8")]
-    pub committed: ::core::option::Option<super::wallet::ChainEpochCommitted>,
+    pub committed: ::core::option::Option<super::chain::ChainEpochCommitted>,
 }
 /// One transparent coinbase payout retained with a displaced block.
 ///
@@ -3156,7 +3164,7 @@ pub struct DisplacedBlockPostQuantumCoinbaseOutput {
     #[prost(uint64, tag = "2")]
     pub value_zat: u64,
     #[prost(message, optional, tag = "3")]
-    pub lock: ::core::option::Option<super::wallet::PostQuantumLock>,
+    pub lock: ::core::option::Option<super::chain::PostQuantumLock>,
 }
 /// Product-neutral facts captured when a previously canonical block is
 /// displaced by an accepted replacement branch.
@@ -3377,7 +3385,7 @@ pub struct OverviewSnapshotResponse {
     pub tip_block_time_unix_seconds: i64,
     /// Mempool snapshot (counts and freshness extremes) at the bundle's
     /// observation instant. Absent when the wallet query structurally lacks
-    /// `wallet.snapshot.mempool_v4`; `freshness.unavailable` then contains the
+    /// `chain.snapshot.mempool_v4`; `freshness.unavailable` then contains the
     /// field path `mempool`.
     #[prost(message, optional, tag = "3")]
     pub mempool: ::core::option::Option<OverviewMempool>,
@@ -3393,11 +3401,15 @@ pub struct OverviewSnapshotResponse {
     /// Chain-wide value pool totals at the snapshot's tip. Preserves
     /// upstream order so unknown future pools flow through without a wire
     /// shape change. When the wallet query structurally lacks
-    /// `wallet.read.chain_value_pools_at_tip_v1`, this list is empty and
+    /// `chain.read.chain_value_pools_at_tip_v1`, this list is empty and
     /// `freshness.unavailable` contains the field path `value_pools`, which
-    /// distinguishes unavailable data from an observed empty list.
+    /// distinguishes unavailable data from an observed empty list. The pools
+    /// come from the writer's node, which can be ahead of the wallet reader:
+    /// when the node reports them at a tip whose height or hash differs from
+    /// the snapshot's, this list is empty and `freshness.unavailable` lists
+    /// `value_pools` with `UNAVAILABLE_STALE`.
     #[prost(message, repeated, tag = "6")]
-    pub value_pools: ::prost::alloc::vec::Vec<super::wallet::ChainValuePool>,
+    pub value_pools: ::prost::alloc::vec::Vec<super::chain::ChainValuePool>,
     /// Top-K block summaries ending at the snapshot's tip, ordered by
     /// descending height. `recent_blocks\[0\]` is the tip; `recent_blocks\[K-1\]`
     /// is the oldest entry in the window.
@@ -3507,7 +3519,8 @@ pub enum UnavailableReason {
     UnavailableUpstreamNotSupported = 3,
     /// The derived index does not yet contain this entity.
     UnavailableNotIndexed = 4,
-    /// Derived index is too far behind canonical to answer this view.
+    /// Derived index is too far behind canonical to answer this view, or the
+    /// source reported the field at a different tip than the response's.
     UnavailableStale = 5,
     /// The transaction includes sections the parser cannot decode.
     UnavailableParserVersionUnsupported = 6,
@@ -3905,7 +3918,7 @@ pub enum ValuePoolFlowDirection {
     Unspecified = 0,
     /// Transparent value enters one or more shielded pools.
     Shield = 1,
-    /// Shielded value exits to the transparent pool.
+    /// Shielded value reaches the transparent pool.
     Deshield = 2,
 }
 impl ValuePoolFlowDirection {
@@ -4660,7 +4673,7 @@ pub mod explorer_query_client {
         /// Returns the confirmed transparent-address activity feed materialized
         /// by `TransparentAddressActivityConsumer`, newest first. ExplorerQuery has
         /// no per-address mempool read; pending activity comes from filtering
-        /// `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+        /// `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
         /// `transparent_outputs` and `transparent_spends`. Capability:
         /// `explorer.transparent_address.activity_v3`.
         pub async fn transparent_address_activity(
@@ -4823,7 +4836,7 @@ pub mod explorer_query_client {
             self.inner.unary(req, path, codec).await
         }
         /// Returns chain-wide value pool totals at the upstream node's tip.
-        /// Composed from `WalletQuery.ChainValuePoolsAtTip`. Capability:
+        /// Composed from `ChainIndex.ChainValuePoolsAtTip`. Capability:
         /// `explorer.value_pool.summary_v1`.
         pub async fn value_pool_summary(
             &mut self,
@@ -5275,7 +5288,7 @@ pub mod explorer_query_client {
         }
         /// Returns one coherent point-in-time bundle of every field a consumer
         /// needs to render an overview dashboard. The handler anchors the bundle
-        /// on a single `WalletQuery.VisibleTipBlock` tip and reads every other field
+        /// on a single `ChainIndex.VisibleTipBlock` tip and reads every other field
         /// from the materialized-view store in one pass, so all fields share one
         /// `ExplorerFreshness` and one snapshot identity. This avoids a per-card
         /// fan-out (`MempoolSummary` + `FeeSummary` + `ValuePoolSummary` +
@@ -5572,7 +5585,7 @@ pub mod explorer_query_server {
         /// Returns the confirmed transparent-address activity feed materialized
         /// by `TransparentAddressActivityConsumer`, newest first. ExplorerQuery has
         /// no per-address mempool read; pending activity comes from filtering
-        /// `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+        /// `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
         /// `transparent_outputs` and `transparent_spends`. Capability:
         /// `explorer.transparent_address.activity_v3`.
         async fn transparent_address_activity(
@@ -5628,7 +5641,7 @@ pub mod explorer_query_server {
             tonic::Status,
         >;
         /// Returns chain-wide value pool totals at the upstream node's tip.
-        /// Composed from `WalletQuery.ChainValuePoolsAtTip`. Capability:
+        /// Composed from `ChainIndex.ChainValuePoolsAtTip`. Capability:
         /// `explorer.value_pool.summary_v1`.
         async fn value_pool_summary(
             &self,
@@ -5774,7 +5787,7 @@ pub mod explorer_query_server {
         >;
         /// Returns one coherent point-in-time bundle of every field a consumer
         /// needs to render an overview dashboard. The handler anchors the bundle
-        /// on a single `WalletQuery.VisibleTipBlock` tip and reads every other field
+        /// on a single `ChainIndex.VisibleTipBlock` tip and reads every other field
         /// from the materialized-view store in one pass, so all fields share one
         /// `ExplorerFreshness` and one snapshot identity. This avoids a per-card
         /// fan-out (`MempoolSummary` + `FeeSummary` + `ValuePoolSummary` +

@@ -1,7 +1,0 @@
-kind: changed
-body: Release notes distinguish canonical store migrations from projection and canonical rebuilds. For new fragments, use `store-migration`, `projection-rebuild`, or `canonical-rebuild` for these changes.
-time: 2026-12-12T05:24:06.340508922Z
-custom:
-    Bump: patch
-    PR: "1113"
-    Upgrade: compatible

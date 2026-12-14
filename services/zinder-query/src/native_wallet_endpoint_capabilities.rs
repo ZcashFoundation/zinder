@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use zinder_proto::capabilities::{self, CapabilitySurface, capabilities_for_surface};
+use zinder_proto::capabilities::{self, CAPABILITIES, CapabilitySpec, CapabilitySurface};
 use zinder_source::{NodeCapabilities, NodeCapability};
 use zinder_store::RawBlobRetention;
 
@@ -19,13 +19,16 @@ use crate::AdmittedIngestControl;
 /// admitted storage or upstream evidence.
 ///
 /// Every claim is fixed at composition except
-/// `wallet.read.transaction_bytes_v2` for a store without transaction bodies,
+/// `chain.read.transaction_bytes_v2` for a store without transaction bodies,
 /// which follows the current evidence that the node supplying those bodies
 /// is a verified archive.
 #[derive(Clone, Debug)]
 pub struct NativeWalletEndpointCapabilities {
     ordered: Arc<[&'static str]>,
     forwarded_transaction_bytes: Option<Arc<AtomicBool>>,
+    /// Whether a node endpoint, once installed, answers
+    /// `chain.read.chain_value_pools_at_tip_v1` because the writer does not.
+    node_reads_chain_value_pools: bool,
 }
 
 impl PartialEq for NativeWalletEndpointCapabilities {
@@ -62,7 +65,7 @@ impl NativeWalletEndpointCapabilities {
     #[must_use]
     pub fn contains(&self, capability: &str) -> bool {
         self.ordered.contains(&capability)
-            || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V2
+            || (capability == capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
                 && self.forwards_archive_transaction_bytes())
     }
 
@@ -92,7 +95,7 @@ impl NativeWalletEndpointCapabilities {
         if !self.forwards_archive_transaction_bytes() {
             return self.ordered.to_vec();
         }
-        capabilities_for_surface(CapabilitySurface::Wallet)
+        native_index_capabilities()
             .map(|spec| spec.string)
             .filter(|capability| self.contains(capability))
             .collect()
@@ -106,7 +109,56 @@ impl NativeWalletEndpointCapabilities {
         })
     }
 
-    /// Adds transaction broadcast for a query with a configured node endpoint.
+    /// Derives the storage capabilities of a query over
+    /// [canonical-only](crate::WalletServingReadPair::canonical_only) pairs,
+    /// which serves `ChainIndex` and no `WalletIndex` method.
+    ///
+    /// Transaction lookup and mempool reads need a live mempool, which this
+    /// query does not have, so they are not advertised.
+    pub(crate) fn for_chain_index(raw_blob_retention: RawBlobRetention) -> Self {
+        Self::chain_index_from_predicate(|capability| {
+            Self::wallet_serving_pair_supports(capability, raw_blob_retention)
+        })
+    }
+
+    /// Derives the capabilities of a `ChainIndex` query over `PostgreSQL`
+    /// storage, which also reads the live mempool from the writer's mempool
+    /// tables.
+    ///
+    /// The `PostgreSQL` writer publishes no chain value pools, so a node
+    /// endpoint the query broadcasts through also answers them.
+    pub(crate) fn for_postgres_chain_index(raw_blob_retention: RawBlobRetention) -> Self {
+        Self {
+            node_reads_chain_value_pools: true,
+            ..Self::chain_index_from_predicate(|capability| {
+                Self::wallet_serving_pair_supports(capability, raw_blob_retention)
+                    || Self::live_mempool_supports(capability, raw_blob_retention)
+            })
+        }
+    }
+
+    /// Drops `FollowBlocks` from an endpoint whose canonical reader issues no
+    /// follow checkpoints, so the endpoint never advertises a stream it
+    /// refuses.
+    pub(crate) fn with_follow_checkpoints(self, issues_checkpoints: bool) -> Self {
+        if issues_checkpoints {
+            return self;
+        }
+        Self {
+            ordered: self
+                .ordered
+                .iter()
+                .copied()
+                .filter(|capability| *capability != capabilities::CHAIN_FOLLOW_BLOCKS_V1)
+                .collect::<Vec<_>>()
+                .into(),
+            ..self
+        }
+    }
+
+    /// Adds transaction broadcast and the standard fee for a query with a
+    /// configured node endpoint, and chain value pools for a query whose
+    /// writer does not publish them.
     ///
     /// Broadcast is advertised from configuration, so the set stays fixed for
     /// the life of the process even though the endpoint is verified only on
@@ -114,12 +166,15 @@ impl NativeWalletEndpointCapabilities {
     pub(crate) fn with_node_broadcast(&self) -> Self {
         Self {
             forwarded_transaction_bytes: self.forwarded_transaction_bytes.clone(),
+            node_reads_chain_value_pools: self.node_reads_chain_value_pools,
             ..Self::from_predicate(|capability| {
                 matches!(
                     capability,
-                    capabilities::WALLET_BROADCAST_TRANSACTION_V1
-                        | capabilities::WALLET_READ_STANDARD_FEE_V1
-                ) || self.ordered.contains(&capability)
+                    capabilities::CHAIN_BROADCAST_TRANSACTION_V1
+                        | capabilities::CHAIN_READ_STANDARD_FEE_V1
+                ) || (self.node_reads_chain_value_pools
+                    && capability == capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+                    || self.ordered.contains(&capability)
             })
         }
     }
@@ -138,11 +193,12 @@ impl NativeWalletEndpointCapabilities {
             ordered: Arc::clone(&self.ordered),
             forwarded_transaction_bytes: (self
                 .ordered
-                .contains(&capabilities::WALLET_READ_TRANSACTION_BY_ID_V3)
+                .contains(&capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3)
                 && !self
                     .ordered
-                    .contains(&capabilities::WALLET_READ_TRANSACTION_BYTES_V2))
+                    .contains(&capabilities::CHAIN_READ_TRANSACTION_BYTES_V2))
             .then_some(archive_evidence),
+            node_reads_chain_value_pools: self.node_reads_chain_value_pools,
         }
     }
 
@@ -155,25 +211,38 @@ impl NativeWalletEndpointCapabilities {
         ingest_control: &AdmittedIngestControl,
     ) -> Self {
         Self::from_predicate(|capability| {
-            let transaction_lookup_supported =
-                ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V3);
+            let served_by_ingest_control = match capability {
+                capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4 => {
+                    capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4
+                }
+                capabilities::CHAIN_EVENTS_MEMPOOL_V3 => {
+                    capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3
+                }
+                _ => capabilities::INGEST_CONTROL_MEMPOOL_TRANSACTION_V3,
+            };
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
-                || (matches!(
-                    capability,
-                    capabilities::WALLET_READ_TRANSACTION_BY_ID_V3
-                        | capabilities::WALLET_READ_TRANSACTION_STATUS_V1
-                ) && transaction_lookup_supported)
-                || (matches!(
-                    capability,
-                    capabilities::WALLET_READ_TRANSACTION_BYTES_V1
-                        | capabilities::WALLET_READ_TRANSACTION_BYTES_V2
-                ) && transaction_lookup_supported
-                    && raw_blob_retention.retains_transaction_blobs())
-                || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V4
-                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V4))
-                || (capability == capabilities::WALLET_EVENTS_MEMPOOL_V3
-                    && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_EVENTS_V3))
+                || (Self::live_mempool_supports(capability, raw_blob_retention)
+                    && ingest_control.supports(served_by_ingest_control))
+                || (capability == capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1
+                    && ingest_control
+                        .supports(capabilities::INGEST_CONTROL_CHAIN_VALUE_POOLS_AT_TIP_V1))
         })
+    }
+
+    /// Returns whether a query whose live mempool serves transaction lookups,
+    /// snapshots, and events supports `capability` through it.
+    fn live_mempool_supports(capability: &str, raw_blob_retention: RawBlobRetention) -> bool {
+        matches!(
+            capability,
+            capabilities::CHAIN_READ_TRANSACTION_BY_ID_V3
+                | capabilities::CHAIN_READ_TRANSACTION_STATUS_V1
+                | capabilities::CHAIN_SNAPSHOT_MEMPOOL_V4
+                | capabilities::CHAIN_EVENTS_MEMPOOL_V3
+        ) || (matches!(
+            capability,
+            capabilities::CHAIN_READ_TRANSACTION_BYTES_V1
+                | capabilities::CHAIN_READ_TRANSACTION_BYTES_V2
+        ) && raw_blob_retention.retains_transaction_blobs())
     }
 
     fn wallet_serving_pair_supports(
@@ -182,41 +251,45 @@ impl NativeWalletEndpointCapabilities {
     ) -> bool {
         let implemented_without_optional_evidence = matches!(
             capability,
-            capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1
-                | capabilities::WALLET_READ_SETTLED_TIP_BLOCK_V1
-                | capabilities::WALLET_READ_BLOCK_ID_BY_SELECTOR_V1
-                | capabilities::WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1
-                | capabilities::WALLET_READ_COMPACT_BLOCK_AT_V2
-                | capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V2
-                | capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3
-                | capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1
-                | capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1
-                | capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1
-                | capabilities::WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2
-                | capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2
-                | capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2
-                | capabilities::WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1
-                | capabilities::WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1
-                | capabilities::WALLET_READ_SERVER_INFO_V2
-                | capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
-                | capabilities::WALLET_EVENTS_CHAIN_V1
+            capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1
+                | capabilities::CHAIN_READ_SETTLED_TIP_BLOCK_V1
+                | capabilities::CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1
+                | capabilities::CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_AT_V2
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V2
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3
+                | capabilities::CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1
+                | capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1
+                | capabilities::CHAIN_READ_DATA_COVERAGE_V1
+                | capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1
+                | capabilities::CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2
+                | capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2
+                | capabilities::CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2
+                | capabilities::CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1
+                | capabilities::CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1
+                | capabilities::CHAIN_READ_SERVER_INFO_V2
+                | capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
+                | capabilities::CHAIN_EVENTS_CHAIN_V1
+                | capabilities::CHAIN_EVENTS_RESUME_POINT_V1
+                | capabilities::CHAIN_FOLLOW_BLOCKS_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2
                 | capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
+                | capabilities::WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1
         );
         implemented_without_optional_evidence
             || (matches!(
                 capability,
-                capabilities::WALLET_READ_FULL_BLOCK_AT_V1
-                    | capabilities::WALLET_READ_FULL_BLOCK_RANGE_V1
+                capabilities::CHAIN_READ_FULL_BLOCK_AT_V1
+                    | capabilities::CHAIN_READ_FULL_BLOCK_RANGE_V1
             ) && raw_blob_retention.retains_block_blobs())
     }
 
-    fn from_predicate(mut is_supported: impl FnMut(&str) -> bool) -> Self {
-        let ordered = capabilities_for_surface(CapabilitySurface::Wallet)
+    fn chain_index_from_predicate(mut is_supported: impl FnMut(&str) -> bool) -> Self {
+        let ordered = capabilities::capabilities_for_surface(CapabilitySurface::Chain)
             .map(|spec| spec.string)
             .filter(|capability| is_supported(capability))
             .collect::<Vec<_>>()
@@ -224,8 +297,33 @@ impl NativeWalletEndpointCapabilities {
         Self {
             ordered,
             forwarded_transaction_bytes: None,
+            node_reads_chain_value_pools: false,
         }
     }
+
+    fn from_predicate(mut is_supported: impl FnMut(&str) -> bool) -> Self {
+        let ordered = native_index_capabilities()
+            .map(|spec| spec.string)
+            .filter(|capability| is_supported(capability))
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            ordered,
+            forwarded_transaction_bytes: None,
+            node_reads_chain_value_pools: false,
+        }
+    }
+}
+
+/// The `ChainIndex` and `WalletIndex` capability rows, which one native query
+/// listener advertises together, in registry order.
+fn native_index_capabilities() -> impl Iterator<Item = &'static CapabilitySpec> {
+    CAPABILITIES.iter().filter(|spec| {
+        matches!(
+            spec.surface,
+            CapabilitySurface::Chain | CapabilitySurface::Wallet
+        )
+    })
 }
 
 /// Diagnostic snapshot of the node endpoint a query broadcasts through,

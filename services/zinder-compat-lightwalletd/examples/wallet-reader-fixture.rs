@@ -19,7 +19,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, Network, TransactionComponentCounts, TransactionId,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
@@ -82,7 +82,7 @@ fn build_compact_artifact(
     previous_hash: zinder_core::BlockHash,
     txid: TransactionId,
     spends: Vec<CompactSaplingSpend>,
-) -> eyre::Result<CompactBlockArtifact> {
+) -> eyre::Result<CompactBlock> {
     let compact_transaction = CompactTransaction {
         index: 0,
         transaction_id: txid,
@@ -91,7 +91,7 @@ fn build_compact_artifact(
             ..CompactTransactionData::default()
         },
     };
-    CompactBlockArtifact::new(
+    CompactBlock::new(
         BlockId::new(height, block.hash),
         previous_hash,
         block.block_time_seconds,

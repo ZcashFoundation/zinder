@@ -16,8 +16,7 @@ use zinder_core::wire::{decode_internal_block_hash, decode_zinder_native_chain_n
 use zinder_core::{
     BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, Network,
-    decode_canonical_block_replay,
+    CanonicalBlockFactsSequenceDigestVersion, CompactBlock, Network, decode_canonical_block_replay,
 };
 use zinder_segments::{
     BlockSupplementRecord, ByteRange, HeightOrder, RawBlockCodec, RawBlockRowIndexSlice,
@@ -1948,7 +1947,7 @@ fn verify_single_live_tail_row(
 
 fn verify_chain_continuity(
     prior_hash: &mut Option<BlockHash>,
-    compact_block: &CompactBlockArtifact,
+    compact_block: &CompactBlock,
 ) -> Result<(), BenchError> {
     if let Some(expected_prev) = *prior_hash
         && compact_block.previous_block_hash() != expected_prev

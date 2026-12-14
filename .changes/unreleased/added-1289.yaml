@@ -1,0 +1,7 @@
+kind: added
+body: '`projector.follow.warm_wallet_table_readers` (default `false`) makes the projector open every table reader of a READY wallet once, on up to 8 threads, before it follows the writer, so the first transitions after a restart find their index and filter blocks in the wallet block cache instead of reading them from disk. Nothing is pinned; the blocks are charged to `wallet.rocksdb.block_cache_bytes` and stay evictable. Startup waits for it.'
+time: 2026-12-14T01:43:43Z
+custom:
+    Bump: minor
+    PR: "1289"
+    Upgrade: compatible

@@ -16,6 +16,8 @@ use crate::MempoolEventPosition;
 pub const STREAM_CURSOR_TOKEN_V1_LEN: usize = 82;
 
 const STREAM_CURSOR_SCHEMA_VERSION: u8 = 1;
+/// Chain-event cursors carry the issuing store's lineage after the fixed body.
+const CHAIN_EVENT_CURSOR_SCHEMA_VERSION: u8 = 2;
 const STREAM_FAMILY_MASK: u8 = 0x0f;
 const STREAM_RESERVED_FLAGS_MASK: u8 = 0xf0;
 const MEMPOOL_EVENT_FLAGS: u8 = 0x2;
@@ -38,6 +40,15 @@ pub const CHAIN_EVENT_LOCATOR_MAX: usize = 32;
 /// Byte length of one locator entry: a big-endian `u32` height followed by a
 /// 32-byte block hash.
 const CHAIN_EVENT_LOCATOR_ENTRY_LEN: usize = 36;
+
+/// Byte length of a [`StoreLineageId`].
+pub const STORE_LINEAGE_ID_LEN: usize = 16;
+
+/// Offset of the locator count byte in a chain-event cursor: the fixed body,
+/// then the store lineage.
+const CHAIN_EVENT_LOCATOR_COUNT_OFFSET: usize = CURSOR_BODY_LEN + STORE_LINEAGE_ID_LEN;
+
+const STORE_LINEAGE_DOMAIN: &[u8] = b"zinder.store_lineage.v1";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -178,6 +189,37 @@ impl ChainEventLocator {
     }
 }
 
+/// Opaque identity of the store generation that issues chain-event cursors.
+///
+/// It is derived from the store's cursor key, so it changes exactly when the
+/// key does: a newly built store and an edge-snapshot bootstrap get a new
+/// lineage, and a coherent private backup keeps it. A chain-event cursor
+/// names the lineage that issued it, and a store of another lineage refuses
+/// it as replaced.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StoreLineageId([u8; STORE_LINEAGE_ID_LEN]);
+
+impl StoreLineageId {
+    /// Derives the lineage of the store whose cursor key is `cursor_auth_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError::InvalidAuthKey`] when the key cannot
+    /// initialize the MAC.
+    pub fn from_cursor_auth_key(cursor_auth_key: [u8; 32]) -> Result<Self, StreamCursorError> {
+        let tag = StreamTokenAuthenticator::new(cursor_auth_key).tag(STORE_LINEAGE_DOMAIN, &[])?;
+        let mut lineage = [0; STORE_LINEAGE_ID_LEN];
+        lineage.copy_from_slice(&tag[..STORE_LINEAGE_ID_LEN]);
+        Ok(Self(lineage))
+    }
+
+    /// Returns the lineage bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; STORE_LINEAGE_ID_LEN] {
+        &self.0
+    }
+}
+
 /// Cursor payload decoded from a chain-event stream cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChainEventCursorPayload {
@@ -194,7 +236,8 @@ pub struct ChainEventCursorPayload {
 pub struct StreamCursorTokenV1(Vec<u8>);
 
 impl StreamCursorTokenV1 {
-    /// Builds a chain-event cursor token.
+    /// Builds a chain-event cursor token bound to the lineage of the store
+    /// whose key is `cursor_auth_key`.
     ///
     /// # Errors
     ///
@@ -209,17 +252,19 @@ impl StreamCursorTokenV1 {
         let tip = locator.tip();
         let additional_entries = &locator.entries()[1..];
         let mut cursor_bytes = Vec::with_capacity(
-            CURSOR_BODY_LEN
+            CHAIN_EVENT_LOCATOR_COUNT_OFFSET
                 + 1
                 + additional_entries.len() * CHAIN_EVENT_LOCATOR_ENTRY_LEN
                 + AUTH_TAG_LEN,
         );
-        cursor_bytes.push(STREAM_CURSOR_SCHEMA_VERSION);
+        cursor_bytes.push(CHAIN_EVENT_CURSOR_SCHEMA_VERSION);
         cursor_bytes.extend_from_slice(&network.id().to_be_bytes());
         cursor_bytes.extend_from_slice(&event_sequence.to_be_bytes());
         cursor_bytes.extend_from_slice(&tip.height.value().to_be_bytes());
         cursor_bytes.extend_from_slice(&tip.hash.as_bytes());
         cursor_bytes.push(family.flags());
+        cursor_bytes
+            .extend_from_slice(StoreLineageId::from_cursor_auth_key(cursor_auth_key)?.as_bytes());
         // The tip entry is encoded inline above; the count byte covers only the
         // back-spaced ancestors that follow it.
         let additional_count = u8::try_from(additional_entries.len()).map_err(|_| {
@@ -243,22 +288,25 @@ impl StreamCursorTokenV1 {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamCursorError`] on invalid length, network/family mismatch, or HMAC verification failure.
+    /// Returns [`StreamCursorError::StoreLineageMismatch`] when another store
+    /// lineage issued the cursor, and another [`StreamCursorError`] on invalid
+    /// length, network/family mismatch, or HMAC verification failure.
     pub fn decode_chain_event(
         &self,
         expected_network: Network,
         cursor_auth_key: [u8; 32],
     ) -> Result<ChainEventCursorPayload, StreamCursorError> {
-        // Fixed body (50 bytes) + locator count (1 byte) + auth tag (32 bytes)
-        // is the shortest a chain-event cursor can be (zero ancestor entries).
-        let min_len = CURSOR_BODY_LEN + 1 + AUTH_TAG_LEN;
+        // Fixed body (50 bytes) + lineage (16 bytes) + locator count (1 byte)
+        // + auth tag (32 bytes) is the shortest a chain-event cursor can be
+        // (zero ancestor entries).
+        let min_len = CHAIN_EVENT_LOCATOR_COUNT_OFFSET + 1 + AUTH_TAG_LEN;
         if self.0.len() < min_len {
             return Err(StreamCursorError::InvalidLength {
                 byte_count: self.0.len(),
             });
         }
 
-        if self.0[0] != STREAM_CURSOR_SCHEMA_VERSION {
+        if self.0[0] != CHAIN_EVENT_CURSOR_SCHEMA_VERSION {
             return Err(StreamCursorError::UnsupportedSchemaVersion { version: self.0[0] });
         }
 
@@ -282,13 +330,14 @@ impl StreamCursorTokenV1 {
             return Err(StreamCursorError::StreamFamilyMismatch { flags });
         }
 
-        let additional_count = usize::from(self.0[CURSOR_BODY_LEN]);
+        let additional_count = usize::from(self.0[CHAIN_EVENT_LOCATOR_COUNT_OFFSET]);
         if additional_count >= CHAIN_EVENT_LOCATOR_MAX {
             return Err(StreamCursorError::InvalidLocatorLength {
                 entry_count: additional_count.saturating_add(1),
             });
         }
-        let body_len = CURSOR_BODY_LEN + 1 + additional_count * CHAIN_EVENT_LOCATOR_ENTRY_LEN;
+        let body_len =
+            CHAIN_EVENT_LOCATOR_COUNT_OFFSET + 1 + additional_count * CHAIN_EVENT_LOCATOR_ENTRY_LEN;
         let expected_len = body_len + AUTH_TAG_LEN;
         if self.0.len() != expected_len {
             return Err(StreamCursorError::InvalidLength {
@@ -296,6 +345,12 @@ impl StreamCursorTokenV1 {
             });
         }
 
+        // The lineage is checked before the tag so a cursor from a replaced
+        // store is reported as replaced rather than as forged.
+        let lineage = StoreLineageId::from_cursor_auth_key(cursor_auth_key)?;
+        if &self.0[CURSOR_BODY_LEN..CHAIN_EVENT_LOCATOR_COUNT_OFFSET] != lineage.as_bytes() {
+            return Err(StreamCursorError::StoreLineageMismatch);
+        }
         verify_auth_tag(cursor_auth_key, &self.0[..body_len], &self.0[body_len..])?;
 
         let mut entries = Vec::with_capacity(additional_count.saturating_add(1));
@@ -303,7 +358,7 @@ impl StreamCursorTokenV1 {
             height: BlockHeight::new(read_u32_be(&self.0, 13)?),
             hash: read_block_hash(&self.0, 17)?,
         });
-        let mut offset = CURSOR_BODY_LEN + 1;
+        let mut offset = CHAIN_EVENT_LOCATOR_COUNT_OFFSET + 1;
         for _ in 0..additional_count {
             entries.push(ChainEventCursorAnchor {
                 height: BlockHeight::new(read_u32_be(&self.0, offset)?),
@@ -636,6 +691,78 @@ impl StreamCursorTokenV1 {
     }
 }
 
+/// Authenticates opaque tokens a store issues outside the cursor formats
+/// above, with the store's cursor key, so a token verifies only on the store
+/// that issued it.
+///
+/// Each token format names its own `domain`, so a token of one format never
+/// verifies as another.
+#[derive(Clone)]
+pub struct StreamTokenAuthenticator {
+    cursor_auth_key: [u8; 32],
+}
+
+impl std::fmt::Debug for StreamTokenAuthenticator {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamTokenAuthenticator")
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamTokenAuthenticator {
+    /// Authenticates tokens with `cursor_auth_key`, the store's cursor key.
+    #[must_use]
+    pub const fn new(cursor_auth_key: [u8; 32]) -> Self {
+        Self { cursor_auth_key }
+    }
+
+    /// Returns the authentication tag of `body` in token format `domain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError::InvalidAuthKey`] when the key cannot
+    /// initialize the MAC.
+    pub fn tag(&self, domain: &[u8], body: &[u8]) -> Result<[u8; AUTH_TAG_LEN], StreamCursorError> {
+        let mut mac = self.domain_mac(domain)?;
+        mac.update(body);
+        let digest = mac.finalize().into_bytes();
+        let mut auth_tag = [0; AUTH_TAG_LEN];
+        auth_tag.copy_from_slice(&digest);
+        Ok(auth_tag)
+    }
+
+    /// Verifies `auth_tag` over `body` in token format `domain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamCursorError::InvalidAuthTag`] when the tag does not
+    /// match, so the token was not issued by this store in this format.
+    pub fn verify(
+        &self,
+        domain: &[u8],
+        body: &[u8],
+        auth_tag: &[u8],
+    ) -> Result<(), StreamCursorError> {
+        let mut mac = self.domain_mac(domain)?;
+        mac.update(body);
+        mac.verify_slice(auth_tag)
+            .map_err(|_| StreamCursorError::InvalidAuthTag)
+    }
+
+    fn domain_mac(&self, domain: &[u8]) -> Result<HmacSha256, StreamCursorError> {
+        let mut mac = cursor_mac(self.cursor_auth_key)?;
+        // The length prefix keeps one domain from extending into another.
+        mac.update(
+            &u64::try_from(domain.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        mac.update(domain);
+        Ok(mac)
+    }
+}
+
 fn compute_auth_tag(
     cursor_auth_key: [u8; 32],
     cursor_body: &[u8],
@@ -770,6 +897,11 @@ pub enum StreamCursorError {
     #[error("stream cursor authentication tag is invalid")]
     InvalidAuthTag,
 
+    /// A chain-event cursor names another store lineage: the store that
+    /// issued it was replaced.
+    #[error("stream cursor was issued by another store lineage")]
+    StoreLineageMismatch,
+
     /// Store cursor authentication key could not initialize the MAC.
     #[error("stream cursor authentication key is invalid")]
     InvalidAuthKey,
@@ -786,9 +918,9 @@ mod tests {
     use super::{
         ADDRESS_OUTPUT_FLAGS, AUTH_TAG_LEN, AddressOutputCursorPayload, CHAIN_EVENT_LOCATOR_MAX,
         CURSOR_BODY_LEN, ChainEventCursorAnchor, ChainEventLocator, ChainEventStreamFamily,
-        MempoolEventPosition, SNAPSHOT_PAGE_FLAGS, STREAM_CURSOR_TOKEN_V1_LEN,
-        SnapshotPageCursorAnchor, SnapshotPageCursorPayload, StreamCursorError,
-        StreamCursorTokenV1,
+        MempoolEventPosition, SNAPSHOT_PAGE_FLAGS, STORE_LINEAGE_ID_LEN,
+        STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor, SnapshotPageCursorPayload,
+        StoreLineageId, StreamCursorError, StreamCursorTokenV1,
     };
 
     const CURSOR_AUTH_KEY: [u8; 32] = [7; 32];
@@ -806,14 +938,17 @@ mod tests {
     }
 
     #[test]
-    fn single_entry_locator_keeps_v1_byte_offsets() -> Result<(), StreamCursorError> {
+    fn single_entry_locator_byte_layout() -> Result<(), StreamCursorError> {
         let cursor = test_cursor()?;
         let cursor_bytes = cursor.as_bytes();
 
         // A one-entry locator carries no ancestors, so the cursor is the fixed
-        // body, the zero count byte, and the auth tag.
-        assert_eq!(cursor_bytes.len(), STREAM_CURSOR_TOKEN_V1_LEN + 1);
-        assert_eq!(cursor_bytes[0], 1);
+        // body, the store lineage, the zero count byte, and the auth tag.
+        assert_eq!(
+            cursor_bytes.len(),
+            STREAM_CURSOR_TOKEN_V1_LEN + STORE_LINEAGE_ID_LEN + 1
+        );
+        assert_eq!(cursor_bytes[0], 2);
         assert_eq!(
             &cursor_bytes[1..5],
             &Network::ZcashRegtest.id().to_be_bytes()
@@ -822,9 +957,51 @@ mod tests {
         assert_eq!(&cursor_bytes[13..17], &7_u32.to_be_bytes());
         assert_eq!(&cursor_bytes[17..49], &[9; 32]);
         assert_eq!(cursor_bytes[49], ChainEventStreamFamily::Visible.flags());
-        assert_eq!(cursor_bytes[50], 0);
-        assert_eq!(cursor_bytes[51..].len(), 32);
+        assert_eq!(
+            &cursor_bytes[50..66],
+            StoreLineageId::from_cursor_auth_key(CURSOR_AUTH_KEY)?.as_bytes()
+        );
+        assert_eq!(cursor_bytes[66], 0);
+        assert_eq!(cursor_bytes[67..].len(), 32);
 
+        Ok(())
+    }
+
+    #[test]
+    fn store_lineage_follows_the_cursor_key() -> Result<(), StreamCursorError> {
+        let lineage = StoreLineageId::from_cursor_auth_key(CURSOR_AUTH_KEY)?;
+
+        assert_eq!(
+            StoreLineageId::from_cursor_auth_key(CURSOR_AUTH_KEY)?,
+            lineage
+        );
+        assert_ne!(StoreLineageId::from_cursor_auth_key([8; 32])?, lineage);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_from_another_store_lineage_is_refused_as_replaced() -> Result<(), StreamCursorError> {
+        let cursor = test_cursor()?;
+
+        assert!(matches!(
+            cursor.decode_chain_event(Network::ZcashRegtest, [8; 32]),
+            Err(StreamCursorError::StoreLineageMismatch)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn same_lineage_with_a_forged_tag_is_refused_as_unauthenticated()
+    -> Result<(), StreamCursorError> {
+        let mut cursor_bytes = test_cursor()?.as_bytes().to_vec();
+        // Change the event sequence but keep the issuing store's lineage.
+        cursor_bytes[12] ^= 1;
+        let forged = StreamCursorTokenV1::from_bytes(cursor_bytes);
+
+        assert!(matches!(
+            forged.decode_chain_event(Network::ZcashRegtest, CURSOR_AUTH_KEY),
+            Err(StreamCursorError::InvalidAuthTag)
+        ));
         Ok(())
     }
 
@@ -907,8 +1084,9 @@ mod tests {
             CURSOR_AUTH_KEY,
         )?;
         let mut cursor_bytes = cursor.as_bytes().to_vec();
-        // Flip a byte inside the appended ancestor entry, past the fixed body.
-        cursor_bytes[55] ^= 1;
+        // Flip a byte inside the appended ancestor entry, past the fixed body,
+        // the lineage, and the count byte.
+        cursor_bytes[71] ^= 1;
         let tampered = StreamCursorTokenV1::from_bytes(cursor_bytes);
 
         assert!(matches!(
@@ -962,9 +1140,10 @@ mod tests {
 
     #[test]
     fn cursor_one_byte_below_chain_event_minimum_is_rejected() {
-        // The shortest chain-event cursor is the body, the locator-count byte,
-        // and the auth tag; dropping the count byte must fail the length check.
-        let too_short = CURSOR_BODY_LEN + AUTH_TAG_LEN;
+        // The shortest chain-event cursor is the body, the lineage, the
+        // locator-count byte, and the auth tag; dropping the count byte must
+        // fail the length check.
+        let too_short = CURSOR_BODY_LEN + STORE_LINEAGE_ID_LEN + AUTH_TAG_LEN;
         let cursor = StreamCursorTokenV1::from_bytes(vec![0u8; too_short]);
 
         assert!(matches!(
@@ -975,13 +1154,14 @@ mod tests {
 
     #[test]
     fn unsupported_schema_version_is_rejected() -> Result<(), StreamCursorError> {
+        // Version 1 chain-event cursors carried no store lineage.
         let mut cursor_bytes = test_cursor()?.as_bytes().to_vec();
-        cursor_bytes[0] = 2;
+        cursor_bytes[0] = 1;
         let cursor = StreamCursorTokenV1::from_bytes(cursor_bytes);
 
         assert!(matches!(
             cursor.decode_chain_event(Network::ZcashRegtest, CURSOR_AUTH_KEY),
-            Err(StreamCursorError::UnsupportedSchemaVersion { version: 2 })
+            Err(StreamCursorError::UnsupportedSchemaVersion { version: 1 })
         ));
         Ok(())
     }

@@ -1,6 +1,6 @@
 # Pay another wallet and spend the received funds
 
-This case transfers 0.10 TAZ from Zingo CLI to an independently keyed Zallet wallet, then sends 0.04 TAZ back. Zingo uses lightwalletd and the ordinary Zallet daemon uses native WalletQuery. Both services must follow the same controlled node. The runner checks the recipient's amount and decrypted memo, reconciles each sender's debit with its reported fee, and reopens both wallets to check the confirmed ledger. Each run has a private wallet and operation journal.
+This case transfers 0.10 TAZ from Zingo CLI to an independently keyed Zallet wallet, then sends 0.04 TAZ back. Zingo uses lightwalletd and the ordinary Zallet daemon uses native ChainIndex and WalletIndex. Both services must follow the same controlled node. The runner checks the recipient's amount and decrypted memo, reconciles each sender's debit with its reported fee, and reopens both wallets to check the confirmed ledger. Each run has a private wallet and operation journal.
 
 ## Prepare the clients
 

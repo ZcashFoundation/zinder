@@ -2,12 +2,12 @@
 
 use std::{num::NonZeroU32, ops::Deref, pin::Pin, sync::Arc};
 
-use crate::{IndexerError, ServerInfo};
+use crate::{DataCoverage, IndexerError, ServerInfo};
 use async_trait::async_trait;
 use futures_core::Stream;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight, BlockHeightRange, BlockId,
-    BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePoolsAtTip, CompactBlockArtifact,
+    BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePoolsAtTip, CompactBlock,
     CompactBlockNullifiers, CompactPool, MempoolEntry, MempoolEvictionReason,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootArtifact,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
@@ -44,7 +44,7 @@ pub enum ChainEventStreamFamily {
     /// Every visible chain transition, including reorgs.
     Visible,
     /// Newly settled ranges, each ending at the settled tip of its full chain epoch.
-    /// The remote endpoint must support wallet contract revision 12 or later.
+    /// The remote endpoint must support native contract revision 12 or later.
     Settled,
 }
 
@@ -111,6 +111,10 @@ pub enum ChainEvent {
         /// Replacement range committed by this transition.
         committed: ChainEpochCommitted,
     },
+    /// The stream moved its resume cursor past transitions that left this
+    /// stream's blocks unchanged, such as visible commits below an unchanged
+    /// settled tip. Save the envelope's cursor; nothing else changed.
+    CursorAdvanced,
 }
 
 impl ChainEvent {
@@ -377,6 +381,7 @@ pub struct TransparentOutpointSpendStatuses {
 pub struct ChainSnapshot<H> {
     chain_index: H,
     chain_epoch: ChainEpoch,
+    coverage: DataCoverage,
 }
 
 /// Range stream that reports at most the snapshot's settled tip as its
@@ -424,11 +429,27 @@ where
 {
     /// Captures the chain index's current visible epoch exactly once.
     pub async fn capture(chain_index: H) -> Result<Self, IndexerError> {
-        let chain_epoch = chain_index.current_epoch().await?;
+        let (chain_epoch, coverage) = chain_index.current_epoch_and_coverage().await?;
         Ok(Self {
             chain_index,
             chain_epoch,
+            coverage,
         })
+    }
+
+    /// Builds a snapshot from an epoch and coverage that one response stated
+    /// together, without reading the epoch again.
+    #[cfg(feature = "remote")]
+    pub(crate) const fn from_stated_epoch(
+        chain_index: H,
+        chain_epoch: ChainEpoch,
+        coverage: DataCoverage,
+    ) -> Self {
+        Self {
+            chain_index,
+            chain_epoch,
+            coverage,
+        }
     }
 
     fn index(&self) -> &H::Target {
@@ -439,6 +460,16 @@ where
     #[must_use]
     pub const fn chain_epoch(&self) -> ChainEpoch {
         self.chain_epoch
+    }
+
+    /// Returns the data coverage the server stated for the snapshot's epoch.
+    ///
+    /// Check it before a read that needs history from a given height or an
+    /// optional data class. Coverage is unknown, and fails every check, when
+    /// the server stated none.
+    #[must_use]
+    pub const fn coverage(&self) -> DataCoverage {
+        self.coverage
     }
 
     /// Caps the settlement cutoff of every error `stream` reports at the
@@ -493,7 +524,7 @@ where
     pub async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<CompactBlockArtifact, IndexerError> {
+    ) -> Result<CompactBlock, IndexerError> {
         self.index()
             .compact_block_at(height, Some(self.chain_epoch.pin()))
             .await
@@ -529,7 +560,7 @@ where
     pub async fn compact_blocks_in_range(
         &self,
         block_range: BlockHeightRange,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         let blocks = self
             .index()
             .compact_blocks_in_range(block_range, Some(self.chain_epoch.pin()))
@@ -623,7 +654,7 @@ where
     pub async fn scan_compact_blocks(
         &self,
         mut query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         query.at_epoch = Some(self.chain_epoch.pin());
         let blocks = self.index().scan_compact_blocks(query).await?;
         Ok(self.below_settlement_ceiling(blocks))
@@ -772,7 +803,7 @@ where
 /// endpoint operations.
 ///
 /// The public [`crate::RemoteChainIndex`] implements this trait over the native
-/// `WalletQuery` endpoint. Callers preflight the deployment's advertised
+/// query endpoint. Callers preflight the deployment's advertised
 /// capabilities before depending on optional reads.
 ///
 /// Some methods use live endpoint collaborators rather than stored chain
@@ -813,6 +844,26 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # let _ = epoch; Ok(()) }
     /// ```
     async fn current_epoch(&self) -> Result<ChainEpoch, IndexerError>;
+
+    /// Returns the current visible chain epoch and the data coverage the
+    /// server states for it.
+    ///
+    /// [`ChainSnapshot::capture`] calls this method. The default
+    /// implementation reports unknown coverage; an index that knows its
+    /// coverage overrides it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let (epoch, coverage) = client.current_epoch_and_coverage().await?;
+    /// # let _ = (epoch, coverage); Ok(()) }
+    /// ```
+    async fn current_epoch_and_coverage(&self) -> Result<(ChainEpoch, DataCoverage), IndexerError> {
+        let chain_epoch = self.current_epoch().await?;
+        Ok((chain_epoch, DataCoverage::unknown(&chain_epoch)))
+    }
 
     /// Returns the immutable network-upgrade activation table advertised by
     /// this index.
@@ -912,7 +963,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// The Zinder header shape is independent of the lightwalletd compact
     /// header and the upstream node's JSON-RPC `getblockheader` shape.
     /// `zinder-query` serves it as `BlockHeaderBySelector` and advertises
-    /// `wallet.read.block_header_by_selector_v1`.
+    /// `chain.read.block_header_by_selector_v1`.
     ///
     /// # Examples
     ///
@@ -943,7 +994,7 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         height: BlockHeight,
         at_epoch: Option<ChainEpochPin>,
-    ) -> Result<CompactBlockArtifact, IndexerError>;
+    ) -> Result<CompactBlock, IndexerError>;
 
     /// Streams compact block artifacts for an inclusive range.
     ///
@@ -1010,14 +1061,14 @@ pub trait ChainIndex: Send + Sync + 'static {
         &self,
         block_range: BlockHeightRange,
         at_epoch: Option<ChainEpochPin>,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError>;
+    ) -> Result<IndexStream<CompactBlock>, IndexerError>;
 
     /// Reads one full serialized block.
     ///
     /// This is an optional protocol method. A serving implementation also
     /// requires retained block blobs (`raw_blob_policy = "all"`); heights with
     /// no retained blob return [`IndexerError::ArtifactUnavailable`]. Remote
-    /// callers must preflight `wallet.read.full_block_at_v1`; an admitted
+    /// callers must preflight `chain.read.full_block_at_v1`; an admitted
     /// wallet-serving endpoint advertises it only for `all` retention.
     ///
     /// # Examples
@@ -1039,7 +1090,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// This is an optional protocol method. A serving implementation also
     /// requires retained block blobs (`raw_blob_policy = "all"`); the stream
     /// errors on the first height with no retained blob. Remote callers must
-    /// preflight `wallet.read.full_block_range_v1`; an admitted
+    /// preflight `chain.read.full_block_range_v1`; an admitted
     /// wallet-serving endpoint advertises it only for `all` retention.
     ///
     /// A stream that is still open when the server stops serving its epoch
@@ -1256,7 +1307,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     async fn scan_compact_blocks(
         &self,
         query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+    ) -> Result<IndexStream<CompactBlock>, IndexerError> {
         if query.start_height <= query.end_height && query.pools.is_empty() {
             return self
                 .compact_blocks_in_range(
@@ -1507,8 +1558,9 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Opens a visible chain-event stream, or resumes the family of a supplied cursor.
     ///
-    /// [`crate::RemoteChainIndex`] verifies native wallet contract revision `17`
-    /// or later via `ServerInfo` before opening the stream.
+    /// [`crate::RemoteChainIndex`] verifies the native contract revision against
+    /// [`crate::MIN_SUPPORTED_CONTRACT_REVISION`] via `ServerInfo` before opening
+    /// the stream.
     ///
     /// The stream fails with [`IndexerError::MalformedResponse`] instead of
     /// yielding an event whose `event_sequence` does not strictly increase or
@@ -1566,7 +1618,12 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// empty list disables filtering and delivers every envelope. A non-empty
     /// list narrows commit envelopes to those whose block range touches at
     /// least one of the supplied addresses; reorgs always pass through
-    /// regardless of filter. The cursor remains opaque. After each received
+    /// regardless of filter. A non-empty list reads
+    /// `WalletIndex.TransparentAddressChainEvents`, takes at most 256
+    /// addresses, and fails with [`IndexerError::FailedPrecondition`] on a
+    /// server that does not advertise
+    /// [`Capability::TransparentAddressChainEvents`](crate::Capability::TransparentAddressChainEvents).
+    /// The cursor remains opaque. After each received
     /// envelope, read the address again with the transparent-address methods,
     /// such as [`ChainIndex::transparent_address_unspent_outputs`]: compact
     /// blocks leave out post-quantum inputs and outputs.
@@ -1744,7 +1801,7 @@ mod tests {
             &self,
             _height: BlockHeight,
             _at_epoch: Option<ChainEpochPin>,
-        ) -> Result<CompactBlockArtifact, IndexerError> {
+        ) -> Result<CompactBlock, IndexerError> {
             Self::unsupported()
         }
 
@@ -1752,7 +1809,7 @@ mod tests {
             &self,
             _block_range: BlockHeightRange,
             _at_epoch: Option<ChainEpochPin>,
-        ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+        ) -> Result<IndexStream<CompactBlock>, IndexerError> {
             Self::unsupported()
         }
 

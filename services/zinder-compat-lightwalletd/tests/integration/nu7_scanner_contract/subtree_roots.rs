@@ -1,6 +1,6 @@
 use eyre::eyre;
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex,
 };
 use zinder_proto::compat::lightwalletd;
@@ -45,7 +45,7 @@ async fn subtree_roots_at_the_completed_count_end_ok_and_empty_for_every_pool() 
         .ok_or_else(|| eyre!("fixture chain has no completing block"))?
         .clone();
     let chain = chain
-        .with_compact_block_artifact(CompactBlockArtifact::empty(
+        .with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(completing_block.height, completing_block.hash),
             completing_block.parent_hash,
             completing_block.block_time_seconds,

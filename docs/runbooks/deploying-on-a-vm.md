@@ -187,7 +187,7 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `ChainIndex` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor stops restarting it after 5 restarts in a row, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views). The moved views stay on the same volume until step 5. Keep free space on it above `materializer.min_free_bytes` (10 GiB by default), because the materializer pauses the rebuild below that floor.
@@ -241,6 +241,8 @@ Releases up to v0.38.0 use the earlier classes `projection-layout` and `canonica
    ```
 
 3. If the checked-out unit changed, reinstall `/opt/zinder/deploy/systemd/zinder.service` and reload systemd (`sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service && sudo systemctl daemon-reload`), keeping any `/etc/systemd/system/zinder.service.d/` drop-in aligned with your `/etc/zinder/docker-compose.override.yml`. Then restart `sudo systemctl restart zinder` (or restart `zinder-index` then `zinder-serve` cleanly; readers stop serving 5 minutes after `zinder-index` stops).
+
+After the restart, [check background verification](deploying-single-volume.md#check-background-verification) on `zinder-index`. It can continue after the readers become ready.
 
 To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible`, redeploy the earlier release against the existing store. Otherwise follow the rollback steps in each release's notes, newest first, or start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
 
@@ -378,8 +380,8 @@ sudo systemctl start --no-block zinder-native.target
 sudo journalctl -u zinder-native-index.service -u zinder-native-projector.service -f
 ```
 
-The target starts ingest, then the projector, then WalletQuery and
-lightwalletd compatibility. Each dependent unit waits for its prerequisite's
+The target starts ingest, then the projector, then the native query listener
+and lightwalletd compatibility. Each dependent unit waits for its prerequisite's
 `/readyz` to return HTTP 200. If a service exits before it is ready, systemd
 keeps the dependent units waiting during the automatic retry. The first sync
 can take hours. While a service is syncing, systemd shows it as `activating`.
@@ -390,7 +392,7 @@ systemctl status 'zinder-native-*'
 for port in 9105 9110 9106 9107; do
   /usr/local/bin/zinder healthcheck --ready --addr "127.0.0.1:$port"
 done
-grpcurl -plaintext -d '{}' 127.0.0.1:9102 zinder.v1.wallet.WalletQuery/ServerInfo
+grpcurl -plaintext -d '{}' 127.0.0.1:9102 zinder.v1.chain.ChainIndex/ServerInfo
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 
@@ -435,9 +437,8 @@ MemoryMax=4G
 ```
 
 The materializer's memory governor takes `MemoryHigh` as its budget and pauses
-replay before the limit. Size both from what the host can spare: the spend
-caches use up to about 375 MB each for replay and for a ranking build, and the
-view store's RocksDB caches come on top. After the first build, watch
+replay before the limit. Size both from what the host can spare: most of the
+materializer's memory is the view store's RocksDB caches. After the first build, watch
 `zinder_materialized_view_replay_memory_budget_bytes` and the unit's memory use
 and adjust.
 

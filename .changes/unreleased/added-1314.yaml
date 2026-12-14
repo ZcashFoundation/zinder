@@ -1,0 +1,10 @@
+kind: added
+body: |-
+    Native `ChainIndex` adds `ChainEventsResumePoint(family)`, advertised as `chain.events.resume_point_v1`. From one admission it returns a snapshot, the block the requested event family reaches in it, and the chain-event cursor that resumes exactly after that block, so a consumer that seeds from block reads and then follows `ChainEvents` neither misses nor repeats an event. `zinder-client` exposes it as `RemoteChainIndex::chain_events_resume_point`. Chain-event cursors now carry the issuing store's lineage. A cursor from a rebuilt store, a store bootstrapped from a snapshot, or a restored backup that re-ingested onto another branch fails with `FAILED_PRECONDITION` and `STORE_REPLACED`, which `zinder-client` reports as `IndexerError::StoreReplaced` with `RetryPolicy::Resnapshot`. A Settled read that finds only transitions below an unchanged settled tip ends with a `CursorAdvanced` event, so a quiet consumer's cursor stays inside retention. RocksDB and PostgreSQL storage behave the same.
+
+    Breaking change: the native contract revision is now 21. Chain-event cursors saved before the upgrade fail with `CHAIN_EVENT_CURSOR_INVALID`; take a new resume point and follow from its cursor. Clients built for revision 20 reject `CursorAdvanced` on Settled streams, so upgrade `zinder-client` before following Settled chain events from an upgraded server.
+time: 2026-12-14T09:41:11.900050481Z
+custom:
+    Bump: major
+    PR: "1314"
+    Upgrade: compatible

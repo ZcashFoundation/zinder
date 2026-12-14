@@ -49,7 +49,7 @@ use tokio_stream::Stream;
 use tonic::Status;
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, CompactBlockArtifact,
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, CompactBlock,
 };
 use zinder_query::DEFAULT_MAX_COMPACT_BLOCK_RANGE;
 use zinder_runtime::RetryPushback;
@@ -1030,7 +1030,7 @@ pub(crate) trait RangeBlock {
     fn previous_block_hash(&self) -> BlockHash;
 }
 
-impl RangeBlock for CompactBlockArtifact {
+impl RangeBlock for CompactBlock {
     fn height(&self) -> BlockHeight {
         self.height()
     }
@@ -1238,7 +1238,7 @@ mod tests {
     use tonic::{Code, Status};
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
-        ChainEpochId, ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata, Network,
+        ChainEpochId, ChainTipMetadata, CompactBlock, CompactChainMetadata, Network,
         UnixTimestampMillis,
     };
 
@@ -1262,8 +1262,8 @@ mod tests {
         BlockHash::from_bytes(bytes)
     }
 
-    fn block_at(height: u32, hash: BlockHash, parent_hash: BlockHash) -> CompactBlockArtifact {
-        CompactBlockArtifact::empty(
+    fn block_at(height: u32, hash: BlockHash, parent_hash: BlockHash) -> CompactBlock {
+        CompactBlock::empty(
             BlockId::new(BlockHeight::new(height), hash),
             parent_hash,
             0,
@@ -1277,7 +1277,7 @@ mod tests {
 
     /// Blocks `start..=end` in ascending order of the chain that follows
     /// branch 0 below `fork_height` and `branch` from it.
-    fn chain(start: u32, end: u32, branch: u8, fork_height: u32) -> Vec<CompactBlockArtifact> {
+    fn chain(start: u32, end: u32, branch: u8, fork_height: u32) -> Vec<CompactBlock> {
         let branch_at = |height: u32| if height >= fork_height { branch } else { 0 };
         (start..=end)
             .map(|height| {
@@ -1329,7 +1329,7 @@ mod tests {
         continuity: &mut BlockRangeContinuity,
         next_chunk: BlockHeightRange,
         read_at: &ChainEpoch,
-        blocks: &[CompactBlockArtifact],
+        blocks: &[CompactBlock],
     ) -> Result<(), tonic::Status> {
         let link = continuity.link(next_chunk, read_at.id, blocks);
         continuity.accept(link)
@@ -1468,11 +1468,8 @@ mod tests {
 
     #[test]
     fn an_empty_first_chunk_is_unavailable() {
-        let outcome = BlockRangeContinuity::after_first_chunk(
-            &[] as &[CompactBlockArtifact],
-            SENT_EPOCH,
-            false,
-        );
+        let outcome =
+            BlockRangeContinuity::after_first_chunk(&[] as &[CompactBlock], SENT_EPOCH, false);
         assert_eq!(
             outcome.err().map(|status| status.code()),
             Some(Code::Unavailable)

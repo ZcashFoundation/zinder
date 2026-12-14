@@ -1,6 +1,6 @@
-# Recover a payment after native WalletQuery disconnects
+# Recover a payment after the native query endpoint disconnects
 
-Run this case to check whether a still-running Zallet daemon can recover an incoming shielded payment after its connection to native WalletQuery disappears. The payer is Zingo CLI on the same isolated Regtest node through lightwalletd.
+Run this case to check whether a still-running Zallet daemon can recover an incoming shielded payment after its connection to native ChainIndex and WalletIndex disappears. The payer is Zingo CLI on the same isolated Regtest node through lightwalletd.
 
 ## Run the case
 

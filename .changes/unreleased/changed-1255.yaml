@@ -1,0 +1,7 @@
+kind: changed
+body: 'Breaking wire change: the native gRPC service `zinder.v1.wallet.WalletQuery` is removed and split into `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex`, both served on the native listener. Messages the two services share moved into the `zinder.v1.chain` package, so clients built against `WalletQuery` fail against this release. `ChainIndex` serves chain reads, chain events, mempool reads, chain value pools, broadcast, and `ServerInfo`. `WalletIndex` serves transparent balances, unspent outputs, address history, outpoint spend status, and address-filtered chain events (`TransparentAddressChainEvents`). Capability strings are renamed to `chain.*` and `wallet.*`, and the native contract revision is 20. Upgrade notes: move each `WalletQuery` call to the `ChainIndex` or `WalletIndex` method of the same name, regenerate raw gRPC clients from the new protos, and check the renamed capability strings. Upgrade `zinder-client` together with the server, because this `zinder-client` refuses servers below revision 20. No store migration is required.'
+time: 2026-12-13T21:00:33.182063589Z
+custom:
+    Bump: major
+    PR: "1255"
+    Upgrade: compatible

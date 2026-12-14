@@ -13,20 +13,21 @@ use tracing::Instrument as _;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers,
-    CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePoolsAtTip,
+    CompactBlockNullifiers, CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
     MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
     TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_proto::capabilities::{
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1,
+    self, CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
+    CHAIN_READ_FULL_BLOCK_RANGE_V1,
 };
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, ChainEventStreamFamily, ChainEventStreamResume,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
+    ChainEventsResumePoint, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
+    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -34,23 +35,23 @@ use zinder_wallet_projection::{
 
 use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
-    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlock,
+    COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlockAtEpoch,
     CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
     DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
-    NativeWalletEndpointCapabilities, OrderedBroadcaster, QueryError, ServedTipSnapshot,
-    ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots, TransactionStatus,
-    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
+    ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
+    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
     TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
     TransparentOutpointSpendStatuses, TreeState, TreeStateFrontiers, UpstreamNodeCapabilities,
     VisibleTipBlock, WalletQueryApi, WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
     compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
-    node_broadcast::EndpointVerifications,
+    node_broadcast::{EndpointVerifications, NodeChainValuePools},
     serving_read,
     tree_state_replay_limit::{
-        DEFAULT_TREE_STATE_REPLAY_WAIT, ReaderGeneration, ReadyState, ReplayKey, ReplayedState,
-        Selection, TreeStateReplayLimit, read_missing_height,
+        CachedTreeState, DEFAULT_TREE_STATE_REPLAY_WAIT, ReaderGeneration, ReadyState, ReplayKey,
+        ReplayedState, Selection, TreeStateReplayLimit, read_missing_height,
     },
     validate_block_range, validate_subtree_root_range,
 };
@@ -526,6 +527,18 @@ impl<Broadcaster, NativeIngest> std::fmt::Debug for WalletServingQuery<Broadcast
     }
 }
 
+/// The served canonical reader's raw-blob retention, and whether it issues
+/// follow checkpoints.
+fn served_canonical_traits(serving_pair_slot: &WalletServingPairSlot) -> (RawBlobRetention, bool) {
+    serving_pair_slot.with_ephemeral(|pair| {
+        let canonical = pair.canonical();
+        (
+            canonical.raw_blob_retention(),
+            canonical.stream_token_authenticator().is_some(),
+        )
+    })
+}
+
 impl WalletServingQuery<()> {
     /// Builds a storage-only query over a swappable slot of already-admitted
     /// immutable pairs.
@@ -537,14 +550,11 @@ impl WalletServingQuery<()> {
     /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
     #[must_use]
     pub fn from_serving_pair_slot(serving_pair_slot: WalletServingPairSlot) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
-            native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_wallet_serving_pair(
-                raw_blob_retention,
-            ),
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_wallet_serving_pair(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: (),
@@ -556,6 +566,90 @@ impl WalletServingQuery<()> {
             node_verifications: None,
             cold_transactions: None,
         }
+    }
+}
+
+impl WalletServingQuery<()> {
+    /// Builds a storage-only `ChainIndex` query over a slot of
+    /// [canonical-only](WalletServingReadPair::canonical_only) pairs.
+    ///
+    /// It advertises no `WalletIndex` capability, and no transaction lookup
+    /// or mempool read, which need a live mempool;
+    /// [`WalletServingQuery::postgres_chain_index`] adds the one a
+    /// `PostgreSQL` writer publishes. Like
+    /// [`WalletServingQuery::from_serving_pair_slot`], it advertises no
+    /// transaction broadcast until
+    /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
+    #[must_use]
+    pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        Self {
+            native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
+                raw_blob_retention,
+            )
+            .with_follow_checkpoints(issues_checkpoints),
+            ..Self::from_serving_pair_slot(serving_pair_slot)
+        }
+    }
+}
+
+impl WalletServingQuery<(), PostgresLiveMempool> {
+    /// Builds the `ChainIndex` query of a deployment on `PostgreSQL` storage
+    /// over a slot of [canonical-only](WalletServingReadPair::canonical_only)
+    /// pairs.
+    ///
+    /// It reads the live mempool from the writer's mempool tables through
+    /// `mempool`, so it serves transaction lookup and mempool reads without
+    /// ingest control, and advertises no `WalletIndex` capability. It
+    /// advertises no transaction broadcast until
+    /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
+    #[must_use]
+    pub fn postgres_chain_index(
+        serving_pair_slot: WalletServingPairSlot,
+        mempool: PostgresLiveMempool,
+    ) -> Self {
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
+        Self {
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
+            serving_pair_slot: storage_only.serving_pair_slot,
+            broadcaster: (),
+            native_ingest: mempool,
+            tree_state_replays: storage_only.tree_state_replays,
+            compact_block_stream_sub_read_bytes: storage_only.compact_block_stream_sub_read_bytes,
+            broadcast_bytes: storage_only.broadcast_bytes,
+            node_verifications: None,
+            cold_transactions: None,
+        }
+    }
+}
+
+impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {
+    pub(crate) const fn postgres_live_mempool(&self) -> &PostgresLiveMempool {
+        &self.native_ingest
+    }
+
+    /// Reads the chain value pools from the query's node, bound to the epoch
+    /// the query served when the read started.
+    pub(crate) async fn node_chain_value_pools_at_tip(
+        &self,
+    ) -> Result<ChainValuePoolsAtTip, QueryError>
+    where
+        Broadcaster: NodeChainValuePools,
+    {
+        serving_read::record("chain_value_pools_at_tip", None, async {
+            let chain_epoch = self.capture_pair().chain_epoch();
+            self.track_broadcast_height();
+            let value_pools = self
+                .broadcaster
+                .chain_value_pools_at_tip()
+                .await
+                .map_err(QueryError::Node)?;
+            Ok(ChainValuePoolsAtTip::from_source(chain_epoch, value_pools))
+        })
+        .await
     }
 }
 
@@ -572,16 +666,14 @@ impl WalletServingQuery<(), AdmittedIngestControl> {
         serving_pair_slot: WalletServingPairSlot,
         ingest_control: AdmittedIngestControl,
     ) -> Self {
-        let raw_blob_retention = serving_pair_slot
-            .capture_ephemeral()
-            .canonical()
-            .raw_blob_retention();
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
                     raw_blob_retention,
                     &ingest_control,
-                ),
+                )
+                .with_follow_checkpoints(issues_checkpoints),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: ingest_control,
@@ -656,7 +748,7 @@ impl<NativeIngest>
     /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
     /// never with an absence.
     ///
-    /// `wallet.read.transaction_bytes_v2` is advertised only while the node
+    /// `chain.read.transaction_bytes_v2` is advertised only while the node
     /// passes verification against the served chain and reports archive
     /// storage: a pruned node can drop historical bodies. The task
     /// [`Self::spawn_node_readiness_probe`] starts re-evaluates it once per
@@ -685,7 +777,7 @@ impl<NativeIngest>
 
     /// Re-evaluates whether the node that supplies omitted transaction
     /// bodies is a verified archive, which gates
-    /// `wallet.read.transaction_bytes_v2`, and returns the outcome.
+    /// `chain.read.transaction_bytes_v2`, and returns the outcome.
     ///
     /// The readiness probe calls this once per poll interval; a query
     /// without a node byte source returns `false`.
@@ -885,18 +977,32 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         })
     }
 
+    /// Fills a mined transaction's body from `source` when the store omits
+    /// it, serving `prefetch`'s bytes when they match the committed digest.
+    /// A lookup that needs no body drops `prefetch`, which cancels it.
     async fn fill_transaction_body(
         pair: &WalletServingReadPair,
         lookup: &mut TransactionStatus,
         source: Option<&crate::cold_transaction::ColdTransactionSource>,
+        prefetch: Option<crate::TransactionBytesPrefetch>,
     ) -> Result<(), QueryError> {
         if let (TxStatus::Mined(mined), Some(source)) = (&mut lookup.status, source)
             && mined.raw_transaction_bytes.is_none()
         {
+            let fetch = async {
+                match prefetch {
+                    Some(prefetch) => {
+                        source
+                            .fetch_after_prefetch(pair.canonical(), mined.location, prefetch)
+                            .await
+                    }
+                    None => source.fetch(pair.canonical(), mined.location).await,
+                }
+            };
             let bytes = tokio::select! {
                 biased;
                 () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
-                bytes = source.fetch(pair.canonical(), mined.location) => bytes?,
+                bytes = fetch => bytes?,
             };
             mined.raw_transaction_bytes = Some(bytes);
         }
@@ -948,6 +1054,28 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
     /// Captures the current pair for a read that exposes no chain epoch.
     fn capture_pair(&self) -> Arc<WalletServingReadPair> {
         self.serving_pair_slot.capture_ephemeral()
+    }
+
+    /// Reads the retained chain epoch `chain_epoch_id`, answering from the
+    /// current pair without a read when it serves that epoch.
+    pub(crate) async fn retained_chain_epoch(
+        &self,
+        chain_epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, QueryError>
+    where
+        Self: Sync,
+    {
+        let pair = self.capture_pair();
+        if pair.chain_epoch().id == chain_epoch_id {
+            return Ok(Some(pair.chain_epoch()));
+        }
+        serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, move |pair| async move {
+            pair.canonical()
+                .chain_epoch_at(chain_epoch_id)
+                .await
+                .map_err(QueryError::canonical_read)
+        })
+        .await
     }
 
     /// Records the served height a broadcast node must reach, holding the
@@ -1038,6 +1166,7 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                         &pair,
                     )
                 }) {
+                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
                     return Ok(ControlFlow::Break((epoch, ready)));
                 }
                 let req_deadline = *deadline_ref.get_or_init(|| self.tree_state_replays.deadline());
@@ -1056,6 +1185,9 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 )
                 .await?
                 {
+                    if matches!(ready, ReadyState::Cached(_)) {
+                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                    }
                     return Ok(ControlFlow::Break((
                         epoch,
                         pair.remember_tip_ready_state(ready),
@@ -1125,6 +1257,13 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 .select(key, cache_gen, req_deadline, carried)?
             {
                 Selection::Ready(state) => {
+                    if at_epoch_id.is_some() {
+                        serving_read::read_at(pin, move |pair| async move {
+                            Self::chain_epoch(&pair, at_epoch_id)?;
+                            Self::confirm_cached_epoch(&pair, at_epoch_id).await
+                        })
+                        .await?;
+                    }
                     return Ok(ControlFlow::Break((epoch, ServedState::Ready(state))));
                 }
                 Selection::Waiting(subscription) => subscription,
@@ -1136,14 +1275,19 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             if !generation.ptr_eq(&Arc::downgrade(&pair)) {
                 return Ok(ControlFlow::Continue(subscription.carry(&slot)));
             }
+            let replaying = Arc::clone(&pair);
             let replayed = subscription
                 .replay_shared(slot, |cancelled| async move {
-                    read_missing_height(pair.canonical(), height, cancelled).await
+                    read_missing_height(replaying.canonical(), height, cancelled).await
                 })
                 .await?;
-            Ok(replayed.map_or(ControlFlow::Continue(None), |replayed| {
-                ControlFlow::Break((epoch, ServedState::Replayed(replayed)))
-            }))
+            let Some(replayed) = replayed else {
+                return Ok(ControlFlow::Continue(None));
+            };
+            // A read can join a replay that another read started before a
+            // reorg.
+            Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+            Ok(ControlFlow::Break((epoch, ServedState::Replayed(replayed))))
         })
         .await
     }
@@ -1182,6 +1326,67 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             });
         }
         Ok(chain_epoch)
+    }
+
+    /// Returns the epoch a tip read answers from.
+    ///
+    /// The pair read and validated its epoch when it was admitted, so an
+    /// unpinned tip on a pair no read has reported needs no storage read.
+    /// Any other tip is confirmed against the pair's snapshot, because a
+    /// `PostgreSQL` reorg can replace the tip before the next refresh retires
+    /// the pair: a pinned read is then refused, and an unpinned one answers
+    /// from the replacement.
+    async fn tip_epoch(
+        slot: &WalletServingPairSlot,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<ChainEpoch, QueryError> {
+        let pair = slot.capture_at(at_epoch_id);
+        let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
+        if at_epoch_id.is_none() && !pair.has_missing_table_file() {
+            return Ok(chain_epoch);
+        }
+        serving_read::read_pair(slot, pair, at_epoch_id, move |pair| async move {
+            Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+            Self::pinned(pair.chain_epoch(), at_epoch_id)
+        })
+        .await
+    }
+
+    /// Confirms that `pair` still serves its epoch before a read answers
+    /// from what the pair cached rather than from storage.
+    ///
+    /// A `PostgreSQL` reorg can replace the tip of a pair's snapshot before
+    /// the next refresh retires the pair, and an answer cached earlier still
+    /// names the replaced epoch. A pinned read, and any read of a pair that
+    /// another read already reported, confirms the snapshot first. Run inside
+    /// [`serving_read`], a pinned read is then refused, and an unpinned one
+    /// answers from the replacement.
+    async fn confirm_cached_epoch(
+        pair: &WalletServingReadPair,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(), QueryError> {
+        if at_epoch_id.is_some() || pair.has_missing_table_file() {
+            pair.canonical()
+                .validate_snapshot()
+                .await
+                .map_err(QueryError::canonical_read)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the latest tree-state checkpoint of `pair`, confirming its
+    /// epoch as [`Self::confirm_cached_epoch`] does.
+    ///
+    /// The pair loads its checkpoint once, so a caller can receive a load
+    /// that another read started before a reorg. The epoch is confirmed
+    /// after the checkpoint arrives, whoever loaded it.
+    async fn latest_checkpoint(
+        pair: &WalletServingReadPair,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<&Arc<CachedTreeState>, QueryError> {
+        let checkpoint = pair.latest_tree_state_checkpoint().await?;
+        Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+        Ok(checkpoint)
     }
 
     async fn block_id_at(
@@ -1268,8 +1473,34 @@ where
         )
     }
 
+    fn chain_coverage_at(&self, chain_epoch: &ChainEpoch) -> Option<zinder_core::ChainCoverage> {
+        self.serving_pair_slot
+            .with_pinned_and_current(chain_epoch.id, |answering, current| {
+                crate::data_coverage::chain_coverage_at(
+                    answering.canonical(),
+                    current.canonical(),
+                    &self.native_endpoint_capabilities,
+                    chain_epoch,
+                )
+            })
+    }
+
+    fn data_coverage_policy(&self) -> Option<crate::DataCoveragePolicy> {
+        Some(self.serving_pair_slot.with_ephemeral(|pair| {
+            crate::data_coverage::data_coverage_policy(
+                pair.canonical(),
+                &self.native_endpoint_capabilities,
+            )
+        }))
+    }
+
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities {
         &self.native_endpoint_capabilities
+    }
+
+    fn served_reorg_window_blocks(&self) -> Option<u32> {
+        self.serving_pair_slot
+            .with_ephemeral(|pair| pair.canonical().reorg_window_blocks())
     }
 
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
@@ -1292,15 +1523,35 @@ where
         serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
     }
 
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        self.serving_pair_slot
+            .with_ephemeral(|pair| pair.canonical().stream_token_authenticator())
+    }
+
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: zinder_core::BlockHash,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
+        serving_read::run(
+            "displaced_block_by_hash",
+            self.ephemeral_pin(at_epoch_id),
+            move |pair| async move {
+                pair.canonical()
+                    .displaced_block_by_hash(block_hash)
+                    .await
+                    .map_err(QueryError::canonical_read)
+            },
+        )
+        .await
+    }
+
     async fn visible_tip_block(
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<VisibleTipBlock, QueryError> {
-        // The pair read and validated its epoch when it was admitted, so the
-        // tip needs no storage read and no blocking hop.
         serving_read::record("visible_tip_block", None, async {
-            let pair = self.serving_pair_slot.capture_at(at_epoch_id);
-            let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
+            let chain_epoch = Self::tip_epoch(&self.serving_pair_slot, at_epoch_id).await?;
             Ok(VisibleTipBlock {
                 height: chain_epoch.visible_tip_height,
                 block_hash: chain_epoch.visible_tip_hash,
@@ -1343,6 +1594,7 @@ where
             }
             let pair = self.serving_pair_slot.capture_ephemeral();
             serving_read::read_ephemeral_pair(&self.serving_pair_slot, pair, |pair| async move {
+                Self::confirm_cached_epoch(&pair, None).await?;
                 Ok(ServedTipSnapshot {
                     chain_epoch: pair.chain_epoch(),
                     block_time_unix_seconds: pair.visible_tip_block_time().await?,
@@ -1357,11 +1609,8 @@ where
         &self,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<SettledTipBlock, QueryError> {
-        // The pair read and validated its epoch when it was admitted, so the
-        // settled tip needs no storage read.
         serving_read::record("settled_tip_block", None, async {
-            let pair = self.serving_pair_slot.capture_at(at_epoch_id);
-            let chain_epoch = Self::pinned(pair.chain_epoch(), at_epoch_id)?;
+            let chain_epoch = Self::tip_epoch(&self.serving_pair_slot, at_epoch_id).await?;
             Ok(SettledTipBlock {
                 height: chain_epoch.settled_tip_height,
                 block_hash: chain_epoch.settled_tip_hash,
@@ -1428,7 +1677,7 @@ where
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError> {
+    ) -> Result<CompactBlockAtEpoch, QueryError> {
         serving_read::run(
             "compact_block_at",
             self.pin(at_epoch_id),
@@ -1440,7 +1689,7 @@ where
                     .await
                     .map_err(QueryError::canonical_read)?
                     .ok_or_else(|| artifact_unavailable(ArtifactFamily::CompactBlock, height))?;
-                Ok(CompactBlock {
+                Ok(CompactBlockAtEpoch {
                     chain_epoch,
                     compact_block,
                 })
@@ -1604,7 +1853,7 @@ where
             move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 if !pair.canonical().raw_blob_retention().retains_block_blobs() {
-                    return Err(unavailable(WALLET_READ_FULL_BLOCK_AT_V1));
+                    return Err(unavailable(CHAIN_READ_FULL_BLOCK_AT_V1));
                 }
                 let block_blob = pair
                     .canonical()
@@ -1633,7 +1882,7 @@ where
             let pair = self.serving_pair_slot.capture_at(at_epoch_id);
             let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
             if !pair.canonical().raw_blob_retention().retains_block_blobs() {
-                return Err(unavailable(WALLET_READ_FULL_BLOCK_RANGE_V1));
+                return Err(unavailable(CHAIN_READ_FULL_BLOCK_RANGE_V1));
             }
             let (blocks, receiver) = mpsc::channel(FULL_BLOCK_STREAM_CHANNEL_CAPACITY);
             tokio::spawn(
@@ -1660,6 +1909,12 @@ where
         deadline: Option<tokio::time::Instant>,
     ) -> Result<TransactionStatus, QueryError> {
         serving_read::record("transaction_by_id", None, async {
+            // A store without transaction bodies needs the node's bytes for a
+            // mined transaction, so the node read runs beside the lookup.
+            let prefetch = self
+                .cold_transactions
+                .as_deref()
+                .and_then(|source| source.prefetch(transaction_id));
             let canonical = serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let lookup =
                     Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
@@ -1671,8 +1926,12 @@ where
                     .map_err(|_| QueryError::CanonicalTransactionReadTimedOut)??,
                 None => canonical.await?,
             };
-            let fill =
-                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref());
+            let fill = Self::fill_transaction_body(
+                &pair,
+                &mut lookup,
+                self.cold_transactions.as_deref(),
+                prefetch,
+            );
             match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, fill)
                     .await
@@ -1813,7 +2072,7 @@ where
                     NonZeroU16::new(u16::try_from(request.max_entries.get()).unwrap_or(u16::MAX))
                         .unwrap_or(NonZeroU16::MAX);
                 let page = pair
-                    .wallet()
+                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_HISTORY_V2)?
                     .address_transaction_history_range_page(
                         request.lock_hash,
                         BlockHeightRange::inclusive(request.start_height, request.end_height),
@@ -1875,7 +2134,7 @@ where
                     SpendStatusReadEnd::AllOutpoints
                 };
                 let statuses = pair
-                    .wallet()
+                    .wallet_for(capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2)?
                     .outpoint_spend_statuses(outpoints, end)
                     .await
                     .map_err(QueryError::wallet_read)?
@@ -1917,7 +2176,7 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 let confirmed_zat = pair
-                    .wallet()
+                    .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_BALANCES_V2)?
                     .total_address_balance(addresses)
                     .await
                     .map_err(QueryError::wallet_read)?;
@@ -1999,7 +2258,7 @@ where
             self.pin(at_epoch_id),
             move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let cached = pair.latest_tree_state_checkpoint().await?;
+                let cached = Self::latest_checkpoint(&pair, at_epoch_id).await?;
                 Ok(tree_state_response(chain_epoch, cached.state().clone()))
             },
         )
@@ -2023,7 +2282,7 @@ where
             }
             serving_read::read_at(self.ephemeral_pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let cached = pair.latest_tree_state_checkpoint().await?;
+                let cached = Self::latest_checkpoint(&pair, at_epoch_id).await?;
                 Ok(cached.to_hex(chain_epoch.network))
             })
             .await
@@ -2040,7 +2299,14 @@ where
             validate_subtree_root_range(subtree_root_range)?;
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                canonical_subtree_roots(pair.canonical(), chain_epoch, subtree_root_range).await
+                let roots =
+                    canonical_subtree_roots(pair.canonical(), chain_epoch, subtree_root_range)
+                        .await?;
+                // A range past the completed subtrees reads no storage.
+                if roots.subtree_roots.is_empty() {
+                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                }
+                Ok(roots)
             })
             .await
         })
@@ -2112,6 +2378,19 @@ where
         .await
     }
 
+    async fn chain_events_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, QueryError> {
+        serving_read::read_at(self.pin(None), move |pair| async move {
+            pair.canonical()
+                .wallet_chain_event_resume_point(family)
+                .await
+                .map_err(QueryError::canonical_read)
+        })
+        .await
+    }
+
     async fn broadcast_transaction(
         &self,
         raw_transaction: RawTransactionBytes,
@@ -2119,9 +2398,9 @@ where
         serving_read::record("broadcast_transaction", None, async {
             if !self
                 .native_endpoint_capabilities
-                .contains(WALLET_BROADCAST_TRANSACTION_V1)
+                .contains(CHAIN_BROADCAST_TRANSACTION_V1)
             {
-                return Err(unavailable(WALLET_BROADCAST_TRANSACTION_V1));
+                return Err(unavailable(CHAIN_BROADCAST_TRANSACTION_V1));
             }
             let reservation = self
                 .broadcast_bytes
@@ -2613,16 +2892,16 @@ mod tree_state_replay_limit_tests {
 
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    use zinder_core::{BlockHeight, Network};
+    use zinder_core::{BlockHeight, ChainEpochId, Network};
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
         sample_regtest_upgrade_activations,
     };
 
     use crate::{
-        QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
+        QueryError, RocksDbCanonicalReader, RocksDbWalletReader, TreeState, WalletQueryApi,
         WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
-        observed_canonical_reader::ObservedCanonicalReader,
+        observed_canonical_reader::{ObservedCanonicalReader, ReplayGate},
         tree_state_replay_limit::TreeStateReplayLimit,
     };
 
@@ -2681,6 +2960,113 @@ mod tree_state_replay_limit_tests {
             query.tree_state_at(reconstructed, None).await?.height,
             reconstructed
         );
+        Ok(())
+    }
+
+    /// A query serving a chain through an observed reader whose replays wait
+    /// for `replays`, and the epoch the chain is served at.
+    struct HeldReplayQuery {
+        _store: WalletServingStoreFixture,
+        reader: Arc<ObservedCanonicalReader>,
+        replays: Arc<ReplayGate>,
+        query: WalletServingQuery<()>,
+        pin: ChainEpochId,
+    }
+
+    fn held_replay_query(blocks: u32) -> Result<HeldReplayQuery, Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(blocks);
+        let mut store =
+            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let (canonical, wallet) = store.take_readers()?;
+        let (reader, replays) =
+            ObservedCanonicalReader::holding_replays(RocksDbCanonicalReader::new(canonical)?);
+        let reader = Arc::new(reader);
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::<ObservedCanonicalReader>::clone(&reader),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let pin = pair.chain_epoch().id;
+        Ok(HeldReplayQuery {
+            _store: store,
+            reader,
+            replays,
+            query: WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair)),
+            pin,
+        })
+    }
+
+    fn refuses_pin(answer: &Result<TreeState, QueryError>, pin: ChainEpochId) -> bool {
+        matches!(
+            answer,
+            Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if *chain_epoch_id == pin
+        )
+    }
+
+    /// A pinned read that receives the pair's checkpoint load, which another
+    /// read started before a reorg replaced the pinned tip, is refused.
+    #[tokio::test]
+    async fn a_pinned_read_joining_a_checkpoint_load_from_before_a_reorg_is_refused()
+    -> Result<(), Box<dyn Error>> {
+        let HeldReplayQuery {
+            _store,
+            reader,
+            replays,
+            query,
+            pin,
+        } = held_replay_query(5)?;
+        replays.release();
+        let loads = reader.hold_latest_checkpoints();
+        let request = || {
+            let query = query.clone();
+            tokio::spawn(async move { query.latest_tree_state_checkpoint(Some(pin)).await })
+        };
+        let first = request();
+        loads.replay_started().await;
+        reader.replace_snapshot();
+        let joined = request();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!joined.is_finished(), "the second read joins the load");
+        loads.release();
+
+        for (name, answer) in [("first", first.await?), ("joined", joined.await?)] {
+            assert!(refuses_pin(&answer, pin), "{name} read answered {answer:?}");
+        }
+        Ok(())
+    }
+
+    /// A pinned read that joins a tree-state replay, which another read
+    /// started before a reorg replaced the pinned tip, is refused.
+    #[tokio::test]
+    async fn a_pinned_read_joining_a_replay_from_before_a_reorg_is_refused()
+    -> Result<(), Box<dyn Error>> {
+        let HeldReplayQuery {
+            _store,
+            reader,
+            replays,
+            query,
+            pin,
+        } = held_replay_query(3)?;
+        let height = BlockHeight::new(2);
+        let request = || {
+            let query = query.clone();
+            tokio::spawn(async move { query.tree_state_at(height, Some(pin)).await })
+        };
+        let first = request();
+        replays.replay_started().await;
+        reader.replace_snapshot();
+        let joined = request();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while query.tree_state_replays.waiter_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        replays.release();
+
+        for (name, answer) in [("first", first.await?), ("joined", joined.await?)] {
+            assert!(refuses_pin(&answer, pin), "{name} read answered {answer:?}");
+        }
+        assert_eq!(replays.runs.load(std::sync::atomic::Ordering::Relaxed), 1);
         Ok(())
     }
 
@@ -3377,17 +3763,17 @@ mod compact_block_stream_tests {
     use std::{error::Error, num::NonZeroU32, sync::Arc, time::Duration};
 
     use tokio_stream::StreamExt as _;
-    use tonic::{Code, Request};
+    use tonic::{Code, Request, Response, Status};
     use zinder_core::{BlockHeight, BlockHeightRange, ChainEpochId, Network};
-    use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
+    use zinder_proto::v1::chain::{self, chain_index_server::ChainIndex as ChainIndexService};
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture,
         WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
 
     use crate::{
-        AdmittedIngestControl, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
-        WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot,
+        AdmittedIngestControl, NativeIndexGrpcAdapter, QueryError, RocksDbCanonicalReader,
+        RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot,
         WalletServingQuery, WalletServingReadPair,
     };
 
@@ -3424,11 +3810,21 @@ mod compact_block_stream_tests {
     /// A native adapter over three blocks that serves one stream at once,
     /// whose stream reads keep at most `sub_read_bytes` each.
     struct OneStreamAdapter {
-        adapter: WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: NativeIndexGrpcAdapter<NativeQuery>,
         /// Counts the canonical reads the adapter's streams issue.
         reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
+        pair: Arc<WalletServingReadPair>,
+        pair_slot: WalletServingPairSlot,
         _store: WalletServingStoreFixture,
         _ingest: IngestControlFixture,
+    }
+
+    impl OneStreamAdapter {
+        /// Publishes the current pair again, which wakes waiting follow
+        /// streams without changing what they read.
+        fn republish(&self) {
+            self.pair_slot.publish_for_test(Arc::clone(&self.pair));
+        }
     }
 
     async fn one_stream_adapter(sub_read_bytes: usize) -> Result<OneStreamAdapter, Box<dyn Error>> {
@@ -3441,28 +3837,32 @@ mod compact_block_stream_tests {
                 RocksDbCanonicalReader::new(canonical)?,
             ),
         );
-        let slot = WalletServingPairSlot::new(Arc::new(WalletServingReadPair::new(
+        let pair = Arc::new(WalletServingReadPair::new(
             Arc::<crate::observed_canonical_reader::ObservedCanonicalReader>::clone(&reader),
             Arc::new(RocksDbWalletReader::new(wallet)),
-        )?));
+        )?);
+        let slot = WalletServingPairSlot::new(Arc::clone(&pair));
         let ingest_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
         let ingest_control =
             AdmittedIngestControl::connect(ingest_fixture.endpoint(), None, Network::ZcashRegtest)
                 .await?;
-        let mut query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
+        let mut query =
+            WalletServingQuery::from_admitted_native_serving_pair(slot.clone(), ingest_control);
         query.compact_block_stream_sub_read_bytes = sub_read_bytes;
-        let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
+        let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
             .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
         Ok(OneStreamAdapter {
             adapter,
             reader,
+            pair,
+            pair_slot: slot,
             _store: store,
             _ingest: ingest_fixture,
         })
     }
 
-    fn range_request(end_height: u32) -> Request<wallet::CompactBlocksInRangeRequest> {
-        Request::new(wallet::CompactBlocksInRangeRequest {
+    fn range_request(end_height: u32) -> Request<chain::CompactBlocksInRangeRequest> {
+        Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height,
             at_epoch_id: None,
@@ -3474,11 +3874,11 @@ mod compact_block_stream_tests {
     /// Asserts that opening a stream is refused at once because the only
     /// slot is still taken.
     async fn assert_slot_taken(
-        adapter: &WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: &NativeIndexGrpcAdapter<NativeQuery>,
     ) -> Result<(), Box<dyn Error>> {
         let opened = tokio::time::timeout(
             Duration::from_secs(1),
-            WalletQueryService::compact_blocks_in_range(adapter, range_request(3)),
+            ChainIndexService::compact_blocks_in_range(adapter, range_request(3)),
         )
         .await
         .map_err(|_| "a stream took the slot a queued read still needs")?;
@@ -3491,11 +3891,11 @@ mod compact_block_stream_tests {
 
     /// Waits until a stream opens again once the queued read has ended.
     async fn wait_for_free_slot(
-        adapter: &WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: &NativeIndexGrpcAdapter<NativeQuery>,
     ) -> Result<(), Box<dyn Error>> {
         let started = std::time::Instant::now();
         loop {
-            match WalletQueryService::compact_blocks_in_range(adapter, range_request(3)).await {
+            match ChainIndexService::compact_blocks_in_range(adapter, range_request(3)).await {
                 Ok(_) => return Ok(()),
                 Err(status) if status.code() == Code::ResourceExhausted => {}
                 Err(status) => return Err(format!("unexpected status {status:?}").into()),
@@ -3505,6 +3905,182 @@ mod compact_block_stream_tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    fn follow_request() -> Request<chain::FollowBlocksRequest> {
+        Request::new(chain::FollowBlocksRequest {
+            start: Some(chain::follow_blocks_request::Start::FromHeight(1)),
+            family: chain::ChainEventStreamFamily::Visible as i32,
+        })
+    }
+
+    /// Reads `follow` until it settles the block at `height`, the last step
+    /// the stream queues over the three-block fixture.
+    async fn read_through_settle(
+        follow: &mut (impl tokio_stream::Stream<Item = Result<chain::FollowBlocksStep, Status>> + Unpin),
+        height: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        loop {
+            let step = next_follow_step(follow).await?;
+            if matches!(&step, chain::follow_blocks_step::Step::Settle(settle)
+                if settle.settled_tip.as_ref().is_some_and(|tip| tip.height == height))
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads `follow` until it applies the block at `height`.
+    async fn read_through_apply(
+        follow: &mut (impl tokio_stream::Stream<Item = Result<chain::FollowBlocksStep, Status>> + Unpin),
+        height: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        loop {
+            let step = next_follow_step(follow).await?;
+            if matches!(&step, chain::follow_blocks_step::Step::Apply(apply)
+                if apply.block.as_ref().is_some_and(|block| block.height == height))
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn next_follow_step(
+        follow: &mut (impl tokio_stream::Stream<Item = Result<chain::FollowBlocksStep, Status>> + Unpin),
+    ) -> Result<chain::follow_blocks_step::Step, Box<dyn Error>> {
+        let step = tokio::time::timeout(Duration::from_secs(5), follow.next())
+            .await
+            .map_err(|_| "the follow stream sent nothing")?
+            .ok_or("the follow stream ended")??
+            .step
+            .ok_or("a step without a body")?;
+        Ok(step)
+    }
+
+    /// Retries `open` while every stream slot is taken.
+    async fn open_when_free<T, Open, Opening>(open: Open) -> Result<T, Box<dyn Error>>
+    where
+        Open: Fn() -> Opening,
+        Opening: std::future::Future<Output = Result<Response<T>, Status>>,
+    {
+        let started = std::time::Instant::now();
+        loop {
+            match open().await {
+                Ok(opened) => return Ok(opened.into_inner()),
+                Err(status) if status.code() == Code::ResourceExhausted => {}
+                Err(status) => return Err(format!("unexpected status {status:?}").into()),
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                return Err("no stream slot was returned".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `FollowBlocks` shares the compact-block stream slots: it is refused
+    /// while every slot is taken, and a stream that delivered its blocks
+    /// holds no slot while it waits for more.
+    #[tokio::test]
+    async fn a_follow_stream_holds_a_compact_block_slot_only_while_a_pass_runs()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let range = ChainIndexService::compact_blocks_in_range(adapter, range_request(3)).await?;
+        let refused = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await
+            .err()
+            .map(|status| status.code());
+        assert_eq!(refused, Some(Code::ResourceExhausted));
+        drop(range);
+
+        let mut follow =
+            open_when_free(|| ChainIndexService::follow_blocks(adapter, follow_request())).await?;
+        read_through_settle(&mut follow, 3).await?;
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow stream keeps its slot until the client takes every step it
+    /// queued, so queued blocks count against the slot limit.
+    #[tokio::test]
+    async fn a_follow_stream_keeps_its_slot_until_its_queued_steps_are_taken()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        // Gives the stream time to queue its blocks and find nothing more.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_slot_taken(adapter).await?;
+
+        read_through_apply(&mut follow, 3).await?;
+        assert_slot_taken(adapter).await?;
+        read_through_settle(&mut follow, 3).await?;
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow stream whose pass fails keeps its slot until the client takes
+    /// every step queued before the failure, and the failure itself.
+    #[tokio::test]
+    async fn a_failed_follow_pass_keeps_its_slot_until_its_queued_steps_are_taken()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        // The first pass reads no header, so the second pass's check that
+        // the caller's block is still on the chain fails.
+        fixture.reader.fail_next_header_read();
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        // Gives the stream time to queue its blocks and fail its next pass.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_slot_taken(adapter).await?;
+
+        read_through_settle(&mut follow, 3).await?;
+        assert_slot_taken(adapter).await?;
+        let failure = tokio::time::timeout(Duration::from_secs(5), follow.next())
+            .await
+            .map_err(|_| "the follow stream sent nothing")?;
+        match failure {
+            Some(Err(status)) if status.code() == Code::NotFound => {}
+            other => return Err(format!("expected the failed pass, got {other:?}").into()),
+        }
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow stream that needs a slot while every slot is taken keeps
+    /// sending `Idle` steps until one frees.
+    #[tokio::test]
+    async fn a_follow_stream_reports_idle_while_it_waits_for_a_slot() -> Result<(), Box<dyn Error>>
+    {
+        let mut fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        fixture.adapter = fixture
+            .adapter
+            .with_follow_idle_interval(Duration::from_millis(100));
+        let adapter = &fixture.adapter;
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        read_through_settle(&mut follow, 3).await?;
+        let range = open_when_free(|| {
+            ChainIndexService::compact_blocks_in_range(adapter, range_request(3))
+        })
+        .await?;
+
+        // The publication starts a pass, which waits for the slot the range
+        // holds.
+        fixture.republish();
+        for _ in 0..3 {
+            let step = next_follow_step(&mut follow).await?;
+            assert!(
+                matches!(step, chain::follow_blocks_step::Step::Idle(_)),
+                "unexpected step {step:?}"
+            );
+        }
+        drop(range);
+        let step = next_follow_step(&mut follow).await?;
+        assert!(matches!(step, chain::follow_blocks_step::Step::Idle(_)));
+        Ok(())
     }
 
     fn one_blocking_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -3529,12 +4105,42 @@ mod compact_block_stream_tests {
 
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
-            WalletQueryService::compact_blocks_in_range(adapter, range_request(3)),
+            ChainIndexService::compact_blocks_in_range(adapter, range_request(3)),
         )
         .await;
         assert!(cancelled.is_err(), "the stream opened without reading");
         let competing =
-            WalletQueryService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
+            ChainIndexService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
+        assert!(matches!(competing, Err(status) if status.code() == Code::ResourceExhausted));
+
+        held_pool.release().await?;
+        wait_for_free_slot(adapter).await
+    }
+
+    /// A follow request cancelled while its first pass waits on the blocking
+    /// pool keeps its stream slot until that pass ends.
+    #[test]
+    fn a_cancelled_follow_open_keeps_its_slot_until_its_first_pass_ends()
+    -> Result<(), Box<dyn Error>> {
+        one_blocking_thread_runtime()?.block_on(cancel_a_follow_while_its_first_pass_waits())
+    }
+
+    async fn cancel_a_follow_while_its_first_pass_waits() -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        let held_pool = HeldBlockingPool::hold().await?;
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(100),
+            ChainIndexService::follow_blocks(adapter, follow_request()),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the follow stream opened without reading"
+        );
+        let competing =
+            ChainIndexService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
         assert!(matches!(competing, Err(status) if status.code() == Code::ResourceExhausted));
 
         held_pool.release().await?;
@@ -3552,7 +4158,7 @@ mod compact_block_stream_tests {
     async fn drop_a_stream_while_its_next_read_waits() -> Result<(), Box<dyn Error>> {
         let fixture = one_stream_adapter(1).await?;
         let adapter = &fixture.adapter;
-        let mut stream = WalletQueryService::compact_blocks_in_range(adapter, range_request(3))
+        let mut stream = ChainIndexService::compact_blocks_in_range(adapter, range_request(3))
             .await?
             .into_inner();
         assert_eq!(fixture.reader.reads(), 1, "only the first page was read");
@@ -3645,10 +4251,10 @@ mod compact_block_stream_tests {
     }
 
     struct NativeCompactScan {
-        adapter: WalletQueryGrpcAdapter<NativeQuery>,
+        adapter: NativeIndexGrpcAdapter<NativeQuery>,
         pair: Arc<WalletServingReadPair>,
         reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
-        blocks: Vec<zinder_core::CompactBlockArtifact>,
+        blocks: Vec<zinder_core::CompactBlock>,
         _store: WalletServingStoreFixture,
         _ingest: IngestControlFixture,
     }
@@ -3671,7 +4277,7 @@ mod compact_block_stream_tests {
                         action.nullifier[0] = nullifier_tag;
                     }
                 }
-                chain = chain.with_compact_block_artifact(zinder_core::CompactBlockArtifact::new(
+                chain = chain.with_compact_block_artifact(zinder_core::CompactBlock::new(
                     block.block_id,
                     block.previous_block_hash,
                     block.time,
@@ -3701,7 +4307,7 @@ mod compact_block_stream_tests {
                 admitted,
             );
             query.compact_block_stream_sub_read_bytes = 1;
-            let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
+            let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default())
                 .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
             Ok(Self {
                 adapter,
@@ -3713,8 +4319,16 @@ mod compact_block_stream_tests {
             })
         }
 
-        fn expected_view(&self) -> wallet::ChainView {
-            zinder_store::chain_view_message(self.pair.chain_epoch())
+        /// The range header's view, which carries no writer attestation here.
+        fn expected_view(&self) -> chain::ChainView {
+            let mut view = crate::data_coverage::served_chain_view_for_test(
+                &self.pair,
+                self.pair.chain_epoch(),
+            );
+            view.freshness = Some(zinder_proto::wire::chain_freshness_message(
+                &zinder_core::ChainFreshness::unknown(),
+            ));
+            view
         }
 
         /// One read per block, plus the read of the tail hashes when the range
@@ -3724,7 +4338,7 @@ mod compact_block_stream_tests {
             start.abs_diff(end) as usize + 1 + usize::from(start.max(end) > settled_tip)
         }
 
-        fn expected_blocks(&self, start: u32, end: u32) -> Vec<&zinder_core::CompactBlockArtifact> {
+        fn expected_blocks(&self, start: u32, end: u32) -> Vec<&zinder_core::CompactBlock> {
             let mut blocks: Vec<_> = self
                 .blocks
                 .iter()
@@ -3737,18 +4351,18 @@ mod compact_block_stream_tests {
         }
 
         async fn assert_compact_range(&self, start: u32, end: u32) -> Result<(), Box<dyn Error>> {
-            use wallet::compact_blocks_in_range_chunk::Body;
+            use chain::compact_blocks_in_range_chunk::Body;
             use zinder_core::CompactPool;
             use zinder_proto::wire::compact_block_message_for_pools;
             let reads = self.reader.reads();
-            let mut stream = WalletQueryService::compact_blocks_in_range(
+            let mut stream = ChainIndexService::compact_blocks_in_range(
                 &self.adapter,
-                Request::new(wallet::CompactBlocksInRangeRequest {
+                Request::new(chain::CompactBlocksInRangeRequest {
                     start_height: start,
                     end_height: end,
                     at_epoch_id: Some(self.pair.chain_epoch().id.value()),
                     at_visible_tip: None,
-                    pool_types: vec![wallet::CompactPool::Orchard as i32],
+                    pool_types: vec![chain::CompactPool::Orchard as i32],
                 }),
             )
             .await?
@@ -3757,7 +4371,7 @@ mod compact_block_stream_tests {
                 stream.next().await.ok_or("missing chain view")??.body,
                 Some(Body::Header(self.expected_view()))
             );
-            let outcome = WalletQueryService::compact_nullifiers_in_range(
+            let outcome = ChainIndexService::compact_nullifiers_in_range(
                 &self.adapter,
                 nullifier_request(start, end),
             )
@@ -3780,9 +4394,9 @@ mod compact_block_stream_tests {
         }
 
         async fn assert_nullifier_range(&self, start: u32, end: u32) -> Result<(), Box<dyn Error>> {
-            use wallet::compact_nullifiers_in_range_chunk::Body;
+            use chain::compact_nullifiers_in_range_chunk::Body;
             let reads = self.reader.reads();
-            let mut stream = WalletQueryService::compact_nullifiers_in_range(
+            let mut stream = ChainIndexService::compact_nullifiers_in_range(
                 &self.adapter,
                 nullifier_request(start, end),
             )
@@ -3812,8 +4426,8 @@ mod compact_block_stream_tests {
     }
 
     fn assert_orchard_projection(
-        block: wallet::CompactBlockNullifiers,
-        expected: &zinder_core::CompactBlockArtifact,
+        block: chain::CompactBlockNullifiers,
+        expected: &zinder_core::CompactBlock,
     ) -> Result<(), Box<dyn Error>> {
         let block = zinder_proto::wire::compact_block_nullifiers_from_message(block)?;
         assert_eq!(block.height, expected.height());
@@ -3841,13 +4455,13 @@ mod compact_block_stream_tests {
         Ok(())
     }
 
-    fn nullifier_request(start: u32, end: u32) -> Request<wallet::CompactNullifiersInRangeRequest> {
-        Request::new(wallet::CompactNullifiersInRangeRequest {
+    fn nullifier_request(start: u32, end: u32) -> Request<chain::CompactNullifiersInRangeRequest> {
+        Request::new(chain::CompactNullifiersInRangeRequest {
             start_height: start,
             end_height: end,
             at_epoch_id: None,
             at_visible_tip: None,
-            pool_types: vec![wallet::CompactPool::Orchard as i32],
+            pool_types: vec![chain::CompactPool::Orchard as i32],
         })
     }
 
@@ -3869,11 +4483,11 @@ mod compact_block_stream_tests {
     #[tokio::test]
     async fn native_nullifier_capability_covers_structured_only_readers()
     -> Result<(), Box<dyn Error>> {
-        use zinder_proto::capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1;
+        use zinder_proto::capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1;
         let scan = NativeCompactScan::new(false).await?;
-        let server = WalletQueryService::server_info(
+        let server = ChainIndexService::server_info(
             &scan.adapter,
-            Request::new(wallet::ServerInfoRequest {}),
+            Request::new(chain::ServerInfoRequest {}),
         )
         .await?
         .into_inner()
@@ -3884,7 +4498,7 @@ mod compact_block_stream_tests {
             server
                 .capabilities
                 .iter()
-                .any(|capability| capability == WALLET_READ_COMPACT_NULLIFIER_RANGE_V1)
+                .any(|capability| capability == CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1)
         );
         scan.assert_nullifier_range(1, 4).await?;
         scan.assert_nullifier_range(4, 1).await
@@ -3895,7 +4509,7 @@ mod compact_block_stream_tests {
         use tonic_types::StatusExt as _;
         one_blocking_thread_runtime()?.block_on(async {
             let scan = NativeCompactScan::new(true).await?;
-            let mut stream = WalletQueryService::compact_nullifiers_in_range(
+            let mut stream = ChainIndexService::compact_nullifiers_in_range(
                 &scan.adapter,
                 nullifier_request(4, 1),
             )
@@ -3904,9 +4518,9 @@ mod compact_block_stream_tests {
             let held_pool = HeldBlockingPool::hold().await?;
             assert!(matches!(
                 stream.next().await.ok_or("missing chain view")??.body,
-                Some(wallet::compact_nullifiers_in_range_chunk::Body::Header(_))
+                Some(chain::compact_nullifiers_in_range_chunk::Body::Header(_))
             ));
-            let Some(wallet::compact_nullifiers_in_range_chunk::Body::Block(first)) =
+            let Some(chain::compact_nullifiers_in_range_chunk::Body::Block(first)) =
                 stream.next().await.ok_or("missing first block")??.body
             else {
                 return Err("expected first nullifier block".into());

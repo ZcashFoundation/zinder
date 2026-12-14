@@ -15,8 +15,9 @@ Conventions:
   transaction ID, error text, or user input.
 - `service` and `network` labels appear only on `zinder_build_info` and the
   `zinder_readiness_*` and `zinder_materialized_view_identity_info` series, and
-  `network` alone also appears on `zinder_supervisor_ready` and
-  `zinder_supervisor_role_ready`. Your scrape configuration supplies the target
+  `network` alone also appears on `zinder_supervisor_ready`,
+  `zinder_supervisor_role_ready`, `zinder_supervisor_role_restarts_total`, and
+  `zinder_supervisor_role_last_exit_code`. Your scrape configuration supplies the target
   identity for the rest.
 - A histogram whose name ends in `_duration_seconds` exports Prometheus
   buckets, as do
@@ -129,6 +130,8 @@ Other signals that need attention when they keep rising:
 | `zinder_materialized_view_identity_info` | gauge | `service`, `network`, `identity` | 1 for each Explorer view store identity the runtime admitted. |
 | `zinder_supervisor_ready` | gauge | `mode`, `preset`, `network` | 1 when the `zinder serve` or `zinder index` supervisor's required roles are all ready. |
 | `zinder_supervisor_role_ready` | gauge | `role`, `network` | 1 when the supervised role reports ready on its loopback `/readyz`, 0 otherwise. |
+| `zinder_supervisor_role_restarts_total` | counter | `role`, `network` | Times the supervisor has restarted a role that fails alone. |
+| `zinder_supervisor_role_last_exit_code` | gauge | `role`, `network` | The status the role last stopped with: its exit code, or 128 plus the signal that ended it, such as 137 for `SIGKILL`. Absent until the role stops; a restart that fails to start the process leaves it unchanged. |
 | `zinder_startup_phase_duration_seconds` | histogram | `phase`, `outcome` | Duration of each [startup phase](../architecture/service-operations.md). |
 | `zinder_chain_tip_visibility_delay_seconds` | histogram | `stage` | How long a new tip took to reach one stage of becoming visible to wallets. See [Chain-tip visibility](#chain-tip-visibility). |
 
@@ -138,7 +141,7 @@ For the single-volume image use the ingest cgroup series once per container.
 Ingest's `zinder_ingest_process_rss_*` series also sample its own process.
 
 Besides these series, the projector exports only its
-[wallet build stages and temporary-file peaks](#zinder-projector). Its wallet store exports no
+[wallet build stages, following steps, and temporary-file peaks](#zinder-projector). Its wallet store exports no
 `zinder_store_*` metrics. `zinder-compat-cipherscan` exports only the series in
 this table, on its operational endpoint (`127.0.0.1:9108` when it runs
 standalone).
@@ -162,8 +165,12 @@ tip reaches readers along separate paths:
 
 - The chain-event stream, from `event_sent` to `event_received`, lets the
   compatibility runtime end its `GetMempoolStream` responses at a tip change.
-- The projector polls the writer's `EventPage` on its own 250-millisecond timer,
-  so `projector_applied` does not wait for `event_received`.
+  The writer sends a commit's event as soon as the commit returns; an idle
+  stream re-reads the event log every 250 milliseconds only as a fallback.
+- The projector subscribes to the same stream and reads the writer's
+  `EventPage` as soon as a commit's event arrives, with its own timer,
+  `projector.follow.poll_interval_ms` (250 milliseconds by default), as the
+  fallback.
 - A wallet-serving reader publishes a pair only once the projector has applied
   the commit, so its `reader_published` follows `projector_applied`.
 - A light-wallet reader refreshes its canonical secondary on its own timer and
@@ -230,7 +237,7 @@ no `reader_published` sample.
 | `zinder_ingest_source_request_duration_seconds` | histogram | `operation`, `status`, `error_class` | Duration of ingest's node requests. |
 | `zinder_ingest_source_retry_total` | counter | `operation` | Node requests retried within one call. |
 | `zinder_ingest_source_fetch_active` | gauge | `operation` | Node fetches in flight. |
-| `zinder_ingest_historical_work_gate_open` | gauge | | 1 when ingest follows the tip, so tree-state densification and tree-state verification may run. |
+| `zinder_ingest_historical_work_gate_open` | gauge | | 1 when ingest follows the tip, so tree-state densification, tree-state verification, and spent-output recording may run. |
 | `zinder_ingest_tree_state_densification_strides_total` | counter | `outcome` | Settled 100-block strides the densification pass finished: `densified` when the writer committed it, even with no rows left to add, or `integrity_failure` when its stored blocks or checkpoints are damaged or do not replay to each other. Any `integrity_failure` is store damage. The pass skips that stride and holds its recorded progress below it, so it examines the stride again after ingest restarts. |
 | `zinder_ingest_tree_state_densification_remaining_strides` | gauge | | Strides the pass has found in its current scan chunk and not finished yet. |
 | `zinder_ingest_tree_state_densification_watermark_height` | gauge | | Height through which the pass has recorded every settled stride as satisfying the selection. |
@@ -239,6 +246,13 @@ no `reader_published` sample.
 | `zinder_ingest_tree_state_densification_replayed_commitments_total` | counter | | Note commitments the pass appended while replaying strides. |
 | `zinder_ingest_tree_state_densification_stride_duration_seconds` | histogram | | Time to replay one stride. |
 | `zinder_ingest_tree_state_densification_retries_total` | counter | | Steps the pass retried after a store or writer error. |
+| `zinder_ingest_spent_outputs_recorded_height` | gauge | | Highest height whose spent outputs the store has recorded, read at each step of the recording pass. Every visible block from the first retained block through it has a record. It reads 0 while nothing is recorded, such as after a replacement removes every record. |
+| `zinder_ingest_spent_output_resolutions_total` | counter | `source` | Distinct spent outputs the recording pass resolved: `run` when the resolved run created them, `cache` when an earlier run's kept outputs held them, `canonical` when the pass read the block that created them, or `below_retained_floor` when they were created below a checkpointed store's first retained block. |
+| `zinder_ingest_spent_output_creating_block_reads_total` | counter | | Creating blocks the recording pass read from canonical storage. |
+| `zinder_ingest_spent_output_recorded_bytes_total` | counter | | Encoded bytes of the spent-output rows the recording pass committed, before compression. |
+| `zinder_ingest_spent_output_cached_outputs` | gauge | | Unspent outputs the recording pass keeps between runs. |
+| `zinder_ingest_spent_output_runs_refused_total` | counter | | Runs the writer refused because they no longer extended the recorded heights on its chain, as after a reorg. The pass resolves them again. |
+| `zinder_ingest_spent_output_recording_retries_total` | counter | | Steps the recording pass retried after a store or writer error. |
 | `zinder_ingest_tree_state_verification_rows_total` | counter | | Stored tree-state checkpoint rows the verification pass checked and found intact. |
 | `zinder_ingest_tree_state_verification_mismatches_total` | counter | | Rows or table blocks that failed verification, including recorded damage a restart confirmed and a recorded row a restart found gone. Any increase is store damage: ingest reports `canonical_store_damaged` and the pass stops. |
 | `zinder_ingest_tree_state_verification_watermark_height` | gauge | | Height the current verification cycle continues from. It returns to 0 when a cycle ends. |
@@ -373,19 +387,11 @@ This series appears with or without fallbacks.
 | `zinder_materialized_view_write_bytes_total` | counter | `consumer`, `source` | Bytes written to the view store. |
 | `zinder_materialized_view_tailer_ticks_total` | counter | `status`, `error_class` | Iterations of the loop that follows new chain events. |
 | `zinder_materialized_view_tailer_tick_duration_seconds` | histogram | `status`, `error_class` | Duration of each iteration. |
-| `zinder_materialized_view_prevout_resolutions_total` | counter | `source`, `cache` | Spent outputs resolved, by where they were found: `range`, `cache`, or `canonical`. |
-| `zinder_materialized_view_prevout_block_reads_total` | counter | `cache` | Canonical blocks read to resolve spent outputs. |
-| `zinder_materialized_view_prevout_cache_outputs` | gauge | `cache` | Unspent outputs held by the `replay` or `ranking_build` cache. |
-| `zinder_materialized_view_prevout_cache_evicted_outputs_total` | counter | `cache` | Outputs evicted to stay within the cache bound. |
 | `zinder_materialized_view_transparent_address_ranking_build_pending` | gauge | | 1 while a transparent-address ranking build is pending. |
 | `zinder_materialized_view_transparent_address_ranking_build_height` | gauge | | Height the ranking build has applied. |
 | `zinder_materialized_view_transparent_address_ranking_build_target_height` | gauge | | Height the ranking build is moving toward. |
 | `zinder_materialized_view_replay_waiting_for_ranking_build` | gauge | | 1 while replay waits for the ranking build to catch up. |
 | `zinder_materialized_view_rocksdb_property` | gauge | `consumer`, `property`, `store_role` | RocksDB properties of the view store. |
-
-A `canonical` share of `zinder_materialized_view_prevout_resolutions_total`
-that stays high after warm-up, with a rising eviction count, means the cache
-is too small for the range being replayed.
 
 ### Process memory
 
@@ -415,6 +421,9 @@ missing when the host does not expose its source.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zinder_store_canonical_secondary_live_tail_reopens_total` | counter | | Fresh canonical-secondary opens attempted after a live-tail replay row was missing during catch-up or wallet replay. Counts failed opens as well as successful recovery. |
+| `zinder_projector_following_stage_duration_seconds` | histogram | `stage` | Wall time of each step of continuous wallet following: `converge` (catching the canonical secondary up and reading the writer's status until the writer attests it or it holds unapplied events), `event_page` (reading and validating the retained event page past the wallet), `plan` (planning the next transition), and `apply` (applying and verifying it). Each step is recorded once it returns, whatever its outcome, so a page that asks to reconverge or a refused or failed transition counts too. A caught-up projector records `converge` on every check, so its count also counts the follow loop's wakes. |
+| `zinder_projector_wallet_transition_step_duration_seconds` | histogram | `step` | Wall time of each step of one applied wallet transition, recorded only once it is applied, so every step has one sample per applied transition: `replay_open` (opening the canonical replay scan), `plan` (from the start of the transition until its write batch is built, `replay_read` included), `replay_read` (waiting on canonical replay rows), `admission` (re-reading the wallet control right before the write), `write` (the synchronous batch write), `readback` (reading the published control back), and `resource_gauges` (sampling the wallet store's resource gauges afterwards). |
+| `zinder_projector_wallet_transition_point_reads` | histogram | none | Durable point reads one applied wallet transition made against the wallet store. |
 | `zinder_wallet_projection_build_stage_duration_seconds` | histogram | `stage` | Wall time of each stage of a fresh wallet build, recorded once when the build publishes READY. The stages run in this order and do not overlap: `store_initialization`, `canonical_scan`, `outpoint_run_spill`, `outpoint_sort`, `outpoint_drain`, `primary_sst_write`, `address_index_run_spill`, `address_transaction_run_spill`, `secondary_address_derivation`, `reorg_undo_write`, `logical_evidence`, `row_load`, `flush_and_close`, `cold_reopen`, `cold_validation_family_readback`, `cold_validation_reorg_undo_readback`, and `ready_publication`. A `*_run_spill` stage is the time a sorter spent writing runs while records were still arriving, and `primary_sst_write` is the SST writer time inside `outpoint_drain`; each is taken out of the stage it ran inside. `outpoint_sort` is the outpoint sorter's final run flush and any merge passes that write runs. `secondary_address_derivation` is the wall time of deriving the address-unspent index, address balances, and address transaction history (sorting and draining their sorters). `reorg_undo_write` is always zero, because a fresh build writes its reorg-undo rows while publishing the live tail, inside `ready_publication`. With `projector.build.accumulator_hashing_workers` above 1, `canonical_scan` scans settled canonical replay chunks across that many workers, `outpoint_sort` flushes their sharded runs in parallel, `secondary_address_derivation` runs the address-index and address-transaction branches concurrently while splitting hashing threads between them, bulk `OrderedSstWriter` instances offload `SstFileWriter` writes and dual SHA-256 hashing behind bounded queued batches, and a drain waits at the end for the rows it handed to the hashing threads. `cold_validation_family_readback` is the wall time of the concurrent family scans: the address-index scan, and the primary output and address-transaction scans each split into up to `projector.build.accumulator_hashing_workers` hash-prefix key ranges. The sum is at most the build's total, and the rest is bookkeeping between stages. |
 | `zinder_wallet_projection_build_peak_temporary_file_bytes` | gauge | `sorter` | Highest temporary sort-run bytes one external sorter of a fresh wallet build held at once, set once when the build publishes READY. `sorter` is `outpoint`, `address_index`, or `address_transaction`. The `wallet_projection_construction_complete` [log event](#structured-logs) carries the same values. |
 
@@ -427,9 +436,11 @@ for its single endpoint at `position="0"`.
 
 ### Wallet RPCs at the listener
 
-Native WalletQuery and both lightwalletd serving modes count each recognized
-wallet method once. Use `surface` (`wallet_query` or `lightwalletd`) and the
-protobuf `method` for caller traffic. A terminal `grpc_code` is the gRPC code
+The native `ChainIndex` and `WalletIndex` services and both lightwalletd
+serving modes count each recognized wallet method once. Use `surface`
+(`native_index` or `lightwalletd`) and the protobuf `method` for caller
+traffic. The native services share the `native_index` surface, and their
+method names do not overlap. A terminal `grpc_code` is the gRPC code
 in snake case. `error_class` is the typed Zinder wire reason when present and
 `none` otherwise. A dropped unfinished call counts as cancelled. Health,
 reflection, and unknown method paths are outside this denominator.
@@ -437,7 +448,7 @@ reflection, and unknown method paths are outside this denominator.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zinder_wallet_rpc_requests_total` | counter | `surface`, `method`, `grpc_code`, `error_class` | Completed RPCs, including refusals and terminal stream errors. |
-| `zinder_grpc_block_range_admission_refusals_total` | counter | `surface`, `reason` | New block-range calls refused on `lightwalletd` or `wallet_query`. Reasons are `client_quota`, `client_capacity` when the client table is full, and `scheduling_delay` when adaptive shedding is active. |
+| `zinder_grpc_block_range_admission_refusals_total` | counter | `surface`, `reason` | New block-range calls refused on `lightwalletd` or `native_index`. Reasons are `client_quota`, `client_capacity` when the client table is full, and `scheduling_delay` when adaptive shedding is active. |
 | `zinder_wallet_rpc_readiness_refusals_total` | counter | `surface`, `method` | Requests refused by the readiness interceptor. Each recognized method starts at zero. A refusal also contributes one terminal RPC outcome. |
 | `zinder_wallet_rpc_duration_seconds` | histogram | same as completed RPCs | Seconds from listener arrival through completion or cancellation. |
 | `zinder_wallet_rpc_in_flight` | gauge | `surface`, `method` | Calls from arrival until their final outcome. |
@@ -464,7 +475,7 @@ after data or alone in the response headers.
 
 | Field | Meaning |
 | --- | --- |
-| `surface` | `wallet_query` or `lightwalletd`. |
+| `surface` | `native_index` or `lightwalletd`. |
 | `method` | The protobuf method, as in the metric's `method` label. Calls that name no wallet method record no metric and log `health_check` or `health_watch` for gRPC health, `reflection` for either reflection version, and `other` for any other path. |
 | `grpc_code` | The terminal gRPC code in snake case, as in the metric's `grpc_code` label. |
 | `error_class` | The typed Zinder wire reason, or `none`. |
@@ -506,7 +517,7 @@ success and otherwise the error's snake-case name, such as
 `chain_epoch_pin_unavailable`. A storage failure is `canonical_store` or
 `wallet_store`, after the store that failed. A streaming read records once, when the stream
 is established. The native gRPC adapter also records `chain_events` and the
-mempool proxies, with the gRPC code name as `error_class`.
+mempool and `chain_value_pools_at_tip` proxies, with the gRPC code name as `error_class`.
 
 ### Forwarded reads
 
@@ -672,6 +683,7 @@ Any runtime that calls a node exports these series. `source` is
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zinder_postgres_read_transaction_fallbacks_total` | counter | `reason` | Eligible reads that use a pipelined transaction to enforce the statement timeout. `backend_timeout` records an absent or excessive backend timeout. `remaining_budget` records a backend timeout that exceeds the time left for the read attempt. |
+| `zinder_postgres_transaction_location_queries_total` | counter | `read` | Transaction lookup statements executed by canonical reads, including a retry after a serialization failure. `transaction_locations` counts location lookups. `mined_transactions` counts mined transaction lookups, with or without the body. On complete and checkpointed history, each group of up to 1,000 distinct IDs uses one statement. An empty batch uses none. |
 
 ## Storage
 
@@ -680,10 +692,10 @@ within each process.
 
 | Runtime | Roles |
 | --- | --- |
-| `zinder-ingest` | `canonical_primary` (including wallet-only ingest) and `tree_state_verification_secondary` |
-| `zinder-projector` | `wallet_primary` |
+| `zinder-ingest` | `canonical_primary` (including wallet-only ingest), `canonical_secondary` (background passes such as tree-state densification), and `tree_state_verification_secondary` |
+| `zinder-projector` | `wallet_primary` and `canonical_secondary` |
 | `zinder-materializer` | `canonical_secondary` (materialized-view replay) and `materialized_view_primary` |
-| `zinder-explorer` | `materialized_view_secondary` |
+| `zinder-explorer` | `materialized_view_secondary` and `canonical_secondary` |
 | `zinder-query`, wallet-mode `zinder-compat-lightwalletd` | `canonical_secondary` and `wallet_secondary` |
 | Light-wallet-mode `zinder-compat-lightwalletd` | `canonical_secondary` |
 
@@ -772,11 +784,45 @@ The store's `statistics_level` must be `tickers` or `full`.
 | Iterator work | `rocksdb.number.db.seek`, `rocksdb.number.db.next`, `rocksdb.db.iter.bytes.read` |
 | Readahead | `rocksdb.prefetch.bytes`, `rocksdb.prefetch.bytes.useful`, `rocksdb.readahead.trimmed` |
 
+### Canonical store admission
+
+The canonical writer and every canonical secondary record how long each phase
+of their store admission took. The `store_role` label names the handle:
+`canonical_primary` for the writer, and `canonical_secondary` or
+`tree_state_verification_secondary` for a secondary. The phases sum to the
+admission's wall time.
+
+A failed admission records nothing. The writer records its admission only after
+ingest also accepts the store, including the retained history it requires.
+Other opens of the primary record nothing, such as ingest's startup tip probe,
+snapshot and archive restores, and checkpoint verification. A secondary records
+once the store admits it with the reader's requirements. A caller that later
+drops the handle for another reason keeps that sample, for example a serving
+pair whose wallet store fails to open.
+
+| Phase | Work |
+| --- | --- |
+| `open` | Opening RocksDB. The writer first checks the control record, construction manifest, and mempool lifecycle through a read-only probe, then opens the primary. A secondary also catches up with the primary once. |
+| `control` | Checking the control record, mempool lifecycle, and activation schedule of the opened store. A secondary also checks the construction manifest here. The writer also reads its mempool event head, admits the node's activation schedule, raises the reorg window, and checks the retained history that ingest requires. |
+| `settled_segments` | Reading the settled segment index and admitting its files. For the writer, this includes the payload scans its [verification record](../architecture/storage-backend.md#external-settled-segments-and-cache) calls for, but not the background scan of kernel-verified strides the record does not list. |
+| `ready_publication` | Checking the READY publication against the stored live history, reorg archive, and projection lifecycle. |
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `zinder_store_canonical_admission_phase_duration_seconds` | histogram | `store_role`, `phase` | Wall time of one admission phase. Buckets run from 0.01 s to 600 s. |
+
+The `canonical_store_admission_timed` event logs the same breakdown for each
+admission under the `zinder::store` target: `open_ms`, `control_ms`,
+`settled_segments_ms`, `ready_publication_ms`, and `total_ms`, with
+`store_role` and `settled_segment_count`.
+
 ### Settled-segment readers
 
 The `kind` label is `shielded` for `ZSHRNG02`, `supplement` for `ZSTSUP01`,
 and `block_blob` for `ZSBLKB01`. Cache metrics sum across the process's
-canonical settled-segment reader caches.
+canonical settled-segment reader caches. Each resident reader counts once,
+even when several generations share it. Older caches contribute until their
+last generation closes.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -789,12 +835,16 @@ canonical settled-segment reader caches.
 | `zinder_store_settled_segment_pread_duration_seconds` | histogram | `kind` | Wall time per non-empty positional file read, including failed reads and retries within the operation. |
 | `zinder_store_settled_segment_reader_open_duration_seconds` | histogram | `kind`, `integrity` | Time to open one reader after a cache miss, including its index authentication, and admit it to the cache. Opens or admissions that fail, and lookups that joined an open in flight, record nothing. |
 | `zinder_store_settled_segment_frame_check_duration_seconds` | histogram | `check`, `integrity` | Time one `ZSHRNG02` frame read spent in one check: `payload_digest` (the SHA-256 of the row's payload) or `wire` (validating the `CompactBlock` wire fields, on a row's first read only). |
-| `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. |
+| `zinder_store_settled_segment_deferred_payload_strides` | gauge | | Deferred strides that open writers have yet to verify successfully. This includes strides waiting for writer acceptance, strides in progress, and strides whose scan failed or could not start. Closing a writer removes its outstanding count. |
+| `zinder_store_settled_segment_deferred_payload_scans_total` | counter | `outcome` | Strides the background scan finished. `vouched` counts successful verification and `failed` counts verification errors, including I/O errors. A stride interrupted by shutdown counts toward neither outcome. A [persisted failure marker](../architecture/storage-backend.md#admission-and-background-verification) forces the next start to verify unrecorded strides before readiness. |
+| `zinder_store_settled_unary_read_phase_duration_seconds` | histogram | `phase` | Time one settled single-block read spent getting its shielded reader (`shielded_reader`) or supplement reader (`supplement_reader`) from the cache, reading its shielded slab (`shielded_slab`), or reading and splicing its supplement chunk (`supplement_chunk`). The reader phases include any open on a miss. When a read opens both readers, the two reader phases can run at the same time, so the phases can sum to more than the read's latency. |
 
 `integrity` names how a reader authenticates what it reads: `kernel` when
-Linux `fs-verity` verified the file, so the payload digest runs only on a
-row's first read; `portable` when the reader checks in-process page digests
-and the payload digest on every read; and `resident` for PostgreSQL readers,
+Linux `fs-verity` verified the file, so only a row's first read records a
+wire check and, unless an admission or its background scan vouched for the
+file, a payload digest;
+`portable` when the reader checks in-process page digests and the payload
+digest on every read; and `resident` for PostgreSQL readers,
 whose admitted index pages stay in memory and which check the payload digest
 on every read. PostgreSQL readers record frame checks but no reader opens.
 
@@ -858,11 +908,14 @@ the full set.
 | --- | --- | --- |
 | `rocksdb_direct_io_open_failed` | All store runtimes | The direct I/O open failed. The `error` field holds the RocksDB error, and the process retries with buffered I/O. |
 | `rocksdb_io_mode` | All store runtimes | A successful open resolved to `mode=direct` or `mode=buffered`. |
+| `canonical_store_admission_timed` | All runtimes that open the canonical store | A canonical store was admitted. The fields break its wall time into phases, as [Canonical store admission](#canonical-store-admission) describes. |
 | `ingest_started` | ingest | Ingest entered runtime startup before loading configuration. |
 | `ingest_run_failed`, `projector_run_failed`, `materializer_run_failed`, `query_run_failed`, `compat_run_failed`, `explorer_run_failed`, `cipherscan_adapter_run_failed`, `runtime_task_failed` | All runtimes | A runtime stopped with an error, or one of its supervised tasks failed. The `error` field holds the error followed by each of its causes, separated by `: `, with credentials redacted as [Service operations](../architecture/service-operations.md#security-boundary) describes. |
 | `canonical_fresh_construction_ready` | ingest | The canonical baseline was published, installed, and cold-reopened. |
 | `wallet_projector_started`, `wallet_projection_ready_published` | projector | The projector entered runtime startup and later published its fresh wallet store as READY. |
 | `wallet_projection_construction_complete` | projector | A fresh wallet build finished cold validation and the projector reopened the store for following. Logged once per build. Fields include the tip `height`, `build_seconds`, each sorter's peak temporary sort-run bytes (`outpoint_sort_peak_temporary_file_bytes`, `address_index_sort_peak_temporary_file_bytes`, and `address_transaction_sort_peak_temporary_file_bytes`), and their sum, `peak_temporary_file_bytes`. The sorters need not peak at the same moment, so the sum is an upper bound on the temporary files held at once. It excludes the store files and SST files on the same volume. [Mainnet disk](../runbooks/deploying.md#mainnet-disk) uses it to size the volume. |
+| `spent_output_recording_started` | ingest | The spent-output recording pass started, on RocksDB once it opened its canonical secondary. The `cache_max_outputs` field holds its memory bound. |
+| `spent_output_run_refused`, `spent_output_recording_retry` | ingest | The writer refused a run that no longer extended the recorded heights, or a step failed on a store or writer error. The `reason` field holds why. |
 | `tree_state_densification_caught_up` | ingest | The pass confirmed a new coverage completion. When a restart verifies a completed watermark and finds only covered strides beyond it, the gauge returns to 1 without another completion event. Fields include the configured `selection`, the confirmed `through_height`, and the observed `settled_tip_height`. |
 | `canonical_writer_started` | ingest | The writer started. |
 | `canonical_ready_store_reopened` | ingest | An existing store was reopened. |
@@ -888,8 +941,9 @@ the full set.
 | `wallet_projection_following_applied` | projector | The wallet primary applied and verified a retained-event transition at the logged fence. |
 | `wallet_serving_pair_publisher_generation_selected` | query, compatibility | A refresh selected an inactive generation after observing this writer fence. Preparation and convergence follow. |
 | `wallet_serving_pair_publisher_generation_wait_started`, `wallet_serving_pair_publisher_generation_wait_ended` | query, compatibility | The reader first observed occupied slots or ended the observation. A process exit can leave an open interval. |
-| `wallet_serving_pair_publisher_generation_opened` | query, compatibility | A pair slot was opened cold. |
+| `wallet_serving_pair_publisher_generation_opened` | query, compatibility | A pair slot was opened cold. `elapsed_ms` covers the whole open, `canonical_open_ms` the canonical secondary's admission, and `wallet_open_ms` the wallet secondary's. |
 | `wallet_serving_pair_table_file_missing`, `wallet_serving_pair_reads_revoked` | query, compatibility | A pair lost a file to compaction, or its reads were revoked. |
+| `wallet_serving_pair_snapshot_invalidated` | query, compatibility | Info level: a `PostgreSQL` reorg invalidated the snapshot a read used, and the reader replaced its pair. Unlike a lost file, it does not count toward `zinder_wallet_serving_missing_table_file_pairs_total`. |
 | `wallet_node_verified`, `wallet_node_verification_failed`, `wallet_node_excluded`, `wallet_node_reverification_inconclusive` | query, compatibility | Broadcast endpoint verification. |
 | `broadcast_endpoint_switched`, `broadcast_reported_accepted_after_unreachable_endpoint` | query, compatibility | A broadcast moved endpoints, or a duplicate answer was reported as accepted. |
 | `broadcast_endpoint_failed` | query, compatibility | A broadcast failed at a node endpoint, with its `position`, the `stage` that failed (`verification`, the light-wallet check before sending, or `send`), `failure_class`, `elapsed_ms`, and the reason. The completion event records only the error class. |

@@ -39,6 +39,7 @@ use zinder_proto::capabilities::{
     EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
 };
+use zinder_proto::v1::chain::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockSummariesInRangeRequest, BlockSummary,
     BlockSummaryRecord, ChainReorgHistoryRequest, MempoolEventCountsRequest,
@@ -47,14 +48,11 @@ use zinder_proto::v1::explorer::{
     TransparentDeltaKind, UnavailableReason, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    AddressLookup, MaterializedViewHealth, MaterializedViewStatus,
-    address_lookup::Selector as AddressSelector,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup::Selector as AddressSelector};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
     BearerToken, BearerTokenClientInterceptor, MAX_DECODING_MESSAGE_BYTES, ResponseCompression,
@@ -238,17 +236,17 @@ async fn explorer_query_serves_block_summary_from_secondary_materialized_view_st
         chain_view.chain_epoch.is_none(),
         "ServerInfo makes no snapshot-consistency claim",
     );
-    let indexed_tip = chain_view
-        .indexed_tip
+    let materialized_tip = chain_view
+        .materialized_tip
         .as_ref()
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
-        .ok_or_else(|| eyre!("ServerInfo freshness missing indexed_tip"))?;
+        .and_then(|materialized_tip| materialized_tip.tip.as_ref())
+        .ok_or_else(|| eyre!("ServerInfo freshness missing materialized_tip"))?;
     let fixture_block = chain_fixture
         .block_at(BlockHeight::new(1))
         .ok_or_else(|| eyre!("fixture block missing"))?;
-    assert_eq!(indexed_tip.height, 1);
+    assert_eq!(materialized_tip.height, 1);
     assert_eq!(
-        indexed_tip.hash,
+        materialized_tip.hash,
         encode_rpc_block_hash_hex(fixture_block.hash)
     );
 
@@ -913,10 +911,10 @@ async fn spawn_wallet_query_server(
     );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
@@ -1242,7 +1240,7 @@ fn assert_overview_wallet_fields_from_production_endpoint(
     );
     assert_eq!(
         response.value_pools,
-        [] as [zinder_proto::v1::wallet::ChainValuePool; 0]
+        [] as [zinder_proto::v1::chain::ChainValuePool; 0]
     );
     let freshness = response
         .freshness
@@ -1426,7 +1424,7 @@ async fn await_with_retry(addr: std::net::SocketAddr) -> Result<Channel> {
 /// path the overview-snapshot coherence assertions read.
 fn freshness_visible_tip(
     freshness: &zinder_proto::v1::explorer::ExplorerFreshness,
-) -> Result<zinder_proto::v1::wallet::BlockTip> {
+) -> Result<zinder_proto::v1::chain::BlockTip> {
     freshness
         .chain_view
         .as_ref()

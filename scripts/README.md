@@ -6,6 +6,8 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 
 | File | Purpose |
 | --- | --- |
+| [check-crate-file-boundary.py](check-crate-file-boundary.py) | Runs `cargo check --workspace --all-targets --all-features` with JSON messages, reads each reported unit's dep-info, rejects any target that compiled or included another workspace crate's file, and fails when a target was not compiled normally and, with tests, under `cfg(test)` |
+| [check-dependency-boundary.py](check-dependency-boundary.py) | Rejects dependency edges that cross the plugin boundary |
 | [check-native-proto-closure.sh](check-native-proto-closure.sh) | Verifies the native `zinder-proto` descriptor closure has no missing or drifting imports |
 | [check-sdk-dependency-requirement.sh](check-sdk-dependency-requirement.sh) | Checks dependency requirements for publishable SDK crates |
 | [check-sdk-package-policy.sh](check-sdk-package-policy.sh) | Enforces MSRV, metadata, and workspace policy for publishable SDK crates |
@@ -17,15 +19,23 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-proto-breaking.sh](check-proto-breaking.sh) | Reports protobuf breaking changes between two contracts under the breaking rules of both |
 | [check-proto-break-approvals.sh](check-proto-break-approvals.sh) | Checks that each first-parent commit of a `main` push that breaks the protobuf contract or changes its breaking rules came from a pull request labeled `allow-proto-breaking` |
 | [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive, reporting only breaks the pull request base does not already have |
+| [ci-pr-scope.py](ci-pr-scope.py) | Selects Rust jobs for PRs and main pushes, plus packaging, live, parity, and macOS Darkside checks for PRs |
+| [check-release-qualification.py](check-release-qualification.py) | Confirms successful CI, SDK, and node jobs for the exact release commit before approval |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
 | [test-canonical-storage-defaults.py](test-canonical-storage-defaults.py) | Tests canonical storage configuration defaults and `data_dir` path derivation |
+| [test-ci-pr-scope.py](test-ci-pr-scope.py) | Checks selection against merge commits, shallow checkouts, release preparation, and main pushes |
+| [test-release-qualification.py](test-release-qualification.py) | Tests release qualification with simulated workflow runs, attempts, and job results |
+| [test-runtime-images.sh](test-runtime-images.sh) | Builds and smoke-tests a native Linux image from source or a verified binary export, then checks personal Compose |
 | [test-changelog.sh](test-changelog.sh) | Self-tests changelog fragment validation and release prep scripts |
 | [test-deployment-admission.sh](test-deployment-admission.sh) | Self-tests deployment admission checks against passing and failing deployment fixtures |
+| [test-pir-replica.py](test-pir-replica.py) | Checks replica resource limits, shard assignment, readiness, and encrypted probe selection offline |
 | [test-compat-lightwalletd-caddyfile.sh](test-compat-lightwalletd-caddyfile.sh) | Validates the reference Caddyfile and checks its TLS protocols, readiness gate, and upstream forwarding with Docker |
 | [test-native-systemd-config.sh](test-native-systemd-config.sh) | Checks that the shipped native systemd configuration uses distinct loopback listeners |
 | [test-native-systemd-regtest.sh](test-native-systemd-regtest.sh) | Installs a GNU/Linux archive on a disposable systemd host and probes its services against the CI Regtest chain |
+| [test-crate-file-boundary.py](test-crate-file-boundary.py) | Builds a scratch workspace under `.tmp/` that includes another crate's files and checks that `check-crate-file-boundary.py` rejects each read |
+| [test-dependency-boundary.py](test-dependency-boundary.py) | Plants an edge that breaks each boundary rule and checks that `check-dependency-boundary.py` rejects it |
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
@@ -35,10 +45,10 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-published-proto-compatibility.sh](test-published-proto-compatibility.sh) | Tests `check-published-proto-compatibility.sh` with Buf and a fake `gh` |
 | [test-runbook-lint.sh](test-runbook-lint.sh) | Tests Bash syntax checks for top-level fences and fences inside numbered steps |
 | [test-workflow-action-pins.sh](test-workflow-action-pins.sh) | Verifies every external GitHub Action under `.github/` is pinned to a full commit SHA |
-| [validate-changelog.sh](validate-changelog.sh) | Validates `.changes/unreleased/*.yaml` fragments or the exact PR no-note waiver |
+| [validate-changelog.sh](validate-changelog.sh) | Checks fragments, the PR waiver, generated hotfix notes, and release sections |
 | [validate-deployment-admission.sh](validate-deployment-admission.sh) | Static policy gate validating deployment classes and Compose, Kubernetes, Prometheus, and release-packaging contracts |
 | [verify-published-sdk.sh](verify-published-sdk.sh) | Smoke-tests published `zinder-core`, `zinder-proto`, and `zinder-client` crates |
-| [verify-sdk-packages.sh](verify-sdk-packages.sh) | Packages and offline-verifies workspace SDK crates via `cargo package` |
+| [verify-sdk-packages.sh](verify-sdk-packages.sh) | Packages and offline-verifies workspace SDK crates via `cargo package`, and runs `check-dependency-boundary.py` |
 
 ## Release Build, SBOM & Provenance
 
@@ -71,6 +81,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | --- | --- |
 | [capture-zakura-shielded-fixtures.sh](capture-zakura-shielded-fixtures.sh) | Captures deterministic shielded Regtest fixtures from a live Zakura node |
 | [generate-live-indexer-tls.sh](generate-live-indexer-tls.sh) | Generates ephemeral local TLS certificates for live node/indexer testing |
+| [load-nu8-regtest-chain.sh](load-nu8-regtest-chain.sh) | Loads the NU8 Regtest chain fixture into a fresh node on its schedule, replaying the transactions from NU8 onward at their original heights |
 | [mine-live-regtest.sh](mine-live-regtest.sh) | Advances blocks on a live Regtest Zebra or Zakura stack |
 | [observability-smoke.sh](observability-smoke.sh) | Smoke-tests Prometheus scrape targets, Grafana dashboards, and alert rules |
 | [prepare-wallet-tls-smoke.py](prepare-wallet-tls-smoke.py) | Prepares local Caddy TLS config and smoke checks for wallet endpoints |
@@ -84,7 +95,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-verify-nu8-regtest.sh](test-verify-nu8-regtest.sh) | Tests that `verify-nu8-regtest.sh` defaults to ports outside Linux's ephemeral range, removes its PostgreSQL container even after a failed `docker run`, reads no `ZINDER_` setting that its Zinder processes would refuse, sends node and gRPC requests longer than one command-line argument, keeps every block range, outpoint batch, and page within the limit its method enforces, reads every page of each paged answer, passes each check on populated and empty answers that match the node, fails each check on a read that fails, an answer it cannot read, or an answer that lists an entry twice or lists one the node does not have, and reports a post-quantum output the Explorer omits |
 | [test-wallet-lifecycle.py](test-wallet-lifecycle.py) | Unit-tests `run-wallet-lifecycle.py` |
 | [trace-wallet-endpoint.py](trace-wallet-endpoint.py) | Captures diagnostic gRPC/HTTP traces against a live wallet endpoint |
-| [verify-nu8-regtest.sh](verify-nu8-regtest.sh) | Starts Zinder against a Zakura NU8 Regtest node and compares its answers with the node's, one line per NU8 outcome |
+| [verify-nu8-regtest.sh](verify-nu8-regtest.sh) | Starts Zinder against an NU8 Regtest node and compares its answers with the node's, one line per NU8 outcome |
 | [verify-wallet-tls.sh](verify-wallet-tls.sh) | Verifies TLS, ALPN (`h2`), HTTP/2, and gRPC-Web headers on a public proxy |
 | [wallet-lifecycle.example.json](wallet-lifecycle.example.json) | Example lifecycle scenario manifest for `run-wallet-lifecycle.py` |
 
@@ -176,6 +187,7 @@ See [Restoring the Mainnet benchmark fixture](../docs/runbooks/mainnet-benchmark
 ### Wallet certification docs & baseline fixtures (`scripts/wallet-clients/`)
 
 - [README.md](wallet-clients/README.md): overview, preconditions, and usage for wallet client qualification harnesses
+- [OHTTP Regtest checks](wallet-clients/ohttp/README.md#run-the-isolated-route) verify blocks, deadlines, and broadcasts through the relay simulator and gateway. Add `--load` to compare pooled and unpooled requests.
 - [mobile-qualification.md](wallet-clients/mobile-qualification.md): qualification steps for mobile wallet builds (YWallet, Zashi/Zally, Cake, etc.)
 - [cake-regtest.md](wallet-clients/cake-regtest.md): Cake Wallet Regtest payment harness usage
 - [payment-recovery.md](wallet-clients/payment-recovery.md): payment recovery matrix contract and scenarios
@@ -187,6 +199,19 @@ See [Restoring the Mainnet benchmark fixture](../docs/runbooks/mainnet-benchmark
 - [zkool-payment.md](wallet-clients/zkool-payment.md): Zkool payment matrix harness guide
 - [coverage-v0.22.0.json](wallet-clients/coverage-v0.22.0.json): historical baseline coverage matrix for wallet client certification
 - [subtree-testnet.json](wallet-clients/subtree-testnet.json): Testnet subtree root reference data
+
+Run the [private lookup Regtest](wallet-clients/private-lookup/regtest.py)
+to check transparent recovery, transaction display, publisher recovery, and
+reorg handling on a disposable chain. Add `--build-publisher` to build only
+the [standalone publisher](../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently)
+and print its path.
+Add `--ohttp` to include compact sync through a local relay and gateway.
+PIR still uses the local publisher.
+
+Run the [fixed Testnet sample](../docs/runbooks/testing.md#replay-a-fixed-public-testnet-range)
+or check two higher tips with `python3 scripts/wallet-clients/private-lookup/testnet.py --follow 2`.
+See the [live Testnet instructions](../docs/runbooks/testing.md#follow-live-testnet-tips)
+for checkpoint behavior and coverage limits.
 
 ### Matrix orchestration, coverage & protocol harnesses (`scripts/wallet-clients/`)
 

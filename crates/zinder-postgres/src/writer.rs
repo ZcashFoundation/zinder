@@ -1,6 +1,9 @@
 //! Fenced PostgreSQL canonical builder (`PostgresCanonicalBuilder`) and live writer (`PostgresCanonicalWriter`).
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
@@ -60,7 +63,7 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
+const CONSTRUCTION_RESET_TABLES: [&str; 13] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
@@ -72,6 +75,8 @@ const CONSTRUCTION_RESET_TABLES: [&str; 11] = [
     "displaced_block",
     "displaced_root",
     "tree_state_verification",
+    "block_spent_output",
+    "block_spent_output_script",
 ];
 const CONSTRUCTION_RESET_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -82,8 +87,9 @@ pub struct PostgresWriterConfig {
     pub pool: PostgresPoolConfig,
     /// Shared immutable blob store (`S3`/`R2` or `Fs`) receiving settled `.zseg` blobs.
     pub blob_store: std::sync::Arc<dyn SegmentBlobStore>,
-    /// Unique identifier for this writer instance stored in `canonical_writer_fence`.
-    pub owner_id: String,
+    /// Writer slot stored in `canonical_writer_fence`.
+    owner_id: String,
+    instance: Arc<tokio::sync::Mutex<WriterInstance>>,
     /// Lease duration renewed with `clock_timestamp()` on every transaction.
     pub lease_ttl: Duration,
     /// Target number of blocks per settled segment bundle.
@@ -93,7 +99,10 @@ pub struct PostgresWriterConfig {
 }
 
 impl PostgresWriterConfig {
-    /// Constructs default writer config for `pool`, `blob_store`, and `owner_id`.
+    /// Starts a writer instance for the slot named by `owner_id`.
+    ///
+    /// A new instance can reclaim the slot immediately. Clones reconnect only
+    /// while the same instance still owns the slot, even after lease expiry.
     #[must_use]
     pub fn new(
         pool: PostgresPoolConfig,
@@ -104,10 +113,24 @@ impl PostgresWriterConfig {
             pool,
             blob_store,
             owner_id: owner_id.into(),
+            instance: Arc::default(),
             lease_ttl: DEFAULT_LEASE_TTL,
             segment_blocks: DEFAULT_SETTLED_SEGMENT_BLOCKS,
             max_segment_bytes: DEFAULT_MAX_SETTLED_SEGMENT_BYTES,
         }
+    }
+
+    async fn acquire(&self) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
+        let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
+        ensure_schema_initialized(&pool).await?;
+        let term = acquire_writer_fence(
+            &pool,
+            &self.owner_id,
+            self.lease_ttl,
+            Arc::clone(&self.instance),
+        )
+        .await?;
+        Ok((pool, term))
     }
 }
 
@@ -123,6 +146,11 @@ impl Drop for LeaseHeartbeatGuard {
     }
 }
 
+/// Time between the background renewals of a lease that lasts `lease_ttl`.
+pub(crate) fn lease_renewal_interval(lease_ttl: Duration) -> Duration {
+    (lease_ttl / 3).max(Duration::from_millis(250))
+}
+
 fn spawn_lease_heartbeat(
     pool: PostgresClientPool,
     owner_id: String,
@@ -130,7 +158,7 @@ fn spawn_lease_heartbeat(
     lease_ttl: Duration,
 ) -> LeaseHeartbeatGuard {
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    let interval = (lease_ttl / 3).max(Duration::from_millis(250));
+    let interval = lease_renewal_interval(lease_ttl);
     let handle = tokio::spawn(async move {
         let schema = pool.schema_name().to_owned();
         loop {
@@ -276,9 +304,7 @@ impl PostgresCanonicalBuilder {
         build_plan: CanonicalStoreBuildPlan,
         cursor_auth_key: [u8; 32],
     ) -> Result<Self, PostgresStoreError> {
-        let pool = PostgresClientPool::new_async(config.pool).await?;
-        ensure_schema_initialized(&pool).await?;
-        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
+        let (pool, lease_term) = config.acquire().await?;
         let reset = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
@@ -674,6 +700,25 @@ impl PostgresCanonicalBuilder {
         Ok(())
     }
 
+    /// Requires the baseline's settled tip to be a loaded block within the
+    /// reorg window below `visible_tip`.
+    async fn validate_baseline_settled_tip(
+        &self,
+        visible_tip: BlockId,
+        settled_tip: BlockId,
+    ) -> Result<(), PostgresStoreError> {
+        validate_settled_tip_bounds(
+            visible_tip.height,
+            settled_tip,
+            self.build_plan.history_bounds().first_available_height(),
+            self.reorg_policy,
+        )?;
+        require_canonical_settled_hash(
+            settled_tip,
+            read_block_hash_at_height(&self.pool, settled_tip.height).await?,
+        )
+    }
+
     /// Joins the running memory seal, then seals the staged blocks through `settled_tip`.
     async fn seal_through_settled_tip(
         &mut self,
@@ -728,12 +773,8 @@ impl PostgresCanonicalBuilder {
                 ),
             });
         }
-        validate_settled_tip_bounds(
-            visible_tip.height,
-            settled_tip,
-            self.build_plan.history_bounds().first_available_height(),
-            self.reorg_policy,
-        )?;
+        self.validate_baseline_settled_tip(visible_tip, settled_tip)
+            .await?;
         self.seal_through_settled_tip(settled_tip.height).await?;
 
         let (visible_epoch, journal, schedule, schedule_json) = self.prepare_baseline_epoch(
@@ -1005,11 +1046,9 @@ impl PostgresCanonicalWriter {
         expected_reorg_policy: CanonicalReorgPolicy,
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
-        let pool = PostgresClientPool::new_async(config.pool).await?;
-        ensure_schema_initialized(&pool).await?;
-        let lease_term = acquire_writer_fence(&pool, &config.owner_id, config.lease_ttl).await?;
+        let (pool, lease_term) = config.acquire().await?;
         let outcome = async {
-            let mut writer = load_ready_writer(ReadyWriterOpenParams {
+            let loaded = load_ready_writer(ReadyWriterOpenParams {
                 pool: pool.clone(),
                 blob_store: config.blob_store,
                 owner_id: config.owner_id.clone(),
@@ -1022,9 +1061,15 @@ impl PostgresCanonicalWriter {
                 expected_reorg: expected_reorg_policy,
             })
             .await?;
+            let mut writer = loaded.writer;
+            // A refused schedule must leave the store unchanged, so the
+            // window raise is persisted only after the schedule is admitted.
             writer
                 .admit_network_upgrade_schedule(observed_activations)
                 .await?;
+            if loaded.raises_reorg_window {
+                raise_reorg_window_blocks_txn(&writer).await?;
+            }
             Ok(writer)
         }
         .await;
@@ -1128,22 +1173,7 @@ impl PostgresCanonicalWriter {
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockHash>, PostgresStoreError> {
-        let schema = self.pool.schema_name();
-        let h_i64 = i64::from(height.value());
-        let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
-        let Some(row) = self
-            .pool
-            .query_typed_opt(
-                "reading block_header hash by height",
-                &sql,
-                &[(&h_i64, Type::INT8)],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let hash_bytes = slice_to_array32(row.get(0), ArtifactFamily::BlockHeader, "block_hash")?;
-        Ok(Some(BlockHash::from_bytes(hash_bytes)))
+        read_block_hash_at_height(&self.pool, height).await
     }
 
     /// Reads the newest persisted [`zinder_core::CommitmentTreeCheckpoint`] at or below `height`.
@@ -1156,6 +1186,17 @@ impl PostgresCanonicalWriter {
             height.min(self.visible_epoch.visible_tip_height),
         )
         .await
+    }
+
+    /// Returns a publisher of this writer's freshness attestation that shares
+    /// its pool and fence term.
+    #[must_use]
+    pub fn writer_freshness_publisher(&self) -> crate::PostgresWriterFreshnessPublisher {
+        crate::PostgresWriterFreshnessPublisher {
+            pool: self.pool.clone(),
+            owner_id: self.owner_id.clone(),
+            lease_term: self.lease_term,
+        }
     }
 
     /// Returns a publisher that shares this writer's pool and fence term.
@@ -1179,6 +1220,20 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub fn tree_state_verifier(&self) -> crate::PostgresTreeStateVerifier {
         crate::PostgresTreeStateVerifier::new(
+            self.pool.isolated_write_pool(),
+            self.owner_id.clone(),
+            self.lease_term,
+            self.lease_ttl,
+        )
+    }
+
+    /// Returns a committer of spent-output runs for this writer's store.
+    ///
+    /// It commits on its own connection, and each commit checks and renews
+    /// this writer's fence.
+    #[must_use]
+    pub fn spent_output_writer(&self) -> crate::PostgresSpentOutputWriter {
+        crate::PostgresSpentOutputWriter::new(
             self.pool.isolated_write_pool(),
             self.owner_id.clone(),
             self.lease_term,
@@ -1330,6 +1385,12 @@ impl PostgresCanonicalWriter {
             self.visible_epoch.visible_tip_height,
             self.visible_epoch.visible_tip_hash,
         );
+        if !observed_activations.preserves_through(self.schedule.activations(), tip.height) {
+            return Err(PostgresStoreError::NetworkUpgradeScheduleConflict {
+                admitted_revision: self.schedule.revision(),
+                canonical_tip_height: tip.height,
+            });
+        }
         let next_schedule = self
             .schedule
             .next_revision(tip, observed_activations.clone())
@@ -1376,6 +1437,14 @@ impl PostgresCanonicalWriter {
             LiveTailEncoding::Encode,
         )?;
         self.validate_live_append_target(&prepared, commit.settled_tip)?;
+        let canonical_settled_hash = if commit.settled_tip.height == prepared.height {
+            Some(prepared.block_hash)
+        } else if commit.settled_tip.height == self.visible_epoch.settled_tip_height {
+            Some(self.visible_epoch.settled_tip_hash)
+        } else {
+            self.block_hash_at_height(commit.settled_tip.height).await?
+        };
+        require_canonical_settled_hash(commit.settled_tip, canonical_settled_hash)?;
 
         let sealed_outcome = self
             .seal_appended_settlement(&prepared, commit.settled_tip)
@@ -2356,6 +2425,8 @@ async fn delete_suffix_from_height_txn(
         "block_header",
         "transaction_location",
         "tree_state_checkpoint",
+        "block_spent_output",
+        "block_spent_output_script",
     ] {
         let col = if table == "transaction_location" {
             "block_height"
@@ -2378,39 +2449,138 @@ async fn delete_suffix_from_height_txn(
     Ok(())
 }
 
-async fn acquire_writer_fence(
-    pool: &PostgresClientPool,
-    owner_id: &str,
-    lease_ttl: Duration,
-) -> Result<u64, PostgresStoreError> {
-    let schema = validate_schema_name(pool.schema_name())?.to_owned();
-    let owner_owned = owner_id.to_owned();
-    let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
-    pool.with_write_transaction("acquiring canonical_writer_fence lease", move |txn| Box::pin(async move {
-        let sql = format!(
-            "INSERT INTO {schema}.canonical_writer_fence (id, owner_id, lease_term, lease_expires_at, fenced_at) \
-             VALUES (1, $1, 1, clock_timestamp() + make_interval(secs => $2), clock_timestamp()) \
-             ON CONFLICT (id) DO UPDATE SET \
-                 lease_term = {schema}.canonical_writer_fence.lease_term + 1, \
-                 owner_id = EXCLUDED.owner_id, \
-                 lease_expires_at = clock_timestamp() + make_interval(secs => $2), \
-                 fenced_at = clock_timestamp() \
-             WHERE {schema}.canonical_writer_fence.owner_id = EXCLUDED.owner_id \
-                OR {schema}.canonical_writer_fence.lease_expires_at < clock_timestamp() \
-             RETURNING lease_term"
-        );
+#[derive(Debug, Default)]
+struct WriterInstance {
+    id: Option<String>,
+    claim: FenceClaim,
+}
+
+#[derive(Debug, Default)]
+enum FenceClaim {
+    #[default]
+    Initial,
+    Vacant,
+    Observed {
+        term: i64,
+        instance_id: String,
+    },
+    Held,
+}
+
+fn new_instance_id() -> Result<String, PostgresStoreError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|source| PostgresStoreError::Config {
+        reason: format!("failed to generate postgres writer instance UUID: {source}"),
+    })?;
+    // UUIDv4 version and variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(hex::encode(bytes))
+}
+
+impl WriterInstance {
+    async fn claim_fence(
+        &mut self,
+        txn: &Transaction<'_>,
+        schema: &str,
+        owner: &str,
+        ttl_secs: f64,
+    ) -> Result<u64, PostgresStoreError> {
+        let id: &String = match &mut self.id {
+            Some(id) => id,
+            None => self.id.insert(new_instance_id()?),
+        };
+        // Save the comparison before sending any write. Even RETURNING can be lost.
+        if matches!(self.claim, FenceClaim::Initial) {
+            let row = txn
+                .query_typed_opt(
+                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1"),
+                    &[],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("observing writer fence", &err))?;
+            self.claim = row.map_or(FenceClaim::Vacant, |row| FenceClaim::Observed {
+                term: row.get(0),
+                instance_id: row.get(1),
+            });
+        }
+        if matches!(self.claim, FenceClaim::Vacant)
+            && let Some(row) = txn
+                .query_typed_opt(
+                    &format!(
+                        "INSERT INTO {schema}.canonical_writer_fence
+                             (id, owner_id, instance_id, lease_term, lease_expires_at)
+                         VALUES (1, $1, $3::text::uuid, 1, clock_timestamp() + make_interval(secs => $2))
+                         ON CONFLICT (id) DO NOTHING RETURNING lease_term"
+                    ),
+                    &[(&owner, Type::TEXT), (&ttl_secs, Type::FLOAT8), (id, Type::TEXT)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("inserting writer fence", &err))?
+        {
+            return i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term");
+        }
+
+        let (previous_term, previous_id) = match &self.claim {
+            FenceClaim::Observed { term, instance_id } => (Some(*term), Some(instance_id.as_str())),
+            FenceClaim::Initial | FenceClaim::Vacant | FenceClaim::Held => (None, None),
+        };
         let row = txn
-            .query_typed_opt(&sql, &[(&owner_owned, Type::TEXT), (&ttl_secs, Type::FLOAT8)])
+            .query_typed_opt(
+                &format!(
+                    "UPDATE {schema}.canonical_writer_fence
+                     SET lease_term = lease_term + 1,
+                         owner_id = $1, instance_id = $3::text::uuid,
+                         lease_expires_at = clock_timestamp() + make_interval(secs => $2),
+                         fenced_at = clock_timestamp()
+                     WHERE id = 1 AND (
+                         (owner_id = $1 AND instance_id = $3::text::uuid)
+                         OR (lease_term = $4 AND instance_id = $5::text::uuid
+                             AND (owner_id = $1 OR lease_expires_at < clock_timestamp())))
+                     RETURNING lease_term"
+                ),
+                &[
+                    (&owner, Type::TEXT),
+                    (&ttl_secs, Type::FLOAT8),
+                    (id, Type::TEXT),
+                    (&previous_term, Type::INT8),
+                    (&previous_id, Type::TEXT),
+                ],
+            )
             .await
             .map_err(|err| PostgresStoreError::sql("acquiring writer fence", &err))?
             .ok_or_else(|| PostgresStoreError::WriterFenceLost {
                 expected_term: 0,
-                reason: "canonical writer fence is currently held by another owner".to_owned(),
+                reason: "canonical writer fence changed or is held by another owner".to_owned(),
             })?;
-        let term = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")?;
-        Ok((txn, term))
-    }))
-    .await
+        i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "lease_term")
+    }
+}
+
+async fn acquire_writer_fence(
+    pool: &PostgresClientPool,
+    owner_id: &str,
+    lease_ttl: Duration,
+    instance: Arc<tokio::sync::Mutex<WriterInstance>>,
+) -> Result<u64, PostgresStoreError> {
+    let schema = validate_schema_name(pool.schema_name())?.to_owned();
+    let owner = owner_id.to_owned();
+    let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
+    let instance = instance.lock_owned().await;
+    let (term, mut instance) = pool
+        .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
+            Box::pin(async move {
+                let mut instance = instance;
+                let term = instance
+                    .claim_fence(&txn, &schema, &owner, ttl_secs)
+                    .await?;
+                Ok((txn, (term, instance)))
+            })
+        })
+        .await?;
+    instance.claim = FenceClaim::Held;
+    drop(instance);
+    Ok(term)
 }
 
 pub(crate) async fn verify_and_renew_fence_txn(
@@ -2539,12 +2709,13 @@ impl LiveTailPrune {
         let outcome = pool
             .with_write_transaction("pruning sealed live tail", move |mut txn| {
                 Box::pin(async move {
-                    let fence = PruneFence {
+                    let fence = SharedFence {
                         schema: &schema,
                         owner: &owner_id,
                         term,
                     };
-                    let lease_remaining = lock_prune_fence(&txn, &fence).await?;
+                    let lease_remaining =
+                        lock_shared_fence(&txn, &fence, max_statement_time).await?;
                     let deadline = Instant::now() + lease_remaining.min(LIVE_APPEND_PRUNE_BUDGET);
                     let batch = prune_under_fence(
                         &mut txn,
@@ -2593,13 +2764,15 @@ impl LiveTailPrune {
     }
 }
 
-struct PruneFence<'a> {
-    schema: &'a str,
-    owner: &'a str,
-    term: u64,
+/// A writer's fence, which a background transaction locks without renewing
+/// the lease.
+pub(crate) struct SharedFence<'a> {
+    pub(crate) schema: &'a str,
+    pub(crate) owner: &'a str,
+    pub(crate) term: u64,
 }
 
-impl PruneFence<'_> {
+impl SharedFence<'_> {
     fn lost(&self) -> PostgresStoreError {
         PostgresStoreError::WriterFenceLost {
             expected_term: self.term,
@@ -2608,26 +2781,52 @@ impl PruneFence<'_> {
     }
 }
 
-async fn lock_prune_fence(
+/// Locks `fence` until `txn` ends and returns the lease time left, or fails
+/// with [`PostgresStoreError::WriterFenceLost`] when the lease expired or
+/// another owner or term holds the fence.
+///
+/// The lock orders `txn` with the writer's block commits, replacements, and
+/// renewals, which wait for it. From the lock on, the server ends each later
+/// statement of `txn`, and the session after each pause between statements,
+/// at `step` or an eighth of the lease time left, whichever is shorter, so
+/// the lock ends even when the caller stops responding.
+pub(crate) async fn lock_shared_fence(
     txn: &Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
+    step: Duration,
 ) -> Result<Duration, PostgresStoreError> {
     let schema = fence.schema;
     let term_i64 = u64_to_i64(fence.term, "lease_term")?;
+    let step_ms = i64::try_from(step.as_millis()).unwrap_or(i64::MAX);
     txn.batch_execute("SET LOCAL lock_timeout = '4s'")
         .await
-        .map_err(|error| PostgresStoreError::sql("setting live tail prune lock timeout", &error))?;
+        .map_err(|error| {
+            PostgresStoreError::sql("setting the writer fence lock timeout", &error)
+        })?;
     // Check expiry after acquiring the lock. FOR SHARE excludes even non-key
     // updates, including a replacement writer's change of owner and term.
+    // The limits take effect in the statement that takes the lock, so no
+    // pause after it goes unbounded.
     let row = txn.query_typed_opt(
         &format!("WITH locked AS MATERIALIZED (
             SELECT lease_expires_at FROM {schema}.canonical_writer_fence
             WHERE id = 1 AND owner_id = $1 AND lease_term = $2 FOR SHARE
+        ), lease AS MATERIALIZED (
+            SELECT GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) * 1000))::BIGINT AS left_ms
+            FROM locked
+        ), step AS (
+            SELECT left_ms, GREATEST(1, LEAST($3, left_ms / 8))::TEXT AS ms FROM lease
         )
-        SELECT GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (lease_expires_at - clock_timestamp())) * 1000))::BIGINT
-        FROM locked"),
-        &[(&fence.owner, Type::TEXT), (&term_i64, Type::INT8)],
-    ).await.map_err(|error| PostgresStoreError::sql("locking the live tail prune fence", &error))?;
+        SELECT left_ms,
+            set_config('statement_timeout', ms, true),
+            set_config('idle_in_transaction_session_timeout', ms, true)
+        FROM step"),
+        &[
+            (&fence.owner, Type::TEXT),
+            (&term_i64, Type::INT8),
+            (&step_ms, Type::INT8),
+        ],
+    ).await.map_err(|error| PostgresStoreError::sql("locking the writer fence", &error))?;
     let remaining_ms = row.map_or(0, |row| row.get::<_, i64>(0));
     if remaining_ms == 0 {
         return Err(fence.lost());
@@ -2645,7 +2844,7 @@ struct PrunedLiveTail {
 
 async fn prune_under_fence(
     txn: &mut Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
     baseline_end_exclusive: Option<i64>,
     mut batch: i64,
     (deadline, attempts, max_statement_time): (Instant, u8, Duration),
@@ -2702,7 +2901,7 @@ async fn prune_under_fence(
 
 async fn prune_live_tail_batch(
     txn: &Transaction<'_>,
-    fence: &PruneFence<'_>,
+    fence: &SharedFence<'_>,
     baseline_end_exclusive: Option<i64>,
     limit: i64,
     timeout_ms: u128,
@@ -3050,19 +3249,21 @@ fn validate_block_linkage(
     Ok(())
 }
 
+/// Requires the settled tip to be a retained block no more than the reorg
+/// window below the visible tip, as `RocksDB` does, so every Settled cursor
+/// anchors on a stored block.
 fn validate_settled_tip_bounds(
     visible_height: BlockHeight,
     settled_tip: BlockId,
     first_height: BlockHeight,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<(), PostgresStoreError> {
-    let min_settled = first_height.value().saturating_sub(1);
-    if settled_tip.height.value() < min_settled || settled_tip.height > visible_height {
+    if settled_tip.height < first_height || settled_tip.height > visible_height {
         return Err(PostgresStoreError::InvalidRequest {
             reason: format!(
-                "settled_tip {} outside valid range [{}..={}]",
+                "settled_tip {} outside retained history [{}..={}]",
                 settled_tip.height.value(),
-                min_settled,
+                first_height.value(),
                 visible_height.value()
             ),
         });
@@ -3079,6 +3280,44 @@ fn validate_settled_tip_bounds(
     Ok(())
 }
 
+async fn read_block_hash_at_height(
+    pool: &PostgresClientPool,
+    height: BlockHeight,
+) -> Result<Option<BlockHash>, PostgresStoreError> {
+    let schema = pool.schema_name();
+    let h_i64 = i64::from(height.value());
+    let sql = format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1");
+    let Some(row) = pool
+        .query_typed_opt(
+            "reading block_header hash by height",
+            &sql,
+            &[(&h_i64, Type::INT8)],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let hash_bytes = slice_to_array32(row.get(0), ArtifactFamily::BlockHeader, "block_hash")?;
+    Ok(Some(BlockHash::from_bytes(hash_bytes)))
+}
+
+/// Requires `settled_tip` to name `canonical_hash`, the block stored at its
+/// height.
+fn require_canonical_settled_hash(
+    settled_tip: BlockId,
+    canonical_hash: Option<BlockHash>,
+) -> Result<(), PostgresStoreError> {
+    if canonical_hash == Some(settled_tip.hash) {
+        return Ok(());
+    }
+    Err(PostgresStoreError::InvalidRequest {
+        reason: format!(
+            "settled_tip {} is not the canonical block at its height",
+            settled_tip.height.value()
+        ),
+    })
+}
+
 struct ReadyWriterOpenParams {
     pool: PostgresClientPool,
     blob_store: std::sync::Arc<dyn SegmentBlobStore>,
@@ -3092,9 +3331,16 @@ struct ReadyWriterOpenParams {
     expected_reorg: CanonicalReorgPolicy,
 }
 
+/// A READY writer decoded under the requested reorg window, and whether that
+/// window raises the stored one, which the open has not persisted yet.
+struct LoadedReadyWriter {
+    writer: PostgresCanonicalWriter,
+    raises_reorg_window: bool,
+}
+
 async fn load_ready_writer(
     params: ReadyWriterOpenParams,
-) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
+) -> Result<LoadedReadyWriter, PostgresStoreError> {
     let schema = params.pool.schema_name().to_owned();
     let row = params
         .pool
@@ -3117,7 +3363,7 @@ async fn load_ready_writer(
             schema: schema.clone(),
         })?;
 
-    let effective_reorg = admit_ready_metadata_policy(&params, &schema, &row).await?;
+    let raises_reorg_window = admit_ready_metadata_policy(&params, &schema, &row)?;
     let pred_h: i64 = row.get(4);
     let sealed_row = params
         .pool
@@ -3137,7 +3383,12 @@ async fn load_ready_writer(
         ArtifactFamily::CompactBlock,
         "sealed_tip_height",
     )?);
-    decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)
+    let effective_reorg = params.expected_reorg;
+    let writer = decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)?;
+    Ok(LoadedReadyWriter {
+        writer,
+        raises_reorg_window,
+    })
 }
 
 fn prepare_replacement_block_rows(
@@ -3182,11 +3433,13 @@ fn prepare_replacement_block_rows(
     Ok((prepared_blocks, all_roots))
 }
 
-async fn admit_ready_metadata_policy(
+/// Admits the stored metadata for `params` and reports whether the requested
+/// reorg window raises the stored one. It writes nothing.
+fn admit_ready_metadata_policy(
     params: &ReadyWriterOpenParams,
     schema: &str,
     row: &tokio_postgres::Row,
-) -> Result<CanonicalReorgPolicy, PostgresStoreError> {
+) -> Result<bool, PostgresStoreError> {
     if !row.get::<_, bool>(8) {
         return Err(PostgresStoreError::StoreNotReady {
             schema: schema.to_owned(),
@@ -3224,33 +3477,32 @@ async fn admit_ready_metadata_policy(
         .cmp(&stored_reorg_u32)
     {
         std::cmp::Ordering::Greater => {
-            raise_reorg_window_blocks_txn(
-                params,
-                schema,
+            u32_to_i32(
                 params.expected_reorg.reorg_window_blocks(),
-            )
-            .await?;
-            Ok(params.expected_reorg)
+                "reorg_window_blocks",
+            )?;
+            Ok(true)
         }
         std::cmp::Ordering::Less => Err(PostgresStoreError::admission(format!(
             "configured reorg window {} < stored {stored_reorg_u32}",
             params.expected_reorg.reorg_window_blocks()
         ))),
-        std::cmp::Ordering::Equal => Ok(params.expected_reorg),
+        std::cmp::Ordering::Equal => Ok(false),
     }
 }
 
 async fn raise_reorg_window_blocks_txn(
-    params: &ReadyWriterOpenParams,
-    schema: &str,
-    raised_window: u32,
+    writer: &PostgresCanonicalWriter,
 ) -> Result<(), PostgresStoreError> {
-    let raised_i32 = u32_to_i32(raised_window, "reorg_window_blocks")?;
-    let schema_owned = schema.to_owned();
-    let owner_owned = params.owner_id.clone();
-    let lease_term = params.lease_term;
-    let lease_ttl = params.lease_ttl;
-    params
+    let raised_i32 = u32_to_i32(
+        writer.reorg_policy.reorg_window_blocks(),
+        "reorg_window_blocks",
+    )?;
+    let schema_owned = writer.pool.schema_name().to_owned();
+    let owner_owned = writer.owner_id.clone();
+    let lease_term = writer.lease_term;
+    let lease_ttl = writer.lease_ttl;
+    writer
         .pool
         .with_write_transaction("raising reorg_window_blocks", move |txn| {
             Box::pin(async move {
@@ -3657,7 +3909,9 @@ mod tests {
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
             ensure_schema_initialized(&pool).await?;
-            let term = acquire_writer_fence(&pool, "pruner", Duration::from_secs(30)).await?;
+            let term =
+                acquire_writer_fence(&pool, "pruner", Duration::from_secs(30), Arc::default())
+                    .await?;
             client
                 .batch_execute(&format!(
                     "INSERT INTO {schema}.live_tail_block
@@ -3746,12 +4000,16 @@ mod tests {
             .await?;
         let txn = env.client.transaction().await?;
         let term = env.term;
-        let fence = PruneFence {
+        let fence = SharedFence {
             schema,
             owner: "pruner",
             term,
         };
-        let remaining = lock_prune_fence(&txn, &fence).await?;
+        let remaining = lock_shared_fence(&txn, &fence, Duration::from_secs(2)).await?;
+        // The lock limits pauses to an eighth of the lease left; lift that
+        // limit to reach the expiry the delete must check.
+        txn.batch_execute("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .await?;
         tokio::time::sleep(remaining + Duration::from_millis(100)).await;
 
         let outcome = prune_live_tail_batch(&txn, &fence, Some(9), 1, 2000).await;
@@ -3767,6 +4025,40 @@ mod tests {
             .get(0);
         assert_eq!(remaining_rows, 8);
         txn.rollback().await?;
+        env.cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn a_pause_after_locking_the_fence_ends_the_session() -> eyre::Result<()> {
+        let env = PruneTestEnv::setup("pause", Duration::from_secs(15)).await?;
+        let schema = &env.schema;
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let (mut holder, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let holder_driver = tokio::spawn(connection);
+        let txn = holder.transaction().await?;
+        let fence = SharedFence {
+            schema,
+            owner: "pruner",
+            term: env.term,
+        };
+        lock_shared_fence(&txn, &fence, Duration::from_millis(200)).await?;
+
+        // The holder sends nothing more, as a client whose connection stalled.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            renew_fence_once(
+                &env.pool,
+                schema,
+                "pruner",
+                env.term,
+                Duration::from_secs(30),
+            ),
+        )
+        .await??;
+        assert!(txn.batch_execute("SELECT 1").await.is_err());
+        drop(txn);
+        holder_driver.abort();
         env.cleanup().await
     }
 

@@ -32,7 +32,7 @@ use super::*;
 #[tokio::test]
 async fn an_early_exit_or_panic_names_the_task_and_drains_before_exit_one() -> Result<()> {
     for panics in [false, true] {
-        let runtime = SupervisedRuntime::new(RuntimeService::Explorer);
+        let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
         let composed = ComposedReadiness::new(Readiness::default(), &[]);
         composed.publish_admission(ReadinessState::ready(None));
         let readiness = composed.runtime_readiness();
@@ -83,7 +83,7 @@ async fn an_early_exit_or_panic_names_the_task_and_drains_before_exit_one() -> R
         }
         assert_eq!(
             zinder_runtime::emit_runtime_error(
-                RuntimeService::Explorer,
+                crate::runtime::SERVICE,
                 &ExplorerConfigError::from(error),
             ),
             ExitCode::from(1)
@@ -154,7 +154,7 @@ impl PendingWalletSnapshot {
 }
 
 impl NamedService for PendingWalletSnapshot {
-    const NAME: &'static str = zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = zinder_proto::v1::chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for PendingWalletSnapshot {
@@ -167,7 +167,7 @@ impl Service<http::Request<Body>> for PendingWalletSnapshot {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/MempoolSnapshot" {
+        if request.uri().path() == "/zinder.v1.chain.ChainIndex/MempoolSnapshot" {
             self.requested.notify_one();
             Box::pin(std::future::pending())
         } else {
@@ -208,7 +208,7 @@ async fn explorer_health_follows_readyz_and_a_pending_federated_call_ends_at_the
     let pending_wallet = PendingWalletSnapshot::default();
     let wallet_server = pending_wallet.serve(wallet);
     let runtime =
-        SupervisedRuntime::new(RuntimeService::Explorer).with_grpc_drain_timeout(DRAIN_TIMEOUT);
+        SupervisedRuntime::new(crate::runtime::SERVICE.name).with_grpc_drain_timeout(DRAIN_TIMEOUT);
     let shutdown = runtime.shutdown_request();
     let readiness = Readiness::default();
     drop(ops_port);
@@ -295,7 +295,7 @@ async fn losing_the_operations_endpoint_stops_explorer() -> Result<()> {
             .enable_all()
             .build()?;
         Ok(executor.block_on(spawn_ops_endpoint_for(
-            RuntimeService::Explorer,
+            crate::runtime::SERVICE.name,
             Some("127.0.0.1:0".parse()?),
             "test",
             "zcash-regtest",
@@ -304,7 +304,7 @@ async fn losing_the_operations_endpoint_stops_explorer() -> Result<()> {
         ))?)
     })
     .await??;
-    let runtime = SupervisedRuntime::new(RuntimeService::Explorer);
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let stop = runtime.grpc_server_shutdown();
     let outcome = timeout(
         PROBE_WAIT_LIMIT,

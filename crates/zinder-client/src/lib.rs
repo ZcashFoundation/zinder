@@ -11,11 +11,10 @@
 
 mod capability;
 mod chain_index;
-#[cfg(feature = "remote")]
-mod compact_block_sync;
-mod compact_block_sync_checkpoint;
+mod data_coverage;
 mod error;
 mod error_reason;
+mod follow;
 #[cfg(feature = "remote")]
 mod proxy;
 #[cfg(feature = "remote")]
@@ -23,6 +22,8 @@ mod remote;
 #[cfg(feature = "remote")]
 mod retry;
 mod server_info;
+#[cfg(feature = "remote")]
+mod tip_confirmation;
 #[cfg(feature = "remote")]
 mod tls;
 
@@ -37,31 +38,36 @@ pub use chain_index::{
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
-#[cfg(feature = "remote")]
-pub use compact_block_sync::SyncedCompactBlock;
-pub use compact_block_sync_checkpoint::CompactBlockSyncCheckpoint;
+pub use data_coverage::{CoverageError, DataCoverage, DataCoveragePolicy, MethodOmission};
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
+pub use follow::{FollowCheckpoint, FollowFamily, FollowStart, FollowStep, FollowStream};
 #[cfg(feature = "remote")]
 pub use remote::{
-    MIN_SUPPORTED_CONTRACT_REVISION, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
+    ChainEventsResumePoint, ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo,
+    ExplorerSnapshot, MIN_SUPPORTED_CONTRACT_REVISION, RemoteChainIndex, RemoteClientOptions,
+    RemoteOpenOptions, StoreLineageId, explorer_messages,
 };
 pub use server_info::{NodeServerInfo, ServerInfo};
+#[cfg(feature = "remote")]
+pub use tip_confirmation::{CurrentTip, TipConfirmation, WithholdReason};
 pub use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
     BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, ChainEpochId, ChainEpochPin, ChainValuePool, ChainValuePools,
-    ChainValuePoolsAtTip, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    CompactTransactionNullifiers, ConsensusBranchId, DecodedMempoolTransaction,
-    MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MAX_SUBTREE_ROOTS_PER_REQUEST,
-    MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry, MempoolEvictionReason, MinedTransaction,
-    MinedTransactionChainContext, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    RawTransactionBytes, ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex,
-    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
+    BroadcastUnknown, ChainCoverage, ChainEpoch, ChainEpochId, ChainEpochPin, ChainFreshness,
+    ChainFreshnessState, ChainValuePool, ChainValuePools, ChainValuePoolsAtTip, CompactBlock,
+    CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers, ConsensusBranchId,
+    DataClass, DecodedMempoolTransaction, HistoryRetention, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, MempoolEntry,
+    MempoolEvictionReason, MinedTransaction, MinedTransactionChainContext, Network,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
+    StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
+    TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentInputKind, TransparentLock, TransparentLockHash,
     TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
+    UpstreamHeights,
 };
 /// The server-side wallet recipe, compiled as a doctest so its worked skeleton
 /// cannot drift from the real `connect` and stream API.

@@ -106,6 +106,13 @@ pub(crate) const RELEASED_PAIR_READ_LIMIT: Duration = Duration::from_secs(30);
 /// follows the previous one within about the window plus the read limit.
 const SECONDARY_GENERATION_COUNT: usize = 4;
 const CONVERGENCE_RETRY_DELAY_CAP: Duration = Duration::from_millis(100);
+/// Delay before the first convergence retry, which doubles up to the
+/// catch-up interval, capped at [`CONVERGENCE_RETRY_DELAY_CAP`].
+///
+/// A refresh started by a chain event usually finds the projector a few
+/// milliseconds behind the commit, so short first retries publish the commit
+/// once it is projected instead of a whole retry delay later.
+const CONVERGENCE_FIRST_RETRY_DELAY: Duration = Duration::from_millis(2);
 const STORED_SET_RETRY_DELAY: Duration = Duration::from_secs(30);
 const READINESS_REASON_MAX_BYTES: usize = 256;
 
@@ -193,12 +200,23 @@ impl WalletServingReadiness {
     /// Starts the composition native query and lightwalletd compatibility
     /// serve paths use: the storage admission unadmitted, and the node source
     /// and ingest control as dependencies not yet observed.
+    ///
+    /// Traffic waits for the node probe's first observation, which opens the
+    /// node connection and runs the verification node-backed requests reuse,
+    /// so the first wallet requests do not pay that cost after the instance
+    /// reports ready. A failed first observation releases the wait and
+    /// reports the node under `degraded`, because stored reads do not need
+    /// the node.
     #[must_use]
     pub fn new(runtime: Readiness) -> Self {
-        Self::with_dependencies(
+        let mut readiness = Self::with_dependencies(
             runtime,
             &[ReadinessInput::NodeSource, ReadinessInput::IngestControl],
-        )
+        );
+        readiness.composed = readiness
+            .composed
+            .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        readiness
     }
 
     fn with_dependencies(runtime: Readiness, dependency_inputs: &[ReadinessInput]) -> Self {
@@ -674,6 +692,7 @@ impl crate::LightWalletNodeQuery {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut outage = None;
+            let mut observed = false;
             let mut verified = false;
             // Verification and observation use the readiness-probe slot, so
             // forwarded calls holding every shared slot cannot fail readiness.
@@ -693,12 +712,20 @@ impl crate::LightWalletNodeQuery {
                     // A served view that changed during every verification says
                     // nothing about the node, so readiness keeps its last cause.
                     if let Some(observation) = node_observation(observation) {
+                        observed = true;
                         verified = observation.is_ok();
                         publish_wallet_node_observation(&readiness, observation, &mut outage);
                     }
+                    // Readiness waits for the first observation, so retry an
+                    // inconclusive one sooner than the poll interval.
+                    let pause = if observed {
+                        interval
+                    } else {
+                        interval.min(STALE_VERIFICATION_RETRY)
+                    };
                     tokio::select! {
                         () = cancel.cancelled() => break,
-                        () = self.refresh_identity_until(verified, tokio::time::sleep(interval)) => {}
+                        () = self.refresh_identity_until(verified, tokio::time::sleep(pause)) => {}
                     }
                 }
             };
@@ -979,7 +1006,7 @@ impl WalletServingPairPublisher {
             metrics_recorder: None,
         };
         publisher.publish_first_pair().await?;
-        publisher.record_resource_gauges().await;
+        publisher.maintain_readers().await;
         let Some(serving_pair_slot) = publisher.serving_pair_slot.clone() else {
             return Err(WalletServingPairError::PairSlotUnavailable);
         };
@@ -1061,7 +1088,7 @@ impl WalletServingPairPublisher {
         if refreshed.is_err() {
             self.end_generation_wait("interrupted");
         }
-        self.record_resource_gauges().await;
+        self.maintain_readers().await;
         let Err(error) = refreshed else {
             metrics::counter!(
                 "zinder_wallet_serving_pair_publisher_refresh_total",
@@ -1153,11 +1180,9 @@ impl WalletServingPairPublisher {
         self.converge_and_publish(generation).await
     }
 
-    /// Publishes shared cache usage, cumulative tickers, and the number of open
-    /// generations, and once per throttle interval the cache composition,
-    /// per-column-family properties of the newest published pair, and the
-    /// memory the open generations hold outside the caches.
-    async fn record_resource_gauges(&mut self) {
+    /// Publishes shared resource gauges and periodically refreshes the
+    /// readers even when the writer's fence has not moved.
+    async fn maintain_readers(&mut self) {
         self.store_resources
             .canonical
             .record_resource_gauges(StoreRole::CanonicalSecondary);
@@ -1173,38 +1198,33 @@ impl WalletServingPairPublisher {
             u32::try_from(open_generations).unwrap_or(u32::MAX),
         ));
         if self.instance_memory_throttle.should_sample() {
-            self.record_instance_memory().await;
+            self.refresh_verification_and_sample_memory().await;
         }
     }
 
-    /// Publishes cache composition and per-column-family properties for the
-    /// newest published pair, plus the memtable and table-reader memory of
-    /// every open generation summed for each store.
+    /// Picks up verified segments and samples cache and column family
+    /// properties for the newest published pair. Sums memtable and
+    /// table-reader memory across all open generations of each store.
     ///
     /// The sample looks up every table file's reader, so it runs on the
     /// blocking pool. Published readers are shared with that task, and a
     /// candidate moves to it and back as it does for catch-up. A task that
     /// fails drops the candidate, and a later refresh opens its slot cold.
-    async fn record_instance_memory(&mut self) {
-        let newest_published = self.published_generation.and_then(|generation| {
-            let SecondaryGenerationState::Published { readers, .. } =
-                &self.generations[generation].state
-            else {
-                return None;
-            };
-            Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
-        });
-        let published =
-            self.generations
-                .iter()
-                .filter_map(|generation| match &generation.state {
-                    SecondaryGenerationState::Published { readers, .. } => {
-                        Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
-                    }
-                    SecondaryGenerationState::Vacant
-                    | SecondaryGenerationState::Candidate { .. } => None,
-                })
-                .collect::<Vec<_>>();
+    async fn refresh_verification_and_sample_memory(&mut self) {
+        let published_readers = |generation: &SecondaryGeneration| match &generation.state {
+            SecondaryGenerationState::Published { readers, .. } => {
+                Some((Arc::clone(&readers.canonical), Arc::clone(&readers.wallet)))
+            }
+            SecondaryGenerationState::Vacant | SecondaryGenerationState::Candidate { .. } => None,
+        };
+        let newest_published = self
+            .published_generation
+            .and_then(|index| published_readers(&self.generations[index]));
+        let published = self
+            .generations
+            .iter()
+            .filter_map(published_readers)
+            .collect::<Vec<_>>();
         let candidates = self
             .generations
             .iter_mut()
@@ -1220,6 +1240,7 @@ impl WalletServingPairPublisher {
             if let Some((canonical, wallet)) =
                 newest_published.as_ref().or_else(|| published.first())
             {
+                canonical.refresh_segment_verification();
                 let record = || {
                     canonical.record_block_cache_entry_gauges();
                     canonical.record_column_family_property_gauges();
@@ -1537,6 +1558,7 @@ impl WalletServingPairPublisher {
                     source,
                 }
             })?;
+            let canonical_started_at = Instant::now();
             let canonical = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
                 canonical_primary_path,
                 canonical_secondary_path,
@@ -1545,13 +1567,19 @@ impl WalletServingPairPublisher {
                 canonical_reorg_policy,
                 canonical_resources,
             )?;
+            let canonical_elapsed = canonical_started_at.elapsed();
+            let wallet_started_at = Instant::now();
             let wallet = RocksDbWalletSecondary::open_ready(
                 wallet_primary_path,
                 wallet_secondary_path,
                 network,
                 wallet_resources,
             )?;
-            Ok::<_, WalletServingPairError>(Box::new(SecondaryPairCandidate { canonical, wallet }))
+            Ok::<_, WalletServingPairError>((
+                Box::new(SecondaryPairCandidate { canonical, wallet }),
+                canonical_elapsed,
+                wallet_started_at.elapsed(),
+            ))
         })
         .await
         .unwrap_or_else(|error| Err(WalletServingPairError::CandidateTask(error)));
@@ -1561,16 +1589,18 @@ impl WalletServingPairPublisher {
             "status" => if opened.is_ok() { "ok" } else { "error" }
         )
         .record(elapsed);
-        if opened.is_ok() {
-            tracing::info!(
-                target: "zinder::wallet_serving",
-                event = "wallet_serving_pair_publisher_generation_opened",
-                generation,
-                elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                "opened and cold-admitted a wallet-serving secondary generation"
-            );
-        }
-        opened
+        let (candidate, canonical_elapsed, wallet_elapsed) = opened?;
+        let millis = |elapsed: Duration| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "zinder::wallet_serving",
+            event = "wallet_serving_pair_publisher_generation_opened",
+            generation,
+            elapsed_ms = millis(elapsed),
+            canonical_open_ms = millis(canonical_elapsed),
+            wallet_open_ms = millis(wallet_elapsed),
+            "opened and cold-admitted a wallet-serving secondary generation"
+        );
+        Ok(candidate)
     }
 
     /// Publishes the first serving pair, waiting out a writer or projector
@@ -1650,16 +1680,7 @@ impl WalletServingPairPublisher {
         &mut self,
         generation: usize,
     ) -> Result<(), WalletServingPairError> {
-        let retry_delay = self
-            .config
-            .catchup_interval
-            .min(CONVERGENCE_RETRY_DELAY_CAP);
-        let policy = CanonicalFenceConvergencePolicy {
-            timeout: self.config.convergence_timeout,
-            max_attempts: Some(NonZeroU32::from(self.config.convergence_attempts)),
-            initial_delay: retry_delay,
-            max_delay: retry_delay,
-        };
+        let policy = pair_convergence_policy(&self.config);
         let network = self.config.network;
         let mut probe = CandidatePairFenceProbe {
             publisher: self,
@@ -2403,6 +2424,21 @@ fn record_replica_lag(lag_chain_epochs: u64) {
     metrics::gauge!("zinder_wallet_serving_pair_publisher_replica_lag_chain_epochs").set(lag);
 }
 
+/// Rounds and delays of one pair convergence.
+///
+/// The delay between rounds starts at [`CONVERGENCE_FIRST_RETRY_DELAY`] and
+/// doubles up to the catch-up interval, capped at
+/// [`CONVERGENCE_RETRY_DELAY_CAP`].
+fn pair_convergence_policy(config: &WalletServingPairConfig) -> CanonicalFenceConvergencePolicy {
+    let retry_delay = config.catchup_interval.min(CONVERGENCE_RETRY_DELAY_CAP);
+    CanonicalFenceConvergencePolicy {
+        timeout: config.convergence_timeout,
+        max_attempts: Some(NonZeroU32::from(config.convergence_attempts)),
+        initial_delay: retry_delay.min(CONVERGENCE_FIRST_RETRY_DELAY),
+        max_delay: retry_delay,
+    }
+}
+
 /// Returns whether a failure describes only the candidate or the status RPC.
 ///
 /// A refresh then leaves the published pair exactly as the writer last
@@ -2541,18 +2577,19 @@ mod tests {
     };
     use zinder_proto::{
         capabilities::{
-            WALLET_ADDRESS_TRANSPARENT_HISTORY_V2, WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
-            WALLET_EVENTS_CHAIN_V1, WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-            WALLET_READ_BLOCK_ID_BY_SELECTOR_V1, WALLET_READ_COMPACT_BLOCK_AT_V2,
-            WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2, WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-            WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
-            WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, WALLET_READ_SERVER_INFO_V2,
-            WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
-            WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
-            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-            WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+            CHAIN_EVENTS_CHAIN_V1, CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
+            CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1, CHAIN_READ_COMPACT_BLOCK_AT_V2,
+            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2, CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            CHAIN_READ_SERVER_INFO_V2, CHAIN_READ_SETTLED_TIP_BLOCK_V1,
+            CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
+            CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+            CHAIN_READ_VISIBLE_TIP_BLOCK_V1, WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
         },
         v1::{
+            chain,
             ingest::{
                 AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
                 CanonicalEventPageResponse, CanonicalProjectionBuildLeaseResponse,
@@ -2566,7 +2603,7 @@ mod tests {
                 ingest_control_server::IngestControlServer,
             },
             ops::ErrorReason,
-            wallet::{self, wallet_query_client::WalletQueryClient},
+            wallet,
         },
     };
     use zinder_source::{NodeCapabilities, NodeCapability, SourceError, UpstreamHealthSnapshot};
@@ -2578,25 +2615,27 @@ mod tests {
         RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
         StreamCursorTokenV1, event_stream_start_message,
     };
+    use zinder_testkit::NativeIndexClients;
     use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
     use zinder_wallet_rocksdb::{
         RocksDbWalletBuildOptions, RocksDbWalletStore, build_wallet_from_canonical,
     };
 
     use super::{
-        CandidatePreparationCounts, CanonicalFenceRelation, CanonicalWriterStatusClient,
-        IngestControlObserver, RETAINED_PAIR_WINDOW, SECONDARY_GENERATION_COUNT,
-        SecondaryGenerationState, WalletNodeProbe, WalletServingConvergence,
-        WalletServingPairConfig, WalletServingPairError, WalletServingPairPublisher,
-        WalletServingPairSlot, WalletServingReadiness, candidate_epoch_read_failure,
-        candidate_failure_is_transient, classify_canonical_writer_fence, classify_pair_admission,
-        error_with_sources, missing_table_file_reported, refresh_failure_is_routine_lag,
+        CONVERGENCE_RETRY_DELAY_CAP, CandidatePreparationCounts, CanonicalFenceRelation,
+        CanonicalWriterStatusClient, IngestControlObserver, RETAINED_PAIR_WINDOW,
+        SECONDARY_GENERATION_COUNT, SecondaryGenerationState, WalletNodeProbe,
+        WalletServingConvergence, WalletServingPairConfig, WalletServingPairError,
+        WalletServingPairPublisher, WalletServingPairSlot, WalletServingReadiness,
+        candidate_epoch_read_failure, candidate_failure_is_transient,
+        classify_canonical_writer_fence, classify_pair_admission, error_with_sources,
+        missing_table_file_reported, pair_convergence_policy, refresh_failure_is_routine_lag,
         refresh_failure_not_ready_cause, spawn_wallet_ingest_control_readiness_probe,
         spawn_wallet_node_probe, wallet_source_writer_fence,
     };
     use crate::{
-        AdmittedIngestControl, NativeWalletEndpointCapabilities, RocksDbCanonicalReader,
-        RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter,
+        AdmittedIngestControl, NativeIndexGrpcAdapter, NativeWalletEndpointCapabilities,
+        RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi,
         WalletServingQuery, ingest_control::wallet_ingest_control_request,
     };
     use zinder_testkit::{
@@ -2669,11 +2708,18 @@ mod tests {
             zinder_runtime::ReadinessCause::Starting
         ));
 
+        // The pair waits for the node probe's first observation.
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(visible_height));
-        assert!(runtime.report().is_ready);
+        assert!(matches!(
+            runtime.report().cause,
+            zinder_runtime::ReadinessCause::Starting
+        ));
         assert_eq!(degraded_inputs(&runtime), [NodeSource, IngestControl]);
 
+        // A first observation that fails still admits traffic, degraded.
         readiness.publish_node_source_cause(node_failure.clone());
+        assert!(runtime.report().is_ready);
+        assert_eq!(degraded_inputs(&runtime), [NodeSource, IngestControl]);
         readiness
             .publish_ingest_control_cause(zinder_runtime::ReadinessCause::IngestControlUnavailable);
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(visible_height));
@@ -2951,7 +2997,7 @@ mod tests {
         assert!(
             query
                 .native_endpoint_capabilities()
-                .contains(zinder_proto::capabilities::WALLET_BROADCAST_TRANSACTION_V1),
+                .contains(zinder_proto::capabilities::CHAIN_BROADCAST_TRANSACTION_V1),
             "a configured node advertises broadcast before its first contact"
         );
         let runtime = zinder_runtime::Readiness::default();
@@ -3417,7 +3463,7 @@ mod tests {
         let direct_status = direct_ingest_control
             .client()
             .mempool_snapshot(wallet_ingest_control_request(
-                zinder_proto::v1::wallet::MempoolSnapshotRequest {
+                zinder_proto::v1::chain::MempoolSnapshotRequest {
                     max_entries: 1,
                     from_cursor: Vec::new(),
                 },
@@ -3916,7 +3962,7 @@ mod tests {
         assert!(
             query
                 .native_endpoint_capabilities()
-                .contains(zinder_proto::capabilities::WALLET_BROADCAST_TRANSACTION_V1)
+                .contains(zinder_proto::capabilities::CHAIN_BROADCAST_TRANSACTION_V1)
         );
 
         let runtime = zinder_runtime::Readiness::default();
@@ -3936,11 +3982,8 @@ mod tests {
             Duration::from_millis(5),
             cancel.clone(),
         );
-        let ops_port_reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let ops_address = ops_port_reservation.local_addr()?;
-        drop(ops_port_reservation);
         let ops_handle = zinder_runtime::spawn_ops_endpoint(
-            ops_address,
+            "127.0.0.1:0".parse()?,
             zinder_runtime::OpsServer {
                 service_name: "zinder-query-test",
                 service_version: "0.0.0",
@@ -3950,23 +3993,29 @@ mod tests {
             runtime.clone(),
         )
         .await?;
+        let ops_address = ops_handle.local_addr()?;
         let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
         let wallet_endpoint = format!("http://{}", wallet_listener.local_addr()?);
-        let grpc_adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+        let grpc_adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
         let traffic_gate = zinder_runtime::TrafficReadinessInterceptor::new(runtime.clone());
+        let servers = grpc_adapter.into_servers();
         let wallet_server = tokio::spawn({
             let shutdown = cancel.clone().cancelled_owned();
             async move {
                 Server::builder()
                     .add_service(tonic::service::interceptor::InterceptedService::new(
-                        grpc_adapter.into_server(),
+                        servers.chain,
+                        traffic_gate.clone(),
+                    ))
+                    .add_service(tonic::service::interceptor::InterceptedService::new(
+                        servers.wallet,
                         traffic_gate,
                     ))
                     .serve_with_incoming_shutdown(TcpListenerStream::new(wallet_listener), shutdown)
                     .await
             }
         });
-        let mut wallet_client = WalletQueryClient::connect(wallet_endpoint).await?;
+        let mut wallet_client = NativeIndexClients::connect(wallet_endpoint).await?;
         wait_for_readyz(ops_address, |readyz| {
             readyz["cause"] == "ready" && readyz.get("degraded").is_none()
         })
@@ -3990,14 +4039,16 @@ mod tests {
         );
 
         let outage_tip = wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
             .await?
             .into_inner()
             .visible_tip_block
             .ok_or("the visible-tip response must contain a block during a node outage")?;
         assert_eq!(outage_tip.height, visible_height);
         let outage_block = wallet_client
-            .compact_block(wallet::CompactBlockRequest {
+            .chain
+            .compact_block(chain::CompactBlockRequest {
                 height: visible_height,
                 at_epoch_id: None,
                 at_visible_tip: None,
@@ -4009,7 +4060,8 @@ mod tests {
         assert_eq!(outage_block.height, visible_height);
         let broadcast_attempts = source.broadcast_attempts();
         let refused_broadcast = wallet_client
-            .broadcast_transaction(wallet::BroadcastTransactionRequest {
+            .chain
+            .broadcast_transaction(chain::BroadcastTransactionRequest {
                 raw_transaction: vec![0x05; 32],
             })
             .await
@@ -4032,7 +4084,8 @@ mod tests {
         set_node_available(&source, true);
         wait_for_readyz(ops_address, |readyz| readyz.get("degraded").is_none()).await?;
         wallet_client
-            .broadcast_transaction(wallet::BroadcastTransactionRequest {
+            .chain
+            .broadcast_transaction(chain::BroadcastTransactionRequest {
                 raw_transaction: vec![0x05; 32],
             })
             .await?;
@@ -6280,15 +6333,12 @@ mod tests {
             Err(crate::QueryError::ChainEpochPinUnavailable { .. })
         ));
         let grpc_adapter =
-            WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
+            NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
         let reflection_service =
             zinder_runtime::public_grpc_reflection(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)?;
         let advertised_capabilities = query.native_endpoint_capabilities().shared_identifiers();
-        let ops_port_reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let ops_address = ops_port_reservation.local_addr()?;
-        drop(ops_port_reservation);
         let ops_handle = zinder_runtime::spawn_ops_endpoint(
-            ops_address,
+            "127.0.0.1:0".parse()?,
             zinder_runtime::OpsServer {
                 service_name: "zinder-query-test",
                 service_version: "0.0.0",
@@ -6298,6 +6348,7 @@ mod tests {
             readiness.clone(),
         )
         .await?;
+        let ops_address = ops_handle.local_addr()?;
         let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
         let wallet_endpoint = format!("http://{}", wallet_listener.local_addr()?);
         let wallet_cancel = CancellationToken::new();
@@ -6305,10 +6356,15 @@ mod tests {
         let query_readiness = zinder_runtime::TrafficReadinessInterceptor::new(readiness.clone());
         let reflection_readiness =
             zinder_runtime::TrafficReadinessInterceptor::new(readiness.clone());
+        let servers = grpc_adapter.into_servers();
         let wallet_server_task = tokio::spawn(async move {
             Server::builder()
                 .add_service(tonic::service::interceptor::InterceptedService::new(
-                    grpc_adapter.into_server(),
+                    servers.chain,
+                    query_readiness.clone(),
+                ))
+                .add_service(tonic::service::interceptor::InterceptedService::new(
+                    servers.wallet,
                     query_readiness,
                 ))
                 .add_service(tonic::service::interceptor::InterceptedService::new(
@@ -6321,23 +6377,34 @@ mod tests {
                 )
                 .await
         });
-        let mut wallet_client = WalletQueryClient::connect(wallet_endpoint.clone()).await?;
-        // The published pair alone admits traffic: the node and ingest-control
-        // probes have not reported yet, so both dependencies are degraded.
+        let mut wallet_client = NativeIndexClients::connect(wallet_endpoint.clone()).await?;
+        // The published pair waits for the node probe's first observation.
+        let (warming_status, warming_readyz) = fetch_operations_json(ops_address, "/readyz")?;
+        assert_eq!(warming_status, 503);
+        assert_eq!(warming_readyz["cause"], "starting");
+        assert!(
+            wallet_client
+                .chain
+                .visible_tip_block(chain::VisibleTipBlockRequest::default())
+                .await
+                .is_err()
+        );
+        // Then the pair alone admits traffic: the ingest-control probe has not
+        // reported yet, so that dependency is degraded.
+        serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let (pending_status, pending_readyz) = fetch_operations_json(ops_address, "/readyz")?;
         assert_eq!(pending_status, 200);
         assert_eq!(pending_readyz["cause"], "ready");
         assert_eq!(
             pending_readyz["degraded"],
             serde_json::json!([
-                {"input": "node_source", "dependency_cause": "starting"},
                 {"input": "ingest_control", "dependency_cause": "starting"},
             ])
         );
         wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
             .await?;
-        serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let ingest_control_probe_cancel = CancellationToken::new();
         let ingest_control_probe = spawn_wallet_ingest_control_readiness_probe(
             admitted_ingest_control,
@@ -6350,11 +6417,13 @@ mod tests {
         })
         .await?;
         let visible_response = wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
             .await?
             .into_inner();
         let mut compact_blocks = wallet_client
-            .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+            .chain
+            .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
                 start_height: visible_tip.height.value(),
                 end_height: visible_tip.height.value(),
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
@@ -6374,22 +6443,24 @@ mod tests {
         assert!(compact_blocks.next().await.is_none());
         assert!(matches!(
             header.body,
-            Some(wallet::compact_blocks_in_range_chunk::Body::Header(wallet::ChainView {
+            Some(chain::compact_blocks_in_range_chunk::Body::Header(chain::ChainView {
                 chain_epoch: Some(ref epoch),
                 ..
             })) if epoch.chain_epoch_id == visible_tip.chain_epoch.id.value()
         ));
         assert!(matches!(
             compact_block.body,
-            Some(wallet::compact_blocks_in_range_chunk::Body::Item(ref block))
+            Some(chain::compact_blocks_in_range_chunk::Body::Item(ref block))
                 if block.height == visible_tip.height.value()
         ));
         let settled_response = wallet_client
-            .settled_tip_block(wallet::SettledTipBlockRequest::default())
+            .chain
+            .settled_tip_block(chain::SettledTipBlockRequest::default())
             .await?
             .into_inner();
         let server_info = wallet_client
-            .server_info(wallet::ServerInfoRequest {})
+            .chain
+            .server_info(chain::ServerInfoRequest {})
             .await?
             .into_inner()
             .info
@@ -6410,12 +6481,12 @@ mod tests {
             settled_tip.height.value()
         );
         let mut chain_events = wallet_client
-            .chain_events(wallet::ChainEventsRequest {
+            .chain
+            .chain_events(chain::ChainEventsRequest {
                 start: Some(event_stream_start_message(
                     &EventStreamStartPosition::EarliestRetained,
                 )),
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: Vec::new(),
+                family: chain::ChainEventStreamFamily::Visible as i32,
             })
             .await?
             .into_inner();
@@ -6438,21 +6509,21 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         for required in [
-            WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-            WALLET_READ_SETTLED_TIP_BLOCK_V1,
-            WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-            WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-            WALLET_READ_COMPACT_BLOCK_AT_V2,
-            WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-            WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
-            WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-            WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
-            WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
-            WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-            WALLET_READ_SERVER_INFO_V2,
-            WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-            WALLET_READ_TRANSACTION_BY_ID_V3,
-            WALLET_EVENTS_CHAIN_V1,
+            CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
+            CHAIN_READ_SETTLED_TIP_BLOCK_V1,
+            CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+            CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
+            CHAIN_READ_COMPACT_BLOCK_AT_V2,
+            CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+            CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
+            CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
+            CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
+            CHAIN_READ_SERVER_INFO_V2,
+            CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            CHAIN_READ_TRANSACTION_BY_ID_V3,
+            CHAIN_EVENTS_CHAIN_V1,
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
             WALLET_ADDRESS_TRANSPARENT_HISTORY_V2,
             WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
@@ -6502,14 +6573,16 @@ mod tests {
         assert_eq!(outage_healthz, healthy_healthz);
 
         let outage_tip = wallet_client
-            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
             .await?
             .into_inner()
             .visible_tip_block
             .ok_or("native visible-tip response must contain a block during the outage")?;
         assert_eq!(outage_tip.height, visible_tip.height.value());
         let mempool_outage = wallet_client
-            .mempool_snapshot(wallet::MempoolSnapshotRequest {
+            .chain
+            .mempool_snapshot(chain::MempoolSnapshotRequest {
                 max_entries: 1,
                 from_cursor: Vec::new(),
             })
@@ -6521,7 +6594,8 @@ mod tests {
         ingest_control_service.set_health_available(true);
         wait_for_readyz(ops_address, |readyz| readyz.get("degraded").is_none()).await?;
         let recovered_server_info = wallet_client
-            .server_info(wallet::ServerInfoRequest {})
+            .chain
+            .server_info(chain::ServerInfoRequest {})
             .await?
             .into_inner()
             .info
@@ -6533,7 +6607,8 @@ mod tests {
         assert_eq!(recovered_healthz, healthy_healthz);
 
         let compact_at = wallet_client
-            .compact_block(wallet::CompactBlockRequest {
+            .chain
+            .compact_block(chain::CompactBlockRequest {
                 height: visible_tip.height.value(),
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
                 at_visible_tip: None,
@@ -6547,7 +6622,8 @@ mod tests {
             "Ironwood-capable compact encoding must carry required chain metadata"
         );
         let latest_checkpoint = wallet_client
-            .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest {
+            .chain
+            .latest_tree_state_checkpoint(chain::LatestTreeStateCheckpointRequest {
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
                 at_visible_tip: None,
             })
@@ -6556,8 +6632,9 @@ mod tests {
         assert!(latest_checkpoint.chain_view.is_some());
         assert!(latest_checkpoint.block_time_seconds.is_some());
         let ironwood_roots = wallet_client
-            .subtree_roots(wallet::SubtreeRootsRequest {
-                shielded_protocol: wallet::ShieldedProtocol::Ironwood as i32,
+            .chain
+            .subtree_roots(chain::SubtreeRootsRequest {
+                shielded_protocol: chain::ShieldedProtocol::Ironwood as i32,
                 start_index: 0,
                 max_entries: 1,
                 at_epoch_id: Some(visible_tip.chain_epoch.id.value()),
@@ -6570,6 +6647,7 @@ mod tests {
             selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x51; 32])),
         };
         let mut empty_outputs = wallet_client
+            .wallet
             .transparent_address_unspent_outputs(wallet::TransparentAddressUnspentOutputsRequest {
                 address: Some(address.clone()),
                 start_height: 0,
@@ -6588,6 +6666,7 @@ mod tests {
         ));
         assert!(empty_outputs.message().await?.is_none());
         let mut empty_history = wallet_client
+            .wallet
             .transparent_address_tx_ids_in_range(wallet::TransparentAddressTxIdsInRangeRequest {
                 address: Some(address),
                 start_height: 0,
@@ -6607,12 +6686,13 @@ mod tests {
         ));
         assert!(empty_history.message().await?.is_none());
         let activation_response = wallet_client
-            .network_upgrade_activations(wallet::NetworkUpgradeActivationsRequest {})
+            .chain
+            .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
             .await?
             .into_inner();
         assert_ne!(
             activation_response.activations,
-            [] as [zinder_proto::v1::wallet::NetworkUpgradeActivation; 0]
+            [] as [zinder_proto::v1::chain::NetworkUpgradeActivation; 0]
         );
         let reflection_channel = tonic::transport::Endpoint::new(wallet_endpoint)?
             .connect()
@@ -6635,20 +6715,23 @@ mod tests {
         let MessageResponse::ListServicesResponse(services) = reflection_response else {
             return Err("reflection response must list services".into());
         };
-        assert!(
-            services
-                .service
-                .iter()
-                .any(|service| service.name == "zinder.v1.wallet.WalletQuery")
-        );
+        for expected in ["zinder.v1.chain.ChainIndex", "zinder.v1.wallet.WalletIndex"] {
+            assert!(
+                services
+                    .service
+                    .iter()
+                    .any(|service| service.name == expected),
+                "{expected}"
+            );
+        }
         drop(chain_events);
         let mut live_chain_events = wallet_client
-            .chain_events(wallet::ChainEventsRequest {
+            .chain
+            .chain_events(chain::ChainEventsRequest {
                 start: Some(event_stream_start_message(
                     &EventStreamStartPosition::LiveTail,
                 )),
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: Vec::new(),
+                family: chain::ChainEventStreamFamily::Visible as i32,
             })
             .await?
             .into_inner();
@@ -6732,14 +6815,14 @@ mod tests {
             .ok_or("live-tail stream closed before the post-subscribe event")??;
         assert_eq!(appended_event.event_sequence, 2);
         let mut resumed_chain_events = wallet_client
-            .chain_events(wallet::ChainEventsRequest {
+            .chain
+            .chain_events(chain::ChainEventsRequest {
                 start: Some(event_stream_start_message(
                     &EventStreamStartPosition::AfterCursor(StreamCursorTokenV1::from_bytes(
                         first_chain_event.cursor,
                     )),
                 )),
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: Vec::new(),
+                family: chain::ChainEventStreamFamily::Visible as i32,
             })
             .await?
             .into_inner();
@@ -6953,7 +7036,7 @@ mod tests {
     #[tokio::test]
     async fn cold_pair_replacement_refuses_a_different_admitted_stored_set()
     -> Result<(), Box<dyn std::error::Error>> {
-        use zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_AT_V1;
+        use zinder_proto::capabilities::CHAIN_READ_FULL_BLOCK_AT_V1;
         use zinder_runtime::ReadinessCause;
 
         let activations = sample_regtest_upgrade_activations();
@@ -7012,7 +7095,7 @@ mod tests {
         assert!(
             query
                 .native_endpoint_capabilities()
-                .contains(WALLET_READ_FULL_BLOCK_AT_V1)
+                .contains(CHAIN_READ_FULL_BLOCK_AT_V1)
         );
         query.full_block_at(first_height, None).await?;
 
@@ -7660,9 +7743,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut primaries = AdvancingPrimaries::start().await?;
         let (publisher, slot) = primaries
-            .bootstrap_publisher_every(
+            .bootstrap_publisher_every_with_attempts(
                 zinder_runtime::Readiness::default(),
                 Duration::from_hours(1),
+                // The production default: the rounds span about 0.6 s, well past
+                // the 50 ms the projection waits.
+                std::num::NonZeroU8::new(12).ok_or("attempts must be nonzero")?,
             )
             .await?;
         let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
@@ -7689,6 +7775,43 @@ mod tests {
         );
         drop(slot);
         primaries.shutdown().await
+    }
+
+    /// A pair convergence retries after 2 ms first and doubles the delay up
+    /// to the catch-up interval, capped at 100 ms, so a commit the projector
+    /// applies a few milliseconds after its event is published then.
+    #[test]
+    fn pair_convergence_retries_soon_then_backs_off_to_the_catch_up_interval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let mut config = WalletServingPairConfig {
+            catchup_interval: Duration::from_hours(1),
+            ..wallet_serving_pair_config(
+                temporary.path().join("canonical"),
+                temporary.path().join("canonical-secondaries"),
+                temporary.path().join("wallet"),
+                temporary.path().join("wallet-secondaries"),
+            )?
+        };
+        let policy = pair_convergence_policy(&config);
+        assert_eq!(policy.initial_delay, Duration::from_millis(2));
+        assert_eq!(policy.max_delay, CONVERGENCE_RETRY_DELAY_CAP);
+        assert_eq!(policy.timeout, config.convergence_timeout);
+        assert_eq!(
+            policy.max_attempts,
+            Some(NonZeroU32::from(config.convergence_attempts))
+        );
+
+        config.catchup_interval = Duration::from_millis(50);
+        let policy = pair_convergence_policy(&config);
+        assert_eq!(policy.initial_delay, Duration::from_millis(2));
+        assert_eq!(policy.max_delay, Duration::from_millis(50));
+
+        config.catchup_interval = Duration::from_millis(1);
+        let policy = pair_convergence_policy(&config);
+        assert_eq!(policy.initial_delay, Duration::from_millis(1));
+        assert_eq!(policy.max_delay, Duration::from_millis(1));
+        Ok(())
     }
 
     /// A chain-event source that closes leaves the publisher on its
@@ -8224,8 +8347,10 @@ mod tests {
                 held_fence.chain_epoch_id()
             );
             assert_eq!(
-                WalletCanonicalSourceIdentity::from_ready_evidence(held.wallet().ready_evidence()),
-                held.wallet_source()
+                held.wallet().map(|wallet| {
+                    WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence())
+                }),
+                Some(held.wallet_source())
             );
         }
         assert_eq!(
@@ -9388,7 +9513,7 @@ mod tests {
                 CanonicalBlockReplayFormatVersion::CURRENT,
                 CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
-            compact_block: zinder_core::CompactBlockArtifact::empty(
+            compact_block: zinder_core::CompactBlock::empty(
                 BlockId::new(height, block_hash),
                 parent_hash,
                 height.value(),
@@ -9636,6 +9761,29 @@ mod tests {
         {
             let config = WalletServingPairConfig {
                 catchup_interval,
+                ..self.pair_config()?
+            };
+            Ok(bootstrap_test_publisher(
+                config,
+                pair_only_readiness(readiness),
+                &self.endpoint,
+                None,
+            )
+            .await?)
+        }
+
+        /// Bootstraps a publisher like [`Self::bootstrap_publisher_every`]
+        /// whose convergence makes `attempts` rounds.
+        async fn bootstrap_publisher_every_with_attempts(
+            &self,
+            readiness: zinder_runtime::Readiness,
+            catchup_interval: Duration,
+            attempts: std::num::NonZeroU8,
+        ) -> Result<(WalletServingPairPublisher, WalletServingPairSlot), Box<dyn std::error::Error>>
+        {
+            let config = WalletServingPairConfig {
+                catchup_interval,
+                convergence_attempts: attempts,
                 ..self.pair_config()?
             };
             Ok(bootstrap_test_publisher(

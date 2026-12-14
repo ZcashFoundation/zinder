@@ -1,0 +1,7 @@
+kind: changed
+body: Live following no longer derives each changed note commitment tree root twice per block. Validating a block's frontiers reuses the roots of the node's tree state for any pool whose canonical encoding is byte-identical to it, which removes most of the writer's per-block preparation time; encodings that differ are still derived and compared as before.
+time: 2026-12-14T00:00:55Z
+custom:
+    Bump: patch
+    PR: "1268"
+    Upgrade: compatible

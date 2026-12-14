@@ -2,7 +2,7 @@
 """Prove one payment survives loss of the native wallet transport without restarting Zallet.
 
 The runner starts one disposable Regtest fixture, puts a private loopback relay in front of the
-fixture's native WalletQuery endpoint, and points the ordinary Zallet daemon at that relay. After
+fixture's native ChainIndex and WalletIndex endpoint, and points the ordinary Zallet daemon at that relay. After
 the node and both real wallets report a single signed transfer pending, it stops only the extra
 relay, mines while that route is down, and restores the same loopback address. The same Zallet
 process must then see exactly one confirmed transfer at the canonical height. A client restart is
@@ -73,7 +73,7 @@ class Transport(RECOVERY.Recovery):
         self.route_process = None
         self.receipt["limits"] = [
             "Regtest only; the fixture is peer-isolated and no public network or service is changed.",
-            "Only the private loopback relay for the native WalletQuery endpoint is stopped. The node, the fixture relay, and the lightwalletd route stay up.",
+            "Only the private loopback relay for the native ChainIndex and WalletIndex endpoint is stopped. The node, the fixture relay, and the lightwalletd route stay up.",
             "The Zallet daemon is not stopped during the outage. Its owned process identity must be unchanged before and after the transfer is mined.",
             "A wallet restart after the outage is a separate recovery control and never marks uninterrupted-process reconnect passed.",
             "Wallet-reported fees are the debit evidence; the harness does not reconstruct the fee from previous outputs.",

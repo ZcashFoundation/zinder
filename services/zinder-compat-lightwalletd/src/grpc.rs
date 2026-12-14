@@ -25,9 +25,9 @@ use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::wire::WireDecodeError;
 use zinder_core::{
     BlockHeight, BlockSelector, BroadcastAccepted, BroadcastDuplicate, BroadcastInvalidEncoding,
-    BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction,
-    Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
+    BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId, CompactBlock,
+    CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction, Network,
+    NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentUnspentOutput, TxStatus,
     wire::{
@@ -102,6 +102,13 @@ const MAX_TRANSPARENT_OUTPUTS_PER_BLOCK: usize = zinder_core::MAX_RAW_TRANSACTIO
 const ADDRESS_UTXO_STORAGE_PAGE_BUDGET: usize = 8 * 1_024;
 /// Fewest outputs the first page of one address's UTXO stream reads.
 const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_add(15);
+/// Most first storage reads one UTXO request runs at once.
+///
+/// A request reads the first output of each distinct address before it sends
+/// a row. Running these reads together makes a request wait for about one
+/// read per this many addresses instead of one per address, and the bound
+/// keeps one request from taking more than this many blocking-pool threads.
+const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 64;
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
 ///
 /// The stream remembers each id it sent so it can skip repeats, and that set
@@ -706,7 +713,7 @@ where
         &self,
         view: &WalletView,
         block: RequestedBlock,
-    ) -> Result<CompactBlockArtifact, Status> {
+    ) -> Result<CompactBlock, Status> {
         let height = resolve_block_height(self, view, block)
             .await
             .map_err(|error| status_from_query_error(&error))?;
@@ -817,7 +824,7 @@ where
     ) -> ChunkReadOutcome<Output>
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
     {
         if read.cancel.load(Ordering::Acquire) {
             return ChunkReadOutcome::unread(ChunkReadFailure::Failed(Status::cancelled(
@@ -940,7 +947,9 @@ where
 {
     /// Opens the merge of every requested address's unspent outputs at the
     /// visible chain epoch, and reads the first output of each, so a request
-    /// that cannot be served fails before any row is sent.
+    /// that cannot be served fails before any row is sent. Up to
+    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] of those first reads run at
+    /// once.
     ///
     /// Each distinct address is read once and its rows are sent once, however
     /// often the request lists it, as lightwalletd drops a repeated address
@@ -1009,8 +1018,9 @@ where
                 .await
                 .map_err(|error| status_from_query_error(&error))?
                 .with_on_demand_page_limit(page_size_limit);
-            merge.add_address(address, outputs).await?;
+            merge.add_address(address, outputs);
         }
+        merge.read_first_outputs().await?;
         Ok(merge)
     }
 
@@ -1157,7 +1167,7 @@ where
 const EMPTY_BALANCE_ADDRESSES: &str = "addresses list must not be empty";
 
 const POST_QUANTUM_ADDRESS_UNIMPLEMENTED: &str = "this lightwalletd endpoint does not serve \
-     this post-quantum transparent address; use the native WalletQuery API";
+     this post-quantum transparent address; use the native WalletIndex API";
 
 /// Parses a receivable address with the lightwalletd validation messages.
 fn parse_compat_receivable_address(
@@ -2399,32 +2409,69 @@ impl AddressUtxoMerge {
         }
     }
 
-    /// Adds one distinct address and reads its first output.
-    async fn add_address(
-        &mut self,
-        address: String,
-        outputs: TransparentAddressUnspentOutputs,
-    ) -> Result<(), Status> {
+    /// Adds one distinct address. Its outputs are read from
+    /// [`Self::read_first_outputs`] on.
+    fn add_address(&mut self, address: String, outputs: TransparentAddressUnspentOutputs) {
         self.addresses.push(MergedAddress { address, outputs });
-        self.read_next_output(self.addresses.len() - 1).await
+    }
+
+    /// Reads the first output of every added address, up to
+    /// [`ADDRESS_UTXO_FIRST_READ_CONCURRENCY`] reads at once, in request
+    /// order. The first address in request order whose read or reply fails
+    /// fails the request at once, and the reads still in progress stop.
+    async fn read_first_outputs(&mut self) -> Result<(), Status> {
+        let address_count = self.addresses.len();
+        // Collected first, so the stream type names no closure: a closure over
+        // the borrowed streams would make the handler future fail the `Send`
+        // bound for every lifetime. Each read starts only when polled.
+        let reads: Vec<_> = self
+            .addresses
+            .iter_mut()
+            .map(|merged| async move {
+                let next = merged.outputs.next_with_tx_index().await;
+                next_address_utxo_reply(&merged.address, next)
+            })
+            .collect();
+        let replies = {
+            let mut firsts = std::pin::pin!(futures_util::StreamExt::buffered(
+                stream::iter(reads),
+                ADDRESS_UTXO_FIRST_READ_CONCURRENCY,
+            ));
+            let mut replies = Vec::with_capacity(address_count);
+            while let Some(first) = firsts.next().await {
+                replies.push(first?);
+            }
+            replies
+        };
+        for (address_position, reply) in replies.into_iter().enumerate() {
+            self.queue_next_output(address_position, reply);
+        }
+        Ok(())
     }
 
     async fn read_next_output(&mut self, address_position: usize) -> Result<(), Status> {
         let Some(merged) = self.addresses.get_mut(address_position) else {
             return Ok(());
         };
-        match merged.outputs.next_with_tx_index().await {
-            Some(Ok((tx_index, utxo))) => {
-                let reply = lightwalletd_address_utxo(&merged.address, utxo)?;
-                self.next_outputs.push(Reverse(NextAddressUtxo {
-                    reply,
-                    address_position,
-                    tx_index,
-                }));
-                Ok(())
-            }
-            Some(Err(error)) => Err(status_from_query_error(&error)),
-            None => Ok(()),
+        let next = merged.outputs.next_with_tx_index().await;
+        let reply = next_address_utxo_reply(&merged.address, next)?;
+        self.queue_next_output(address_position, reply);
+        Ok(())
+    }
+
+    /// Queues the reply for the output an address's stream yielded next, if
+    /// any, for the merge.
+    fn queue_next_output(
+        &mut self,
+        address_position: usize,
+        reply: Option<(u32, lightwalletd::GetAddressUtxosReply)>,
+    ) {
+        if let Some((tx_index, reply)) = reply {
+            self.next_outputs.push(Reverse(NextAddressUtxo {
+                reply,
+                address_position,
+                tx_index,
+            }));
         }
     }
 
@@ -2474,6 +2521,21 @@ impl AddressUtxoMerge {
         outputs
             .sort_unstable_by(|left, right| left.block_order_key().cmp(&right.block_order_key()));
         Ok(outputs)
+    }
+}
+
+/// Converts the output an address's UTXO stream yielded next, if any, into
+/// the reply for `address` and the position of its transaction in the block.
+fn next_address_utxo_reply(
+    address: &str,
+    next: Option<Result<(u32, TransparentUnspentOutput), QueryError>>,
+) -> Result<Option<(u32, lightwalletd::GetAddressUtxosReply)>, Status> {
+    match next {
+        Some(Ok((tx_index, utxo))) => {
+            Ok(Some((tx_index, lightwalletd_address_utxo(address, utxo)?)))
+        }
+        Some(Err(error)) => Err(status_from_query_error(&error)),
+        None => Ok(None),
     }
 }
 
@@ -2744,7 +2806,7 @@ fn canonical_transaction_timeout() -> Status {
 ///
 /// A read refused for want of a forwarded-read slot is `UNAVAILABLE`, as a
 /// full block-range or tree-state rebuild limit is, so a wallet retries every
-/// admission limit the same way. Native `WalletQuery` keeps
+/// admission limit the same way. Native `ChainIndex` keeps
 /// `RESOURCE_EXHAUSTED` with its typed reason.
 fn forwarded_read_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ForwardedReadLimitReached { .. }) {

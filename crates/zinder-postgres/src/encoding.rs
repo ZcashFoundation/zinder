@@ -567,7 +567,6 @@ pub(crate) const EVENT_KIND_REVERTED: u8 = 2;
 pub(crate) struct ChainEventDecodeContext {
     pub(crate) network: Network,
     pub(crate) cursor_auth_key: [u8; 32],
-    pub(crate) family: ChainEventStreamFamily,
     pub(crate) artifact_schema_version: ArtifactSchemaVersion,
 }
 
@@ -578,7 +577,9 @@ impl PersistedChainEventRecord {
         })
     }
 
-    pub(crate) fn to_envelope(
+    /// Decodes the Visible-family envelope, whose cursor carries the locator
+    /// the writer recorded at the visible tip.
+    pub(crate) fn to_visible_envelope(
         &self,
         event_sequence: u64,
         ctx: &ChainEventDecodeContext,
@@ -601,7 +602,7 @@ impl PersistedChainEventRecord {
         })?;
         let cursor = StreamCursorTokenV1::chain_event(
             ctx.network,
-            ctx.family,
+            ChainEventStreamFamily::Visible,
             event_sequence,
             &locator,
             ctx.cursor_auth_key,
@@ -629,6 +630,48 @@ impl PersistedChainEventRecord {
             epoch.settled_tip_height,
             event,
         ))
+    }
+
+    /// Returns the Settled-family commit of this transition, or `None` when it
+    /// left the settled tip at or below `previous_settled_tip`.
+    ///
+    /// The commit covers the blocks above `previous_settled_tip` through this
+    /// transition's settled tip. The baseline, which has no previous epoch,
+    /// covers its first stored block through its settled tip.
+    pub(crate) fn settled_commit(
+        &self,
+        previous_settled_tip: Option<BlockHeight>,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> Option<ChainEpochCommitted> {
+        let start = match previous_settled_tip {
+            Some(previous) => previous.next()?,
+            None => BlockHeight::new(self.range_start),
+        };
+        let settled_tip = BlockHeight::new(self.settled_tip_height);
+        (start <= settled_tip).then(|| {
+            ChainEpochCommitted::new(
+                self.decode_visible_epoch(network, artifact_schema_version),
+                zinder_core::BlockHeightRange::inclusive(start, settled_tip),
+            )
+        })
+    }
+
+    /// Returns the epoch this transition made visible.
+    pub(crate) fn chain_epoch(
+        &self,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> ChainEpoch {
+        self.decode_visible_epoch(network, artifact_schema_version)
+    }
+
+    /// Returns the settled tip this transition published.
+    pub(crate) fn settled_tip(&self) -> ChainEventCursorAnchor {
+        ChainEventCursorAnchor {
+            height: BlockHeight::new(self.settled_tip_height),
+            hash: BlockHash::from_bytes(self.settled_tip_hash),
+        }
     }
 
     fn decode_visible_epoch(
@@ -844,7 +887,6 @@ mod tests {
         ChainEventDecodeContext {
             network: Network::ZcashRegtest,
             cursor_auth_key: [0x42; 32],
-            family: ChainEventStreamFamily::Visible,
             artifact_schema_version: ArtifactSchemaVersion::new(1),
         }
     }
@@ -890,7 +932,7 @@ mod tests {
     fn decode_stored(stored: &serde_json::Value) -> Result<ChainEventEnvelope, PostgresStoreError> {
         let record = PersistedChainEventRecord::deserialize(stored)
             .map_err(|err| test_failure(err.to_string()))?;
-        record.to_envelope(5, &decode_context())
+        record.to_visible_envelope(5, &decode_context())
     }
 
     #[test]
@@ -969,6 +1011,43 @@ mod tests {
 
         assert!(matches!(envelope.event, ChainEvent::ChainCommitted { .. }));
         assert_eq!(envelope.chain_epoch.id, ChainEpochId::new(8));
+        Ok(())
+    }
+
+    #[test]
+    fn settled_commit_covers_the_blocks_above_the_previous_settled_tip()
+    -> Result<(), PostgresStoreError> {
+        let record = chain_event_record(EVENT_KIND_COMMITTED);
+        let commit = |previous: Option<u32>| {
+            record.settled_commit(
+                previous.map(BlockHeight::new),
+                Network::ZcashRegtest,
+                ArtifactSchemaVersion::new(1),
+            )
+        };
+        let range = |start, end| {
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
+        };
+
+        let advanced = commit(Some(0))
+            .ok_or_else(|| test_failure("a settlement advance must commit its range"))?;
+        assert_eq!(advanced.chain_epoch.id, ChainEpochId::new(8));
+        assert_eq!(advanced.block_range, range(1, 2));
+        let baseline = chain_event_record(EVENT_KIND_COMMITTED);
+        let mut baseline = baseline;
+        baseline.range_start = 1;
+        assert_eq!(
+            baseline
+                .settled_commit(None, Network::ZcashRegtest, ArtifactSchemaVersion::new(1))
+                .map(|commit| commit.block_range),
+            Some(range(1, 2))
+        );
+        for held in [2, 3] {
+            assert!(
+                commit(Some(held)).is_none(),
+                "a settled tip held at {held} must commit nothing"
+            );
+        }
         Ok(())
     }
 }

@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use tonic::codec::CompressionEncoding;
 use zinder_compat_lightwalletd::CanonicalReaderSlot;
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, CompactTransparentOutput, Network, TransactionId,
 };
 use zinder_query::RocksDbCanonicalReader;
@@ -72,7 +72,7 @@ fn sparse_chain() -> Result<ChainFixture> {
         } else {
             block.parent_hash
         };
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
+        chain = chain.with_compact_block_artifact(CompactBlock::new(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,

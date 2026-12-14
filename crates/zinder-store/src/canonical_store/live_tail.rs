@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 use zinder_core::{
     BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
-    CanonicalBlockReplayFormatVersion, CompactBlockArtifact, CompactTransparentInput,
+    CanonicalBlockReplayFormatVersion, CompactBlock, CompactTransparentInput,
     CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
     SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
     TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
@@ -398,9 +398,9 @@ pub(crate) struct LiveTailEncodeOptions {
 }
 
 impl LiveTailBlockRecord {
-    /// Constructs and validates one live-tail record from a [`CompactBlockArtifact`].
+    /// Constructs and validates one live-tail record from a [`CompactBlock`].
     pub(crate) fn from_compact_block(
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         include_supplement: bool,
         canonical_facts: Option<CanonicalBlockFacts>,
     ) -> Result<Self, SettledSegmentsError> {
@@ -413,9 +413,9 @@ impl LiveTailBlockRecord {
     }
 
     /// Constructs, validates, and `V1`-encodes one live-tail record from a
-    /// [`CompactBlockArtifact`] without re-decoding its freshly encoded shielded payload.
+    /// [`CompactBlock`] without re-decoding its freshly encoded shielded payload.
     pub(crate) fn encode_from_compact_block_v1(
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         canonical_facts: Option<CanonicalBlockFacts>,
         options: LiveTailEncodeOptions,
     ) -> Result<(Vec<u8>, usize), SettledSegmentsError> {
@@ -436,7 +436,7 @@ impl LiveTailBlockRecord {
     }
 
     fn construct_validated_from_compact_block(
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
         include_supplement: bool,
         canonical_facts: Option<CanonicalBlockFacts>,
     ) -> Result<(Self, Option<CanonicalBlockReplayEnvelope>), SettledSegmentsError> {
@@ -468,12 +468,12 @@ impl LiveTailBlockRecord {
         Ok((record, replay_envelope))
     }
 
-    /// Authenticates a `V1` record and reconstructs only its [`CompactBlockArtifact`] and
+    /// Authenticates a `V1` record and reconstructs only its [`CompactBlock`] and
     /// raw shielded payload length.
     pub(crate) fn decode_compact_block_v1(
         bytes: &[u8],
         expected_height: BlockHeight,
-    ) -> Result<(CompactBlockArtifact, usize), SettledSegmentsError> {
+    ) -> Result<(CompactBlock, usize), SettledSegmentsError> {
         let (header, mut cursor) = parse_authenticated_header_v1(bytes, expected_height)?;
         let shielded_payload = cursor.read_len_prefixed_slice(
             SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
@@ -627,7 +627,7 @@ impl LiveTailBlockRecord {
 
     fn validate_from_compact_block(
         &self,
-        block: &CompactBlockArtifact,
+        block: &CompactBlock,
     ) -> Result<Option<CanonicalBlockReplayEnvelope>, SettledSegmentsError> {
         if let Some(sup) = &self.supplement {
             validate_supplement_limits(sup)?;
@@ -789,7 +789,7 @@ impl LiveTailBlockRecord {
     fn validate_canonical_facts_match(
         &self,
         facts: &CanonicalBlockFacts,
-        compact: &CompactBlockArtifact,
+        compact: &CompactBlock,
     ) -> Result<(), SettledSegmentsError> {
         let header: &BlockHeaderArtifact = &facts.block_header;
         if header.height != self.block_id.height
@@ -813,10 +813,8 @@ impl LiveTailBlockRecord {
         Ok(())
     }
 
-    /// Reconstructs a lossless [`CompactBlockArtifact`] from this live-tail record.
-    pub(crate) fn reconstruct_compact_block(
-        &self,
-    ) -> Result<CompactBlockArtifact, SettledSegmentsError> {
+    /// Reconstructs a lossless [`CompactBlock`] from this live-tail record.
+    pub(crate) fn reconstruct_compact_block(&self) -> Result<CompactBlock, SettledSegmentsError> {
         let empty_sup = BlockSupplementRecord {
             transparent_transactions: Vec::new(),
             canonical_metadata: None,
@@ -900,17 +898,17 @@ impl LiveTailBlockRecord {
     }
 }
 
-/// Encodes one [`CompactBlockArtifact`] into the `DEFAULT_RANGE` `CompactBlock` protobuf
+/// Encodes one [`CompactBlock`] into the `DEFAULT_RANGE` `CompactBlock` protobuf
 /// payload paired with its [`PoolPresenceMask`].
 #[cfg(test)]
 pub(crate) fn encode_default_shielded_payload(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
 ) -> Result<(Vec<u8>, PoolPresenceMask), SettledSegmentsError> {
     encode_default_shielded_payload_with_options(block, false)
 }
 
 pub(crate) fn encode_default_shielded_payload_with_options(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     allow_wide_fee_in_supplement: bool,
 ) -> Result<(Vec<u8>, PoolPresenceMask), SettledSegmentsError> {
     let mut presence = PoolPresenceMask::EMPTY;
@@ -1441,7 +1439,7 @@ fn inspect_proto_vtx_pool_mask(
 
 fn validate_transparent_supplement_entries(
     sup: &BlockSupplementRecord,
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
 ) -> Result<(), SettledSegmentsError> {
     for sup_tx in &sup.transparent_transactions {
         if sup_tx.transparent_inputs.is_empty()
@@ -1464,7 +1462,7 @@ fn validate_transparent_supplement_entries(
 fn validate_supplement_against_payload(
     proto_block: &lightwalletd::CompactBlock,
     sup: &BlockSupplementRecord,
-) -> Result<CompactBlockArtifact, SettledSegmentsError> {
+) -> Result<CompactBlock, SettledSegmentsError> {
     let reconstructed =
         crate::settled_supplement_segment::reconstruct_compact_block_from_proto(proto_block, sup)?;
     validate_transparent_supplement_entries(sup, &reconstructed)?;
@@ -1476,7 +1474,7 @@ fn validate_supplement_against_payload(
 
 fn validate_canonical_meta_order(
     meta: &CanonicalBlockSupplement,
-    reconstructed: &CompactBlockArtifact,
+    reconstructed: &CompactBlock,
 ) -> Result<(), SettledSegmentsError> {
     for (idx, tx_sup) in meta.transactions.iter().enumerate() {
         let expected_idx = u64::try_from(idx).map_err(|_| {
@@ -2659,7 +2657,7 @@ pub(super) fn build_raw_v1_record_with_outer_checksum(
 mod tests {
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
-        CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata, CompactTransaction,
+        CanonicalTransactionFacts, CompactBlock, CompactChainMetadata, CompactTransaction,
         CompactTransactionData, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
         SerializedBytesDigest, TransactionComponentCounts, TransactionId,
         TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
@@ -2727,7 +2725,7 @@ mod tests {
     }
 
     fn roundtrip_test_fixture()
-    -> Result<(CompactBlockArtifact, CanonicalBlockFacts), Box<dyn std::error::Error>> {
+    -> Result<(CompactBlock, CanonicalBlockFacts), Box<dyn std::error::Error>> {
         let block_hash = BlockHash::from_bytes([0x11; 32]);
         let prev_hash = BlockHash::from_bytes([0x00; 32]);
         let height = BlockHeight::new(42);
@@ -2737,7 +2735,7 @@ mod tests {
         // The facts carry a script the compact block does not, which forces
         // the explicit transparent facts section.
         let facts_script = vec![0x76, 0xa9, 0x14, 0x02];
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             block_id,
             prev_hash,
             1_700_000_042,
@@ -3057,7 +3055,7 @@ mod tests {
         for fee_zat in [u64::from(u32::MAX), u64::from(u32::MAX) + 1] {
             let mut transactions = fixture.transactions().to_vec();
             transactions[0].data.fee_zat = Some(fee_zat);
-            let compact = CompactBlockArtifact::new(
+            let compact = CompactBlock::new(
                 BlockId::new(fixture.height(), fixture.block_hash()),
                 fixture.previous_block_hash(),
                 fixture.time(),
@@ -3083,7 +3081,7 @@ mod tests {
         let height = BlockHeight::new(42);
         let block_hash = BlockHash::from_bytes([0x11; 32]);
         let prev_hash = BlockHash::from_bytes([0x00; 32]);
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block_hash),
             prev_hash,
             1_700_000_042,

@@ -10,6 +10,7 @@ version="$(
 
 cd "$repository_root"
 scripts/check-sdk-package-policy.sh
+python3 -B scripts/check-dependency-boundary.py
 
 for package_name in "${packages[@]}"; do
   package_config=()

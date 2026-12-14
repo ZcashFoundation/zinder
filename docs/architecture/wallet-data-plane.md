@@ -1,6 +1,6 @@
 # Wallet data plane
 
-This page describes what the native `zinder.v1.wallet.WalletQuery` gRPC service returns and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
+This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
 
 Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
 
@@ -16,11 +16,11 @@ To make several reads agree, pin them to one epoch:
 2. Copy `chain_view.chain_epoch.visible_tip` from that response.
 3. Send it as `at_visible_tip` on every later read in the same workflow.
 
-A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `wallet.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
+A pinned read answers from an epoch with exactly that visible tip height and hash, or fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. It never answers from a newer chain instead. A block hash commits to every block below it, so the pin names the same chain on every reader: a read that a load balancer sends to another replica, or that reaches a rebuilt store, answers from the same chain or fails. Servers that accept this pin advertise `chain.read.visible_tip_pin_v1`. A server without it ignores `at_visible_tip` and answers unpinned, so `zinder-client` sends a pinned read, including each retry, only to a server that advertises the capability and otherwise fails with `IndexerError::FailedPrecondition`. A `ChainSnapshot` pins its reads this way.
 
 The older `at_epoch_id` pin takes `chain_view.chain_epoch.chain_epoch_id`. That id counts epochs within one canonical store: every store numbers its first epoch 1 and adds one per commit, so another store, or the same store after a rebuild, can give the same id to a different chain. Use `at_epoch_id` only with one reader that shares its stores. A request that sends both pins reads the epoch its id names, if that epoch is current or retained and has the pinned visible tip, and otherwise fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`. A reorg can restore an earlier visible tip in a newer epoch, and a request with only `at_visible_tip` then reads the newest epoch with that tip. On this page, a method's `at_epoch_id` parameter stands for either pin.
 
-The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and `sync_compact_blocks` checkpoints and settlement cutoffs never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
+The response reports the answering reader's epoch, including its own `chain_epoch_id` and settled tip. A reader configured with a different `reorg_window_blocks` reports a different settled tip for the same visible tip. `zinder-client` accepts that difference and keeps the lowest settled tip it saw for a pinned range: a `ChainSnapshot` range and its settlement cutoff never report a settled tip above the one any answering reader reported. Two settled tips at the same height with different hashes cannot both be ancestors of the pinned visible tip, so the client rejects that response as malformed.
 
 The settled tip is the height at or below which ingest never replaces a block. The gap between the visible and settled tips is the reorg window, reported as `reorg_window_blocks` in `ServerInfo` (1,000 blocks by default). Wallets scan to the visible tip and use the settled tip for decisions that must not be reversed.
 
@@ -117,6 +117,38 @@ The server is trusted for this consistency. A client can still check what the re
 
 A reader keeps at most three replaced epochs open. While retained epochs and slow streams hold all of them, it postpones publishing new blocks. After the last retained epoch expires, streams have up to 30 seconds to release their read views. All generations share the configured block cache for each store. The [storage backend](storage-backend.md#how-readers-pin-a-consistent-view) describes the per-generation memory. A burst of blocks that no workflow reads by epoch does not wait on retention, and on a compatibility reader only requests still running when a block arrives can postpone it.
 
+## Data coverage
+
+A server that advertises `chain.read.data_coverage_v1` states which data it holds, so a client can tell missing data from data that does not exist. It states it in two places: an endpoint policy in `ServerInfo.data_coverage`, and the coverage of each response's epoch in `chain_view.coverage`.
+
+The policy names the data classes the endpoint serves:
+
+| Data class | Data | Served |
+| --- | --- | --- |
+| `BLOCK_HEADERS` | Block identities and headers | Always |
+| `COMPACT_BLOCKS` | Compact blocks and compact nullifiers | Always |
+| `FULL_BLOCKS` | Consensus-serialized blocks | With `storage.raw_blob_policy = "all"` |
+| `TREE_STATES` | Note commitment tree states and subtree roots | Always |
+| `POST_QUANTUM_DATA` | Post-quantum inputs and outputs of version 7 transactions | With full blocks |
+| `TRANSPARENT_ADDRESS_INDEX` | `WalletIndex` address balances, unspent outputs, history, and spend status | Where the endpoint serves `WalletIndex` |
+
+It also says whether history starts at genesis or at a checkpoint (`history_retention`), and lists the methods that leave a data class out of their responses (`method_omissions`). Compact block methods omit post-quantum data, so a client that needs it reads full blocks.
+
+A response's coverage describes its own epoch:
+
+- `history_floor_height` is the first height the store holds.
+- `classes` gives the first height each served class covers. Every class is contiguous from that height through the epoch's visible tip.
+- `sealed_tip` is the highest settled block stored in an immutable settled segment, or `nothing_sealed` when no block is. It is never above the settled tip. Settled blocks are sealed in segments of up to 4,096 blocks, so the sealed tip usually trails the settled tip. How far it trails depends on the storage engine: RocksDB segments end at multiples of 4,096, and PostgreSQL segments start after the last sealed block.
+- `event_floors` gives the oldest retained event of each chain event family, as of the server's newest admitted epoch. A cursor whose next event is below the floor has expired. The store can prune again before its next epoch, so a cursor at or above the floor can still expire, and resuming it then fails with `CHAIN_EVENT_CURSOR_EXPIRED`. Both families share one floor.
+
+Absent coverage means unknown, never complete. A server states coverage only from a reader that holds the response's epoch, current or retained for pins. It leaves coverage out when no reader does: the writer answered at an epoch the reader has not admitted or has moved past, as mempool snapshots, value pools, and pending transactions can, or a chain event comes from an epoch the reader no longer retains. `zinder-client` reads it as `ChainSnapshot::coverage`, and treats coverage that contradicts its epoch, such as a sealed tip above the settled tip, as unknown. `DataCoverage::require` fails on unknown coverage, so a consumer that checks before reading never mistakes missing metadata for complete history:
+
+```rust,ignore
+snapshot
+    .coverage()
+    .require(&[DataClass::CompactBlocks, DataClass::TreeStates], range)?;
+```
+
 ## Wallet projection construction
 
 The projector bulk-loads the retained canonical block facts through the settled tip and validates the loaded rows after a cold reopen. It refreshes its canonical secondary and applies the remaining replay tail with the wallet transition planner. The tail rows and the READY control record commit together. Following starts at the authenticated canonical cursor in that record.
@@ -125,7 +157,13 @@ A spent-output row stores the spending transaction ID, block height, transaction
 
 ## Methods
 
-The service advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
+One `zinder-query` listener serves two services. `ChainIndex` serves canonical chain reads, the mempool, broadcast, and discovery, and runs on every deployment that serves the native protocol. `WalletIndex` serves transparent-address reads from the wallet projection, and runs only where a wallet projection is served. Both share one listener, one `ChainIndex.ServerInfo` capability list, and one set of chain epochs, so a visible-tip pin taken from a `ChainIndex` response pins a `WalletIndex` read to the same chain, and the other way around. A pin that a reader cannot honor fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, whichever service received it. `zinder-client` reaches both through one `RemoteChainIndex` handle.
+
+A `postgres` deployment holds no wallet projection, so its `zinder-query` serves `ChainIndex` alone. It has no ingest control either, so it reads the live mempool from the writer's mempool tables, as [Mempool](#mempool) describes, and reads chain value pools from its own `[node]`. Its reader keeps only the best chain, so after a reorg a request pinned to the replaced epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`, where a `rocksdb` reader can still answer it during the pin retention window. Both answers come from the pinned chain or not at all.
+
+The listener advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.
+
+`ChainIndex` methods:
 
 | Method | Returns | Advertised when |
 | --- | --- | --- |
@@ -134,27 +172,35 @@ The service advertises a method's capability string only when this deployment ca
 | `BlockHeaderBySelector` | Typed header at a height or hash | Always |
 | `CompactBlock`, `CompactBlocksInRange` | Compact blocks | Always |
 | `CompactNullifiersInRange` | Shielded nullifiers per block | Always |
+| `FollowBlocks` | Compact blocks, rewinds, and settlement from a height or checkpoint | Always |
 | `FullBlock`, `FullBlocksInRange` | Consensus-serialized blocks | Ingest retains block blobs (`storage.raw_blob_policy = "all"`) |
 | `TreeStateAtHeight`, `LatestTreeStateCheckpoint` | Sapling, Orchard, and Ironwood tree states | Always |
 | `SubtreeRoots` | Completed shielded subtree roots | Always |
 | `NetworkUpgradeActivations` | Network-upgrade schedule | Always |
 | `Transaction` | Mined or mempool status of one transaction | Always; mined bytes need retained full blocks or a `[node]` endpoint |
 | `ChainEvents` | Replayable chain events | Always |
+| `ChainEventsResumePoint` | A snapshot and the chain-event cursor that resumes exactly after it | Always |
 | `MempoolSnapshot`, `MempoolEvents` | Live mempool contents and changes | Always |
+| `ChainValuePoolsAtTip` | Chain value-pool totals at the node tip | Ingest control serves them, or, on PostgreSQL storage, a `[node]` endpoint is configured |
+| `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
+| `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
+| `ServerInfo` | Network, contract revision, capabilities of both services, broadcast node | Always, not gated |
+
+`WalletIndex` methods:
+
+| Method | Returns | Advertised when |
+| --- | --- | --- |
 | `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs` | Unspent outputs of one or more transparent addresses | Always |
 | `TransparentAddressBalances` | Confirmed balance across transparent addresses | Always |
 | `TransparentAddressTxIdsInRange` | Transaction ids that touch one transparent address | Always |
 | `TransparentOutpointSpendStatus` | Spend status of up to 1,024 outpoints | Always |
-| `ChainValuePoolsAtTip` | Chain value-pool totals | Never |
-| `StandardFee` | Recommended marginal fee and estimator version | A `[node]` endpoint is configured |
-| `BroadcastTransaction` | Typed broadcast outcome | A `[node]` endpoint is configured |
-| `ServerInfo` | Network, contract revision, capabilities, broadcast node | Always, not gated |
+| `TransparentAddressChainEvents` | Chain events filtered to blocks that touch 1 to 256 transparent addresses | Always |
 
-"Always" means in the release `zinder-query` binary, which requires ingest control and a wallet-serving store. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need ingest control to serve mempool lookups, which a release `zinder-ingest` always does; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
+"Always" means in the release `zinder-query` binary, for every service it serves. Over RocksDB storage it requires ingest control and a wallet-serving store and serves both services; over PostgreSQL storage it serves `ChainIndex` alone. `Transaction`, `MempoolSnapshot`, and `MempoolEvents` also need the writer's live mempool, which a release `zinder-ingest` always serves; [Capabilities](../reference/capabilities.md) lists each condition. Hashes in native messages are 64-character hex strings in RPC byte order. Compact transaction ids are 32 bytes in protocol byte order. [Public interfaces](public-interfaces.md#wire-conventions) owns these conventions.
 
 ## Compact blocks
 
-`CompactBlock(height, at_epoch_id)` returns one stored compact block. `CompactBlocksInRange(start_height, end_height, at_epoch_id)` streams every block from the first endpoint through the last: first one header message (`body.header`) with the `ChainView` that answers the whole range, then one `CompactBlock` per height (`body.item`). A server that advertises `wallet.read.wide_compact_block_range_v1` accepts any range inside retained history up to the visible tip, so one call can cover a whole first sync. The server reads about 2 MiB of stored blocks at a time and queues at most 16 blocks beyond that read, so a slow client does not make it hold the whole range. A range outside retained history or an unavailable epoch pin fails before the header. One process serves at most 100 compact-block and nullifier streams at once and refuses more with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`; retry after the `grpc-retry-pushback-ms` delay. A stream keeps its place until it sends its last block or fails. A stream its client cancels or drops keeps its place until the read it has already started ends. A stream that keeps reading has no lifetime limit. At the default limit of four range calls per `connection` key, which includes the source port, 25 connections, even from one host, can hold all 100 places. The lightwalletd listener has its own admission. The public listener also applies per-client range admission to `CompactBlocksInRange`, `CompactNullifiersInRange`, and `FullBlocksInRange` together, and refuses an excess call with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`; [Wallet block-range admission](../reference/configuration.md#wallet-block-range-admission) gives the defaults and settings.
+`CompactBlock(height, at_epoch_id)` returns one stored compact block. `CompactBlocksInRange(start_height, end_height, at_epoch_id)` streams every block from the first endpoint through the last: first one header message (`body.header`) with the `ChainView` that answers the whole range, then one `CompactBlock` per height (`body.item`). A server that advertises `chain.read.wide_compact_block_range_v1` accepts any range inside retained history up to the visible tip, so one call can cover a whole first sync. The server reads about 2 MiB of stored blocks at a time and queues at most 16 blocks beyond that read, so a slow client does not make it hold the whole range. A range outside retained history or an unavailable epoch pin fails before the header. One process serves at most 100 compact-block and nullifier streams at once and refuses more with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`; retry after the `grpc-retry-pushback-ms` delay. A stream keeps its place until it sends its last block or fails. A stream its client cancels or drops keeps its place until the read it has already started ends. A stream that keeps reading has no lifetime limit. At the default limit of four range calls per `connection` key, which includes the source port, 25 connections, even from one host, can hold all 100 places. The lightwalletd listener has its own admission. The public listener also applies per-client range admission to `CompactBlocksInRange`, `CompactNullifiersInRange`, and `FullBlocksInRange` together, and refuses an excess call with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`; [Wallet block-range admission](../reference/configuration.md#wallet-block-range-admission) gives the defaults and settings.
 
 The header epoch fixes the chain the stream sends, without the stream holding that epoch while it waits for its client. At or below the header's settled tip, ingest never replaces a block, so the server reads those heights from whichever epoch is current. When the stream opens, the server records the hash the header epoch holds at each requested height above the settled tip, at most one per block of the reorg window. A block above the settled tip is sent only when it matches that hash. The server checks a whole read of up to about 2 MiB at once: if a reorg has replaced any block in it, or the current chain no longer reaches the rest of the requested tail, it sends none of that read and ends the stream with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. Blocks of that read that still match are therefore not sent. [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 8 records this contract.
 
@@ -164,7 +210,7 @@ Use `CompactNullifiersInRange` for spend detection without downloading note comm
 
 | Condition | Status and reason |
 | --- | --- |
-| Nullifier range wider than 1,000 blocks, or a compact-block range that wide on a server without `wallet.read.wide_compact_block_range_v1` | `INVALID_ARGUMENT`, `BLOCK_RANGE_TOO_LARGE` |
+| Nullifier range wider than 1,000 blocks, or a compact-block range that wide on a server without `chain.read.wide_compact_block_range_v1` | `INVALID_ARGUMENT`, `BLOCK_RANGE_TOO_LARGE` |
 | More than four pool entries, an unknown pool, or transparent selected for a nullifier scan | `INVALID_ARGUMENT` |
 | Height above the visible tip or below the retained history | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` naming the first missing height |
 | Block missing inside retained history | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
@@ -177,7 +223,7 @@ A compact transaction's `data.fee_zat` holds the fee in zatoshis when Zinder der
 
 A compact transaction's transparent inputs and outputs are script coins only. A version 7 transaction's post-quantum inputs and outputs are absent, and a transaction that moves only post-quantum coins is absent from its compact block. Native and lightwalletd compact blocks share this stored form, so both leave post-quantum coins out until a lightwallet protocol release defines fields for them ([Post-quantum addresses](../reference/lightwalletd-compatibility.md#post-quantum-addresses)). A wallet reads post-quantum coins through [transparent address data](#transparent-address-data).
 
-`zinder-client` validates the range stream. It fails with `IndexerError::MalformedResponse` when the server sends a block before the header, a second header, no header, a header for another network or another pinned epoch, a skipped, repeated, or extra height, a short stream, or a block above the header's visible tip. The client requires contract revision 18 or later and caches the initial validated `ServerInfo` descriptor for capability checks while keeping explicit `server_info()` calls live. For a compact-block range wider than 1,000 blocks, it requires `wallet.read.wide_compact_block_range_v1` and sends the range as one call, failing closed with `IndexerError::FailedPrecondition` if the endpoint does not advertise it. Use `ChainSnapshot::scan_compact_blocks` to select pools or scan descending, and `ChainSnapshot::scan_compact_nullifiers` for spends. The remote SDK checks the endpoint's exact capability before it requests either extension.
+`zinder-client` validates the range stream. It fails with `IndexerError::MalformedResponse` when the server sends a block before the header, a second header, no header, a header for another network or another pinned epoch, a skipped, repeated, or extra height, a short stream, or a block above the header's visible tip. The client requires contract revision 20 or later and caches the initial validated `ServerInfo` descriptor for capability checks while keeping explicit `server_info()` calls live. For a compact-block range wider than 1,000 blocks, it requires `chain.read.wide_compact_block_range_v1` and sends the range as one call, failing closed with `IndexerError::FailedPrecondition` if the endpoint does not advertise it. Use `ChainSnapshot::scan_compact_blocks` to select pools or scan descending, and `ChainSnapshot::scan_compact_nullifiers` for spends. The remote SDK checks the endpoint's exact capability before it requests either extension.
 
 ### Resume a range on one branch
 
@@ -193,7 +239,26 @@ Step 3 reads from one epoch whose chain contains the cutoff block, so the result
 
 The client learns an unpinned range's cutoff only when the range ends. To save progress durably while a range runs, pin it to a snapshot, whose settled tip is known before the first block, and verify the saved block against the chain before keeping state built on it after a restart.
 
-Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond-the-quickstart) to refresh the epoch and check the last applied block by hash. If its hash still matches, the applied prefix remains on the refreshed chain. Otherwise, the SDK verifies a rewind position within or immediately before the requested range when one is available. The SDK reports the checkpoint from the start of a call that breaks the stream contract so the wallet can discard that call’s effects.
+To keep state in step with the chain rather than read one range, use [`FollowBlocks`](#follow-blocks), which resolves forks on the server.
+
+## Follow blocks
+
+`FollowBlocks(start, family)` keeps a consumer's state in step with the chain. `start` is the height of the first block to apply, or a checkpoint the stream issued earlier. The stream never ends on its own. It sends four kinds of steps:
+
+| Step | Meaning |
+| --- | --- |
+| `Apply { block, checkpoint }` | The next compact block. It extends the last applied block. |
+| `Rewind { fork_point, checkpoint }` | A reorg replaced applied blocks. Undo every block above `fork_point`, the exact common ancestor of the applied branch and the chain. The new branch follows as `Apply` steps, from the stream's first height when `fork_point` is below it. |
+| `Settle { settled_tip }` | Applied blocks at or below `settled_tip` are below the reorg window and will never be rewound. A stream settles only blocks it applied, never below its first height. |
+| `Idle { freshness }` | The stream sent no other step for 10 seconds. `freshness` is the writer's current [chain freshness](#chain-freshness). |
+
+Apply each step's effects and save its checkpoint in one transaction, then resume from that checkpoint after a restart or a dropped stream. The checkpoint is an opaque, versioned token that names the network, the family, and the last applied block. The store's cursor key authenticates it, so only the store that issued it accepts it. A checkpoint from another store, another network, or the other family fails with `INVALID_ARGUMENT` and `FOLLOW_CHECKPOINT_INVALID` before anything is sent.
+
+On every pass, the server checks the caller's last block against the current chain. A block still on the chain continues the stream above it. A block a reorg displaced is looked up in the displaced-block archive and walked back to the first ancestor still on the chain, which the `Rewind` names, so the same rewind arrives after a restart from a saved checkpoint as on a live stream. A block above this reader's visible tip, as after a failover to a lagging replica, waits until the reader reaches it. A block that is neither on the chain nor in the archive gets two more passes, one per new chain epoch or idle interval, for a reader that has not yet reached the epoch that issued it. When the archive no longer reaches the common ancestor, or those passes do not resolve the block, the stream fails with `FAILED_PRECONDITION` and `RESNAPSHOT_REQUIRED`, at open or as its last item, and the consumer rebuilds its state from a fresh snapshot.
+
+The `SETTLED` family sends only blocks at or below the settled tip and never rewinds. If a block it sent leaves the chain, it ends with `RESNAPSHOT_REQUIRED`. `zinder-client` exposes the stream as `RemoteChainIndex::follow_blocks`, which also fails with `IndexerError::MalformedResponse` when the server sends a block that does not extend the last one, a rewind that does not go below it or goes below a settled tip, or a settled tip that is above the last block, another block at the last block's height, below an earlier settled tip, or, once the stream's first height is known, before its first block or below that height. Only the first block after a rewind below the caller's first height may skip ahead, and only to that height.
+
+A stream holds one of the process's compact-block stream places, described under [compact blocks](#compact-blocks), while it reads blocks and until the client has read every step it queued, including the failure that ends it. A caught-up stream holds none and reads again when its reader publishes a new chain epoch. A stream that opens while every place is taken fails with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`. A later pass waits for a place and keeps sending `Idle` steps while it waits. An open stream also counts against its client's block-range quota until it closes, and an excess stream fails with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`.
 
 ## Full blocks
 
@@ -207,7 +272,38 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 
 `BlockIdBySelector` resolves a height or a block hash against the best chain of the answering epoch. A hash that is unknown or belongs to a displaced block returns `NOT_FOUND` with `BLOCK_NOT_IN_BEST_CHAIN`. So does a height above the visible tip. A hash never resolves to the replacement block at the same height.
 
-`BlockHeaderBySelector` resolves a height or hash against the canonical best chain in the request's epoch. For the header fields and how to get the consensus-serialized header, see [Capabilities](../reference/capabilities.md#wallet-capabilities).
+`BlockHeaderBySelector` resolves a height or hash against the canonical best chain in the request's epoch. For the header fields and how to get the consensus-serialized header, see [Capabilities](../reference/capabilities.md#native-index-capabilities).
+
+## Chain freshness
+
+Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlocks` carries the canonical writer's attestation as `ChainFreshness`, so a client can tell a quiet chain from a stalled index. Each view carries the attestation current when the server sends it, so every `FullBlocksInRange` chunk and chain event has its own, and a range that states its view once, in its header, states it as of that header. It holds the time of the writer's last node observation, the age of that observation in milliseconds rounded up, the block the writer confirmed against its node, and the node's committed and estimated heights. Its state is one of:
+
+| State | Writer condition |
+| --- | --- |
+| `CURRENT` | Ready, and the node has no block the writer has not committed. |
+| `CATCHING_UP` | Committing, but the node reports blocks the writer has not committed, or the node reports that it is still syncing from its peers. |
+| `AWAITING_REPLACEMENT` | The writer has not yet confirmed that its node still holds the stored tip: while it starts, while it replaces a tip its node abandoned, or after it switches to another node. |
+| `DISCONNECTED` | The writer cannot reach its node, or the node lacks a required capability. |
+| `PARKED` | The writer stopped committing and needs an operator, as after a reorg deeper than its window or below an upgrade this build cannot decode. |
+| `UNKNOWN` | No writer observation, or one older than 20 seconds, twice the `Idle` interval. |
+
+Only `CURRENT` and `CATCHING_UP` carry the confirmed block. When conditions overlap, `PARKED` comes first, then `DISCONNECTED`, then `AWAITING_REPLACEMENT`. A node that only reports an old tip does not make the writer `CATCHING_UP`, because a quiet chain reports the same.
+
+Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. The reader reuses one read of the table for 500 milliseconds and ages it in between. The reader counts an attestation only while its lease term is the current one, so a writer that takes the lease, including a release that publishes no attestation, never inherits its predecessor's. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
+
+### Confirm a tip before publishing
+
+A plugin publishes output built through a tip only after `zinder-client`'s `RemoteChainIndex::confirm_current(candidate_tip)` confirms that tip. The call reads the block at the candidate's height with `BlockIdBySelector` and decides from the block and the attestation in the same `ChainView`:
+
+| Result | Condition |
+| --- | --- |
+| `Withheld(Displaced)` | The chain the writer confirmed has another block at the candidate's height: the confirmed block itself, or the served block there when the writer confirmed a block above it on the served chain. The reason names that block. |
+| `Withheld(AboveServedTip)` | The served chain ends below the candidate, as on a replica that has not caught up, while the attestation still confirms a block and is under 20 seconds old. |
+| `Withheld(StaleWriter)` | The attestation confirms no block: its state is neither `CURRENT` nor `CATCHING_UP`, or it is at least 20 seconds old. A server that relays no attestation always lands here, even for a candidate above its tip. |
+| `Withheld(Unconfirmed)` | The writer has not confirmed the served chain through the candidate's height: its confirmed block is below the candidate, or not on the chain this reader serves, as on a replica that lags its writer, or it changed during the check. Ask again shortly. |
+| `Current` | The served chain holds the candidate, and the writer confirmed the candidate or a block above it on the same chain. |
+
+When the confirmed block is above the candidate and below the served tip, the client reads the confirmed block's height a second time, pinned to the first read's epoch, so both reads see one chain. A reader that no longer retains that epoch leaves the candidate `Unconfirmed`. The pinned reply carries the writer's latest attestation: one that confirms no block returns `StaleWriter`, and one that confirms another block returns `Unconfirmed`. When the first read finds no block at the candidate's height, the client reads the visible tip and its attestation, and reads the block once more if the tip has reached the candidate. A `Current` confirmation expires when the attestation turns 20 seconds old, the age at which a reader stops vouching for it, counted from when the first read was sent. A check whose first read ends after that returns `StaleWriter`, and so does one whose second read has not answered by then, without waiting for it. The client checks the attestation before the served block, so a lagging replica never reports a block its writer abandoned as the replacement. Publish before its `valid_until`, or confirm again.
 
 ## Tree states and subtree roots
 
@@ -266,12 +362,12 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 
 `Transaction(transaction_id, at_epoch_id)` returns where a transaction is, as a `TransactionLocation` with one of two arms:
 
-- `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `wallet.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#wallet-capabilities).
+- `mined`: block height, hash, and position; `chain_context` with the consensus branch id, block time, and confirmations computed against the answering epoch's visible tip; and `raw_transaction_bytes`. The server reads retained full blocks or retrieves the exact bytes from the verified cold-byte source and checks them against the indexed digest. A located body the cold-byte source does not return fails the lookup with `TRANSACTION_BODY_UNAVAILABLE`. `chain.read.transaction_bytes_v2` says every body is available now; see [Capabilities](../reference/capabilities.md#native-index-capabilities).
 - `in_mempool`: the live `MempoolEntry`, including raw bytes. The [opaque-entry rules](#opaque-mempool-entries) describe when decoded facts are available.
 
-Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
+Without an epoch pin, the server reads the canonical chain first. On a miss, it asks the writer's live mempool: through ingest control with a 15-second timeout over RocksDB storage, or in the writer's mempool tables over PostgreSQL storage. With a pin, the lookup locates the transaction in that epoch's canonical chain and skips the mempool. To learn whether a transaction is pending, make an unpinned lookup.
 
-A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `wallet.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
+A caller that needs only where a transaction is, such as a wallet asking whether a payment is mined, sets `status_only` on the request. The `mined` arm then carries the block location and `chain_context` without `raw_transaction_bytes`, the server never reads the body, and a located transaction is never answered with `TRANSACTION_BODY_UNAVAILABLE`, even on a store that follows a pruned node. Pinning, the mempool fall-through, and absence work as without it. Servers advertise `chain.read.transaction_status_v1` from contract revision 19. A server without it ignores the field and reads the body, so `zinder-client`'s `transaction_status` checks the capability first and refuses with `FailedPrecondition` when it is missing. It also rejects a status-only answer that carries `raw_transaction_bytes` with `IndexerError::MalformedResponse`, because such a server ignored the selector or read the body. A request without `status_only` answers exactly as before.
 
 ### Absence
 
@@ -298,11 +394,11 @@ On a store whose history starts after a checkpoint, an unpinned lookup still rep
 
 ## Chain events
 
-`ChainEvents` streams commits and reorgs with resumable cursors, so a wallet learns about new blocks without polling. Start positions, families, the address filter, retention, and errors are in [Chain events](chain-events.md).
+`ChainEvents` streams commits and reorgs with resumable cursors, so a wallet learns about new blocks without polling. `WalletIndex.TransparentAddressChainEvents` streams the same events, skipping commits that touch none of the given transparent addresses. Start positions, families, the address filter, retention, and errors are in [Chain events](chain-events.md).
 
 ## Mempool
 
-The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards mempool reads to it through ingest control and keeps no mempool copy of its own. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
+The writer, `zinder-ingest`, owns the live mempool view, and `zinder-query` keeps no mempool copy of its own. Over RocksDB storage, `zinder-query` forwards mempool reads to the writer through ingest control. Over PostgreSQL storage, the writer publishes its certified view, its event log, and a heartbeat to mempool tables, and `zinder-query` reads them there. [ADR-0012](../adrs/0012-mempool-topology-and-retention.md) describes the topology and retention.
 
 `MempoolSnapshot(max_entries, from_cursor)` returns one page of the current mempool:
 
@@ -315,6 +411,13 @@ The writer, `zinder-ingest`, owns the live mempool view. `zinder-query` forwards
 - A tampered page cursor fails with `SNAPSHOT_PAGE_CURSOR_INVALID`. A cursor ahead of the writer's applied events, or one whose pinned multi-page snapshot is no longer retained after the writer's applied events moved on, fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED`.
 
 `MempoolEvents(start)` streams `Added`, `Invalidated`, and `Mined` envelopes with cursors. `start` works as in `ChainEvents`. `Mined` carries the mined height and block hash as the node reported them. A new block keeps the live stream open while the replacement mempool certifies, for up to 30 seconds. If the replacement misses that bound, or its node endpoint becomes inactive, snapshot and transaction reads return `NODE_UNAVAILABLE`. While the writer awaits a certified view, the stream replays retained events and then ends with `UNAVAILABLE` and `NODE_UNAVAILABLE`, so silence never looks like an unchanged mempool. Resubscribe from the last delivered cursor with backoff. Follow `ChainEvents` for tip changes.
+
+Over PostgreSQL storage, the same rules hold with four differences:
+
+- A multi-page walk keeps its entries while new transactions arrive. It fails with `SNAPSHOT_PAGE_CURSOR_EXPIRED` once an entry is removed or replaced, or the writer starts a new view, rather than after 30 seconds.
+- `MempoolEvents` reads the event table every 250 milliseconds once it has caught up, so an event reaches the stream up to 250 milliseconds after the writer commits it. Each `zinder-query` process reads once per interval for all of its streams at the same cursor, so open streams that have caught up cost one read per interval however many there are. Streams at the tip keep receiving new events while another stream replays older ones.
+- The 30-second bound runs from the new tip, or from the moment the writer last lost its certified view, such as when it starts or reconnects to its node. Within the bound, snapshot and transaction reads fail with `CHAIN_EPOCH_PIN_UNAVAILABLE` and the stream delivers nothing. After it, they fail with `NODE_UNAVAILABLE` and the stream ends with it.
+- Every mempool read fails with `NODE_UNAVAILABLE` while the writer's heartbeat has expired.
 
 Mempool events are retained for 60 minutes after mining and 24 hours after invalidation by default. An expired cursor fails with `MEMPOOL_EVENT_CURSOR_EXPIRED`.
 
@@ -428,7 +531,7 @@ Call `TransparentAddressBalances` with 1 to 256 selectors to sum confirmed unspe
 
 ## Value pools
 
-`ChainValuePoolsAtTip` is in the protocol but not advertised, because Zinder does not verify that its node returns the value-pool payload this method needs. A call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` without contacting the node.
+`ChainValuePoolsAtTip` returns the value-pool totals the writer's node reports in `getblockchaininfo`. `source_tip` is the node tip those totals describe, and the chain view is the writer's latest epoch, which can be ahead of the epoch this replica serves. `zinder-query` forwards the call to ingest control and advertises it only when ingest control does ([Capabilities](../reference/capabilities.md)). A query over PostgreSQL storage has no ingest control, so it reads the totals from its own `[node]` as `StandardFee` reads the fee, binds them to the epoch it serves, and advertises the method whenever a `[node]` is configured. A node that does not report value pools fails the call with `FAILED_PRECONDITION` and `NODE_CAPABILITY_MISSING`. Without the capability, a call fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` without contacting ingest control or a node.
 
 ## Broadcast
 
@@ -460,7 +563,7 @@ A node verdict is a successful response, not a gRPC error:
 | `EXCEEDS_BLOCK_ACTION_LIMIT` | The transaction alone exceeds a ZIP 218 per-block shielded action limit, so no block can include it. Split the payment. |
 | `UNKNOWN` | The node's message matched no known reason. A client that decodes an unrecognized value treats it the same way. |
 
-Without `[node]`, `wallet.broadcast.transaction_v1` is not advertised, and a broadcast fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`.
+Without `[node]`, `chain.broadcast.transaction_v1` is not advertised, and a broadcast fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`.
 
 `ServerInfo.node` describes the first verified endpoint in preference order and is empty until one is verified. It can change while the query runs, so read it from a fresh `ServerInfo`. [Node endpoint failover](chain-ingestion.md#node-endpoint-failover) covers endpoint selection.
 

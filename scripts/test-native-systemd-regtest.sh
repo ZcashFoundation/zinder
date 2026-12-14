@@ -119,13 +119,13 @@ done
 echo "All four wallet roles returned HTTP 200 on /readyz after both writer retries, with the materializer, Explorer, and Cipherscan inactive"
 
 proto="$repo_root/crates/zinder-proto/proto"
-grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/wallet/wallet.proto \
-  -d '{}' 127.0.0.1:9102 zinder.v1.wallet.WalletQuery/ServerInfo \
+grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/chain/chain.proto \
+  -d '{}' 127.0.0.1:9102 zinder.v1.chain.ChainIndex/ServerInfo \
   | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "zinder-query"' >/dev/null
 grpcurl -plaintext -max-time 10 -import-path "$proto/compat/lightwalletd" -proto service.proto \
   -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \
   | jq -e '.chainName == "test" and (.blockHeight | tonumber) >= 60' >/dev/null
-echo "WalletQuery ServerInfo and GetLightdInfo returned Regtest data"
+echo "ChainIndex ServerInfo and GetLightdInfo returned Regtest data"
 
 sudo systemctl stop "$target"
 sudo rm -rf -- "${retry_dropins[@]}"

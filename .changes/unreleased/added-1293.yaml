@@ -1,0 +1,7 @@
+kind: added
+body: '`wallet.address_prefix_filter` (default `false`) gives the wallet''s two address-index families prefix filters on the 32-byte lock hash, so a per-address UTXO or history read skips the files that hold no key of that address instead of reading a data block from each. Turning it on or off is safe on an existing store: files written before it keep answering as before, and files written by later flushes, compactions or rebuilds carry the filter. Set it on the projector and on the wallet-serving readers.'
+time: 2026-12-14T03:54:12Z
+custom:
+    Bump: minor
+    PR: "1293"
+    Upgrade: compatible

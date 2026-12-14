@@ -57,7 +57,7 @@ use crate::{
     MempoolTransactionLookup, TipWait,
 };
 use zinder_runtime::{
-    ClientAddressSource, CorsOrigins, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
+    ClientAddressSource, CorsOrigins, Readiness, ReadinessState, SupervisedRuntime,
 };
 
 use super::{BrowserListener, SERVICE_NAME, serve_listener};
@@ -216,8 +216,8 @@ async fn serve_with_response_delay(response_delay: Duration) -> Result<TestServe
         produced: Arc::clone(&produced),
         freed: Arc::clone(&freed),
     };
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
-        .with_grpc_send_stall_timeout(STALL);
+    let runtime =
+        SupervisedRuntime::new(crate::runtime::SERVICE.name).with_grpc_send_stall_timeout(STALL);
     let readiness = Readiness::new(ReadinessState::ready(Some(1)));
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let address = incoming.local_addr()?;
@@ -742,7 +742,7 @@ async fn get_transaction_refuses_a_delayed_epoch_miss_before_the_unary_cutoff() 
     let adapter = lagging_transaction_reader(&mut store)?;
     let recorder = PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let (address, server) = start_transaction_listener(&runtime, adapter.into_server()).await?;
     let mut client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
     let mut request = tonic::Request::new(TxFilter {
@@ -882,7 +882,7 @@ async fn get_transaction_reports_a_stalled_initial_body_before_the_unary_cutoff(
     let query = WalletServingQuery::from_serving_pair_slot(slot)
         .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
         .with_verified_cold_transactions(ForwardedReadLimit::default());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let (address, server) =
         start_transaction_listener(&runtime, LightwalletdGrpcAdapter::new(query).into_server())
             .await?;

@@ -18,11 +18,11 @@ use zinder_core::wire::encode_height_key_ascending;
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_FEE_SUMMARY_V1;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     BlockSummaryRecord, ExplorerFreshness, FeeSummaryRequest, FeeSummaryResponse,
     OverviewFeeSummary,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
@@ -40,13 +40,13 @@ const MAX_FEE_SUMMARY_BLOCKS_PER_REQUEST: u32 = 256;
 /// Executes one `ExplorerQuery.FeeSummary` request.
 pub(crate) async fn query_fee_summary(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<FeeSummaryRequest>,
 ) -> Result<Response<FeeSummaryResponse>, Status> {
     let inner = request.into_inner();
     validate_range(inner.start_height, inner.end_height)?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     // Only blocks at or below the reported tip are on the reported chain.
     let end_height = chain_epoch
         .visible_tip
@@ -58,7 +58,7 @@ pub(crate) async fn query_fee_summary(
         materialized_view_store,
         EXPLORER_FEE_SUMMARY_V1,
         chain_epoch,
-        wallet_client,
+        chain_client,
     )
     .await?;
     let mut response = build_response(aggregate, freshness);

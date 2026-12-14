@@ -359,6 +359,10 @@ pub struct RocksDbWalletStore {
     /// transition reads the whole suffix.
     pub(crate) verified_undo_suffix_generation: Option<u64>,
     pub(crate) last_transition_footprint: Option<WalletTransitionFootprint>,
+    /// Whether the write-ahead log holds a published transition this handle
+    /// has not synced yet. At most one does: the next transition syncs it
+    /// before it plans.
+    pub(crate) transition_sync_pending: bool,
 }
 
 /// A cold-admitted READY wallet held only for canonical following.
@@ -733,6 +737,7 @@ impl ValidatedRocksDbWalletBuild {
             ready_evidence,
             block_hash_cache,
             verified_undo_suffix_generation: None,
+            transition_sync_pending: false,
             last_transition_footprint: None,
         }
     }
@@ -797,6 +802,7 @@ impl RocksDbWalletStore {
                 control,
                 block_hash_cache,
                 verified_undo_suffix_generation: None,
+                transition_sync_pending: false,
                 last_transition_footprint: None,
             },
         })
@@ -939,7 +945,7 @@ impl RocksDbWalletStore {
         // more 0xFF bytes than a key carries after the prefix, so the scan
         // stops at the address boundary instead of stepping over the deleted
         // rows of the addresses after it.
-        let mut read_options = ReadOptions::default();
+        let mut read_options = address_prefix_read_options();
         read_options.set_iterate_upper_bound(
             [
                 address_prefix.as_slice(),
@@ -1096,11 +1102,11 @@ impl RocksDbWalletStore {
         {
             let cache_guard = self.block_hash_cache.state.read();
             let mut last_chunk = None;
-            for row in self
-                .bounded_open
-                .db
-                .iterator_cf(&family, IteratorMode::From(start, Direction::Forward))
-            {
+            for row in self.bounded_open.db.iterator_cf_opt(
+                &family,
+                address_prefix_read_options(),
+                IteratorMode::From(start, Direction::Forward),
+            ) {
                 let (key_bytes, encoded_transaction) = row.map_err(|source| {
                     RocksDbWalletError::rocksdb("address transaction history page scan", source)
                 })?;
@@ -1153,6 +1159,13 @@ impl RocksDbWalletStore {
         self.read_optional(REORG_UNDO_COLUMN_FAMILY, &key, |encoded| {
             WalletReorgUndo::decode(&key, encoded)
         })
+    }
+
+    /// Returns the DB-wide `RocksDB` statistics ticker count since this
+    /// handle opened, or zero when the resource budget turned statistics off.
+    #[must_use]
+    pub fn rocksdb_ticker_count(&self, ticker: rust_rocksdb::statistics::Ticker) -> u64 {
+        self.bounded_open.statistics.get_ticker_count(ticker)
     }
 
     /// Returns one address's current balance, with an absent row represented as zero.
@@ -1296,7 +1309,52 @@ impl RocksDbWalletStore {
     }
 }
 
+/// What [`RocksDbWalletFollowingStore::warm_table_readers`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalletTableWarmReport {
+    /// Live table files sought, each opening its reader.
+    pub table_files: usize,
+    /// Wall time the warm-up took.
+    pub elapsed: std::time::Duration,
+}
+
 impl RocksDbWalletFollowingStore {
+    /// Opens the table reader of every live file once, on up to `threads`
+    /// threads, so the index and filter blocks a point read needs are in the
+    /// block cache before the first transition instead of read from disk
+    /// during it. It stops early once `stop` returns `true`.
+    ///
+    /// See [`zinder_store::open_live_table_readers`]: each file is sought at
+    /// its first key, which opens it even when newer data shadows that key.
+    /// Nothing is pinned: the blocks are charged to the store's block cache
+    /// and stay evictable, so the store's memory bound is unchanged.
+    #[must_use]
+    pub fn warm_table_readers(
+        &self,
+        threads: std::num::NonZeroUsize,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> WalletTableWarmReport {
+        let started = std::time::Instant::now();
+        let table_files =
+            zinder_store::open_live_table_readers(&self.store.bounded_open.db, threads, stop);
+        WalletTableWarmReport {
+            table_files,
+            elapsed: started.elapsed(),
+        }
+    }
+
+    /// Returns the store's live table files and the bytes its block cache
+    /// holds.
+    #[cfg(test)]
+    pub(crate) fn test_table_cache_state(&self) -> Result<(usize, usize), RocksDbWalletError> {
+        let open = &self.store.bounded_open;
+        let files = open
+            .db
+            .live_files()
+            .map_err(|source| RocksDbWalletError::rocksdb("live files", source))?;
+        Ok((files.len(), open.block_cache.get_usage()))
+    }
+
     /// Cold-admits a restored READY wallet checkpoint without granting serving
     /// or mutation authority.
     ///
@@ -1488,6 +1546,13 @@ impl RocksDbWalletFollowingStore {
     #[must_use]
     pub const fn last_transition_footprint(&self) -> Option<WalletTransitionFootprint> {
         self.store.last_transition_footprint()
+    }
+
+    /// Waits until the transitions this handle published are on the disk.
+    ///
+    /// See [`RocksDbWalletStore::sync_published_transitions`].
+    pub fn sync_published_transitions(&mut self) -> Result<(), RocksDbWalletError> {
+        self.store.sync_published_transitions()
     }
 
     /// Returns the immutable network admitted from the persisted wallet control.
@@ -1755,10 +1820,15 @@ pub(crate) struct WalletColumnFamilyOptions {
 
 impl WalletColumnFamilyOptions {
     pub(crate) fn new(block_cache: &Cache, resource_budget: RocksDbResourceBudget) -> Self {
-        let (address_range, address_range_bulk_sst) = wallet_compressed_options(
+        let (mut address_range, mut address_range_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, ADDRESS_RANGE_BLOCK_SIZE_BYTES),
             resource_budget,
         );
+        if resource_budget.wallet_address_prefix_filter {
+            for options in [&mut address_range, &mut address_range_bulk_sst] {
+                set_address_prefix_extractor(options);
+            }
+        }
         let (outpoint_point_lookup, outpoint_point_lookup_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, OUTPOINT_POINT_LOOKUP_BLOCK_SIZE_BYTES),
             resource_budget,
@@ -1854,6 +1924,34 @@ fn wallet_compressed_options(
     bulk.set_compression_type(DBCompressionType::Zstd);
     bulk.set_compression_options(ZSTD_COMPRESSION_WINDOW_BITS, ZSTD_COMPRESSION_LEVEL, 0, 0);
     (live, bulk)
+}
+
+/// Bytes of the lock hash every key of the two address-index families
+/// starts with.
+const ADDRESS_INDEX_PREFIX_BYTES: usize = 32;
+
+/// Makes an address-index family's filters record each key's lock hash.
+///
+/// The filters keep the 32-byte lock hash prefix of every key beside the whole
+/// key, so a seek for an address that a file does not hold skips that file
+/// without reading a data block.
+///
+/// `RocksDB` stores the extractor in each file's properties and uses a prefix
+/// filter only in files built with the same extractor, so files written
+/// before the setting was turned on keep answering as they did. Whole-key
+/// filtering stays on, so point reads are unchanged.
+fn set_address_prefix_extractor(options: &mut Options) {
+    options.set_prefix_extractor(rust_rocksdb::SliceTransform::create_fixed_prefix(
+        ADDRESS_INDEX_PREFIX_BYTES,
+    ));
+}
+
+/// Read options for a scan that stays inside one address's key prefix: it
+/// may use the family's prefix filters, when they exist, to skip files.
+fn address_prefix_read_options() -> ReadOptions {
+    let mut options = ReadOptions::default();
+    options.set_prefix_same_as_start(true);
+    options
 }
 
 fn wallet_uncompressed_options(
@@ -3687,6 +3785,9 @@ pub(crate) fn column_family<'db>(
 
 fn validation_read_options() -> ReadOptions {
     let mut options = ReadOptions::default();
+    // Validation scans cross address prefixes, so they never consult the
+    // address families' prefix filters.
+    options.set_total_order_seek(true);
     options.fill_cache(false);
     options.set_readahead_size(2 * 1024 * 1024);
     options

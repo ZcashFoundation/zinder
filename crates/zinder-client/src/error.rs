@@ -12,7 +12,29 @@ use zinder_proto::wire::{
     upgrade_not_decodable_refusal,
 };
 
-use crate::{CompactBlockSyncCheckpoint, ErrorReason};
+use crate::{CoverageError, ErrorReason};
+
+/// Renders [`IndexerError::IncompatibleServer`] with every unmet requirement.
+fn incompatible_server_message(
+    missing_capabilities: &[crate::Capability],
+    unsupported_contract_revision: Option<u32>,
+) -> String {
+    let mut unmet = Vec::new();
+    if !missing_capabilities.is_empty() {
+        let names = missing_capabilities
+            .iter()
+            .map(crate::Capability::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        unmet.push(format!("does not advertise {names}"));
+    }
+    if let Some(revision) = unsupported_contract_revision {
+        unmet.push(format!(
+            "speaks native contract revision {revision}, older than this client supports"
+        ));
+    }
+    format!("incompatible server: it {}", unmet.join(" and "))
+}
 
 /// Renders [`IndexerError::ReorgWindowExceeded`] from whichever details the
 /// server reported; servers that predate a field omit it.
@@ -77,8 +99,9 @@ pub enum RetryPolicy {
     /// The request itself is malformed or out of bounds. Clients fix the
     /// request and re-issue; retrying the same input will fail again.
     ClientError,
-    /// Roll back derived wallet state before resuming compact-block sync.
-    RewindLocalState,
+    /// Discard the state derived from the follow stream, rebuild it from a
+    /// fresh snapshot, and follow again from the snapshot's position.
+    Resnapshot,
 }
 
 /// Recovery position for an expired chain-event cursor.
@@ -159,59 +182,31 @@ pub enum IndexerError {
         cause: Box<Self>,
     },
 
-    /// The wallet must roll back compact-block sync state before resuming.
-    #[error("compact-block sync requires a rewind from {last_applied:?} to {rewind_to:?}")]
-    CompactBlockSyncRewindRequired {
-        /// Last applied block before the rewind.
-        last_applied: BlockId,
-        /// Checkpoint to persist with the rolled-back wallet state. Keep its block
-        /// and discard derived changes above it. If absent, restore the trusted
-        /// state preceding the original range before starting another sync.
-        rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
+    /// A follow stream has no trusted point that reaches the caller's
+    /// state, for example after a reorg deeper than the server's
+    /// displaced-block archive. The stream fails at open or ends with this
+    /// error, and no step was applied for it.
+    ///
+    /// Discard the state derived from the stream, rebuild it from a fresh
+    /// snapshot, and follow again from the snapshot's position.
+    #[error("follow stream needs a fresh snapshot: {reason}")]
+    ResnapshotRequired {
+        /// Why the server found no trusted point.
+        reason: String,
     },
 
-    /// A compact-block call broke the stream contract. Restore the checkpoint
-    /// at the start of that call and surface the cause.
-    #[error("compact-block sync call broke its contract: {cause}")]
-    CompactBlockSyncRangeInvalid {
-        /// Checkpoint to restore. If absent, restore the trusted state
-        /// preceding the original range.
-        rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
-        /// Contract error, which can carry range interruption diagnostics.
-        #[source]
-        cause: Box<Self>,
-    },
-
-    /// The applied settlement block is absent from the refreshed chain.
-    #[error("compact-block sync serving basis changed from {protected:?} to {observed:?}")]
-    CompactBlockSyncBasisChanged {
-        /// Highest applied block previously reported as settled.
-        protected: BlockId,
-        /// Refreshed reader's settlement cutoff.
-        observed: BlockId,
-    },
-
-    /// The refreshed reader still has the applied settlement block on its
-    /// chain and has yet to settle it.
-    #[error("compact-block sync is waiting for settlement of {protected:?}; observed {observed:?}")]
-    CompactBlockSyncSettlementPending {
-        /// Highest applied block previously reported as settled.
-        protected: BlockId,
-        /// Refreshed reader's settlement cutoff.
-        observed: BlockId,
-    },
-
-    /// The compact-block sync target is ahead of the refreshed chain.
-    #[error(
-        "compact-block sync target {} is ahead of visible tip {}",
-        target.value(),
-        visible_tip.value()
-    )]
-    CompactBlockSyncTargetNotVisible {
-        /// Height the reader must make visible to sync or verify the saved checkpoint.
-        target: BlockHeight,
-        /// Highest height currently available. Higher requested heights remain pending.
-        visible_tip: BlockHeight,
+    /// A chain-event cursor was issued by a different store than the one
+    /// serving the request, for example after the operator rebuilt the store
+    /// or bootstrapped it from a snapshot. Resuming from the earliest retained
+    /// event would skip or replay changes, so the server refuses the cursor.
+    ///
+    /// Discard the state derived from the event stream, rebuild it from a new
+    /// `RemoteChainIndex::chain_events_resume_point`, and follow from its
+    /// resume cursor.
+    #[error("chain event cursor belongs to a replaced store: {reason}")]
+    StoreReplaced {
+        /// Why the server refused the cursor.
+        reason: String,
     },
 
     /// A chain-event cursor points before the retained event window.
@@ -308,6 +303,23 @@ pub enum IndexerError {
         reason: String,
     },
 
+    /// The server lacks what this client requires: capabilities it does not
+    /// advertise, a native contract revision older than
+    /// `MIN_SUPPORTED_CONTRACT_REVISION`, or both.
+    ///
+    /// A remote handle that preflights its requirements, through
+    /// `RemoteChainIndex::connect_and_preflight`, reports this for every
+    /// channel it opens, so a server that loses a capability fails the next
+    /// call on a new channel too.
+    #[error("{}", incompatible_server_message(missing_capabilities, *unsupported_contract_revision))]
+    IncompatibleServer {
+        /// Every required capability the server does not advertise.
+        missing_capabilities: Vec<crate::Capability>,
+        /// The server's contract revision, when it is older than this client
+        /// supports.
+        unsupported_contract_revision: Option<u32>,
+    },
+
     /// Requested operation is unavailable until the deployment is reconfigured.
     #[error("operation failed precondition: {reason}")]
     FailedPrecondition {
@@ -354,6 +366,16 @@ pub enum IndexerError {
         actual: String,
     },
 
+    /// The snapshot's data coverage does not cover the requested data.
+    ///
+    /// [`crate::DataCoverage::require`] returns the cause.
+    #[error("requested data is not covered: {source}")]
+    DataNotCovered {
+        /// Class or bound the coverage fails.
+        #[from]
+        source: CoverageError,
+    },
+
     /// A blocking local read task failed unexpectedly.
     #[error("blocking task failed: {reason}")]
     BlockingTaskFailed {
@@ -374,6 +396,18 @@ pub enum IndexerError {
 }
 
 impl IndexerError {
+    #[cfg(feature = "remote")]
+    fn chain_epoch_pin_unavailable(details: &tonic_types::ErrorDetails) -> Self {
+        let settled_tip = details.error_info().map_or(Ok(None), |error_info| {
+            decode_compact_range_settled_tip(&error_info.metadata)
+        });
+        match settled_tip {
+            Ok(None) => Self::ChainEpochPinUnavailable,
+            Ok(Some(settled_tip)) => Self::CompactRangeEpochUnavailable { settled_tip },
+            Err(error) => Self::malformed("error_info.metadata.settled_tip", error.to_string()),
+        }
+    }
+
     #[cfg(feature = "remote")]
     #[allow(
         clippy::needless_pass_by_value,
@@ -422,14 +456,15 @@ impl IndexerError {
         }
 
         if matches!(&zinder_reason, ErrorReason::ChainEpochPinUnavailable) {
-            let settled_tip = details.error_info().map_or(Ok(None), |error_info| {
-                decode_compact_range_settled_tip(&error_info.metadata)
-            });
-            return match settled_tip {
-                Ok(None) => Self::ChainEpochPinUnavailable,
-                Ok(Some(settled_tip)) => Self::CompactRangeEpochUnavailable { settled_tip },
-                Err(error) => Self::malformed("error_info.metadata.settled_tip", error.to_string()),
-            };
+            return Self::chain_epoch_pin_unavailable(&details);
+        }
+
+        if matches!(&zinder_reason, ErrorReason::ResnapshotRequired) {
+            return Self::ResnapshotRequired { reason: message };
+        }
+
+        if matches!(&zinder_reason, ErrorReason::StoreReplaced) {
+            return Self::StoreReplaced { reason: message };
         }
 
         if matches!(&zinder_reason, ErrorReason::ReorgWindowExceeded) {
@@ -483,8 +518,9 @@ impl IndexerError {
             Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 Some(ErrorReason::ChainEpochPinUnavailable)
             }
-            Self::CompactRangeInterrupted { cause, .. }
-            | Self::CompactBlockSyncRangeInvalid { cause, .. } => cause.reason(),
+            Self::CompactRangeInterrupted { cause, .. } => cause.reason(),
+            Self::ResnapshotRequired { .. } => Some(ErrorReason::ResnapshotRequired),
+            Self::StoreReplaced { .. } => Some(ErrorReason::StoreReplaced),
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -493,18 +529,16 @@ impl IndexerError {
             }
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
             Self::NoVisibleChainEpoch
-            | Self::CompactBlockSyncRewindRequired { .. }
-            | Self::CompactBlockSyncBasisChanged { .. }
-            | Self::CompactBlockSyncSettlementPending { .. }
-            | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::InvalidRequest { .. }
+            | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::StorageUnavailable { .. }
             | Self::ServiceUnavailable { .. }
             | Self::BlockingTaskFailed { .. }
+            | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
             | Self::NetworkMismatch { .. } => None,
         }
@@ -529,27 +563,30 @@ impl IndexerError {
                 | RetryPolicy::RefreshMempoolSnapshot
                 | RetryPolicy::OperatorActionRequired
                 | RetryPolicy::ClientError
-                | RetryPolicy::RewindLocalState) => policy,
+                | RetryPolicy::Resnapshot) => policy,
             },
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
-            | Self::CompactBlockSyncSettlementPending { .. }
-            | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::ServiceUnavailable { .. }
             | Self::StorageUnavailable { .. }
             | Self::BlockingTaskFailed { .. } => RetryPolicy::RetryWithBackoff,
             Self::RemoteFailure { retry_policy, .. } => *retry_policy,
+            Self::DataNotCovered { source } => match source {
+                CoverageError::AboveVisibleTip { .. } => RetryPolicy::RefreshChainEpoch,
+                CoverageError::Unknown
+                | CoverageError::ClassNotServed { .. }
+                | CoverageError::BelowFirstHeight { .. } => RetryPolicy::OperatorActionRequired,
+            },
             Self::ReorgWindowExceeded { .. }
-            | Self::CompactBlockSyncBasisChanged { .. }
             | Self::CanonicalHistoryUnavailable { .. }
             | Self::TransactionAbsenceUnverified { .. }
+            | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
-            Self::CompactBlockSyncRewindRequired { .. }
-            | Self::CompactBlockSyncRangeInvalid { .. } => RetryPolicy::RewindLocalState,
+            Self::ResnapshotRequired { .. } | Self::StoreReplaced { .. } => RetryPolicy::Resnapshot,
             Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
                 RetryPolicy::ClientError
             }
@@ -617,11 +654,8 @@ impl IndexerError {
             | Self::CompactRangeInterrupted { settled_tip, .. } => Some(*settled_tip),
             Self::NoVisibleChainEpoch
             | Self::ChainEpochPinUnavailable
-            | Self::CompactBlockSyncRewindRequired { .. }
-            | Self::CompactBlockSyncRangeInvalid { .. }
-            | Self::CompactBlockSyncBasisChanged { .. }
-            | Self::CompactBlockSyncSettlementPending { .. }
-            | Self::CompactBlockSyncTargetNotVisible { .. }
+            | Self::ResnapshotRequired { .. }
+            | Self::StoreReplaced { .. }
             | Self::ChainEventCursorExpired { .. }
             | Self::ReorgWindowExceeded { .. }
             | Self::CanonicalHistoryUnavailable { .. }
@@ -629,11 +663,13 @@ impl IndexerError {
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::InvalidRequest { .. }
+            | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::StorageUnavailable { .. }
             | Self::ServiceUnavailable { .. }
             | Self::BlockingTaskFailed { .. }
+            | Self::DataNotCovered { .. }
             | Self::MalformedResponse { .. }
             | Self::NetworkMismatch { .. }
             | Self::RemoteFailure { .. } => None,
@@ -726,7 +762,9 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::TransparentBalanceAddressCountExceeded
         | ErrorReason::TransparentOutpointCountOutOfRange
         | ErrorReason::SnapshotPageCursorInvalid
+        | ErrorReason::FollowCheckpointInvalid
         | ErrorReason::BroadcastTransactionTooLarge => RetryPolicy::ClientError,
+        ErrorReason::ResnapshotRequired | ErrorReason::StoreReplaced => RetryPolicy::Resnapshot,
         ErrorReason::MempoolEventCursorExpired | ErrorReason::SnapshotPageCursorExpired => {
             RetryPolicy::RefreshMempoolSnapshot
         }
@@ -934,6 +972,25 @@ mod tests {
             error.retry_policy(),
             RetryPolicy::RestartFromEarliestRetained
         );
+    }
+
+    #[test]
+    fn replaced_store_cursor_round_trips_as_a_resnapshot() {
+        let status = zinder_query::status_from_query_error(
+            &zinder_query::QueryError::ChainEventStoreReplaced {
+                reason: "cursor was issued by another store lineage",
+            },
+        );
+        assert_eq!(status.code(), Code::FailedPrecondition);
+
+        let error = IndexerError::from_status(status);
+
+        assert!(matches!(
+            &error,
+            IndexerError::StoreReplaced { reason } if reason.contains("another store lineage")
+        ));
+        assert_eq!(error.reason(), Some(ErrorReason::StoreReplaced));
+        assert_eq!(error.retry_policy(), RetryPolicy::Resnapshot);
     }
 
     #[test]

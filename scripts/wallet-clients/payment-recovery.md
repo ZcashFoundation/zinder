@@ -1,6 +1,6 @@
 # Recover a pending payment on Regtest
 
-Use these cases to check whether Zingo CLI and an independently keyed Zallet wallet still agree about the same shielded transfer after an interruption. Zingo connects through lightwalletd. Zallet uses native WalletQuery. Each case starts a peer-isolated chain, funds a new wallet pair, sends 0.10 TAZ, and spends 0.04 TAZ back to the payer.
+Use these cases to check whether Zingo CLI and an independently keyed Zallet wallet still agree about the same shielded transfer after an interruption. Zingo connects through lightwalletd. Zallet uses native ChainIndex and WalletIndex. Each case starts a peer-isolated chain, funds a new wallet pair, sends 0.10 TAZ, and spends 0.04 TAZ back to the payer.
 
 | Case | Interruption | Wallet observation |
 | --- | --- | --- |

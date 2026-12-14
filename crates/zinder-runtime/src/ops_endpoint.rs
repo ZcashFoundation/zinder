@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::get,
 };
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     BUILD_GIT_COMMIT, HttpListenerLimits, MetricsHandle, MetricsInstallError, Readiness,
-    install_metrics_recorder, sections::RuntimeService, serve_http,
+    install_metrics_recorder, serve_http,
 };
 
 /// The operational routes are body-less `GET`s, so a small cap is ample.
@@ -44,7 +45,9 @@ pub struct OpsServer {
     /// dashboards and `curl` probes can branch without a gRPC round trip.
     /// The snapshot is fixed at startup: late-binding capabilities
     /// (those gated on a runtime upstream probe) appear here only when the
-    /// binary computed them before calling `spawn_ops_endpoint*`. Each
+    /// binary computed them before calling `spawn_ops_endpoint*`. A role
+    /// that binds its endpoint before it can derive them publishes them
+    /// later through [`OpsEndpointHandle::advertise_capabilities`]. Each
     /// capability string must come from
     /// `zinder_proto::capabilities`.
     pub advertised_capabilities: Arc<[&'static str]>,
@@ -92,11 +95,25 @@ pub enum OpsServerError {
 /// Dropping the handle requests cancellation so later startup failures cannot
 /// orphan the endpoint, but only `wait` or `shutdown` can report task errors.
 pub struct OpsEndpointHandle {
+    local_addr: Result<SocketAddr, std::io::ErrorKind>,
     cancel: CancellationToken,
     join: Option<JoinHandle<Result<(), OpsServerError>>>,
+    capabilities: HealthzCapabilities,
 }
 
+/// The capability list `/healthz` reports.
+type HealthzCapabilities = Arc<RwLock<Arc<[&'static str]>>>;
+
 impl OpsEndpointHandle {
+    /// Returns the bound address, including the port assigned when binding to port zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error kind if the address lookup failed at startup.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.local_addr.map_err(Into::into)
+    }
+
     /// Waits for the operational server task to exit.
     ///
     /// This method is cancellation-safe. A caller may select on it alongside
@@ -117,6 +134,12 @@ impl OpsEndpointHandle {
         self.wait().await
     }
 
+    /// Replaces the capabilities `/healthz` reports, for a role that binds
+    /// its endpoint before it can derive them.
+    pub fn advertise_capabilities(&self, capabilities: Arc<[&'static str]>) {
+        *self.capabilities.write() = capabilities;
+    }
+
     /// A handle that tells whether the operational server's task has ended,
     /// or `None` once [`Self::wait`] has observed it end.
     pub(crate) fn server_task(&self) -> Option<AbortHandle> {
@@ -126,13 +149,15 @@ impl OpsEndpointHandle {
     /// A handle for `join`, a task that stands in for the operational server
     /// and stops once `cancel` is cancelled.
     #[cfg(test)]
-    pub(crate) const fn for_task(
+    pub(crate) fn for_task(
         cancel: CancellationToken,
         join: JoinHandle<Result<(), OpsServerError>>,
     ) -> Self {
         Self {
+            local_addr: Err(std::io::ErrorKind::NotConnected),
             cancel,
             join: Some(join),
+            capabilities: HealthzCapabilities::default(),
         }
     }
 }
@@ -143,21 +168,21 @@ impl Drop for OpsEndpointHandle {
     }
 }
 
-/// Spawns the operational HTTP server for a known runtime service when
-/// `listen_addr` is populated.
+/// Spawns the operational HTTP server for the service named `service_name`
+/// when `listen_addr` is populated.
 ///
 /// Returns `Ok(None)` when the operator opted out (empty string in
 /// `ops.listen_addr` resolves to `None` before this function is called).
 /// Otherwise binds the endpoint and returns the spawned handle, identical to
-/// [`spawn_ops_endpoint`] but with `service_name` filled in from the
-/// [`RuntimeService`] table so each binary cannot drift its own label.
+/// [`spawn_ops_endpoint`] with the remaining [`OpsServer`] fields supplied
+/// alongside the name.
 #[must_use = "drop the returned handle only on graceful shutdown"]
 #[allow(
     clippy::too_many_arguments,
     reason = "runtime service, listen address, version, network, readiness, and capability snapshot are all binding-time inputs; bundling them into a struct would only push the field count one layer out"
 )]
 pub async fn spawn_ops_endpoint_for(
-    service: RuntimeService,
+    service_name: &'static str,
     listen_addr: Option<SocketAddr>,
     service_version: &'static str,
     network_name: &'static str,
@@ -170,7 +195,7 @@ pub async fn spawn_ops_endpoint_for(
     spawn_ops_endpoint(
         listen_addr,
         OpsServer {
-            service_name: service.binary_name(),
+            service_name,
             service_version,
             network_name,
             advertised_capabilities,
@@ -183,10 +208,10 @@ pub async fn spawn_ops_endpoint_for(
 
 /// Binds and spawns the operational HTTP server on a tokio task.
 ///
-/// The returned handle proves that the listen address was reserved and the
-/// process-wide metrics recorder was installed successfully. Use this from
-/// binary `main` paths; for tests that need direct access to the future, call
-/// [`serve_ops_endpoint`] instead.
+/// The handle owns the listener and confirms that the process-wide metrics
+/// recorder is installed. To use an available port, bind to port zero and
+/// read [`OpsEndpointHandle::local_addr`]. Use [`serve_ops_endpoint`] to run the
+/// server on the calling task.
 #[must_use = "the returned handle owns the spawned task; drop only on graceful shutdown"]
 pub async fn spawn_ops_endpoint(
     listen_addr: SocketAddr,
@@ -194,16 +219,29 @@ pub async fn spawn_ops_endpoint(
     readiness: Readiness,
 ) -> Result<OpsEndpointHandle, OpsServerError> {
     let listener = bind_ops_listener(listen_addr).await?;
+    let local_addr = listener.local_addr().map_err(|error| error.kind());
     let metrics = install_metrics_recorder(&server)?;
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
+    let capabilities =
+        HealthzCapabilities::new(RwLock::new(Arc::clone(&server.advertised_capabilities)));
+    let served_capabilities = Arc::clone(&capabilities);
     let join = tokio::spawn(async move {
-        serve_ops_endpoint_on_listener(listener, server, readiness, cancel_for_task, metrics).await
+        serve_ops_endpoint_on_listener(
+            listener,
+            (server, served_capabilities),
+            readiness,
+            cancel_for_task,
+            metrics,
+        )
+        .await
     });
 
     Ok(OpsEndpointHandle {
+        local_addr,
         cancel,
         join: Some(join),
+        capabilities,
     })
 }
 
@@ -219,7 +257,10 @@ pub async fn serve_ops_endpoint(
 ) -> Result<(), OpsServerError> {
     let listener = bind_ops_listener(listen_addr).await?;
     let metrics = install_metrics_recorder(&server)?;
-    serve_ops_endpoint_on_listener(listener, server, readiness, cancel, metrics).await
+    let capabilities =
+        HealthzCapabilities::new(RwLock::new(Arc::clone(&server.advertised_capabilities)));
+    serve_ops_endpoint_on_listener(listener, (server, capabilities), readiness, cancel, metrics)
+        .await
 }
 
 async fn bind_ops_listener(listen_addr: SocketAddr) -> Result<TcpListener, OpsServerError> {
@@ -233,7 +274,7 @@ async fn bind_ops_listener(listen_addr: SocketAddr) -> Result<TcpListener, OpsSe
 
 async fn serve_ops_endpoint_on_listener(
     listener: TcpListener,
-    server: OpsServer,
+    (server, capabilities): (OpsServer, HealthzCapabilities),
     readiness: Readiness,
     cancel: CancellationToken,
     metrics: MetricsHandle,
@@ -242,7 +283,7 @@ async fn serve_ops_endpoint_on_listener(
         |error| format!("unknown ({error})"),
         |listen_addr| listen_addr.to_string(),
     );
-    let app = build_router(&server, readiness, metrics);
+    let app = build_router(&server, capabilities, readiness, metrics);
 
     tracing::info!(
         target: "zinder::runtime",
@@ -267,7 +308,12 @@ async fn serve_ops_endpoint_on_listener(
     serve_result.map_err(|source| OpsServerError::Transport { source })
 }
 
-fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle) -> Router {
+fn build_router(
+    server: &OpsServer,
+    capabilities: HealthzCapabilities,
+    readiness: Readiness,
+    metrics: MetricsHandle,
+) -> Router {
     let metrics_state = MetricsState {
         service_name: server.service_name,
         service_version: server.service_version,
@@ -283,18 +329,21 @@ fn build_router(server: &OpsServer, readiness: Readiness, metrics: MetricsHandle
         version: server.service_version,
         git_commit: BUILD_GIT_COMMIT,
         network: server.network_name,
-        capabilities: server
-            .advertised_capabilities
-            .iter()
-            .map(|capability| (*capability).to_owned())
-            .collect(),
+        capabilities: Vec::new(),
     };
 
     Router::new()
         .route(
             "/healthz",
             get(move || {
-                let body = healthz_body.clone();
+                let body = HealthzBody {
+                    capabilities: capabilities
+                        .read()
+                        .iter()
+                        .map(|capability| (*capability).to_owned())
+                        .collect(),
+                    ..healthz_body.clone()
+                };
                 async move { (StatusCode::OK, Json(body)) }
             }),
         )
@@ -656,10 +705,7 @@ mod tests {
                 source: std::io::Error::other("synthetic server failure"),
             })
         });
-        let mut handle = OpsEndpointHandle {
-            cancel: CancellationToken::new(),
-            join: Some(join),
-        };
+        let mut handle = OpsEndpointHandle::for_task(CancellationToken::new(), join);
 
         let error = handle
             .wait()
@@ -675,10 +721,7 @@ mod tests {
     async fn wait_surfaces_task_join_failure_once() -> Result<(), Box<dyn std::error::Error>> {
         let join = tokio::spawn(std::future::pending::<Result<(), OpsServerError>>());
         join.abort();
-        let mut handle = OpsEndpointHandle {
-            cancel: CancellationToken::new(),
-            join: Some(join),
-        };
+        let mut handle = OpsEndpointHandle::for_task(CancellationToken::new(), join);
 
         let error = handle
             .wait()
@@ -705,10 +748,7 @@ mod tests {
             let _ = stopped_tx.send(());
             Ok(())
         });
-        let handle = OpsEndpointHandle {
-            cancel,
-            join: Some(join),
-        };
+        let handle = OpsEndpointHandle::for_task(cancel, join);
 
         drop(handle);
 

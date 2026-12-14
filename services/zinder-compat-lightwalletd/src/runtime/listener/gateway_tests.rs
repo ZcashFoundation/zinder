@@ -36,7 +36,7 @@ use zinder_query::{
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, GrpcRangeAdmission, RangeAdmissionPolicy,
-    Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
+    Readiness, ReadinessState, SupervisedRuntime,
 };
 use zinder_store::{CURRENT_ARTIFACT_SCHEMA_VERSION, MempoolEventEnvelope};
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
@@ -103,7 +103,7 @@ impl GatewayFixture {
         let adapter = LightwalletdGrpcAdapter::new(query)
             .with_mempool_surface(Arc::new(PendingMempool::new()?))
             .with_tip_change_watcher(Arc::new(MinedBlocks(observed_tips)));
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
         let readiness = Readiness::new(ReadinessState::ready(Some(TIP)));
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let address = incoming.local_addr()?;

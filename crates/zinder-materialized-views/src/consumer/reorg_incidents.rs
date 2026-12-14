@@ -8,8 +8,8 @@
 
 use prost::Message as _;
 use zinder_proto::v1::{
+    chain::{ChainEpochCommitted, ChainRangeReverted},
     explorer::ChainReorgHistoryEvent,
-    wallet::{ChainEpochCommitted, ChainRangeReverted},
 };
 use zinder_store::{block_tip_message, chain_epoch_message};
 

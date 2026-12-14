@@ -13,11 +13,11 @@ use zinder_runtime::{
     BearerToken, ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile,
     DeploymentSection, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
     ProjectorBuildSection, ProjectorControlSection, ProjectorFollowSection, ProjectorSection,
-    ResolvedIngestControlReader, RuntimeService, SecuritySection, StorageRoleSection,
-    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
-    derive_canonical_secondary_path, derive_wallet_path, guard_optional_serving_bind,
-    require_field, resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
-    resolve_ingest_control_reader, resolve_manual_raw_blob_retention, resolve_ops_listen_addr,
+    ResolvedIngestControlReader, SecuritySection, StorageRoleSection, StorageSection,
+    WalletSection, ZinderConfig, derive_canonical_path, derive_canonical_secondary_path,
+    derive_wallet_path, guard_optional_serving_bind, require_field, resolve_allow_public_bind,
+    resolve_canonical_reader_rocksdb_budget, resolve_ingest_control_reader,
+    resolve_manual_raw_blob_retention, resolve_ops_listen_addr,
     resolve_projector_control_with_data_dir, resolve_wallet_projection_writer_rocksdb_budget,
     section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
@@ -40,6 +40,10 @@ const DEFAULT_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES: u64 = 512 * 1024 * 1024;
 /// for canonical/wallet `RocksDB`, replay rows, and builder spill files.
 const MAX_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES: u64 =
     zinder_wallet_rocksdb::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES;
+
+/// Default cadence at which a caught-up projector checks the writer for a new
+/// commit.
+pub(crate) const DEFAULT_FOLLOW_POLL_INTERVAL_MS: u64 = 250;
 
 /// Default retention-lease TTL held while a follower is parked on a transition limit.
 pub(crate) const DEFAULT_PARKED_RETENTION_LEASE_DURATION: Duration = Duration::from_hours(4);
@@ -125,6 +129,12 @@ pub struct ProjectorBuildConfig {
 pub struct ProjectorFollowConfig {
     /// Logical planner and write-batch bytes permitted per transition.
     pub max_transition_logical_bytes: NonZeroU64,
+    /// How often a caught-up projector checks the writer for a new commit,
+    /// and how long it waits before it converges on the writer again.
+    pub poll_interval: Duration,
+    /// Whether opening a READY wallet first opens every table reader once,
+    /// so its index and filter blocks are cached before following starts.
+    pub warm_wallet_table_readers: bool,
     /// Internal retention-lease TTL kept while following is parked on a refused transition.
     pub(crate) parked_retention_lease_duration: Duration,
 }
@@ -442,7 +452,7 @@ fn load_raw_projector_config_from_loader(
     overrides: ProjectorConfigOverrides,
 ) -> Result<ZinderConfig, ConfigError> {
     loader
-        .with_ops_section(RuntimeService::Projector)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.canonical_path)?
@@ -518,6 +528,8 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
                 max_transition_logical_bytes: Some(
                     config.follow.max_transition_logical_bytes.get(),
                 ),
+                poll_interval_ms: Some(duration_millis(config.follow.poll_interval)),
+                warm_wallet_table_readers: Some(config.follow.warm_wallet_table_readers),
             },
         },
         ingest_control: IngestControlSection::from_reader(&ResolvedIngestControlReader {
@@ -577,8 +589,10 @@ pub fn resolve_projector_config_from_raw(
     )?;
     let canonical_rocksdb_budget =
         resolve_canonical_reader_rocksdb_budget(raw.storage.canonical.rocksdb)?;
-    let wallet_rocksdb_budget =
+    let mut wallet_rocksdb_budget =
         resolve_wallet_projection_writer_rocksdb_budget(raw.wallet.rocksdb)?;
+    wallet_rocksdb_budget.wallet_address_prefix_filter =
+        raw.wallet.address_prefix_filter.unwrap_or(false);
     let reorg_window_blocks = require_nonzero_u32(
         raw.projector
             .reorg_window_blocks
@@ -710,10 +724,21 @@ fn resolve_follow_config(
             "projector.follow.max_transition_logical_bytes must be greater than zero",
         ));
     };
+    let poll_interval_ms = require_nonzero_u64(
+        raw.poll_interval_ms
+            .or(Some(DEFAULT_FOLLOW_POLL_INTERVAL_MS)),
+        "projector.follow.poll_interval_ms",
+    )?;
     Ok(ProjectorFollowConfig {
         max_transition_logical_bytes,
+        poll_interval: Duration::from_millis(poll_interval_ms),
+        warm_wallet_table_readers: raw.warm_wallet_table_readers.unwrap_or(false),
         parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
     })
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn require_distinct_paths(
@@ -796,6 +821,8 @@ fn require_nonzero_u64(configured: Option<u64>, field: &'static str) -> Result<u
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, RocksDbWalletError};
 
@@ -927,6 +954,8 @@ mod tests {
     -> Result<(), zinder_runtime::ConfigError> {
         let resolved = resolve_follow_config(&ProjectorFollowSection {
             max_transition_logical_bytes: Some(DEFAULT_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES),
+            poll_interval_ms: None,
+            warm_wallet_table_readers: None,
         })?;
 
         assert_eq!(
@@ -934,6 +963,36 @@ mod tests {
             DEFAULT_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES
         );
         Ok(())
+    }
+
+    #[test]
+    fn follow_poll_interval_defaults_to_250_ms_and_accepts_a_shorter_cadence()
+    -> Result<(), zinder_runtime::ConfigError> {
+        let default = resolve_follow_config(&ProjectorFollowSection::default())?;
+        let configured = resolve_follow_config(&ProjectorFollowSection {
+            max_transition_logical_bytes: None,
+            poll_interval_ms: Some(50),
+            ..ProjectorFollowSection::default()
+        })?;
+
+        assert_eq!(default.poll_interval, Duration::from_millis(250));
+        assert_eq!(configured.poll_interval, Duration::from_millis(50));
+        Ok(())
+    }
+
+    #[test]
+    fn follow_poll_interval_refuses_zero() {
+        let refused = resolve_follow_config(&ProjectorFollowSection {
+            max_transition_logical_bytes: None,
+            poll_interval_ms: Some(0),
+            ..ProjectorFollowSection::default()
+        });
+
+        assert!(refused.is_err_and(|error| {
+            error
+                .to_string()
+                .contains("projector.follow.poll_interval_ms must be greater than zero")
+        }));
     }
 
     fn build_section(accumulator_hashing_workers: Option<u32>) -> ProjectorBuildSection {
@@ -992,12 +1051,28 @@ mod tests {
     }
 
     #[test]
+    fn wallet_table_warm_up_is_off_unless_configured() -> Result<(), zinder_runtime::ConfigError> {
+        let default = resolve_follow_config(&ProjectorFollowSection::default())?;
+        let configured = resolve_follow_config(&ProjectorFollowSection {
+            max_transition_logical_bytes: None,
+            warm_wallet_table_readers: Some(true),
+            ..ProjectorFollowSection::default()
+        })?;
+
+        assert!(!default.warm_wallet_table_readers);
+        assert!(configured.warm_wallet_table_readers);
+        Ok(())
+    }
+
+    #[test]
     fn follow_transition_budget_refuses_the_unbounded_single_host_value() {
         assert!(
             resolve_follow_config(&ProjectorFollowSection {
                 max_transition_logical_bytes: Some(
                     MAX_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES.saturating_add(1),
                 ),
+                poll_interval_ms: None,
+                warm_wallet_table_readers: None,
             })
             .is_err()
         );

@@ -6,7 +6,7 @@ use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, CompactChainMetadata,
+    CanonicalBlockFactsSequenceDigestVersion, CompactBlock, CompactChainMetadata,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentOutput,
     Network, TransactionId, wire::encode_internal_block_hash,
 };
@@ -17,9 +17,10 @@ use zinder_segments::{
     SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentFileDescriptor,
     SettledRawBlockSegmentError, SettledRawBlockSegmentIndex, SettledShieldedSegmentError,
     SettledShieldedSegmentIndex, SettledSupplementSegmentError, SettledSupplementSegmentIndex,
-    ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedProjectionSelection, ShieldedRangeByteBudget,
-    ShieldedSegmentHeader, ShieldedSegmentIdentity, SupplementCompressionCodec,
-    SupplementRowIndexSlice, SupplementSegmentHeader, SupplementSegmentIdentity,
+    ShieldedFetchedSlab, ShieldedFrameCheck, ShieldedFrameCheckTimer, ShieldedIndexSlice,
+    ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedSegmentHeader,
+    ShieldedSegmentIdentity, SupplementCompressionCodec, SupplementRowIndexSlice,
+    SupplementSegmentHeader, SupplementSegmentIdentity,
     raw_block::format::{
         DecodedRowIndexEntry as RawRowEntry, HEADER_LEN as RAW_HEADER_LEN,
         ROW_INDEX_ENTRY_LEN as RAW_ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields,
@@ -64,7 +65,7 @@ fn det_txid(tag: u8) -> TransactionId {
     TransactionId::from_bytes([tag; 32])
 }
 
-fn make_shielded_and_transparent_block(height_num: u32) -> Result<CompactBlockArtifact> {
+fn make_shielded_and_transparent_block(height_num: u32) -> Result<CompactBlock> {
     let height = BlockHeight::new(height_num);
     let action = CompactShieldedAction {
         nullifier: [0xAA; 32],
@@ -85,7 +86,7 @@ fn make_shielded_and_transparent_block(height_num: u32) -> Result<CompactBlockAr
             ..Default::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(height, det_block_hash(height_num)),
         det_block_hash(height_num - 1),
         1_700_000_000 + height_num,
@@ -144,7 +145,7 @@ fn finalize_segment(
 
 fn build_shielded_segment(
     network: Network,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> Result<(BuiltSegmentFixture, ShieldedSegmentIdentity)> {
     let first = blocks
         .first()
@@ -198,7 +199,7 @@ fn build_shielded_segment(
 
 fn build_uncompressed_supplement_segment(
     network: Network,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> Result<(BuiltSegmentFixture, SupplementSegmentIdentity)> {
     let first = blocks
         .first()
@@ -274,7 +275,7 @@ fn build_uncompressed_supplement_segment(
 
 fn build_uncompressed_raw_segment(
     network: Network,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> Result<(BuiltSegmentFixture, RawBlockSegmentIdentity, Vec<Vec<u8>>)> {
     let first = blocks
         .first()
@@ -392,9 +393,7 @@ fn make_checkpoint(
     }
 }
 
-fn build_two_entry_catalog(
-    network: Network,
-) -> Result<(SegmentCatalog, Vec<CompactBlockArtifact>)> {
+fn build_two_entry_catalog(network: Network) -> Result<(SegmentCatalog, Vec<CompactBlock>)> {
     let b1 = make_shielded_and_transparent_block(1)?;
     let b2 = make_shielded_and_transparent_block(2)?;
     let b3 = make_shielded_and_transparent_block(3)?;
@@ -469,6 +468,118 @@ fn resident_shielded_pages_still_verify_every_slab_fetch() -> Result<()> {
         read(true)?,
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
+    Ok(())
+}
+
+/// Counts the payload-digest and wire checks an index runs.
+#[derive(Default)]
+struct CountedFrameChecks {
+    payload_digests: std::sync::atomic::AtomicUsize,
+    wire: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedFrameChecks {
+    fn take(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.payload_digests.swap(0, Ordering::Relaxed),
+            self.wire.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+impl ShieldedFrameCheckTimer for CountedFrameChecks {
+    fn now(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    fn record(&self, check: ShieldedFrameCheck, _elapsed: std::time::Duration) {
+        let counter = if check == ShieldedFrameCheck::PayloadDigest {
+            &self.payload_digests
+        } else {
+            &self.wire
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn admitted_payloads_skip_the_digest_only_for_externally_authenticated_first_reads() -> Result<()> {
+    let block = make_shielded_and_transparent_block(10)?;
+    let (fixture, identity) = build_shielded_segment(Network::ZcashMainnet, &[block])?;
+    let total_len = u64::try_from(fixture.bytes.len())?;
+    let header = ShieldedSegmentHeader::decode(&fixture.header_bytes, &identity, total_len)?;
+    let index_and_trailer = slice_byte_range(&fixture.bytes, header.index_and_trailer_range()?)?;
+    let range = BlockHeightRange::inclusive(identity.start_height, identity.end_block.height);
+    let selection = ShieldedProjectionSelection::DEFAULT_SHIELDED;
+    let read = |index: &SettledShieldedSegmentIndex| -> Result<()> {
+        let plan = index.plan_block_range(range, selection)?;
+        let step = plan.steps().first().context("missing slab step")?;
+        let verified = step
+            .index_byte_range()
+            .map(|rows| -> Result<_> {
+                Ok(index.authenticate_index_slice(ShieldedIndexSlice::new(
+                    rows.offset,
+                    slice_byte_range(&fixture.bytes, rows)?,
+                ))?)
+            })
+            .transpose()?;
+        let slab = slice_byte_range(
+            &fixture.bytes,
+            step.slab_byte_range().context("missing slab range")?,
+        )?
+        .to_vec();
+        index.verify_and_decode_slab(
+            step,
+            ShieldedFetchedSlab::new(Some(slab), verified),
+            selection,
+            HeightOrder::Ascending,
+        )?;
+        Ok(())
+    };
+    let externally_authenticated = || {
+        SettledShieldedSegmentIndex::decode_index_with_integrity(
+            &fixture.header_bytes,
+            index_and_trailer,
+            &identity,
+            total_len,
+            IndexPageIntegrity::ExternallyAuthenticated,
+        )
+    };
+    let portable = || {
+        SettledShieldedSegmentIndex::decode_index(
+            &fixture.header_bytes,
+            index_and_trailer,
+            &identity,
+            total_len,
+        )
+    };
+    let resident = || {
+        SettledShieldedSegmentIndex::decode_index_with_resident_pages(
+            &fixture.header_bytes,
+            index_and_trailer,
+            &identity,
+            total_len,
+        )
+    };
+    // Each case lists the (payload digests, wire checks) of a first and a
+    // second read of the same row.
+    for (mut index, admitted, expected) in [
+        (externally_authenticated()?, true, [(0, 1), (0, 0)]),
+        (externally_authenticated()?, false, [(1, 1), (0, 0)]),
+        (portable()?, true, [(1, 1), (1, 0)]),
+        (resident()?, true, [(1, 1), (1, 0)]),
+    ] {
+        let checks = std::sync::Arc::new(CountedFrameChecks::default());
+        index.set_frame_check_timer(checks.clone());
+        if admitted {
+            index.admit_payloads();
+        }
+        for expected_checks in expected {
+            read(&index)?;
+            ensure!(checks.take() == expected_checks);
+        }
+    }
     Ok(())
 }
 
@@ -1313,7 +1424,7 @@ fn catalog_rejects_disagreeing_companion_prev_hashes_and_bad_chunk_layouts() -> 
 
 #[test]
 fn wrong_page_coverage_does_not_latch_row_invalid_across_all_readers() -> Result<()> {
-    let blocks: Vec<CompactBlockArtifact> = (1_u32..=65)
+    let blocks: Vec<CompactBlock> = (1_u32..=65)
         .map(make_shielded_and_transparent_block)
         .collect::<Result<_>>()?;
     let h1 = BlockHeight::new(1);
@@ -1324,7 +1435,7 @@ fn wrong_page_coverage_does_not_latch_row_invalid_across_all_readers() -> Result
 }
 
 fn assert_raw_wrong_page_non_latching(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     h1: BlockHeight,
     h65: BlockHeight,
 ) -> Result<()> {
@@ -1355,7 +1466,7 @@ fn assert_raw_wrong_page_non_latching(
 }
 
 fn assert_supplement_wrong_page_non_latching(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     h1: BlockHeight,
     h65: BlockHeight,
 ) -> Result<()> {
@@ -1387,7 +1498,7 @@ fn assert_supplement_wrong_page_non_latching(
 }
 
 fn assert_shielded_wrong_page_non_latching(
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     h1: BlockHeight,
     h65: BlockHeight,
 ) -> Result<()> {

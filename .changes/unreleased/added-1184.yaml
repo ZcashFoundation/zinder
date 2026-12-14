@@ -1,0 +1,7 @@
+kind: added
+body: The wallet projector records the wall time of each step of continuous following, converging on the writer, reading the event page, planning, and applying a transition, in `zinder_projector_following_stage_duration_seconds{stage}`, and the steps inside each applied transition, replay, planning, admission, the synchronous write, readback, and gauge sampling, in `zinder_projector_wallet_transition_step_duration_seconds{step}` with its point reads in `zinder_projector_wallet_transition_point_reads`. `WalletTransitionFootprint` carries the planning, replay-read, admission, and readback times.
+time: 2026-12-13T08:23:39Z
+custom:
+    Bump: minor
+    PR: "1184"
+    Upgrade: compatible

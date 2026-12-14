@@ -1,4 +1,7 @@
-use std::io;
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::Mutex;
 use tokio::{
@@ -11,9 +14,12 @@ use zinder_postgres::PostgresFeeCommitFence;
 
 use super::*;
 
+type RequestIntercept = Mutex<Option<(&'static [u8], oneshot::Sender<()>)>>;
+
 pub(super) struct CommitProxy {
     address: std::net::SocketAddr,
-    intercept: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    request_intercept: Arc<RequestIntercept>,
+    silent: Arc<AtomicBool>,
     relay: JoinHandle<io::Result<()>>,
 }
 
@@ -25,8 +31,10 @@ impl CommitProxy {
         let upstream = (host.to_owned(), upstream.port().unwrap_or(5432));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let intercept = Arc::new(Mutex::new(None));
-        let intercepted_commit = Arc::clone(&intercept);
+        let request_intercept = Arc::new(Mutex::new(None));
+        let intercepted_request = Arc::clone(&request_intercept);
+        let silent = Arc::new(AtomicBool::new(false));
+        let silenced = Arc::clone(&silent);
         let relay = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -34,14 +42,16 @@ impl CommitProxy {
                     accepted = listener.accept() => {
                         let (client, _) = accepted?;
                         let endpoint = upstream.clone();
-                        let intercept = Arc::clone(&intercepted_commit);
+                        let request_intercept = Arc::clone(&intercepted_request);
+                        let silent = Arc::clone(&silenced);
                         connections.spawn(async move {
                             let upstream = TcpStream::connect(endpoint).await?;
-                            let (mut client_read, client_write) = client.into_split();
-                            let (upstream_read, mut upstream_write) = upstream.into_split();
+                            let (client_read, client_write) = client.into_split();
+                            let (upstream_read, upstream_write) = upstream.into_split();
+                            let armed = Mutex::new(None);
                             tokio::select! {
-                                copied = tokio::io::copy(&mut client_read, &mut upstream_write) => copied.map(|_| ()),
-                                relayed = relay_responses(upstream_read, client_write, &intercept) => relayed,
+                                copied = relay_requests(client_read, upstream_write, &request_intercept, &armed) => copied,
+                                relayed = relay_responses(upstream_read, client_write, &armed, &silent) => relayed,
                             }
                         });
                     }
@@ -51,18 +61,28 @@ impl CommitProxy {
         });
         Ok(Self {
             address,
-            intercept,
+            request_intercept,
+            silent,
             relay,
         })
     }
 
-    pub(super) fn withhold_next_commit_response(&self) -> oneshot::Receiver<()> {
-        let (seen_commit, received) = oneshot::channel();
-        *self.intercept.lock() = Some(seen_commit);
+    /// Withholds the completion of the next request whose bytes contain
+    /// `marker`, shorter than 256 bytes, and every later response on its
+    /// connection, while keeping the connection open.
+    pub(super) fn withhold_response_to(&self, marker: &'static [u8]) -> oneshot::Receiver<()> {
+        let (seen_request, received) = oneshot::channel();
+        *self.request_intercept.lock() = Some((marker, seen_request));
         received
     }
 
-    pub(super) fn writer_url(&self, mut upstream: url::Url) -> Result<SecretString> {
+    /// Stops relaying any response once a connection reports ready for a
+    /// query, so a connection opens and then gets no answer.
+    pub(super) fn stop_answering_after_startup(&self) {
+        self.silent.store(true, Ordering::Release);
+    }
+
+    pub(super) fn proxied_url(&self, mut upstream: url::Url) -> Result<SecretString> {
         upstream
             .set_ip_host(self.address.ip())
             .map_err(|()| eyre!("could not set proxy host"))?;
@@ -79,10 +99,102 @@ impl Drop for CommitProxy {
     }
 }
 
+/// The request bytes kept between reads, so a marker shorter than this that
+/// TCP splits across reads still matches.
+const CARRIED_REQUEST_BYTES: usize = 256;
+
+/// Forwards requests, and arms `armed` with the intercepted request's signal
+/// before forwarding the bytes that complete its marker.
+async fn relay_requests(
+    mut client: tcp::OwnedReadHalf,
+    mut upstream: tcp::OwnedWriteHalf,
+    intercept: &RequestIntercept,
+    armed: &Mutex<Option<oneshot::Sender<()>>>,
+) -> io::Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
+    let mut recent = Vec::with_capacity(CARRIED_REQUEST_BYTES);
+    loop {
+        let read = client.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        let carried = recent.len();
+        recent.extend_from_slice(&buffer[..read]);
+        // A match must end in this read, so a marker that an earlier
+        // request already carried does not arm a later one.
+        let matched = intercept.lock().take_if(|(marker, _)| {
+            let from = carried.saturating_sub(marker.len().saturating_sub(1));
+            recent[from..]
+                .windows(marker.len())
+                .any(|window| window == *marker)
+        });
+        if let Some((_, seen_request)) = matched {
+            *armed.lock() = Some(seen_request);
+        }
+        upstream.write_all(&buffer[..read]).await?;
+        recent.drain(..recent.len().saturating_sub(CARRIED_REQUEST_BYTES));
+    }
+}
+
+async fn connected_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let connecting = TcpStream::connect(listener.local_addr()?);
+    let (connected, accepted) = tokio::join!(connecting, listener.accept());
+    Ok((connected?, accepted?.0))
+}
+
+async fn forwarded(upstream: &mut TcpStream, expected: &[u8]) -> io::Result<()> {
+    let mut received = vec![0; expected.len()];
+    upstream.read_exact(&mut received).await?;
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+/// A marker that TCP delivers in two reads arms the intercept, and a marker
+/// an earlier request already carried does not arm a later intercept.
+#[tokio::test]
+async fn a_marker_split_across_reads_arms_the_intercept() -> Result<()> {
+    let (mut client, proxy_client) = connected_pair().await?;
+    let (proxy_upstream, mut upstream) = connected_pair().await?;
+    let intercept = Mutex::new(None);
+    let armed = Mutex::new(None);
+    let (seen_request, _received) = oneshot::channel();
+    *intercept.lock() = Some((b"FOR SHARE".as_slice(), seen_request));
+    let relay = relay_requests(
+        proxy_client.into_split().0,
+        proxy_upstream.into_split().1,
+        &intercept,
+        &armed,
+    );
+    let requests = async {
+        client.write_all(b"SELECT 1 FOR SH").await?;
+        forwarded(&mut upstream, b"SELECT 1 FOR SH").await?;
+        assert!(armed.lock().is_none());
+        client.write_all(b"ARE").await?;
+        forwarded(&mut upstream, b"ARE").await?;
+        assert!(armed.lock().take().is_some(), "the split marker arms");
+
+        let (seen_request, _received) = oneshot::channel();
+        *intercept.lock() = Some((b"FOR SHARE".as_slice(), seen_request));
+        client.write_all(b"SELECT 2").await?;
+        forwarded(&mut upstream, b"SELECT 2").await?;
+        assert!(
+            armed.lock().is_none(),
+            "an earlier request's marker does not arm"
+        );
+        io::Result::Ok(())
+    };
+    tokio::select! {
+        relayed = relay => Err(eyre!("the relay stopped: {relayed:?}")),
+        checked = requests => Ok(checked?),
+    }
+}
+
 async fn relay_responses(
     mut upstream: tcp::OwnedReadHalf,
     mut client: tcp::OwnedWriteHalf,
-    intercept: &Mutex<Option<oneshot::Sender<()>>>,
+    armed: &Mutex<Option<oneshot::Sender<()>>>,
+    silent: &AtomicBool,
 ) -> io::Result<()> {
     loop {
         let tag = upstream.read_u8().await?;
@@ -90,16 +202,19 @@ async fn relay_responses(
         let payload_length = length.checked_sub(4).ok_or(io::ErrorKind::InvalidData)?;
         let mut payload = vec![0; usize::try_from(payload_length).map_err(io::Error::other)?];
         upstream.read_exact(&mut payload).await?;
-        if tag == b'C' && payload == b"COMMIT\0" {
-            let seen_commit = intercept.lock().take();
-            if let Some(seen_commit) = seen_commit {
-                let _ = seen_commit.send(());
+        if tag == b'C' {
+            let withheld = armed.lock().take();
+            if let Some(withheld) = withheld {
+                let _ = withheld.send(());
                 return std::future::pending().await;
             }
         }
         client.write_u8(tag).await?;
         client.write_u32(length).await?;
         client.write_all(&payload).await?;
+        if tag == b'Z' && silent.load(Ordering::Acquire) {
+            return std::future::pending().await;
+        }
     }
 }
 
@@ -107,10 +222,9 @@ async fn relay_responses(
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn withheld_standard_fee_commit_response_requires_fencing_before_activation() -> Result<()> {
     let env = PostgresTestEnv::setup("fee_commit").await?;
-    let upstream = url::Url::parse(env.write_url.expose_secret())?;
-    let proxy = CommitProxy::start(&upstream).await?;
+    let proxy = zinder_testkit::postgres::CommitProxy::start(&env.write_url).await?;
     let mut config = env.writer_config("fee-test", 2, Duration::from_secs(60));
-    config.pool.database_url = proxy.writer_url(upstream)?;
+    config.pool.database_url = proxy.writer_url();
     config.pool.ssl_mode = PostgresSslMode::Disable;
     let writer = build_fee_test_writer_with_config(config).await?;
     let fence = Arc::new(PostgresFeeCommitFence::default());

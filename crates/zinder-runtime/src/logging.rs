@@ -29,7 +29,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt as _,
 };
 
-use crate::{ConfigLoader, MergedConfig, ObservabilityConfig, RuntimeService};
+use crate::{ConfigLoader, MergedConfig, ObservabilityConfig};
 
 const LOG_FILTER_ENV_VAR: &str = "RUST_LOG";
 const DEFAULT_LOG_FILTER: &str = "info";
@@ -108,7 +108,7 @@ pub fn install_tracing_subscriber() -> Result<(), TracingSubscriberError> {
 /// diagnostics for source loading versus `[observability]` validation and
 /// never echoing secret URLs or tokens.
 pub fn install_runtime_tracing_from_sources(
-    service: RuntimeService,
+    service_name: &'static str,
     config_path: Option<&Path>,
 ) -> Result<(RuntimeTracing, MergedConfig), TracingSubscriberError> {
     let env_filter = log_filter()?;
@@ -121,7 +121,7 @@ pub fn install_runtime_tracing_from_sources(
         .deserialize()
         .map_err(|_| TracingSubscriberError::ObservabilityConfig)?;
     set_wallet_rpc_log_sampling_rate(config.observability.wallet_rpc_log_sampling_rate());
-    let provider = trace_provider(service.binary_name(), &config.observability)?;
+    let provider = trace_provider(service_name, &config.observability)?;
     if let Some(provider) = provider.as_ref() {
         tracing_subscriber::registry()
             .with(
@@ -540,13 +540,13 @@ mod export_tests {
     use tonic::{Request, Response, Status, transport::Server};
     use zinder_core::Network;
     use zinder_proto::v1::{
+        chain::{
+            ServerInfoRequest, ServerInfoResponse, chain_index_client::ChainIndexClient,
+            chain_index_server,
+        },
         ingest::{
             WriterStatusRequest, ingest_control_client::IngestControlClient,
             ingest_control_server::IngestControlServer,
-        },
-        wallet::{
-            ServerInfoRequest, ServerInfoResponse, wallet_query_client::WalletQueryClient,
-            wallet_query_server,
         },
     };
     use zinder_testkit::IngestControlFixtureService;
@@ -611,7 +611,7 @@ mod export_tests {
     fn wallet_server_info_route(
         control: IngestControlClient<crate::AuthenticatedChannel>,
     ) -> tonic::service::Routes {
-        let path = format!("/{}/ServerInfo", wallet_query_server::SERVICE_NAME);
+        let path = format!("/{}/ServerInfo", chain_index_server::SERVICE_NAME);
         Router::new()
             .route(
                 &path,
@@ -680,7 +680,7 @@ mod export_tests {
             wallet_span,
             &[
                 ("rpc.system", "grpc"),
-                ("rpc.service", "wallet_query"),
+                ("rpc.service", "native_index"),
                 ("rpc.method", "ServerInfo"),
             ],
         );
@@ -712,7 +712,7 @@ mod export_tests {
             ),
         )?;
         let (tracing, _merged) =
-            install_runtime_tracing_from_sources(RuntimeService::Query, Some(config_file.path()))?;
+            install_runtime_tracing_from_sources("zinder-query", Some(config_file.path()))?;
         let control_listener = TcpListener::bind("127.0.0.1:0").await?;
         let control_addr = control_listener.local_addr()?;
         let control = tokio::spawn(
@@ -731,14 +731,14 @@ mod export_tests {
         let wallet_addr = wallet_listener.local_addr()?;
         let wallet = tokio::spawn(
             Server::builder()
-                .layer(crate::WalletRpcMetricsLayer::WalletQuery)
+                .layer(crate::WalletRpcMetricsLayer::NativeIndex)
                 .add_routes(wallet_server_info_route(IngestControlClient::new(channel)))
                 .serve_with_incoming_shutdown(
                     TcpListenerStream::new(wallet_listener),
                     shutdown.clone().cancelled_owned(),
                 ),
         );
-        let mut client = WalletQueryClient::connect(format!("http://{wallet_addr}")).await?;
+        let mut client = ChainIndexClient::connect(format!("http://{wallet_addr}")).await?;
         let mut request = Request::new(ServerInfoRequest {});
         request
             .metadata_mut()

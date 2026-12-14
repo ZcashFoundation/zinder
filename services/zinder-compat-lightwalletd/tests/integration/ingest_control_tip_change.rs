@@ -523,6 +523,7 @@ impl CanonicalWriterTask {
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let store = run_canonical_writer_with_control(
@@ -610,9 +611,7 @@ fn tip_at(blocks: &BTreeMap<BlockHeight, SourceBlock>, height: u32) -> eyre::Res
 }
 
 fn build_parseable_chain(block_count: u32) -> eyre::Result<BTreeMap<BlockHeight, SourceBlock>> {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
-    ))?;
+    let fixture: Value = serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
     let raw_block_hex = fixture
         .get("raw_block_hex")
         .and_then(Value::as_str)

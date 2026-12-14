@@ -4,13 +4,16 @@ pub mod cli;
 pub mod config;
 mod darkside;
 pub mod healthcheck;
+mod http_origin;
 pub mod ops;
+mod pir;
+pub mod roles;
 pub mod supervisor;
 
 use std::{ffi::OsString, process::ExitCode};
 
 use clap::Parser;
-use cli::{Cli, Command, ConfigAction, ServiceRole};
+use cli::{Cli, Command, ConfigAction};
 use config::{ConfigScope, SupervisionPlan, render_combined_redacted_toml};
 use zinder_runtime::{TracingSubscriberError, install_tracing_subscriber};
 
@@ -23,6 +26,7 @@ pub async fn main_from_env() -> ExitCode {
 async fn dispatch_cli(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Healthcheck(args) => healthcheck::run_healthcheck(&args),
+        Command::Pir(cli::PirCommand::Check(args)) => pir::check(&args).await,
         Command::Config(args) => run_config_command(args),
         Command::Run(args) => run_single_role(args).await,
         Command::Serve(args) => run_serve(args).await,
@@ -84,47 +88,15 @@ async fn run_supervised_scope(scope: &ConfigScope, print_config: bool) -> ExitCo
 }
 
 async fn run_single_role(args: cli::RunArgs) -> ExitCode {
+    let role = args.role.definition();
     #[cfg(target_os = "linux")]
     if let Err(error) = supervisor::bind_to_supervisor() {
-        return emit_cli_error(args.role.label(), &error.to_string());
+        return emit_cli_error(role.name, &error.to_string());
     }
-    let forwarded: Vec<OsString> = std::iter::once(OsString::from(args.role.binary_name()))
+    let forwarded: Vec<OsString> = std::iter::once(OsString::from(role.service.name))
         .chain(args.args)
         .collect();
-    match args.role {
-        ServiceRole::Ingest => {
-            zinder_ingest::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
-        }
-        ServiceRole::Projector => {
-            zinder_projector::runtime::run_process_from_args(args.role.binary_name(), forwarded)
-                .await
-        }
-        ServiceRole::Materializer => {
-            zinder_materializer::runtime::run_process_from_args(args.role.binary_name(), forwarded)
-                .await
-        }
-        ServiceRole::Query => {
-            zinder_query::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
-        }
-        ServiceRole::CompatLightwalletd => {
-            zinder_compat_lightwalletd::runtime::run_process_from_args(
-                args.role.binary_name(),
-                forwarded,
-            )
-            .await
-        }
-        ServiceRole::Explorer => {
-            zinder_explorer::runtime::run_process_from_args(args.role.binary_name(), forwarded)
-                .await
-        }
-        ServiceRole::CompatCipherscan => {
-            zinder_compat_cipherscan::runtime::run_process_from_args(
-                args.role.binary_name(),
-                forwarded,
-            )
-            .await
-        }
-    }
+    (role.entry_point)(forwarded).await
 }
 
 async fn run_snapshot_command(args: cli::SnapshotArgs) -> ExitCode {

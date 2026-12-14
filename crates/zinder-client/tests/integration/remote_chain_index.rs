@@ -4,8 +4,13 @@
 )]
 
 mod compact_block_ranges;
+mod confirm_current;
+mod coverage_advertisement;
+mod data_coverage;
+mod preflight;
 mod range_admission;
 mod range_rewind;
+mod resume_point;
 mod snapshot_settlement_ceiling;
 
 use std::{
@@ -36,10 +41,10 @@ use zinder_client::{
     TransparentUnspentOutput,
 };
 use zinder_core::TransparentSpendFact;
-use zinder_proto::v1::wallet;
+use zinder_proto::v1::{chain, wallet};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 use zinder_testkit::{
@@ -69,7 +74,7 @@ async fn remote_chain_index_round_trips_chain_index_calls_over_grpc() -> eyre::R
         WalletServingPairSlot::new(serving_pair),
         admitted_ingest_control,
     );
-    let grpc_adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let grpc_adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let endpoint = spawn_wallet_query(grpc_adapter).await?;
     let chain_index = RemoteChainIndex::connect(RemoteOpenOptions {
         endpoint,
@@ -140,7 +145,7 @@ async fn parked_writer_halt_reaches_unary_reads_and_open_chain_event_streams() -
         admitted_ingest_control,
     );
     let readiness = zinder_runtime::Readiness::new(zinder_runtime::ReadinessState::ready(Some(2)));
-    let grpc_adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default())
+    let grpc_adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default())
         .with_traffic_readiness(readiness.clone());
     let endpoint = spawn_gated_wallet_query(grpc_adapter, readiness.clone()).await?;
     let chain_index = RemoteChainIndex::connect(RemoteOpenOptions {
@@ -214,7 +219,7 @@ async fn remote_chain_index_returns_typed_network_upgrade_activations() -> eyre:
         serving_pair_slot,
         admitted_ingest_control,
     );
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         wallet_query,
         WalletEndpointMetadata::default(),
     ))
@@ -290,7 +295,7 @@ async fn serving_pair_address_indexes_are_epoch_bound_ascending_and_cursor_resum
         WalletServingPairSlot::new(serving_pair),
         admitted_ingest_control,
     );
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         wallet_query,
         WalletEndpointMetadata::default(),
     ))
@@ -460,7 +465,7 @@ async fn outpoint_spend_status_splits_large_batches_at_one_snapshot_epoch() -> e
         WalletServingPairSlot::new(serving_pair),
         admitted_ingest_control,
     );
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         wallet_query,
         WalletEndpointMetadata::default(),
     ))
@@ -543,7 +548,7 @@ fn reorg_event(
     event_sequence: u64,
     previous: u64,
     current: u64,
-) -> eyre::Result<wallet::ChainEventEnvelope> {
+) -> eyre::Result<chain::ChainEventEnvelope> {
     reorg_event_at(event_sequence, previous, current, 4)
 }
 
@@ -552,7 +557,7 @@ fn reorg_event_at(
     previous: u64,
     current: u64,
     fork_start: u32,
-) -> eyre::Result<wallet::ChainEventEnvelope> {
+) -> eyre::Result<chain::ChainEventEnvelope> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
     let mut reverted = chain
         .chain_epoch(zinder_client::ChainEpochId::new(previous))
@@ -570,14 +575,14 @@ fn reorg_event_at(
         event_sequence,
         event_sequence.to_be_bytes().to_vec(),
     );
-    message.event = Some(wallet::chain_event_envelope::Event::ChainReorged(
-        wallet::ChainReorged {
-            reverted: Some(wallet::ChainRangeReverted {
+    message.event = Some(chain::chain_event_envelope::Event::ChainReorged(
+        chain::ChainReorged {
+            reverted: Some(chain::ChainRangeReverted {
                 chain_epoch: Some(zinder_proto::wire::chain_epoch_message(reverted)),
                 start_height: fork_start,
                 end_height: 5,
             }),
-            committed: Some(wallet::ChainEpochCommitted {
+            committed: Some(chain::ChainEpochCommitted {
                 chain_epoch: Some(zinder_proto::wire::chain_epoch_message(committed)),
                 start_height: fork_start,
                 end_height: 5,
@@ -590,10 +595,10 @@ fn reorg_event_at(
 async fn chain_events_at_revision(
     revision: WalletRevision,
     start: EventStreamStart<zinder_client::ChainEventCursor>,
-    events: Vec<wallet::ChainEventEnvelope>,
+    events: Vec<chain::ChainEventEnvelope>,
 ) -> eyre::Result<zinder_client::ChainEventStream> {
-    let endpoint = spawn_malformed_event_service::<wallet::ChainEventsRequest, _>(
-        "/zinder.v1.wallet.WalletQuery/ChainEvents",
+    let endpoint = spawn_malformed_event_service::<chain::ChainEventsRequest, _>(
+        "/zinder.v1.chain.ChainIndex/ChainEvents",
         events,
         revision,
     )
@@ -903,15 +908,15 @@ async fn open_mempool_event_stream(
 fn mempool_invalidated_message(
     event_sequence: u64,
     cursor: Vec<u8>,
-) -> wallet::MempoolEventEnvelope {
-    wallet::MempoolEventEnvelope {
+) -> chain::MempoolEventEnvelope {
+    chain::MempoolEventEnvelope {
         cursor,
         event_sequence,
         source_observed_unix_millis: 1_774_670_400_000,
-        event: Some(wallet::mempool_event_envelope::Event::Invalidated(
-            wallet::MempoolInvalidatedEvent {
+        event: Some(chain::mempool_event_envelope::Event::Invalidated(
+            chain::MempoolInvalidatedEvent {
                 transaction_id: "11".repeat(32),
-                reason: wallet::MempoolEvictionReason::Expired as i32,
+                reason: chain::MempoolEvictionReason::Expired as i32,
             },
         )),
     }
@@ -921,19 +926,21 @@ fn chain_event_message(
     chain_epoch: zinder_client::ChainEpoch,
     event_sequence: u64,
     cursor: Vec<u8>,
-) -> wallet::ChainEventEnvelope {
-    wallet::ChainEventEnvelope {
+) -> chain::ChainEventEnvelope {
+    chain::ChainEventEnvelope {
         cursor,
         event_sequence,
-        chain_view: Some(wallet::ChainView {
+        chain_view: Some(chain::ChainView {
+            coverage: None,
             chain_epoch: Some(zinder_proto::wire::chain_epoch_message(chain_epoch)),
-            indexed_tip: None,
+            materialized_tip: None,
             upstream_tip: None,
             materialized_views: None,
+            freshness: None,
         }),
-        event: Some(wallet::chain_event_envelope::Event::ChainCommitted(
-            wallet::ChainCommitted {
-                committed: Some(wallet::ChainEpochCommitted {
+        event: Some(chain::chain_event_envelope::Event::ChainCommitted(
+            chain::ChainCommitted {
+                committed: Some(chain::ChainEpochCommitted {
                     chain_epoch: Some(zinder_proto::wire::chain_epoch_message(chain_epoch)),
                     start_height: 1,
                     end_height: 2,
@@ -943,7 +950,7 @@ fn chain_event_message(
     }
 }
 
-/// Replays one stream and optionally advertises a wallet contract revision.
+/// Replays one stream and optionally advertises a native contract revision.
 struct ScriptedWalletStream<Request, Event> {
     method_path: &'static str,
     chunks: Arc<Vec<Result<Event, Status>>>,
@@ -965,7 +972,41 @@ impl<Request, Event> Clone for ScriptedWalletStream<Request, Event> {
 }
 
 impl<Request, Event> NamedService for ScriptedWalletStream<Request, Event> {
-    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+    const NAME: &'static str = "zinder.v1.chain.ChainIndex";
+}
+
+/// The scripted stream routed under `WalletIndex`, so a scripted wallet method
+/// answers beside the `ChainIndex` `ServerInfo` the client reads first.
+struct ScriptedWalletIndex<Request, Event>(ScriptedWalletStream<Request, Event>);
+
+impl<Request, Event> Clone for ScriptedWalletIndex<Request, Event> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<Request, Event> NamedService for ScriptedWalletIndex<Request, Event> {
+    const NAME: &'static str = "zinder.v1.wallet.WalletIndex";
+}
+
+impl<B, Req, Event> Service<http::Request<B>> for ScriptedWalletIndex<Req, Event>
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+    Req: tonic_prost::prost::Message + Default + Send + 'static,
+    Event: tonic_prost::prost::Message + Clone + Send + Sync + 'static,
+{
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Service::<http::Request<B>>::poll_ready(&mut self.0, cx)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        self.0.call(request)
+    }
 }
 
 struct ReplayWalletChunks<Event>(Arc<Vec<Result<Event, Status>>>);
@@ -996,11 +1037,11 @@ enum WalletRevision {
     Stalled,
 }
 
-impl UnaryService<wallet::ServerInfoRequest> for WalletRevision {
-    type Response = wallet::ServerInfoResponse;
+impl UnaryService<chain::ServerInfoRequest> for WalletRevision {
+    type Response = chain::ServerInfoResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::ServerInfoRequest>) -> Self::Future {
         let reply = *self;
         Box::pin(async move {
             let (revision, capabilities) = match reply {
@@ -1009,8 +1050,8 @@ impl UnaryService<wallet::ServerInfoRequest> for WalletRevision {
                 Self::Unavailable => return Err(Status::unimplemented("no ServerInfo")),
                 Self::Stalled => return std::future::pending().await,
             };
-            Ok(Response::new(wallet::ServerInfoResponse {
-                info: Some(wallet::WalletServerInfo {
+            Ok(Response::new(chain::ServerInfoResponse {
+                info: Some(chain::IndexServerInfo {
                     common: Some(zinder_proto::v1::ops::ServerInfo {
                         network: zinder_core::wire::encode_zinder_native_chain_name(
                             Network::ZcashRegtest,
@@ -1046,7 +1087,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        if request.uri().path() == "/zinder.v1.wallet.WalletQuery/ServerInfo" {
+        if request.uri().path() == "/zinder.v1.chain.ChainIndex/ServerInfo" {
             let revision = self.revision;
             return Box::pin(async move {
                 Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
@@ -1114,12 +1155,12 @@ where
 }
 
 async fn spawn_counting_chain_event_service(
-    events: Vec<wallet::ChainEventEnvelope>,
+    events: Vec<chain::ChainEventEnvelope>,
     revision: WalletRevision,
     stream_calls: Arc<std::sync::atomic::AtomicU64>,
 ) -> eyre::Result<String> {
-    spawn_scripted_wallet_stream_with_counter::<wallet::ChainEventsRequest, _>(
-        "/zinder.v1.wallet.WalletQuery/ChainEvents",
+    spawn_scripted_wallet_stream_with_counter::<chain::ChainEventsRequest, _>(
+        "/zinder.v1.chain.ChainIndex/ChainEvents",
         events.into_iter().map(Ok).collect(),
         revision,
         Some(stream_calls),
@@ -1149,6 +1190,7 @@ where
     };
     tokio::spawn(async move {
         let _server_result = Server::builder()
+            .add_service(ScriptedWalletIndex(service.clone()))
             .add_service(service)
             .serve_with_incoming(incoming)
             .await;
@@ -1161,8 +1203,8 @@ pub(super) fn spawn_transport_wallet_query(
     tls: Option<tonic::transport::ServerTlsConfig>,
     interceptor: impl tonic::service::Interceptor + Clone + Send + Sync + 'static,
 ) -> eyre::Result<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>> {
-    let service = ScriptedWalletStream::<wallet::ChainEventsRequest, wallet::ChainEventEnvelope> {
-        method_path: "/zinder.v1.wallet.WalletQuery/ChainEvents",
+    let service = ScriptedWalletStream::<chain::ChainEventsRequest, chain::ChainEventEnvelope> {
+        method_path: "/zinder.v1.chain.ChainIndex/ChainEvents",
         revision: WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         chunks: Arc::new(Vec::new()),
         stream_calls: None,
@@ -1181,10 +1223,10 @@ pub(super) fn spawn_transport_wallet_query(
 }
 
 async fn spawn_malformed_chain_event_service(
-    events: Vec<wallet::ChainEventEnvelope>,
+    events: Vec<chain::ChainEventEnvelope>,
 ) -> eyre::Result<String> {
-    spawn_malformed_event_service::<wallet::ChainEventsRequest, _>(
-        "/zinder.v1.wallet.WalletQuery/ChainEvents",
+    spawn_malformed_event_service::<chain::ChainEventsRequest, _>(
+        "/zinder.v1.chain.ChainIndex/ChainEvents",
         events,
         WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
     )
@@ -1192,34 +1234,46 @@ async fn spawn_malformed_chain_event_service(
 }
 
 async fn spawn_malformed_mempool_event_service(
-    events: Vec<wallet::MempoolEventEnvelope>,
+    events: Vec<chain::MempoolEventEnvelope>,
 ) -> eyre::Result<String> {
-    spawn_malformed_event_service::<wallet::MempoolEventsRequest, _>(
-        "/zinder.v1.wallet.WalletQuery/MempoolEvents",
+    spawn_malformed_event_service::<chain::MempoolEventsRequest, _>(
+        "/zinder.v1.chain.ChainIndex/MempoolEvents",
         events,
         WalletRevision::Unavailable,
     )
     .await
 }
 
+/// Both native services a [`NativeIndexGrpcAdapter`] serves.
+pub(super) trait NativeIndex:
+    chain::chain_index_server::ChainIndex + wallet::wallet_index_server::WalletIndex
+{
+}
+
+impl<Adapter> NativeIndex for Adapter where
+    Adapter: chain::chain_index_server::ChainIndex + wallet::wallet_index_server::WalletIndex
+{
+}
+
 async fn spawn_gated_wallet_query<QueryApi>(
-    grpc_adapter: WalletQueryGrpcAdapter<QueryApi>,
+    grpc_adapter: NativeIndexGrpcAdapter<QueryApi>,
     readiness: zinder_runtime::Readiness,
 ) -> eyre::Result<String>
 where
     QueryApi: WalletQueryApi,
-    WalletQueryGrpcAdapter<QueryApi>: zinder_proto::v1::wallet::wallet_query_server::WalletQuery,
+    NativeIndexGrpcAdapter<QueryApi>: NativeIndex,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
-    let gated = tonic::service::interceptor::InterceptedService::new(
-        grpc_adapter.into_server(),
-        zinder_runtime::TrafficReadinessInterceptor::new(readiness),
-    );
+    let servers = grpc_adapter.into_servers();
+    let gate = zinder_runtime::TrafficReadinessInterceptor::new(readiness);
+    let chain = tonic::service::interceptor::InterceptedService::new(servers.chain, gate.clone());
+    let wallet = tonic::service::interceptor::InterceptedService::new(servers.wallet, gate);
     tokio::spawn(async move {
         let _server_result = Server::builder()
-            .add_service(gated)
+            .add_service(chain)
+            .add_service(wallet)
             .serve_with_incoming(incoming)
             .await;
     });
@@ -1229,18 +1283,18 @@ where
 
 /// Serves the native adapter on an ephemeral loopback port.
 pub(super) async fn spawn_wallet_query<QueryApi>(
-    grpc_adapter: WalletQueryGrpcAdapter<QueryApi>,
+    grpc_adapter: NativeIndexGrpcAdapter<QueryApi>,
 ) -> eyre::Result<String>
 where
     QueryApi: WalletQueryApi,
-    WalletQueryGrpcAdapter<QueryApi>: zinder_proto::v1::wallet::wallet_query_server::WalletQuery,
+    NativeIndexGrpcAdapter<QueryApi>: NativeIndex,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
     tokio::spawn(async move {
         let _server_result = Server::builder()
-            .add_service(grpc_adapter.into_server())
+            .add_routes(grpc_adapter.into_routes())
             .serve_with_incoming(incoming)
             .await;
     });
@@ -1251,8 +1305,8 @@ where
 #[tokio::test]
 async fn stalled_capability_probe_bounds_standard_fee_call() -> eyre::Result<()> {
     let endpoint =
-        spawn_malformed_event_service::<wallet::ChainEventsRequest, wallet::ChainEventEnvelope>(
-            "/zinder.v1.wallet.WalletQuery/ChainEvents",
+        spawn_malformed_event_service::<chain::ChainEventsRequest, chain::ChainEventEnvelope>(
+            "/zinder.v1.chain.ChainIndex/ChainEvents",
             Vec::new(),
             WalletRevision::Stalled,
         )
@@ -1273,8 +1327,8 @@ async fn stalled_capability_probe_bounds_standard_fee_call() -> eyre::Result<()>
 #[tokio::test]
 async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()> {
     let endpoint =
-        spawn_malformed_event_service::<wallet::ChainEventsRequest, wallet::ChainEventEnvelope>(
-            "/zinder.v1.wallet.WalletQuery/ChainEvents",
+        spawn_malformed_event_service::<chain::ChainEventsRequest, chain::ChainEventEnvelope>(
+            "/zinder.v1.chain.ChainIndex/ChainEvents",
             Vec::new(),
             WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         )
@@ -1353,26 +1407,26 @@ impl CountingServerInfo {
 }
 
 impl NamedService for CountingServerInfo {
-    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+    const NAME: &'static str = "zinder.v1.chain.ChainIndex";
 }
 
-impl UnaryService<wallet::ServerInfoRequest> for CountingServerInfo {
-    type Response = wallet::ServerInfoResponse;
+impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
+    type Response = chain::ServerInfoResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::ServerInfoRequest>) -> Self::Future {
         let call_number = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let mut capabilities =
-            vec![zinder_proto::capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1.to_owned()];
+            vec![zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1.to_owned()];
         if self
             .advertise_standard_fee
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            capabilities.push(zinder_proto::capabilities::WALLET_READ_STANDARD_FEE_V1.to_owned());
+            capabilities.push(zinder_proto::capabilities::CHAIN_READ_STANDARD_FEE_V1.to_owned());
         }
         Box::pin(async move {
-            Ok(Response::new(wallet::ServerInfoResponse {
-                info: Some(wallet::WalletServerInfo {
+            Ok(Response::new(chain::ServerInfoResponse {
+                info: Some(chain::IndexServerInfo {
                     common: Some(zinder_proto::v1::ops::ServerInfo {
                         network: zinder_core::wire::encode_zinder_native_chain_name(
                             Network::ZcashRegtest,
@@ -1382,7 +1436,7 @@ impl UnaryService<wallet::ServerInfoRequest> for CountingServerInfo {
                         capabilities,
                         ..Default::default()
                     }),
-                    node: Some(wallet::NodeCapabilitiesDescriptor {
+                    node: Some(chain::NodeCapabilitiesDescriptor {
                         version: Some(format!("zebra-call-{call_number}")),
                         capabilities: Vec::new(),
                     }),
@@ -1396,17 +1450,14 @@ impl UnaryService<wallet::ServerInfoRequest> for CountingServerInfo {
 #[derive(Clone, Copy)]
 struct StubActivationsRpc;
 
-impl UnaryService<wallet::NetworkUpgradeActivationsRequest> for StubActivationsRpc {
-    type Response = wallet::NetworkUpgradeActivationsResponse;
+impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRpc {
+    type Response = chain::NetworkUpgradeActivationsResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(
-        &mut self,
-        _: tonic::Request<wallet::NetworkUpgradeActivationsRequest>,
-    ) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::NetworkUpgradeActivationsRequest>) -> Self::Future {
         Box::pin(async move {
-            Ok(Response::new(wallet::NetworkUpgradeActivationsResponse {
-                activations: vec![wallet::NetworkUpgradeActivation {
+            Ok(Response::new(chain::NetworkUpgradeActivationsResponse {
+                activations: vec![chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
                     name: "Overwinter".to_owned(),
                     activation_height: 1,
@@ -1421,17 +1472,17 @@ struct StubStandardFeeRpc {
     fail_unavailable: bool,
 }
 
-impl UnaryService<wallet::StandardFeeRequest> for StubStandardFeeRpc {
-    type Response = wallet::StandardFeeResponse;
+impl UnaryService<chain::StandardFeeRequest> for StubStandardFeeRpc {
+    type Response = chain::StandardFeeResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<wallet::StandardFeeRequest>) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::StandardFeeRequest>) -> Self::Future {
         let fail_unavailable = self.fail_unavailable;
         Box::pin(async move {
             if fail_unavailable {
                 return Err(Status::unavailable("simulated backend restart"));
             }
-            Ok(Response::new(wallet::StandardFeeResponse {
+            Ok(Response::new(chain::StandardFeeResponse {
                 fee_zat: 1_000,
                 estimator_version: 0,
             }))
@@ -1455,17 +1506,17 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let handler = self.clone();
         match request.uri().path() {
-            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+            "/zinder.v1.chain.ChainIndex/ServerInfo" => Box::pin(async move {
                 Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                     .unary(handler, request)
                     .await)
             }),
-            "/zinder.v1.wallet.WalletQuery/NetworkUpgradeActivations" => Box::pin(async move {
+            "/zinder.v1.chain.ChainIndex/NetworkUpgradeActivations" => Box::pin(async move {
                 Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                     .unary(StubActivationsRpc, request)
                     .await)
             }),
-            "/zinder.v1.wallet.WalletQuery/StandardFee" => {
+            "/zinder.v1.chain.ChainIndex/StandardFee" => {
                 let fail_unavailable = self
                     .fail_next_standard_fee_unavailable
                     .swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -1624,11 +1675,11 @@ struct MutableRevisionWalletService {
     server_info_unavailable: Arc<std::sync::atomic::AtomicBool>,
     advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
     stream_calls: Arc<std::sync::atomic::AtomicU64>,
-    stream_events: Arc<Vec<Result<wallet::ChainEventEnvelope, Status>>>,
+    stream_events: Arc<Vec<Result<chain::ChainEventEnvelope, Status>>>,
 }
 
 impl MutableRevisionWalletService {
-    fn new(stream_events: Vec<wallet::ChainEventEnvelope>) -> Self {
+    fn new(stream_events: Vec<chain::ChainEventEnvelope>) -> Self {
         Self {
             contract_revision: Arc::new(std::sync::atomic::AtomicU32::new(
                 zinder_proto::CONTRACT_REVISION,
@@ -1642,14 +1693,14 @@ impl MutableRevisionWalletService {
 }
 
 impl NamedService for MutableRevisionWalletService {
-    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+    const NAME: &'static str = "zinder.v1.chain.ChainIndex";
 }
 
-impl UnaryService<wallet::ServerInfoRequest> for MutableRevisionWalletService {
-    type Response = wallet::ServerInfoResponse;
+impl UnaryService<chain::ServerInfoRequest> for MutableRevisionWalletService {
+    type Response = chain::ServerInfoResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::ServerInfoRequest>) -> Self::Future {
         if self
             .server_info_unavailable
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1663,13 +1714,13 @@ impl UnaryService<wallet::ServerInfoRequest> for MutableRevisionWalletService {
             .advertise_standard_fee
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            vec![zinder_proto::capabilities::WALLET_READ_STANDARD_FEE_V1.to_owned()]
+            vec![zinder_proto::capabilities::CHAIN_READ_STANDARD_FEE_V1.to_owned()]
         } else {
             Vec::new()
         };
         Box::pin(async move {
-            Ok(Response::new(wallet::ServerInfoResponse {
-                info: Some(wallet::WalletServerInfo {
+            Ok(Response::new(chain::ServerInfoResponse {
+                info: Some(chain::IndexServerInfo {
                     common: Some(zinder_proto::v1::ops::ServerInfo {
                         network: zinder_core::wire::encode_zinder_native_chain_name(
                             Network::ZcashRegtest,
@@ -1702,19 +1753,19 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let handler = self.clone();
         match request.uri().path() {
-            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+            "/zinder.v1.chain.ChainIndex/ServerInfo" => Box::pin(async move {
                 Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                     .unary(handler, request)
                     .await)
             }),
-            "/zinder.v1.wallet.WalletQuery/ChainEvents" => {
+            "/zinder.v1.chain.ChainIndex/ChainEvents" => {
                 self.stream_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let chunks = Arc::clone(&self.stream_events);
                 Box::pin(async move {
                     let codec = tonic_prost::ProstCodec::<
-                        wallet::ChainEventEnvelope,
-                        wallet::ChainEventsRequest,
+                        chain::ChainEventEnvelope,
+                        chain::ChainEventsRequest,
                     >::default();
                     let mut grpc = tonic::server::Grpc::new(codec);
                     Ok(grpc
@@ -1885,14 +1936,14 @@ impl ReplacementHoldPeer {
 }
 
 impl NamedService for ReplacementHoldPeer {
-    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+    const NAME: &'static str = "zinder.v1.chain.ChainIndex";
 }
 
-impl UnaryService<wallet::ServerInfoRequest> for ReplacementHoldPeer {
-    type Response = wallet::ServerInfoResponse;
+impl UnaryService<chain::ServerInfoRequest> for ReplacementHoldPeer {
+    type Response = chain::ServerInfoResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::ServerInfoRequest>) -> Self::Future {
         self.server_info_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let should_hold = self
@@ -1906,8 +1957,8 @@ impl UnaryService<wallet::ServerInfoRequest> for ReplacementHoldPeer {
                 let _ = arrived.send(true);
                 let _ = release.wait_for(|released| *released).await;
             }
-            Ok(Response::new(wallet::ServerInfoResponse {
-                info: Some(wallet::WalletServerInfo {
+            Ok(Response::new(chain::ServerInfoResponse {
+                info: Some(chain::IndexServerInfo {
                     common: Some(zinder_proto::v1::ops::ServerInfo {
                         network: zinder_core::wire::encode_zinder_native_chain_name(
                             Network::ZcashRegtest,
@@ -1924,11 +1975,11 @@ impl UnaryService<wallet::ServerInfoRequest> for ReplacementHoldPeer {
     }
 }
 
-impl UnaryService<wallet::VisibleTipBlockRequest> for ReplacementHoldPeer {
-    type Response = wallet::BlockIdResponse;
+impl UnaryService<chain::VisibleTipBlockRequest> for ReplacementHoldPeer {
+    type Response = chain::BlockIdResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
+    fn call(&mut self, _: tonic::Request<chain::VisibleTipBlockRequest>) -> Self::Future {
         let fail_poisoned = self.fail_visible_tip_poisoned;
         Box::pin(async move {
             if fail_poisoned {
@@ -1955,33 +2006,33 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let handler = self.clone();
         match request.uri().path() {
-            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+            "/zinder.v1.chain.ChainIndex/ServerInfo" => Box::pin(async move {
                 let codec = tonic_prost::ProstCodec::<
-                    wallet::ServerInfoResponse,
-                    wallet::ServerInfoRequest,
+                    chain::ServerInfoResponse,
+                    chain::ServerInfoRequest,
                 >::default();
                 Ok(tonic::server::Grpc::new(codec)
                     .unary(handler, request)
                     .await)
             }),
-            "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => Box::pin(async move {
+            "/zinder.v1.chain.ChainIndex/VisibleTipBlock" => Box::pin(async move {
                 let codec = tonic_prost::ProstCodec::<
-                    wallet::BlockIdResponse,
-                    wallet::VisibleTipBlockRequest,
+                    chain::BlockIdResponse,
+                    chain::VisibleTipBlockRequest,
                 >::default();
                 Ok(tonic::server::Grpc::new(codec)
                     .unary(handler, request)
                     .await)
             }),
-            "/zinder.v1.wallet.WalletQuery/ChainEvents" => {
+            "/zinder.v1.chain.ChainIndex/ChainEvents" => {
                 self.chain_events_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let chunks: Arc<Vec<Result<wallet::ChainEventEnvelope, Status>>> =
+                let chunks: Arc<Vec<Result<chain::ChainEventEnvelope, Status>>> =
                     Arc::new(Vec::new());
                 Box::pin(async move {
                     let codec = tonic_prost::ProstCodec::<
-                        wallet::ChainEventEnvelope,
-                        wallet::ChainEventsRequest,
+                        chain::ChainEventEnvelope,
+                        chain::ChainEventsRequest,
                     >::default();
                     let mut grpc = tonic::server::Grpc::new(codec);
                     Ok(grpc
@@ -2199,7 +2250,7 @@ fn scripted_unspent_output(
                 value_zat: 1000,
                 block_height: height,
                 block_hash: zinder_core::wire::encode_rpc_block_hash_hex(epoch.visible_tip_hash),
-                outpoint: Some(wallet::OutPoint {
+                outpoint: Some(chain::OutPoint {
                     transaction_id: zinder_core::wire::encode_rpc_transaction_id_hex(
                         TransactionId::from_bytes([0x33; 32]),
                     ),
@@ -2369,7 +2420,7 @@ async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Resu
     };
     let post_quantum_lock = (
         TransparentLockHash::of_post_quantum(0, 1, &[0x5c; 32]),
-        wallet::transparent_unspent_output::Lock::PostQuantum(wallet::PostQuantumLock {
+        wallet::transparent_unspent_output::Lock::PostQuantum(chain::PostQuantumLock {
             format: 0,
             scheme: 1,
             commitment: vec![0x5c; 32],
@@ -2409,6 +2460,88 @@ async fn public_unspent_streams_carry_the_wire_tx_index_in_block() -> eyre::Resu
     Ok(())
 }
 
+/// A server that serves `ChainIndex` without `WalletIndex` advertises no
+/// wallet capability, so every wallet read fails as a precondition the
+/// caller must not retry, before any `WalletIndex` call.
+#[tokio::test]
+async fn wallet_reads_refuse_a_server_without_wallet_index() -> eyre::Result<()> {
+    let endpoint =
+        spawn_scripted_wallet_stream::<chain::ChainEventsRequest, chain::ChainEventEnvelope>(
+            "/zinder.v1.chain.ChainIndex/ChainEvents",
+            Vec::new(),
+            WalletRevision::WithCapabilities(
+                zinder_proto::CONTRACT_REVISION,
+                &[
+                    zinder_proto::capabilities::CHAIN_EVENTS_CHAIN_V1,
+                    zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1,
+                ],
+            ),
+        )
+        .await?;
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?;
+    let lock_hash = script_lock(vec![0x51]).0;
+    let start_height = BlockHeight::new(1);
+    let refusals = [
+        index
+            .transparent_address_balances(&[lock_hash], None)
+            .await
+            .err(),
+        index
+            .transparent_addresses_unspent_outputs(&[lock_hash], start_height, None)
+            .await
+            .err(),
+        index
+            .transparent_address_unspent_outputs(
+                zinder_client::TransparentAddressUnspentOutputsQuery {
+                    lock_hash,
+                    start_height,
+                    at_epoch: None,
+                },
+            )
+            .await
+            .err(),
+        index
+            .transparent_address_tx_ids_in_range(TransparentAddressTxIdsQuery {
+                lock_hash,
+                start_height,
+                end_height: BlockHeight::new(3),
+                max_entries: None,
+                from_cursor: None,
+                at_epoch: None,
+            })
+            .await
+            .err(),
+        index
+            .transparent_outpoint_spend_status(
+                &[TransparentOutPoint::new(
+                    TransactionId::from_bytes([7; 32]),
+                    0,
+                )],
+                None,
+            )
+            .await
+            .err(),
+        index
+            .chain_events_with_filter(
+                EventStreamStart::EarliestRetained,
+                zinder_client::ChainEventStreamFamily::Visible,
+                vec!["tmBsTi2xWTjUdEXnuTceL7fecEQKeWaPDJd".to_owned()],
+            )
+            .await
+            .err(),
+    ];
+    for (method, refusal) in refusals.into_iter().enumerate() {
+        assert!(
+            matches!(refusal, Some(IndexerError::FailedPrecondition { .. })),
+            "wallet read {method} returned {refusal:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn open_scripted_unspent_stream(
     batch: bool,
     script: Vec<Result<wallet::TransparentUnspentOutputsChunk, Status>>,
@@ -2418,20 +2551,21 @@ async fn open_scripted_unspent_stream(
     let revision = WalletRevision::WithCapabilities(
         zinder_proto::CONTRACT_REVISION,
         &[
+            zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
             zinder_proto::capabilities::WALLET_ADDRESS_TRANSPARENT_BATCH_UNSPENT_OUTPUTS_V2,
-            zinder_proto::capabilities::WALLET_READ_VISIBLE_TIP_PIN_V1,
+            zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_PIN_V1,
         ],
     );
     let endpoint = if batch {
         spawn_scripted_wallet_stream::<wallet::TransparentAddressesUnspentOutputsRequest, _>(
-            "/zinder.v1.wallet.WalletQuery/TransparentAddressesUnspentOutputs",
+            "/zinder.v1.wallet.WalletIndex/TransparentAddressesUnspentOutputs",
             script,
             revision,
         )
         .await?
     } else {
         spawn_scripted_wallet_stream::<wallet::TransparentAddressUnspentOutputsRequest, _>(
-            "/zinder.v1.wallet.WalletQuery/TransparentAddressUnspentOutputs",
+            "/zinder.v1.wallet.WalletIndex/TransparentAddressUnspentOutputs",
             script,
             revision,
         )

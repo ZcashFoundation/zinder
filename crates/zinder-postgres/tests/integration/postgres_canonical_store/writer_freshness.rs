@@ -1,0 +1,307 @@
+//! The writer's freshness attestation under least-privilege roles.
+//!
+//! The writer publishes with read, insert, and update access to
+//! `writer_freshness`; a reader reads it with select access alone. The
+//! roles here hold the writer's and reader's grants with no other access to
+//! that table.
+
+use std::time::SystemTime;
+
+use zinder_core::{ChainEpoch, ChainFreshness, ChainFreshnessState, UpstreamHeights};
+
+use super::*;
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_writer_attestation_reaches_a_select_only_reader_while_its_lease_holds() -> Result<()> {
+    let env = PostgresTestEnv::setup("writer_freshness").await?;
+    let (builder, _reader, epoch) = open_mempool_store(&env, Duration::from_secs(60)).await?;
+    let released = builder.writer_freshness_publisher();
+    builder.release_lease().await?;
+    let roles = LeastPrivilegeRoles::create(&env).await?;
+    let outcome = check_attestation(&env, &roles, &released, epoch).await;
+    roles.drop_roles().await?;
+    outcome?;
+    env.cleanup().await
+}
+
+/// A reader whose backend `statement_timeout` guards its reads finds no
+/// attestation and no mempool writer, as a reader without that guard does,
+/// and then reads the attestation once the writer publishes one.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn absent_rows_read_as_absent_under_a_backend_statement_timeout() -> Result<()> {
+    let env = PostgresTestEnv::setup("freshness_timeout").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let mut reader_config =
+        env.reader_config(sample_regtest_upgrade_activations().network(), false);
+    reader_config.pool.database_url = env.backend_statement_timeout_url(5_000);
+    let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    let mempool = reader.mempool_reader();
+
+    assert_eq!(mempool.writer_freshness().await?, None);
+    assert!(matches!(
+        mempool.uncertified_for().await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+
+    let published = writer
+        .writer_freshness_publisher()
+        .publish(
+            &attestation(
+                ChainFreshnessState::Disconnected,
+                None,
+                UpstreamHeights::default(),
+            ),
+            Duration::ZERO,
+        )
+        .await?;
+    assert!(published, "the lease holder publishes");
+    assert_eq!(
+        mempool.writer_freshness().await?.map(|read| read.state),
+        Some(ChainFreshnessState::Disconnected)
+    );
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
+/// A store created before `writer_freshness` gains the table from a writer
+/// that may create tables in its schema.
+///
+/// A writer that may not is refused with the statement the schema owner
+/// must run.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_writer_adds_the_freshness_table_to_an_existing_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("freshness_table").await?;
+    build_fee_test_writer(&env).await?.release_lease().await?;
+    let roles = LeastPrivilegeRoles::create(&env).await?;
+    let outcome = check_table_upgrade(&env, &roles).await;
+    roles.drop_roles().await?;
+    outcome?;
+    env.cleanup().await
+}
+
+async fn check_table_upgrade(env: &PostgresTestEnv, roles: &LeastPrivilegeRoles) -> Result<()> {
+    roles
+        .admin
+        .batch_execute(&format!("DROP TABLE {}.writer_freshness", env.schema_name))
+        .await?;
+    let activations = sample_regtest_upgrade_activations();
+    let reorg_policy = CanonicalReorgPolicy::new(10)?;
+    let open = |config| {
+        PostgresCanonicalWriter::open_ready(
+            config,
+            activations.network(),
+            RawBlobRetention::None,
+            reorg_policy,
+            &activations,
+        )
+    };
+
+    let mut restricted = env.writer_config("fresh-writer", 3, Duration::from_secs(60));
+    restricted.pool.database_url = role_url(env, &roles.writer)?;
+    let rejection = open(restricted)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a writer without CREATE on the schema cannot add the table"))?;
+    let ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {}.writer_freshness",
+        env.schema_name
+    );
+    assert!(
+        matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
+            if reason.contains(&ddl)),
+        "{rejection}"
+    );
+
+    open(env.writer_config("owner", 4, Duration::from_secs(60)))
+        .await?
+        .release_lease()
+        .await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM pg_tables \
+             WHERE schemaname = '{schema}' AND tablename = 'writer_freshness'"
+        )
+        .await?,
+        1
+    );
+    Ok(())
+}
+
+async fn check_attestation(
+    env: &PostgresTestEnv,
+    roles: &LeastPrivilegeRoles,
+    released: &PostgresWriterFreshnessPublisher,
+    epoch: ChainEpoch,
+) -> Result<()> {
+    let mut writer_config = env.writer_config("fresh-writer", 2, Duration::from_secs(60));
+    writer_config.pool.database_url = role_url(env, &roles.writer)?;
+    let writer = PostgresCanonicalWriter::open_ready(
+        writer_config,
+        epoch.network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &sample_regtest_upgrade_activations(),
+    )
+    .await?;
+    let mut reader_config = env.reader_config(epoch.network, false);
+    reader_config.pool.database_url = role_url(env, &roles.reader)?;
+    let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    let mempool = reader.mempool_reader();
+    assert_eq!(mempool.writer_freshness().await?, None);
+
+    let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+    let upstream = UpstreamHeights {
+        committed_height: Some(tip.height),
+        estimated_height: Some(tip.height),
+    };
+    let observed_age = Duration::from_millis(250);
+    let published = writer
+        .writer_freshness_publisher()
+        .publish(
+            &attestation(ChainFreshnessState::Current, Some(tip), upstream),
+            observed_age,
+        )
+        .await?;
+    assert!(published, "the lease holder publishes");
+    let read = mempool
+        .writer_freshness()
+        .await?
+        .ok_or_else(|| eyre!("the reader must see the writer's attestation"))?;
+    assert_eq!(read.state, ChainFreshnessState::Current);
+    assert_eq!(read.confirmed_block, Some(tip));
+    assert_eq!(read.upstream, upstream);
+    let age = read
+        .age
+        .ok_or_else(|| eyre!("a published attestation carries its age"))?;
+    assert!(
+        age >= observed_age && age < observed_age + Duration::from_secs(30),
+        "the database clock ages the attestation from its observation: {age:?}"
+    );
+
+    let refused = released
+        .publish(
+            &attestation(
+                ChainFreshnessState::Disconnected,
+                None,
+                UpstreamHeights::default(),
+            ),
+            Duration::ZERO,
+        )
+        .await?;
+    assert!(
+        !refused,
+        "a writer that released its lease must not publish"
+    );
+    let kept = mempool
+        .writer_freshness()
+        .await?
+        .ok_or_else(|| eyre!("the current writer's attestation stays readable"))?;
+    assert_eq!(kept.state, ChainFreshnessState::Current);
+    writer.release_lease().await?;
+    check_successor_term(env, roles, epoch, &mempool).await
+}
+
+/// A writer that takes the lease and publishes nothing, as a release that
+/// predates the table would, leaves no attestation for its term.
+async fn check_successor_term(
+    env: &PostgresTestEnv,
+    roles: &LeastPrivilegeRoles,
+    epoch: ChainEpoch,
+    mempool: &zinder_postgres::PostgresMempoolReader,
+) -> Result<()> {
+    let mut successor_config = env.writer_config("successor-writer", 2, Duration::from_secs(60));
+    successor_config.pool.database_url = role_url(env, &roles.writer)?;
+    let successor = PostgresCanonicalWriter::open_ready(
+        successor_config,
+        epoch.network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &sample_regtest_upgrade_activations(),
+    )
+    .await?;
+    assert_eq!(
+        mempool.writer_freshness().await?,
+        None,
+        "an attestation from an earlier lease term never speaks for the current writer"
+    );
+    successor.release_lease().await?;
+    Ok(())
+}
+
+fn attestation(
+    state: ChainFreshnessState,
+    confirmed_block: Option<BlockId>,
+    upstream: UpstreamHeights,
+) -> ChainFreshness {
+    ChainFreshness::observed(
+        state,
+        SystemTime::now(),
+        Duration::ZERO,
+        confirmed_block,
+        upstream,
+    )
+}
+
+/// A writer role and a reader role, beside the superuser that built the store.
+///
+/// The writer holds the writer's table grants, with read, insert, and update
+/// access to `writer_freshness`; the reader holds select access.
+struct LeastPrivilegeRoles {
+    admin: tokio_postgres::Client,
+    driver: tokio::task::JoinHandle<std::result::Result<(), tokio_postgres::Error>>,
+    writer: String,
+    reader: String,
+}
+
+impl LeastPrivilegeRoles {
+    async fn create(env: &PostgresTestEnv) -> Result<Self> {
+        let (admin, connection) =
+            tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let namespace = &env.schema_name;
+        let writer = format!("{namespace}_fresh_writer");
+        let reader = format!("{namespace}_fresh_reader");
+        admin
+            .batch_execute(&format!(
+                "DROP ROLE IF EXISTS {writer}; DROP ROLE IF EXISTS {reader};
+                 CREATE ROLE {writer}; CREATE ROLE {reader};
+                 GRANT USAGE ON SCHEMA {namespace} TO {writer}, {reader};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace}
+                     TO {writer};
+                 REVOKE DELETE ON {namespace}.writer_freshness FROM {writer};
+                 GRANT SELECT ON ALL TABLES IN SCHEMA {namespace} TO {reader};"
+            ))
+            .await?;
+        Ok(Self {
+            admin,
+            driver,
+            writer,
+            reader,
+        })
+    }
+
+    async fn drop_roles(self) -> Result<()> {
+        self.admin
+            .batch_execute(&format!(
+                "DROP OWNED BY {writer}; DROP ROLE {writer};
+                 DROP OWNED BY {reader}; DROP ROLE {reader};",
+                writer = self.writer,
+                reader = self.reader
+            ))
+            .await?;
+        drop(self.admin);
+        self.driver.abort();
+        Ok(())
+    }
+}
+
+/// The store's direct URL, acting as `role`.
+fn role_url(env: &PostgresTestEnv, role: &str) -> Result<SecretString> {
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    Ok(SecretString::from(url.to_string()))
+}

@@ -46,12 +46,12 @@ use zinder_client::{
     TransparentLockHash, TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_core::{
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SUBTREE_LEAF_COUNT,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, SUBTREE_LEAF_COUNT,
     SubtreeRootHash, TransparentSpendFact,
 };
 use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 use zinder_store::{CanonicalBuildSubtreeRoot, RawBlobRetention};
@@ -77,7 +77,7 @@ const SUBTREE_ROOT_BYTES: [(ShieldedProtocol, u8); 3] = [
     (ShieldedProtocol::Ironwood, 0x19),
 ];
 /// gRPC path of the read Zallet's fork-point locate sends per locator entry.
-const BLOCK_ID_BY_SELECTOR_PATH: &str = "/zinder.v1.wallet.WalletQuery/BlockIdBySelector";
+const BLOCK_ID_BY_SELECTOR_PATH: &str = "/zinder.v1.chain.ChainIndex/BlockIdBySelector";
 const TRANSPARENT_SCRIPT_PUB_KEY: [u8; 4] = [0x51, 0x01, 0x02, 0x03];
 
 /// Expected chain contents the suite checks the deployment against.
@@ -253,7 +253,7 @@ fn with_completed_subtrees(
     let tip_height = tip_of(&chain)?.height;
     for height in ironwood_height.value()..=tip_height.value() {
         let block = block_at(&chain, height)?;
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             block.parent_hash,
             block.block_time_seconds,
@@ -370,7 +370,7 @@ async fn serve_replica(
             .await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest)
         .with_node_broadcast(Some(nodes));
-    Ok(WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default()).into_server())
+    Ok(NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default()).into_routes())
 }
 
 /// Shared switches of an [`EpochRouter`].
@@ -418,7 +418,7 @@ struct EpochRouter<Replica> {
 }
 
 impl<Replica> NamedService for EpochRouter<Replica> {
-    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+    const NAME: &'static str = "zinder.v1.chain.ChainIndex";
 }
 
 type RouterFuture =
@@ -461,6 +461,32 @@ where
     }
 }
 
+/// Registers `S` under the `WalletIndex` name, so one router answers both
+/// native services.
+#[derive(Clone)]
+struct AsWalletIndex<S>(S);
+
+impl<S> NamedService for AsWalletIndex<S> {
+    const NAME: &'static str = zinder_proto::v1::wallet::wallet_index_server::SERVICE_NAME;
+}
+
+impl<S> Service<http::Request<TonicBody>> for AsWalletIndex<S>
+where
+    S: Service<http::Request<TonicBody>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(context)
+    }
+
+    fn call(&mut self, request: http::Request<TonicBody>) -> Self::Future {
+        self.0.call(request)
+    }
+}
+
 async fn spawn_router<Replica>(router: EpochRouter<Replica>) -> eyre::Result<String>
 where
     EpochRouter<Replica>: Service<http::Request<TonicBody>, Response = http::Response<TonicBody>, Error = Infallible>
@@ -478,7 +504,8 @@ where
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     tokio::spawn(async move {
         let _server_result = Server::builder()
-            .add_service(router)
+            .add_service(router.clone())
+            .add_service(AsWalletIndex(router))
             .serve_with_incoming(incoming)
             .await;
     });

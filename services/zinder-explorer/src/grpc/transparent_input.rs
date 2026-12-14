@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use zinder_core::TransparentInputFact;
 use zinder_core::wire::encode_rpc_transaction_id_hex;
+use zinder_proto::v1::chain;
 use zinder_proto::v1::explorer::{TransactionFeesRecord, TransparentInput};
-use zinder_proto::v1::wallet;
 
 /// Encodes transient inputs when only their transaction-local outpoints exist.
 pub(super) fn encode_unresolved_transparent_inputs(
@@ -26,7 +26,7 @@ pub(super) fn encode_unresolved_transparent_inputs(
         .filter(|input| !input.spent_outpoint.is_coinbase_sentinel())
         .map(|input| TransparentInput {
             input_index: input.input_index,
-            spent_outpoint: Some(wallet::OutPoint {
+            spent_outpoint: Some(chain::OutPoint {
                 transaction_id: encode_rpc_transaction_id_hex(input.spent_outpoint.transaction_id),
                 output_index: input.spent_outpoint.output_index,
             }),

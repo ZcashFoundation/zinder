@@ -1,7 +1,0 @@
-kind: added
-body: 'The projector''s wallet_projection_construction_complete log event reports each wallet-build sorter''s peak temporary-file bytes and their sum, peak_temporary_file_bytes, and the new zinder_wallet_projection_build_peak_temporary_file_bytes gauge records the per-sorter values, so operators can size projector disk from a real build.'
-time: 2026-12-12T03:30:00Z
-custom:
-    Bump: minor
-    PR: "1102"
-    Upgrade: compatible

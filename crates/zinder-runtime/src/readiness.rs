@@ -2085,7 +2085,7 @@ mod tests {
             request
                 .extensions_mut()
                 .insert(crate::public_grpc_server::WalletRpcMethod::of(
-                    crate::WalletRpcMetricsLayer::WalletQuery,
+                    crate::WalletRpcMetricsLayer::NativeIndex,
                     method,
                 ));
             request
@@ -2125,7 +2125,7 @@ mod tests {
             );
         }
         let refused = readiness
-            .admit_chain_tip_answer(crate::WalletRpcMetricsLayer::WalletQuery, "VisibleTipBlock")
+            .admit_chain_tip_answer(crate::WalletRpcMetricsLayer::NativeIndex, "VisibleTipBlock")
             .err()
             .ok_or("a tip answer was admitted during a hold")?;
         assert_eq!(
@@ -2736,7 +2736,7 @@ mod tests {
         Ok(())
     }
 
-    /// A runtime that composes another one's `WalletQuery` reads the held
+    /// A runtime that composes another one's `ChainIndex` reads the held
     /// block back from the refusal that runtime sends.
     #[test]
     fn an_upgrade_hold_refusal_names_its_block_to_a_composing_runtime() {

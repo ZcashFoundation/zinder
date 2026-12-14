@@ -12,14 +12,17 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, BearerTokenError, ClientAddressSource, ConfigError, ConfigLoader, CorsOrigins,
     DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection, GrpcProxyProtocol,
-    IngestControlSection, NetworkSection, OpsSection, OpsServerError, PublicGrpcTls, QuerySection,
-    RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
-    ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
-    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
-    derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
-    guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
-    resolve_allow_public_bind, resolve_canonical_secondary_storage, resolve_ingest_control_reader,
-    resolve_ops_listen_addr, resolve_wallet_projection_reader_rocksdb_budget,
+    IngestControlSection, NetworkSection, OpsSection, OpsServerError, PostgresStorageSection,
+    PublicGrpcTls, QuerySection, RangeAdmissionPolicy, RedactedCidrs,
+    ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader, ResolvedPostgresPoolSettings,
+    ResolvedSegmentStoreSettings, ResponseCompression, SecuritySection, SegmentStoreSection,
+    StorageEngine, StorageRoleSection, StorageSection, WalletSection, ZinderConfig,
+    derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
+    derive_wallet_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
+    parse_socket_addr, require_field, resolve_allow_public_bind,
+    resolve_canonical_secondary_storage, resolve_engine_ingest_control_reader,
+    resolve_ops_listen_addr, resolve_postgres_reader_storage, resolve_postgres_reader_timing,
+    resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
     section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
@@ -40,21 +43,26 @@ pub struct QueryConfig {
     pub profile: Option<DeploymentProfile>,
     /// Target Zcash network.
     pub network: Network,
-    /// Canonical primary and secondary storage configuration.
+    /// Canonical primary and secondary storage configuration. On `postgres`,
+    /// only the reader timing is set and the paths are empty.
     pub storage: ResolvedCanonicalSecondaryStorage,
-    /// Wallet projection primary `RocksDB` path.
+    /// `PostgreSQL` read settings, present only when `storage.engine` is
+    /// `postgres`. Such a query serves `ChainIndex` alone.
+    pub postgres: Option<Box<QueryPostgresStorage>>,
+    /// Wallet projection primary `RocksDB` path, empty on `postgres`.
     pub wallet_primary_path: PathBuf,
-    /// Root containing this process's wallet secondary generations.
+    /// Root containing this process's wallet secondary generations, empty on
+    /// `postgres`.
     pub wallet_secondary_root: PathBuf,
     /// Resource budget applied to opened wallet secondary instances.
     pub wallet_rocksdb_budget: RocksDbResourceBudget,
-    /// `zinder-ingest` control-plane gRPC URL.
+    /// `zinder-ingest` control-plane gRPC URL, empty on `postgres`.
     pub ingest_control_addr: String,
     /// Path to the shared-secret bearer token file for `IngestControl`.
     pub ingest_control_bearer_token_path: Option<PathBuf>,
     /// Resolved bearer token presented to `IngestControl`.
     pub ingest_control_bearer_token: Option<BearerToken>,
-    /// Native `WalletQuery` gRPC listen address.
+    /// Native `ChainIndex` and `WalletIndex` gRPC listen address.
     pub listen_addr: SocketAddr,
     /// Validated TLS identity for the public gRPC listener.
     pub tls: Option<PublicGrpcTls>,
@@ -95,7 +103,29 @@ pub struct QueryConfig {
     pub node_fallbacks: Vec<NodeTarget>,
 }
 
+/// `PostgreSQL` read settings of a query that serves `ChainIndex` from a
+/// `PostgreSQL` canonical store.
+#[derive(Clone, Debug)]
+pub struct QueryPostgresStorage {
+    /// `PostgreSQL` read pool settings.
+    pub reader: ResolvedPostgresPoolSettings,
+    /// External settled-segment store settings.
+    pub segment_store: ResolvedSegmentStoreSettings,
+    postgres_section: PostgresStorageSection,
+    segment_store_section: SegmentStoreSection,
+}
+
 impl QueryConfig {
+    /// Canonical storage engine this query reads.
+    #[must_use]
+    pub const fn storage_engine(&self) -> StorageEngine {
+        if self.postgres.is_some() {
+            StorageEngine::Postgres
+        } else {
+            StorageEngine::Rocksdb
+        }
+    }
+
     /// Returns canonical store requirements derived from deployment profile and raw-blob policy.
     #[must_use]
     pub fn canonical_requirements(&self) -> CanonicalStoreRequirements {
@@ -151,9 +181,16 @@ pub enum QueryConfigError {
     /// `IngestControl` endpoint admission failed.
     #[error(transparent)]
     IngestControlAdmission(#[from] crate::IngestControlAdmissionError),
+    /// Opening or following the `PostgreSQL` canonical store failed.
+    #[error(transparent)]
+    PostgresCanonical(#[from] crate::PostgresCanonicalFollowError),
+    /// The settled-segment store of a `PostgreSQL` deployment could not be
+    /// opened.
+    #[error("segment store initialization failed: {0}")]
+    SegmentStore(#[from] zinder_segment_store::SegmentBlobError),
     /// Native query execution failed.
     #[error(transparent)]
-    WalletQuery(#[from] crate::QueryError),
+    Query(#[from] crate::QueryError),
     /// Upstream node source construction failed.
     #[error("node source initialization failed: {0}")]
     Source(Box<zinder_source::SourceError>),
@@ -212,7 +249,7 @@ fn load_query_config_from_loader(
     overrides: QueryConfigOverrides,
 ) -> Result<QueryConfig, QueryConfigError> {
     let raw_config: ZinderConfig = loader
-        .with_ops_section(RuntimeService::Query)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.canonical_primary_path)?
@@ -242,10 +279,7 @@ fn load_query_config_from_loader(
 
 /// Renders a resolved native query configuration as redacted TOML for `--print-config`.
 pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigError> {
-    let mut storage = StorageSection::from_canonical_secondary(&config.storage);
-    if config.profile.is_some() {
-        storage.raw_blob_policy = None;
-    }
+    let (storage, wallet, ingest_control) = storage_sections(config);
     let toml_config = ZinderConfig {
         deployment: DeploymentSection::from_resolved(config.profile),
         network: NetworkSection::from_network(config.network),
@@ -253,16 +287,8 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
         observability: config.observability.clone(),
         security: SecuritySection::from_resolved(config.allow_public_bind),
         storage,
-        wallet: WalletSection::from_resolved_reader(
-            config.wallet_primary_path.clone(),
-            config.wallet_secondary_root.clone(),
-            config.wallet_rocksdb_budget,
-        ),
-        ingest_control: IngestControlSection::from_reader(&ResolvedIngestControlReader {
-            addr: config.ingest_control_addr.clone(),
-            bearer_token_path: config.ingest_control_bearer_token_path.clone(),
-            bearer_token: config.ingest_control_bearer_token.clone(),
-        }),
+        wallet,
+        ingest_control,
         query: QuerySection {
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::query_section),
@@ -304,13 +330,68 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
     toml::to_string(&toml_config).map_err(|source| ConfigError::Render { source }.into())
 }
 
-fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError> {
+/// Renders the storage, wallet, and ingest-control sections of `config`.
+///
+/// A `PostgreSQL` query reads no wallet projection and no ingest control, so
+/// those sections stay empty and `storage` carries the redacted
+/// `PostgreSQL` and segment-store settings.
+fn storage_sections(config: &QueryConfig) -> (StorageSection, WalletSection, IngestControlSection) {
+    let mut storage = StorageSection::from_canonical_secondary(&config.storage);
+    if config.profile.is_some() {
+        storage.raw_blob_policy = None;
+    }
+    let (wallet, ingest_control) = if let Some(postgres) = config.postgres.as_deref() {
+        storage.data_dir = None;
+        storage.path = None;
+        storage.secondary_path = None;
+        storage.canonical = StorageRoleSection::default();
+        storage.engine = Some(StorageEngine::Postgres);
+        storage.postgres = PostgresStorageSection::from_resolved_redacted(
+            &postgres.reader,
+            &postgres.postgres_section,
+            false,
+        );
+        storage.segment_store = SegmentStoreSection::from_resolved_redacted(
+            &postgres.segment_store,
+            &postgres.segment_store_section,
+        );
+        (WalletSection::default(), IngestControlSection::default())
+    } else {
+        (
+            WalletSection::from_resolved_reader(
+                config.wallet_primary_path.clone(),
+                config.wallet_secondary_root.clone(),
+                config.wallet_rocksdb_budget,
+            ),
+            IngestControlSection::from_reader(&ResolvedIngestControlReader {
+                addr: config.ingest_control_addr.clone(),
+                bearer_token_path: config.ingest_control_bearer_token_path.clone(),
+                bearer_token: config.ingest_control_bearer_token.clone(),
+            }),
+        )
+    };
+    (storage, wallet, ingest_control)
+}
+
+fn apply_deployment_profile(
+    config: &mut ZinderConfig,
+    storage_engine: StorageEngine,
+) -> Result<(), ConfigError> {
     let profile = config.deployment.profile;
     if let Some(profile) = profile {
-        if profile == DeploymentProfile::LightWallet {
-            return Err(ConfigError::invalid(
-                "the light-wallet profile has no native wallet query",
-            ));
+        match (storage_engine, profile) {
+            (StorageEngine::Rocksdb, DeploymentProfile::LightWallet) => {
+                return Err(ConfigError::invalid(
+                    "the light-wallet profile has no native query on storage.engine = \"rocksdb\"",
+                ));
+            }
+            (StorageEngine::Postgres, DeploymentProfile::Wallet | DeploymentProfile::Explorer) => {
+                return Err(ConfigError::invalid(format!(
+                    "storage.engine = \"postgres\" serves ChainIndex only and supports the light-wallet profile, not `{}`",
+                    profile.as_str(),
+                )));
+            }
+            _ => {}
         }
         config.storage.raw_blob_policy = Some(profile.resolve_raw_blob_retention(
             config.storage.full_blocks,
@@ -432,22 +513,20 @@ fn resolve_query_listeners(
 pub fn resolve_query_config_from_raw(
     mut config: ZinderConfig,
 ) -> Result<QueryConfig, QueryConfigError> {
-    apply_deployment_profile(&mut config)?;
-    derive_query_storage_paths(&mut config)?;
+    let storage_engine = config.storage.engine.unwrap_or_default();
+    apply_deployment_profile(&mut config, storage_engine)?;
+    let stores = resolve_query_stores(storage_engine, &mut config)?;
     let network = config.network.resolve()?;
-    let storage = resolve_canonical_secondary_storage(config.storage)?;
-    let wallet_primary_path = require_field(config.wallet.path, "wallet.path")?;
-    let wallet_secondary_root =
-        require_field(config.wallet.secondary_path, "wallet.secondary_path")?;
-    let wallet_rocksdb_budget =
-        resolve_wallet_projection_reader_rocksdb_budget(config.wallet.rocksdb)?;
-    require_distinct_storage_paths(
-        &storage.path,
-        &storage.secondary_path,
-        &wallet_primary_path,
-        &wallet_secondary_root,
-    )?;
-    let ingest_control = resolve_ingest_control_reader(config.ingest_control)?;
+    // A query over `PostgreSQL` never runs or calls ingest control, so it
+    // also refuses the writer-side keys the shared reader check tolerates.
+    if storage_engine == StorageEngine::Postgres && !config.ingest_control.is_empty() {
+        return Err(ConfigError::invalid(
+            "storage.engine = \"postgres\" does not use ingest_control; remove [ingest_control] settings",
+        )
+        .into());
+    }
+    let ingest_control =
+        resolve_engine_ingest_control_reader(storage_engine, config.ingest_control)?;
     let listeners = resolve_query_listeners(&config.query, config.ops, config.security)?;
     let canonical_reorg_policy = CanonicalReorgPolicy::new(
         config
@@ -467,10 +546,11 @@ pub fn resolve_query_config_from_raw(
     Ok(QueryConfig {
         profile: config.deployment.profile,
         network,
-        storage,
-        wallet_primary_path,
-        wallet_secondary_root,
-        wallet_rocksdb_budget,
+        storage: stores.storage,
+        postgres: stores.postgres,
+        wallet_primary_path: stores.wallet_primary_path,
+        wallet_secondary_root: stores.wallet_secondary_root,
+        wallet_rocksdb_budget: stores.wallet_rocksdb_budget,
         ingest_control_addr: ingest_control.addr,
         ingest_control_bearer_token_path: ingest_control.bearer_token_path,
         ingest_control_bearer_token: ingest_control.bearer_token,
@@ -502,6 +582,64 @@ pub fn resolve_query_config_from_raw(
         forwarded_reads,
         node,
         node_fallbacks,
+    })
+}
+
+struct ResolvedQueryStores {
+    storage: ResolvedCanonicalSecondaryStorage,
+    postgres: Option<Box<QueryPostgresStorage>>,
+    wallet_primary_path: PathBuf,
+    wallet_secondary_root: PathBuf,
+    wallet_rocksdb_budget: RocksDbResourceBudget,
+}
+
+fn resolve_query_stores(
+    storage_engine: StorageEngine,
+    config: &mut ZinderConfig,
+) -> Result<ResolvedQueryStores, QueryConfigError> {
+    let mut wallet_rocksdb_budget =
+        resolve_wallet_projection_reader_rocksdb_budget(config.wallet.rocksdb.clone())?;
+    wallet_rocksdb_budget.wallet_address_prefix_filter =
+        config.wallet.address_prefix_filter.unwrap_or(false);
+    if storage_engine == StorageEngine::Postgres {
+        if !config.wallet.is_empty() {
+            return Err(ConfigError::invalid(
+                "storage.engine = \"postgres\" serves no WalletIndex; remove the [wallet] section",
+            )
+            .into());
+        }
+        let postgres_section = std::mem::take(&mut config.storage.postgres);
+        let segment_store_section = std::mem::take(&mut config.storage.segment_store);
+        return Ok(ResolvedQueryStores {
+            storage: resolve_postgres_reader_timing(&config.storage)?,
+            postgres: Some(Box::new(QueryPostgresStorage {
+                reader: resolve_postgres_reader_storage(&postgres_section)?,
+                segment_store: resolve_segment_store_settings(&segment_store_section, false)?,
+                postgres_section,
+                segment_store_section,
+            })),
+            wallet_primary_path: PathBuf::new(),
+            wallet_secondary_root: PathBuf::new(),
+            wallet_rocksdb_budget,
+        });
+    }
+    derive_query_storage_paths(config)?;
+    let storage = resolve_canonical_secondary_storage(std::mem::take(&mut config.storage))?;
+    let wallet_primary_path = require_field(config.wallet.path.take(), "wallet.path")?;
+    let wallet_secondary_root =
+        require_field(config.wallet.secondary_path.take(), "wallet.secondary_path")?;
+    require_distinct_storage_paths(
+        &storage.path,
+        &storage.secondary_path,
+        &wallet_primary_path,
+        &wallet_secondary_root,
+    )?;
+    Ok(ResolvedQueryStores {
+        storage,
+        postgres: None,
+        wallet_primary_path,
+        wallet_secondary_root,
+        wallet_rocksdb_budget,
     })
 }
 

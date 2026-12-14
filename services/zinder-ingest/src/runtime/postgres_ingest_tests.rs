@@ -12,7 +12,9 @@ use tokio_util::sync::CancellationToken;
 use zinder_runtime::ComposedReadiness;
 use zinder_source::ZebraJsonRpcSource;
 
+mod lease_recovery;
 mod nu8_chain;
+mod spent_outputs;
 mod tree_state_verification;
 
 #[tokio::test]
@@ -111,6 +113,66 @@ async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyr
         ),
         "{error:?}"
     );
+    follower.assert_tip_intact().await
+}
+
+/// A PostgreSQL follower withdraws its tip confirmation when the node rewinds.
+///
+/// It confirms the visible tip once its node reports it, and withdraws the
+/// confirmation as soon as the node reports a lower tip, so readers see
+/// `AwaitingReplacement` rather than a displaced tip.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds() -> eyre::Result<()>
+{
+    let (chain, _) = rewind_test_chain()?;
+    let [_, lower_tip, visible_tip] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let node_tip = Arc::new(parking_lot::Mutex::new(*visible_tip));
+    let reported_tip = Arc::clone(&node_tip);
+    let tip_reply = zinder_testkit::method("getbestblockheightandhash").reply_with(move |_| {
+        let tip = *reported_tip.lock();
+        zinder_testkit::RpcReply::result(serde_json::json!({
+            "height": tip.height.value(),
+            "hash": tip.hash.as_bytes(),
+        }))
+    });
+    let follower = RewoundFollower::start_with(tip_reply, "tip_evidence").await?;
+    let mut writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
+        follower.config.clone(),
+        follower.activations.network(),
+        zinder_store::RawBlobRetention::None,
+        follower.reorg,
+        &follower.activations,
+    )
+    .await?;
+    let (tip_evidence, tip_confirmation) =
+        crate::writer::postgres_writer::PostgresTipEvidence::new(&follower.fixture.nodes);
+    let observe = async {
+        while !tip_confirmation.tip_confirmed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        *node_tip.lock() = *lower_tip;
+        while tip_confirmation.tip_confirmed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        follower.fixture.cancel.cancel();
+    };
+    let (follow_outcome, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            Box::pin(follower.follow(&mut writer, tip_evidence)),
+            observe
+        )
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the follower kept its tip confirmation"))?;
+    // Cancellation can interrupt the replacement the lower tip started.
+    match follow_outcome {
+        Ok(()) | Err(crate::CanonicalFollowError::Cancelled) => {}
+        Err(error) => return Err(error.into()),
+    }
+    writer.release_lease().await?;
     follower.assert_tip_intact().await
 }
 
@@ -310,19 +372,7 @@ impl SlowNodeFollower {
             Self::REQUEST_TIMEOUT,
         )?);
         fixture.nodes = zinder_source::NodeSet::new(endpoint, []).0;
-        let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
-            .activations()
-            .iter()
-            .cloned()
-            .map(|mut upgrade| {
-                upgrade.activation_height = BlockHeight::new(1_000);
-                upgrade
-            })
-            .collect();
-        let activations = Arc::new(zinder_core::NetworkUpgradeActivations::new(
-            zinder_core::Network::ZcashRegtest,
-            delayed_upgrades,
-        )?);
+        let activations = Self::activations()?;
         let config = fixture_writer_config(&fixture)?;
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
@@ -343,6 +393,24 @@ impl SlowNodeFollower {
             next_tip,
             checkpoint_read,
         })
+    }
+
+    fn activations() -> eyre::Result<Arc<zinder_core::NetworkUpgradeActivations>> {
+        use zinder_core::BlockHeight;
+
+        let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|mut upgrade| {
+                upgrade.activation_height = BlockHeight::new(1_000);
+                upgrade
+            })
+            .collect();
+        Ok(Arc::new(zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            delayed_upgrades,
+        )?))
     }
 
     /// Opens the store as the fixture's owner with a [`SHORT_WRITER_LEASE`].
@@ -373,6 +441,8 @@ impl SlowNodeFollower {
         follow.target_height = Some(self.next_tip.height);
         let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
         let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
+        let (tip_evidence, _tip_confirmation) =
+            crate::writer::postgres_writer::PostgresTipEvidence::new(&self.fixture.nodes);
         crate::writer::postgres_writer::follow_postgres_writer(
             writer,
             &self.fixture.nodes,
@@ -383,6 +453,7 @@ impl SlowNodeFollower {
                 &self.fixture.cancel,
                 &epoch_tx,
             ),
+            tip_evidence,
         )
         .await
     }
@@ -490,11 +561,14 @@ struct RewoundFollower {
 
 impl RewoundFollower {
     async fn start(node_tip: zinder_core::BlockId, label: &str) -> eyre::Result<Self> {
+        Self::start_with(tip_stub(node_tip), label).await
+    }
+
+    /// Starts a follower whose node answers tip reads with `tip_reply`.
+    async fn start_with(tip_reply: zinder_testkit::JsonRpcStub, label: &str) -> eyre::Result<Self> {
         let (chain, served_block) = rewind_test_chain()?;
-        let server = zinder_testkit::JsonRpcTestServer::start([
-            tip_stub(node_tip),
-            block_stub(&served_block),
-        ])?;
+        let server =
+            zinder_testkit::JsonRpcTestServer::start([tip_reply, block_stub(&served_block)])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
         let config = fixture_writer_config(&fixture)?;
@@ -518,6 +592,34 @@ impl RewoundFollower {
             reorg,
             activations,
         })
+    }
+
+    /// Follows the node with `writer` until the fixture is cancelled.
+    async fn follow(
+        &self,
+        writer: &mut zinder_postgres::PostgresCanonicalWriter,
+        tip_evidence: crate::writer::postgres_writer::PostgresTipEvidence,
+    ) -> Result<(), crate::CanonicalFollowError> {
+        let follow = super::canonical_writer_config(
+            &self.fixture.command_config,
+            Arc::clone(&self.activations),
+        )
+        .follow;
+        let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        let (epoch_tx, _epochs) = tokio::sync::watch::channel(writer.visible_epoch());
+        crate::writer::postgres_writer::follow_postgres_writer(
+            writer,
+            &self.fixture.nodes,
+            follow,
+            (
+                &self.activations,
+                &readiness,
+                &self.fixture.cancel,
+                &epoch_tx,
+            ),
+            tip_evidence,
+        )
+        .await
     }
 
     /// Checks that a successor writer opens the store at block 3, then drops it.
@@ -922,12 +1024,13 @@ async fn postgres_ingest_keeps_tip_refusal_while_rechecking_a_decodable_hold() -
 }
 
 async fn record_earlier_writer_hold(
-    mut config: zinder_postgres::PostgresWriterConfig,
+    config: zinder_postgres::PostgresWriterConfig,
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
     hold: zinder_postgres::PostgresWriterUpgradePark,
 ) -> eyre::Result<()> {
-    config.owner_id = "earlier-build".to_owned();
+    let config =
+        zinder_postgres::PostgresWriterConfig::new(config.pool, config.blob_store, "earlier-build");
     let writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
         config,
         activations.network(),
@@ -1181,8 +1284,11 @@ async fn open_successor_writer(
     reorg: zinder_store::CanonicalReorgPolicy,
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
-    let mut successor = fixture_config;
-    successor.owner_id = "fixture-successor".to_owned();
+    let successor = zinder_postgres::PostgresWriterConfig::new(
+        fixture_config.pool,
+        fixture_config.blob_store,
+        "fixture-successor",
+    );
     Ok(zinder_postgres::PostgresCanonicalWriter::open_ready(
         successor,
         activations.network(),
@@ -1320,6 +1426,95 @@ async fn postgres_mempool_worker_keeps_its_lease_through_a_node_outage() -> eyre
     harness.finish().await
 }
 
+/// The mempool worker keeps its lease alive while one of its writes waits on
+/// the database for longer than the lease.
+///
+/// Readers keep serving the certified mempool during the wait, and the write
+/// commits under the same lease term once the database lets it continue.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_keeps_its_lease_while_a_write_waits() -> eyre::Result<()> {
+    let harness = PostgresMempoolHarness::start_with("mempool_slow_write", |config| {
+        config.lease_ttl = SHORT_WRITER_LEASE;
+    })
+    .await?;
+    Box::pin(check_lease_kept_while_a_write_waits(harness)).await
+}
+
+/// The heartbeat renews the lease on a connection of its own, so a writer
+/// pool of one connection, which the waiting write holds, does not starve it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_with_one_pooled_connection_keeps_its_lease_while_a_write_waits()
+-> eyre::Result<()> {
+    let harness = PostgresMempoolHarness::start_with("mempool_slow_write_one_conn", |config| {
+        config.lease_ttl = SHORT_WRITER_LEASE;
+        config.pool.max_connections = std::num::NonZeroU16::MIN;
+    })
+    .await?;
+    Box::pin(check_lease_kept_while_a_write_waits(harness)).await
+}
+
+async fn check_lease_kept_while_a_write_waits(
+    mut harness: PostgresMempoolHarness,
+) -> eyre::Result<()> {
+    harness.certify_generation().await?;
+    let lease = harness.mempool_lease().await?;
+    let anchor = harness.latest_sequence().await?;
+
+    let table_lock = harness.lock_mempool_transactions().await?;
+    let entry = synthetic_mempool_source_entry(1)?;
+    harness.source.push_added(entry.clone())?;
+    tokio::time::sleep(SHORT_WRITER_LEASE * 2).await;
+    let during_wait = harness.latest_sequence().await;
+    drop(table_lock);
+    assert_eq!(during_wait?, anchor);
+
+    harness.wait_until_live(entry.transaction_id).await?;
+    harness.ensure_worker_running().await?;
+    assert_eq!(harness.mempool_lease().await?, lease);
+    harness.finish().await
+}
+
+/// A mempool write that waits past both the lease and the statement timeout
+/// fails without costing the worker its lease.
+///
+/// The worker withdraws certification, reopens the node's mempool under the
+/// same lease term, and writes again.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_mempool_worker_keeps_its_lease_when_a_waiting_write_times_out() -> eyre::Result<()>
+{
+    let mut harness = PostgresMempoolHarness::start_with("mempool_timed_out_write", |config| {
+        config.lease_ttl = SHORT_WRITER_LEASE;
+        config.pool.statement_timeout = SHORT_WRITER_LEASE * 2;
+    })
+    .await?;
+    harness.certify_generation().await?;
+    let lease = harness.mempool_lease().await?;
+
+    let table_lock = harness.lock_mempool_transactions().await?;
+    harness
+        .source
+        .push_added(synthetic_mempool_source_entry(1)?)?;
+    tokio::time::sleep(SHORT_WRITER_LEASE * 3).await;
+    drop(table_lock);
+
+    let reopened = harness.wait_for_generation(2).await;
+    harness.ensure_worker_running().await?;
+    reopened?;
+    harness.assert_certification_withdrawn().await?;
+    let certified = harness.certify_generation().await;
+    harness.ensure_worker_running().await?;
+    certified?;
+    let entry = synthetic_mempool_source_entry(2)?;
+    harness.source.push_added(entry.clone())?;
+    harness.wait_until_live(entry.transaction_id).await?;
+    harness.ensure_worker_running().await?;
+    assert_eq!(harness.mempool_lease().await?, lease);
+    harness.finish().await
+}
+
 /// A worker whose leases pass to another writer stops with a lost fence,
 /// even while its node is down.
 #[tokio::test]
@@ -1449,7 +1644,10 @@ async fn postgres_mempool_serves_pending_post_quantum_outputs_and_spends() -> ey
         .reader
         .transaction_lookup(oracle.transaction_id)
         .await?;
-    let zinder_postgres::PostgresMempoolTransactionLookup::Pending(looked_up) = lookup else {
+    let zinder_postgres::PostgresMempoolTransactionLookup::Pending {
+        entry: looked_up, ..
+    } = lookup
+    else {
         return Err(eyre::eyre!(
             "the lookup does not find the transaction: {lookup:?}"
         ));
@@ -1613,13 +1811,25 @@ impl PostgresMempoolHarness {
     /// Starts a worker whose writer holds leases of `lease_ttl`, or the
     /// default duration.
     async fn start(label: &str, lease_ttl: Option<Duration>) -> eyre::Result<Self> {
+        Self::start_with(label, |config| {
+            if let Some(lease_ttl) = lease_ttl {
+                config.lease_ttl = lease_ttl;
+            }
+        })
+        .await
+    }
+
+    /// Starts a worker whose writer uses the fixture settings as `configure`
+    /// changes them.
+    async fn start_with(
+        label: &str,
+        configure: impl FnOnce(&mut zinder_postgres::PostgresWriterConfig),
+    ) -> eyre::Result<Self> {
         let server = zinder_testkit::JsonRpcTestServer::start([])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
         let activations = zinder_testkit::sample_regtest_upgrade_activations();
         let mut config = fixture_writer_config(&fixture)?;
-        if let Some(lease_ttl) = lease_ttl {
-            config.lease_ttl = lease_ttl;
-        }
+        configure(&mut config);
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
         )?;
@@ -1723,6 +1933,26 @@ impl PostgresMempoolHarness {
         Ok((row.try_get(0)?, row.try_get(1)?))
     }
 
+    /// Holds an `EXCLUSIVE` lock on `mempool_tx` until the returned client
+    /// drops, so mempool writes wait while plain reads proceed.
+    async fn lock_mempool_transactions(&self) -> eyre::Result<HeldTableLock> {
+        let pool = &self.config.pool;
+        let (client, connection) =
+            tokio_postgres::connect(pool.database_url.expose_secret(), tokio_postgres::NoTls)
+                .await?;
+        let driver = tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {}.mempool_tx IN EXCLUSIVE MODE",
+                pool.schema_name
+            ))
+            .await?;
+        Ok(HeldTableLock {
+            _client: client,
+            driver,
+        })
+    }
+
     /// Waits until the store lists `transaction_id` as live.
     async fn wait_until_live(
         &self,
@@ -1776,6 +2006,7 @@ impl PostgresMempoolHarness {
             .reader
             .events_after(Some(sequence), std::num::NonZeroU32::MAX)
             .await?
+            .events
             .into_iter()
             .map(|envelope| (envelope.event.transaction_id(), envelope.event))
             .collect();
@@ -1808,6 +2039,18 @@ impl PostgresMempoolHarness {
     }
 }
 
+/// A table lock that a separate PostgreSQL session holds until this value drops.
+struct HeldTableLock {
+    _client: tokio_postgres::Client,
+    driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+}
+
+impl Drop for HeldTableLock {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
 /// Builds a parseable version 4 transaction whose identifier `nonce` selects.
 fn synthetic_mempool_source_entry(nonce: u32) -> eyre::Result<zinder_source::MempoolSourceEntry> {
     use zebra_chain::{serialization::ZcashDeserializeInto as _, transaction::Transaction};
@@ -1834,7 +2077,7 @@ struct PostgresIngestFixture {
     nodes: zinder_source::NodeSet<super::IngestNodeEndpoint>,
     node_failover: Option<crate::NodeFailover>,
     cancel: CancellationToken,
-    _temporary: tempfile::TempDir,
+    temporary: tempfile::TempDir,
     server: zinder_testkit::JsonRpcTestServer,
 }
 
@@ -1863,32 +2106,46 @@ impl PostgresIngestFixture {
         activations: Arc<zinder_core::NetworkUpgradeActivations>,
         (readiness, cancel): (&ComposedReadiness, &CancellationToken),
     ) -> eyre::Result<()> {
-        use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
-
-        let mut writer_config =
-            super::canonical_writer_config(&self.command_config, Arc::clone(&activations));
-        writer_config
-            .follow
-            .node_failover
-            .clone_from(&self.node_failover);
-        let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
-            command_config: &self.command_config,
+        run_fixture_writer(
+            &self.command_config,
             nodes,
             activations,
-            writer_config,
-            readiness,
-            cancel,
-            endpoint_monitor: None,
-            verification: (
-                crate::HistoricalWorkGate::new(readiness.clone()),
-                crate::CanonicalStoreDamageSignal::default(),
-            ),
-        }))
-        .await;
-        outcome?;
-        assert!(monitor.is_none());
-        Ok(())
+            self.node_failover.clone(),
+            (readiness, cancel),
+        )
+        .await
     }
+}
+
+async fn run_fixture_writer(
+    command_config: &super::IngestCommandConfig,
+    nodes: &zinder_source::NodeSet<super::IngestNodeEndpoint>,
+    activations: Arc<zinder_core::NetworkUpgradeActivations>,
+    node_failover: Option<crate::NodeFailover>,
+    (readiness, cancel): (&ComposedReadiness, &CancellationToken),
+) -> eyre::Result<()> {
+    use crate::writer::postgres_writer::{PostgresRunParams, run_postgres_ingest};
+
+    let mut writer_config =
+        super::canonical_writer_config(command_config, Arc::clone(&activations));
+    writer_config.follow.node_failover = node_failover;
+    let (outcome, monitor) = Box::pin(run_postgres_ingest(PostgresRunParams {
+        command_config,
+        nodes,
+        activations,
+        writer_config,
+        readiness,
+        cancel,
+        endpoint_monitor: None,
+        verification: (
+            crate::HistoricalWorkGate::new(readiness.clone()),
+            crate::CanonicalStoreDamageSignal::default(),
+        ),
+    }))
+    .await;
+    outcome?;
+    assert!(monitor.is_none());
+    Ok(())
 }
 
 fn postgres_ingest_test_context(target: Option<u32>) -> eyre::Result<PostgresIngestFixture> {
@@ -1919,11 +2176,35 @@ fn postgres_ingest_fixture(
 ) -> eyre::Result<PostgresIngestFixture> {
     let temporary = tempfile::tempdir()?;
     let schema = format!("zpg_ingest_{}_{label}", std::process::id());
+    let config = fixture_ingest_config(
+        target,
+        server.url(),
+        schema,
+        temporary.path().display().to_string(),
+        None,
+    )?;
+    Ok(PostgresIngestFixture {
+        command_config: config,
+        nodes: json_rpc_nodes(&server)?,
+        node_failover: None,
+        cancel,
+        temporary,
+        server,
+    })
+}
+
+fn fixture_ingest_config(
+    target: Option<u32>,
+    node_url: String,
+    schema: String,
+    store_path: String,
+    writer_id: Option<&str>,
+) -> eyre::Result<super::IngestCommandConfig> {
     let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
     let env = [
         ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet".to_owned()),
         ("ZINDER_NETWORK__NAME", "zcash-regtest".to_owned()),
-        ("ZINDER_NODE__JSON_RPC_ADDR", server.url()),
+        ("ZINDER_NODE__JSON_RPC_ADDR", node_url),
         ("ZINDER_STORAGE__ENGINE", "postgres".to_owned()),
         ("ZINDER_STORAGE__POSTGRES__WRITE_URL", url),
         ("ZINDER_STORAGE__POSTGRES__SCHEMA", schema),
@@ -1935,28 +2216,22 @@ fn postgres_ingest_fixture(
             "ZINDER_INGEST__TREE_STATE_VERIFICATION__ENABLED",
             "false".to_owned(),
         ),
-        (
-            "ZINDER_STORAGE__SEGMENT_STORE__PATH",
-            temporary.path().display().to_string(),
-        ),
+        ("ZINDER_STORAGE__SEGMENT_STORE__PATH", store_path),
     ]
     .map(|(key, setting)| (key.to_owned(), setting));
-    let config = super::config::load_ingest_config_with_env(
+    Ok(super::config::load_ingest_config_with_env(
         None,
         super::IngestConfigOverrides {
             target_height: target,
             ..Default::default()
         },
-        env,
-    )?;
-    Ok(PostgresIngestFixture {
-        command_config: config,
-        nodes: json_rpc_nodes(&server)?,
-        node_failover: None,
-        cancel,
-        _temporary: temporary,
-        server,
-    })
+        env.into_iter().chain(writer_id.map(|id| {
+            (
+                "ZINDER_STORAGE__POSTGRES__WRITER_ID".to_owned(),
+                id.to_owned(),
+            )
+        })),
+    )?)
 }
 
 fn json_rpc_nodes(
@@ -2097,7 +2372,7 @@ fn test_build_block(
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, ChainTipMetadata, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, SerializedBytesDigest,
+        CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, SerializedBytesDigest,
         encode_canonical_block_replay,
     };
 
@@ -2124,7 +2399,7 @@ fn test_build_block(
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?,
         facts,
-        compact_block: CompactBlockArtifact::empty(
+        compact_block: CompactBlock::empty(
             block_id,
             parent,
             1,

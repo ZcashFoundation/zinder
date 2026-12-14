@@ -21,6 +21,7 @@ use super::{
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalStoreBuildState,
     CanonicalStoreError, CanonicalStoreReadyEvidence, ConstructionTreeStateCheckpointPolicy,
     activation_schedule::CanonicalActivationSchedule,
+    admission_timing::{AdmissionPhase, AdmissionPhaseTimer},
     block_replay::CanonicalReplayScan,
     construction_manifest::{
         ConstructionManifestDetails, copy_construction_manifest,
@@ -42,6 +43,7 @@ use super::{
     replay_tail::AuthenticatedReplayTail,
     settled_segments::{
         cache::SettledSegmentReaderCache,
+        deferred_payload_scan::{DeferredPayloadScan, DeferredPayloadScanHandle},
         layout::SettledSegmentIndexEntry,
         sealer::{cleanup_stale_staging_files, cleanup_unreferenced_segment_files},
         snapshot::snapshot_pinned_segments,
@@ -49,7 +51,7 @@ use super::{
             SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
             sync_segments_manifest_from_db, verify_cold_segments_and_manifest,
         },
-        verification_record::verify_primary_segments_into_cache,
+        verification_record::{UnvouchedPayloads, verify_primary_segments_into_cache},
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -209,6 +211,8 @@ pub(super) const CHAIN_EPOCH_COLUMN_FAMILY: &str = "chain_epoch";
 pub(super) const CHAIN_EVENT_COLUMN_FAMILY: &str = "chain_event";
 pub(super) const MEMPOOL_EVENT_COLUMN_FAMILY: &str = "mempool_event";
 pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_facts";
+pub(super) const BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY: &str = "block_spent_outputs";
+pub(super) const BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY: &str = "block_spent_output_scripts";
 
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
@@ -319,6 +323,12 @@ impl CanonicalStoreAdmissionExpectation {
     }
 }
 
+/// Only the writer that accepts this open records its timing and starts its scan.
+struct PendingAdmission {
+    timing: AdmissionPhaseTimer,
+    scan: Option<DeferredPayloadScan>,
+}
+
 /// One admitted READY canonical `RocksDB` store.
 ///
 /// Construction is owned exclusively by [`super::RocksDbCanonicalBuilder`].
@@ -340,6 +350,9 @@ pub struct RocksDbCanonicalStore {
     pub(super) mempool_retention_progress: Mutex<Option<MempoolEventRetentionProgress>>,
     /// Broadcasts monotonic durable mempool-event head advances to caught-up subscribers.
     pub(super) mempool_event_head: tokio::sync::watch::Sender<u64>,
+    /// Broadcasts the visible chain-event sequence after each commit that
+    /// advances it, so event streams wake on a commit instead of a timer.
+    pub(super) canonical_event_head: tokio::sync::watch::Sender<u64>,
     /// Cumulative durable mempool-event read and decode counts for diagnostics and tests.
     pub(super) mempool_event_read_counters: MempoolEventReadCounters,
     pub(super) activation_schedule: Option<CanonicalActivationSchedule>,
@@ -352,6 +365,17 @@ pub struct RocksDbCanonicalStore {
     pub(super) segment_cache: Arc<SettledSegmentReaderCache>,
     /// Contiguous ascending settled-segment entries cached in memory for `O(log N)` routing.
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    pending_admission: Option<Box<PendingAdmission>>,
+    payload_scan: Option<DeferredPayloadScanHandle>,
+}
+
+impl Drop for RocksDbCanonicalStore {
+    /// Stops the background payload scan and waits for its last record write
+    /// before the fields drop, so `RocksDB` still holds the primary lock
+    /// while the scan writes the record.
+    fn drop(&mut self) {
+        drop(self.payload_scan.take());
+    }
 }
 
 impl RocksDbCanonicalStore {
@@ -383,12 +407,17 @@ impl RocksDbCanonicalStore {
             lifecycle_lock: Arc::new(Mutex::new(())),
             mempool_retention_progress: Mutex::new(None),
             mempool_event_head: tokio::sync::watch::Sender::new(0),
+            canonical_event_head: tokio::sync::watch::Sender::new(
+                ready_evidence.visible_event_sequence,
+            ),
             mempool_event_read_counters: MempoolEventReadCounters::default(),
             activation_schedule: Some(activation_schedule),
             revised_reorg_policy: None,
             replay_tail,
             segment_cache,
             sealed_segments,
+            pending_admission: None,
+            payload_scan: None,
         }
     }
 
@@ -411,6 +440,10 @@ impl RocksDbCanonicalStore {
     /// raw-blob retention, canonical reorg policy, source range,
     /// construction manifest identity, and readiness evidence before opening a
     /// writer that cannot create data families.
+    ///
+    /// It streams the payloads of every settled segment its verification
+    /// record does not vouch for before it returns, so a caller that exports,
+    /// copies, or inspects the store acts only on verified payloads.
     pub fn open_ready(
         path: impl AsRef<Path>,
         expected_network_upgrade_activations: &NetworkUpgradeActivations,
@@ -424,7 +457,12 @@ impl RocksDbCanonicalStore {
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             expected_reorg_policy,
         );
-        Self::open_ready_with_expectation(path, &expectation, resource_budget)
+        Self::open_ready_with_expectation(
+            path,
+            &expectation,
+            resource_budget,
+            UnvouchedPayloads::Stream,
+        )
     }
 
     /// Opens the primary as the canonical writer, admits the node's current
@@ -434,6 +472,12 @@ impl RocksDbCanonicalStore {
     /// A raise is a monotonic store revision: the settled tip does not move,
     /// so the replaceable suffix grows to the new window as blocks arrive.
     /// A smaller window than the persisted effective one is refused.
+    ///
+    /// Unlike [`Self::open_ready`], it admits settled segments the
+    /// verification record does not vouch for without streaming their
+    /// payloads when kernel `fs-verity` verifies every one of their files.
+    /// [`Self::accept_admission`] starts the background scan. Until it
+    /// verifies a stride, reads check each row's digest on first use.
     pub fn open_ready_with_network_upgrade_schedule(
         path: impl AsRef<Path>,
         observed_activations: &NetworkUpgradeActivations,
@@ -448,11 +492,48 @@ impl RocksDbCanonicalStore {
         )
         .allowing_schedule_update()
         .allowing_reorg_policy_raise();
-        let mut store =
-            Self::open_ready_with_expectation(path.as_ref(), &expectation, resource_budget)?;
+        let mut store = Self::open_ready_with_expectation(
+            path.as_ref(),
+            &expectation,
+            resource_budget,
+            UnvouchedPayloads::DeferKernelVerified,
+        )?;
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
         Ok(store)
+    }
+
+    /// Accepts this handle as the canonical writer's store.
+    ///
+    /// It records how long admission took, under the `canonical_primary`
+    /// store role, as the `canonical_store_admission_timed` event and the
+    /// `zinder_store_canonical_admission_phase_duration_seconds` histogram.
+    /// Time since the open, including the writer's own checks, counts toward
+    /// the `control` phase. It then starts the background scan of the settled
+    /// segments [`Self::open_ready_with_network_upgrade_schedule`] admitted
+    /// without streaming their payloads.
+    ///
+    /// The canonical writer calls this once its own requirements accept the
+    /// store, so a store it refuses, or that a caller opens only to inspect,
+    /// records nothing and starts no scan. Only the first call has effect.
+    pub fn accept_admission(&mut self) {
+        let Some(mut admission) = self.pending_admission.take() else {
+            return;
+        };
+        admission.timing.mark(AdmissionPhase::Control);
+        admission
+            .timing
+            .record(StoreRole::CanonicalPrimary, self.sealed_segments.len());
+        self.payload_scan = admission.scan.map(DeferredPayloadScan::start);
+    }
+
+    /// Waits for the background scan [`Self::accept_admission`] started to
+    /// finish every stride.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn finish_deferred_payload_scan(&mut self) {
+        if let Some(scan) = &mut self.payload_scan {
+            scan.finish();
+        }
     }
 
     /// Durably records `reorg_policy` as the effective window when it raises
@@ -553,14 +634,11 @@ impl RocksDbCanonicalStore {
             )
         })?;
         if !observed_activations.preserves_through(previous.activations(), visible_tip.height) {
-            return Err(CanonicalStoreError::admission(
-                self.bounded_open.db.path(),
-                format!(
-                    "node activation table differs from admitted schedule revision {} at or below canonical tip {}; refusing admission",
-                    previous.revision(),
-                    visible_tip.height.value(),
-                ),
-            ));
+            return Err(CanonicalStoreError::NetworkUpgradeScheduleConflict {
+                path: self.bounded_open.db.path().to_path_buf(),
+                admitted_revision: previous.revision(),
+                canonical_tip_height: visible_tip.height,
+            });
         }
         if observed_activations == previous.activations() {
             return Ok(None);
@@ -648,12 +726,13 @@ impl RocksDbCanonicalStore {
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
+        unvouched: UnvouchedPayloads,
     ) -> Result<Self, CanonicalStoreError> {
         let store = Self::open_ready_with_mode(
             path,
             expectation,
             resource_budget,
-            PrimarySegmentOpenMode::HealPrimary,
+            PrimarySegmentOpenMode::HealPrimary(unvouched),
         )?;
         store
             .segment_cache
@@ -661,12 +740,17 @@ impl RocksDbCanonicalStore {
         Ok(store)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "primary admission times the probe, control, segments, and READY publication as one sequence"
+    )]
     fn open_ready_with_mode(
         path: &Path,
         expectation: &CanonicalStoreAdmissionExpectation,
         resource_budget: RocksDbResourceBudget,
         mode: PrimarySegmentOpenMode,
     ) -> Result<Self, CanonicalStoreError> {
+        let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
         let store_path = canonical_store_path(path)?;
         let (admitted_database_identity, admitted_control, admitted_manifest_details) =
@@ -685,6 +769,7 @@ impl RocksDbCanonicalStore {
             operation: "open ready",
             source,
         })?;
+        admission.mark(AdmissionPhase::Open);
         let opened_control = verify_opened_primary_control(
             &bounded_open.db,
             &store_path,
@@ -701,20 +786,28 @@ impl RocksDbCanonicalStore {
         let reorg_policy = opened_control.effective_reorg_policy();
         let build_plan = opened_control.build_plan;
         let stored_set = build_plan.admitted_stored_set(manifest_details.subtree_root_coverage);
-        let (sealed_segments, segment_cache) = match mode {
-            PrimarySegmentOpenMode::HealPrimary => cleanup_primary_segments_and_build_cache(
-                &store_path,
-                &bounded_open.db,
-                build_plan.network(),
-                stored_set,
-            )?,
-            PrimarySegmentOpenMode::VerifyImmutableCold => verify_cold_segments_and_manifest(
-                &store_path,
-                &bounded_open.db,
-                build_plan.network(),
-                stored_set,
-            )?,
+        admission.mark(AdmissionPhase::Control);
+        let (sealed_segments, segment_cache, deferred_payload_scan) = match mode {
+            PrimarySegmentOpenMode::HealPrimary(unvouched) => {
+                cleanup_primary_segments_and_build_cache(
+                    &store_path,
+                    &bounded_open.db,
+                    build_plan.network(),
+                    stored_set,
+                    unvouched,
+                )?
+            }
+            PrimarySegmentOpenMode::VerifyImmutableCold => {
+                let (entries, cache) = verify_cold_segments_and_manifest(
+                    &store_path,
+                    &bounded_open.db,
+                    build_plan.network(),
+                    stored_set,
+                )?;
+                (entries, cache, None)
+            }
         };
+        admission.mark(AdmissionPhase::SettledSegments);
         let ctx = SegmentStoreContext {
             db: &bounded_open.db,
             segment_cache: Some(&segment_cache),
@@ -722,7 +815,9 @@ impl RocksDbCanonicalStore {
         };
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
+        admission.mark(AdmissionPhase::ReadyPublication);
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
+        admission.mark(AdmissionPhase::Control);
         Ok(Self {
             bounded_open,
             build_plan,
@@ -734,12 +829,22 @@ impl RocksDbCanonicalStore {
             lifecycle_lock: Arc::new(Mutex::new(())),
             mempool_retention_progress: Mutex::new(None),
             mempool_event_head: tokio::sync::watch::Sender::new(initial_mempool_event_sequence),
+            canonical_event_head: tokio::sync::watch::Sender::new(
+                opened_ready_evidence.visible_event_sequence,
+            ),
             mempool_event_read_counters: MempoolEventReadCounters::default(),
             activation_schedule,
             revised_reorg_policy: opened_control.revised_reorg_policy,
             replay_tail,
             segment_cache,
             sealed_segments,
+            pending_admission: matches!(mode, PrimarySegmentOpenMode::HealPrimary(_)).then(|| {
+                Box::new(PendingAdmission {
+                    timing: admission,
+                    scan: deferred_payload_scan,
+                })
+            }),
+            payload_scan: None,
         })
     }
 
@@ -868,7 +973,7 @@ impl RocksDbCanonicalStore {
             build_plan: cold_checkpoint.build_plan.clone(),
             ready_evidence: cold_checkpoint.ready_evidence,
             reorg_policy: cold_checkpoint.reorg_policy(),
-            activation_schedule: cold_checkpoint.activation_schedule,
+            activation_schedule: cold_checkpoint.activation_schedule.clone(),
         })
     }
 
@@ -1247,7 +1352,9 @@ impl CanonicalColumnFamilyOptions {
         match name {
             TREE_STATE_CHECKPOINT_COLUMN_FAMILY
             | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
-            | LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY => &self.cold,
+            | LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
+            | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
+            | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => &self.cold,
             BLOCK_HASH_INDEX_COLUMN_FAMILY | TRANSACTION_LOCATION_COLUMN_FAMILY => {
                 &self.uncompressed
             }
@@ -1259,7 +1366,7 @@ impl CanonicalColumnFamilyOptions {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimarySegmentOpenMode {
-    HealPrimary,
+    HealPrimary(UnvouchedPayloads),
     VerifyImmutableCold,
 }
 
@@ -1297,18 +1404,21 @@ fn verify_opened_primary_control(
     Ok(opened_control)
 }
 
+/// Settled segments a primary admitted, their reader cache, and the payloads
+/// left to the background scan.
+type AdmittedPrimarySegments = (
+    Vec<SettledSegmentIndexEntry>,
+    Arc<SettledSegmentReaderCache>,
+    Option<DeferredPayloadScan>,
+);
+
 fn cleanup_primary_segments_and_build_cache(
     store_path: &Path,
     db: &DB,
     network: Network,
     stored_set: super::CanonicalStoredSet,
-) -> Result<
-    (
-        Vec<SettledSegmentIndexEntry>,
-        Arc<SettledSegmentReaderCache>,
-    ),
-    CanonicalStoreError,
-> {
+    unvouched: UnvouchedPayloads,
+) -> Result<AdmittedPrimarySegments, CanonicalStoreError> {
     cleanup_stale_staging_files(store_path)?;
     let entries = read_all_settled_segment_entries(db)?;
     let expected_modules = segment_modules_for_stored_set(stored_set);
@@ -1333,9 +1443,10 @@ fn cleanup_primary_segments_and_build_cache(
                 operation: "segment admission database identity read",
                 source,
             })?;
-    verify_primary_segments_into_cache(store_path, &database_identity, &entries, &cache)?;
+    let (_, deferred) =
+        verify_primary_segments_into_cache(&database_identity, &entries, &cache, unvouched)?;
     let _ = sync_segments_manifest_from_db(db, network)?;
-    Ok((entries, cache))
+    Ok((entries, cache, deferred))
 }
 
 fn canonical_data_options(block_cache: &Cache, resource_budget: RocksDbResourceBudget) -> Options {
@@ -1769,6 +1880,16 @@ mod tests {
                 DBCompressionType::Lz4,
                 Some(DBCompressionType::Zstd),
             ),
+            (
+                BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+                DBCompressionType::Lz4,
+                Some(DBCompressionType::Zstd),
+            ),
+            (
+                BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
+                DBCompressionType::Lz4,
+                Some(DBCompressionType::Zstd),
+            ),
         ] {
             let options = options.for_family(family);
             assert_eq!(options.get_compression_type(), Some(upper), "{family}");
@@ -1805,6 +1926,8 @@ mod tests {
         let mut expected = [
             "block_hash_index",
             "block_header",
+            "block_spent_output_scripts",
+            "block_spent_outputs",
             "chain_epoch",
             "chain_event",
             "default",
@@ -2177,7 +2300,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("schema version 7 does not equal required version 4"),
+                    .contains("schema version 7 does not equal required version 5"),
                 "{retention}: {error}"
             );
             assert_eq!(read_control(&path)?, control, "{retention}");
@@ -2285,7 +2408,7 @@ mod tests {
     #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 4);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 5);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -2682,7 +2805,9 @@ mod tests {
                 let cf_options = match name {
                     LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
                     | TREE_STATE_CHECKPOINT_COLUMN_FAMILY
-                    | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY => cold.clone(),
+                    | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
+                    | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
+                    | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => cold.clone(),
                     BLOCK_HASH_INDEX_COLUMN_FAMILY | TRANSACTION_LOCATION_COLUMN_FAMILY => {
                         uncompressed.clone()
                     }

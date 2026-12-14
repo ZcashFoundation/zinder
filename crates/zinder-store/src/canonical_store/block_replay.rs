@@ -313,8 +313,12 @@ impl Iterator for CanonicalReplaySliceScan<'_> {
         if self.finished {
             return None;
         }
-        let next_block =
-            next_buffered_replay(self.ctx, &mut self.remaining_range, &mut self.buffered);
+        let next_block = next_buffered_replay(
+            self.ctx,
+            &mut self.remaining_range,
+            &mut self.buffered,
+            MAX_SETTLED_REPLAY_BATCH_BLOCKS,
+        );
         let (height, replay) = match next_block {
             Ok(Some(block)) => block,
             Ok(None) => {
@@ -381,6 +385,7 @@ pub struct CanonicalReplayRangeScan<'a> {
     ctx: SegmentStoreContext<'a>,
     remaining_range: Option<BlockHeightRange>,
     buffered: VecDeque<(BlockHeight, ValidatedCanonicalBlockReplay)>,
+    settled_batch_blocks: u32,
     previous_hash: Option<BlockHash>,
     first_retained_block: BlockId,
     finished: bool,
@@ -423,10 +428,26 @@ impl<'a> CanonicalReplayRangeScan<'a> {
             ctx,
             remaining_range: (range.start <= range.end).then_some(range),
             buffered: VecDeque::new(),
+            settled_batch_blocks: MAX_SETTLED_REPLAY_BATCH_BLOCKS,
             previous_hash,
             first_retained_block: ready_evidence.first_retained_block,
             finished: false,
         })
+    }
+
+    /// Reconstructs at most `blocks` settled blocks ahead of the block the
+    /// scan yields, instead of up to 256, so a reader that stops early holds
+    /// and discards less.
+    #[must_use]
+    pub(super) fn with_settled_batch_blocks(mut self, blocks: u32) -> Self {
+        self.settled_batch_blocks = blocks.clamp(1, MAX_SETTLED_REPLAY_BATCH_BLOCKS);
+        self
+    }
+
+    /// Returns how many reconstructed blocks wait to be yielded.
+    #[cfg(test)]
+    pub(super) fn buffered_blocks(&self) -> usize {
+        self.buffered.len()
     }
 }
 
@@ -450,18 +471,22 @@ impl Iterator for CanonicalReplayRangeScan<'_> {
         if self.finished {
             return None;
         }
-        let (height, replay) =
-            match next_buffered_replay(self.ctx, &mut self.remaining_range, &mut self.buffered) {
-                Ok(Some(block)) => block,
-                Ok(None) => {
-                    self.finished = true;
-                    return None;
-                }
-                Err(err) => {
-                    self.finished = true;
-                    return Some(Err(err));
-                }
-            };
+        let (height, replay) = match next_buffered_replay(
+            self.ctx,
+            &mut self.remaining_range,
+            &mut self.buffered,
+            self.settled_batch_blocks,
+        ) {
+            Ok(Some(block)) => block,
+            Ok(None) => {
+                self.finished = true;
+                return None;
+            }
+            Err(err) => {
+                self.finished = true;
+                return Some(Err(err));
+            }
+        };
         let validated = (|| {
             let header = &replay.facts().block_header;
             match self.previous_hash {
@@ -574,18 +599,22 @@ impl Iterator for CanonicalReplayScan<'_> {
         if self.finished {
             return None;
         }
-        let (height, replay) =
-            match next_buffered_replay(self.ctx, &mut self.remaining_range, &mut self.buffered) {
-                Ok(Some(block)) => block,
-                Ok(None) => {
-                    self.finished = true;
-                    return self.finish_scan().err().map(Err);
-                }
-                Err(err) => {
-                    self.finished = true;
-                    return Some(Err(err));
-                }
-            };
+        let (height, replay) = match next_buffered_replay(
+            self.ctx,
+            &mut self.remaining_range,
+            &mut self.buffered,
+            MAX_SETTLED_REPLAY_BATCH_BLOCKS,
+        ) {
+            Ok(Some(block)) => block,
+            Ok(None) => {
+                self.finished = true;
+                return self.finish_scan().err().map(Err);
+            }
+            Err(err) => {
+                self.finished = true;
+                return Some(Err(err));
+            }
+        };
         let validated = (|| {
             let facts = replay.facts();
             self.validate_replay_position(
@@ -624,6 +653,7 @@ fn next_buffered_replay(
     ctx: SegmentStoreContext<'_>,
     remaining_range: &mut Option<BlockHeightRange>,
     buffered: &mut VecDeque<(BlockHeight, ValidatedCanonicalBlockReplay)>,
+    settled_batch_blocks: u32,
 ) -> Result<Option<(BlockHeight, ValidatedCanonicalBlockReplay)>, CanonicalStoreError> {
     if let Some(front) = buffered.pop_front() {
         return Ok(Some(front));
@@ -638,7 +668,7 @@ fn next_buffered_replay(
             range
                 .start
                 .value()
-                .saturating_add(MAX_SETTLED_REPLAY_BATCH_BLOCKS - 1),
+                .saturating_add(settled_batch_blocks.saturating_sub(1)),
         );
         let batch_end = range.end.min(entry.end_block.height).min(batch_limit);
         let supplement = store_access::open_replay_supplement_reader(ctx, &entry)?;

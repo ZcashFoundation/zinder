@@ -19,8 +19,7 @@ use zinder_query::{
     WalletServingReadPair, WalletServingReadiness,
 };
 use zinder_runtime::{
-    OpsEndpointHandle, OpsServer, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-    SupervisedTasks,
+    OpsEndpointHandle, OpsServer, Readiness, ReadinessState, SupervisedRuntime, SupervisedTasks,
 };
 use zinder_testkit::{
     ChainFixture, PublicListenerProbe, WalletServingStoreFixture, next_watch_status,
@@ -50,7 +49,7 @@ async fn wallet_mode_listener_health_follows_readyz_through_readiness_and_shutdo
     ));
     let readiness = Readiness::default();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         LightwalletdGrpcAdapter::new(wallet_query).into_server(),
         zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
@@ -125,11 +124,8 @@ async fn wallet_mode_listener_health_follows_readyz_through_readiness_and_shutdo
 }
 
 pub(super) async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointHandle)> {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let ops_address = reservation.local_addr()?;
-    drop(reservation);
     let handle = zinder_runtime::spawn_ops_endpoint(
-        ops_address,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-compat-lightwalletd",
             service_version: "0.0.0",
@@ -139,5 +135,5 @@ pub(super) async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, O
         readiness.clone(),
     )
     .await?;
-    Ok((ops_address, handle))
+    Ok((handle.local_addr()?, handle))
 }

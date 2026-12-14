@@ -16,8 +16,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
+    ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlock, CompactBlockNullifiers, CompactPool,
+    MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
@@ -27,13 +27,15 @@ use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_source::SourceError;
 use zinder_store::{
     ArtifactFamily, ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
-    CompactBlockSpliceSelection, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
+    ChainEventsResumePoint, CompactBlockSpliceSelection, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS,
+    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+    HeightOrder, StreamCursorTokenV1,
 };
 
 mod broadcast_byte_budget;
 mod cold_transaction;
 mod compact_range_stream;
+mod data_coverage;
 mod forwarded_read;
 mod grpc;
 mod ingest_control;
@@ -45,7 +47,10 @@ mod node_identity;
 mod observed_canonical_reader;
 mod ordered_transactions;
 pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarget};
+mod postgres_canonical_follow;
+mod postgres_mempool_feed;
 mod postgres_serving_readers;
+mod recent_block_warm;
 mod rocksdb_serving_readers;
 pub mod runtime;
 mod served_canonical_reader;
@@ -58,6 +63,9 @@ mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
 
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
+pub use data_coverage::{
+    DataCoveragePolicy, MethodOmission, canonical_chain_coverage_at, canonical_coverage_part,
+};
 pub use forwarded_read::{
     DEFAULT_FORWARDED_HISTORY_STREAM_MAX_CONCURRENT, DEFAULT_FORWARDED_HISTORY_STREAM_MAX_WAITERS,
     DEFAULT_FORWARDED_READ_MAX_CONCURRENT, DEFAULT_FORWARDED_READ_WAIT,
@@ -70,13 +78,13 @@ pub use forwarded_read::{
     MAX_FORWARDED_READ_MAX_CONCURRENT, MAX_FORWARDED_READ_WAIT,
     MAX_FORWARDED_READ_WAITERS_PER_SLOT, MAX_FORWARDED_RESPONSE_MAX_WAITERS,
     MAX_FORWARDED_TRANSACTION_CACHE_BYTES, MAX_FORWARDED_UTXO_RESPONSE_BYTES,
-    MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
+    MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT, TransactionBytesPrefetch,
 };
 pub use grpc::{
-    DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, WALLET_QUERY_FIELD_LIMITS,
-    WalletEndpointMetadata, WalletQueryGrpcAdapter, address_lookup_to_lock_hash,
-    compact_blocks_in_range_header, compact_blocks_in_range_item, parse_transparent_lock,
-    parse_transparent_lookup, status_from_query_error,
+    CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, NativeIndexGrpcAdapter,
+    NativeIndexServers, PostgresLiveMempool, WALLET_INDEX_FIELD_LIMITS, WalletEndpointMetadata,
+    address_lookup_to_lock_hash, compact_blocks_in_range_header, compact_blocks_in_range_item,
+    parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 pub use ingest_control::{
     AdmittedIngestControl, IngestControlAdmissionError, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
@@ -89,10 +97,19 @@ pub use node_broadcast::OrderedBroadcaster;
 pub use ordered_transactions::{
     CanonicalRefill, CompletedCanonicalRefill, PendingTransaction, TransactionsInOrder,
 };
+pub use postgres_canonical_follow::{
+    OpenedPostgresCanonical, PostgresCanonicalFollowError, PostgresCanonicalRefresh,
+    open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
+    spawn_postgres_canonical_refresh,
+};
+pub use postgres_mempool_feed::{
+    PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
+};
 pub use postgres_serving_readers::{
     PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
     map_postgres_store_error,
 };
+pub use recent_block_warm::spawn_recent_block_warm;
 pub use rocksdb_serving_readers::{
     MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,
     RocksDbWalletReader, map_canonical_store_error,
@@ -186,6 +203,32 @@ pub trait WalletQueryApi: Send + Sync + 'static {
             .map(|chain_epoch| chain_epoch.id)
     }
 
+    /// Returns the authenticator of opaque tokens the store serving now
+    /// issues, or `None` when this query issues none.
+    ///
+    /// A follow checkpoint carries a tag from it, so only the store that
+    /// issued the checkpoint accepts it.
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        None
+    }
+
+    /// Reads a block the writer displaced in a reorg by its hash, as the
+    /// archive stood at `at_epoch_id`, or `Ok(None)` when the store had not
+    /// displaced it or no longer archives it.
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `chain.follow.blocks_v1`.
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: zinder_core::BlockHash,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Option<zinder_core::DisplacedBlock>, QueryError> {
+        let _ = (block_hash, at_epoch_id);
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_FOLLOW_BLOCKS_V1,
+        })
+    }
+
     /// Returns the immutable structural capability set derived when this query
     /// was composed and admitted.
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities;
@@ -199,6 +242,12 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// Returns the cached build identity of the selected upstream node, or
     /// `None` while its identity is unknown. This read never contacts a node.
     fn upstream_node_identity(&self) -> Option<zinder_source::NodeBuildIdentity> {
+        None
+    }
+
+    /// Returns the replacement depth the canonical writer admitted with the
+    /// current serving pair, or `None` when its reader does not expose one.
+    fn served_reorg_window_blocks(&self) -> Option<u32> {
         None
     }
 
@@ -275,7 +324,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError>;
+    ) -> Result<CompactBlockAtEpoch, QueryError>;
 
     /// Reads one pre-encoded lightwalletd compact-block wire payload at `height`
     /// directly from canonical `ZSHRNG02` + `ZSTSUP01` or `live_tail_block`, or
@@ -298,7 +347,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     ) -> Result<CompactBlockStream, QueryError> {
         let _ = (block_range, order, at_epoch_id);
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+            capability: zinder_proto::capabilities::CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
         })
     }
 
@@ -311,7 +360,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         _at_epoch_id: Option<ChainEpochId>,
     ) -> Result<CompactBlockStream<CompactBlockNullifiers>, QueryError> {
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
+            capability: zinder_proto::capabilities::CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
         })
     }
 
@@ -411,7 +460,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// errors follow [`Self::transaction`].
     ///
     /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
-    /// for `wallet.read.transaction_status_v1`, so an implementation that does
+    /// for `chain.read.transaction_status_v1`, so an implementation that does
     /// not override it never answers a status-only request with a body read.
     async fn transaction_status(
         &self,
@@ -419,7 +468,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         _at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransactionStatus, QueryError> {
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: zinder_proto::capabilities::WALLET_READ_TRANSACTION_STATUS_V1,
+            capability: zinder_proto::capabilities::CHAIN_READ_TRANSACTION_STATUS_V1,
         })
     }
 
@@ -665,6 +714,21 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         requested_family: ChainEventStreamFamily,
     ) -> Result<ChainEventStreamResume, QueryError>;
 
+    /// Reads one admitted epoch together with the cursor that resumes
+    /// `family`'s chain-event stream exactly after it.
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `chain.events.resume_point_v1`.
+    async fn chain_events_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, QueryError> {
+        let _ = family;
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_EVENTS_RESUME_POINT_V1,
+        })
+    }
+
     /// Broadcasts a raw transaction without mutating canonical storage.
     async fn broadcast_transaction(
         &self,
@@ -687,13 +751,27 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
         None
     }
+
+    /// Returns the data coverage a response at `chain_epoch` states.
+    ///
+    /// `None` means the query does not state coverage for it, and a consumer
+    /// treats every data class as not covered.
+    fn chain_coverage_at(&self, _chain_epoch: &ChainEpoch) -> Option<zinder_core::ChainCoverage> {
+        None
+    }
+
+    /// Returns the data coverage policy discovery states, or `None` when the
+    /// query does not state one.
+    fn data_coverage_policy(&self) -> Option<DataCoveragePolicy> {
+        None
+    }
 }
 
 /// Maximum compact-block count of one bounded range read.
 ///
 /// It bounds [`WalletQueryApi::compact_blocks_in_range_up_to`] and
 /// `CompactNullifiersInRange`. `CompactBlocksInRange` streams wider ranges on
-/// a query that advertises `wallet.read.wide_compact_block_range_v1`. The
+/// a query that advertises `chain.read.wide_compact_block_range_v1`. The
 /// value is the protocol's [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
 pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
@@ -739,7 +817,7 @@ pub const FULL_BLOCK_STREAM_CHANNEL_CAPACITY: usize = 4;
 pub const MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES: u32 =
     zinder_core::MAX_TRANSPARENT_ADDRESSES_PER_BATCH as u32;
 
-/// Metric pair the `WalletQuery` adapter emits per request.
+/// Metric pair the native index adapter emits per request.
 const QUERY_RPC_METRICS: zinder_runtime::RpcMetricNames =
     zinder_runtime::RpcMetricNames::for_service(
         "zinder_query_request_duration_seconds",
@@ -752,10 +830,10 @@ const QUERY_RPC_METRICS: zinder_runtime::RpcMetricNames =
 /// the gRPC server records its first request. Delegates the RPC metric pair
 /// to [`zinder_runtime::describe_rpc_metrics`] so every Zinder service
 /// shares one description template; the compact-block-range, tree-state
-/// rebuild, and broadcast budget metrics are `WalletQuery`-specific and stay
+/// rebuild, and broadcast budget metrics are specific to the native index and stay
 /// registered here.
 pub fn describe_request_metrics() {
-    zinder_runtime::describe_rpc_metrics(QUERY_RPC_METRICS, "WalletQuery");
+    zinder_runtime::describe_rpc_metrics(QUERY_RPC_METRICS, "ChainIndex and WalletIndex");
     metrics::describe_histogram!(
         "zinder_query_compact_block_range_block_count",
         metrics::Unit::Count,
@@ -814,6 +892,9 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::UnsupportedShieldedProtocol { .. }) => "unsupported_shielded_protocol",
         Some(QueryError::ChainEventCursorInvalid { .. }) => "chain_event_cursor_invalid",
         Some(QueryError::ChainEventCursorExpired { .. }) => "chain_event_cursor_expired",
+        Some(QueryError::ChainEventStoreReplaced { .. }) => "store_replaced",
+        Some(QueryError::FollowCheckpointInvalid { .. }) => "follow_checkpoint_invalid",
+        Some(QueryError::ResnapshotRequired { .. }) => "resnapshot_required",
         Some(QueryError::TransparentHistoryCursorInvalid { .. }) => {
             "transparent_history_cursor_invalid"
         }
@@ -857,7 +938,7 @@ fn usize_to_u32_saturating(amount: usize) -> u32 {
     u32::try_from(amount).unwrap_or(u32::MAX)
 }
 
-/// Records duration + outcome for a `WalletQuery` RPC that the gRPC adapter
+/// Records duration + outcome for a native index RPC that the gRPC adapter
 /// proxies to the colocated ingest-control writer.
 ///
 /// Shares the `zinder_query_request_*` metric names with
@@ -959,11 +1040,11 @@ pub struct BlockHeaderAtEpoch {
 
 /// Single compact block response bound to one chain epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CompactBlock {
+pub struct CompactBlockAtEpoch {
     /// Chain epoch used to answer the query.
     pub chain_epoch: ChainEpoch,
     /// Compact block artifact at the requested height.
-    pub compact_block: CompactBlockArtifact,
+    pub compact_block: CompactBlock,
 }
 
 /// Pre-encoded single compact block wire payload bound to one chain epoch.
@@ -984,7 +1065,7 @@ pub struct CompactBlockRange {
     /// or the part of it a byte-bounded read kept.
     pub block_range: BlockHeightRange,
     /// Compact block artifacts in ascending height order.
-    pub compact_blocks: Vec<CompactBlockArtifact>,
+    pub compact_blocks: Vec<CompactBlock>,
 }
 
 /// Full serialized block response bound to one chain epoch.
@@ -1019,7 +1100,7 @@ pub struct FullBlockStream {
 /// failure arrives as a terminal `Err` after the blocks already delivered,
 /// and dropping the receiver stops the backing producer.
 #[derive(Debug)]
-pub struct CompactBlockStream<Block = CompactBlockArtifact> {
+pub struct CompactBlockStream<Block = CompactBlock> {
     /// Chain epoch every delivered block is read under.
     pub chain_epoch: ChainEpoch,
     /// Compact blocks in the requested order, then optionally one terminal error.
@@ -1313,6 +1394,30 @@ pub enum QueryError {
         reason: &'static str,
     },
 
+    /// A chain-event cursor was issued by a store that has since been
+    /// replaced, so the caller must rebuild its state from a new resume point.
+    #[error("chain-event cursor was issued by a replaced store: {reason}")]
+    ChainEventStoreReplaced {
+        /// Why the cursor names another store.
+        reason: &'static str,
+    },
+
+    /// Follow checkpoint failed validation: it is malformed, names another
+    /// family, or another store or network issued it.
+    #[error("follow checkpoint is invalid: {reason}")]
+    FollowCheckpointInvalid {
+        /// Checkpoint validation failure reason.
+        reason: &'static str,
+    },
+
+    /// A follow stream cannot reach a block the caller's state still holds,
+    /// so the caller must rebuild its state from a fresh snapshot.
+    #[error("follow stream needs a fresh snapshot: {reason}")]
+    ResnapshotRequired {
+        /// Why no trusted resume point exists.
+        reason: &'static str,
+    },
+
     /// Chain-event cursor points before retained event history.
     #[error(
         "chain-event cursor expired: event sequence {event_sequence}, oldest retained {oldest_retained_sequence}"
@@ -1445,10 +1550,10 @@ pub enum QueryError {
         max_concurrent_replays: NonZeroU32,
     },
 
-    /// The adapter already serves its limit of open native
-    /// `CompactBlocksInRange` streams.
+    /// The adapter already serves its limit of open native compact-block
+    /// streams: `CompactBlocksInRange` calls and `FollowBlocks` passes.
     #[error(
-        "this server already serves {max_streams} CompactBlocksInRange streams; retry after a short delay"
+        "this server already serves {max_streams} compact-block streams; retry after a short delay"
     )]
     CompactBlockStreamLimitReached {
         /// Most streams the adapter serves at once.
@@ -1550,6 +1655,57 @@ impl QueryError {
         )
     }
 
+    /// Returns the epoch of a `PostgreSQL` snapshot whose read failed because
+    /// a reorg replaced or lowered its pinned tip, which no later snapshot
+    /// serves.
+    pub(crate) fn postgres_pin_lost_to_reorg(&self) -> Option<ChainEpochId> {
+        let zinder_postgres::PostgresStoreError::SnapshotInvalidated { epoch_id, reason } =
+            self.postgres_snapshot_invalidation()?
+        else {
+            return None;
+        };
+        matches!(
+            reason,
+            zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { .. }
+                | zinder_postgres::PostgresSnapshotInvalidation::TipLowered { .. }
+        )
+        .then(|| ChainEpochId::new(*epoch_id))
+    }
+
+    /// Returns the `PostgreSQL` store error behind a reader invalidated
+    /// because its snapshot no longer matches the store.
+    pub(crate) fn postgres_snapshot_invalidation(
+        &self,
+    ) -> Option<&zinder_postgres::PostgresStoreError> {
+        let Self::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = self else {
+            return None;
+        };
+        // Shared replays retain the original storage error in an Arc.
+        let source = if let Some(StorageReadError::ReaderInvalidated {
+            source: replay_source,
+        }) = source
+            .downcast_ref::<Arc<StorageReadError>>()
+            .map(Arc::as_ref)
+        {
+            replay_source
+        } else {
+            source
+        };
+        source
+            .downcast_ref::<zinder_postgres::PostgresStoreError>()
+            .or_else(|| {
+                source
+                    .downcast_ref::<Arc<zinder_postgres::PostgresStoreError>>()
+                    .map(Arc::as_ref)
+            })
+            .filter(|error| {
+                matches!(
+                    error,
+                    zinder_postgres::PostgresStoreError::SnapshotInvalidated { .. }
+                )
+            })
+    }
+
     fn from_storage_read(
         error: StorageReadError,
         storage_failure: fn(StorageReadError) -> Self,
@@ -1572,6 +1728,9 @@ impl QueryError {
             },
             StorageReadError::ChainEventCursorInvalid { reason } => {
                 Self::ChainEventCursorInvalid { reason }
+            }
+            StorageReadError::ChainEventStoreReplaced { reason } => {
+                Self::ChainEventStoreReplaced { reason }
             }
             StorageReadError::ReadTaskFailed { reason } => Self::BlockingTaskFailed { reason },
             StorageReadError::ArtifactCorrupt { family, reason } => {
@@ -1614,6 +1773,9 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
+            Self::ChainEventStoreReplaced { .. } => ErrorReason::StoreReplaced,
+            Self::FollowCheckpointInvalid { .. } => ErrorReason::FollowCheckpointInvalid,
+            Self::ResnapshotRequired { .. } => ErrorReason::ResnapshotRequired,
             Self::ChainEpochPinUnavailable { .. }
             | Self::VisibleTipPinUnavailable { .. }
             | Self::CompactRangeEpochUnavailable { .. } => ErrorReason::ChainEpochPinUnavailable,
@@ -1744,10 +1906,13 @@ mod error_reason_tests {
             QueryError::TransparentHistoryCursorInvalid { reason: "probe" },
             QueryError::InvalidAddress { reason: "probe" },
             QueryError::ChainEventCursorInvalid { reason: "probe" },
+            QueryError::FollowCheckpointInvalid { reason: "probe" },
+            QueryError::ResnapshotRequired { reason: "probe" },
             QueryError::ChainEventCursorExpired {
                 event_sequence: 1,
                 oldest_retained_sequence: 2,
             },
+            QueryError::ChainEventStoreReplaced { reason: "probe" },
             QueryError::ChainEpochPinUnavailable {
                 chain_epoch_id: ChainEpochId::new(1),
             },

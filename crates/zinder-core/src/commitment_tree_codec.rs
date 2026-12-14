@@ -1127,6 +1127,35 @@ impl CommitmentTreeAccumulator {
         })
     }
 
+    /// Produces [`Self::validated_frontiers`], reusing the root of each
+    /// frontier in `known` whose bytes a pool encodes to.
+    ///
+    /// Every [`CommitmentTreeFrontier`] holds the root derived from its own
+    /// bytes, so a pool whose canonical encoding equals a known frontier's
+    /// bytes has that frontier's root. Each pool is still encoded, decoded,
+    /// re-encoded, and compared with any root the accumulator holds; only
+    /// the root derivation is replaced. Live following passes the node's
+    /// decoded tree state, which derived these roots on another thread,
+    /// so the per-thread memo alone would derive each one again.
+    pub fn validated_frontiers_reusing(
+        &mut self,
+        known: &CommitmentTreeFrontiers,
+    ) -> Result<CommitmentTreeFrontiers, CommitmentTreeAccumulatorError> {
+        for frontier in [&known.sapling, &known.orchard, &known.ironwood]
+            .into_iter()
+            .flatten()
+        {
+            with_frontier_root_memo(|memo| {
+                memo.insert(
+                    frontier.protocol,
+                    &frontier.final_state_bytes,
+                    frontier.final_root,
+                );
+            });
+        }
+        self.validated_frontiers()
+    }
+
     /// Produces canonical checkpoints whose encodings are checked against the
     /// in-memory frontiers instead of a node's tree state.
     ///
@@ -4002,6 +4031,61 @@ mod tests {
         encode_next_snapshot_as(lost_commitment);
         assert!(rejects_another_tree(&accumulator.cross_checked_frontiers()));
         assert_eq!(accumulator.cross_checked_frontiers()?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn live_validation_reuses_the_roots_of_a_matching_node_tree_state() -> TestResult {
+        let block = BlockCommitments {
+            sapling: vec![commitment(1)],
+            orchard: vec![commitment(2)],
+            ..BlockCommitments::default()
+        };
+        let source = NodeTrees::after(&block)?.checkpoint()?;
+        let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            &pool_activations(1, 1, 1)?,
+        )?;
+        append_block(&mut accumulator, &block)?;
+
+        forget_derived_roots();
+        let derived_before = root_computations();
+        let reused = accumulator.validated_frontiers_reusing(&source)?;
+        assert_eq!(reused, source);
+        assert_eq!(root_computations(), derived_before);
+
+        forget_derived_roots();
+        let derived_before = root_computations();
+        assert_eq!(accumulator.validated_frontiers()?, source);
+        assert!(root_computations() > derived_before);
+        Ok(())
+    }
+
+    #[test]
+    fn live_validation_derives_a_root_the_node_tree_state_does_not_hold() -> TestResult {
+        let block = BlockCommitments {
+            sapling: vec![commitment(1)],
+            ..BlockCommitments::default()
+        };
+        let other = BlockCommitments {
+            sapling: vec![commitment(3)],
+            ..BlockCommitments::default()
+        };
+        let source = NodeTrees::after(&block)?.checkpoint()?;
+        let unrelated = NodeTrees::after(&other)?.checkpoint()?;
+        let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            &pool_activations(1, 1, 1)?,
+        )?;
+        append_block(&mut accumulator, &block)?;
+
+        forget_derived_roots();
+        let derived_before = root_computations();
+        let validated = accumulator.validated_frontiers_reusing(&unrelated)?;
+        assert_eq!(validated, source);
+        assert!(root_computations() > derived_before);
         Ok(())
     }
 

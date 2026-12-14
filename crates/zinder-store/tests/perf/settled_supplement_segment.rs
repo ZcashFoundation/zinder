@@ -5,7 +5,7 @@ use std::{error::Error, time::Instant};
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlockArtifact, CompactChainMetadata,
+    CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
     LockTime, Network, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
@@ -145,7 +145,7 @@ fn build_dense_shielded_txs() -> Vec<CompactTransaction> {
         .collect()
 }
 
-fn build_dense_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFacts {
+fn build_dense_canonical_facts(block: &CompactBlock) -> CanonicalBlockFacts {
     let header = BlockHeaderArtifact::new(
         block.height(),
         block.block_hash(),
@@ -261,7 +261,7 @@ fn write_perf_pair(
             &mixed_tx,
             &dense_shielded_txs,
         );
-        let block = CompactBlockArtifact::new(
+        let block = CompactBlock::new(
             BlockId::new(BlockHeight::new(height_val), det_hash(height_val)),
             det_hash(height_val - 1),
             1_735_000_000 + abs,

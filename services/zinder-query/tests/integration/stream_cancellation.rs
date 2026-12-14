@@ -44,13 +44,14 @@ use zinder_core::{
     BlockHeight, BlockHeightRange, Network, TransactionId, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus, TransparentUnspentOutput,
 };
-use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::{chain, wallet};
 use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, SpendStatusReadEnd, StorageReadError,
-    TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, WalletEndpointMetadata, WalletProjectionReader,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader, SpendStatusReadEnd,
+    StorageReadError, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, WalletEndpointMetadata,
+    WalletProjectionReader, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_store::RawBlobRetention;
+use zinder_testkit::NativeIndexClients;
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 use zinder_wallet_projection::{
     WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -75,10 +76,11 @@ const PARALLEL_READERS_DEADLINE: Duration = Duration::from_secs(20);
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests() -> Result<()> {
     let server_addr = commit_store_and_spawn_grpc().await?;
-    let mut client = WalletQueryClient::connect(server_addr).await?;
+    let mut client = NativeIndexClients::connect(server_addr).await?;
 
     let mut first_stream = client
-        .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+        .chain
+        .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
@@ -94,7 +96,7 @@ async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests(
     assert!(
         matches!(
             first_chunk.body,
-            Some(wallet::compact_blocks_in_range_chunk::Body::Header(_))
+            Some(chain::compact_blocks_in_range_chunk::Body::Header(_))
         ),
         "first stream's first chunk must be its chain-view header"
     );
@@ -104,7 +106,8 @@ async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests(
     drop(first_stream);
 
     let mut second_stream = client
-        .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+        .chain
+        .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
@@ -117,10 +120,10 @@ async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests(
     let mut second_block_count: u32 = 0;
     while let Some(chunk) = second_stream.next().await {
         match chunk?.body {
-            Some(wallet::compact_blocks_in_range_chunk::Body::Header(_)) => {
+            Some(chain::compact_blocks_in_range_chunk::Body::Header(_)) => {
                 second_header_count = second_header_count.saturating_add(1);
             }
-            Some(wallet::compact_blocks_in_range_chunk::Body::Item(_)) => {
+            Some(chain::compact_blocks_in_range_chunk::Body::Item(_)) => {
                 second_block_count = second_block_count.saturating_add(1);
             }
             None => return Err(eyre!("second-stream chunk carried no body")),
@@ -137,10 +140,11 @@ async fn dropping_compact_block_range_stream_does_not_break_subsequent_requests(
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_full_block_range_stream_does_not_break_subsequent_requests() -> Result<()> {
     let server_addr = commit_store_and_spawn_grpc().await?;
-    let mut client = WalletQueryClient::connect(server_addr).await?;
+    let mut client = NativeIndexClients::connect(server_addr).await?;
 
     let mut first_stream = client
-        .full_blocks_in_range(wallet::FullBlocksInRangeRequest {
+        .chain
+        .full_blocks_in_range(chain::FullBlocksInRangeRequest {
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
@@ -162,7 +166,8 @@ async fn dropping_full_block_range_stream_does_not_break_subsequent_requests() -
     drop(first_stream);
 
     let mut second_stream = client
-        .full_blocks_in_range(wallet::FullBlocksInRangeRequest {
+        .chain
+        .full_blocks_in_range(chain::FullBlocksInRangeRequest {
             start_height: 1,
             end_height: COMMITTED_BLOCK_COUNT,
             at_epoch_id: None,
@@ -194,9 +199,10 @@ async fn parallel_compact_block_range_readers_all_drain_to_completion() -> Resul
         .map(|_| {
             let server_addr = server_addr.clone();
             tokio::spawn(async move {
-                let mut client = WalletQueryClient::connect(server_addr).await?;
+                let mut client = NativeIndexClients::connect(server_addr).await?;
                 let mut stream = client
-                    .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+                    .chain
+                    .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
                         start_height: 1,
                         end_height: COMMITTED_BLOCK_COUNT,
                         at_epoch_id: None,
@@ -209,7 +215,7 @@ async fn parallel_compact_block_range_readers_all_drain_to_completion() -> Resul
                 while let Some(chunk) = stream.next().await {
                     if matches!(
                         chunk?.body,
-                        Some(wallet::compact_blocks_in_range_chunk::Body::Item(_))
+                        Some(chain::compact_blocks_in_range_chunk::Body::Item(_))
                     ) {
                         received = received.saturating_add(1);
                     }
@@ -257,22 +263,24 @@ async fn shutdown_ends_an_open_chain_events_stream_and_drains_the_server() -> Re
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server_addr = format!("http://{}", listener.local_addr()?);
     let server_shutdown = shutdown.clone();
+    let servers = grpc_adapter.into_servers();
     let server = tokio::spawn(async move {
         zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
-            .add_service(grpc_adapter.into_server())
+            .add_service(servers.chain)
+            .add_service(servers.wallet)
             .serve_with_incoming_shutdown(listener, server_shutdown.cancelled_owned())
             .await
     });
-    let mut client = WalletQueryClient::connect(server_addr).await?;
+    let mut client = NativeIndexClients::connect(server_addr).await?;
     let mut events = client
-        .chain_events(wallet::ChainEventsRequest {
-            start: Some(wallet::EventStreamStart {
-                position: Some(wallet::event_stream_start::Position::LiveTail(
-                    wallet::LiveTail {},
+        .chain
+        .chain_events(chain::ChainEventsRequest {
+            start: Some(chain::EventStreamStart {
+                position: Some(chain::event_stream_start::Position::LiveTail(
+                    chain::LiveTail {},
                 )),
             }),
-            family: wallet::ChainEventStreamFamily::Visible as i32,
-            address_filter: Vec::new(),
+            family: chain::ChainEventStreamFamily::Visible as i32,
         })
         .await?
         .into_inner();
@@ -321,8 +329,9 @@ async fn cancelling_an_unspent_output_stream_stops_its_storage_reads_and_release
         .initial_stream_window_size(Some(STALLED_CLIENT_STREAM_WINDOW_BYTES))
         .connect()
         .await?;
-    let mut client = WalletQueryClient::new(channel);
+    let mut client = NativeIndexClients::new(channel);
     let mut stream = client
+        .wallet
         .transparent_address_unspent_outputs(wallet::TransparentAddressUnspentOutputsRequest {
             address: Some(wallet::AddressLookup {
                 selector: Some(wallet::address_lookup::Selector::LockHash(
@@ -422,7 +431,7 @@ async fn spawn_unspent_output_server(output_count: u32) -> Result<(String, Serve
         WalletServingPairSlot::new(Arc::clone(&pair)),
         ingest_control,
     );
-    let grpc_adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let grpc_adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let server_addr = spawn_wallet_query_server(grpc_adapter, store_fixture).await?;
     Ok((server_addr, ServedPair { pair, page_reads }))
 }
@@ -496,7 +505,7 @@ impl WalletProjectionReader for CountingWalletReader {
 }
 
 type ServingAdapter =
-    WalletQueryGrpcAdapter<WalletServingQuery<(), zinder_query::AdmittedIngestControl>>;
+    NativeIndexGrpcAdapter<WalletServingQuery<(), zinder_query::AdmittedIngestControl>>;
 
 async fn commit_store_and_spawn_grpc() -> Result<String> {
     let (grpc_adapter, store_fixture) = commit_store_and_build_adapter().await?;
@@ -520,7 +529,7 @@ async fn commit_store_and_build_adapter() -> Result<(ServingAdapter, WalletServi
         WalletServingPairSlot::new(serving_pair),
         ingest_control,
     );
-    let grpc_adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let grpc_adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     Ok((grpc_adapter, store_fixture))
 }
 
@@ -530,10 +539,12 @@ async fn spawn_wallet_query_server(
 ) -> Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let listen_addr = listener.local_addr()?;
+    let servers = grpc_adapter.into_servers();
     let _server_task = tokio::spawn(async move {
         let server_result =
             zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
-                .add_service(grpc_adapter.into_server())
+                .add_service(servers.chain)
+                .add_service(servers.wallet)
                 .serve_with_incoming(listener)
                 .await;
         drop(store_fixture);

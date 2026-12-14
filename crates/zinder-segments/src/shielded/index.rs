@@ -342,12 +342,20 @@ pub trait ShieldedFrameCheckTimer: Send + Sync {
     fn record(&self, check: ShieldedFrameCheck, elapsed: Duration);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadVerificationState {
+    VerifiedAtAdmission,
+    AdmittedKernelVerified,
+    Deferred,
+}
+
 /// Compact in-memory `ZSHRNG02` index (`12 B/block` externally authenticated,
 /// `12.5 B/block` portable) supporting sans-I/O range planning and verification.
 pub struct SettledShieldedSegmentIndex {
     identity: ShieldedSegmentIdentity,
     integrity: IndexPageIntegrity,
     reverify_payloads: bool,
+    payload_verification: PayloadVerificationState,
     latch_failed_rows: bool,
     slab_offset: u64,
     slab_len: u32,
@@ -443,6 +451,7 @@ impl SettledShieldedSegmentIndex {
             identity: *expected,
             integrity,
             reverify_payloads: matches!(integrity, IndexPageIntegrity::PortablePageDigests),
+            payload_verification: PayloadVerificationState::VerifiedAtAdmission,
             latch_failed_rows: true,
             slab_offset: header.slab_offset,
             slab_len,
@@ -457,6 +466,27 @@ impl SettledShieldedSegmentIndex {
     pub(super) fn for_http_downloads(mut self) -> Self {
         self.latch_failed_rows = false;
         self
+    }
+
+    /// Skips the payload digest on each row's first read, which then checks
+    /// only the row's wire fields.
+    ///
+    /// The caller must already have checked every payload of this exact file
+    /// against this index, and the storage must authenticate that file on
+    /// every read, as kernel `fs-verity` does. Otherwise a payload that
+    /// disagrees with its row's digest is served. An index that checks the
+    /// payload digest on every read keeps doing so.
+    // Hidden because only the canonical store holds that evidence.
+    #[doc(hidden)]
+    pub const fn admit_payloads(&mut self) {
+        self.payload_verification = PayloadVerificationState::AdmittedKernelVerified;
+    }
+
+    /// Marks this index as backed by a deferred payload scan whose interior
+    /// rows' `pool_presence` masks have not yet been verified against payloads.
+    #[doc(hidden)]
+    pub const fn defer_payload_verification(&mut self) {
+        self.payload_verification = PayloadVerificationState::Deferred;
     }
 
     /// Times every payload-digest and wire check this index runs with
@@ -949,9 +979,16 @@ impl SettledShieldedSegmentIndex {
         let block_count = index_range.len();
         let mut steps = Vec::new();
         let mut idx = index_range.start;
+        let payloads_deferred = self.payload_verification == PayloadVerificationState::Deferred;
         while idx < index_range.end {
-            if can_skip_slab(&self.rows[idx], selection) {
-                let run_end = find_skip_run_end(&self.rows, idx, index_range.end, selection);
+            if can_skip_slab(&self.rows[idx], selection, payloads_deferred) {
+                let run_end = find_skip_run_end(
+                    &self.rows,
+                    idx,
+                    index_range.end,
+                    selection,
+                    payloads_deferred,
+                );
                 let index_byte_range = Some(self.step_index_byte_range(idx..run_end)?);
                 steps.push(ShieldedReadStep {
                     segment_sha256: self.identity.sha256,
@@ -963,7 +1000,13 @@ impl SettledShieldedSegmentIndex {
                 idx = run_end;
                 continue;
             }
-            let span_end = find_slab_span_end(&self.rows, idx, index_range.end, selection);
+            let span_end = find_slab_span_end(
+                &self.rows,
+                idx,
+                index_range.end,
+                selection,
+                payloads_deferred,
+            );
             self.append_slab_steps(idx..span_end, &mut steps)?;
             idx = span_end;
         }
@@ -1374,8 +1417,11 @@ impl SettledShieldedSegmentIndex {
             ));
         }
         let payload = &frame[FRAME_PREFIX_LEN..];
-        let need_index_checks = self.reverify_payloads || state != VALIDATION_VALID;
-        if !need_index_checks {
+        let first_read = state != VALIDATION_VALID;
+        let payloads_admitted =
+            self.payload_verification == PayloadVerificationState::AdmittedKernelVerified;
+        let check_digest = self.reverify_payloads || (first_read && !payloads_admitted);
+        if !check_digest && !first_read {
             return Ok(());
         }
         let index_view = verified_index.ok_or_else(|| {
@@ -1384,15 +1430,17 @@ impl SettledShieldedSegmentIndex {
             )
         })?;
         let entry = index_view.entry(row_idx)?;
-        let payload_digest = self.timed_frame_check(ShieldedFrameCheck::PayloadDigest, || {
-            <[u8; 32]>::from(Sha256::digest(payload))
-        });
-        if payload_digest != entry.payload_sha256 {
-            return Err(SettledShieldedSegmentError::PayloadIntegrity(
-                "shielded segment payload SHA-256 mismatch on read".to_owned(),
-            ));
+        if check_digest {
+            let payload_digest = self.timed_frame_check(ShieldedFrameCheck::PayloadDigest, || {
+                <[u8; 32]>::from(Sha256::digest(payload))
+            });
+            if payload_digest != entry.payload_sha256 {
+                return Err(SettledShieldedSegmentError::PayloadIntegrity(
+                    "shielded segment payload SHA-256 mismatch on read".to_owned(),
+                ));
+            }
         }
-        if state != VALIDATION_VALID {
+        if first_read {
             let height = self.height_at(row_idx)?;
             let prev_hash_wire = if row_idx == 0 {
                 self.first_prev_hash_wire
@@ -1839,9 +1887,19 @@ fn decode_wire_hash(
     })
 }
 
-fn can_skip_slab(row: &CompactShieldedRow, selection: ShieldedProjectionSelection) -> bool {
+fn can_skip_slab(
+    row: &CompactShieldedRow,
+    selection: ShieldedProjectionSelection,
+    payloads_deferred: bool,
+) -> bool {
+    let row_state = row.validation_state();
+    let pool_presence_trusted = if payloads_deferred {
+        row_state == VALIDATION_VALID
+    } else {
+        row_state != VALIDATION_INVALID
+    };
     selection.nullifiers_only
-        && row.validation_state() != VALIDATION_INVALID
+        && pool_presence_trusted
         && !row
             .pool_presence
             .intersects(selection.requested_pool_mask())
@@ -1860,9 +1918,10 @@ fn find_skip_run_end(
     start: usize,
     limit: usize,
     selection: ShieldedProjectionSelection,
+    payloads_deferred: bool,
 ) -> usize {
     let mut end = start;
-    while end < limit && can_skip_slab(&rows[end], selection) {
+    while end < limit && can_skip_slab(&rows[end], selection, payloads_deferred) {
         end += 1;
     }
     end
@@ -1873,9 +1932,10 @@ fn find_slab_span_end(
     start: usize,
     limit: usize,
     selection: ShieldedProjectionSelection,
+    payloads_deferred: bool,
 ) -> usize {
     let mut end = start;
-    while end < limit && !can_skip_slab(&rows[end], selection) {
+    while end < limit && !can_skip_slab(&rows[end], selection, payloads_deferred) {
         end += 1;
     }
     end
@@ -1928,4 +1988,49 @@ fn flush_packed_blocks(
         offset = end;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU8;
+
+    use super::*;
+    use crate::shielded::format::VALIDATION_UNVALIDATED;
+
+    fn empty_row() -> CompactShieldedRow {
+        CompactShieldedRow {
+            slab_rel_offset: 0,
+            native_bytes: 0,
+            pool_presence: PoolPresenceMask::EMPTY,
+            row_flags: 0,
+            validation_state: AtomicU8::new(VALIDATION_UNVALIDATED),
+        }
+    }
+
+    #[test]
+    fn deferred_unvalidated_rows_do_not_skip_slab_reads() {
+        let selection = ShieldedProjectionSelection::new(true, true, true, true);
+        let row = empty_row();
+
+        assert!(
+            !can_skip_slab(&row, selection, true),
+            "deferred unvalidated rows must read the slab before trusting pool_presence"
+        );
+        assert!(
+            can_skip_slab(&row, selection, false),
+            "non-deferred rows may skip empty slabs on nullifiers-only requests"
+        );
+
+        row.mark_valid();
+        assert!(
+            can_skip_slab(&row, selection, true),
+            "validated rows may skip empty slabs even while the stride scan is deferred"
+        );
+
+        row.mark_invalid();
+        assert!(
+            !can_skip_slab(&row, selection, false),
+            "invalid rows must never skip slab reads"
+        );
+    }
 }

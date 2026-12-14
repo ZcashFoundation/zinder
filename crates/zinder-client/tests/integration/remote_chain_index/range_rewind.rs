@@ -31,7 +31,7 @@ use zinder_client::{
 use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_proto::{
     status_with_reason_and_metadata,
-    v1::{ops::ErrorReason, wallet},
+    v1::{chain, ops::ErrorReason},
     wire::encode_compact_range_settled_tip,
 };
 
@@ -85,13 +85,14 @@ fn branch(epoch: u64, heights: std::ops::RangeInclusive<u32>) -> Result<Vec<Bloc
     heights.map(|height| block_id(epoch, height)).collect()
 }
 
-fn chain_view(epoch: u64) -> wallet::ChainView {
-    let tip = |height| wallet::BlockTip {
+fn chain_view(epoch: u64) -> chain::ChainView {
+    let tip = |height| chain::BlockTip {
         height,
         hash: hash_hex(epoch, height),
     };
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+    chain::ChainView {
+        coverage: None,
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
@@ -107,22 +108,23 @@ fn chain_view(epoch: u64) -> wallet::ChainView {
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         }),
-        indexed_tip: None,
+        materialized_tip: None,
         upstream_tip: None,
         materialized_views: None,
+        freshness: None,
     }
 }
 
-fn block_chunk(epoch: u64, height: u32) -> wallet::CompactBlocksInRangeChunk {
-    wallet::CompactBlocksInRangeChunk {
-        body: Some(wallet::compact_blocks_in_range_chunk::Body::Item(
-            wallet::CompactBlock {
+fn block_chunk(epoch: u64, height: u32) -> chain::CompactBlocksInRangeChunk {
+    chain::CompactBlocksInRangeChunk {
+        body: Some(chain::compact_blocks_in_range_chunk::Body::Item(
+            chain::CompactBlock {
                 height,
                 block_hash: hash_hex(epoch, height),
                 previous_block_hash: hash_hex(epoch, height.saturating_sub(1)),
                 time: height,
                 transactions: Vec::new(),
-                chain_metadata: Some(wallet::CompactChainMetadata::default()),
+                chain_metadata: Some(chain::CompactChainMetadata::default()),
             },
         )),
     }
@@ -161,7 +163,7 @@ impl ReorgedEndpoint {
 }
 
 impl NamedService for ReorgedEndpoint {
-    const NAME: &'static str = wallet::wallet_query_server::SERVICE_NAME;
+    const NAME: &'static str = chain::chain_index_server::SERVICE_NAME;
 }
 
 impl Service<http::Request<Body>> for ReorgedEndpoint {
@@ -178,12 +180,12 @@ impl Service<http::Request<Body>> for ReorgedEndpoint {
         Box::pin(async move {
             let path = request.uri().path().to_owned();
             Ok(match path.as_str() {
-                "/zinder.v1.wallet.WalletQuery/ServerInfo" => {
+                "/zinder.v1.chain.ChainIndex/ServerInfo" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(VisibleTipPinServerInfo, request)
                         .await
                 }
-                "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => {
+                "/zinder.v1.chain.ChainIndex/VisibleTipBlock" => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(ReorgedTip, request)
                         .await
@@ -202,11 +204,11 @@ impl Service<http::Request<Body>> for ReorgedEndpoint {
 #[derive(Clone, Copy)]
 struct VisibleTipPinServerInfo;
 
-impl UnaryService<wallet::ServerInfoRequest> for VisibleTipPinServerInfo {
-    type Response = wallet::ServerInfoResponse;
+impl UnaryService<chain::ServerInfoRequest> for VisibleTipPinServerInfo {
+    type Response = chain::ServerInfoResponse;
     type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
 
-    fn call(&mut self, _: Request<wallet::ServerInfoRequest>) -> Self::Future {
+    fn call(&mut self, _: Request<chain::ServerInfoRequest>) -> Self::Future {
         ready(Ok(Response::new(
             super::super::visible_tip_pin_server_info(),
         )))
@@ -217,14 +219,14 @@ impl UnaryService<wallet::ServerInfoRequest> for VisibleTipPinServerInfo {
 #[derive(Clone, Copy)]
 struct ReorgedTip;
 
-impl UnaryService<wallet::VisibleTipBlockRequest> for ReorgedTip {
-    type Response = wallet::VisibleTipBlockResponse;
+impl UnaryService<chain::VisibleTipBlockRequest> for ReorgedTip {
+    type Response = chain::VisibleTipBlockResponse;
     type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
 
-    fn call(&mut self, _: Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
-        ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
+    fn call(&mut self, _: Request<chain::VisibleTipBlockRequest>) -> Self::Future {
+        ready(Ok(Response::new(chain::VisibleTipBlockResponse {
             chain_view: Some(chain_view(REORGED_EPOCH)),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: TIP,
                 block_hash: hash_hex(REORGED_EPOCH, TIP),
             }),
@@ -233,15 +235,15 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for ReorgedTip {
 }
 
 type RangeChunks = futures_util::stream::Iter<
-    std::vec::IntoIter<std::result::Result<wallet::CompactBlocksInRangeChunk, Status>>,
+    std::vec::IntoIter<std::result::Result<chain::CompactBlocksInRangeChunk, Status>>,
 >;
 
-impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndpoint {
-    type Response = wallet::CompactBlocksInRangeChunk;
+impl ServerStreamingService<chain::CompactBlocksInRangeRequest> for ReorgedEndpoint {
+    type Response = chain::CompactBlocksInRangeChunk;
     type ResponseStream = RangeChunks;
     type Future = Ready<std::result::Result<Response<Self::ResponseStream>, Status>>;
 
-    fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
+    fn call(&mut self, request: Request<chain::CompactBlocksInRangeRequest>) -> Self::Future {
         let request = request.into_inner();
         let epoch = match request.at_visible_tip {
             Some(tip) if tip.hash == hash_hex(REORGED_EPOCH, TIP) => REORGED_EPOCH,
@@ -252,8 +254,8 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndp
         } else {
             request.end_height
         };
-        let header = wallet::CompactBlocksInRangeChunk {
-            body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
+        let header = chain::CompactBlocksInRangeChunk {
+            body: Some(chain::compact_blocks_in_range_chunk::Body::Header(
                 chain_view(epoch),
             )),
         };

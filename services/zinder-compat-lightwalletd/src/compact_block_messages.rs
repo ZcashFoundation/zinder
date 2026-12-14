@@ -2,8 +2,8 @@
 
 use tonic::Status;
 use zinder_core::{
-    BlockHeight, CompactBlockArtifact, CompactShieldedAction, CompactTransaction,
-    CompactTransactionData, NetworkUpgradeActivations, ShieldedProtocol,
+    BlockHeight, CompactBlock, CompactShieldedAction, CompactTransaction, CompactTransactionData,
+    NetworkUpgradeActivations, ShieldedProtocol,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock};
@@ -138,16 +138,13 @@ impl CompactBlockShape {
     }
 
     /// Converts a stored block, as [`Self::message`] does, into a gRPC-framed message.
-    pub(crate) fn encoded(self, block: CompactBlockArtifact) -> Result<EncodedBlock, Status> {
+    pub(crate) fn encoded(self, block: CompactBlock) -> Result<EncodedBlock, Status> {
         EncodedBlock::encode(&self.message(block)?)
             .map_err(|error| Status::internal(error.to_string()))
     }
 
     /// Converts a stored block and preserves the original indices of selected transactions.
-    pub(crate) fn message(
-        self,
-        block: CompactBlockArtifact,
-    ) -> Result<lightwalletd::CompactBlock, Status> {
+    pub(crate) fn message(self, block: CompactBlock) -> Result<lightwalletd::CompactBlock, Status> {
         let block = block.into_parts();
         let mut vtx = if self.payload.retains_all_transactions() {
             Vec::with_capacity(block.transactions.len())
@@ -383,7 +380,7 @@ mod tests {
         }
     }
 
-    fn mixed_block() -> Result<CompactBlockArtifact, zinder_core::CompactBlockArtifactError> {
+    fn mixed_block() -> Result<CompactBlock, zinder_core::CompactBlockError> {
         let transparent = CompactTransactionData {
             transparent_outputs: vec![CompactTransparentOutput {
                 value_zat: 20,
@@ -395,7 +392,7 @@ mod tests {
             sapling_spends: vec![CompactSaplingSpend { nullifier: [7; 32] }],
             ..CompactTransactionData::default()
         };
-        CompactBlockArtifact::new(
+        CompactBlock::new(
             BlockId::new(BlockHeight::new(139), BlockHash::from_bytes([1; 32])),
             BlockHash::from_bytes([2; 32]),
             0,
@@ -617,7 +614,7 @@ mod tests {
             }],
             ..CompactTransactionData::default()
         };
-        let with_ironwood = CompactBlockArtifact::new(
+        let with_ironwood = CompactBlock::new(
             BlockId::new(BlockHeight::new(9), BlockHash::from_bytes([9; 32])),
             BlockHash::from_bytes([8; 32]),
             9,
@@ -632,7 +629,7 @@ mod tests {
                 ironwood_commitment_tree_size: 3,
             },
         )?;
-        let without_ironwood = CompactBlockArtifact::new(
+        let without_ironwood = CompactBlock::new(
             BlockId::new(BlockHeight::new(10), BlockHash::from_bytes([10; 32])),
             BlockHash::from_bytes([9; 32]),
             10,

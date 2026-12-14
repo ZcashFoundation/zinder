@@ -20,10 +20,13 @@ use crate::{
 };
 
 const DEFAULT_SECONDARY_CATCHUP_INTERVAL_MS: u64 = 1_000;
+const DEFAULT_POSTGRES_CATCHUP_INTERVAL_MS: u64 = 250;
 const DEFAULT_INITIAL_CATCHUP_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS: u64 = 4;
 const DEFAULT_CANONICAL_SECONDARY_RAW_BLOB_RETENTION: RawBlobRetention = RawBlobRetention::None;
 const DEFAULT_SERVING_PAIR_STALENESS_CEILING_MS: u64 = 300_000;
+/// Most recent compact blocks `storage.recent_block_warm_blocks` may name.
+const MAX_RECENT_BLOCK_WARM_BLOCKS: u32 = 100_000;
 
 /// Raw role-scoped `rocksdb` sub-section.
 ///
@@ -204,6 +207,11 @@ pub struct StorageSection {
     /// after the last writer attestation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serving_pair_staleness_ceiling_ms: Option<u64>,
+    /// Most recent compact blocks a `RocksDB` wallet reader reads once after it
+    /// publishes its first serving pair, so recent ranges are in its block
+    /// cache before clients ask for them. `0` turns it off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_block_warm_blocks: Option<u32>,
     /// Canonical store role budget.
     #[serde(default, skip_serializing_if = "StorageRoleSection::is_empty")]
     pub canonical: StorageRoleSection,
@@ -235,6 +243,21 @@ impl StorageSection {
         .map(Duration::from_millis)
     }
 
+    /// Resolves `recent_block_warm_blocks`, `0` unless set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Invalid`] for more than 100,000 blocks.
+    pub fn resolve_recent_block_warm_blocks(&self) -> Result<u32, ConfigError> {
+        let blocks = self.recent_block_warm_blocks.unwrap_or(0);
+        if blocks > MAX_RECENT_BLOCK_WARM_BLOCKS {
+            return Err(ConfigError::invalid(format!(
+                "storage.recent_block_warm_blocks must not exceed {MAX_RECENT_BLOCK_WARM_BLOCKS}"
+            )));
+        }
+        Ok(blocks)
+    }
+
     /// Reports whether every field and role subsection in `[storage]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -247,6 +270,7 @@ impl StorageSection {
             && self.initial_catchup_timeout_ms.is_none()
             && self.secondary_replica_lag_threshold_chain_epochs.is_none()
             && self.serving_pair_staleness_ceiling_ms.is_none()
+            && self.recent_block_warm_blocks.is_none()
             && self.canonical.is_empty()
             && self.materialized_views.is_empty()
             && self.engine.is_none()
@@ -300,6 +324,8 @@ impl StorageSection {
             serving_pair_staleness_ceiling_ms: Some(duration_as_millis_u64(
                 resolved.serving_pair_staleness_ceiling,
             )),
+            recent_block_warm_blocks: (resolved.recent_block_warm_blocks > 0)
+                .then_some(resolved.recent_block_warm_blocks),
             canonical: StorageRoleSection::from_resolved(resolved.canonical_rocksdb_budget),
             materialized_views: StorageRoleSection::default(),
             ..Self::default()
@@ -323,13 +349,20 @@ pub struct WalletSection {
         skip_serializing_if = "RocksDbResourceBudgetSection::is_empty"
     )]
     pub rocksdb: RocksDbResourceBudgetSection,
+    /// Whether the two address-index families build prefix filters on the
+    /// lock hash; see [`RocksDbResourceBudget::wallet_address_prefix_filter`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_prefix_filter: Option<bool>,
 }
 
 impl WalletSection {
     /// Reports whether every field in `[wallet]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.path.is_none() && self.secondary_path.is_none() && self.rocksdb.is_empty()
+        self.path.is_none()
+            && self.secondary_path.is_none()
+            && self.rocksdb.is_empty()
+            && self.address_prefix_filter.is_none()
     }
 
     /// Builds a `[wallet]` projection for a wallet projection writer.
@@ -339,6 +372,7 @@ impl WalletSection {
             path: Some(path),
             secondary_path: None,
             rocksdb: RocksDbResourceBudgetSection::from_resolved(budget),
+            address_prefix_filter: Some(budget.wallet_address_prefix_filter),
         }
     }
 
@@ -353,6 +387,7 @@ impl WalletSection {
             path: Some(path),
             secondary_path: Some(secondary_path),
             rocksdb: RocksDbResourceBudgetSection::from_resolved(budget),
+            address_prefix_filter: Some(budget.wallet_address_prefix_filter),
         }
     }
 }
@@ -400,6 +435,9 @@ pub struct ResolvedCanonicalSecondaryStorage {
     /// Longest a wallet-serving pair keeps admitting traffic after the last
     /// writer attestation.
     pub serving_pair_staleness_ceiling: Duration,
+    /// Recent compact blocks the reader reads once after its first
+    /// publication; `0` when off.
+    pub recent_block_warm_blocks: u32,
     /// Bounded `RocksDB` resource budget for the canonical store.
     pub canonical_rocksdb_budget: RocksDbResourceBudget,
 }
@@ -578,6 +616,7 @@ pub fn resolve_canonical_secondary_storage(
     section: StorageSection,
 ) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
     let serving_pair_staleness_ceiling = section.resolve_serving_pair_staleness_ceiling()?;
+    let recent_block_warm_blocks = section.resolve_recent_block_warm_blocks()?;
     let data_dir = validate_optional_data_dir(section.data_dir)?;
     let path = validate_optional_path(section.path, "storage.path")?
         .ok_or_else(|| ConfigError::missing_field("storage.path"))?;
@@ -611,6 +650,50 @@ pub fn resolve_canonical_secondary_storage(
         initial_catchup_timeout: Duration::from_millis(initial_catchup_timeout_ms),
         secondary_replica_lag_threshold_chain_epochs,
         serving_pair_staleness_ceiling,
+        recent_block_warm_blocks,
+        canonical_rocksdb_budget,
+    })
+}
+
+/// Validates and resolves the reader timing a [`StorageSection`] sets for a
+/// `storage.engine = "postgres"` reader.
+///
+/// A PostgreSQL reader opens no `RocksDB` secondary, so the returned paths are
+/// empty. `secondary_catchup_interval_ms` sets the refresh cadence and
+/// defaults to 250 ms; the other timing fields default as in
+/// [`resolve_canonical_secondary_storage`].
+pub fn resolve_postgres_reader_timing(
+    section: &StorageSection,
+) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
+    let expected_raw_blob_retention =
+        resolve_manual_raw_blob_retention(section.full_blocks, section.raw_blob_policy)?
+            .unwrap_or(DEFAULT_CANONICAL_SECONDARY_RAW_BLOB_RETENTION);
+    let catchup_ms = positive_u64_or(
+        section.secondary_catchup_interval_ms,
+        DEFAULT_POSTGRES_CATCHUP_INTERVAL_MS,
+        "storage.secondary_catchup_interval_ms must be greater than zero",
+    )?;
+    let initial_catchup_timeout_ms = positive_u64_or(
+        section.initial_catchup_timeout_ms,
+        DEFAULT_INITIAL_CATCHUP_TIMEOUT_MS,
+        "storage.initial_catchup_timeout_ms must be greater than zero",
+    )?;
+    let canonical_rocksdb_budget =
+        resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
+    let recent_block_warm_blocks = section.resolve_recent_block_warm_blocks()?;
+    Ok(ResolvedCanonicalSecondaryStorage {
+        recent_block_warm_blocks,
+        data_dir: None,
+        path: PathBuf::new(),
+        secondary_path: PathBuf::new(),
+        full_blocks: section.full_blocks,
+        expected_raw_blob_retention,
+        secondary_catchup_interval: Duration::from_millis(catchup_ms),
+        initial_catchup_timeout: Duration::from_millis(initial_catchup_timeout_ms),
+        secondary_replica_lag_threshold_chain_epochs: section
+            .secondary_replica_lag_threshold_chain_epochs
+            .unwrap_or(DEFAULT_SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS),
+        serving_pair_staleness_ceiling: section.resolve_serving_pair_staleness_ceiling()?,
         canonical_rocksdb_budget,
     })
 }

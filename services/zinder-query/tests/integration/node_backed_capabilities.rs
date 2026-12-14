@@ -13,13 +13,14 @@ use zinder_core::{
     TransactionBroadcastOutcome, TransactionId,
 };
 use zinder_proto::capabilities::{
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
+    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+    CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
 };
-use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
+use zinder_proto::v1::chain;
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 use zinder_query::{
-    AdmittedIngestControl, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, OrderedBroadcaster, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeCapabilities, NodeCapability, SourceError};
@@ -46,9 +47,9 @@ async fn native_and_operations_surfaces_advertise_the_same_admitted_capabilities
     );
     let NodeQueryFixture { query, .. } = serving_query(source).await?;
     let admitted = query.native_endpoint_capabilities().shared_identifiers();
-    let adapter = WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
     let native =
-        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
@@ -56,12 +57,9 @@ async fn native_and_operations_surfaces_advertise_the_same_admitted_capabilities
             .ok_or_else(|| eyre::eyre!("ServerInfo omitted common metadata"))?
             .capabilities;
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    drop(listener);
     let readiness = zinder_runtime::Readiness::new(zinder_runtime::ReadinessState::ready(Some(1)));
     let ops = zinder_runtime::spawn_ops_endpoint(
-        address,
+        "127.0.0.1:0".parse()?,
         zinder_runtime::OpsServer {
             service_name: "zinder-query-test",
             service_version: "0.0.0",
@@ -71,6 +69,7 @@ async fn native_and_operations_surfaces_advertise_the_same_admitted_capabilities
         readiness,
     )
     .await?;
+    let address = ops.local_addr()?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let healthz = tokio::task::spawn_blocking(move || fetch_healthz(address)).await??;
     ops.shutdown().await?;
@@ -134,11 +133,11 @@ async fn openrpc_value_pool_method_is_not_sufficient_native_admission_evidence()
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+            .contains(CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
     );
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
     let server_info =
-        WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+        ChainIndexService::server_info(&adapter, Request::new(chain::ServerInfoRequest {}))
             .await?
             .into_inner()
             .info
@@ -148,12 +147,12 @@ async fn openrpc_value_pool_method_is_not_sufficient_native_admission_evidence()
         !server_info
             .capabilities
             .iter()
-            .any(|capability| capability == WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+            .any(|capability| capability == CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
     );
 
-    let status = WalletQueryService::chain_value_pools_at_tip(
+    let status = ChainIndexService::chain_value_pools_at_tip(
         &adapter,
-        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+        Request::new(chain::ChainValuePoolsAtTipRequest {}),
     )
     .await
     .err()
@@ -180,12 +179,12 @@ async fn absent_node_value_pool_capability_is_omitted_and_rejected_before_fetch(
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+            .contains(CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
     );
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
-    let status = WalletQueryService::chain_value_pools_at_tip(
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let status = ChainIndexService::chain_value_pools_at_tip(
         &adapter,
-        Request::new(wallet::ChainValuePoolsAtTipRequest {}),
+        Request::new(chain::ChainValuePoolsAtTipRequest {}),
     )
     .await
     .err()
@@ -218,7 +217,7 @@ async fn configured_node_advertises_broadcast_without_being_contacted() -> eyre:
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_BROADCAST_TRANSACTION_V1)
+            .contains(CHAIN_BROADCAST_TRANSACTION_V1)
     );
     assert!(query.upstream_node_capabilities().is_none());
     assert_eq!(contact_count.call_count(), 0);
@@ -254,7 +253,7 @@ async fn node_without_broadcast_fails_verification_and_receives_no_transaction()
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_TREE_STATE_AT_HEIGHT_V2)
+            .contains(CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)
     );
     assert_eq!(
         query.tree_state_at(BlockHeight::new(1), None).await?.height,
@@ -302,15 +301,15 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
     node.verify(&slot).await?;
 
     for capability in [
-        WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-        WALLET_BROADCAST_TRANSACTION_V1,
+        CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CHAIN_BROADCAST_TRANSACTION_V1,
     ] {
         assert!(query.native_endpoint_capabilities().contains(capability));
     }
-    let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
-    let tree_state = WalletQueryService::tree_state_at_height(
+    let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let tree_state = ChainIndexService::tree_state_at_height(
         &adapter,
-        Request::new(wallet::TreeStateAtHeightRequest {
+        Request::new(chain::TreeStateAtHeightRequest {
             height: block_id.height.value(),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -323,9 +322,9 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
         tree_state.block_hash,
         zinder_core::wire::encode_rpc_block_hash_hex(block_id.hash)
     );
-    let broadcast = WalletQueryService::broadcast_transaction(
+    let broadcast = ChainIndexService::broadcast_transaction(
         &adapter,
-        Request::new(wallet::BroadcastTransactionRequest {
+        Request::new(chain::BroadcastTransactionRequest {
             raw_transaction: vec![1],
         }),
     )
@@ -333,8 +332,8 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
     .into_inner();
     assert!(matches!(
         broadcast.outcome,
-        Some(wallet::broadcast_transaction_response::Outcome::Accepted(
-            wallet::BroadcastAccepted {
+        Some(chain::broadcast_transaction_response::Outcome::Accepted(
+            chain::BroadcastAccepted {
                 transaction_id
             }
         )) if transaction_id
@@ -349,12 +348,12 @@ async fn native_broadcast_carries_nu7_rejection_reasons_on_the_wire() -> eyre::R
     let cases = [
         (
             BroadcastRejectionReason::UnsupportedTransactionVersion,
-            wallet::BroadcastRejectionReason::UnsupportedTransactionVersion,
+            chain::BroadcastRejectionReason::UnsupportedTransactionVersion,
             "transaction version 4 not supported by the network upgrade Nu7",
         ),
         (
             BroadcastRejectionReason::ExceedsBlockActionLimit,
-            wallet::BroadcastRejectionReason::ExceedsBlockActionLimit,
+            chain::BroadcastRejectionReason::ExceedsBlockActionLimit,
             "mempool transaction has 331 Orchard actions, exceeding the next block's ZIP 218 limit of 330",
         ),
     ];
@@ -380,11 +379,11 @@ async fn native_broadcast_carries_nu7_rejection_reasons_on_the_wire() -> eyre::R
             query, node, slot, ..
         } = serving_query(source).await?;
         node.verify(&slot).await?;
-        let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+        let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
 
-        let broadcast = WalletQueryService::broadcast_transaction(
+        let broadcast = ChainIndexService::broadcast_transaction(
             &adapter,
-            Request::new(wallet::BroadcastTransactionRequest {
+            Request::new(chain::BroadcastTransactionRequest {
                 raw_transaction: vec![1],
             }),
         )
@@ -393,7 +392,7 @@ async fn native_broadcast_carries_nu7_rejection_reasons_on_the_wire() -> eyre::R
 
         assert!(matches!(
             broadcast.outcome,
-            Some(wallet::broadcast_transaction_response::Outcome::Rejected(rejected))
+            Some(chain::broadcast_transaction_response::Outcome::Rejected(rejected))
                 if rejected.kind == expected_wire_kind as i32
                     && rejected.error_code == Some(-25)
                     && rejected.message == message
@@ -427,12 +426,12 @@ async fn query_without_a_node_omits_broadcast_and_keeps_tree_state() -> eyre::Re
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_TREE_STATE_AT_HEIGHT_V2)
+            .contains(CHAIN_READ_TREE_STATE_AT_HEIGHT_V2)
     );
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_BROADCAST_TRANSACTION_V1)
+            .contains(CHAIN_BROADCAST_TRANSACTION_V1)
     );
     assert_eq!(
         query.tree_state_at(BlockHeight::new(1), None).await?.height,
@@ -443,7 +442,7 @@ async fn query_without_a_node_omits_broadcast_and_keeps_tree_state() -> eyre::Re
             .broadcast_transaction(RawTransactionBytes::new(vec![1]))
             .await,
         Err(zinder_query::QueryError::EndpointCapabilityUnavailable {
-            capability: WALLET_BROADCAST_TRANSACTION_V1
+            capability: CHAIN_BROADCAST_TRANSACTION_V1
         })
     ));
     Ok(())

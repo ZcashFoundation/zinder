@@ -78,6 +78,13 @@ pub struct RocksDbResourceBudget {
     /// [`RocksDbIoMode::Buffered`] skips the direct attempt. Only the
     /// benchmark harness overrides it; no configuration section exposes it.
     pub preferred_io_mode: RocksDbIoMode,
+    /// Whether the wallet projection's two address-index families build
+    /// prefix filters on the 32-byte lock hash every key starts with, so a
+    /// per-address seek skips files that hold no key of that address.
+    ///
+    /// Only the wallet store reads it; every profile defaults to `false`.
+    /// See `wallet.address_prefix_filter`.
+    pub wallet_address_prefix_filter: bool,
 }
 
 impl RocksDbResourceBudget {
@@ -149,6 +156,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 256 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -173,6 +181,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 512 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -195,6 +204,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 512 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -221,6 +231,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 16 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -243,6 +254,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 16 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -266,6 +278,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 16 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -287,6 +300,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: Self::MIN_MEMTABLE_BUDGET_BYTES,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 
@@ -308,6 +322,7 @@ impl RocksDbResourceBudget {
             memtable_budget_bytes: 8 * MIB,
             statistics_level: RocksDbStatisticsLevel::Tickers,
             preferred_io_mode: RocksDbIoMode::Direct,
+            wallet_address_prefix_filter: false,
         }
     }
 

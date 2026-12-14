@@ -98,8 +98,8 @@ fn settled_family_delivers_each_height_once_as_the_reorg_window_advances()
 }
 
 #[test]
-fn wallet_cursor_from_another_canonical_store_is_rejected() -> Result<(), Box<dyn std::error::Error>>
-{
+fn wallet_cursor_from_another_canonical_store_is_refused_as_replaced()
+-> Result<(), Box<dyn std::error::Error>> {
     let first_directory = TempDir::new()?;
     let second_directory = TempDir::new()?;
     let (_first_store, first_secondary) = store_with_two_live_appends(first_directory.path())?;
@@ -122,7 +122,7 @@ fn wallet_cursor_from_another_canonical_store_is_rejected() -> Result<(), Box<dy
     assert!(
         matches!(
             error,
-            CanonicalStoreError::CanonicalEventCursorMalformed { .. }
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
         ),
         "unexpected foreign-cursor error: {error:?}"
     );
@@ -136,9 +136,90 @@ fn wallet_cursor_from_another_canonical_store_is_rejected() -> Result<(), Box<dy
     assert!(
         matches!(
             start_error,
-            CanonicalStoreError::CanonicalEventCursorMalformed { .. }
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
         ),
         "unexpected foreign stream-start error: {start_error:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wallet_cursor_from_a_diverged_copy_of_the_store_is_refused_as_replaced()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir(to)?;
+        for child in std::fs::read_dir(from)? {
+            let child = child?;
+            let target = to.join(child.file_name());
+            if child.file_type()?.is_dir() {
+                copy_tree(&child.path(), &target)?;
+            } else {
+                std::fs::copy(child.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+
+    let directory = TempDir::new()?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let original_path = directory.path().join("original");
+    let restored_path = directory.path().join("restored");
+    drop(published_store(
+        &original_path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?);
+    // A restored copy keeps the store's key, so it keeps its lineage.
+    copy_tree(&original_path, &restored_path)?;
+
+    let original = open_store(&original_path, &activations, REORG_WINDOW)?;
+    let _original = append_block(original, &activations, 5, BlockHeight::new(3), 1)?;
+    let restored = open_store(&restored_path, &activations, REORG_WINDOW)?;
+    let fence = restored.event_fence();
+    let (_restored, _) = restored.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            replacement_block(BlockHeight::new(5), [0x55; 32], [4; 32], 105)?,
+            Vec::new(),
+            BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
+            UnixTimestampMillis::new(BASELINE_CREATED_AT + 1),
+        ),
+        &activations,
+    )?;
+    let original_secondary =
+        open_secondary(&original_path, &directory.path().join("original-secondary"))?;
+    let restored_secondary =
+        open_secondary(&restored_path, &directory.path().join("restored-secondary"))?;
+    assert_eq!(
+        original_secondary.cursor_auth_key,
+        restored_secondary.cursor_auth_key
+    );
+
+    let cursor = wallet_history(
+        &original_secondary,
+        None,
+        ChainEventStreamFamily::Visible,
+        10,
+    )?
+    .pop()
+    .ok_or("the original store recorded no event")?
+    .cursor;
+    // Event 2 exists in both copies but committed a different block in each.
+    let error = wallet_history(
+        &restored_secondary,
+        Some(&cursor),
+        ChainEventStreamFamily::Visible,
+        10,
+    )
+    .err()
+    .ok_or("a cursor from another history must be refused")?;
+    assert!(
+        matches!(
+            error,
+            CanonicalStoreError::CanonicalEventCursorStoreReplaced { .. }
+        ),
+        "unexpected diverged-cursor error: {error:?}"
     );
     Ok(())
 }
@@ -885,4 +966,103 @@ fn explicit_multi_chunk_prune_recovers_after_interruption_reopen_and_resume()
             .is_none()
     );
     Ok(())
+}
+
+/// A live append and a live replacement each advance the visible
+/// chain-event sequence that a head subscription taken before them waits on.
+#[tokio::test]
+async fn live_commits_advance_the_canonical_event_head_subscription()
+-> Result<(), Box<dyn std::error::Error>> {
+    let chain = with_coinbase(
+        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4),
+        4,
+        0x41,
+    )?;
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+        &zinder_testkit::CanonicalBaseline::new(&chain).through(zinder_core::BlockHeight::new(3)),
+        &activations,
+    )?;
+    let mut head = writer.canonical_primary()?.subscribe_canonical_event_head();
+    let before = head.current_head_sequence();
+    assert_eq!(
+        before,
+        writer
+            .canonical_primary()?
+            .event_fence()
+            .chain_event_sequence()
+    );
+
+    let appended = writer.append_live_block(&chain)?;
+    let advanced = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        head.wait_for_advance_past(before),
+    )
+    .await?;
+    assert_eq!(advanced, Some(appended.chain_event_sequence()));
+    assert!(appended.chain_event_sequence() > before);
+
+    let fork = with_coinbase(
+        chain
+            .fork_at(zinder_core::BlockHeight::new(4))?
+            .extend_blocks(1),
+        4,
+        0x42,
+    )?;
+    let replaced = writer.replace_live_blocks(&fork, zinder_core::BlockHeight::new(4))?;
+    let advanced = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        head.wait_for_advance_past(appended.chain_event_sequence()),
+    )
+    .await?;
+    assert_eq!(advanced, Some(replaced.chain_event_sequence()));
+    Ok(())
+}
+
+/// A subscription ends once the store handle that issued it is dropped, so
+/// a waiter falls back to reading the history again.
+#[tokio::test]
+async fn a_dropped_store_ends_its_canonical_event_head_subscriptions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let chain =
+        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(2);
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+        &zinder_testkit::CanonicalBaseline::new(&chain),
+        &activations,
+    )?;
+    let mut head = writer.canonical_primary()?.subscribe_canonical_event_head();
+    let before = head.current_head_sequence();
+    drop(writer.take_canonical_primary()?);
+
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        head.wait_for_advance_past(before),
+    )
+    .await?;
+    assert_eq!(ended, None);
+    Ok(())
+}
+
+/// Adds a coinbase transaction to the block at `height`, which a replacement
+/// needs to archive the block it displaces.
+fn with_coinbase(
+    chain: zinder_testkit::ChainFixture,
+    height: u32,
+    marker: u8,
+) -> Result<zinder_testkit::ChainFixture, Box<dyn std::error::Error>> {
+    let block = chain
+        .block_at(zinder_core::BlockHeight::new(height))
+        .ok_or("the fixture chain has no block at the coinbase height")?;
+    let (block_height, block_hash) = (block.height, block.hash);
+    let mut transaction_id = [marker; 32];
+    transaction_id[..4].copy_from_slice(&height.to_le_bytes());
+    Ok(
+        chain.with_transaction_rows(zinder_testkit::FixtureTransactionRows::coinbase(
+            zinder_core::TransactionId::from_bytes(transaction_id),
+            block_height,
+            block_hash,
+            [marker],
+        )),
+    )
 }

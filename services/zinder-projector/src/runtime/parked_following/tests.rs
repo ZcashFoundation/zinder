@@ -56,8 +56,8 @@ use super::super::{
     RetainedEventPageValidation, WalletTransitionOutcome, apply_next_wallet_transition,
     canonical_writer_control::{CanonicalWriterControlClient, CanonicalWriterControlError},
     config::{
-        DEFAULT_PARKED_RETENTION_LEASE_DURATION, ProjectorBuildConfig, ProjectorConfig,
-        ProjectorError, ProjectorFollowConfig,
+        DEFAULT_FOLLOW_POLL_INTERVAL_MS, DEFAULT_PARKED_RETENTION_LEASE_DURATION,
+        ProjectorBuildConfig, ProjectorConfig, ProjectorError, ProjectorFollowConfig,
     },
     fetch_retained_event_page_to_target, plan_next_wallet_transition, recover_wallet_transition,
     reopen_secondary_until, run_continuous_wallet_following,
@@ -950,6 +950,8 @@ fn park_config(
         follow: ProjectorFollowConfig {
             max_transition_logical_bytes: NonZeroU64::new(TRANSITION_LIMIT_BYTES)
                 .ok_or("the test transition limit must be nonzero")?,
+            poll_interval: Duration::from_millis(DEFAULT_FOLLOW_POLL_INTERVAL_MS),
+            warm_wallet_table_readers: false,
             parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
         },
         ingest_control_addr: canonical_control_endpoint.to_owned(),
@@ -1506,6 +1508,41 @@ async fn parked_follower_preserves_retention_across_writer_pruning_and_resumes_a
     assert_eq!(control.prune_all_before_tip()?, 2);
 
     Box::pin(resume_after_limit_increase(config, &control)).await?;
+    server_cancel.cancel();
+    Ok(())
+}
+
+/// A parked follower whose poll interval is far longer than its retention
+/// lease still renews the lease and sees new commits, because it waits at
+/// most a quarter of the lease between checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_follower_renews_its_lease_when_the_poll_interval_exceeds_the_lease() -> TestResult {
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let chain = ParkFixture::build(temporary.path())?;
+    let control = RecordingCanonicalControl::new(chain.writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+
+    let mut config = park_config(temporary.path(), &endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
+    config.follow.poll_interval = Duration::from_hours(1);
+
+    Box::pin(run_parked_phase(
+        &config,
+        &control,
+        chain.secondary,
+        chain.wallet,
+    ))
+    .await?;
+    assert_eq!(control.calls.snapshot().releases, 0);
     server_cancel.cancel();
     Ok(())
 }

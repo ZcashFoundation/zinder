@@ -3,7 +3,7 @@
 ///
 /// Every Zinder gRPC service that wants to advertise its identity and
 /// capability set returns this message from a `ServerInfo` rpc. Some
-/// services wrap it inside a richer descriptor (WalletQuery layers
+/// services wrap it inside a richer descriptor (ChainIndex layers
 /// reorg-window depth on top).
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -547,7 +547,7 @@ impl FollowWaitReason {
 ///
 /// Additive reasons reserve a new scalar code. Renaming, removing, or changing
 /// an existing reason's semantics is a breaking native-contract change: bump
-/// `WalletServerInfo.contract_revision`, reserve any removed name and scalar,
+/// `IndexServerInfo.contract_revision`, reserve any removed name and scalar,
 /// and cut controlled consumers over with the server.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -570,6 +570,9 @@ pub enum ErrorReason {
     SnapshotPageCursorInvalid = 44,
     BroadcastTransactionTooLarge = 46,
     SubtreeRootRangeTooLarge = 49,
+    /// A FollowBlocks checkpoint was not issued by this store for this network,
+    /// or is malformed. The follower keeps its state and checks its endpoint.
+    FollowCheckpointInvalid = 63,
     /// FAILED_PRECONDITION family.
     ChainEventCursorExpired = 12,
     MempoolEventCursorExpired = 13,
@@ -580,6 +583,14 @@ pub enum ErrorReason {
     ReorgWindowExceeded = 19,
     ChainEpochConflict = 20,
     ChainEpochNetworkMismatch = 21,
+    /// No trusted point remains to resume a FollowBlocks stream from, such as a
+    /// reorg whose displaced blocks are no longer archived. The follower
+    /// rebuilds its state from a snapshot.
+    ResnapshotRequired = 64,
+    /// A chain-event cursor was issued by a store that has since been replaced,
+    /// so it names a history this store never served. The consumer rebuilds its
+    /// state from a new resume point.
+    StoreReplaced = 65,
     /// NOT_FOUND family.
     ArtifactUnavailable = 22,
     ChainEpochMissing = 23,
@@ -622,7 +633,7 @@ pub enum ErrorReason {
     /// any structured cause detail.
     ServiceNotReady = 50,
     /// NOT_FOUND family.
-    /// Proven absence answered by `WalletQuery.Transaction`: the transaction is
+    /// Proven absence answered by `ChainIndex.Transaction`: the transaction is
     /// in neither the canonical chain of the answering epoch nor, for a lookup
     /// without an epoch pin, the writer's live mempool at that same epoch, and
     /// the store retains complete canonical history. ErrorInfo metadata carries
@@ -637,11 +648,11 @@ pub enum ErrorReason {
     /// query a store with complete history.
     CanonicalHistoryUnavailable = 52,
     /// INVALID_ARGUMENT family.
-    /// A `WalletQuery.TransparentOutpointSpendStatus` request carried no
+    /// A `WalletIndex.TransparentOutpointSpendStatus` request carried no
     /// outpoints or more than the 1,024-outpoint per-request cap.
     TransparentOutpointCountOutOfRange = 53,
     /// RESOURCE_EXHAUSTED family.
-    /// `WalletQuery.TreeStateAtHeight` named a height without a stored
+    /// `ChainIndex.TreeStateAtHeight` named a height without a stored
     /// checkpoint, and the server already reconstructs its limit of tree states
     /// from stored compact blocks at once. Retry with backoff; a height with a
     /// stored checkpoint is never refused this way.
@@ -652,7 +663,7 @@ pub enum ErrorReason {
     /// backoff; the budget always fits one maximum-size transaction.
     BroadcastBudgetExhausted = 55,
     /// RESOURCE_EXHAUSTED family.
-    /// `WalletQuery.CompactBlocksInRange` was refused because the server already
+    /// `ChainIndex.CompactBlocksInRange` was refused because the server already
     /// serves its limit of open block-range streams. Retry with backoff; a slot
     /// frees when an open stream ends.
     CompactBlockStreamLimitReached = 56,
@@ -714,6 +725,7 @@ impl ErrorReason {
             Self::SnapshotPageCursorInvalid => "SNAPSHOT_PAGE_CURSOR_INVALID",
             Self::BroadcastTransactionTooLarge => "BROADCAST_TRANSACTION_TOO_LARGE",
             Self::SubtreeRootRangeTooLarge => "SUBTREE_ROOT_RANGE_TOO_LARGE",
+            Self::FollowCheckpointInvalid => "FOLLOW_CHECKPOINT_INVALID",
             Self::ChainEventCursorExpired => "CHAIN_EVENT_CURSOR_EXPIRED",
             Self::MempoolEventCursorExpired => "MEMPOOL_EVENT_CURSOR_EXPIRED",
             Self::SnapshotPageCursorExpired => "SNAPSHOT_PAGE_CURSOR_EXPIRED",
@@ -723,6 +735,8 @@ impl ErrorReason {
             Self::ReorgWindowExceeded => "REORG_WINDOW_EXCEEDED",
             Self::ChainEpochConflict => "CHAIN_EPOCH_CONFLICT",
             Self::ChainEpochNetworkMismatch => "CHAIN_EPOCH_NETWORK_MISMATCH",
+            Self::ResnapshotRequired => "RESNAPSHOT_REQUIRED",
+            Self::StoreReplaced => "STORE_REPLACED",
             Self::ArtifactUnavailable => "ARTIFACT_UNAVAILABLE",
             Self::ChainEpochMissing => "CHAIN_EPOCH_MISSING",
             Self::BlockNotInBestChain => "BLOCK_NOT_IN_BEST_CHAIN",
@@ -784,6 +798,7 @@ impl ErrorReason {
             "SNAPSHOT_PAGE_CURSOR_INVALID" => Some(Self::SnapshotPageCursorInvalid),
             "BROADCAST_TRANSACTION_TOO_LARGE" => Some(Self::BroadcastTransactionTooLarge),
             "SUBTREE_ROOT_RANGE_TOO_LARGE" => Some(Self::SubtreeRootRangeTooLarge),
+            "FOLLOW_CHECKPOINT_INVALID" => Some(Self::FollowCheckpointInvalid),
             "CHAIN_EVENT_CURSOR_EXPIRED" => Some(Self::ChainEventCursorExpired),
             "MEMPOOL_EVENT_CURSOR_EXPIRED" => Some(Self::MempoolEventCursorExpired),
             "SNAPSHOT_PAGE_CURSOR_EXPIRED" => Some(Self::SnapshotPageCursorExpired),
@@ -793,6 +808,8 @@ impl ErrorReason {
             "REORG_WINDOW_EXCEEDED" => Some(Self::ReorgWindowExceeded),
             "CHAIN_EPOCH_CONFLICT" => Some(Self::ChainEpochConflict),
             "CHAIN_EPOCH_NETWORK_MISMATCH" => Some(Self::ChainEpochNetworkMismatch),
+            "RESNAPSHOT_REQUIRED" => Some(Self::ResnapshotRequired),
+            "STORE_REPLACED" => Some(Self::StoreReplaced),
             "ARTIFACT_UNAVAILABLE" => Some(Self::ArtifactUnavailable),
             "CHAIN_EPOCH_MISSING" => Some(Self::ChainEpochMissing),
             "BLOCK_NOT_IN_BEST_CHAIN" => Some(Self::BlockNotInBestChain),

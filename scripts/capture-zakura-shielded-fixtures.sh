@@ -11,7 +11,7 @@
 # each fixture's provenance. The script mines the chain, signs every spend with
 # zinder-testkit's broadcast test key through the `sign_test_spend` example,
 # and writes three fixtures to [output-dir], by default
-# services/zinder-ingest/tests/fixtures:
+# crates/zinder-testkit/fixtures:
 #
 #   zakura-<version>-regtest-orchard-block-<h>.json   a v5 transparent-to-Orchard
 #                                                     shielding spend before NU6.3
@@ -29,7 +29,7 @@ if [[ $# -lt 2 || $# -gt 3 ]]; then
 fi
 rpc_url="$1"
 image_reference="$2"
-output_dir="${3:-services/zinder-ingest/tests/fixtures}"
+output_dir="${3:-crates/zinder-testkit/fixtures}"
 
 capture_config=deploy/zakura/regtest-fixture-capture.toml
 coinbase_maturity_blocks=100

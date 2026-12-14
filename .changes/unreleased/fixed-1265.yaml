@@ -1,0 +1,7 @@
+kind: fixed
+body: PostgreSQL readers now check stored final note-commitment roots against the canonical block and active pools. A damaged checkpoint fails the read, and a mismatched upgrade schedule yields no roots. To upgrade or roll back, restart the reader on the same store.
+time: 2026-12-13T23:47:45.288199116Z
+custom:
+    Bump: patch
+    PR: "1265"
+    Upgrade: compatible

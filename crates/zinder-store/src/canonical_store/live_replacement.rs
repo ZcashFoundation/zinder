@@ -30,8 +30,9 @@ use super::{
         validate_live_replacement_publication,
     },
     rocksdb::{
-        BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CHAIN_EPOCH_COLUMN_FAMILY,
-        CHAIN_EVENT_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY,
+        BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+        CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
         LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY, SUBTREE_ROOT_COLUMN_FAMILY,
         TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
@@ -175,6 +176,7 @@ impl RocksDbCanonicalStore {
             }
         })?;
         self.ready_evidence = prepared.ready_evidence;
+        self.announce_canonical_event_head();
         Ok((self, prepared.outcome))
     }
 }
@@ -682,8 +684,12 @@ impl PreparedCanonicalDeletions {
                 LIVE_TAIL_BLOCK_COLUMN_FAMILY,
                 LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
                 TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+                BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
             ] {
                 rows.push((family, height_key.clone()));
+            }
+            for key in super::spent_outputs::recorded_script_chunk_keys(store, height)? {
+                rows.push((BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, key.to_vec()));
             }
             rows.push((
                 BLOCK_HASH_INDEX_COLUMN_FAMILY,

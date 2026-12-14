@@ -1,7 +1,0 @@
-kind: fixed
-body: 'The Cipherscan adapter no longer counts a value pool with an unknown ID in chain supply. When the node reports such a pool with a non-zero value, which could be value excluded from issued supply such as the NU7 NSM reserve, `chainSupply` and the values derived from it are null and the response is marked degraded on `/api/privacy-stats`, the realtime `privacy_stats` frame, `/api/pools/overview`, `/api/network/stats`, `/api/network/pool-history`, and `/api/network/emission`. Daily history points follow the same pool rules as the current supply: they count the optional `fdldf` lockbox, treat a missing required pool as missing, and ignore an unmonitored unknown pool that reports no value.'
-time: 2026-12-02T12:41:29Z
-custom:
-    Bump: patch
-    PR: "966"
-    Upgrade: compatible

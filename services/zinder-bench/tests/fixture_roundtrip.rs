@@ -31,10 +31,8 @@ use zinder_source::{
 };
 use zinder_testkit::{MockNodeSource, sample_regtest_upgrade_activations};
 
-const REGTEST_BLOCK_1: &str =
-    include_str!("../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
-const REGTEST_BLOCK_603: &str =
-    include_str!("../../zinder-ingest/tests/fixtures/z3-regtest-ironwood-block-603.json");
+const REGTEST_BLOCK_1: &str = zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1;
+const REGTEST_BLOCK_603: &str = zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603;
 
 fn load_regtest_block(fixture_json: &str) -> Result<SourceBlock> {
     let fixture: Value = serde_json::from_str(fixture_json)?;

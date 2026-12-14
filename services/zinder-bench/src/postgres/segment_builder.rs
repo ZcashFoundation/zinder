@@ -6,7 +6,7 @@ use std::path::Path;
 
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CompactBlockArtifact, Network,
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CompactBlock, Network,
     SubtreeRootArtifact, TransactionBlobArtifact,
 };
 use zinder_segments::{
@@ -36,10 +36,10 @@ pub struct PreparedSettledBlock {
     /// Parent block hash.
     pub previous_block_hash: BlockHash,
     /// Positioned native compact block artifact.
-    pub compact_block: CompactBlockArtifact,
+    pub compact_block: CompactBlock,
     /// Native protobuf byte length used for `ZSHRNG02` size accounting.
     pub compact_block_proto_len: usize,
-    /// Encoded `CompactBlockArtifact` protobuf bytes for live-tail storage.
+    /// Encoded `CompactBlock` protobuf bytes for live-tail storage.
     pub compact_block_bytes: Vec<u8>,
     /// Block-local canonical facts.
     pub facts: CanonicalBlockFacts,
@@ -145,7 +145,7 @@ pub fn extract_consensus_tx_slices(
 
 /// Encodes `compact_block` once and returns its protobuf payload bytes.
 #[must_use]
-pub fn encode_compact_block_for_tail(compact_block: &CompactBlockArtifact) -> Vec<u8> {
+pub fn encode_compact_block_for_tail(compact_block: &CompactBlock) -> Vec<u8> {
     encode_compact_block_artifact(compact_block)
 }
 
@@ -447,12 +447,8 @@ mod tests {
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
         };
-        let compact_block = CompactBlockArtifact::empty(
-            block_id,
-            prev_hash,
-            1_700_000_000 + height,
-            chain_metadata,
-        );
+        let compact_block =
+            CompactBlock::empty(block_id, prev_hash, 1_700_000_000 + height, chain_metadata);
         let compact_block_bytes = encode_compact_block_artifact(&compact_block);
         let compact_block_proto_len = compact_block_bytes.len();
         let header = BlockHeaderArtifact::new(

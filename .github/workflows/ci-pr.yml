@@ -6,6 +6,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      extended:
+        description: Run coverage and mutation testing
+        type: boolean
+        default: true
   schedule:
     - cron: "17 6 * * 1"
 
@@ -19,8 +24,8 @@ concurrency:
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key, so
 # jobs that share a cache key must keep this block identical, and tool versions
 # live in .github/ci-tools.lock rather than in CARGO_-prefixed variables. The
-# test key is shared with live-tests.yml and protocol-contracts.yml. Line
-# tables keep file and line numbers in panics and backtraces at a fraction of
+# test key is shared with live-tests.yml, parity-compat.yml, and
+# protocol-contracts.yml. Line tables keep file and line numbers in panics and backtraces at a fraction of
 # full debug info's size.
 env:
   CARGO_TERM_COLOR: always
@@ -39,6 +44,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust_needed: ${{ steps.scope.outputs.rust_needed }}
+      packaging_needed: ${{ steps.scope.outputs.packaging_needed }}
+      nodes_needed: ${{ steps.scope.outputs.nodes_needed }}
+      darkside_needed: ${{ steps.scope.outputs.darkside_needed }}
     steps:
       # A pull_request checkout is GitHub's merge commit. Depth 2 fetches both
       # parents: HEAD^1 is the base branch and HEAD^2 the pull request head.
@@ -47,22 +55,31 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Classify changed files
+      - name: Select checks from the complete diff
         id: scope
         env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          prose_only='^(\.changes/|AGENTS\.md$|README\.md$|docs/(adrs|architecture)/|scripts/wallet-clients/.*\.md$)'
-          rust_needed=true
-          if [[ "${EVENT_NAME}" == pull_request ]] \
-            && git rev-parse --verify --quiet 'HEAD^2' >/dev/null \
-            && changed="$(git diff --no-renames --name-only 'HEAD^1' HEAD)" \
-            && [[ -n "${changed}" ]] \
-            && ! grep -qvE "${prose_only}" <<< "${changed}"; then
-            rust_needed=false
-          fi
-          echo "rust_needed=${rust_needed}" | tee -a "${GITHUB_OUTPUT}"
+          BEFORE: ${{ github.event.before }}
+        run: python3 -I scripts/ci-pr-scope.py >> "$GITHUB_OUTPUT"
+
+  binary-archives:
+    needs: changes
+    if: needs.changes.outputs.packaging_needed == 'true'
+    uses: ./.github/workflows/binary-archives.yml
+
+  live-tests:
+    needs: changes
+    if: needs.changes.outputs.nodes_needed == 'true'
+    uses: ./.github/workflows/live-tests.yml
+
+  parity-compat:
+    needs: changes
+    if: needs.changes.outputs.nodes_needed == 'true'
+    uses: ./.github/workflows/parity-compat.yml
+
+  darkside-macos:
+    needs: changes
+    if: needs.changes.outputs.darkside_needed == 'true'
+    uses: ./.github/workflows/darkside-macos.yml
 
   fmt:
     name: fmt
@@ -104,6 +121,10 @@ jobs:
 
       - name: Check
         run: cargo check --workspace --all-targets --all-features
+
+      # Repeats the check above with JSON messages, so every unit is fresh.
+      - name: Check that no crate reads another crate's files
+        run: python3 -B scripts/check-crate-file-boundary.py
 
       - name: Check hermetic protobuf consumer build
         run: cargo check --locked -p zinder-proto
@@ -383,7 +404,7 @@ jobs:
       - name: Test (PostgreSQL 18 driver)
         env:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
-        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer)'
+        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query)'
 
       - name: Test (PostgreSQL 18 query cache pin)
         env:
@@ -445,6 +466,12 @@ jobs:
       - name: Test CI tool installer
         run: scripts/test-install-ci-tool.sh
 
+      - name: Test dependency boundary policy
+        run: python3 -B scripts/test-dependency-boundary.py
+
+      - name: Test crate file boundary policy
+        run: python3 -B scripts/test-crate-file-boundary.py
+
       - name: Lint runbook shell blocks
         run: |
           scripts/test-runbook-lint.sh
@@ -478,6 +505,11 @@ jobs:
 
       - name: Test GitHub release discovery
         run: scripts/test-github-release-lookup.sh
+
+      - name: Test PR selection and release qualification
+        run: |
+          python3 -B scripts/test-ci-pr-scope.py
+          python3 -B scripts/test-release-qualification.py
 
       - name: Test release binary archive policy
         run: scripts/test-release-binary-archive.sh
@@ -738,7 +770,7 @@ jobs:
 
   coverage:
     name: coverage
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -757,14 +789,14 @@ jobs:
         run: cargo llvm-cov --workspace --all-features --no-report
 
   mutation:
-    name: mutation (shard ${{ matrix.shard }}/4)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: mutation (shard ${{ matrix.shard }}/8)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -778,20 +810,27 @@ jobs:
 
       - name: Mutate critical contracts
         env:
-          MUTATION_SHARD: ${{ matrix.shard }}/4
+          MUTATION_SHARD: ${{ matrix.shard }}/8
+        # --timeout would also limit the unmutated baseline, which runs the
+        # tests of every package in the shard. The baseline instead runs
+        # without a test limit, and each mutant gets three times the baseline
+        # test time, at least 180 s, because three mutants share the runner.
         run: |
           cargo mutants \
             --workspace \
             --all-features \
             --cap-lints true \
             --jobs 3 \
-            --timeout 180 \
+            --minimum-test-timeout 180 \
+            --timeout-multiplier 3 \
             --shard "${MUTATION_SHARD:-0/1}" \
             --file crates/zinder-store/src/canonical_store/live_commit.rs \
             --file crates/zinder-store/src/canonical_store/live_replacement.rs \
             --file crates/zinder-store/src/canonical_store/event_lifecycle.rs \
             --file crates/zinder-store/src/format/stream_cursor.rs \
             --file crates/zinder-store/src/canonical_store/rocksdb.rs \
+            --file crates/zinder-store/src/canonical_store/settled_segments/snapshot.rs \
+            --file crates/zinder-store/src/canonical_store/settled_segments/verification_record.rs \
             --file crates/zinder-store/src/canonical_store/block_replay.rs \
             --file crates/zinder-store/src/canonical_store/activation_schedule.rs \
             --file crates/zinder-store/src/canonical_store/control.rs \
@@ -828,6 +867,8 @@ jobs:
             --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
             --file crates/zinder-wallet-projection/src/rows.rs \
             --file crates/zinder-wallet-rocksdb/src/transition.rs \
+            --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
+            --re 'snapshot\.rs:.*\bEntryReaders::kernel_verified\b|verification_record\.rs:.*\b(payload_scan_failed|payload_scan|same_files)\b' \
             --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
             --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
             --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
@@ -847,15 +888,19 @@ jobs:
             --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \
             --re 'post_quantum_lookup\.rs:.*\b(has_post_quantum_lookup_prefix|parse_post_quantum_lookup|other_unified_hrps|decode_unified_hrp|post_quantum_receiver)\b' \
             --re 'rows\.rs:.*\bcheck_spending_input_kind\b|transition\.rs:.*\b(apply_block_rows|spending_inputs)\b|projection_load\.rs:.*\binto_tracked_output\b' \
+            --re 'spent_outputs\.rs:.*\b(SpentOutputResolver::planned_range|SpentOutputResolver::stop_requested|SpentOutputResolver::connect|SpentOutputResolver::learn|resolve_spent_output_run|block_transaction_bytes|encode_run_records|resolve_batch_len|outputs_created_for_run|find_spent_outputs|CreatingBlockLookup::read|created_output|encode_block_record|encode_lock|ScriptChunks::push|ScriptChunks::finish|ScriptCursor::place|ScriptCursor::chunks|decode_row|decode_entry|decode_lock|locate_locks|owned_lock|lock_hash|read_recorded_through|next_unrecorded_range|run_range|spent_output_run_start|next_spent_output_run_range|SpentOutputRun::check_commit|SpentOutputRecordRow::complete_for|SpentOutputRecordRow::script_chunks_within|SpentOutputRecordRow::into_values|SpentOutputRecordRow::into_spent_outputs|SpentOutputRecordRow::into_spent_outputs_within_budget|recorded_script_chunk_keys|resolved_outputs|check_row_spends|read_complete_rows|commit_spent_outputs)\b' \
             --re 'canonical_event_history|validate_live_settled_tip|validate_live_block_extension|validate_replacement_blocks|verify_auth_tag|from_raw_block_bytes|matching_fingerprint_prefix_len|preserves_through|next_activation_schedule|validate_activation_expectation|read_bound|validate_open_store_control|raise_reorg_policy|decode_reorg_policy_trailer|read_stored_final_note_commitment_roots_in_range|decode_stored_tree_state_roots|decode_checked_stored_roots|resolve_stored_roots_headers|framed_tree_size|skip_framed_node|read_tree_state_checkpoint_at|lookup_tree_state|find_tree_state|replay_tree_state|refuse_unadmitted_activations|reconstruct|required_seed_height|replay_compact_blocks|append_compact_block_commitments|requires_checkpoint|after_seed|scan_tree_state_strides|stride_ending_at_satisfied|next_tree_state_stride|first_seed_at_or_above|stride_satisfies|stored_heights_through_end|stored_tree_sizes|densify_tree_state_stride|replay_stride|append_stored_block|commitment_count|recorded_tree_sizes|commit_tree_state_stride|StoredStrideRows::read|StoredStrideRows::at|ReplayedTrees::append_block|ReplayedTrees::canonical_block_time|ReplayedTrees::checkpoint'
 
-  # The one check to require on main. Coverage and mutation run only on the
-  # weekly schedule and stay outside it.
+  # Coverage and mutation stay outside the required status check.
   ci-gate:
     name: ci gate
     if: always()
     needs:
       - changes
+      - binary-archives
+      - live-tests
+      - parity-compat
+      - darkside-macos
       - fmt
       - lint
       - pasta-parity
@@ -869,19 +914,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every job to pass or to be skipped for a prose-only change
+      - name: Require every selected job to pass
         env:
           NEEDS: ${{ toJSON(needs) }}
-          RUST_NEEDED: ${{ needs.changes.outputs.rust_needed }}
         run: |
           set -euo pipefail
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "${NEEDS}"
-          failures="$(jq -r --arg rust_needed "${RUST_NEEDED}" '
-            ["changes", "dependencies", "vendored-proto"] as $always
+          jq -e '.changes.outputs
+            | [.rust_needed, .packaging_needed, .nodes_needed, .darkside_needed]
+            | all(. == "true" or . == "false")' <<< "$NEEDS" >/dev/null || {
+              echo "::error::Missing or invalid job selection"
+              exit 1
+            }
+          failures="$(jq -r '
+            .changes.outputs as $scope
             | to_entries[]
             | .key as $job
-            | (if ($always | index($job)) != null or $rust_needed == "true"
-                then "success" else "skipped" end) as $expected
+            | (if $job == "changes" or $job == "dependencies" or $job == "vendored-proto" then true
+               elif $job == "binary-archives" then $scope.packaging_needed == "true"
+               elif $job == "live-tests" or $job == "parity-compat" then $scope.nodes_needed == "true"
+               elif $job == "darkside-macos" then $scope.darkside_needed == "true"
+               else $scope.rust_needed != "false" end) as $required
+            | (if $required then "success" else "skipped" end) as $expected
             | select(.value.result != $expected)
             | "\($job) is \(.value.result), expected \($expected)"' <<< "${NEEDS}")"
           if [[ -n "${failures}" ]]; then
