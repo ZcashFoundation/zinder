@@ -30,8 +30,6 @@ pub fn derive_lightwalletd_compact_fee(transaction: &CanonicalTransactionFacts) 
 
 #[derive(Clone, PartialEq, Message)]
 struct FeeRecord {
-    #[prost(uint32, optional, tag = "1")]
-    logical_actions: Option<u32>,
     #[prost(uint64, optional, tag = "2")]
     paid_fee_zat: Option<u64>,
     #[prost(uint64, optional, tag = "3")]
@@ -54,7 +52,6 @@ struct PoolDeltaRecord {
 #[must_use]
 pub fn encode_canonical_fee_facts(facts: CanonicalFeeFacts) -> Vec<u8> {
     FeeRecord {
-        logical_actions: facts.logical_actions,
         paid_fee_zat: facts.paid_fee_zat,
         burned_zat: facts.burned_zat,
         pool_deltas: facts
@@ -144,7 +141,6 @@ mod tests {
         );
         tx.public_facts.counts.transparent_output_size_bytes = 35;
         let facts = tx.fee_facts();
-        assert_eq!(facts.logical_actions, Some(2));
         assert_eq!(facts.paid_fee_zat, Some(u64::from(u32::MAX) + 1));
         assert_eq!(derive_lightwalletd_compact_fee(&tx), None);
         assert_eq!(facts.burned_zat, Some(0));
@@ -163,9 +159,8 @@ mod tests {
     #[test]
     fn fee_facts_distinguish_zero_unknown_and_unresolved_inputs() -> eyre::Result<()> {
         let mut tx = transaction(TransactionIntrinsicValueBalances::default(), 1, &[], false);
-        tx.public_facts.counts.transparent_input_size_bytes = 151;
+        tx.public_facts.counts.transparent_legacy_input_size_bytes = 151;
         let pending = tx.fee_facts();
-        assert_eq!(pending.logical_actions, Some(2));
         assert_eq!(pending.paid_fee_zat, None);
         assert_eq!(pending.burned_zat, Some(0));
         assert_eq!(
@@ -177,7 +172,6 @@ mod tests {
         tx.public_facts.zip233_amount_zat = Some(100);
         let encoded = encode_canonical_fee_facts(tx.fee_facts());
         let record = FeeRecord::decode(encoded.as_slice())?;
-        assert_eq!(record.logical_actions, Some(2));
         assert_eq!(record.paid_fee_zat, Some(0));
         assert_eq!(record.burned_zat, Some(100));
         assert_eq!(
@@ -201,7 +195,6 @@ mod tests {
         tx.public_facts.unsupported_sections =
             vec![crate::UnsupportedSection::FutureShieldedProtocol];
         let unknown = tx.fee_facts();
-        assert_eq!(unknown.logical_actions, None);
         assert_eq!(unknown.paid_fee_zat, None);
         assert_eq!(unknown.burned_zat, None);
         assert!(unknown.pool_deltas().all(|(_, delta)| delta.is_none()));
