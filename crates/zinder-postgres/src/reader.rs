@@ -75,7 +75,10 @@ pub struct PostgresReaderConfig {
     pub expected_network: Network,
     /// Fail closed if store metadata reports `RawBlobRetention::None`.
     pub require_raw_blobs: bool,
-    /// Minimum canonical reorg retention window required at admission.
+    /// Smallest canonical reorg window the store may hold at admission.
+    ///
+    /// [`PostgresCanonicalReader::open_with_reorg_policy`] also requires an
+    /// exact window.
     pub min_reorg_window_blocks: u32,
     /// Refuses a store whose block history starts above this height, as one
     /// built from a checkpoint does.
@@ -324,7 +327,6 @@ struct PostgresCanonicalShared {
     catalog: tokio::sync::Mutex<Arc<SettledSegmentCatalog>>,
     network: Network,
     require_raw_blobs: bool,
-    min_reorg_window_blocks: u32,
     cursor_auth_key: [u8; 32],
     admission: Arc<StoreAdmission>,
     /// Newest tree-state verification record this reader has observed.
@@ -336,6 +338,26 @@ pub struct PostgresCanonicalReader {
     shared: Arc<PostgresCanonicalShared>,
 }
 
+fn require_reader_window(
+    stored: u32,
+    minimum: u32,
+    policy: Option<zinder_store::CanonicalReorgPolicy>,
+) -> Result<(), PostgresStoreError> {
+    if stored < minimum {
+        return Err(PostgresStoreError::admission(format!(
+            "store reorg_window_blocks {stored} < required {minimum}"
+        )));
+    }
+    if let Some(expected) = policy.map(zinder_store::CanonicalReorgPolicy::reorg_window_blocks)
+        && stored != expected
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "store reorg_window_blocks {stored} != configured {expected}"
+        )));
+    }
+    Ok(())
+}
+
 impl PostgresCanonicalReader {
     /// Validates reader pool and TLS settings without opening network connections.
     pub fn validate_config(config: &PostgresReaderConfig) -> Result<(), PostgresStoreError> {
@@ -344,8 +366,34 @@ impl PostgresCanonicalReader {
     }
 
     /// Opens the pool, verifies schema identity and READY admission, and captures an initial snapshot.
+    ///
+    /// The reader adopts the reorg window the store holds at open, which must
+    /// be at least `config.min_reorg_window_blocks`. A refresh that finds a
+    /// raised window fails with [`PostgresStoreError::AdmissionRefused`], and
+    /// so does every later call until a new reader opens.
     pub async fn open(
         config: PostgresReaderConfig,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, None).await
+    }
+
+    /// Opens like [`Self::open`], but admits only a store whose reorg window
+    /// equals `reorg_policy`'s.
+    ///
+    /// Serving roles use this so they never serve a store whose window
+    /// differs from the one they are configured with.
+    pub async fn open_with_reorg_policy(
+        config: PostgresReaderConfig,
+        reorg_policy: zinder_store::CanonicalReorgPolicy,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, Some(reorg_policy)).await
+    }
+
+    async fn open_admitting(
+        config: PostgresReaderConfig,
+        reorg_policy: Option<zinder_store::CanonicalReorgPolicy>,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
         let pool = PostgresClientPool::new_async(config.pool).await?;
@@ -370,12 +418,11 @@ impl PostgresCanonicalReader {
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
             ));
         }
-        if init.reorg_window_blocks < config.min_reorg_window_blocks {
-            return Err(PostgresStoreError::admission(format!(
-                "store reorg_window_blocks {} < required {}",
-                init.reorg_window_blocks, config.min_reorg_window_blocks
-            )));
-        }
+        require_reader_window(
+            init.reorg_window_blocks,
+            config.min_reorg_window_blocks,
+            reorg_policy,
+        )?;
         require_stored_history(
             (
                 config.required_history_from,
@@ -393,7 +440,6 @@ impl PostgresCanonicalReader {
             catalog: tokio::sync::Mutex::new(Arc::clone(&init.catalog)),
             network: config.expected_network,
             require_raw_blobs: config.require_raw_blobs,
-            min_reorg_window_blocks: config.min_reorg_window_blocks,
             cursor_auth_key: init.cursor_auth_key,
             admission: init.admission.ok_or_else(|| {
                 PostgresStoreError::admission("READY store has no admission state")
@@ -459,12 +505,6 @@ impl PostgresCanonicalReader {
             return Err(PostgresStoreError::admission(
                 "raw block retention is disabled in store_metadata while require_raw_blobs is set",
             ));
-        }
-        if state.reorg_window_blocks < self.shared.min_reorg_window_blocks {
-            return Err(PostgresStoreError::admission(format!(
-                "store reorg_window_blocks {} < required {}",
-                state.reorg_window_blocks, self.shared.min_reorg_window_blocks
-            )));
         }
         if state.cursor_auth_key != self.shared.cursor_auth_key {
             return Err(PostgresStoreError::admission(
@@ -3007,6 +3047,9 @@ fn encode_live_unary_compact_block(
 struct StoreAdmission {
     generation: Arc<str>,
     wal_lsn: String,
+    /// Reorg window the reader opened with. The writer can raise it in place
+    /// without a new epoch, and a raised store needs a new reader.
+    reorg_window_blocks: u32,
 }
 
 struct AdmittedStoreState {
@@ -3237,7 +3280,7 @@ async fn load_admitted_state(
                             schema: schema_owned,
                         });
                     }
-                    if ready_store_generation(&row)? != admission.generation.as_ref() {
+                    if let Some(error) = admission.mismatch(&row)? {
                         if row.get::<_, bool>("standby_behind_admission") {
                             return Err(PostgresStoreError::StoreNotReady {
                                 schema: schema_owned,
@@ -3246,7 +3289,6 @@ async fn load_admitted_state(
                         if row.get::<_, bool>("on_standby") {
                             return Ok((txn, None));
                         }
-                        let error = store_generation_changed();
                         admission_pool.latch_admission_refusal(&error);
                         return Err(error);
                     }
@@ -3290,6 +3332,7 @@ async fn load_ready_catalog(
             refresh_segment_catalog(txn, schema, catalog, epoch_id, sealed_tip).await?
         } else {
             state.admission = Some(Arc::new(StoreAdmission {
+                reorg_window_blocks: state.reorg_window_blocks,
                 generation: Arc::from(ready_store_generation(row)?),
                 wal_lsn: row
                     .get::<_, Option<String>>("admission_lsn")
@@ -3336,16 +3379,15 @@ async fn confirm_standby_replacement(
                 .map_err(|err| PostgresStoreError::sql("checking standby replay position", &err))?
                 .get(0);
             let sql = format!(
-                "SELECT canonical_identity FROM {schema}.store_metadata WHERE id = 1 AND ready",
+                "SELECT canonical_identity, reorg_window_blocks FROM {schema}.store_metadata WHERE id = 1 AND ready",
             );
             if !behind
                 && let Some(row) = txn
                     .query_typed_opt(&sql, &[])
                     .await
-                    .map_err(|err| PostgresStoreError::sql("confirming standby generation", &err))?
-                && ready_store_generation(&row)? != admission.generation.as_ref()
+                    .map_err(|err| PostgresStoreError::sql("confirming standby admission", &err))?
+                && let Some(error) = admission.mismatch(&row)?
             {
-                let error = store_generation_changed();
                 admission_pool.latch_admission_refusal(&error);
                 return Err(error);
             }
@@ -3365,8 +3407,23 @@ pub(crate) fn ready_store_generation(row: &Row) -> Result<&str, PostgresStoreErr
         })
 }
 
-fn store_generation_changed() -> PostgresStoreError {
-    PostgresStoreError::admission("canonical store generation changed while the reader was open")
+impl StoreAdmission {
+    // A standby must confirm either mismatch against a fresh snapshot after
+    // replay reaches the opening LSN. A raise need not change the generation.
+    fn mismatch(&self, row: &Row) -> Result<Option<PostgresStoreError>, PostgresStoreError> {
+        if ready_store_generation(row)? != self.generation.as_ref() {
+            return Ok(Some(PostgresStoreError::admission(
+                "canonical store generation changed while the reader was open",
+            )));
+        }
+        let stored = row.get::<_, i32>("reorg_window_blocks");
+        Ok((i64::from(stored) != i64::from(self.reorg_window_blocks)).then(|| {
+            PostgresStoreError::admission(format!(
+                "store reorg_window_blocks changed from {} to {stored} while the reader was open",
+                self.reorg_window_blocks
+            ))
+        }))
+    }
 }
 
 async fn refresh_segment_catalog(

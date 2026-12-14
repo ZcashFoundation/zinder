@@ -22,7 +22,7 @@ use zinder_query::{
         serve_supervised,
     },
 };
-use zinder_runtime::{Readiness, ReadinessCause};
+use zinder_runtime::{Readiness, ReadinessCause, RuntimeSupervisionError, RuntimeTaskFailure};
 use zinder_store::{CanonicalReorgPolicy, RawBlobRetention};
 use zinder_testkit::{CanonicalBaseline, sample_regtest_upgrade_activations};
 
@@ -37,11 +37,11 @@ const SETTLED: u32 = 2;
 const REORG_WINDOW: u32 = 100;
 const RAISED_REORG_WINDOW: u32 = 2_000;
 
-/// A query started through its runtime serves each change the writer commits.
+/// The query follows committed changes until its reorg window changes.
 ///
 /// It admits traffic while the writer holds its lease, though no mempool
 /// heartbeat runs. It then serves a new block and, within the served epoch, a
-/// revised upgrade schedule and a raised reorg window.
+/// revised upgrade schedule. A window raise stops the reader.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_postgres_query_serves_each_change_the_writer_commits() -> eyre::Result<()> {
@@ -94,9 +94,6 @@ async fn a_postgres_query_serves_each_change_the_writer_commits() -> eyre::Resul
 
     let revised = revised_schedule()?;
     harness.admit_network_upgrade_schedule(&revised)?;
-    harness.execute(&format!(
-        "UPDATE {{schema}}.store_metadata SET reorg_window_blocks = {RAISED_REORG_WINDOW}"
-    ))?;
     eventually("the revised settings to be served", || {
         let mut client = client.clone();
         let revised = revised.clone();
@@ -105,8 +102,22 @@ async fn a_postgres_query_serves_each_change_the_writer_commits() -> eyre::Resul
     .await?;
     ensure!(visible_tip_height(&mut client).await? == TIP);
 
-    cancel.cancel();
-    tokio::time::timeout(WAIT, serving).await???;
+    harness.execute(&format!(
+        "UPDATE {{schema}}.store_metadata SET reorg_window_blocks = {RAISED_REORG_WINDOW}"
+    ))?;
+    let stopped = tokio::time::timeout(WAIT, serving).await??;
+    ensure!(
+        matches!(
+            &stopped,
+            Err(QueryConfigError::Supervision(RuntimeSupervisionError::TaskFailed {
+                source: RuntimeTaskFailure::Failed(error), ..
+            })) if matches!(
+                error.downcast_ref::<PostgresCanonicalFollowError>(),
+                Some(PostgresCanonicalFollowError::Store(PostgresStoreError::AdmissionRefused { .. }))
+            )
+        ),
+        "a window raise must stop the publisher with an admission error, got {stopped:?}"
+    );
     Ok(())
 }
 
@@ -287,7 +298,9 @@ async fn a_standalone_postgres_query_waits_for_the_writer_to_create_the_store() 
 async fn a_postgres_query_refuses_a_store_it_cannot_serve() -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::None);
     let harness = PostgresReaderHarness::publish(
-        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
+        &CanonicalBaseline::new(&chain)
+            .with_settled_tip(BlockHeight::new(SETTLED))
+            .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?),
         &sample_regtest_upgrade_activations(),
     )?;
     ensure!(
@@ -365,7 +378,15 @@ async fn refuses(harness: &PostgresReaderHarness, network: Network) -> eyre::Res
         network,
     );
     let readiness = WalletServingReadiness::new(Readiness::default());
-    let opened = tokio::time::timeout(WAIT, open_postgres_canonical(&config, &readiness)).await?;
+    let opened = tokio::time::timeout(
+        WAIT,
+        open_postgres_canonical(
+            &config,
+            CanonicalReorgPolicy::new(REORG_WINDOW)?,
+            &readiness,
+        ),
+    )
+    .await?;
     Ok(matches!(
         opened,
         Err(PostgresStoreError::AdmissionRefused { .. })
@@ -484,7 +505,7 @@ async fn serves_settings(
             activation.activation_height.value(),
         )
     });
-    Ok(served_window == RAISED_REORG_WINDOW && served_schedule.eq(expected_schedule))
+    Ok(served_window == REORG_WINDOW && served_schedule.eq(expected_schedule))
 }
 
 async fn eventually<Check, Checked>(description: &str, mut check: Check) -> eyre::Result<()>

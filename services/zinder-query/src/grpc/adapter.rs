@@ -996,8 +996,7 @@ where
         _request: Request<chain::ServerInfoRequest>,
     ) -> Result<Response<chain::ServerInfoResponse>, Status> {
         let mut server_info = self.server_info.clone();
-        // A writer can raise its reorg window above the configured minimum,
-        // so the served pair's admitted window is read per request.
+        // The served reader's window takes precedence over endpoint defaults.
         if let Some(reorg_window_blocks) = self.query_api.served_reorg_window_blocks() {
             server_info.reorg_window_blocks = reorg_window_blocks;
         }

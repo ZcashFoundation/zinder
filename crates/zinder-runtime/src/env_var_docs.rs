@@ -1011,13 +1011,12 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Exact canonical replacement-depth identity expected by native query. Must \
-                      be greater than zero and match the canonical writer. On PostgreSQL storage \
-                      it is the smallest window the reader admits, and `ServerInfo` reports the \
-                      writer's window. Defaults to 1000, except that `zinder serve` with the \
-                      `light-wallet` profile defaults it to `compat.reorg_window_blocks`. A \
-                      standalone `zinder run query` does not inherit that value and refuses a \
-                      PostgreSQL store whose window is smaller than its own.",
+        description: "The native query reader requires a positive reorg window that exactly \
+                      matches the canonical store on both RocksDB and PostgreSQL. `ServerInfo` \
+                      reports the admitted window. The default is 1000. With the `light-wallet` \
+                      profile, `zinder serve` inherits `compat.reorg_window_blocks` when you \
+                      omit the query setting. A standalone `zinder run query` uses its own \
+                      setting.",
     },
     EnvVarDoc {
         name: "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
@@ -1582,10 +1581,11 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Chain-truth invariant: how deep the live reorg window extends. Bounds \
-                      settlement, classifier default, and replacement traversal. Must be \
-                      greater than zero. Defaults to 1000, Zebra's maximum finalization depth. A \
-                      larger value raises an existing store's window in place; a smaller one is \
-                      refused.",
+                      settlement, classifier default, and replacement traversal. Must be greater \
+                      than zero. Defaults to 1000, Zebra's maximum finalization depth. A larger \
+                      value raises the stored window in place. The writer refuses a smaller \
+                      value. After a raise, set the query and compatibility windows to match and \
+                      restart the readers. PostgreSQL Explorer adopts the new window on restart.",
     },
     EnvVarDoc {
         name: "ZINDER_INGEST__MEMPOOL__MAX_TRANSACTION_COUNT",

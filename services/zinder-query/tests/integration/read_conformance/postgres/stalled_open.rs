@@ -33,10 +33,8 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_postgres_query_waits_out_a_server_that_stops_answering() -> eyre::Result<()> {
     let chain = chain(RawBlobRetention::None);
-    let harness = PostgresReaderHarness::publish(
-        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2)),
-        &sample_regtest_upgrade_activations(),
-    )?;
+    let baseline = CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(2));
+    let harness = PostgresReaderHarness::publish(&baseline, &sample_regtest_upgrade_activations())?;
     let database_url = harness.schema.reader_database_url()?;
     let proxy = SilentProxy::start(&database_url).await?;
     let mut pool = harness.schema.reader_pool_config()?;
@@ -48,7 +46,7 @@ async fn a_postgres_query_waits_out_a_server_that_stops_answering() -> eyre::Res
     let readiness = Readiness::default();
     let serving_readiness = WalletServingReadiness::new(readiness.clone());
 
-    let opening = open_postgres_canonical(&config, &serving_readiness);
+    let opening = open_postgres_canonical(&config, baseline.reorg_policy()?, &serving_readiness);
     tokio::pin!(opening);
     // Several read deadlines pass with no answer. The open keeps waiting
     // and reports syncing instead of failing.
