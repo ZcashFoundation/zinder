@@ -87,9 +87,10 @@ must fail the job.
 The checker rejects folded blocks because folding can change which
 arguments belong to a command. It fails when an
 engine lacks a shared case another engine runs, when the canonical, chain
-event, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
-case, or when the PostgreSQL step does not test PostgreSQL 18. The wallet
-and stateless serving families require a wallet projection and run on
+event, coverage, or `ChainIndex` family is empty, when a lane omits or wrongly selects a
+case, or when the PostgreSQL step does not test PostgreSQL 18. Both persistent
+engines must run the same segment sealing cases. The wallet and
+stateless serving families require a wallet projection and run on
 `RocksDB`. Driver-specific tests, such as the PostgreSQL mempool checks,
 live under their engine's directory. The inventory requires every such
 test module to register cases in its engine's lane. The script then confirms that the check fails on the same listings

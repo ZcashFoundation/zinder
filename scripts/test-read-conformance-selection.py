@@ -15,8 +15,11 @@ SHARED = {
     "canonical_cases": ["answers_ranges", "keeps_its_fence"],
     "chain_event_cases": ["pages_events"],
     "chain_index_cases": ["serves_a_pin"],
+    "coverage_cases": ["reports_coverage"],
 }
 SCOPED = [
+    "rocksdb::sealed_segment_cases::seals_a_segment",
+    "postgres::sealed_segment_cases::seals_a_segment",
     "rocksdb::wallet_cases::pages_outputs",
     "rocksdb::stateless_serving_cases::continues_a_cursor",
     "postgres::chain_index_mempool::serves_the_writer_mempool",
@@ -128,6 +131,13 @@ class SelectionCheck(unittest.TestCase):
         dropped = "rocksdb::wallet_cases::pages_outputs"
         self.assert_faults(inventory - {dropped}, dict(lanes, ci=lanes["ci"] - {dropped}),
                            "No engine registers a wallet_cases case")
+
+    def test_both_persistent_engines_must_exercise_segment_sealing(self):
+        inventory, lanes = suite()
+        removed = "postgres::sealed_segment_cases::seals_a_segment"
+        self.assert_faults(inventory - {removed},
+                           dict(lanes, **{"ci-postgres": lanes["ci-postgres"] - {removed}}),
+                           f"No test for {removed}")
 
     def test_a_test_outside_any_engine_fails(self):
         inventory, lanes = suite()

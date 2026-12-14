@@ -35,13 +35,15 @@ CHECK_STEPS = {
 }
 # Every engine registers these through `shared_reader_conformance!`, and they
 # must not be empty.
-REQUIRED_FAMILIES = ("canonical_cases", "chain_event_cases", "chain_index_cases")
+REQUIRED_FAMILIES = ("canonical_cases", "chain_event_cases", "chain_index_cases", "coverage_cases")
 # Families that only some engines can run, which must not be empty either.
 # Any other family must hold the same cases on every engine.
 SCOPED_FAMILIES = {
     # These read a wallet projection, which only RocksDB builds.
     "wallet_cases": {"rocksdb"},
     "stateless_serving_cases": {"rocksdb"},
+    # The in-memory reference never seals segments.
+    "sealed_segment_cases": {"postgres", "rocksdb"},
     # Only a PostgreSQL query reads the mempool from the writer's tables.
     "chain_index_mempool": {"postgres"},
 }

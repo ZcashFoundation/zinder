@@ -743,8 +743,9 @@ hold or advance settlement across a reorg, hand off from a resume point
 exactly once, and refuse pruned cursors and cursors from a replaced store. It is
 written only against the interfaces and a harness that stores a chain the
 testkit describes. An engine runs it by implementing the harness and
-registering the shared canonical, chain event, and `ChainIndex` cases with one
-macro. Only an engine with a wallet projection registers the wallet cases. The
+registering the shared canonical, chain event, coverage, and `ChainIndex`
+cases with one macro. Both persistent engines also run the segment sealing
+cases. Only an engine with a wallet projection registers the wallet cases. The
 `ChainIndex` cases serve the engine's canonical reader through the
 `ChainIndex` gRPC service, as a deployment without a wallet projection does,
 and require the same wire answers from every engine. The `FollowBlocks` cases
