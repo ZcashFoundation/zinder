@@ -310,9 +310,11 @@ async fn execute_wallet(
             return Ok(());
         }
     };
+    // Aborted when this runtime returns; the warm-up also stops on shutdown.
     let _recent_block_warm = zinder_query::spawn_recent_block_warm(
         serving_pair_slot.clone(),
         lightwalletd_config.storage.recent_block_warm_blocks,
+        startup_cancel.clone(),
     );
     let visible_height = Some(
         serving_pair_slot
