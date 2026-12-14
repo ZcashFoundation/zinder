@@ -354,6 +354,8 @@ A single rebuild in dense history can exceed the default 2-second wait. Retry a 
 
 `SubtreeRoots(shielded_protocol, start_index, max_entries, at_epoch_id)` returns completed subtree roots in ascending index order. `max_entries` must be 1 to 1,024. Zero fails with `INVALID_ARGUMENT`, and a larger value with `INVALID_ARGUMENT` and `SUBTREE_ROOT_RANGE_TOO_LARGE`. A start index at or past the number of completed subtrees returns an empty list. A checkpointed store can serve roots from before its checkpoint when it has complete-prefix coverage. Requesting an earlier root that the store lacks returns `NOT_FOUND` with `ARTIFACT_UNAVAILABLE`. See [Schema admission](storage-backend.md#schema-admission). `root_hash` carries raw bytes.
 
+Both engines return `UNAVAILABLE` with `STORAGE_UNAVAILABLE` if a completed root is missing within the store's coverage. PostgreSQL also returns this error if the completing block's header is missing. It reads the completing hash from that header. `RocksDB` stores the completing hash with the root.
+
 ## Network-upgrade schedule
 
 `NetworkUpgradeActivations` returns the consensus branch id, name, and activation height of each network upgrade, in ascending height order. This is the schedule ingest admitted from its node, served with the current epoch. Wallets compare it with their own consensus parameters before they open or migrate wallet state. [ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md) explains where the schedule comes from.
