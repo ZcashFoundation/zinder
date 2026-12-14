@@ -80,6 +80,7 @@ const CANONICAL_FENCE_CONVERGENCE_MAX_DELAY: Duration = Duration::from_secs(1);
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS: u32 = 1_024;
 const CANONICAL_CONTROL_EVENT_PAGE_EVENTS_USIZE: usize =
     CANONICAL_CONTROL_EVENT_PAGE_EVENTS as usize;
+const FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long the projector waits before it opens its canonical secondary
 /// again while the writer has yet to raise the store's reorg window.
 const REORG_WINDOW_RAISE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -360,7 +361,7 @@ async fn project_wallet(
     // Admission needs the wallet cursor to choose a fence. Only the phase
     // performing the current operation owns its failure.
     let admission = active_phase.replace(StartupPhase::RecoverState.start());
-    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy(), &cancel).await?;
+    let resumable_wallet = open_resumable_wallet(config, canonical.reorg_policy())?;
     let recovery = std::mem::replace(active_phase, admission);
     let resumable_source = resumable_wallet
         .as_ref()
@@ -463,7 +464,6 @@ async fn construct_wallet(
         config.network,
         config.wallet_rocksdb_budget,
     )?;
-    let wallet = warm_wallet_if_configured(wallet, config, cancel).await?;
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_projection_construction_complete",
@@ -518,7 +518,6 @@ async fn run_continuous_wallet_following(
             .value(),
     );
     let visibility = ChainTipVisibilityStage::ProjectorApplied.observe_from_now();
-    let fence_reports = canonical_control.spawn_wallet_projection_fence_reports(&cancel);
     loop {
         control.require_running(&cancel)?;
         if cancel.is_cancelled() {
@@ -555,10 +554,7 @@ async fn run_continuous_wallet_following(
         if wallet_source == target_source {
             wallet.record_resource_gauges();
             following_readiness.caught_up(wallet_source.source_position().tip.height.value());
-            if let Some(command) = control
-                .next_command_or_poll(&cancel, config.follow.poll_interval)
-                .await?
-            {
+            if let Some(command) = control.next_command_or_poll(&cancel).await? {
                 apply_projector_control_command(
                     config,
                     readiness,
@@ -597,7 +593,7 @@ async fn run_continuous_wallet_following(
         .await
         {
             Ok(RetainedEventPageValidation::Reconverge) => {
-                if wait_for_follow_poll(&cancel, config.follow.poll_interval).await {
+                if wait_for_follow_poll(&cancel).await {
                     return Ok(());
                 }
                 continue;
@@ -632,9 +628,6 @@ async fn run_continuous_wallet_following(
                 // until it is recorded, and before the retention lease that
                 // protects its events is released.
                 wallet.sync_published_transitions()?;
-                // Readers can see the transition now, so tell the writer,
-                // which wakes them on it.
-                fence_reports.report(canonical_writer_control::wallet_projection_fence(source));
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
@@ -646,7 +639,7 @@ async fn run_continuous_wallet_following(
             }
             WalletTransitionOutcome::Cancelled => return Ok(()),
             WalletTransitionOutcome::Reconverge => {
-                if wait_for_follow_poll(&cancel, config.follow.poll_interval).await {
+                if wait_for_follow_poll(&cancel).await {
                     return Ok(());
                 }
                 continue;
@@ -822,11 +815,10 @@ impl ProjectorControlTasks {
     async fn next_command_or_poll(
         &mut self,
         cancel: &CancellationToken,
-        poll_interval: Duration,
     ) -> Result<Option<ProjectorControlCommand>, ProjectorError> {
         let (Some(commands), Some(server)) = (self.commands.as_mut(), self.server.as_mut()) else {
             tokio::select! {
-                _cancelled = wait_for_follow_poll(cancel, poll_interval) => {}
+                _cancelled = wait_for_follow_poll(cancel) => {}
                 () = self.commit_wake.announced() => {}
             }
             return Ok(None);
@@ -844,7 +836,7 @@ impl ProjectorControlTasks {
                     Err(error) => Err(ProjectorError::ProjectorControlServer(error)),
                 }
             },
-            () = tokio::time::sleep(poll_interval) => Ok(None),
+            () = tokio::time::sleep(FOLLOW_POLL_INTERVAL) => Ok(None),
             () = self.commit_wake.announced() => Ok(None),
         }
     }
@@ -947,10 +939,9 @@ fn state_bundle_status(error: &StateBundleError) -> tonic::Status {
     tonic::Status::failed_precondition(error.to_string())
 }
 
-async fn open_resumable_wallet(
+fn open_resumable_wallet(
     config: &config::ProjectorConfig,
     canonical_reorg_policy: CanonicalReorgPolicy,
-    cancel: &CancellationToken,
 ) -> Result<Option<RocksDbWalletFollowingStore>, ProjectorError> {
     if !config.wallet_path.exists() {
         return Ok(None);
@@ -962,9 +953,7 @@ async fn open_resumable_wallet(
     ) {
         Ok(mut wallet) => {
             raise_wallet_reorg_depth(&mut wallet, canonical_reorg_policy)?;
-            Ok(Some(
-                warm_wallet_if_configured(wallet, config, cancel).await?,
-            ))
+            Ok(Some(wallet))
         }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
             RocksDbWalletBuildStore::open(
@@ -982,46 +971,6 @@ async fn open_resumable_wallet(
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Most threads the wallet table warm-up uses.
-const WALLET_TABLE_WARM_THREADS: usize = 8;
-
-/// Opens every table reader of `wallet` once when
-/// `projector.follow.warm_wallet_table_readers` is set, so the first
-/// transitions after a start find their index and filter blocks cached.
-///
-/// It runs on the blocking pool right after the wallet opens, before
-/// following starts, and stops between files once `cancel` fires.
-async fn warm_wallet_if_configured(
-    wallet: RocksDbWalletFollowingStore,
-    config: &config::ProjectorConfig,
-    cancel: &CancellationToken,
-) -> Result<RocksDbWalletFollowingStore, ProjectorError> {
-    if !config.follow.warm_wallet_table_readers {
-        return Ok(wallet);
-    }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, WALLET_TABLE_WARM_THREADS);
-    let cancel = cancel.clone();
-    let (wallet, report) = tokio::task::spawn_blocking(move || {
-        let report = wallet.warm_table_readers(
-            std::num::NonZeroUsize::new(threads).unwrap_or(std::num::NonZeroUsize::MIN),
-            &|| cancel.is_cancelled(),
-        );
-        (wallet, report)
-    })
-    .await?;
-    tracing::info!(
-        target: "zinder::projector",
-        event = "wallet_table_readers_warmed",
-        table_files = report.table_files,
-        threads,
-        elapsed_seconds = report.elapsed.as_secs_f64(),
-        "opened the wallet's table readers so their index and filter blocks are cached"
-    );
-    Ok(wallet)
 }
 
 /// Binds a resumed wallet's undo depth to the canonical effective window,
@@ -1581,10 +1530,10 @@ fn resulting_epoch_for_transition(
     ))
 }
 
-async fn wait_for_follow_poll(cancel: &CancellationToken, poll_interval: Duration) -> bool {
+async fn wait_for_follow_poll(cancel: &CancellationToken) -> bool {
     tokio::select! {
         () = cancel.cancelled() => true,
-        () = tokio::time::sleep(poll_interval) => false,
+        () = tokio::time::sleep(FOLLOW_POLL_INTERVAL) => false,
     }
 }
 
@@ -2720,29 +2669,17 @@ mod tests {
         let mut control = ProjectorControlTasks::disabled()
             .with_commit_wake(ChainEventWake::from_event_sequences(receiver));
         let cancel = CancellationToken::new();
-        let poll_interval =
-            std::time::Duration::from_millis(super::config::DEFAULT_FOLLOW_POLL_INTERVAL_MS);
         event_sequences.send_replace(1);
 
         let started = tokio::time::Instant::now();
-        assert!(
-            control
-                .next_command_or_poll(&cancel, poll_interval)
-                .await?
-                .is_none()
-        );
+        assert!(control.next_command_or_poll(&cancel).await?.is_none());
         assert_eq!(started.elapsed(), std::time::Duration::ZERO);
 
         let started = tokio::time::Instant::now();
-        assert!(
-            control
-                .next_command_or_poll(&cancel, poll_interval)
-                .await?
-                .is_none()
-        );
+        assert!(control.next_command_or_poll(&cancel).await?.is_none());
         assert_eq!(
             started.elapsed(),
-            poll_interval,
+            super::FOLLOW_POLL_INTERVAL,
             "without a newer commit the wait lasts the poll interval"
         );
         Ok(())

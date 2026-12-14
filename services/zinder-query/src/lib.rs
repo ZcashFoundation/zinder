@@ -50,7 +50,6 @@ pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarg
 mod postgres_canonical_follow;
 mod postgres_mempool_feed;
 mod postgres_serving_readers;
-mod recent_block_warm;
 mod rocksdb_serving_readers;
 pub mod runtime;
 mod served_canonical_reader;
@@ -78,7 +77,7 @@ pub use forwarded_read::{
     MAX_FORWARDED_READ_MAX_CONCURRENT, MAX_FORWARDED_READ_WAIT,
     MAX_FORWARDED_READ_WAITERS_PER_SLOT, MAX_FORWARDED_RESPONSE_MAX_WAITERS,
     MAX_FORWARDED_TRANSACTION_CACHE_BYTES, MAX_FORWARDED_UTXO_RESPONSE_BYTES,
-    MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT, TransactionBytesPrefetch,
+    MAX_FORWARDED_UTXO_RESPONSE_MAX_CONCURRENT,
 };
 pub use grpc::{
     CHAIN_INDEX_FIELD_LIMITS, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, NativeIndexGrpcAdapter,
@@ -109,7 +108,6 @@ pub use postgres_serving_readers::{
     PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
     map_postgres_store_error,
 };
-pub use recent_block_warm::spawn_recent_block_warm;
 pub use rocksdb_serving_readers::{
     MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,
     RocksDbWalletReader, map_canonical_store_error,

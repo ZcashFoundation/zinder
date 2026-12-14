@@ -710,37 +710,6 @@ pub(crate) mod tests {
 
     #[tonic::async_trait]
     impl zinder_proto::v1::ingest::ingest_control_server::IngestControl for IdleIngestControlServer {
-        type WalletProjectionFencesStream = std::pin::Pin<
-            Box<
-                dyn tokio_stream::Stream<
-                        Item = Result<
-                            zinder_proto::v1::ingest::WalletProjectionFence,
-                            tonic::Status,
-                        >,
-                    > + Send,
-            >,
-        >;
-
-        async fn report_wallet_projection_fence(
-            &self,
-            _request: tonic::Request<zinder_proto::v1::ingest::ReportWalletProjectionFenceRequest>,
-        ) -> Result<
-            tonic::Response<zinder_proto::v1::ingest::ReportWalletProjectionFenceResponse>,
-            tonic::Status,
-        > {
-            Err(tonic::Status::unimplemented(
-                "wallet projection fences are not served",
-            ))
-        }
-
-        async fn wallet_projection_fences(
-            &self,
-            _request: tonic::Request<zinder_proto::v1::ingest::WalletProjectionFencesRequest>,
-        ) -> Result<tonic::Response<Self::WalletProjectionFencesStream>, tonic::Status> {
-            Err(tonic::Status::unimplemented(
-                "wallet projection fences are not served",
-            ))
-        }
         type VisibleChainEventsStream = std::pin::Pin<
             Box<
                 dyn tokio_stream::Stream<Item = Result<chain::ChainEventEnvelope, tonic::Status>>

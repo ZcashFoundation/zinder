@@ -1,7 +1,0 @@
-kind: added
-body: '`storage.recent_block_warm_blocks` (default `0`, at most 100000) makes a RocksDB wallet reader (`zinder-query`, `zinder-compat-lightwalletd`) read that many of its most recent compact blocks once, in the background, right after it publishes its first serving pair, so the newest block ranges are in its block cache before wallets ask for them after a restart.'
-time: 2026-12-14T04:26:54Z
-custom:
-    Bump: minor
-    PR: "1297"
-    Upgrade: compatible

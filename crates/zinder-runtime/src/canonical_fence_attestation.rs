@@ -212,16 +212,6 @@ pub trait CanonicalFenceProbe {
     /// ignores it, so the projector keeps converging on such a writer.
     fn observe_writer_status(&mut self, _status: &CanonicalWriterStatusResponse) {}
 
-    /// Resolves when a retry is worth making before its backoff delay ends,
-    /// such as when the store the secondary follows announces an advance.
-    ///
-    /// Convergence waits for the earlier of this and the delay before each
-    /// retry, so the delay stays the fallback. It must be cancel-safe. The
-    /// default never resolves.
-    fn retry_wake(&mut self) -> impl Future<Output = ()> + Send {
-        std::future::pending()
-    }
-
     /// Observes one round in which the secondary trailed the writer, `elapsed`
     /// after convergence started.
     fn secondary_behind(&mut self, _lag: CanonicalFenceLag, _elapsed: Duration) {}
@@ -369,29 +359,11 @@ where
         {
             return Err(CanonicalFenceConvergenceError::DidNotConverge);
         }
-        let wait = delay.min(deadline.saturating_duration_since(now));
-        if !wait_before_retry(probe, cancel, wait).await {
-            return Ok(CanonicalFenceConvergence::Cancelled);
+        tokio::select! {
+            () = cancel.cancelled() => return Ok(CanonicalFenceConvergence::Cancelled),
+            () = tokio::time::sleep(delay.min(deadline.saturating_duration_since(now))) => {}
         }
         delay = delay.saturating_mul(2).min(policy.max_delay);
-    }
-}
-
-/// Waits out `delay` before the next convergence round, or less when `probe`
-/// announces that a retry is worth making. Returns `false` when `cancel`
-/// fires first.
-async fn wait_before_retry<Probe>(
-    probe: &mut Probe,
-    cancel: &CancellationToken,
-    delay: Duration,
-) -> bool
-where
-    Probe: CanonicalFenceProbe,
-{
-    tokio::select! {
-        () = cancel.cancelled() => false,
-        () = tokio::time::sleep(delay) => true,
-        () = probe.retry_wake() => true,
     }
 }
 
@@ -1058,69 +1030,6 @@ mod tests {
                 .iter()
                 .all(|lag| lag.lag_chain_epochs == 1)
         );
-    }
-
-    /// Probe whose secondary reaches the writer's fence only on the catch-up
-    /// after its wake fires.
-    struct WokenProbe {
-        caught_up: bool,
-        wake: std::sync::Arc<tokio::sync::Notify>,
-        woken: bool,
-    }
-
-    impl CanonicalFenceProbe for WokenProbe {
-        type Error = ProbeFailure;
-
-        fn catch_up(
-            &mut self,
-        ) -> impl Future<Output = Result<Option<CanonicalWriterFence>, ProbeFailure>> {
-            self.caught_up = self.woken;
-            std::future::ready(Ok(Some(fence(if self.caught_up { 2 } else { 1 }, 7))))
-        }
-
-        fn writer_status(
-            &mut self,
-        ) -> impl Future<Output = Result<CanonicalWriterStatusResponse, ProbeFailure>> {
-            std::future::ready(Ok(status(fence(2, 7))))
-        }
-
-        async fn retry_wake(&mut self) {
-            self.wake.notified().await;
-            self.woken = true;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_retry_wake_ends_the_backoff_delay_at_once() {
-        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
-        let mut probe = WokenProbe {
-            caught_up: false,
-            wake: std::sync::Arc::clone(&wake),
-            woken: false,
-        };
-        let policy = CanonicalFenceConvergencePolicy {
-            initial_delay: Duration::from_mins(10),
-            max_delay: Duration::from_mins(10),
-            ..fast_policy(Duration::from_hours(1))
-        };
-        wake.notify_one();
-
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(5),
-            converge_on_canonical_writer_fence(
-                &mut probe,
-                NETWORK,
-                policy,
-                &CancellationToken::new(),
-            ),
-        )
-        .await;
-
-        assert!(
-            matches!(outcome, Ok(Ok(CanonicalFenceConvergence::Converged(_)))),
-            "the wake must end the ten-minute delay: {outcome:?}"
-        );
-        assert!(probe.caught_up);
     }
 
     #[tokio::test]

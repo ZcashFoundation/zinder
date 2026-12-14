@@ -3,7 +3,7 @@
 //! time.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
@@ -33,13 +33,6 @@ pub(super) enum Lookup {
 
 pub(super) struct TransactionBytes {
     state: Arc<Mutex<State>>,
-    /// Transactions with a body read started before their lookup placed
-    /// them, so a second lookup of the same id does not start another.
-    ///
-    /// Kept apart from `state`: dropping the last handle of a running fetch
-    /// while `state` is locked can drop the claim the fetch owns, and a claim
-    /// that locked `state` to release itself would then deadlock.
-    prefetching: Arc<Mutex<HashSet<TransactionId>>>,
     cache_populated: Arc<Notify>,
     capacity: usize,
 }
@@ -57,7 +50,6 @@ impl TransactionBytes {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             state: Arc::default(),
-            prefetching: Arc::default(),
             cache_populated: Arc::default(),
             capacity,
         }
@@ -78,33 +70,6 @@ impl TransactionBytes {
 
     pub(super) fn cache_populated(&self) -> &Notify {
         &self.cache_populated
-    }
-
-    /// Claims an early body read of `transaction_id`, unless its bytes are
-    /// cached under any digest, a fetch of them is running, or another early
-    /// read of it holds the claim. The returned claim gives it back on drop.
-    pub(super) fn claim_prefetch(&self, transaction_id: TransactionId) -> Option<PrefetchClaim> {
-        let known = {
-            let state = self.state.lock();
-            state.cache.holds(transaction_id)
-                || state.flights.iter().any(|((id, _, _), (_, weak))| {
-                    *id == transaction_id && weak.upgrade().is_some()
-                })
-        };
-        if known || !self.prefetching.lock().insert(transaction_id) {
-            return None;
-        }
-        Some(PrefetchClaim {
-            prefetching: Arc::clone(&self.prefetching),
-            transaction_id,
-        })
-    }
-
-    /// Runs `inside` with the cache state locked.
-    #[cfg(test)]
-    pub(super) fn with_state_locked<T>(&self, inside: impl FnOnce() -> T) -> T {
-        let _state = self.state.lock();
-        inside()
     }
 
     /// Returns the cached bytes of `mined`, joins a fetch of `kind` already
@@ -192,27 +157,6 @@ impl TransactionBytes {
     }
 }
 
-/// An early body read's claim on its transaction id.
-pub(super) struct PrefetchClaim {
-    prefetching: Arc<Mutex<HashSet<TransactionId>>>,
-    transaction_id: TransactionId,
-}
-
-impl std::fmt::Debug for PrefetchClaim {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PrefetchClaim")
-            .field("transaction_id", &self.transaction_id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for PrefetchClaim {
-    fn drop(&mut self) {
-        self.prefetching.lock().remove(&self.transaction_id);
-    }
-}
-
 fn key_of(mined: &MinedTransactionDigest) -> CacheKey {
     (mined.location.transaction_id, mined.serialized_bytes_digest)
 }
@@ -229,16 +173,9 @@ pub(super) struct TransactionCache {
     lru: BTreeMap<u64, CacheKey>,
     clock: u64,
     bytes: usize,
-    /// Cached entries per transaction id, across digests.
-    ids: HashMap<TransactionId, usize>,
 }
 
 impl TransactionCache {
-    /// Whether bytes of `transaction_id` are cached under any digest.
-    pub(super) fn holds(&self, transaction_id: TransactionId) -> bool {
-        self.ids.contains_key(&transaction_id)
-    }
-
     pub(super) fn get(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
         let (tick, bytes) = self.entries.get_mut(&key)?;
         self.lru.remove(tick);
@@ -258,19 +195,12 @@ impl TransactionCache {
             };
             if let Some((_, removed)) = self.entries.remove(&oldest) {
                 self.bytes -= removed.len();
-                if let Some(count) = self.ids.get_mut(&oldest.0) {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.ids.remove(&oldest.0);
-                    }
-                }
             }
         }
         self.clock += 1;
         self.bytes += bytes.len();
         self.lru.insert(self.clock, key);
         self.entries.insert(key, (self.clock, bytes));
-        *self.ids.entry(key.0).or_default() += 1;
     }
 
     #[cfg(test)]

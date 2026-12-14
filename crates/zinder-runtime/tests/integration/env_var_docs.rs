@@ -180,8 +180,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "compat.public_status"
         | "compat.grpc_reflection"
         | "compat.trust_proxy_client_address"
-        | "explorer.trust_proxy_client_address"
-        | "projector.follow.warm_wallet_table_readers" => "false",
+        | "explorer.trust_proxy_client_address" => "false",
         "storage.raw_blob_policy" => "none",
         "storage.engine" => "rocksdb",
         "storage.postgres.ssl_mode" => "verify-full",

@@ -385,7 +385,6 @@ fn clear_reader_catchup_fields(storage: &mut StorageSection) {
     storage.initial_catchup_timeout_ms = None;
     storage.secondary_replica_lag_threshold_chain_epochs = None;
     storage.serving_pair_staleness_ceiling_ms = None;
-    storage.recent_block_warm_blocks = None;
 }
 
 fn require_explicit_tls_upstream(

@@ -135,60 +135,12 @@ impl ColdTransactionSource {
             .await
     }
 
-    /// Starts reading the bytes of `transaction_id` from the node while the
-    /// caller resolves where the served chain mines it.
-    ///
-    /// Only when the node last passed verification as an archive that holds
-    /// the served tip: otherwise a body read would likely fail or be refused,
-    /// so no node call is made before the store has placed the transaction.
-    pub(crate) fn prefetch(
-        &self,
-        transaction_id: zinder_core::TransactionId,
-    ) -> Option<crate::TransactionBytesPrefetch> {
-        if !self.archive_evidence.load(Ordering::Acquire) {
-            return None;
-        }
-        self.reads.prefetch_transaction_bytes(
-            &self.node,
-            transaction_id,
-            ForwardedReadKind::Transaction,
-            self.reads.deadline(),
-        )
-    }
-
     /// Returns the verified mined bytes at `location` charged to `kind`.
     pub(crate) async fn fetch_with_kind(
         &self,
         reader: &dyn CanonicalReader,
         location: TransactionLocation,
         kind: ForwardedReadKind,
-    ) -> Result<Vec<u8>, QueryError> {
-        self.fetch_verified(reader, location, kind, None).await
-    }
-
-    /// Returns [`Self::fetch`], serving the bytes `prefetch` read when they
-    /// match the digest the served chain committed at `location`.
-    pub(crate) async fn fetch_after_prefetch(
-        &self,
-        reader: &dyn CanonicalReader,
-        location: TransactionLocation,
-        prefetch: crate::TransactionBytesPrefetch,
-    ) -> Result<Vec<u8>, QueryError> {
-        self.fetch_verified(
-            reader,
-            location,
-            ForwardedReadKind::Transaction,
-            Some(prefetch),
-        )
-        .await
-    }
-
-    async fn fetch_verified(
-        &self,
-        reader: &dyn CanonicalReader,
-        location: TransactionLocation,
-        kind: ForwardedReadKind,
-        prefetch: Option<crate::TransactionBytesPrefetch>,
     ) -> Result<Vec<u8>, QueryError> {
         let mined = MinedTransactionDigest::from_location(location)?;
         if let Some(bytes) = self.reads.cached_transaction(&mined) {
@@ -204,18 +156,10 @@ impl ColdTransactionSource {
             .verify_schedule_and_capabilities(&self.node, &target)
             .await
             .map_err(QueryError::Node)?;
-        let bytes = match prefetch {
-            Some(prefetch) => {
-                self.reads
-                    .mined_transaction_bytes_after_prefetch(&self.node, mined, deadline, prefetch)
-                    .await?
-            }
-            None => {
-                self.reads
-                    .mined_transaction_bytes(&self.node, mined, kind, deadline)
-                    .await?
-            }
-        };
+        let bytes = self
+            .reads
+            .mined_transaction_bytes(&self.node, mined, kind, deadline)
+            .await?;
         Ok(bytes.to_vec())
     }
 }
@@ -500,172 +444,6 @@ mod tests {
                 Err(QueryError::TransactionBodyUnavailable { transaction_id, block_height })
                     if transaction_id == id && block_height == mined_height
             ),
-            "{lookup:?}"
-        );
-        Ok(())
-    }
-
-    type LeanQuery =
-        crate::WalletServingQuery<Option<crate::OrderedBroadcaster<ZebraJsonRpcSource>>>;
-
-    /// What [`prefetch_query`] builds: the store that must outlive the query,
-    /// the query, its node, and the mined transaction's id and epoch.
-    struct PrefetchQuery {
-        _store: WalletServingStoreFixture,
-        query: LeanQuery,
-        node: JsonRpcTestServer,
-        id: TransactionId,
-        epoch: zinder_core::ChainEpochId,
-    }
-
-    /// A lean query whose node answers `getrawtransaction` with `fetch`, and
-    /// the id and height of the one mined transaction its store indexes with
-    /// the bytes `[0x55]`.
-    async fn prefetch_query(fetch: impl FnOnce(BlockId) -> JsonRpcStub) -> Result<PrefetchQuery> {
-        use crate::{
-            OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
-            WalletServingQuery, WalletServingReadPair,
-        };
-        use zinder_store::RawBlobRetention;
-        use zinder_testkit::FixtureTransactionRows;
-
-        let schedule = verified_node_schedule()?;
-        let chain = ChainFixture::new(Network::ZcashRegtest)
-            .with_raw_blob_retention(RawBlobRetention::None)
-            .extend_blocks(1);
-        let block = chain
-            .blocks()
-            .first()
-            .ok_or_else(|| eyre!("missing fixture block"))?;
-        let id = TransactionId::from_bytes([0x55; 32]);
-        let rows = FixtureTransactionRows::coinbase(id, block.height, block.hash, vec![0x55]);
-        let mut store =
-            WalletServingStoreFixture::from_chain(&chain.with_transaction_rows(rows), &schedule)?;
-        let (canonical, wallet) = store.take_readers()?;
-        let pair = Arc::new(WalletServingReadPair::new(
-            Arc::new(RocksDbCanonicalReader::new(canonical)?),
-            Arc::new(RocksDbWalletReader::new(wallet)),
-        )?);
-        let epoch = pair.canonical_fence().chain_epoch_id();
-        let tip = pair.canonical_fence().visible_tip();
-        let node = cold_fetch_node_reporting(
-            &schedule,
-            tip,
-            fetch(tip),
-            json!({"blocks": tip.height.value(), "pruned": false}),
-        )?;
-        let source = ZebraJsonRpcSource::new(
-            Network::ZcashRegtest,
-            node.url(),
-            NodeAuth::None,
-            Duration::from_secs(20),
-        )?;
-        let query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair))
-            .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
-            .with_verified_cold_transactions(crate::ForwardedReadLimit::default());
-        // The readiness probe keeps this standing current; only a verified
-        // archive gets a body read before its lookup.
-        assert!(query.refresh_transaction_byte_evidence().await);
-        Ok(PrefetchQuery {
-            _store: store,
-            query,
-            node,
-            id,
-            epoch,
-        })
-    }
-
-    /// Replies to `getrawtransaction` with `raw_hex` for a non-verbose read
-    /// and with the block `tip` mines and `verbose_hex` for a verbose read.
-    fn raw_and_verbose_transaction_stub(
-        tip: BlockId,
-        raw_hex: &'static str,
-        verbose_hex: &'static str,
-    ) -> JsonRpcStub {
-        method("getrawtransaction").reply_with(move |params| {
-            if params[1] == json!(0) {
-                return RpcReply::result(json!(raw_hex));
-            }
-            RpcReply::result(json!({
-                "txid": params[0], "hex": verbose_hex, "height": tip.height.value(),
-                "blockhash": encode_rpc_block_hash_hex(tip.hash),
-            }))
-        })
-    }
-
-    fn mined_body(lookup: &crate::TransactionStatus) -> Option<&[u8]> {
-        if let zinder_core::TxStatus::Mined(mined) = &lookup.status {
-            mined.raw_transaction_bytes.as_deref()
-        } else {
-            None
-        }
-    }
-
-    #[tokio::test]
-    async fn a_prefetched_body_with_the_committed_digest_is_served_without_another_read()
-    -> Result<()> {
-        use crate::WalletQueryApi as _;
-
-        let PrefetchQuery {
-            query,
-            node,
-            id,
-            epoch,
-            ..
-        } = prefetch_query(|tip| raw_and_verbose_transaction_stub(tip, "55", "55")).await?;
-
-        let lookup = query.transaction(id, Some(epoch), None).await?;
-
-        assert_eq!(mined_body(&lookup), Some(&[0x55_u8][..]));
-        let reads = node.requests_for("getrawtransaction")?;
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].params[1], json!(0));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_prefetched_body_with_another_digest_is_dropped_for_a_verified_read() -> Result<()> {
-        use crate::WalletQueryApi as _;
-
-        let PrefetchQuery {
-            query,
-            node,
-            id,
-            epoch,
-            ..
-        } = prefetch_query(|tip| raw_and_verbose_transaction_stub(tip, "66", "55")).await?;
-
-        let lookup = query.transaction(id, Some(epoch), None).await?;
-
-        assert_eq!(mined_body(&lookup), Some(&[0x55_u8][..]));
-        let verbosities: Vec<_> = node
-            .requests_for("getrawtransaction")?
-            .into_iter()
-            .map(|request| request.params[1].clone())
-            .collect();
-        assert_eq!(verbosities, [json!(0), json!(1)]);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_lookup_the_store_cannot_place_serves_no_prefetched_body() -> Result<()> {
-        use crate::WalletQueryApi as _;
-
-        // The node stays up, so the early read for the unknown id succeeds
-        // and its bytes must still not be served.
-        let PrefetchQuery {
-            query,
-            node: _node,
-            epoch,
-            ..
-        } = prefetch_query(|tip| raw_and_verbose_transaction_stub(tip, "55", "55")).await?;
-
-        let lookup = query
-            .transaction(TransactionId::from_bytes([0x77; 32]), Some(epoch), None)
-            .await?;
-
-        assert!(
-            matches!(lookup.status, zinder_core::TxStatus::NotFound),
             "{lookup:?}"
         );
         Ok(())
