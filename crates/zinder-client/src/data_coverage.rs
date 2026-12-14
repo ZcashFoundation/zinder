@@ -43,6 +43,7 @@ impl DataCoverage {
 
     /// Coverage of a response that names no chain epoch, which fails every
     /// check.
+    #[cfg(feature = "remote")]
     pub(crate) const fn without_epoch() -> Self {
         Self {
             visible_tip_height: BlockHeight::new(0),
