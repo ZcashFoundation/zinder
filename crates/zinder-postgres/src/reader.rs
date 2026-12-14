@@ -13,7 +13,7 @@ use zinder_core::{
     BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues,
     BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
     FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
     SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
@@ -79,8 +79,9 @@ pub struct PostgresReaderConfig {
     pub required_history_from: Option<BlockHeight>,
     /// Refuses a store that lacks completed subtree roots from index zero.
     ///
-    /// The writer stores the roots its retained history completes, so only a
-    /// store whose history starts at height 1 holds them all.
+    /// The writer stores the roots its retained history completes, so a
+    /// store built from a checkpoint after a pool completed its first
+    /// subtree lacks them.
     pub require_complete_subtree_root_prefix: bool,
     /// Optional entry ceiling per segment kind, in addition to the reader's byte budget.
     ///
@@ -348,20 +349,7 @@ impl PostgresCanonicalReader {
         let schema = validate_schema_name(pool.schema_name())?.to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
-        let probe_name = format!("{schema}.store_metadata");
-        let exists: Option<String> = pool
-            .query_typed_opt(
-                "checking canonical store table presence",
-                "SELECT to_regclass($1)::text",
-                &[(&probe_name, Type::TEXT)],
-            )
-            .await?
-            .and_then(|row| row.get(0));
-        if exists.is_none() {
-            return Err(PostgresStoreError::admission(format!(
-                "canonical store relation {probe_name} is missing"
-            )));
-        }
+        require_store_relation(&pool, &schema).await?;
 
         let init = load_admitted_state(
             &pool,
@@ -391,6 +379,7 @@ impl PostgresCanonicalReader {
                 config.require_complete_subtree_root_prefix,
             ),
             init.history_bounds,
+            init.history_predecessor.tip_metadata(),
         )?;
 
         let shared = Arc::new(PostgresCanonicalShared {
@@ -4020,11 +4009,39 @@ async fn admit_settled_compact_sections(
     }
 }
 
+/// Refuses a schema without the store's metadata relation.
+async fn require_store_relation(
+    pool: &PostgresClientPool,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let probe_name = format!("{schema}.store_metadata");
+    let exists: Option<String> = pool
+        .read_typed(
+            "checking canonical store table presence",
+            "SELECT to_regclass($1)::text",
+            &[(&probe_name, Type::TEXT)],
+        )
+        .await?
+        .first()
+        .and_then(|row| row.get(0));
+    if exists.is_none() {
+        return Err(PostgresStoreError::admission(format!(
+            "canonical store relation {probe_name} is missing"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a store whose history does not start by `required_from`, or that
 /// lacks a complete subtree-root prefix when `complete_prefix` requires one.
+///
+/// The writer stores only the subtree roots completed after `predecessor`,
+/// the block before the store's history, so the prefix is complete when
+/// `predecessor` completed no subtree in any pool.
 fn require_stored_history(
     (required_from, complete_prefix): (Option<BlockHeight>, bool),
     history_bounds: CanonicalHistoryBounds,
+    predecessor: ChainTipMetadata,
 ) -> Result<(), PostgresStoreError> {
     let available_from = history_bounds.first_available_height();
     if let Some(required_from) = required_from
@@ -4036,7 +4053,15 @@ fn require_stored_history(
             available_from.value()
         )));
     }
-    if complete_prefix && history_bounds.preceding_checkpoint().is_some() {
+    if complete_prefix
+        && [
+            ShieldedProtocol::Sapling,
+            ShieldedProtocol::Orchard,
+            ShieldedProtocol::Ironwood,
+        ]
+        .into_iter()
+        .any(|protocol| predecessor.completed_subtree_count(protocol) > 0)
+    {
         return Err(PostgresStoreError::admission(
             "store lacks the required complete subtree-root prefix",
         ));
@@ -4670,6 +4695,47 @@ fn replay_compact_blocks_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Leaves in one completed subtree.
+    const SUBTREE_LEAVES: u32 = 1 << 16;
+
+    fn require_prefix(predecessor: ChainTipMetadata) -> Result<(), PostgresStoreError> {
+        require_stored_history(
+            (None, true),
+            CanonicalHistoryBounds::complete(),
+            predecessor,
+        )
+    }
+
+    #[test]
+    fn a_complete_subtree_root_prefix_refuses_a_checkpoint_past_a_completed_subtree()
+    -> Result<(), PostgresStoreError> {
+        require_prefix(ChainTipMetadata::new(
+            SUBTREE_LEAVES - 1,
+            SUBTREE_LEAVES - 1,
+            0,
+        ))?;
+        require_stored_history(
+            (None, false),
+            CanonicalHistoryBounds::complete(),
+            ChainTipMetadata::new(SUBTREE_LEAVES, 0, 0),
+        )?;
+        for predecessor in [
+            ChainTipMetadata::new(SUBTREE_LEAVES, 0, 0),
+            ChainTipMetadata::new(0, SUBTREE_LEAVES, 0),
+            ChainTipMetadata::new(0, 0, SUBTREE_LEAVES),
+        ] {
+            assert!(
+                matches!(
+                    require_prefix(predecessor),
+                    Err(PostgresStoreError::AdmissionRefused { ref reason })
+                        if reason == "store lacks the required complete subtree-root prefix"
+                ),
+                "{predecessor:?} completed a subtree the store does not hold"
+            );
+        }
+        Ok(())
+    }
 
     fn settled_segment(start: u32, end: u32) -> SettledSegmentDescriptor {
         SettledSegmentDescriptor {

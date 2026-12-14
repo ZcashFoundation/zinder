@@ -79,8 +79,15 @@ struct SilentProxy {
 
 impl SilentProxy {
     async fn start(database_url: &str) -> eyre::Result<Self> {
-        let (_, upstream) = authority(database_url)?;
-        let upstream = upstream.to_owned();
+        let (_, upstream, _) = authority(database_url)?;
+        let upstream = if upstream
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        {
+            upstream.to_owned()
+        } else {
+            format!("{upstream}:5432")
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let silent = Arc::new(AtomicBool::new(true));
@@ -116,10 +123,7 @@ impl SilentProxy {
 
     /// `database_url` with its host and port replaced by this relay's.
     fn url(&self, database_url: &str) -> eyre::Result<String> {
-        let (credentials, upstream) = authority(database_url)?;
-        let path = database_url
-            .split_once(upstream)
-            .map_or("", |(_, path)| path);
+        let (credentials, _, path) = authority(database_url)?;
         Ok(format!("{credentials}@{}{path}", self.address))
     }
 
@@ -135,13 +139,14 @@ impl Drop for SilentProxy {
     }
 }
 
-/// The part of `database_url` before its host, and its `host:port`.
-fn authority(database_url: &str) -> eyre::Result<(&str, &str)> {
+/// The part of `database_url` before its host, its host and port, and the
+/// rest after them.
+fn authority(database_url: &str) -> eyre::Result<(&str, &str, &str)> {
     let (credentials, rest) = database_url
         .split_once('@')
         .ok_or_else(|| eyre!("the database URL names no credentials"))?;
-    let upstream = rest.split(['/', '?']).next().unwrap_or(rest);
-    Ok((credentials, upstream))
+    let (upstream, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    Ok((credentials, upstream, path))
 }
 
 /// Relays `PostgreSQL` messages from `server` to `client`, and stops after

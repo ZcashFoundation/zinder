@@ -898,9 +898,10 @@ and Explorer exit during admission if the configured schema has no
 A PostgreSQL reader meets the same [stored-data requirements](#schema-admission)
 as a `RocksDB` reader. The writer stores the subtree roots its retained
 history completes, so a store holds a complete subtree-root prefix only when
-its history starts at height 1. The light-wallet `zinder-query` and
-lightwalletd readers therefore refuse a store built from a checkpoint with an
-admission error before they serve it.
+its history starts before any shielded pool completes a subtree. The
+light-wallet `zinder-query` and lightwalletd readers also require history from
+height 1, so they refuse a store built from a checkpoint with an admission
+error before they serve it.
 
 Send fresh admissions to the primary or to a physical standby that has
 replayed the primary's latest rebuild. An endpoint that alternates between
