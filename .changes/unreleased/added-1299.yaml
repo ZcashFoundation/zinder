@@ -1,0 +1,7 @@
+kind: added
+body: '`compat.chain_view_fast_publication` (default `false`) makes wallet serving publish each new canonical tip to `GetLatestBlock`, `GetBlock`, `GetBlockNullifiers`, `GetBlockRange`, `GetBlockRangeNullifiers` and the `GetLightdInfo` height as soon as a dedicated canonical secondary admits the writer''s commit, without waiting for the wallet projection. Every other method keeps the converged serving pair, so for a few milliseconds after a block the chain tip those methods report can be one block ahead of UTXO, history and transaction answers. It costs one more canonical secondary and its block cache.'
+time: 2026-12-14T05:30:00Z
+custom:
+    Bump: minor
+    PR: "1299"
+    Upgrade: compatible
