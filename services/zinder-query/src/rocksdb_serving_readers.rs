@@ -531,10 +531,18 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             &self,
             epoch_id: ChainEpochId,
         ) -> Result<Option<ChainEpoch>, StorageReadError> {
-            self.read(move |secondary| match secondary.chain_epoch_at(epoch_id) {
-                Ok(epoch) => Ok(Some(epoch)),
-                Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => Ok(None),
-                Err(error) => Err(error),
+            // A locked secondary can catch up past this reader's fence while
+            // a retained-prefix guard still admits the read.
+            let fence_epoch_id = self.chain_epoch.id;
+            self.read(move |secondary| {
+                if epoch_id > fence_epoch_id {
+                    return Ok(None);
+                }
+                match secondary.chain_epoch_at(epoch_id) {
+                    Ok(epoch) => Ok(Some(epoch)),
+                    Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => Ok(None),
+                    Err(error) => Err(error),
+                }
             })
             .await
         }
@@ -1512,5 +1520,55 @@ mod tests {
             .into_inner();
         let secondary_reader = RocksDbCanonicalReader::new(owned_secondary)?;
         assert_stream_preserves_request_order(&secondary_reader, &chain, &requested_heights).await
+    }
+
+    #[tokio::test]
+    async fn a_locked_reader_answers_no_epoch_above_its_fence_after_catch_up() -> eyre::Result<()> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+        let activations = sample_regtest_upgrade_activations();
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let (canonical_secondary, _wallet) = writer.serving_store_fixture()?.take_readers()?;
+        let shared_secondary = Arc::new(RwLock::new(canonical_secondary));
+        let exact_reader = RocksDbLockedCanonicalReader::from_guard(
+            Arc::clone(&shared_secondary),
+            &shared_secondary.read(),
+        )?;
+        let fence = exact_reader.chain_epoch();
+        let prefix_reader = RocksDbLockedCanonicalReader::from_guard_for_epoch(
+            Arc::clone(&shared_secondary),
+            &shared_secondary.read(),
+            Some(fence.id),
+        )?;
+
+        writer.append_live_block(&chain)?;
+        let _ = shared_secondary.write().try_catch_up()?;
+        let appended_epoch_id = shared_secondary.read().chain_epoch()?.id;
+        eyre::ensure!(
+            appended_epoch_id > fence.id,
+            "the secondary caught up past the fence"
+        );
+
+        assert_eq!(prefix_reader.chain_epoch_at(fence.id).await?, Some(fence));
+        for absent in [0, appended_epoch_id.value(), u64::MAX] {
+            assert_eq!(
+                prefix_reader
+                    .chain_epoch_at(ChainEpochId::new(absent))
+                    .await?,
+                None,
+                "epoch {absent}"
+            );
+        }
+        let exact_answer = exact_reader.chain_epoch_at(appended_epoch_id).await;
+        assert!(
+            matches!(
+                exact_answer,
+                Err(StorageReadError::ReaderInvalidated { .. })
+            ),
+            "an exact reader refuses reads after catch-up, got {exact_answer:?}"
+        );
+        Ok(())
     }
 }

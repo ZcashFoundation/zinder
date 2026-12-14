@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use eyre::{ensure, eyre};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpochId, CommitmentTreeCheckpoint,
     CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, Network,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
     TransactionId,
@@ -836,6 +836,89 @@ pub(crate) async fn pruned_and_malformed_chain_event_cursors_are_refused<H: Read
             ),
             "a malformed cursor must be invalid, got {outcome:?}"
         );
+    }
+    Ok(())
+}
+
+pub(crate) async fn chain_epoch_lookups_stop_at_the_reader_fence<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let chain = chain(RawBlobRetention::None).extend_blocks(2);
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(TIP)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    // Pin after the baseline, whose event is never pruned, so the prune
+    // below removes the pinned epoch's own event.
+    harness.append_live_block(&chain, block_id(&chain, TIP)?)?;
+    let pinned = harness.canonical_reader()?;
+    let pinned_epoch = pinned.chain_epoch();
+    harness.append_live_block(&chain, block_id(&chain, TIP)?)?;
+    let current = harness.canonical_reader()?;
+    let current_epoch = current.chain_epoch();
+    ensure!(
+        current_epoch.id > pinned_epoch.id,
+        "an append publishes a newer epoch"
+    );
+
+    for (reader, fence) in [(&pinned, pinned_epoch), (&current, current_epoch)] {
+        assert_eq!(reader.chain_epoch_at(fence.id).await?, Some(fence));
+        let next = ChainEpochId::new(fence.id.value().saturating_add(1));
+        for absent in [ChainEpochId::new(0), next, ChainEpochId::new(u64::MAX)] {
+            assert_eq!(reader.chain_epoch_at(absent).await?, None, "{absent:?}");
+        }
+    }
+    assert_eq!(pinned.chain_epoch_at(current_epoch.id).await?, None);
+    assert_eq!(
+        current.chain_epoch_at(pinned_epoch.id).await?,
+        Some(pinned_epoch)
+    );
+
+    harness.prune_chain_events_before(current_epoch.id.value())?;
+    let pruned = harness.canonical_reader()?;
+    assert_eq!(
+        pruned.chain_epoch_at(pinned_epoch.id).await?,
+        Some(pinned_epoch)
+    );
+    Ok(())
+}
+
+pub(crate) async fn a_reorg_keeps_displaced_epochs_and_hides_later_ones<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let (chain, _) = chain_with_mined_transaction(RawBlobRetention::All)?;
+    // The writer archives each block a reorg displaces, which must start
+    // with a coinbase.
+    let chain = with_coinbases(chain, MINED_HEIGHT + 1..=TIP)?;
+    let replaced_height = BlockHeight::new(MINED_HEIGHT);
+    let replacement_chain = chain
+        .fork_at(replaced_height)?
+        .extend_blocks(TIP - MINED_HEIGHT + 1);
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(MINED_HEIGHT - 1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let before = harness.canonical_reader()?;
+    let displaced_epoch = before.chain_epoch();
+    harness.replace_live_blocks(&replacement_chain, replaced_height)?;
+    let after = harness.canonical_reader()?;
+    let replacement_epoch = after.chain_epoch();
+    ensure!(
+        replacement_epoch.id > displaced_epoch.id,
+        "a reorg publishes a newer epoch"
+    );
+
+    for epoch in [displaced_epoch, replacement_epoch] {
+        assert_eq!(after.chain_epoch_at(epoch.id).await?, Some(epoch));
+    }
+    assert_eq!(
+        after.chain_epoch_at(ChainEpochId::new(u64::MAX)).await?,
+        None
+    );
+    for later in [replacement_epoch.id, ChainEpochId::new(u64::MAX)] {
+        let answer = before.chain_epoch_at(later).await;
+        match H::REPLACED_FENCE {
+            ReplacedFence::Kept => assert_eq!(answer?, None, "{later:?}"),
+            ReplacedFence::Invalidated => ensure_invalidated("chain_epoch_at", &answer)?,
+        }
     }
     Ok(())
 }
