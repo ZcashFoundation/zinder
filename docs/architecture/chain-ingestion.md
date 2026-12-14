@@ -624,7 +624,8 @@ first retained block, and no reader can complete a block that spends one.
 
 The pass runs while ingest follows the tip, as the tree-state passes do.
 Shutdown ends it without waiting for a run: the run being resolved ends after
-the block it is reading, and a commit in flight is abandoned whole, since the
+the block it is reading, a lookup stops within 32 creating blocks and drops
+its batch, and a commit in flight is abandoned whole, since the
 RocksDB writer applies a queued run in one batch and PostgreSQL rolls back a
 transaction whose connection closes before `COMMIT`. A PostgreSQL commit whose
 response does not arrive within its statement timeouts fails, and the pass

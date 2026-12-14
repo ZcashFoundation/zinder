@@ -92,6 +92,10 @@ pub const DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// from the run size, except for one block that spends more.
 const RESOLVE_BATCH_INPUTS: usize = 4_096;
 
+/// Creating blocks a lookup reads between checks of the resolver's stop
+/// signal.
+const CREATING_BLOCK_READ_HEIGHTS: usize = 32;
+
 /// Blocks a spent-output read reconstructs ahead of the block it handles.
 ///
 /// A run stops reading after the block that reaches its size, and a
@@ -256,10 +260,12 @@ impl SpentOutputResolver {
     }
 
     /// Ends each run early once `stop` is set: after the block the run is
-    /// reading, or before the next batch of inputs it resolves.
+    /// reading, before the next batch of inputs it resolves, or between the
+    /// creating blocks a batch reads, abandoning that batch.
     ///
     /// The shorter run is a prefix of its range that commits like any other,
-    /// so a caller that shuts down need not wait for a whole run.
+    /// and is empty when the run stops while resolving its first batch, so a
+    /// caller that shuts down need not wait for a whole run.
     #[must_use]
     pub fn with_stop_signal(mut self, stop: Arc<AtomicBool>) -> Self {
         self.stop = Some(stop);
@@ -620,18 +626,26 @@ fn resolve_spent_output_run<S: SpentOutputSource>(
     resolver.connect(first);
     let history_complete = source.first_retained_height() <= GENESIS_COMPLETE_FIRST_HEIGHT;
     let mut counts = SpentOutputResolutionCounts::default();
+    let stopping = &*resolver;
     let (records, run_bytes) = encode_run_records(
         resolver,
         &blocks,
         &mut |missing, found, counts| {
-            read_created_outputs(source, missing, history_complete, found, counts)
+            let lookup = CreatingBlockLookup {
+                source,
+                history_complete,
+                stopping,
+            };
+            lookup.read(missing, found, counts)
         },
         &mut counts,
     )?;
     blocks.truncate(records.len());
-    resolver.run_bytes_per_block = u64::try_from(records.len())
-        .ok()
-        .map(|count| run_bytes / count.max(1));
+    if !records.is_empty() {
+        resolver.run_bytes_per_block = u64::try_from(records.len())
+            .ok()
+            .map(|count| run_bytes / count);
+    }
     resolver.learn(&blocks);
     Ok(SpentOutputRun { records, counts })
 }
@@ -658,12 +672,13 @@ enum ResolvedFrom {
     Canonical,
 }
 
-/// Reads outputs the run neither created nor kept into the found map.
+/// Reads outputs the run neither created nor kept into the found map, or
+/// breaks when the resolver stops before it found them all.
 type ReadMissing<'read, E> = dyn FnMut(
         &[TransparentOutPoint],
         &mut HashMap<TransparentOutPoint, FoundOutput>,
         &mut SpentOutputResolutionCounts,
-    ) -> Result<(), E>
+    ) -> Result<ControlFlow<()>, E>
     + 'read;
 
 /// Encodes the records of `blocks` in order through the block that reaches
@@ -689,7 +704,10 @@ fn encode_run_records<E: From<CanonicalStoreError>>(
         }
         let (batch, after) = rest.split_at(resolve_batch_len(rest).clamp(1, rest.len()));
         rest = after;
-        let found = find_spent_outputs(resolver, &created, batch, read_missing, counts)?;
+        let Some(found) = find_spent_outputs(resolver, &created, batch, read_missing, counts)?
+        else {
+            break;
+        };
         for block in batch {
             let record = encode_block_record(block, &found, counts)?;
             run_bytes = run_bytes
@@ -748,7 +766,7 @@ fn find_spent_outputs<E>(
     batch: &[CanonicalBlockFacts],
     read_missing: &mut ReadMissing<'_, E>,
     counts: &mut SpentOutputResolutionCounts,
-) -> Result<HashMap<TransparentOutPoint, FoundOutput>, E> {
+) -> Result<Option<HashMap<TransparentOutPoint, FoundOutput>>, E> {
     let requested = batch
         .iter()
         .flat_map(block_spent_outpoints)
@@ -773,68 +791,88 @@ fn find_spent_outputs<E>(
             missing.push(outpoint);
         }
     }
-    if !missing.is_empty() {
-        read_missing(&missing, &mut found, counts)?;
+    if !missing.is_empty() && read_missing(&missing, &mut found, counts)?.is_break() {
+        return Ok(None);
     }
-    Ok(found)
+    Ok(Some(found))
 }
 
-/// Reads each of `missing` from the block that created it.
-fn read_created_outputs<S: SpentOutputSource>(
-    source: &S,
-    missing: &[TransparentOutPoint],
+/// Reads outputs from the blocks that created them, for one run.
+struct CreatingBlockLookup<'run, S> {
+    source: &'run S,
     history_complete: bool,
-    found: &mut HashMap<TransparentOutPoint, FoundOutput>,
-    counts: &mut SpentOutputResolutionCounts,
-) -> Result<(), S::Error> {
-    let mut by_transaction = BTreeMap::<TransactionId, Vec<TransparentOutPoint>>::new();
-    for outpoint in missing {
-        by_transaction
-            .entry(outpoint.transaction_id)
-            .or_default()
-            .push(*outpoint);
-    }
-    let transaction_ids = by_transaction.keys().copied().collect::<Vec<_>>();
-    let locations = source.transaction_locations(&transaction_ids)?;
-    let mut by_height = BTreeMap::<BlockHeight, Vec<(TransparentOutPoint, u32)>>::new();
-    for ((_, outpoints), location) in by_transaction.into_iter().zip(locations) {
-        let Some(location) = location else {
-            if history_complete {
-                return Err(unresolved(
-                    outpoints[0],
-                    "no retained transaction created the spent output",
-                )
-                .into());
-            }
-            for outpoint in outpoints {
-                found.insert(outpoint, FoundOutput::BelowRetainedFloor);
-            }
-            continue;
-        };
-        by_height.entry(location.block_height).or_default().extend(
-            outpoints
-                .into_iter()
-                .map(|outpoint| (outpoint, location.tx_index_in_block)),
-        );
-    }
-    let heights = by_height.keys().copied().collect::<Vec<_>>();
-    counts.creating_block_reads += heights.len() as u64;
-    let by_height = by_height.into_values().collect::<Vec<_>>();
-    source.visit_blocks_at_heights(&heights, &mut |index, block| {
-        let Some(outpoints) = by_height.get(index) else {
-            return Ok(());
-        };
-        for (outpoint, tx_index_in_block) in outpoints {
-            let block =
-                block.ok_or_else(|| unresolved(*outpoint, "the creating block is not retained"))?;
-            let output = created_output(block, *outpoint, *tx_index_in_block)?;
-            found.insert(
-                *outpoint,
-                FoundOutput::Resolved(output, ResolvedFrom::Canonical),
+    stopping: &'run SpentOutputResolver,
+}
+
+impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
+    /// Reads each of `missing` from the block that created it, a few blocks
+    /// at a time, and breaks before the next blocks once the resolver stops.
+    fn read(
+        &self,
+        missing: &[TransparentOutPoint],
+        found: &mut HashMap<TransparentOutPoint, FoundOutput>,
+        counts: &mut SpentOutputResolutionCounts,
+    ) -> Result<ControlFlow<()>, S::Error> {
+        let mut by_transaction = BTreeMap::<TransactionId, Vec<TransparentOutPoint>>::new();
+        for outpoint in missing {
+            by_transaction
+                .entry(outpoint.transaction_id)
+                .or_default()
+                .push(*outpoint);
+        }
+        let transaction_ids = by_transaction.keys().copied().collect::<Vec<_>>();
+        let locations = self.source.transaction_locations(&transaction_ids)?;
+        let mut by_height = BTreeMap::<BlockHeight, Vec<(TransparentOutPoint, u32)>>::new();
+        for ((_, outpoints), location) in by_transaction.into_iter().zip(locations) {
+            let Some(location) = location else {
+                if self.history_complete {
+                    return Err(unresolved(
+                        outpoints[0],
+                        "no retained transaction created the spent output",
+                    )
+                    .into());
+                }
+                for outpoint in outpoints {
+                    found.insert(outpoint, FoundOutput::BelowRetainedFloor);
+                }
+                continue;
+            };
+            by_height.entry(location.block_height).or_default().extend(
+                outpoints
+                    .into_iter()
+                    .map(|outpoint| (outpoint, location.tx_index_in_block)),
             );
         }
-        Ok(())
-    })
+        let heights = by_height.keys().copied().collect::<Vec<_>>();
+        let by_height = by_height.into_values().collect::<Vec<_>>();
+        for (heights, by_height) in heights
+            .chunks(CREATING_BLOCK_READ_HEIGHTS)
+            .zip(by_height.chunks(CREATING_BLOCK_READ_HEIGHTS))
+        {
+            if self.stopping.stop_requested() {
+                return Ok(ControlFlow::Break(()));
+            }
+            counts.creating_block_reads += heights.len() as u64;
+            self.source
+                .visit_blocks_at_heights(heights, &mut |index, block| {
+                    let Some(outpoints) = by_height.get(index) else {
+                        return Ok(());
+                    };
+                    for (outpoint, tx_index_in_block) in outpoints {
+                        let block = block.ok_or_else(|| {
+                            unresolved(*outpoint, "the creating block is not retained")
+                        })?;
+                        let output = created_output(block, *outpoint, *tx_index_in_block)?;
+                        found.insert(
+                            *outpoint,
+                            FoundOutput::Resolved(output, ResolvedFrom::Canonical),
+                        );
+                    }
+                    Ok(())
+                })?;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
 }
 
 fn created_output(
@@ -2275,7 +2313,7 @@ mod tests {
                         FoundOutput::Resolved(output(1, lock, 1), ResolvedFrom::Canonical),
                     );
                 }
-                Ok::<_, CanonicalStoreError>(())
+                Ok::<_, CanonicalStoreError>(ControlFlow::Continue(()))
             };
         let mut counts = SpentOutputResolutionCounts::default();
         let (records, run_bytes) =
@@ -2319,6 +2357,107 @@ mod tests {
                 from_canonical: 3_000,
                 ..SpentOutputResolutionCounts::default()
             }
+        );
+        Ok(())
+    }
+
+    /// Serves a block at height 100 that spends output 0 of the transaction
+    /// tagged `tag` at height `tag`, for each of `creating_heights`, and sets
+    /// `stop` while it reads the first creating blocks.
+    struct StoppingSource {
+        spending: CanonicalBlockFacts,
+        stop: Arc<AtomicBool>,
+        reads: std::cell::RefCell<Vec<usize>>,
+    }
+
+    impl StoppingSource {
+        fn new(creating_heights: u8) -> Self {
+            let spent = (1..=creating_heights)
+                .map(|tag| TransparentOutPoint::new(TransactionId::from_bytes([tag; 32]), 0))
+                .collect::<Vec<_>>();
+            Self {
+                spending: spending_block(100, 10, &spent),
+                stop: Arc::new(AtomicBool::new(false)),
+                reads: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SpentOutputSource for StoppingSource {
+        type Error = CanonicalStoreError;
+
+        fn first_retained_height(&self) -> BlockHeight {
+            BlockHeight::new(1)
+        }
+
+        fn visit_blocks_in_range(
+            &self,
+            _: BlockHeightRange,
+            visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
+        ) -> Result<(), CanonicalStoreError> {
+            let _ = visit(self.spending.clone());
+            Ok(())
+        }
+
+        fn transaction_locations(
+            &self,
+            transaction_ids: &[TransactionId],
+        ) -> Result<Vec<Option<TransactionLocation>>, CanonicalStoreError> {
+            Ok(transaction_ids
+                .iter()
+                .map(|id| {
+                    let tag =
+                        (1..=u8::MAX).find(|tag| TransactionId::from_bytes([*tag; 32]) == *id)?;
+                    Some(TransactionLocation::new(
+                        *id,
+                        BlockHeight::new(u32::from(tag)),
+                        BlockHash::from_bytes([tag; 32]),
+                        0,
+                    ))
+                })
+                .collect())
+        }
+
+        fn visit_blocks_at_heights(
+            &self,
+            heights: &[BlockHeight],
+            visit: &mut SpentOutputBlockVisitor<'_>,
+        ) -> Result<(), CanonicalStoreError> {
+            self.reads.borrow_mut().push(heights.len());
+            self.stop.store(true, Ordering::Relaxed);
+            for (index, height) in heights.iter().enumerate() {
+                let mut block = spending_block(height.value(), 10, &[]);
+                for transaction in &mut block.transactions {
+                    transaction.transparent_outputs =
+                        vec![TransparentOutputFact::script(0, 1_000, vec![0x51])];
+                }
+                visit(index, Some(&block))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_while_reading_creating_blocks_abandons_the_batch() -> Result<(), CanonicalStoreError>
+    {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(100), BlockHeight::new(100));
+
+        let source = StoppingSource::new(40);
+        let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
+        let stopped = resolver.resolve_run(&source, range)?;
+        assert!(stopped.blocks().is_none());
+        assert_eq!(*source.reads.borrow(), [CREATING_BLOCK_READ_HEIGHTS]);
+
+        let source = StoppingSource::new(40);
+        let whole = SpentOutputResolver::new(0).resolve_run(&source, range)?;
+        assert_eq!(whole.records().len(), 1);
+        assert_eq!(whole.resolution_counts().from_canonical, 40);
+        assert_eq!(
+            *source.reads.borrow(),
+            [
+                CREATING_BLOCK_READ_HEIGHTS,
+                40 - CREATING_BLOCK_READ_HEIGHTS
+            ]
         );
         Ok(())
     }
