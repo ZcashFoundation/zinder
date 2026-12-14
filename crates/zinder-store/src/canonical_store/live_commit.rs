@@ -257,6 +257,7 @@ impl RocksDbCanonicalStore {
                 },
             )?;
         self.ready_evidence = prepared.ready_evidence;
+        self.announce_canonical_event_head();
         self.sealed_segments = candidate_sealed_segments;
         if let Some(growth) = corpus_growth {
             store_access::sync_segments_manifest_from_db(&self.bounded_open.db, self.network())

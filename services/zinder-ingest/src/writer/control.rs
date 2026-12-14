@@ -39,14 +39,15 @@ use zinder_proto::v1::ingest::{
 use zinder_proto::v1::ops;
 use zinder_runtime::{BearerToken, BearerTokenServerInterceptor, ReadinessCause, not_ready_status};
 use zinder_store::{
-    CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalEventKind,
-    CanonicalMempoolEventStreamStart, CanonicalMempoolSnapshotStart,
-    CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence, CanonicalStoreError,
-    EventStreamStartPosition, MempoolEvent, MempoolEventEnvelope, MempoolEventHistoryRequest,
-    MempoolEventPosition, MempoolEventRetentionConfig, MempoolEventRetentionStepBudget,
-    MempoolEventRetentionStepOutcome, ProjectionBuildAnchor, ProjectionBuildLease,
-    ProjectionBuildLeaseId, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputCommit,
-    SpentOutputRun, StreamCursorTokenV1, TreeStateStrideCommit,
+    CanonicalEventCursor, CanonicalEventFence, CanonicalEventHeadSubscription,
+    CanonicalEventHistoryRequest, CanonicalEventKind, CanonicalMempoolEventStreamStart,
+    CanonicalMempoolSnapshotStart, CanonicalOwnerCheckpointAdmission,
+    CanonicalOwnerCheckpointEvidence, CanonicalStoreError, EventStreamStartPosition, MempoolEvent,
+    MempoolEventEnvelope, MempoolEventHistoryRequest, MempoolEventPosition,
+    MempoolEventRetentionConfig, MempoolEventRetentionStepBudget, MempoolEventRetentionStepOutcome,
+    ProjectionBuildAnchor, ProjectionBuildLease, ProjectionBuildLeaseId, RocksDbCanonicalStore,
+    RocksDbResourceBudget, SpentOutputCommit, SpentOutputRun, StreamCursorTokenV1,
+    TreeStateStrideCommit,
 };
 
 use crate::tree_state_verification::{CanonicalStoreDamage, CanonicalStoreDamageSignal};
@@ -348,6 +349,9 @@ pub(crate) struct CanonicalIngestEventPage {
     pub(crate) events: Vec<CanonicalIngestEvent>,
     pub(crate) writer: CanonicalWriterSnapshot,
     pub(crate) oldest_retained_event_sequence: u64,
+    /// Taken with the page from the same store handle, so it sees every
+    /// commit after the page was read.
+    pub(crate) event_head: CanonicalEventHeadSubscription,
 }
 
 /// Result returned from the short owner-queue portion of a checkpoint RPC.
@@ -1572,6 +1576,7 @@ fn ingest_event_page_response(
         events,
         writer: chain_epoch_response(store)?,
         oldest_retained_event_sequence,
+        event_head: store.subscribe_canonical_event_head(),
     })
 }
 

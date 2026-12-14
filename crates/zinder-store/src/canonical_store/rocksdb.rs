@@ -350,6 +350,9 @@ pub struct RocksDbCanonicalStore {
     pub(super) mempool_retention_progress: Mutex<Option<MempoolEventRetentionProgress>>,
     /// Broadcasts monotonic durable mempool-event head advances to caught-up subscribers.
     pub(super) mempool_event_head: tokio::sync::watch::Sender<u64>,
+    /// Broadcasts the visible chain-event sequence after each commit that
+    /// advances it, so event streams wake on a commit instead of a timer.
+    pub(super) canonical_event_head: tokio::sync::watch::Sender<u64>,
     /// Cumulative durable mempool-event read and decode counts for diagnostics and tests.
     pub(super) mempool_event_read_counters: MempoolEventReadCounters,
     pub(super) activation_schedule: Option<CanonicalActivationSchedule>,
@@ -404,6 +407,9 @@ impl RocksDbCanonicalStore {
             lifecycle_lock: Arc::new(Mutex::new(())),
             mempool_retention_progress: Mutex::new(None),
             mempool_event_head: tokio::sync::watch::Sender::new(0),
+            canonical_event_head: tokio::sync::watch::Sender::new(
+                ready_evidence.visible_event_sequence,
+            ),
             mempool_event_read_counters: MempoolEventReadCounters::default(),
             activation_schedule: Some(activation_schedule),
             revised_reorg_policy: None,
@@ -823,6 +829,9 @@ impl RocksDbCanonicalStore {
             lifecycle_lock: Arc::new(Mutex::new(())),
             mempool_retention_progress: Mutex::new(None),
             mempool_event_head: tokio::sync::watch::Sender::new(initial_mempool_event_sequence),
+            canonical_event_head: tokio::sync::watch::Sender::new(
+                opened_ready_evidence.visible_event_sequence,
+            ),
             mempool_event_read_counters: MempoolEventReadCounters::default(),
             activation_schedule,
             revised_reorg_policy: opened_control.revised_reorg_policy,

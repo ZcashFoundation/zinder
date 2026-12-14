@@ -1,0 +1,7 @@
+kind: changed
+body: An idle `IngestControl.VisibleChainEvents` stream sends a commit's chain event as soon as the writer commits it, instead of on its next 250 ms re-read of the event log.
+time: 2026-12-13T07:40:00Z
+custom:
+    Bump: patch
+    PR: "1181"
+    Upgrade: compatible
