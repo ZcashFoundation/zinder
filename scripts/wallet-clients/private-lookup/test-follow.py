@@ -248,43 +248,58 @@ class PublicationTests(unittest.TestCase):
 
 
 class BranchTests(unittest.TestCase):
-    """The wallet scan reads block 100 as B; the publisher had published A."""
+    """The wallet scan reads block 100 as B. The publisher had published A."""
 
-    def run_verify(self, clock, successor, delay):
+    def run_verify(self, clock, *updates):
         old = publication(1, 100, "A")
-        reads = []
 
-        def log():
-            reads.append(None)
-            lines = [old] + ([successor] if successor and len(reads) > delay else [])
-            return "".join(json.dumps(p) + "\n" for p in lines)
+        def published():
+            return [old] + [info for delay, info in updates if clock.now >= delay]
 
-        target = {"height": 100, "hash": "B"}
-        runner = verifier([old, publication(2, 100, "B", read_from=100)],
-                          {("a", 100, "B"): (complete(target), None)}, scans={100: "B"})
+        scans = {99: "99", 100: "B", 103: "C"}
+        outcomes = {("a", h, block): (complete({"height": h, "hash": block}), None)
+                    for h, block in scans.items()}
+        runner = verifier([], outcomes, scans=scans)
         runner.process.poll.return_value = None
-        runner.log.read_text.side_effect = log
+        runner.log.read_text.side_effect = lambda: "".join(json.dumps(info) + "\n" for info in published())
+        runner.request.side_effect = lambda action, _: dict(published()[-1], state="ready")
+        runner.publication = lambda after, deadline: follow.LiveTestnet.publication(runner, after, deadline)
         runner.replaced = lambda published: follow.LiveTestnet.replaced(runner, published)
         with patch.object(follow, "time", SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)):
-            follow.LiveTestnet.verify(runner, "advance", ["a"])
+            follow.LiveTestnet.verify(runner, "advance", ["a"], first=old)
         return runner
 
-    def test_delayed_same_height_replacement_is_superseded(self):
-        clock, successor = Clock(), publication(2, 100, "B", read_from=100)
-        runner = self.run_verify(clock, successor, delay=20)
-        [superseded] = runner.report["superseded"]
-        self.assertEqual((superseded["publication"]["hash"], superseded["scan"]["hash"]), ("A", "B"))
-        self.assertEqual(superseded["successor"], successor["publication"])
-        self.assertEqual(runner.report["publications"][0]["scan"]["hash"], "B")
-        self.assertTrue(follow.POLL < clock.now <= 2 * follow.POLL)
+    def test_delayed_same_height_or_higher_rebuild_is_superseded(self):
+        for successor in (publication(2, 100, "B", read_from=100), publication(2, 103, "C", read_from=97)):
+            with self.subTest(successor=successor["publication"]):
+                clock = Clock()
+                runner = self.run_verify(clock, (20, successor))
+                [superseded] = runner.report["superseded"]
+                self.assertEqual((superseded["publication"]["hash"], superseded["scan"]["hash"]), ("A", "B"))
+                self.assertEqual(superseded["successor"], successor["publication"])
+                self.assertEqual(runner.report["publications"][0]["publication"], successor["publication"])
+                self.assertTrue(follow.POLL < clock.now <= 2 * follow.POLL)
 
-    def test_extension_or_stable_generation_does_not_explain_another_hash(self):
-        for successor in (publication(2, 101, "A2", read_from=101), None):
-            with self.subTest(successor=successor and successor["publication"]):
+    def test_only_a_rebuilt_range_covering_the_disputed_height_explains_a_mismatch(self):
+        for updates in ([], [(0, publication(2, 101, "A2", read_from=101))],
+                        [(0, publication(2, 99, read_from=99))], [(0, publication(2, 99))]):
+            with self.subTest(updates=updates):
                 clock = Clock()
                 with self.assertRaisesRegex(RuntimeError, "different Testnet branches"):
-                    self.run_verify(clock, successor, delay=0)
+                    self.run_verify(clock, *updates)
                 self.assertEqual(clock.now, 2 * follow.POLL)
+
+    def test_retry_skips_a_shorter_generation_that_overtook_the_replacement(self):
+        replacement = publication(2, 100, "B", read_from=100)
+        shorter = publication(3, 99, read_from=99)
+        for final in (publication(4, 100, "B", read_from=100), publication(4, 103, "C", read_from=100)):
+            with self.subTest(final=final["publication"]):
+                runner = self.run_verify(Clock(), (1, replacement), (1, shorter), (40, final))
+                self.assertEqual(runner.report["superseded"][0]["successor"], replacement["publication"])
+                self.assertEqual(runner.report["publications"][0]["publication"], final["publication"])
+                self.assertEqual([c.args[0] for c in runner.advance_scan.call_args_list],
+                                 [100, final["publication"]["height"]])
+                runner.attempt.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -148,10 +148,10 @@ class LiveTestnet:
         while True:
             for line in self.log.read_text().splitlines(keepends=True):
                 successor = json.loads(line)['publication'] if line.endswith('\n') else None
-                # A successor that only appended blocks does not explain another hash.
+                # Only a successor that rebuilt the published height explains another hash.
                 if (successor and successor['generation'] > published['generation']
                         and successor['read_from'] is not None
-                        and successor['read_from'] <= published['height']):
+                        and successor['read_from'] <= published['height'] <= successor['height']):
                     return successor
             if time.monotonic() >= deadline:
                 return None
@@ -197,6 +197,8 @@ class LiveTestnet:
                 successor = self.replaced(published)
                 require(successor is not None, 'wallet and publisher saw different Testnet branches')
                 self.report['superseded'].append(dict(info, phase=phase, scan=scan, successor=successor))
+                # A later, shorter generation cannot settle the disputed height.
+                after = published['height'] - 1
                 continue
             with ThreadPoolExecutor(max_workers=3) as pool:
                 outcomes = dict(zip(names, pool.map(lambda name: self.attempt(name, scan), names), strict=True))
