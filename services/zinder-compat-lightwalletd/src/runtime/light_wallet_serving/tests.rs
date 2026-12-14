@@ -594,6 +594,7 @@ async fn check_busy_writer(busy_reads: usize) -> Result<(), Box<dyn std::error::
         super::CandidateGeneration {
             resources: &resources,
             generation: 0,
+            recycled: None,
         },
         super::ServedReader {
             attestation: &mut attestation,
@@ -1164,6 +1165,90 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
     publisher_handle.await??;
     drop((initial, replaced, slot));
     assert_eq!(block_cache.pinned_usage_bytes(), 0);
+    let _ = shutdown_sender.send(());
+    server.await??;
+    Ok(())
+}
+
+/// After the first replacement, each commit catches the retired generation's
+/// open secondary up in place instead of opening a new one.
+#[tokio::test]
+async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered_metrics = recorder.handle();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+    let temporary = tempfile::tempdir()?;
+    let activations = lifecycle_activations();
+    let (mut primary, blocks) =
+        lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn({
+        let control = control.clone();
+        async move {
+            Server::builder()
+                .add_service(CanonicalControlServer::new(control))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_receiver.await;
+                })
+                .await
+        }
+    });
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
+        &endpoint,
+        None,
+    )
+    .await?;
+
+    for (position, block) in blocks.iter().enumerate().skip(1) {
+        let expected_fence = primary.event_fence();
+        let (next_primary, _) = primary.commit_live_append(
+            CanonicalLiveAppend::new(
+                expected_fence,
+                lifecycle_build_block(block, &activations)?,
+                Vec::new(),
+                expected_fence.visible_tip(),
+                UnixTimestampMillis::new(2_000 + u64::try_from(position)?),
+            ),
+            &activations,
+        )?;
+        primary = next_primary;
+        control.set_writer_status(lifecycle_writer_status(&primary));
+        publisher.refresh().await;
+        assert_eq!(
+            slot.peek_visible_tip_height(),
+            block.height,
+            "each commit is published"
+        );
+    }
+
+    let prepared = |kind: &str| {
+        rendered_metrics.render().lines().find_map(|line| {
+            line.strip_prefix("zinder_compat_light_wallet_candidate_prepared_total{kind=\"")?
+                .strip_prefix(kind)?
+                .strip_prefix("\"} ")?
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    // Bootstrap and the first replacement open a slot each; the second
+    // replacement reuses the slot the first one retired.
+    assert_eq!(prepared("cold"), Some(2));
+    assert_eq!(prepared("recycled"), Some(1));
+
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let publisher_handle = publisher.spawn(cancel.clone(), drained.clone());
+    cancel.cancel();
+    drained.cancel();
+    publisher_handle.await??;
+    drop(slot);
     let _ = shutdown_sender.send(());
     server.await??;
     Ok(())
