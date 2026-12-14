@@ -6,7 +6,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 5;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 6;
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -415,6 +415,7 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
 CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_fence (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     owner_id TEXT NOT NULL,
+    instance_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
     lease_term INT8 NOT NULL,
     lease_expires_at TIMESTAMPTZ NOT NULL,
     fenced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()

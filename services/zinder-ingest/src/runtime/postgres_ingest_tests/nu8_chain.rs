@@ -252,3 +252,105 @@ fn frontier_json(frontier: Option<&CommitmentTreeFrontier>) -> Value {
         },
     )
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn ingest_resumes_after_losing_a_durable_append_acknowledgement() -> eyre::Result<()> {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+    use zinder_testkit::postgres::CommitProxy;
+
+    let chain = Nu8RegtestChain::load()?.truncated_at(BlockHeight::new(4))?;
+    let activations = Arc::new(chain.activations().clone());
+    let tip = chain.tip()?;
+    let tip = BlockId::new(tip.height, tip.hash);
+    let mut fixture = postgres_ingest_fixture(
+        Some(2),
+        "lost_append",
+        CancellationToken::new(),
+        nu8_node(&chain, tip)?,
+    )?;
+    fixture.command_config.runtime_config.reorg_window_blocks = 2;
+    let config = fixture_writer_config(&fixture)?;
+    let deadline = Duration::from_secs(15);
+    timeout(deadline, Box::pin(fixture.run(Arc::clone(&activations)))).await??;
+    mark_height_three_append(&config).await?;
+
+    let proxy = CommitProxy::start(&config.pool.database_url).await?;
+    let runtime = &mut fixture.command_config.runtime_config;
+    runtime
+        .postgres_writer
+        .as_mut()
+        .ok_or_else(|| eyre!("missing fixture writer"))?
+        .database_url = proxy.writer_url();
+    runtime.run_overrides.target_height = Some(tip.height);
+    let committed = proxy.disconnect_on_commit_after_notice(APPEND_NOTICE);
+    let mut run = Box::pin(fixture.run(activations));
+    tokio::select! {
+        outcome = &mut run => return Err(eyre!("writer ended before the disconnect: {outcome:?}")),
+        signal = timeout(deadline, committed) => signal??,
+    }
+
+    // Keep ingest paused while an independent reader confirms what survived the disconnect.
+    let (reader, snapshot, before) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    let original_term = before
+        .lease_term
+        .ok_or_else(|| eyre!("missing writer lease"))?;
+    let third = snapshot.chain_epoch();
+    assert_eq!(third.visible_tip_height.value(), 3);
+    drop(snapshot);
+    drop(reader);
+    timeout(deadline, run).await??;
+
+    let (reader, snapshot, after) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    assert_eq!(after.lease_term, Some(original_term + 1));
+    assert_eq!(snapshot.chain_epoch().visible_tip_hash, tip.hash);
+    let events = snapshot
+        .wallet_chain_event_history(None, ChainEventStreamFamily::Visible, NonZeroU32::MAX)
+        .await?;
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (
+                event.event_sequence,
+                event.chain_epoch.id.value(),
+                event.chain_epoch.visible_tip_height.value(),
+            ))
+            .collect::<Vec<_>>(),
+        [(1, 1, 2), (2, 2, 3), (3, 3, 4)]
+    );
+    assert_eq!(events[1].chain_epoch, third);
+    assert!(events.iter().all(|event| event.event.is_chain_committed()));
+    drop(snapshot);
+    drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+const APPEND_NOTICE: &str = "zinder_test_append_height_three";
+
+async fn mark_height_three_append(config: &PostgresWriterConfig) -> eyre::Result<()> {
+    use secrecy::ExposeSecret as _;
+
+    let (client, connection) = tokio_postgres::connect(
+        config.pool.database_url.expose_secret(),
+        tokio_postgres::NoTls,
+    )
+    .await?;
+    let driver = tokio::spawn(connection);
+    let schema = &config.pool.schema_name;
+    client
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.mark_append() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE NOTICE '{APPEND_NOTICE}';
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER mark_append AFTER INSERT ON {schema}.chain_epoch
+             FOR EACH ROW WHEN (NEW.visible_tip_height = 3)
+             EXECUTE FUNCTION {schema}.mark_append();"
+        ))
+        .await?;
+    driver.abort();
+    Ok(())
+}

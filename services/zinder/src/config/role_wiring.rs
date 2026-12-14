@@ -377,6 +377,7 @@ fn keep_node_json_rpc_only(config: &mut ZinderConfig) {
 fn clear_postgres_write_url(storage: &mut StorageSection) {
     storage.postgres.write_url = None;
     storage.postgres.write_url_path = None;
+    storage.postgres.writer_id = None;
 }
 
 fn clear_reader_catchup_fields(storage: &mut StorageSection) {
