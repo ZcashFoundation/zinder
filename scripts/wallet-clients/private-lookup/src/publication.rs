@@ -1,6 +1,6 @@
 //! History and transaction display always become visible together.
 use crate::{
-    MAX_TIP, START,
+    MAX_TIP, START, Withhold,
     dataset::Dataset,
     display::Display,
     history::History,
@@ -59,7 +59,7 @@ pub(crate) struct Build<'a> {
     pub records: &'a Records,
     pub settled: u64,
     pub packing: Packing<'a>,
-    pub omit: bool,
+    pub withhold: Withhold,
 }
 
 pub(crate) struct Part<'a> {
@@ -200,7 +200,7 @@ impl State {
             records: &records,
             settled: head.settled,
             packing: Packing::Restore(db),
-            omit: false,
+            withhold: Withhold::Nothing,
         };
         let current = Generation::assemble(build, head.generation, None, None)?;
         ensure!(
@@ -224,7 +224,12 @@ impl State {
 
     // Consume this branch. On any failure the caller reopens the last committed
     // state, so partial changes to the record index can never be reused.
-    pub fn advance(mut self, db: &mut Connection, changes: Changes, omit: bool) -> Result<Self> {
+    pub fn advance(
+        mut self,
+        db: &mut Connection,
+        changes: Changes,
+        withhold: Withhold,
+    ) -> Result<Self> {
         let Changes {
             common,
             blocks,
@@ -262,6 +267,9 @@ impl State {
             "incomplete or conflicting pinned compact range"
         );
         ensure!(tip > sealed, "no open height above the sealed prefix");
+        if withhold == Withhold::TipSpendDisplay {
+            self.records.withhold_tip_spend_display()?;
+        }
         let settled = settled.min(tip - 1).max(sealed);
         let generation = self
             .published()
@@ -273,7 +281,7 @@ impl State {
             records: &self.records,
             settled,
             packing: Packing::Update(&tx),
-            omit,
+            withhold,
         };
         let next = Generation::assemble(build, generation, read_from, self.current.as_ref())?;
         journal::commit(tx, &self.chain, common, &next.head(dataset, settled))?;

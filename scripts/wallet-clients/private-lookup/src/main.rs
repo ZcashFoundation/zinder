@@ -10,7 +10,7 @@ use observer::Attempts;
 use serde_json::json;
 use std::time::Duration;
 use zakura_pir_client::transparent::engine::Anchor;
-use zinder_private_wallet_regtest::{dataset::Dataset, serve_frozen};
+use zinder_private_wallet_regtest::{Withhold, dataset::Dataset, serve_frozen};
 use zinder_proto::compat::lightwalletd::{ChainSpec, TxFilter};
 
 // Height-only readiness can still describe the displaced branch of a reorg.
@@ -54,7 +54,9 @@ async fn main() -> Result<()> {
             let verify = action == "verify";
             tokio::task::spawn_blocking(move || status::inspect(Dataset::Regtest, verify)).await??
         }
-        "publish" | "omit-receive" => serve_frozen(action == "omit-receive").await?,
+        "publish" => serve_frozen(Withhold::Nothing).await?,
+        "omit-receive" => serve_frozen(Withhold::FirstReceipt).await?,
+        "omit-spend-display" => serve_frozen(Withhold::TipSpendDisplay).await?,
         "sync" | "sync-frozen" => {
             let frozen = action == "sync-frozen";
             let chain = Chain::read(&attempts).await?;

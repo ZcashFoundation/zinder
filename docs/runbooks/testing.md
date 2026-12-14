@@ -1890,6 +1890,9 @@ while publication is one block behind, wallet catch-up, a fresh restore,
 publisher restart, source outage, and a replacement branch. It checks that
 incomplete or unavailable history does not expose a current balance and that
 recovered balances and selected display details match the Regtest node.
+It also withholds the mined spend's display record while keeping the
+remaining 10,000 records available. The same wallet must keep its balance
+and history, then show the spend's details when the record returns.
 
 This uses synthetic funds on a disposable Regtest chain. It checks the wallet
 engine and local publisher on the recorded image revision. It does not

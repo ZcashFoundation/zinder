@@ -125,13 +125,50 @@ fn publisher_refuses_a_spend_without_its_creating_output() -> Result<()> {
 }
 
 #[test]
+fn withholding_a_spend_display_record_keeps_its_history() -> Result<()> {
+    use zakura_pir_publisher::transparent::display::height_counts;
+
+    let chain = chain_with_spend(11)?;
+    let publish = |withhold: Withhold| -> Result<(journal::Head, usize)> {
+        let mut db = journal::open(None)?;
+        let state = State::default().advance(&mut db, changes(&chain, 0, 0)?, withhold)?;
+        let records = state
+            .published()
+            .context("missing publication")?
+            .coverage
+            .records;
+        Ok((
+            journal::load(&db)?.context("missing checkpoint")?.0,
+            records,
+        ))
+    };
+    let (full, all) = publish(Withhold::Nothing)?;
+    let (gap, kept) = publish(Withhold::TipSpendDisplay)?;
+    assert_eq!((all, kept), (3, 2));
+    assert_eq!(full.history, gap.history);
+    assert_ne!(full.display, gap.display);
+
+    let mut records = Records::load(&chain, Default::default())?;
+    let complete = records.display.clone();
+    records.withhold_tip_spend_display()?;
+    assert_eq!(records.display, complete[..2]);
+    assert_eq!(records.entries(12, 12), &complete[1..2]);
+    assert_eq!(
+        records.counts[1],
+        height_counts(&display::SEAL, &complete[1..2])
+    );
+    assert!(records.withhold_tip_spend_display().is_err());
+    Ok(())
+}
+
+#[test]
 fn rewinding_before_coverage_replaces_the_outputs_used_by_later_spends() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("publisher.sqlite");
     let mut db = journal::open(Some(&path))?;
     let original = chain_with_spend(10)?;
-    let state = State::default().advance(&mut db, changes(&original, 0, 0)?, false)?;
-    let state = state.advance(&mut db, changes(&original, 10, 0)?, false)?;
+    let state = State::default().advance(&mut db, changes(&original, 0, 0)?, Withhold::Nothing)?;
+    let state = state.advance(&mut db, changes(&original, 10, 0)?, Withhold::Nothing)?;
     let replacement = |previous| {
         chain_with_edits(previous, |height, txs| {
             if height == 10 {
@@ -140,13 +177,18 @@ fn rewinding_before_coverage_replaces_the_outputs_used_by_later_spends() -> Resu
         })
     };
     let stale = state
-        .advance(&mut db, changes(&replacement(10)?, 9, 0)?, false)
+        .advance(
+            &mut db,
+            changes(&replacement(10)?, 9, 0)?,
+            Withhold::Nothing,
+        )
         .err()
         .context("spent an output from the replaced block")?;
     assert_eq!(stale.to_string(), "missing previous output");
 
     let branch = replacement(110)?;
-    let state = State::restore(&db)?.advance(&mut db, changes(&branch, 9, 0)?, false)?;
+    let state =
+        State::restore(&db)?.advance(&mut db, changes(&branch, 9, 0)?, Withhold::Nothing)?;
     let fresh = Records::load(&branch, Default::default())?;
     assert_eq!(state.records.display, fresh.display);
     assert_eq!(
@@ -444,7 +486,7 @@ fn reopening_validates_the_journal_and_tables_before_serving() -> Result<()> {
     let path = dir.path().join("publisher.sqlite");
     let chain = chain_with_spend(11)?;
     let mut db = journal::open(Some(&path))?;
-    State::default().advance(&mut db, changes(&chain, 0, 0)?, false)?;
+    State::default().advance(&mut db, changes(&chain, 0, 0)?, Withhold::Nothing)?;
     drop(db);
     let mut db = journal::open(Some(&path))?;
     let restored = State::restore(&db)?;
@@ -500,14 +542,14 @@ fn failed_publication_leaves_the_previous_tables_and_branch_intact() -> Result<(
     let full = chain_with_spend(11)?;
     let mut prefix = chain_with_spend(11)?;
     prefix.truncate(11);
-    let old = State::default().advance(&mut db, changes(&prefix, 0, 0)?, false)?;
+    let old = State::default().advance(&mut db, changes(&prefix, 0, 0)?, Withhold::Nothing)?;
     let (checkpoint, _) = journal::load(&db)?.context("missing checkpoint")?;
     db.execute_batch(
         "CREATE TEMP TRIGGER fail_commit BEFORE INSERT ON head
          BEGIN SELECT RAISE(ABORT, 'interrupted publication'); END;",
     )?;
     let failure = old
-        .advance(&mut db, changes(&full, 11, 0)?, false)
+        .advance(&mut db, changes(&full, 11, 0)?, Withhold::Nothing)
         .err()
         .context("commit should have failed")?;
     assert!(failure.to_string().contains("interrupted publication"));
@@ -517,19 +559,19 @@ fn failed_publication_leaves_the_previous_tables_and_branch_intact() -> Result<(
     assert_eq!(checkpoint, recovered);
     let old = State::restore(&db)?;
     assert_eq!(old.chain.tip(), 11);
-    let new = old.advance(&mut db, changes(&full, 11, 0)?, false)?;
+    let new = old.advance(&mut db, changes(&full, 11, 0)?, Withhold::Nothing)?;
     let view = &new.published().context("missing spend")?.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (2, Some(12), 3)
     );
-    let rewound = new.advance(&mut db, changes(&prefix, 11, 0)?, false)?;
+    let rewound = new.advance(&mut db, changes(&prefix, 11, 0)?, Withhold::Nothing)?;
     let view = &rewound.published().context("missing rollback")?.coverage;
     assert_eq!(
         (view.generation, view.read_from, view.records),
         (3, None, 1)
     );
-    let replayed = rewound.advance(&mut db, changes(&full, 11, 0)?, false)?;
+    let replayed = rewound.advance(&mut db, changes(&full, 11, 0)?, Withhold::Nothing)?;
     assert_eq!(
         replayed
             .published()
@@ -574,7 +616,8 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("publisher.sqlite");
     let mut db = journal::open(Some(&path))?;
-    let first = State::default().advance(&mut db, changes(&chain, 0, 20_010)?, false)?;
+    let first =
+        State::default().advance(&mut db, changes(&chain, 0, 20_010)?, Withhold::Nothing)?;
     assert_eq!(first.sealed(), 20_010);
     let (initial, _) = journal::load(&db)?.context("missing initial checkpoint")?;
     drop(first);
@@ -590,7 +633,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
          WHEN old.height<=21010 BEGIN SELECT RAISE(ABORT, 'rewrote a shared block'); END;",
     )?;
     extend(&mut chain, 21_011)?;
-    let updated = first.advance(&mut db, changes(&chain, 21_010, 20_011)?, false)?;
+    let updated = first.advance(&mut db, changes(&chain, 21_010, 20_011)?, Withhold::Nothing)?;
     let view = &updated.published().context("missing update")?.coverage;
     assert_eq!((view.history.built, view.history.reused), (1, 4));
     assert_eq!((view.display.built, view.display.reused), (1, 2));
@@ -605,7 +648,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
         Ok(serde_json::from_slice(&bytes)?)
     };
     let mut fresh = journal::open(None)?;
-    State::default().advance(&mut fresh, changes(&chain, 0, 20_011)?, false)?;
+    State::default().advance(&mut fresh, changes(&chain, 0, 20_011)?, Withhold::Nothing)?;
     let rebuilt = journal::load(&fresh)?
         .context("missing fresh publication")?
         .0;
@@ -641,7 +684,7 @@ fn append_never_rewrites_archives_or_existing_blocks_and_rejects_a_deep_fork() -
         assert_eq!(updated_manifest, rebuilt_manifest);
     }
     let err = updated
-        .advance(&mut db, changes(&chain, 20_009, 20_011)?, false)
+        .advance(&mut db, changes(&chain, 20_009, 20_011)?, Withhold::Nothing)
         .err()
         .context("accepted a replacement below the seal")?;
     assert_eq!(err.to_string(), "replacement crosses sealed PIR history");

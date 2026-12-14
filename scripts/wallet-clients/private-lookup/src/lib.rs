@@ -35,6 +35,17 @@ pub const MAX_TIP: u64 = 24_000;
 pub const PIR_ADDRESS: &str = "127.0.0.1:19090";
 /// A separate endpoint for stale and incomplete publications in negative tests.
 pub const FROZEN_ADDRESS: &str = "127.0.0.1:19091";
+/// What a frozen negative fixture leaves out of an otherwise complete publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Withhold {
+    /// Publish every history event and display record.
+    Nothing,
+    /// Drop the first receipt from history so its later spend cannot resolve.
+    FirstReceipt,
+    /// Drop the tip spend's display record and publish its history unchanged.
+    TipSpendDisplay,
+}
+
 const TIP_TIMEOUT: Duration = Duration::from_secs(4);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(1);
@@ -150,9 +161,10 @@ impl Follower {
             .context("range read timed out")??;
         let state = self.state.take().context("missing publisher state")?;
         let db = self.db.clone();
-        let state =
-            tokio::task::spawn_blocking(move || state.advance(&mut db.lock(), changes, false))
-                .await??;
+        let state = tokio::task::spawn_blocking(move || {
+            state.advance(&mut db.lock(), changes, Withhold::Nothing)
+        })
+        .await??;
         let candidate = state
             .published()
             .context("no publication after update")?
@@ -244,13 +256,13 @@ pub async fn serve(
 }
 
 /// Hold one deliberately stale or incomplete publication for isolated negative tests.
-pub async fn serve_frozen(omit: bool) -> Result<()> {
+pub async fn serve_frozen(withhold: Withhold) -> Result<()> {
     let index = source("127.0.0.1:9102".parse()?)?;
     let snapshot = timeout(TIP_TIMEOUT, index.snapshot()).await??;
     let state = State::default();
     let changes = timeout(READ_TIMEOUT, state.chain.changes(&snapshot, 0)).await??;
     let state = tokio::task::spawn_blocking(move || {
-        state.advance(&mut journal::open(None)?, changes, omit)
+        state.advance(&mut journal::open(None)?, changes, withhold)
     })
     .await??;
     let publication = state.published().context("missing frozen fixture")?;

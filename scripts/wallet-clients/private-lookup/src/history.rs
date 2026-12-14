@@ -1,5 +1,6 @@
 //! History shards use the anchored chain and the wallet SDK's native tables.
 use crate::{
+    Withhold,
     journal::Packed,
     publication::{Activity, Build, Part, verify_table},
 };
@@ -32,7 +33,7 @@ fn pack(build: &Build<'_>, part: &Part<'_>) -> Result<Packed> {
     let mut blocks = build.records.history[(part.start - build.chain.dataset.first()) as usize
         ..=(end - build.chain.dataset.first()) as usize]
         .to_vec();
-    if build.omit && part.id == 0 {
+    if build.withhold == Withhold::FirstReceipt && part.id == 0 {
         // The negative fixture must leave the later spend unresolved.
         let (_, events) = blocks.first_mut().context("missing receipt block")?;
         events.retain(|(_, event)| {

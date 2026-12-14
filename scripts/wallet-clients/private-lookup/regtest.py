@@ -272,8 +272,8 @@ class Fixture:
                                        same_generation=True)
 
     @contextmanager
-    def frozen(self, count, *, omit=False):
-        container = run(*self.docker, '-d', self.runtime, 'omit-receive' if omit else 'publish')
+    def frozen(self, count, fixture='publish'):
+        container = run(*self.docker, '-d', self.runtime, fixture)
         try:
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
@@ -538,7 +538,7 @@ class Fixture:
                        missing='absent_in_shard')
         self.report['expected'].update(after_spend=expected, display=display)
         self.published(10001)
-        with self.frozen(10001, omit=True) as corrupt_count:
+        with self.frozen(10001, 'omit-receive') as corrupt_count:
             partial, _ = self.sync('missing_receive', 'incomplete', 'unresolved', frozen=corrupt_count)
             require(partial['unresolved'] == 1, 'missing output did not leave an unresolved spend')
         for case, db in [('catch_up', 'live'), ('fresh_restore', 'restore')]:
@@ -546,7 +546,17 @@ class Fixture:
             require(current['state'] == expected and current['display'] == display
                     and calls['history_queries'] > 0 and calls['display_queries'] == 2,
                     f'{case}: expected private history, mined display, and one missing record')
+        # The 10,000 coinbases alone meet the recent display privacy floor.
+        with self.frozen(10000, 'omit-spend-display') as gap_count:
+            gap, calls = self.sync('missing_spend_display', 'display-gap', 'complete', frozen=gap_count)
+            require(gap['state'] == expected and gap['display'] == dict(result='absent_in_shard')
+                    and calls['history_queries'] > 0 and calls['display_queries'] == 1,
+                    'a missing display record changed the ledger or skipped its private query')
         with self.frozen(10001) as displaced_count:
+            shown, calls = self.sync('display_restored', 'display-gap', 'complete', frozen=displaced_count)
+            require(shown['state'] == expected and shown['display'] == display
+                    and calls['display_queries'] == 2,
+                    'the same wallet did not display the spend once its record was published')
             self.before_ranges = self.native_ranges()
             self.rpc('invalidateblock', block_hash)
             rewound_to = self.rpc('getblockcount')
