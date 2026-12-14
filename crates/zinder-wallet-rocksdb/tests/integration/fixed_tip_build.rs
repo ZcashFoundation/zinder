@@ -762,8 +762,17 @@ fn compact_address_families_without_prefix_filters(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let options = rust_rocksdb::Options::default();
     let families = rust_rocksdb::DB::list_cf(&options, wallet_path)?;
+    let cache = rust_rocksdb::Cache::new_lru_cache(8 * 1024 * 1024);
     let descriptors = families.iter().map(|name| {
-        rust_rocksdb::ColumnFamilyDescriptor::new(name, rust_rocksdb::Options::default())
+        let mut family_options = rust_rocksdb::Options::default();
+        if name.starts_with("transparent_unspent_output_by_address")
+            || name.starts_with("transparent_address_transaction")
+        {
+            family_options.set_block_based_table_factory(
+                &zinder_store::build_point_lookup_block_based_table_factory(&cache),
+            );
+        }
+        rust_rocksdb::ColumnFamilyDescriptor::new(name, family_options)
     });
     let db = rust_rocksdb::DB::open_cf_descriptors(&options, wallet_path, descriptors)?;
     for name in &families {
