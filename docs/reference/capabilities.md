@@ -140,6 +140,7 @@ chain.read.server_info_v2
 chain.read.network_upgrade_activations_v1
 chain.broadcast.transaction_v1
 chain.events.chain_v1
+chain.events.resume_point_v1
 chain.follow.blocks_v1
 chain.snapshot.mempool_v4
 chain.events.mempool_v3
@@ -250,6 +251,7 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `chain.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |
 | `chain.events.chain_v1` | `ChainEvents` | Always |
+| `chain.events.resume_point_v1` | `ChainEventsResumePoint` | Always |
 | `chain.follow.blocks_v1` | `FollowBlocks` | Always |
 | `chain.snapshot.mempool_v4` | `MempoolSnapshot` | The live mempool serves snapshots |
 | `chain.events.mempool_v3` | `MempoolEvents` | The live mempool serves events |

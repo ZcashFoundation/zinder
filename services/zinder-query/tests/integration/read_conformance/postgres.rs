@@ -51,6 +51,7 @@ use super::{
     },
     follow_blocks_conformance, sealed_segment_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
+    store_lineage_conformance,
 };
 
 mod transaction_work;
@@ -534,6 +535,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod chain_index_mempool;
+mod cursor_history;
 mod live_pages;
 mod served_runtime;
 mod stalled_open;
@@ -541,6 +543,13 @@ mod store_damage;
 
 mod chain_event_cases {
     super::chain_event_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod store_lineage_cases {
+    super::store_lineage_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );

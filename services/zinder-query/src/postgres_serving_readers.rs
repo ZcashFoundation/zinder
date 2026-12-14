@@ -35,7 +35,7 @@ use zinder_segment_store::{
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
-    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
@@ -591,6 +591,16 @@ impl CanonicalReader for PostgresCanonicalReader {
             .await
             .map_err(map_postgres_store_error)
     }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError> {
+        self.snapshot
+            .wallet_chain_event_resume_point(family)
+            .await
+            .map_err(map_postgres_store_error)
+    }
 }
 
 fn into_indexed_transaction(
@@ -737,6 +747,9 @@ where
         },
         PostgresStoreError::EventCursorInvalid { reason } => {
             StorageReadError::ChainEventCursorInvalid { reason }
+        }
+        PostgresStoreError::EventCursorStoreReplaced { reason } => {
+            StorageReadError::ChainEventStoreReplaced { reason }
         }
         PostgresStoreError::ArtifactCorrupt { family, reason } => {
             StorageReadError::ArtifactCorrupt {

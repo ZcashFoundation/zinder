@@ -27,8 +27,9 @@ use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_source::SourceError;
 use zinder_store::{
     ArtifactFamily, ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
-    CompactBlockSpliceSelection, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
+    ChainEventsResumePoint, CompactBlockSpliceSelection, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS,
+    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+    HeightOrder, StreamCursorTokenV1,
 };
 
 mod broadcast_byte_budget;
@@ -711,6 +712,21 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         requested_family: ChainEventStreamFamily,
     ) -> Result<ChainEventStreamResume, QueryError>;
 
+    /// Reads one admitted epoch together with the cursor that resumes
+    /// `family`'s chain-event stream exactly after it.
+    ///
+    /// The default refuses with [`QueryError::EndpointCapabilityUnavailable`]
+    /// for `chain.events.resume_point_v1`.
+    async fn chain_events_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, QueryError> {
+        let _ = family;
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_EVENTS_RESUME_POINT_V1,
+        })
+    }
+
     /// Broadcasts a raw transaction without mutating canonical storage.
     async fn broadcast_transaction(
         &self,
@@ -874,6 +890,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::UnsupportedShieldedProtocol { .. }) => "unsupported_shielded_protocol",
         Some(QueryError::ChainEventCursorInvalid { .. }) => "chain_event_cursor_invalid",
         Some(QueryError::ChainEventCursorExpired { .. }) => "chain_event_cursor_expired",
+        Some(QueryError::ChainEventStoreReplaced { .. }) => "store_replaced",
         Some(QueryError::FollowCheckpointInvalid { .. }) => "follow_checkpoint_invalid",
         Some(QueryError::ResnapshotRequired { .. }) => "resnapshot_required",
         Some(QueryError::TransparentHistoryCursorInvalid { .. }) => {
@@ -1375,6 +1392,14 @@ pub enum QueryError {
         reason: &'static str,
     },
 
+    /// A chain-event cursor was issued by a store that has since been
+    /// replaced, so the caller must rebuild its state from a new resume point.
+    #[error("chain-event cursor was issued by a replaced store: {reason}")]
+    ChainEventStoreReplaced {
+        /// Why the cursor names another store.
+        reason: &'static str,
+    },
+
     /// Follow checkpoint failed validation: it is malformed, names another
     /// family, or another store or network issued it.
     #[error("follow checkpoint is invalid: {reason}")]
@@ -1702,6 +1727,9 @@ impl QueryError {
             StorageReadError::ChainEventCursorInvalid { reason } => {
                 Self::ChainEventCursorInvalid { reason }
             }
+            StorageReadError::ChainEventStoreReplaced { reason } => {
+                Self::ChainEventStoreReplaced { reason }
+            }
             StorageReadError::ReadTaskFailed { reason } => Self::BlockingTaskFailed { reason },
             StorageReadError::ArtifactCorrupt { family, reason } => {
                 Self::ArtifactCorrupt { family, reason }
@@ -1743,6 +1771,7 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
+            Self::ChainEventStoreReplaced { .. } => ErrorReason::StoreReplaced,
             Self::FollowCheckpointInvalid { .. } => ErrorReason::FollowCheckpointInvalid,
             Self::ResnapshotRequired { .. } => ErrorReason::ResnapshotRequired,
             Self::ChainEpochPinUnavailable { .. }
@@ -1881,6 +1910,7 @@ mod error_reason_tests {
                 event_sequence: 1,
                 oldest_retained_sequence: 2,
             },
+            QueryError::ChainEventStoreReplaced { reason: "probe" },
             QueryError::ChainEpochPinUnavailable {
                 chain_epoch_id: ChainEpochId::new(1),
             },

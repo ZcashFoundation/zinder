@@ -706,6 +706,7 @@ metrics stays `canonical_store` or `wallet_store`:
 | `CanonicalHistoryUnavailable` | A lookup missed in a store whose history starts after a checkpoint, so absence is unproven | `CANONICAL_HISTORY_UNAVAILABLE` |
 | `ChainEventCursorExpired` | A chain-event cursor points before retained events | `CHAIN_EVENT_CURSOR_EXPIRED` |
 | `ChainEventCursorInvalid` | A chain-event cursor is malformed or names another stream family | `CHAIN_EVENT_CURSOR_INVALID` |
+| `ChainEventStoreReplaced` | A chain-event cursor carries another store's lineage, or its event committed a different block in this store's history | `STORE_REPLACED` |
 | `ReaderInvalidated` | The reader's view of storage was invalidated under it, by a `RocksDB` compaction that deleted a file it read or a PostgreSQL reorg that replaced its pinned tip; a reader admitted afresh can answer | `STORAGE_UNAVAILABLE`, or `CHAIN_EPOCH_PIN_UNAVAILABLE` for a request pinned to an epoch the fresh reader no longer serves |
 | `ReadTaskFailed` | The task running the read panicked or was shut down | `BLOCKING_TASK_FAILED` |
 | `Unavailable` | Storage failed to answer | `STORAGE_UNAVAILABLE` |
@@ -717,7 +718,8 @@ and reorg replacement. A reader opened before a reorg answers from the chain
 it opened on or fails as invalidated, and never from the replacement. Its
 chain event cases fix how the visible and settled
 [chain event streams](chain-events.md) start, page, resume on another reader,
-hold or advance settlement across a reorg, and refuse pruned cursors. It is
+hold or advance settlement across a reorg, hand off from a resume point
+exactly once, and refuse pruned cursors and cursors from a replaced store. It is
 written only against the interfaces and a harness that stores a chain the
 testkit describes. An engine runs it by implementing the harness and
 instantiating the canonical, chain event, `ChainIndex`, `FollowBlocks`, and

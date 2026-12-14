@@ -902,6 +902,14 @@ mod tests {
                 .await
         }
 
+        async fn wallet_chain_event_resume_point(
+            &self,
+
+            family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_store::ChainEventsResumePoint, zinder_query::StorageReadError> {
+            self.inner.wallet_chain_event_resume_point(family).await
+        }
+
         async fn resolve_wallet_chain_event_stream_start(
             &self,
             start: zinder_store::EventStreamStartPosition,

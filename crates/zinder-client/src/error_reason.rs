@@ -101,6 +101,7 @@ define_error_reasons! {
     ServedViewChanged => "SERVED_VIEW_CHANGED",
     FollowCheckpointInvalid => "FOLLOW_CHECKPOINT_INVALID",
     ResnapshotRequired => "RESNAPSHOT_REQUIRED",
+    StoreReplaced => "STORE_REPLACED",
 }
 
 #[cfg(all(test, feature = "remote"))]
@@ -173,6 +174,7 @@ mod tests {
             WireErrorReason::ServedViewChanged,
             WireErrorReason::FollowCheckpointInvalid,
             WireErrorReason::ResnapshotRequired,
+            WireErrorReason::StoreReplaced,
         ];
 
         for generated in generated_reasons {

@@ -62,7 +62,7 @@ The bridge coalesces tip changes for 20–30 minutes by default, within Apple's 
 
 Backends that credit deposits or reconcile settlements combine three native contracts:
 
-- **`ChainEvents`:** Persist the opaque `cursor` from each `ChainCommitted` and `ChainReorged` event and pass it back on reconnect. Events are retained for 7 days by default; older gaps rebuild from block and address reads. See [Chain events](architecture/chain-events.md).
+- **`ChainEvents`:** Seed from a `ChainEventsResumePoint`, then persist the opaque `cursor` from every event, including `CursorAdvanced`, and pass it back on reconnect. Events are retained for 7 days by default. An expired cursor or a `STORE_REPLACED` refusal rebuilds from a new resume point. See [Chain events](architecture/chain-events.md).
 - **Transparent queries:** Read, through `WalletIndex`, address UTXOs and balances for up to 256 addresses per batch, height-bounded transaction IDs, and mined spend status for up to 1,024 outpoints per call via `TransparentOutpointSpendStatus`.
 - **Mempool:** Observe unconfirmed activity through mempool snapshots and events, and detect shielded deposits by scanning compact blocks with your own viewing keys.
 

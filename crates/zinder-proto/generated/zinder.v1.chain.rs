@@ -1373,11 +1373,19 @@ pub struct ChainReorged {
     #[prost(message, optional, tag = "2")]
     pub committed: ::core::option::Option<ChainEpochCommitted>,
 }
+/// The stream moved its cursor past events that left its family unchanged.
+///
+/// Such events include visible commits that do not advance the settled tip.
+/// There is nothing to apply: save the envelope's cursor, so a resume starts
+/// after those events instead of reading them again.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CursorAdvanced {}
 /// Cursor-bound chain event envelope.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChainEventEnvelope {
-    /// Opaque StreamCursorTokenV1 bytes for resuming strictly after this event.
+    /// Opaque cursor bytes for resuming strictly after this event.
     #[prost(bytes = "vec", tag = "1")]
     pub cursor: ::prost::alloc::vec::Vec<u8>,
     /// Monotonic sequence in the chain-event stream.
@@ -1389,7 +1397,7 @@ pub struct ChainEventEnvelope {
     /// carries the settled tip height that was true for this event.
     #[prost(message, optional, tag = "3")]
     pub chain_view: ::core::option::Option<ChainView>,
-    #[prost(oneof = "chain_event_envelope::Event", tags = "10, 11")]
+    #[prost(oneof = "chain_event_envelope::Event", tags = "10, 11, 12")]
     pub event: ::core::option::Option<chain_event_envelope::Event>,
 }
 /// Nested message and enum types in `ChainEventEnvelope`.
@@ -1401,7 +1409,39 @@ pub mod chain_event_envelope {
         ChainCommitted(super::ChainCommitted),
         #[prost(message, tag = "11")]
         ChainReorged(super::ChainReorged),
+        #[prost(message, tag = "12")]
+        CursorAdvanced(super::CursorAdvanced),
     }
+}
+/// Request for `ChainIndex.ChainEventsResumePoint`.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ChainEventsResumePointRequest {
+    /// Stream family the resume cursor follows.
+    #[prost(enumeration = "ChainEventStreamFamily", tag = "1")]
+    pub family: i32,
+}
+/// A snapshot paired with the chain-event cursor that resumes exactly after
+/// it, read from one admission.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ChainEventsResumePointResponse {
+    /// The snapshot. Pin reads to `chain_view.chain_epoch` to build state
+    /// through `through_block`.
+    #[prost(message, optional, tag = "1")]
+    pub chain_view: ::core::option::Option<ChainView>,
+    /// Last block the family covers in the snapshot: the visible tip for
+    /// VISIBLE, and the settled tip for SETTLED.
+    #[prost(message, optional, tag = "2")]
+    pub through_block: ::core::option::Option<BlockId>,
+    /// Opaque cursor that resumes the family's stream strictly after the
+    /// snapshot. Send it as `after_cursor` in `ChainEvents`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub resume_cursor: ::prost::alloc::vec::Vec<u8>,
+    /// Opaque identity of the store that issued the cursor. It changes when
+    /// the store is replaced, and only cursors of the current lineage resume.
+    #[prost(bytes = "vec", tag = "4")]
+    pub store_lineage_id: ::prost::alloc::vec::Vec<u8>,
 }
 /// Request for `ChainIndex.FollowBlocks`.
 #[allow(clippy::all)]
@@ -2842,6 +2882,8 @@ pub mod chain_index_client {
         /// address-filtered stream. From contract revision 12, a subscription
         /// whose resolved family is Settled carries initial gRPC metadata
         /// `zinder-chain-event-family: settled`, including when resuming from a cursor.
+        /// A cursor issued by a replaced store fails with FAILED_PRECONDITION and
+        /// `STORE_REPLACED`, at open or as the stream's last item.
         pub async fn chain_events(
             &mut self,
             request: impl tonic::IntoRequest<super::ChainEventsRequest>,
@@ -2865,6 +2907,40 @@ pub mod chain_index_client {
             req.extensions_mut()
                 .insert(GrpcMethod::new("zinder.v1.chain.ChainIndex", "ChainEvents"));
             self.inner.server_streaming(req, path, codec).await
+        }
+        /// Return a snapshot together with the cursor that resumes the family's
+        /// chain-event stream exactly after it, from one admission. A consumer
+        /// seeds its state from the snapshot, then follows `ChainEvents` from the
+        /// cursor without missing or repeating a change.
+        /// Capability: `chain.events.resume_point_v1`.
+        pub async fn chain_events_resume_point(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ChainEventsResumePointRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ChainEventsResumePointResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zinder.v1.chain.ChainIndex/ChainEventsResumePoint",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "zinder.v1.chain.ChainIndex",
+                        "ChainEventsResumePoint",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
         }
         /// Follow blocks from a height or a saved checkpoint, with forks resolved
         /// against the writer's chain. The stream applies blocks in order, rewinds
@@ -3230,11 +3306,25 @@ pub mod chain_index_server {
         /// address-filtered stream. From contract revision 12, a subscription
         /// whose resolved family is Settled carries initial gRPC metadata
         /// `zinder-chain-event-family: settled`, including when resuming from a cursor.
+        /// A cursor issued by a replaced store fails with FAILED_PRECONDITION and
+        /// `STORE_REPLACED`, at open or as the stream's last item.
         async fn chain_events(
             &self,
             request: tonic::Request<super::ChainEventsRequest>,
         ) -> std::result::Result<
             tonic::Response<Self::ChainEventsStream>,
+            tonic::Status,
+        >;
+        /// Return a snapshot together with the cursor that resumes the family's
+        /// chain-event stream exactly after it, from one admission. A consumer
+        /// seeds its state from the snapshot, then follows `ChainEvents` from the
+        /// cursor without missing or repeating a change.
+        /// Capability: `chain.events.resume_point_v1`.
+        async fn chain_events_resume_point(
+            &self,
+            request: tonic::Request<super::ChainEventsResumePointRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ChainEventsResumePointResponse>,
             tonic::Status,
         >;
         /// Server streaming response type for the FollowBlocks method.
@@ -4137,6 +4227,55 @@ pub mod chain_index_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zinder.v1.chain.ChainIndex/ChainEventsResumePoint" => {
+                    #[allow(non_camel_case_types)]
+                    struct ChainEventsResumePointSvc<T: ChainIndex>(pub Arc<T>);
+                    impl<
+                        T: ChainIndex,
+                    > tonic::server::UnaryService<super::ChainEventsResumePointRequest>
+                    for ChainEventsResumePointSvc<T> {
+                        type Response = super::ChainEventsResumePointResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ChainEventsResumePointRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ChainIndex>::chain_events_resume_point(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ChainEventsResumePointSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

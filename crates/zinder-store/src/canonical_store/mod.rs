@@ -1153,6 +1153,14 @@ pub enum CanonicalStoreError {
         reason: &'static str,
     },
 
+    /// A chain-event cursor was issued by a store this one replaced, so it
+    /// names a history this store never served.
+    #[error("canonical event cursor was issued by a replaced store: {reason}")]
+    CanonicalEventCursorStoreReplaced {
+        /// Stable validation reason.
+        reason: &'static str,
+    },
+
     /// A retained canonical event record has an unsupported version.
     #[error("canonical event {event_sequence} has unsupported version {version}")]
     CanonicalEventVersionUnsupported {

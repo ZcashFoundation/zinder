@@ -3,7 +3,7 @@
 
 use zinder_proto::capabilities::{
     CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_MEMPOOL_V3,
-    CHAIN_FOLLOW_BLOCKS_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+    CHAIN_EVENTS_RESUME_POINT_V1, CHAIN_FOLLOW_BLOCKS_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
     CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
     CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
     CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1, CHAIN_READ_DATA_COVERAGE_V1,
@@ -85,6 +85,10 @@ pub enum Capability {
     TransparentOutpointSpendStatus,
     /// Cursor-resumable chain-event stream.
     ChainEvents,
+    /// Snapshot, through block, and exclusive chain-event resume cursor
+    /// captured from one admission, so a plugin can hand off from a snapshot
+    /// to the event stream without a gap.
+    ChainEventsResumePoint,
     /// Chain-event stream narrowed to transparent addresses, served by
     /// `WalletIndex`.
     TransparentAddressChainEvents,
@@ -152,6 +156,7 @@ impl Capability {
                 WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2
             }
             Self::ChainEvents => CHAIN_EVENTS_CHAIN_V1,
+            Self::ChainEventsResumePoint => CHAIN_EVENTS_RESUME_POINT_V1,
             Self::TransparentAddressChainEvents => WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
             Self::FollowBlocks => CHAIN_FOLLOW_BLOCKS_V1,
             Self::MempoolSnapshot => CHAIN_SNAPSHOT_MEMPOOL_V4,
@@ -200,6 +205,7 @@ impl Capability {
                 Self::TransparentOutpointSpendStatus
             }
             CHAIN_EVENTS_CHAIN_V1 => Self::ChainEvents,
+            CHAIN_EVENTS_RESUME_POINT_V1 => Self::ChainEventsResumePoint,
             WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1 => Self::TransparentAddressChainEvents,
             CHAIN_FOLLOW_BLOCKS_V1 => Self::FollowBlocks,
             CHAIN_SNAPSHOT_MEMPOOL_V4 => Self::MempoolSnapshot,

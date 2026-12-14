@@ -30,8 +30,8 @@ use zinder_core::{
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
     CanonicalStoreError, ChainEventEnvelope, ChainEventHistoryRequest, ChainEventStreamFamily,
-    ChainEventStreamResume, CompactBlockSpliceSelection, DisplacedBlockCursor,
-    DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
+    ChainEventStreamResume, ChainEventsResumePoint, CompactBlockSpliceSelection,
+    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
     EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
     HeightOrder, RawBlobRetention, RocksDbCanonicalSecondary, ServedTreeState, StreamCursorTokenV1,
     TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
@@ -983,6 +983,14 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             })
             .await
         }
+
+        async fn wallet_chain_event_resume_point(
+            &self,
+            family: ChainEventStreamFamily,
+        ) -> Result<ChainEventsResumePoint, StorageReadError> {
+            self.read(move |secondary| secondary.wallet_chain_event_resume_point(family))
+                .await
+        }
         }
     };
 }
@@ -1392,6 +1400,9 @@ pub fn map_canonical_store_error(error: CanonicalStoreError) -> StorageReadError
         },
         CanonicalStoreError::CanonicalEventCursorMalformed { reason } => {
             StorageReadError::ChainEventCursorInvalid { reason }
+        }
+        CanonicalStoreError::CanonicalEventCursorStoreReplaced { reason } => {
+            StorageReadError::ChainEventStoreReplaced { reason }
         }
         CanonicalStoreError::CanonicalEventCursorUnknownVersion { .. } => {
             StorageReadError::ChainEventCursorInvalid {

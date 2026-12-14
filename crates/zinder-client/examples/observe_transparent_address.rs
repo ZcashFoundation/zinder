@@ -234,6 +234,8 @@ async fn subscribe_chain_events(
                     committed.block_range.end.value(),
                 );
             }
+            // No block changed, so there is nothing to re-derive.
+            ChainEvent::CursorAdvanced => {}
             // ChainEvent is non-exhaustive; future variants land as ignored
             // hints (the consumer should re-derive on any envelope).
             _ => {

@@ -25,7 +25,7 @@ use zinder_core::{
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
-    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
@@ -583,5 +583,12 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.count()
             .resolve_wallet_chain_event_stream_start(start, requested_family)
             .await
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError> {
+        self.count().wallet_chain_event_resume_point(family).await
     }
 }

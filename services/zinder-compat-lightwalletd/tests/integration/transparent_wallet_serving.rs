@@ -3086,6 +3086,16 @@ impl CanonicalReader for InstrumentedCanonicalReader {
             .await
     }
 
+    async fn wallet_chain_event_resume_point(
+        &self,
+
+        family: ChainEventStreamFamily,
+    ) -> Result<zinder_store::ChainEventsResumePoint, StorageReadError> {
+        self.canonical_reader
+            .wallet_chain_event_resume_point(family)
+            .await
+    }
+
     async fn resolve_wallet_chain_event_stream_start(
         &self,
         start: EventStreamStartPosition,

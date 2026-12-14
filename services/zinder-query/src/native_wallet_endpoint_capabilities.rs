@@ -270,6 +270,7 @@ impl NativeWalletEndpointCapabilities {
                 | capabilities::CHAIN_READ_SERVER_INFO_V2
                 | capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1
                 | capabilities::CHAIN_EVENTS_CHAIN_V1
+                | capabilities::CHAIN_EVENTS_RESUME_POINT_V1
                 | capabilities::CHAIN_FOLLOW_BLOCKS_V1
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2
                 | capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1

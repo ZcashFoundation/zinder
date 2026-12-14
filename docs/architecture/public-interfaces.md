@@ -61,12 +61,14 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `TransparentLockHash` | The 32-byte key every transparent address index uses for a lock: SHA-256 of `0x00` and the script, or of `0x01`, the format, the scheme, and the commitment. The tag keeps a script and a post-quantum lock from ever sharing a key. `TransparentLockHash::of_address` parses address text into it. | `zinder-core` |
 | Post-quantum lookup string | The text that names a post-quantum lock: a ZIP 316 Revision 2 unified address (`tu1`, `tutest1`, or `turegtest1`) that holds one post-quantum receiver, typecode `0x04`. An Orchard receiver beside it is accepted, a receiver whose typecode Zinder does not recognize is ignored, and a P2PKH, P2SH, or Sapling receiver makes the text invalid. Every native surface that takes a transparent address accepts it. Indexed [lightwalletd address methods](../reference/lightwalletd-compatibility.md#post-quantum-addresses) accept the canonical single-receiver form. | `zinder_core::wire` |
 | `LockboxDeposit` | Value a version 7 coinbase deposits into one lockbox, by lockbox ID. | `zinder-core` |
-| `ChainEvent` | A durable canonical append or replacement. | `zinder-store`, `zinder-client` |
+| `ChainEvent` | A durable canonical append or replacement, or a cursor-only step past transitions that left the stream's blocks unchanged. | `zinder-store`, `zinder-client` |
+| `ChainEventsResumePoint` | A snapshot, the block it reaches for one event family, and the exclusive cursor after that block, captured from one admission. | `zinder-store`, `zinder-client` |
+| `StoreLineageId` | The 16-byte identity of the store that issued a chain-event cursor. A cursor from another lineage is refused as `STORE_REPLACED`. | `zinder-store`, `zinder-client` |
 | `MempoolEvent` | A live-pool change: added, invalidated, or mined. | `zinder-store`, `zinder-client` |
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its transparent input and output values and its shielded value balances. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 20. Store admission checks
+Native services advertise network contract revision 21. Store admission checks
 the on-disk persistence schema independently (`CANONICAL_STORE_SCHEMA_VERSION = 5`).
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 3)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 3) have

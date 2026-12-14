@@ -1034,9 +1034,10 @@ fn secondary_wallet_events_reconstruct_historical_branches_across_multiple_reorg
         BlockHeightRange::inclusive(BlockHeight::new(10), BlockHeight::new(17))
     );
 
+    // Epoch 1's replaced tip, with no surviving ancestor in the locator.
     let unresolvable_locator = ChainEventLocator::new(vec![ChainEventCursorAnchor {
         height: BlockHeight::new(16),
-        hash: BlockHash::from_bytes([0xee; 32]),
+        hash: BlockHash::from_bytes([16; 32]),
     }])?;
     let deep_cursor = StreamCursorTokenV1::chain_event(
         Network::ZcashTestnet,

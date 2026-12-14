@@ -160,6 +160,7 @@ fn typed_capability_variants_match_table_strings() {
         Capability::TransparentAddressesUnspentOutputs,
         Capability::TransparentUnspentOutputTxIndex,
         Capability::ChainEvents,
+        Capability::ChainEventsResumePoint,
         Capability::MempoolSnapshot,
         Capability::MempoolEvents,
         Capability::ChainValuePools,
@@ -317,6 +318,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::broadcast_transaction",
         ),
         (CHAIN_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
+        (
+            CHAIN_EVENTS_RESUME_POINT_V1,
+            "RemoteChainIndex::chain_events_resume_point",
+        ),
         (CHAIN_FOLLOW_BLOCKS_V1, "RemoteChainIndex::follow_blocks"),
         (
             WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,

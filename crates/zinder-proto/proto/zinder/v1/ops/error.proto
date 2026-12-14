@@ -67,6 +67,10 @@ enum ErrorReason {
   // reorg whose displaced blocks are no longer archived. The follower
   // rebuilds its state from a snapshot.
   RESNAPSHOT_REQUIRED = 64;
+  // A chain-event cursor was issued by a store that has since been replaced,
+  // so it names a history this store never served. The consumer rebuilds its
+  // state from a new resume point.
+  STORE_REPLACED = 65;
 
   // NOT_FOUND family.
   ARTIFACT_UNAVAILABLE = 22;

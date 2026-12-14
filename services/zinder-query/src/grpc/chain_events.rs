@@ -147,6 +147,9 @@ async fn envelope_passes_filter<Q: WalletQueryApi + ?Sized>(
             return Ok(true);
         }
         chain::chain_event_envelope::Event::ChainCommitted(commit) => commit.committed.as_ref(),
+        // A cursor advance carries no range and moves the client's resume
+        // point, so every filter passes it.
+        chain::chain_event_envelope::Event::CursorAdvanced(_) => return Ok(true),
     };
     let Some(committed) = committed else {
         return Ok(true);

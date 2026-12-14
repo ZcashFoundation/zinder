@@ -1065,6 +1065,42 @@ fn chain_event_envelope_round_trips_through_prost() -> eyre::Result<()> {
 }
 
 #[test]
+fn cursor_advanced_envelope_round_trips_without_a_payload() -> eyre::Result<()> {
+    let envelope = chain::ChainEventEnvelope {
+        cursor: vec![0x5a; 99],
+        event_sequence: 12,
+        chain_view: Some(synthetic_chain_view()),
+        event: Some(chain::chain_event_envelope::Event::CursorAdvanced(
+            chain::CursorAdvanced {},
+        )),
+    };
+    let decoded = round_trip(&envelope)?;
+
+    assert_eq!(decoded, envelope);
+    Ok(())
+}
+
+#[test]
+fn chain_events_resume_point_round_trips_through_prost() -> eyre::Result<()> {
+    let request = chain::ChainEventsResumePointRequest {
+        family: chain::ChainEventStreamFamily::Settled.into(),
+    };
+    assert_eq!(round_trip(&request)?, request);
+
+    let response = chain::ChainEventsResumePointResponse {
+        chain_view: Some(synthetic_chain_view()),
+        through_block: Some(chain::BlockId {
+            height: 40,
+            block_hash: "22".repeat(32),
+        }),
+        resume_cursor: vec![0x77; 99],
+        store_lineage_id: vec![0x4c; 16],
+    };
+    assert_eq!(round_trip(&response)?, response);
+    Ok(())
+}
+
+#[test]
 fn settled_commit_round_trips_with_the_visible_tip_ahead_of_its_range() -> eyre::Result<()> {
     let epoch = synthetic_chain_epoch();
     let committed = chain::ChainEpochCommitted {
@@ -1129,7 +1165,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 20);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 21);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1260,7 +1296,7 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 20);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 21);
     Ok(())
 }
 

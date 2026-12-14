@@ -326,7 +326,7 @@ pub(crate) fn advance_verified_materialized_view_coverage(
             }
             None
         }
-        _ => Some(coverage),
+        ChainEvent::CursorAdvanced | _ => Some(coverage),
     }
 }
 

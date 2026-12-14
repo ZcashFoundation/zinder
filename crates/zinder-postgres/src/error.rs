@@ -247,6 +247,13 @@ pub enum PostgresStoreError {
         reason: &'static str,
     },
 
+    /// A chain-event cursor was issued by a store this one replaced.
+    #[error("stream cursor was issued by a replaced store: {reason}")]
+    EventCursorStoreReplaced {
+        /// Validation failure reason.
+        reason: &'static str,
+    },
+
     /// Cursor references an event sequence pruned below the retention floor.
     #[error(
         "stream cursor expired: event sequence {event_sequence}, oldest retained {oldest_retained_sequence}"

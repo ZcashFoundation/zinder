@@ -35,9 +35,10 @@ use zinder_store::StreamTokenAuthenticator;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CURRENT_ARTIFACT_SCHEMA_VERSION, CanonicalActivationSchedule,
     CanonicalEventFence, ChainEpochCommitted, ChainEvent, ChainEventEnvelope,
-    ChainEventStreamFamily, ChainEventStreamResume, ChainRangeReverted, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome,
+    ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint, ChainRangeReverted,
+    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StoreLineageId,
+    StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
+    chain_event_family_tip,
 };
 use zinder_testkit::{CanonicalBaseline, ChainFixture, sample_regtest_upgrade_activations};
 
@@ -715,7 +716,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
                 (cursor_family, event_sequence)
             }
         };
-        Ok(self
+        let mut envelopes: Vec<ChainEventEnvelope> = self
             .snapshot
             .events
             .iter()
@@ -739,7 +740,42 @@ impl CanonicalReader for InMemoryCanonicalReader {
                 })
             })
             .take(usize::try_from(max_events.get()).unwrap_or(usize::MAX))
-            .collect())
+            .collect();
+        // A page that delivered nothing still moves the cursor past the
+        // transitions it read.
+        if envelopes.is_empty()
+            && let Some(last_scanned) = self
+                .snapshot
+                .events
+                .iter()
+                .rfind(|recorded| recorded.event_sequence > after)
+        {
+            envelopes.push(ChainEventEnvelope {
+                cursor: encode_cursor(family, last_scanned.event_sequence),
+                event_sequence: last_scanned.event_sequence,
+                chain_epoch: last_scanned.chain_epoch,
+                settled_tip_height: last_scanned.chain_epoch.settled_tip_height,
+                event: ChainEvent::CursorAdvanced,
+            });
+        }
+        Ok(envelopes)
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError> {
+        let chain_epoch = self.snapshot.chain_epoch;
+        Ok(ChainEventsResumePoint {
+            chain_epoch,
+            through_block: chain_event_family_tip(chain_epoch, family),
+            resume_cursor: encode_cursor(family, self.snapshot.fence.chain_event_sequence()),
+            store_lineage_id: StoreLineageId::from_cursor_auth_key(FOLLOW_CHECKPOINT_KEY).map_err(
+                |_| StorageReadError::ChainEventCursorInvalid {
+                    reason: "store lineage could not be derived",
+                },
+            )?,
+        })
     }
 
     async fn resolve_wallet_chain_event_stream_start(

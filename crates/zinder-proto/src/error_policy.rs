@@ -110,9 +110,8 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::NodeCapabilityMissing
         | ErrorReason::ExplorerPreconditionUnsatisfied
         | ErrorReason::CanonicalHistoryUnavailable
-        | ErrorReason::ResnapshotRequired => {
-            ReasonPolicy::new(Code::FailedPrecondition, NonRetryable)
-        }
+        | ErrorReason::ResnapshotRequired
+        | ErrorReason::StoreReplaced => ReasonPolicy::new(Code::FailedPrecondition, NonRetryable),
 
         ErrorReason::ArtifactUnavailable
         | ErrorReason::ChainEpochMissing

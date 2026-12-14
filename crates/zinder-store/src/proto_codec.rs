@@ -57,6 +57,9 @@ pub fn chain_event_envelope_message(
             reverted: Some(chain_range_reverted_message(*reverted)),
             committed: Some(chain_epoch_committed_message(*committed)),
         }),
+        ChainEvent::CursorAdvanced => {
+            chain::chain_event_envelope::Event::CursorAdvanced(chain::CursorAdvanced {})
+        }
         _ => {
             return Err(ChainEventEncodeError::UnsupportedChainEvent {
                 event: "unknown chain event variant",

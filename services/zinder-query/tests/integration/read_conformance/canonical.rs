@@ -727,15 +727,19 @@ pub(crate) async fn a_settled_cursor_resumes_with_the_default_family<H: ReaderHa
     let settled = reader
         .wallet_chain_event_history(None, ChainEventStreamFamily::Settled, MANY_EVENTS)
         .await?;
-    let first = settled
-        .first()
-        .ok_or_else(|| eyre!("the settled baseline commit must be in the settled stream"))?;
+    let [first] = settled.as_slice() else {
+        return Err(eyre!(
+            "the settled stream must hold only the settled baseline"
+        ));
+    };
+    let visible_head = reader
+        .wallet_chain_event_history(None, ChainEventStreamFamily::Visible, MANY_EVENTS)
+        .await?
+        .last()
+        .map(|event| event.event_sequence)
+        .ok_or_else(|| eyre!("the visible stream must not be empty"))?;
     ensure!(
-        reader
-            .wallet_chain_event_history(None, ChainEventStreamFamily::Visible, MANY_EVENTS)
-            .await?
-            .iter()
-            .any(|event| event.event_sequence > first.event_sequence),
+        visible_head > first.event_sequence,
         "the visible stream must carry an event after the settled cursor"
     );
 
@@ -753,7 +757,7 @@ pub(crate) async fn a_settled_cursor_resumes_with_the_default_family<H: ReaderHa
         assert_eq!(resume.cursor.as_ref(), Some(&first.cursor));
     }
     // The cursor's family applies, so the default family serves no
-    // unsettled commit after it.
+    // unsettled commit after it, only a step past the unsettled ones.
     let resumed = reader
         .wallet_chain_event_history(
             Some(first.cursor.clone()),
@@ -761,7 +765,15 @@ pub(crate) async fn a_settled_cursor_resumes_with_the_default_family<H: ReaderHa
             MANY_EVENTS,
         )
         .await?;
-    assert_eq!(resumed, settled.get(1..).unwrap_or_default());
+    let [advanced] = resumed.as_slice() else {
+        return Err(eyre!("expected one cursor-only step, got {resumed:?}"));
+    };
+    assert_eq!(advanced.event, ChainEvent::CursorAdvanced);
+    assert_eq!(advanced.event_sequence, visible_head);
+    assert_eq!(
+        advanced.chain_epoch.settled_tip_height,
+        first.chain_epoch.settled_tip_height
+    );
     Ok(())
 }
 

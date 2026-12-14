@@ -269,6 +269,13 @@ impl ChainIndex for TestWalletQuery {
         self.inner.follow_blocks(request).await
     }
 
+    async fn chain_events_resume_point(
+        &self,
+        request: Request<chain::ChainEventsResumePointRequest>,
+    ) -> std::result::Result<Response<chain::ChainEventsResumePointResponse>, Status> {
+        self.inner.chain_events_resume_point(request).await
+    }
+
     async fn chain_events(
         &self,
         _request: Request<chain::ChainEventsRequest>,

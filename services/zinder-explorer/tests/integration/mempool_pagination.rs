@@ -989,6 +989,13 @@ impl ChainIndex for ScriptedWalletQuery {
         unused_wallet_method()
     }
 
+    async fn chain_events_resume_point(
+        &self,
+        _request: Request<chain::ChainEventsResumePointRequest>,
+    ) -> Result<Response<chain::ChainEventsResumePointResponse>, Status> {
+        unused_wallet_method()
+    }
+
     async fn mempool_events(
         &self,
         _request: Request<chain::MempoolEventsRequest>,

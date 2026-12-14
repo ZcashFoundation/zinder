@@ -2,7 +2,7 @@
 
 use zinder_client::{Capability, CapabilityDescriptor, ErrorReason, ServerInfo};
 use zinder_proto::capabilities::{
-    CHAIN_EVENTS_CHAIN_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+    CHAIN_EVENTS_CHAIN_V1, CHAIN_EVENTS_RESUME_POINT_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
     CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2, CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
     CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
     CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_SERVER_INFO_V2,
@@ -68,6 +68,10 @@ fn wallet_sync_capabilities_use_client_owned_exact_match_vocabulary() {
             WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2,
         ),
         (Capability::ChainEvents, CHAIN_EVENTS_CHAIN_V1),
+        (
+            Capability::ChainEventsResumePoint,
+            CHAIN_EVENTS_RESUME_POINT_V1,
+        ),
     ] {
         assert_eq!(capability.as_str(), expected);
     }

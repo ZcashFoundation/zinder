@@ -13,7 +13,7 @@ use zinder_core::BlockHeight;
 use zinder_query::{CanonicalReader, StorageReadError};
 use zinder_store::{
     ChainEvent, ChainEventEnvelope, ChainEventStreamFamily, EventStreamStartPosition,
-    RawBlobRetention, StreamCursorTokenV1,
+    RawBlobRetention, StreamCursorTokenV1, chain_event_family_tip,
 };
 use zinder_testkit::{CanonicalBaseline, sample_regtest_upgrade_activations};
 
@@ -126,12 +126,16 @@ pub(crate) async fn a_stationary_settled_tip_adds_no_settled_event<H: ReaderHarn
         return Err(eyre!("a held settled tip adds no settled event"));
     };
     assert_eq!(committed_range(baseline)?, range(1, SETTLED));
-    assert!(
-        history(&held, tail.cursor.clone(), tail.family)
-            .await?
-            .is_empty(),
-        "the settled live tail waits while the settled tip holds"
-    );
+    // The settled live tail adds no commit while the settled tip holds, and
+    // moves its cursor past the visible commits it read.
+    let idle = history(&held, tail.cursor.clone(), tail.family).await?;
+    let [step] = idle.as_slice() else {
+        return Err(eyre!("expected one cursor-only step, got {idle:?}"));
+    };
+    assert_eq!(step.event, ChainEvent::CursorAdvanced);
+    assert_eq!(step.event_sequence, 3);
+    assert_eq!(step.chain_epoch, held.chain_epoch());
+    let idle_cursor = step.cursor.clone();
 
     harness.append_live_block(&chain, block_id(&chain, TIP + 2)?)?;
     let advanced = harness.canonical_reader()?;
@@ -145,6 +149,11 @@ pub(crate) async fn a_stationary_settled_tip_adds_no_settled_event<H: ReaderHarn
     assert_settled_ranges(&settled, &advanced)?;
     assert_eq!(
         history(&advanced, tail.cursor, tail.family).await?,
+        std::slice::from_ref(advance)
+    );
+    // Resuming from the cursor-only step skips nothing.
+    assert_eq!(
+        history(&advanced, Some(idle_cursor), tail.family).await?,
         std::slice::from_ref(advance)
     );
     // A one-event page reads past the held transitions to the next advance.
@@ -237,6 +246,130 @@ pub(crate) async fn settlement_advancing_over_a_reorg_commits_the_replacement_bl
     );
     assert_eq!(committed_range(commit)?, range(TIP + 1, TIP + 1));
     assert_eq!(commit.event_sequence, advance.event_sequence);
+    Ok(())
+}
+
+/// A resume point captured before an append and a replacement hands each
+/// change to its family's stream exactly once.
+pub(crate) async fn a_resume_point_delivers_each_later_change_exactly_once<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let replaced_height = TIP - 1;
+    let settled = replaced_height - 2;
+    let chain = with_coinbases(
+        chain(RawBlobRetention::None).extend_blocks(1),
+        replaced_height..=TIP + 1,
+    )?;
+    let replacement_chain = chain
+        .fork_at(BlockHeight::new(replaced_height))?
+        .extend_blocks(3);
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(TIP))
+            .with_settled_tip(BlockHeight::new(settled)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let captured = harness.canonical_reader()?;
+    let mut points = Vec::new();
+    for family in [
+        ChainEventStreamFamily::Visible,
+        ChainEventStreamFamily::Settled,
+    ] {
+        let point = captured.wallet_chain_event_resume_point(family).await?;
+        assert_eq!(point.chain_epoch, captured.chain_epoch());
+        assert_eq!(
+            point.through_block,
+            chain_event_family_tip(point.chain_epoch, family)
+        );
+        // The point resumes where a live tail on the same admission does.
+        let tail = captured
+            .resolve_wallet_chain_event_stream_start(EventStreamStartPosition::LiveTail, family)
+            .await?;
+        assert_eq!(tail.cursor.as_ref(), Some(&point.resume_cursor));
+        points.push((family, point));
+    }
+
+    // Before anyone subscribes, the writer appends a block that settles one
+    // more, then replaces every unsettled block.
+    harness.append_live_block(&chain, block_id(&chain, settled + 1)?)?;
+    harness.replace_live_blocks(&replacement_chain, BlockHeight::new(replaced_height))?;
+    let subscribed = harness.canonical_reader()?;
+
+    for (family, point) in points {
+        let delivered = drain(&subscribed, point.resume_cursor, family).await?;
+        assert_eq!(sequences(&delivered), [2, 3], "{family:?}");
+        let [append, replacement] = delivered.as_slice() else {
+            return Err(eyre!("expected two {family:?} events, got {delivered:?}"));
+        };
+        match family {
+            ChainEventStreamFamily::Visible => {
+                assert_eq!(committed_range(append)?, range(TIP + 1, TIP + 1));
+                let ChainEvent::ChainReorged {
+                    reverted,
+                    committed,
+                } = &replacement.event
+                else {
+                    return Err(eyre!("expected a reorg, got {:?}", replacement.event));
+                };
+                assert_eq!(reverted.block_range.start.value(), replaced_height);
+                assert_eq!(committed.block_range, range(replaced_height, TIP + 1));
+            }
+            ChainEventStreamFamily::Settled => {
+                // The settled stream continues right after the point's block,
+                // and the replacement above the settled tip only moves the
+                // cursor.
+                assert_eq!(
+                    committed_range(append)?,
+                    range(point.through_block.height.value() + 1, settled + 1)
+                );
+                assert_eq!(replacement.event, ChainEvent::CursorAdvanced);
+            }
+        }
+        assert_eq!(replacement.chain_epoch, subscribed.chain_epoch());
+    }
+    Ok(())
+}
+
+/// A cursor from a store that a rebuild replaced is refused, never resumed
+/// from the rebuilt store's history.
+pub(crate) async fn a_cursor_from_a_replaced_store_is_refused<H: ReaderHarness>() -> eyre::Result<()>
+{
+    let chain = chain(RawBlobRetention::None);
+    let baseline = CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED));
+    let activations = sample_regtest_upgrade_activations();
+    let mut original = H::publish(&baseline, &activations)?;
+    // The rebuilt store holds the same chain under the same event numbers,
+    // so only its lineage tells it apart.
+    let mut rebuilt = H::publish(&baseline, &activations)?;
+    let original_reader = original.canonical_reader()?;
+    let rebuilt_reader = rebuilt.canonical_reader()?;
+    for family in [
+        ChainEventStreamFamily::Visible,
+        ChainEventStreamFamily::Settled,
+    ] {
+        let point = original_reader
+            .wallet_chain_event_resume_point(family)
+            .await?;
+        let rebuilt_point = rebuilt_reader
+            .wallet_chain_event_resume_point(family)
+            .await?;
+        assert_eq!(rebuilt_point.through_block, point.through_block);
+        assert_ne!(rebuilt_point.store_lineage_id, point.store_lineage_id);
+
+        assert_store_replaced(
+            history(&rebuilt_reader, Some(point.resume_cursor.clone()), family)
+                .await
+                .map(drop),
+        )?;
+        assert_store_replaced(
+            rebuilt_reader
+                .resolve_wallet_chain_event_stream_start(
+                    EventStreamStartPosition::AfterCursor(point.resume_cursor),
+                    family,
+                )
+                .await
+                .map(drop),
+        )?;
+    }
     Ok(())
 }
 
@@ -424,6 +557,37 @@ async fn one_event_pages(
         };
         cursor = Some(event.cursor.clone());
         paged.push(event);
+    }
+}
+
+/// Reads `family` after `cursor` page by page until a page comes back empty.
+async fn drain(
+    reader: &impl CanonicalReader,
+    mut cursor: StreamCursorTokenV1,
+    family: ChainEventStreamFamily,
+) -> eyre::Result<Vec<ChainEventEnvelope>> {
+    let mut delivered: Vec<ChainEventEnvelope> = Vec::new();
+    loop {
+        let page = history(reader, Some(cursor), family).await?;
+        let Some(last) = page.last() else {
+            return Ok(delivered);
+        };
+        ensure!(
+            page.first().map(|event| event.event_sequence)
+                > delivered.last().map(|event| event.event_sequence),
+            "a page must start after the page before it"
+        );
+        cursor = last.cursor.clone();
+        delivered.extend(page);
+    }
+}
+
+fn assert_store_replaced(outcome: Result<(), StorageReadError>) -> eyre::Result<()> {
+    match outcome {
+        Err(StorageReadError::ChainEventStoreReplaced { .. }) => Ok(()),
+        other => Err(eyre!(
+            "a cursor from a replaced store must be refused as replaced, got {other:?}"
+        )),
     }
 }
 

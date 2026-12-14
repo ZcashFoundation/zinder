@@ -587,6 +587,10 @@ pub enum ErrorReason {
     /// reorg whose displaced blocks are no longer archived. The follower
     /// rebuilds its state from a snapshot.
     ResnapshotRequired = 64,
+    /// A chain-event cursor was issued by a store that has since been replaced,
+    /// so it names a history this store never served. The consumer rebuilds its
+    /// state from a new resume point.
+    StoreReplaced = 65,
     /// NOT_FOUND family.
     ArtifactUnavailable = 22,
     ChainEpochMissing = 23,
@@ -732,6 +736,7 @@ impl ErrorReason {
             Self::ChainEpochConflict => "CHAIN_EPOCH_CONFLICT",
             Self::ChainEpochNetworkMismatch => "CHAIN_EPOCH_NETWORK_MISMATCH",
             Self::ResnapshotRequired => "RESNAPSHOT_REQUIRED",
+            Self::StoreReplaced => "STORE_REPLACED",
             Self::ArtifactUnavailable => "ARTIFACT_UNAVAILABLE",
             Self::ChainEpochMissing => "CHAIN_EPOCH_MISSING",
             Self::BlockNotInBestChain => "BLOCK_NOT_IN_BEST_CHAIN",
@@ -804,6 +809,7 @@ impl ErrorReason {
             "CHAIN_EPOCH_CONFLICT" => Some(Self::ChainEpochConflict),
             "CHAIN_EPOCH_NETWORK_MISMATCH" => Some(Self::ChainEpochNetworkMismatch),
             "RESNAPSHOT_REQUIRED" => Some(Self::ResnapshotRequired),
+            "STORE_REPLACED" => Some(Self::StoreReplaced),
             "ARTIFACT_UNAVAILABLE" => Some(Self::ArtifactUnavailable),
             "CHAIN_EPOCH_MISSING" => Some(Self::ChainEpochMissing),
             "BLOCK_NOT_IN_BEST_CHAIN" => Some(Self::BlockNotInBestChain),
