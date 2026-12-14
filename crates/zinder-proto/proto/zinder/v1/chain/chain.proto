@@ -128,9 +128,10 @@ message ChainFreshness {
   optional uint64 observed_at_unix_millis = 2;
 
   // Age of the observation when the server built this message, in
-  // milliseconds. PostgreSQL readers measure it with the database clock;
-  // RocksDB readers compare their own clock with `observed_at_unix_millis`.
-  // Absent with `observed_at_unix_millis`.
+  // milliseconds, rounded up from the server's measurement. PostgreSQL
+  // readers measure it with the database clock; RocksDB readers compare
+  // their own clock with `observed_at_unix_millis`. Absent with
+  // `observed_at_unix_millis`.
   optional uint64 age_millis = 3;
 
   // Canonical tip the writer confirmed against its node at the observation.

@@ -275,7 +275,7 @@ Full blocks exist only when ingest writes raw block segments, which requires `st
 
 ## Chain freshness
 
-Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlocks` carries the canonical writer's attestation as `ChainFreshness`, so a client can tell a quiet chain from a stalled index. Each view carries the attestation current when the server sends it, so every `FullBlocksInRange` chunk and chain event has its own, and a range that states its view once, in its header, states it as of that header. It holds the time of the writer's last node observation, the age of that observation, the block the writer confirmed against its node, and the node's committed and estimated heights. Its state is one of:
+Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlocks` carries the canonical writer's attestation as `ChainFreshness`, so a client can tell a quiet chain from a stalled index. Each view carries the attestation current when the server sends it, so every `FullBlocksInRange` chunk and chain event has its own, and a range that states its view once, in its header, states it as of that header. It holds the time of the writer's last node observation, the age of that observation in milliseconds rounded up, the block the writer confirmed against its node, and the node's committed and estimated heights. Its state is one of:
 
 | State | Writer condition |
 | --- | --- |

@@ -71,7 +71,7 @@ pub fn chain_freshness_message(freshness: &ChainFreshness) -> chain::ChainFreshn
     chain::ChainFreshness {
         state: encode_chain_freshness_state(freshness.state).into(),
         observed_at_unix_millis: freshness.observed_at.map(unix_millis),
-        age_millis: freshness.age.map(duration_millis),
+        age_millis: freshness.age.map(age_millis),
         confirmed_block: freshness.confirmed_block.map(|block| chain::BlockId {
             height: block.height.value(),
             block_hash: encode_rpc_block_hash_hex(block.hash),
@@ -125,6 +125,15 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Rounds an age up to whole milliseconds, so the wire never shows an
+/// observation younger than the reader measured it, and one a reader
+/// expired past a whole-millisecond bound still reads past it.
+fn age_millis(age: Duration) -> u64 {
+    u64::try_from(age.as_nanos().div_ceil(NANOS_PER_MILLI)).unwrap_or(u64::MAX)
+}
+
+const NANOS_PER_MILLI: u128 = 1_000_000;
+
 #[cfg(test)]
 mod tests {
     use zinder_core::BlockHash;
@@ -148,6 +157,38 @@ mod tests {
         );
         let decoded = decode_chain_freshness(&chain_freshness_message(&freshness))?;
         assert_eq!(decoded, freshness);
+        Ok(())
+    }
+
+    fn disconnected(age: Duration) -> ChainFreshness {
+        ChainFreshness::observed(
+            ChainFreshnessState::Disconnected,
+            UNIX_EPOCH,
+            age,
+            None,
+            UpstreamHeights::default(),
+        )
+    }
+
+    #[test]
+    fn an_age_rounds_up_to_a_whole_millisecond() {
+        let age_millis = |age| chain_freshness_message(&disconnected(age)).age_millis;
+        assert_eq!(age_millis(Duration::ZERO), Some(0));
+        assert_eq!(age_millis(Duration::from_millis(800)), Some(800));
+        assert_eq!(
+            age_millis(Duration::from_millis(800) + Duration::from_nanos(1)),
+            Some(801)
+        );
+        assert_eq!(age_millis(Duration::MAX), Some(u64::MAX));
+    }
+
+    #[test]
+    fn an_expired_observation_reads_older_than_its_bound() -> Result<(), ChainFreshnessWireError> {
+        let max_age = Duration::from_millis(800);
+        let expired = disconnected(max_age + Duration::from_micros(300)).expire_after(max_age);
+        let decoded = decode_chain_freshness(&chain_freshness_message(&expired))?;
+        assert_eq!(decoded.state, ChainFreshnessState::Unknown);
+        assert!(decoded.age.is_some_and(|age| age > max_age), "{decoded:?}");
         Ok(())
     }
 

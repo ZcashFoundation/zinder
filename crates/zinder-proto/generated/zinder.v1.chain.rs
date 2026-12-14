@@ -99,9 +99,10 @@ pub struct ChainFreshness {
     #[prost(uint64, optional, tag = "2")]
     pub observed_at_unix_millis: ::core::option::Option<u64>,
     /// Age of the observation when the server built this message, in
-    /// milliseconds. PostgreSQL readers measure it with the database clock;
-    /// RocksDB readers compare their own clock with `observed_at_unix_millis`.
-    /// Absent with `observed_at_unix_millis`.
+    /// milliseconds, rounded up from the server's measurement. PostgreSQL
+    /// readers measure it with the database clock; RocksDB readers compare
+    /// their own clock with `observed_at_unix_millis`. Absent with
+    /// `observed_at_unix_millis`.
     #[prost(uint64, optional, tag = "3")]
     pub age_millis: ::core::option::Option<u64>,
     /// Canonical tip the writer confirmed against its node at the observation.
