@@ -24,17 +24,17 @@ use zinder_core::{
     SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransactionLocation,
 };
 use zinder_store::{
-    BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
-    ChainEventStreamFamily, ChainEventStreamResume, CompactBlockSpliceSelection,
-    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome,
+    ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
+    CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
+    DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
+    ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
 };
 
 use crate::{
-    CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
-    RocksDbCanonicalReader, StorageReadError,
+    ArtifactKey, CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup,
+    IndexedTransaction, RocksDbCanonicalReader, StorageReadError,
 };
 
 /// A [`CanonicalReader`] that counts its storage reads and can hold replays.
@@ -43,6 +43,7 @@ pub(crate) struct ObservedCanonicalReader {
     reads: AtomicUsize,
     fail_latest_checkpoint: AtomicBool,
     fail_mined_transaction: AtomicBool,
+    fail_header_read: AtomicBool,
     replays: Arc<ReplayGate>,
     checkpoint_loads: Mutex<Option<Arc<ReplayGate>>>,
     snapshot_replaced: AtomicBool,
@@ -97,6 +98,7 @@ impl ObservedCanonicalReader {
             reads: AtomicUsize::new(0),
             fail_latest_checkpoint: AtomicBool::new(false),
             fail_mined_transaction: AtomicBool::new(false),
+            fail_header_read: AtomicBool::new(false),
             replays: Arc::new(replays),
             checkpoint_loads: Mutex::new(None),
             snapshot_replaced: AtomicBool::new(false),
@@ -115,6 +117,7 @@ impl ObservedCanonicalReader {
                 reads: AtomicUsize::new(0),
                 fail_latest_checkpoint: AtomicBool::new(false),
                 fail_mined_transaction: AtomicBool::new(false),
+                fail_header_read: AtomicBool::new(false),
                 replays: Arc::clone(&replays),
                 checkpoint_loads: Mutex::new(None),
                 snapshot_replaced: AtomicBool::new(false),
@@ -155,6 +158,12 @@ impl ObservedCanonicalReader {
     /// Forces the next mined-transaction read to report an invalidated reader.
     pub(crate) fn fail_next_mined_transaction(&self) {
         self.fail_mined_transaction.store(true, Ordering::Release);
+    }
+
+    /// Forces the next header read to report its header unavailable, a
+    /// failure that keeps the reader.
+    pub(crate) fn fail_next_header_read(&self) {
+        self.fail_header_read.store(true, Ordering::Release);
     }
 
     /// Runs the callback after the next header read finishes.
@@ -248,7 +257,14 @@ impl CanonicalReader for ObservedCanonicalReader {
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
-        let header = self.count().block_header_at(height).await?;
+        let reader = self.count();
+        if self.fail_header_read.swap(false, Ordering::AcqRel) {
+            return Err(StorageReadError::ArtifactUnavailable {
+                family: ArtifactFamily::BlockHeader,
+                key: ArtifactKey::BlockHeight(height),
+            });
+        }
+        let header = reader.block_header_at(height).await?;
         let publish = self.after_header_read.lock().take();
         if let Some(publish) = publish {
             publish();

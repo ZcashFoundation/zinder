@@ -3982,6 +3982,35 @@ mod compact_block_stream_tests {
         wait_for_free_slot(adapter).await
     }
 
+    /// A follow stream whose pass fails keeps its slot until the client takes
+    /// every step queued before the failure, and the failure itself.
+    #[tokio::test]
+    async fn a_failed_follow_pass_keeps_its_slot_until_its_queued_steps_are_taken()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
+        // The first pass reads no header, so the second pass's check that
+        // the caller's block is still on the chain fails.
+        fixture.reader.fail_next_header_read();
+        let mut follow = ChainIndexService::follow_blocks(adapter, follow_request())
+            .await?
+            .into_inner();
+        // Gives the stream time to queue its blocks and fail its next pass.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_slot_taken(adapter).await?;
+
+        read_through_settle(&mut follow, 3).await?;
+        assert_slot_taken(adapter).await?;
+        let failure = tokio::time::timeout(Duration::from_secs(5), follow.next())
+            .await
+            .map_err(|_| "the follow stream sent nothing")?;
+        match failure {
+            Some(Err(status)) if status.code() == Code::NotFound => {}
+            other => return Err(format!("expected the failed pass, got {other:?}").into()),
+        }
+        wait_for_free_slot(adapter).await
+    }
+
     /// A follow stream that needs a slot while every slot is taken keeps
     /// sending `Idle` steps until one frees.
     #[tokio::test]

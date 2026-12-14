@@ -309,7 +309,8 @@ where
     /// The stream keeps its slot from pass to pass while passes find steps.
     /// Once a pass finds none, it returns the slot after the client has taken
     /// every queued step, so queued blocks count against the limit, and then
-    /// waits for the next publication.
+    /// waits for the next publication. A pass that fails returns the slot the
+    /// same way, once the client has also taken the error.
     async fn run(
         self,
         mut position: FollowPosition,
@@ -359,8 +360,9 @@ where
             steps = match self.next_pass(&mut position).await {
                 Ok(next_steps) => next_steps,
                 Err(error) => {
-                    drop(slot);
                     let _ignored = sender.send(Err(status_from_query_error(&error))).await;
+                    let _drained = sender.reserve_many(FOLLOW_STEP_BUFFER).await;
+                    drop(slot);
                     return;
                 }
             };
