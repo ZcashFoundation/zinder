@@ -1,15 +1,4 @@
-"""Duplicate-nullifier rejection through an OHTTP gateway on an isolated Regtest fleet.
-
-`check_conflict` funds one Ironwood note of the broadcast test key, signs two
-distinct transactions that spend it, and mines the first. The node then
-rejects the second in two variants: a fresh validation and, while it is
-cached, the cached rejection. Every sealed SendTransaction of the second must
-reach one reader and carry exactly the code and UTF-8 message bytes the node
-gives at that moment, so a replayed sealed request, a cached gateway answer,
-or a rewritten message fails. A resend of the mined first transaction must
-come back as already in the chain. Results carry codes, counts, heights, and
-sizes only, never transactions, transaction ids, or message text.
-"""
+"""Compare fresh and cached duplicate-nullifier rejections through the isolated OHTTP route."""
 
 import json
 import subprocess
@@ -19,6 +8,8 @@ from probe import CheckFailed, require
 from transactions import SIGN_TIMEOUT_SECONDS, mature_outputs, sign
 
 DUPLICATE_NULLIFIER = 'duplicate nullifier'
+FRESH_REJECTION = -25
+CACHED_REJECTION = -1
 ALREADY_IN_CHAIN = -27
 
 
@@ -74,7 +65,7 @@ def _sign_spends(signer, node, funding, commitments):
     return first, second
 
 
-def _node_rejection(fleet, raw):
+def _rejection(fleet, raw):
     """Returns the node's direct rejection of `raw` as (code, UTF-8 message bytes)."""
     try:
         error = fleet.rpc_error('sendrawtransaction', [raw.hex()])
@@ -82,12 +73,22 @@ def _node_rejection(fleet, raw):
         raise CheckFailed('the node accepted the conflicting spend') from None
     code, text = error.get('code'), error.get('message')
     require(isinstance(code, int) and isinstance(text, str), 'the node rejection is malformed')
-    message = text.encode()
-    require(code not in (0, ALREADY_IN_CHAIN) and DUPLICATE_NULLIFIER in text.lower(),
-            f'the node rejected the conflicting spend with code {code} '
-            'and no duplicate-nullifier text')
     require(not _pending(fleet), 'the node holds a transaction after a rejection')
-    return code, message
+    return code, text.encode()
+
+
+def _require_variant(pair, code, label):
+    require(pair[0] == code, f'{label}: code {pair[0]}, expected {code}')
+    require(DUPLICATE_NULLIFIER in pair[1].decode().lower(),
+            f'{label}: the message names no duplicate nullifier')
+
+
+def _empty_block(fleet, height):
+    """Mines one block on an empty mempool and checks that the tip is `height`."""
+    require(not _pending(fleet), 'the node mempool is not empty before an empty block')
+    fleet.rpc('generate', [1])
+    require(int(fleet.rpc('getblockcount', [])) == height,
+            f'the node tip is not {height} after one empty block')
 
 
 def _counts(route):
@@ -100,7 +101,7 @@ def _counts(route):
 
 
 def _gateway_send(route, raw, label):
-    """Sends `raw` in a fresh sealed request; returns (code, UTF-8 message, counter changes)."""
+    """Return the error code, message bytes, and counter changes for one sealed request."""
     before = _counts(route)
     replies = route.call('SendTransaction', encode('RawTransaction', data=raw))
     require(len(replies) == 1, f'{label}: SendTransaction must send one message')
@@ -122,15 +123,19 @@ def _variant(code, message, changes=None):
     return dict(code=code, message_bytes=len(message), **({'counters': changes} if changes else {}))
 
 
-def check_conflict(fleet, route, signer):
-    """Checks that the gateway relays both node rejections of a conflicting spend unchanged.
+def _fresh_rejection(fleet, second, cached, spent):
+    # Zebra can resubmit rejected transactions on a tip change and refill the cache.
+    # Ask immediately after mining. Only an exact cache hit permits one more block.
+    _empty_block(fleet, spent + 1)
+    pair = _rejection(fleet, second)
+    if pair != cached:
+        return pair, 1
+    _empty_block(fleet, spent + 2)
+    return _rejection(fleet, second), 2
 
-    `route` reaches the gateway through the relay and reads its counters;
-    `fleet` names the node, its direct readers, and `rpc_error`, which returns
-    the node's JSON error object for a call it rejects. `signer` is the built
-    `sign_test_spend` example, beside `sign_conflicting_spends`. The node must
-    start with an empty mempool and ends with one again, three blocks higher.
-    """
+
+def check_conflict(fleet, route, signer):
+    """Compare the gateway's two rejections with Zebra's answers for the same signed spend."""
     start = int(fleet.rpc('getblockcount', []))
     require(not _pending(fleet), 'the node mempool is not empty')
     outputs = mature_outputs(fleet)
@@ -141,31 +146,37 @@ def check_conflict(fleet, route, signer):
     first, second = _sign_spends(signer, fleet.node, funding, commitments)
     spent = _mine(fleet, route, first, 'first spend')
 
-    fresh = _node_rejection(fleet, second)
-    cached = _node_rejection(fleet, second)
-    require(fresh != cached, 'the node rejected the second spend twice with the same code and text')
-    through_cache = _gateway_send(route, second, 'second spend at the spending tip')
-    _require_same(through_cache, cached, 'second spend at the spending tip')
-    require(not _pending(fleet), 'the node holds a transaction after a gateway rejection')
-
-    fleet.rpc('generate', [1])
-    cleared = int(fleet.rpc('getblockcount', []))
-    route.wait_tip(cleared)
-    through_fresh = _gateway_send(route, second, 'second spend one block later')
-    _require_same(through_fresh, fresh, 'second spend one block later')
+    through_fresh = _gateway_send(route, second, 'first conflicting send')
+    require(through_fresh[0] != 0,
+            'first conflicting send: the node accepted the conflicting spend')
+    _require_variant(through_fresh, FRESH_REJECTION, 'first conflicting send')
     require(through_fresh[2]['double_spend'] == 1,
-            'second spend one block later: the gateway did not count a double spend')
+            'first conflicting send: the gateway did not count a double spend')
+    require(not _pending(fleet), 'the node holds a transaction after a gateway rejection')
+    cached = _rejection(fleet, second)
+    _require_variant(cached, CACHED_REJECTION, 'direct second spend at the spending tip')
+    through_cache = _gateway_send(route, second, 'second conflicting send')
+    _require_same(through_cache, cached, 'second conflicting send')
+    require(not _pending(fleet), 'the node holds a transaction after a gateway rejection')
+    require(int(fleet.rpc('getblockcount', [])) == spent,
+            'the node tip moved during the spending-tip comparison')
 
+    fresh, control_blocks = _fresh_rejection(fleet, second, cached, spent)
+    _require_same(through_fresh, fresh, f'empty block {control_blocks} after the spend')
+    cleared = spent + control_blocks
+    route.wait_tip(cleared)
     resent = _gateway_send(route, first, 'resent first spend')
     require(resent[0] == ALREADY_IN_CHAIN,
             f'resent first spend: the gateway sent code {resent[0]}, expected {ALREADY_IN_CHAIN}')
     final = int(fleet.rpc('getblockcount', []))
-    require(final == start + 3 and not _pending(fleet), 'the node is not clean three blocks higher')
+    require(final == cleared == start + 2 + control_blocks and not _pending(fleet),
+            f'the node is not clean {2 + control_blocks} blocks higher')
     return dict(
         start_height=start, funding_height=funded, spend_height=spent, cleared_height=cleared,
-        final_height=final, node_pending=0, ironwood_commitments=len(commitments),
+        final_height=final, direct_control_blocks=control_blocks, node_pending=0,
+        ironwood_commitments=len(commitments),
         transaction_bytes=dict(funding=len(funding), first=len(first), second=len(second)),
         node=dict(fresh=_variant(*fresh), cached=_variant(*cached)),
-        gateway=dict(cached=_variant(*through_cache), fresh=_variant(*through_fresh),
+        gateway=dict(fresh=_variant(*through_fresh), cached=_variant(*through_cache),
                      resent_first=_variant(*resent)),
-        identical_bytes=dict(cached=True, fresh=True))
+        identical_bytes=dict(fresh=True, cached=True))

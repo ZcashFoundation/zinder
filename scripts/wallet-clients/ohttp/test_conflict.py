@@ -3,9 +3,12 @@
 
 `Sim` keeps one fake node that rejects a spend of a spent note fresh, then from
 its cache until the next block, and one fake route that relays each send to
-it. The route behaves as a correct gateway unless a test turns on one fault,
-such as a replayed answer, rewritten text, or a hedged send. Each fault must
-fail. A stand-in `sign_conflicting_spends` script runs as a real subprocess.
+it. `refills` makes the node keep its cache across that many blocks, as
+Zebra's resubmission of a queued rejection does. The route behaves as a
+correct gateway and the node as the pinned Zebra unless a test turns on one
+fault, such as a replayed answer, rewritten text, a hedged send, or drifted
+node codes or text. Each fault must fail. A stand-in `sign_conflicting_spends`
+script runs as a real subprocess.
 """
 import json
 import stat
@@ -39,15 +42,23 @@ class Sim:
     readers = ('127.0.0.1:19067',)
     node = 'http://127.0.0.1:1'
 
-    def __init__(self, *faults):
+    def __init__(self, *faults, refills=0):
         self.faults = set(faults)
+        self.refills = refills
         self.height = TIP
         self.pending, self.blocks, self.mined = {}, {}, set()
         self.note_spent = False
+        self.blocks_after_spend = 0
         self.rejected = set()
+        self.cached_answers = 0
         self.metrics = {}
         self.answers = {}
         self.tip_waits = []
+        self.events = []
+
+    def after_spend(self):
+        """Events since the first spend was mined, as (kind, height or transaction)."""
+        return self.events[self.events.index(('generate', TIP + 2)) + 1:]
 
     # Fake node ------------------------------------------------------------
 
@@ -71,6 +82,7 @@ class Sim:
 
     def rpc_error(self, method, params):
         assert method == 'sendrawtransaction'
+        self.events.append(('direct', bytes.fromhex(params[0])))
         error, txid = self.submit(bytes.fromhex(params[0]))
         if not error:
             raise RuntimeError(f'node accepted {txid}')
@@ -82,19 +94,34 @@ class Sim:
             return dict(code=-27, message=f'transaction {txid} is already in state'), None
         if raw == SECOND and self.note_spent and 'node accepts' not in self.faults:
             if raw in self.rejected and 'no node cache' not in self.faults:
-                return dict(code=CACHED[0], message=CACHED[1]), None
+                return self.rejection('cached', *CACHED), None
             self.rejected.add(raw)
-            return dict(code=FRESH[0], message=FRESH[1]), None
+            return self.rejection('fresh', *FRESH), None
         self.pending[txid] = raw
         return None, txid
 
+    def rejection(self, variant, code, message):
+        if f'{variant} code drift' in self.faults:
+            code -= 1
+        if f'{variant} text drift' in self.faults and self.blocks_after_spend:
+            message += ' (drifted)'
+        if variant == 'cached' and 'cached text varies' in self.faults:
+            self.cached_answers += 1
+            message += f' #{self.cached_answers}'
+        return dict(code=code, message=message)
+
     def mine(self):
         self.height += 1
+        self.events.append(('generate', self.height))
         self.blocks[self.height] = dict(tx=list(self.pending))
         self.mined.update(self.pending.values())
+        self.blocks_after_spend += self.note_spent
         self.note_spent |= FIRST in self.pending.values()
         self.pending.clear()
-        self.rejected.clear()
+        if self.rejected and self.refills:
+            self.refills -= 1
+        else:
+            self.rejected.clear()
         return f'{self.height:064x}'
 
     def sign(self, fleet, signer, utxo, pool='transparent'):
@@ -124,16 +151,19 @@ class Sim:
     def wait_tip(self, height):
         assert height == self.height
         self.tip_waits.append(height)
+        self.events.append(('wait', height))
 
     def call(self, method, body=b'', *, timeout='-', expected=0, on_message=None):
         assert method == 'SendTransaction' and expected == 0
+        self.events.append(('send', decode('RawTransaction', body).data))
         if 'replayed answer' in self.faults and body in self.answers:
             return self.answers[body]
         self.count('SendTransaction')
         self.count('reader', 2 if 'hedged send' in self.faults else 1)
         error, txid = self.submit(decode('RawTransaction', body).data)
         code, message = (error['code'], error['message']) if error else (0, txid)
-        if 'rewritten text' in self.faults:
+        if 'rewritten text' in self.faults or ('rewritten fresh' in self.faults
+                                               and body not in self.answers):
             message = message.encode('ascii', 'replace').decode()
         if 'duplicate nullifier' in message and 'no classifier' not in self.faults:
             self.count('double_spend')
@@ -163,46 +193,102 @@ class CheckConflictTests(unittest.TestCase):
             self.run_check(sim, signer)
         return str(failure.exception)
 
-    def test_correct_route_relays_both_node_variants_and_leaves_a_clean_node(self):
-        sim = Sim()
-        report = self.run_check(sim)
-        self.assertEqual((report['start_height'], report['final_height']), (TIP, TIP + 3))
-        self.assertEqual(sim.tip_waits, [TIP + 1, TIP + 2, TIP + 3])
+    def assert_relayed(self, report, control_blocks):
+        self.assertEqual(report['direct_control_blocks'], control_blocks)
+        self.assertEqual((report['start_height'], report['final_height']),
+                         (TIP, TIP + 2 + control_blocks))
         sizes = {variant: len(text.encode()) for variant, (_, text) in
                  dict(fresh=FRESH, cached=CACHED).items()}
-        self.assertEqual(report['node'], {name: dict(code=code, message_bytes=sizes[name])
-                                          for name, (code, _) in
-                                          dict(fresh=FRESH, cached=CACHED).items()})
-        self.assertEqual(report['gateway']['cached']['code'], CACHED[0])
-        self.assertEqual(report['gateway']['fresh']['message_bytes'], sizes['fresh'])
+        variants = {name: dict(code=code, message_bytes=sizes[name])
+                    for name, (code, _) in dict(fresh=FRESH, cached=CACHED).items()}
+        self.assertEqual(report['node'], variants)
+        for name, variant in variants.items():
+            self.assertLessEqual(variant.items(), report['gateway'][name].items())
         self.assertEqual(report['gateway']['fresh']['counters']['double_spend'], 1)
         self.assertEqual(report['gateway']['resent_first']['code'], -27)
+
+    def test_correct_route_relays_both_node_variants_and_leaves_a_clean_node(self):
+        sim = Sim()
+        self.assert_relayed(self.run_check(sim), 1)
+        self.assertEqual(sim.tip_waits, [TIP + 1, TIP + 2, TIP + 3])
+        self.assertEqual(sim.after_spend(), [
+            ('wait', TIP + 2), ('send', SECOND), ('direct', SECOND), ('send', SECOND),
+            ('generate', TIP + 3), ('direct', SECOND), ('wait', TIP + 3), ('send', FIRST)])
         self.assertEqual(sim.pending, {})
 
+    def test_one_cache_refill_earns_exactly_one_more_empty_block(self):
+        sim = Sim(refills=1)
+        self.assert_relayed(self.run_check(sim), 2)
+        self.assertEqual(sim.tip_waits, [TIP + 1, TIP + 2, TIP + 4])
+        self.assertEqual(sim.after_spend(), [
+            ('wait', TIP + 2), ('send', SECOND), ('direct', SECOND), ('send', SECOND),
+            ('generate', TIP + 3), ('direct', SECOND), ('generate', TIP + 4), ('direct', SECOND),
+            ('wait', TIP + 4), ('send', FIRST)])
+
+    def test_persistent_node_cache_fails_after_the_second_empty_block(self):
+        sim = Sim(refills=2)
+        self.refused(sim, '^empty block 2 after the spend: the gateway sent code -25, the node -1')
+        self.assertEqual(sim.height, TIP + 4)
+        self.assertEqual(sim.tip_waits, [TIP + 1, TIP + 2])
+        self.assertEqual([event for event in sim.after_spend() if event[0] == 'send'],
+                         [('send', SECOND)] * 2)
+
     def test_result_carries_no_transactions_ids_or_message_text(self):
-        text = json.dumps(self.run_check(Sim()))
-        for secret in (FUNDING, FIRST, SECOND, CMX):
-            self.assertNotIn(secret.hex(), text)
-        for secret in ('duplicate', 'already', 'ab' * 32):
-            self.assertNotIn(secret, text)
+        for sim in (Sim(), Sim(refills=1)):
+            text = json.dumps(self.run_check(sim))
+            for secret in (FUNDING, FIRST, SECOND, CMX):
+                self.assertNotIn(secret.hex(), text)
+            for secret in ('duplicate', 'already', 'ab' * 32):
+                self.assertNotIn(secret, text)
 
     def test_replayed_gateway_answer_fails(self):
-        self.refused(Sim('replayed answer'), 'one block later: the send reached 0 readers')
+        self.refused(Sim('replayed answer'), '^second conflicting send: the send reached 0 readers')
 
     def test_rewritten_message_bytes_fail(self):
-        self.refused(Sim('rewritten text'), 'spending tip: the gateway message bytes differ')
+        self.refused(Sim('rewritten text'),
+                     '^second conflicting send: the gateway message bytes differ')
+
+    def test_rewritten_fresh_message_fails_at_the_direct_comparator(self):
+        sim = Sim('rewritten fresh')
+        self.refused(sim, '^empty block 1 after the spend: the gateway message bytes differ')
+        self.assertEqual(sim.tip_waits, [TIP + 1, TIP + 2])
 
     def test_hedged_send_fails(self):
-        self.refused(Sim('hedged send'), 'spending tip: the send reached 2 readers')
+        self.refused(Sim('hedged send'), '^first conflicting send: the send reached 2 readers')
 
     def test_unclassified_double_spend_fails(self):
-        self.refused(Sim('no classifier'), 'did not count a double spend')
+        self.refused(Sim('no classifier'),
+                     '^first conflicting send: the gateway did not count a double spend$')
 
     def test_node_without_a_cached_variant_fails(self):
-        self.refused(Sim('no node cache'), 'twice with the same code and text')
+        self.refused(Sim('no node cache'),
+                     '^direct second spend at the spending tip: code -25, expected -1$')
+
+    def test_drifted_fresh_code_fails_on_the_gateway_leg(self):
+        self.refused(Sim('fresh code drift'), '^first conflicting send: code -26, expected -25$')
+
+    def test_drifted_cached_code_fails_on_the_direct_leg(self):
+        self.refused(Sim('cached code drift'),
+                     '^direct second spend at the spending tip: code -2, expected -1$')
+
+    def test_cached_text_that_differs_between_legs_fails(self):
+        self.refused(Sim('cached text varies'),
+                     '^second conflicting send: the gateway message bytes differ')
+
+    def test_fresh_text_drift_after_a_block_fails_without_another_block(self):
+        sim = Sim('fresh text drift')
+        self.refused(sim, '^empty block 1 after the spend: the gateway message bytes differ')
+        self.assertEqual(sim.height, TIP + 3)
+
+    def test_cached_text_drift_fails_without_a_second_block(self):
+        sim = Sim('cached text drift', refills=1)
+        self.refused(sim, '^empty block 1 after the spend: the gateway sent code -25, the node -1')
+        self.assertEqual(sim.height, TIP + 3)
+        self.assertEqual(sim.tip_waits, [TIP + 1, TIP + 2])
 
     def test_node_accepting_the_conflict_fails_without_naming_it(self):
-        message = self.refused(Sim('node accepts'), '^the node accepted the conflicting spend$')
+        message = self.refused(Sim('node accepts'),
+                               '^first conflicting send: the node accepted the conflicting spend$')
         self.assertNotIn(SECOND.hex(), message)
 
     def test_pending_transaction_at_the_start_fails_before_signing(self):

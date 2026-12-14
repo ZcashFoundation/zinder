@@ -164,8 +164,14 @@ and enter Zebra's mempool unchanged. The client mines a block as soon as
 the mempool stream delivers that transaction. The stream must end before
 the idle cutoff. A new stream must deliver only the next transaction.
 
-The final check funds one Ironwood note, constructs two spends with the
-same nullifier, and mines the first. It compares both the fresh and cached
-Zebra rejections with the second spend's relayed error code and exact
-UTF-8 message bytes. Only the codes and lengths appear in the report.
-Resending the mined transaction must return `-27`.
+The final check funds one Ironwood note and mines one of two spends with
+the same nullifier. The gateway gets the other spend first, so Zebra must
+validate it. A second sealed request tests Zebra's cached rejection at the
+same tip. Both replies must match the node's direct error codes and UTF-8
+message bytes exactly. Resending the mined transaction must return `-27`.
+
+The check mines an empty block to get a fresh rejection directly from
+Zebra. Zebra can resubmit the rejected spend on a new tip and repopulate
+its cache. Only an exact match for the cached rejection allows one more
+empty block and direct check. The report retains codes and lengths and
+omits the transaction and error text.
