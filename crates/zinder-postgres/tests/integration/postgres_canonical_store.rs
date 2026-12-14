@@ -2081,6 +2081,115 @@ async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Re
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("missing_metadata").await?;
+    let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    let term = i64::try_from(writer.lease_term())?;
+    writer.release_lease().await?;
+    env.execute_sql("DELETE FROM {schema}.store_metadata WHERE id = 1")
+        .await?;
+
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
+            .await?,
+        4
+    );
+    assert_eq!(
+        env.count_query("SELECT lease_term FROM {schema}.canonical_writer_fence WHERE id = 1")
+            .await?,
+        term
+    );
+    assert!(matches!(
+        rebuild
+            .err()
+            .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+        Some(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_metadata_table_is_not_recreated_over_existing_rows() -> Result<()> {
+    let env = PostgresTestEnv::setup("missing_table").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "DROP TABLE {schema}.store_metadata;
+         INSERT INTO {schema}.block_spent_output_script VALUES (42, 0, '')",
+    )
+    .await?;
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert!(matches!(
+        rebuild
+            .err()
+            .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+        Some(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    assert_eq!(
+        env.count_query("SELECT COUNT(to_regclass('{schema}.store_metadata'))")
+            .await?,
+        0
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_spent_output_script")
+            .await?,
+        1
+    );
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn first_construction_retries_after_only_the_writer_fence_committed() -> Result<()> {
+    let env = PostgresTestEnv::setup("fence_only").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "INSERT INTO {schema}.canonical_writer_fence
+         (id, owner_id, lease_term, lease_expires_at) VALUES (1, 'interrupted', 1, '-infinity')",
+    )
+    .await?;
+    let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    assert_eq!(writer.lease_term(), 2);
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn construction_rechecks_for_rows_after_acquiring_the_fence() -> Result<()> {
+    let env = PostgresTestEnv::setup("reset_recheck").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "CREATE FUNCTION {schema}.populate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO {schema}.block_spent_output VALUES (42, '');
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER populate AFTER INSERT ON {schema}.canonical_writer_fence
+         FOR EACH ROW EXECUTE FUNCTION {schema}.populate()",
+    )
+    .await?;
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_spent_output WHERE height = 42")
+            .await?,
+        1
+    );
+    assert!(matches!(
+        rebuild
+            .err()
+            .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+        Some(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
     let env = PostgresTestEnv::setup("truncate_reset").await?;
     let activations = sample_regtest_upgrade_activations();

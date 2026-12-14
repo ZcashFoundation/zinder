@@ -10,6 +10,7 @@ use super::light_wallet_serving::LightWalletServingError;
 /// The background tasks of wallet serving.
 pub(crate) struct WalletServingTasks {
     pub(crate) serving_pair_publisher: JoinHandle<Result<(), WalletServingPairTeardownError>>,
+    pub(crate) wallet_projection_wake: JoinHandle<()>,
     pub(crate) node_readiness_probe: JoinHandle<()>,
     pub(crate) forwarded_read_warnings: JoinHandle<()>,
     pub(crate) ingest_control_readiness_probe: JoinHandle<()>,
@@ -22,6 +23,7 @@ impl WalletServingTasks {
     pub(crate) fn supervised(self) -> SupervisedTasks {
         SupervisedTasks::new()
             .with_fallible("serving-pair publisher", self.serving_pair_publisher)
+            .with("wallet-projection wake", self.wallet_projection_wake)
             .with("node-readiness probe", self.node_readiness_probe)
             .with(
                 "forwarded-read refusal warnings",
@@ -165,6 +167,7 @@ mod tests {
         for ended_task in [
             "serving-pair publisher",
             "node-readiness probe",
+            "wallet-projection wake",
             "forwarded-read refusal warnings",
             "ingest-control readiness probe",
             "tip-change publisher",
@@ -180,6 +183,11 @@ mod tests {
                     WalletServingTasks {
                         serving_pair_publisher: publisher_for(
                             "serving-pair publisher",
+                            ended_task,
+                            runtime,
+                        ),
+                        wallet_projection_wake: task_for(
+                            "wallet-projection wake",
                             ended_task,
                             runtime,
                         ),
@@ -273,6 +281,7 @@ mod tests {
         };
         let wallet_tasks = WalletServingTasks {
             serving_pair_publisher: tokio::spawn(async { Ok(()) }),
+            wallet_projection_wake: tokio::spawn(async {}),
             node_readiness_probe: tokio::spawn(async {}),
             forwarded_read_warnings: tokio::spawn(async {}),
             ingest_control_readiness_probe: tokio::spawn(async {}),

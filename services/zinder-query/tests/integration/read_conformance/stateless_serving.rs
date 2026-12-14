@@ -456,6 +456,32 @@ impl SharedKeyMempoolHandle {
 
 #[tonic::async_trait]
 impl IngestControl for SharedKeyMempoolIngest {
+    type WalletProjectionFencesStream = std::pin::Pin<
+        Box<
+            dyn tokio_stream::Stream<
+                    Item = Result<zinder_proto::v1::ingest::WalletProjectionFence, Status>,
+                > + Send,
+        >,
+    >;
+
+    async fn report_wallet_projection_fence(
+        &self,
+        _request: Request<zinder_proto::v1::ingest::ReportWalletProjectionFenceRequest>,
+    ) -> Result<Response<zinder_proto::v1::ingest::ReportWalletProjectionFenceResponse>, Status>
+    {
+        Err(Status::unimplemented(
+            "wallet projection fences are not served",
+        ))
+    }
+
+    async fn wallet_projection_fences(
+        &self,
+        _request: Request<zinder_proto::v1::ingest::WalletProjectionFencesRequest>,
+    ) -> Result<Response<Self::WalletProjectionFencesStream>, Status> {
+        Err(Status::unimplemented(
+            "wallet projection fences are not served",
+        ))
+    }
     type VisibleChainEventsStream =
         Pin<Box<dyn Stream<Item = Result<chain::ChainEventEnvelope, Status>> + Send>>;
     type MempoolEventsStream =
