@@ -199,6 +199,12 @@ See [Restoring the Mainnet benchmark fixture](../docs/runbooks/mainnet-benchmark
 - [coverage-v0.22.0.json](wallet-clients/coverage-v0.22.0.json): historical baseline coverage matrix for wallet client certification
 - [subtree-testnet.json](wallet-clients/subtree-testnet.json): Testnet subtree root reference data
 
+Run the [private lookup Regtest](wallet-clients/private-lookup/regtest.py)
+to check transparent recovery, transaction display, publisher recovery, and
+reorg handling on a disposable chain. Add `--build-publisher` to build only
+the [standalone publisher](../docs/runbooks/testing.md#run-the-private-lookup-publisher-independently)
+and print its path.
+
 ### Matrix orchestration, coverage & protocol harnesses (`scripts/wallet-clients/`)
 
 - **Matrix & shared fixtures:**

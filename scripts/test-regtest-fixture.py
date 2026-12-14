@@ -72,29 +72,43 @@ source "$1" http://127.0.0.1:1 12
 
     def test_successful_miner_below_requested_tip_does_not_start_indexer(self):
         model = {'services': {
-            'state-init': {},
-            'zinder-index': {'environment': {}, 'healthcheck': {'test': ['CMD']}},
-            'zinder-serve': {'environment': {}, 'healthcheck': {}},
+            'state-init': {'user': '0:0'},
+            'zinder-index': {'environment': {}, 'healthcheck': {'test': ['CMD']}, 'volumes': []},
+            'zinder-serve': {'environment': {}, 'healthcheck': {}, 'volumes': []},
         }}
-        with tempfile.TemporaryDirectory() as scratch:
-            directory = Path(scratch) / 'fixture'
-            images = Path(scratch) / 'images.json'
-            images.write_text('{"zinder":"test-image"}')
-            args = SimpleNamespace(node_config=ROOT / 'deploy/zebra/regtest.toml', port_base=34100,
-                                   project=directory.name, images=images, subnet_pool='10.253.0.0/16',
-                                   bin_dir=None, raw_blob_policy='none', revision='0' * 40, tip=12, timeout=1)
-            compose = Mock(side_effect=['', 'node-id'])
-            cleanup = Mock()
-            with (patch.object(socket, 'socket'), patch.object(shutil, 'which', return_value='test-command'),
-                  patch.dict(operator, compose=compose, tear_down_fixture=cleanup, image_id=Mock(return_value='image'),
-                             direct_bridge_access=Mock(return_value=True), fixture_subnets=Mock(return_value=[]),
-                             run=Mock(side_effect=['', '', '', json.dumps(model), 'regtest tip: 0']),
-                             start_relay=Mock(), wait=Mock(), rpc=Mock(return_value=0))):
-                with self.assertRaisesRegex(RuntimeError, 'node reached height 0. Expected height 12'):
-                    operator['provision'](args, directory)
-            self.assertEqual(compose.call_args_list, [call(directory, 'up', '-d', 'node'),
-                                                     call(directory, 'ps', '-q', 'node')])
-            cleanup.assert_called_once()
+        for mounted in (False, True):
+            with self.subTest(mounted=mounted), tempfile.TemporaryDirectory() as scratch:
+                directory = Path(scratch) / 'fixture'
+                images = Path(scratch) / 'images.json'
+                images.write_text('{"zinder":"test-image"}')
+                bin_dir = Path(scratch) / 'bin' if mounted else None
+                if mounted:
+                    bin_dir.mkdir()
+                    (bin_dir / 'zinder').write_bytes(b'candidate')
+                    (bin_dir / 'zinder').chmod(0o700)
+                args = SimpleNamespace(node_config=ROOT / 'deploy/zebra/regtest.toml', port_base=34100,
+                                       project=directory.name, images=images, subnet_pool='10.253.0.0/16',
+                                       bin_dir=bin_dir, raw_blob_policy='none', revision='0' * 40, tip=12, timeout=1)
+                compose = Mock(side_effect=['', 'node-id'])
+                cleanup = Mock()
+                with (patch.object(socket, 'socket'), patch.object(shutil, 'which', return_value='test-command'),
+                      patch.dict(operator, compose=compose, tear_down_fixture=cleanup,
+                                 image_id=Mock(return_value='image'), direct_bridge_access=Mock(return_value=True),
+                                 fixture_subnets=Mock(return_value=[]),
+                                 run=Mock(side_effect=['', '', '', json.dumps(model), 'regtest tip: 0']),
+                                 start_relay=Mock(), wait=Mock(), rpc=Mock(return_value=0))):
+                    with self.assertRaisesRegex(RuntimeError, 'node reached height 0. Expected height 12'):
+                        operator['provision'](args, directory)
+                self.assertEqual(compose.call_args_list, [call(directory, 'up', '-d', 'node'),
+                                                         call(directory, 'ps', '-q', 'node')])
+                cleanup.assert_called_once()
+                runtime_user = '10001:10001' if mounted else None
+                services = json.loads((directory / 'compose.json').read_text())['services']
+                self.assertEqual({name: service.get('user') for name, service in services.items()}, {
+                    'state-init': '0:0', 'zinder-index': runtime_user, 'zinder-serve': runtime_user, 'node': None})
+                if mounted and os.name != 'nt':
+                    self.assertEqual((bin_dir / 'zinder').stat().st_mode & 0o777, 0o700)
+                    self.assertEqual((directory / 'binaries/zinder').stat().st_mode & 0o777, 0o755)
 
     def test_cleanup_stops_relay_when_docker_is_unavailable(self):
         with tempfile.TemporaryDirectory() as scratch:

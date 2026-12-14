@@ -1,0 +1,131 @@
+//! Only the publisher sees transparent compact fields. The wallet verifies
+//! the publication against its own chain of shielded compact blocks.
+use anyhow::{Context, Result, ensure};
+use zakura_pir_publisher::transparent::filter::BlockHash;
+use zinder_private_wallet_regtest::{MAX_TIP, START, dataset::Dataset};
+use zinder_proto::compat::lightwalletd::{BlockId, BlockRange, ChainSpec, CompactBlock, PoolType};
+
+const RANGE: usize = 5_000;
+
+fn bytes(s: &[u8]) -> Result<[u8; 32]> {
+    s.try_into().context("expected 32-byte identifier")
+}
+
+pub struct Chain {
+    pub dataset: Dataset,
+    hashes: Vec<BlockHash>,
+}
+
+impl Chain {
+    pub async fn read(attempts: &crate::observer::Attempts) -> Result<Self> {
+        let mut rpc = attempts.client(false).await?;
+        let tip = rpc.get_latest_block(ChainSpec {}).await?.into_inner();
+        ensure!(
+            (START..=MAX_TIP).contains(&tip.height),
+            "unexpected regtest tip"
+        );
+        let pools = [PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood];
+        let mut blocks = Vec::new();
+        for start in (1..=tip.height).step_by(RANGE) {
+            let request = BlockRange {
+                start: Some(BlockId {
+                    height: start,
+                    hash: vec![],
+                }),
+                end: Some(BlockId {
+                    height: (start + RANGE as u64 - 1).min(tip.height),
+                    hash: vec![],
+                }),
+                pool_types: pools.iter().copied().map(i32::from).collect(),
+            };
+            let mut stream = rpc.get_block_range(request).await?.into_inner();
+            while let Some(block) = stream.message().await? {
+                ensure!(blocks.len() < tip.height as usize);
+                blocks.push(block);
+            }
+        }
+        Self::validate(Dataset::Regtest, tip, blocks)
+    }
+
+    fn validate(dataset: Dataset, tip: BlockId, blocks: Vec<CompactBlock>) -> Result<Self> {
+        let (base, parent) = dataset.parent();
+        ensure!(
+            tip.height >= dataset.first()
+                && blocks.len() as u64 + base == tip.height
+                && blocks.last().is_some_and(|b| b.hash == tip.hash),
+            "inconsistent tip"
+        );
+        let mut hashes = vec![BlockHash::from_display_hex(parent)?];
+        for block in &blocks {
+            ensure!(
+                block
+                    .vtx
+                    .iter()
+                    .all(|tx| tx.vin.is_empty() && tx.vout.is_empty()),
+                "wallet received transparent fields outside PIR"
+            );
+            ensure!(
+                block.height == base + hashes.len() as u64
+                    && Some(&BlockHash::from_internal_bytes(bytes(&block.prev_hash)?))
+                        == hashes.last(),
+                "compact blocks do not link to the expected chain"
+            );
+            hashes.push(BlockHash::from_internal_bytes(bytes(&block.hash)?));
+        }
+        Ok(Self { dataset, hashes })
+    }
+
+    pub fn tip(&self) -> u64 {
+        self.dataset.parent().0 + self.hashes.len() as u64 - 1
+    }
+
+    pub fn hash(&self, height: u64) -> String {
+        self.hashes[(height - self.dataset.parent().0) as usize].to_display_hex()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zinder_proto::compat::lightwalletd::CompactTx;
+
+    #[test]
+    fn regtest_wallet_checks_its_parent_and_rejects_transparent_data() -> Result<()> {
+        let dataset = Dataset::Regtest;
+        let (base, parent) = dataset.parent();
+        let mut blocks = Vec::new();
+        let mut previous = BlockHash::from_display_hex(parent)?
+            .internal_bytes()
+            .to_vec();
+        for height in base + 1..=dataset.first() {
+            let hash = vec![height as u8; 32];
+            blocks.push(CompactBlock {
+                height,
+                hash: hash.clone(),
+                prev_hash: previous,
+                ..Default::default()
+            });
+            previous = hash;
+        }
+        let tip = BlockId {
+            height: dataset.first(),
+            hash: previous,
+        };
+        let chain = Chain::validate(dataset, tip.clone(), blocks.clone())?;
+        assert_eq!(chain.hash(base), parent);
+        assert_eq!(chain.tip(), tip.height);
+        blocks[0].prev_hash.reverse();
+        assert!(Chain::validate(dataset, tip.clone(), blocks.clone()).is_err());
+        blocks[0].prev_hash.reverse();
+        blocks
+            .last_mut()
+            .context("missing compact block")?
+            .vtx
+            .push(CompactTx {
+                vout: vec![Default::default()],
+                ..Default::default()
+            });
+        assert!(Chain::validate(dataset, tip, blocks).is_err());
+        Ok(())
+    }
+}

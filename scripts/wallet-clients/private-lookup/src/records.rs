@@ -187,6 +187,21 @@ impl Records {
         Ok(())
     }
 
+    pub fn withhold_tip_spend_display(&mut self) -> Result<()> {
+        let (end, earlier) = self.ends.split_last_mut().context("missing display tip")?;
+        let begin = earlier.last().copied().unwrap_or_default();
+        ensure!(
+            matches!(&self.display[begin..], [coinbase, spend] if coinbase.coinbase && spend.input_count > 0),
+            "expected one coinbase and one transparent spend at the tip"
+        );
+        self.display.pop();
+        *end = self.display.len();
+        // The recent window must count only the records the wallet can query.
+        *self.counts.last_mut().context("missing tip counts")? =
+            height_counts(&SEAL, &self.display[begin..]);
+        Ok(())
+    }
+
     pub fn append(&mut self, block: CompactBlock, bodies: &mut Bodies) -> Result<CompactBlock> {
         let height = block.height().value();
         // Blocks before coverage publish nothing, but later spends need their outputs.

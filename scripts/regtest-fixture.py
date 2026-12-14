@@ -400,6 +400,7 @@ def provision(args, directory):
         original = binary
         binary = directory / 'binaries' / binary.name
         shutil.copy2(original, binary)
+        binary.chmod(0o755)
         binaries['zinder'] = {'source': str(original), 'sha256': digest(binary)}
         binary_mount = {'type': 'bind', 'source': str(binary),
                         'target': '/usr/local/bin/zinder', 'read_only': True}
@@ -424,6 +425,8 @@ def provision(args, directory):
         if binary_mount:
             service['volumes'].append(dict(binary_mount))
             service['entrypoint'] = ['/usr/local/bin/zinder']
+            # A generic runtime image can default to root. Keep the release UID.
+            service['user'] = '10001:10001'
         service['healthcheck'].update(interval='1s', start_period='1s', retries=180)
     model['services']['zinder-index'].pop('ports', None)
     model['services']['node'] = dict(image=node_image, pull_policy='never', restart='no',

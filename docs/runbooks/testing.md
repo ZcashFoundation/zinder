@@ -1821,10 +1821,10 @@ funding and lifecycle transactions.
 Pass `--raw-blob-policy all` for Zallet full-block serving. Every canonical
 reader receives the same retention admission expectation. Use a new fixture
 when changing retention. To test a built or extracted unified `bin/zinder`
-executable with an existing runtime image, add `--bin-dir /absolute/candidate/bin`;
-the command mounts `/usr/local/bin/zinder` into both `zinder-index` and
-`zinder-serve` and records its SHA256 value. Both running `/healthz` revisions
-must equal `--revision`, including this mode.
+executable with an existing runtime image, add `--bin-dir /absolute/candidate/bin`.
+The fixture mounts a copy at `/usr/local/bin/zinder` and records its SHA-256
+digest. Both `zinder-index` and `zinder-serve` run that copy as the release
+user (`10001:10001`). Both `/healthz` revisions must match `--revision`.
 This check establishes executable identity, not release signature provenance.
 Verify downloaded archives or images through the release workflow separately.
 
@@ -1863,7 +1863,49 @@ Run the platform-selection and relay shutdown unit tests without Docker:
 python3 -m unittest scripts/test-regtest-fixture.py
 ```
 
-## Run the private lookup publisher independently
+## Test private transparent recovery and transaction display
+
+Run this Linux check from the repository root with Git, Rust build
+prerequisites, Python 3.11.4 or later, Docker Compose, Bash, curl, jq,
+iproute2, and a local Docker daemon. The first run may download Rust
+dependencies and the pinned container images.
+
+```bash
+python3 scripts/wallet-clients/private-lookup/regtest.py
+```
+
+The runner prepares the wallet client and builds Zinder from the same
+checkout as the publisher. It runs Zinder in a pinned Debian image and
+records the Git revision and binary digest. To check a candidate Zinder
+image, pass `--image` with its full `--revision`. The candidate must serve
+`ChainIndex` at native contract revision 20 or later.
+
+The runner starts an isolated Regtest node, Zinder, the publisher, and a
+wallet process. It removes the fixture and wallet data at exit. Use
+`--port-base` if the default ports are busy.
+
+The wallet requests shielded compact blocks through lightwalletd and
+recovers transparent history and selected transaction details through the
+local private information retrieval (PIR) publisher. The check rejects
+ordinary address or transaction RPCs during private recovery. The report in
+`.tmp/` records expected ledger state, wallet attempts, publisher generations,
+and listener counts. Pass `--output` to choose a new report path.
+
+The check exercises the 10,000-record display floor, a spend that arrives
+while publication is one block behind, wallet catch-up, a fresh restore,
+publisher restart, source outage, and a replacement branch. It checks that
+incomplete or unavailable history does not expose a current balance and that
+recovered balances and selected display details match the Regtest node.
+It also withholds the mined spend's display record while keeping the
+remaining 10,000 records available. The same wallet must keep its balance
+and history, then show the spend's details when the record returns.
+
+This check uses synthetic funds on a disposable Regtest chain. The result
+covers the wallet engine, local publisher, and recorded Zinder build.
+Testnet support, production operation, and released wallets need separate
+checks.
+
+### Run the private lookup publisher independently
 
 Use this loopback service to test private information retrieval (PIR) for
 transparent history and transaction display. It follows the disposable
