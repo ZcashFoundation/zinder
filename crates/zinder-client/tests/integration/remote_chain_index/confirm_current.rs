@@ -569,6 +569,50 @@ async fn a_candidate_the_server_has_not_reached_is_withheld() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_stale_writer_withholds_a_candidate_the_server_has_not_reached() -> Result<()> {
+    let chain = main_chain();
+    let tip = block_of(&chain, TIP)?;
+    let candidate = BlockId::new(BlockHeight::new(TIP + 2), BlockHash::from_bytes([7; 32]));
+    // A reader behind a stale writer has nothing to catch up to.
+    for freshness in [
+        attested(
+            ChainFreshnessState::Disconnected,
+            Duration::from_secs(1),
+            None,
+        ),
+        attested(
+            ChainFreshnessState::AwaitingReplacement,
+            Duration::from_secs(1),
+            None,
+        ),
+        attested(
+            ChainFreshnessState::Current,
+            Duration::from_secs(25),
+            Some(tip),
+        ),
+        ChainFreshness::unknown(),
+    ] {
+        let index = AttestedReader::spawn(&chain, freshness).await?;
+        assert_eq!(
+            index.confirm_current(candidate).await?,
+            TipConfirmation::Withheld(WithholdReason::StaleWriter { freshness }),
+            "freshness {freshness:?}"
+        );
+    }
+
+    // A server that relays no attestation confirms nothing, even above its
+    // tip.
+    let (index, _) = AttestedReader::spawn_scripted(&chain, None, true).await?;
+    assert_eq!(
+        index.confirm_current(candidate).await?,
+        TipConfirmation::Withheld(WithholdReason::StaleWriter {
+            freshness: ChainFreshness::unknown()
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_writer_confirmation_below_the_candidate_leaves_it_unconfirmed() -> Result<()> {
     let chain = main_chain();
     let confirmed = block_of(&chain, TIP - 3)?;

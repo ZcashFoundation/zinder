@@ -72,7 +72,8 @@ pub enum WithholdReason {
         replacement: BlockId,
     },
     /// The server's chain ends below the candidate, as on a replica that has
-    /// not caught up with it.
+    /// not caught up with it, while its writer's attestation still confirms
+    /// a block and is under 20 seconds old.
     AboveServedTip {
         /// The server's visible tip.
         served_tip: BlockId,

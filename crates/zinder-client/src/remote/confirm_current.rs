@@ -10,11 +10,10 @@ use zinder_proto::{v1::chain, wire::chain_epoch_pin_message, wire::decode_chain_
 
 use super::{
     RemoteChainIndex, block_id_from_message, block_selector_to_message,
-    chain_epoch_from_chain_view_with_pin, ensure_block_id_matches_selector_and_visible_tip,
+    chain_epoch_from_chain_view_with_network, chain_epoch_from_chain_view_with_pin,
+    ensure_block_id_matches_selector_and_visible_tip,
 };
-use crate::{
-    Capability, ChainIndex as _, CurrentTip, IndexerError, TipConfirmation, WithholdReason,
-};
+use crate::{Capability, CurrentTip, IndexerError, TipConfirmation, WithholdReason};
 
 const REQUIRED: &[Capability] = &[Capability::BlockIdBySelector, Capability::VisibleTipPin];
 
@@ -68,13 +67,8 @@ impl RemoteChainIndex {
         let served = match self.served_block_at(candidate_tip.height, None).await {
             Ok(served) => served,
             Err(IndexerError::NotFound { resource }) => {
-                let chain_epoch = self.current_epoch().await?;
-                let served_tip =
-                    BlockId::new(chain_epoch.visible_tip_height, chain_epoch.visible_tip_hash);
-                if candidate_tip.height > served_tip.height {
-                    return Ok(TipConfirmation::Withheld(WithholdReason::AboveServedTip {
-                        served_tip,
-                    }));
+                if let Some(reason) = self.withhold_unserved(candidate_tip).await? {
+                    return Ok(TipConfirmation::Withheld(reason));
                 }
                 // The server reached the candidate's height between the two
                 // reads, so read the block once more.
@@ -89,6 +83,29 @@ impl RemoteChainIndex {
             Err(error) => return Err(error),
         };
         self.confirm_served(candidate_tip, served).await
+    }
+
+    /// Why a candidate the server served no block for is withheld, or `None`
+    /// when the server's visible tip has since reached its height.
+    async fn withhold_unserved(
+        &self,
+        candidate_tip: BlockId,
+    ) -> Result<Option<WithholdReason>, IndexerError> {
+        let sent_at = Instant::now();
+        let chain_view = self.visible_tip_chain_view().await?;
+        let freshness = chain_view_freshness(chain_view.as_ref())?;
+        let chain_epoch = chain_epoch_from_chain_view_with_network(self.network, chain_view)?;
+        if candidate_tip.height <= chain_epoch.visible_tip_height {
+            return Ok(None);
+        }
+        // A reader behind a stale writer has nothing to catch up to, so the
+        // writer, not the reader's lag, withholds the candidate.
+        if attestation_deadline(freshness, sent_at).is_none() {
+            return Ok(Some(WithholdReason::StaleWriter { freshness }));
+        }
+        Ok(Some(WithholdReason::AboveServedTip {
+            served_tip: BlockId::new(chain_epoch.visible_tip_height, chain_epoch.visible_tip_hash),
+        }))
     }
 
     async fn confirm_served(
