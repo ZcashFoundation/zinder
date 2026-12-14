@@ -219,13 +219,15 @@ impl PostgresReaderHarness {
         block_on(self.schema.execute(statement))
     }
 
-    /// The environment of a light-wallet query that reads this store.
+    /// The environment of a light-wallet query that reads this store as the
+    /// reader role.
     fn query_environment(&self) -> eyre::Result<Vec<(String, String)>> {
         let segments = self
             .segments
             .path()
             .to_str()
             .ok_or_else(|| eyre!("the segment directory path is not UTF-8"))?;
+        let read_url = self.schema.reader_database_url()?;
         Ok([
             (
                 "ZINDER_NETWORK__NAME",
@@ -233,10 +235,7 @@ impl PostgresReaderHarness {
             ),
             ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
             ("ZINDER_STORAGE__ENGINE", "postgres"),
-            (
-                "ZINDER_STORAGE__POSTGRES__READ_URL",
-                &self.schema.database_url,
-            ),
+            ("ZINDER_STORAGE__POSTGRES__READ_URL", &read_url),
             ("ZINDER_STORAGE__POSTGRES__SCHEMA", &self.schema.name),
             ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
             ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs"),
@@ -291,8 +290,16 @@ impl TestSchema {
     /// Pool settings of a reader that holds only `USAGE` on the schema and
     /// `SELECT` on the tables it has now.
     fn reader_pool_config(&self) -> eyre::Result<PostgresPoolConfig> {
+        let mut pool = PostgresPoolConfig::new(self.reader_database_url()?.into(), &self.name);
+        pool.ssl_mode = PostgresSslMode::Prefer;
+        Ok(pool)
+    }
+
+    /// The URL of a reader that holds only `USAGE` on the schema and
+    /// `SELECT` on the tables it has now.
+    fn reader_database_url(&self) -> eyre::Result<String> {
         let role = self.reader_role();
-        block_on(self.execute(&format!(
+        block_on(self.execute_batch(&format!(
             "DO $$ BEGIN CREATE ROLE {role}; \
              EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
              GRANT {role} TO CURRENT_USER; \
@@ -305,12 +312,10 @@ impl TestSchema {
         } else {
             '?'
         };
-        let mut pool = PostgresPoolConfig::new(
-            format!("{}{separator}options=-crole%3D{role}", self.database_url).into(),
-            &self.name,
-        );
-        pool.ssl_mode = PostgresSslMode::Prefer;
-        Ok(pool)
+        Ok(format!(
+            "{}{separator}options=-crole%3D{role}",
+            self.database_url
+        ))
     }
 
     fn reader_role(&self) -> String {
@@ -331,7 +336,7 @@ impl TestSchema {
         Ok(role_dropped?)
     }
 
-    async fn execute(&self, statements: &str) -> eyre::Result<()> {
+    async fn execute_batch(&self, statements: &str) -> eyre::Result<()> {
         let (client, connection) =
             tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(connection);
