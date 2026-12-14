@@ -2509,8 +2509,8 @@ impl TransactionLocationLookup {
                 )
                 .await
                 .map_err(|err| PostgresStoreError::sql(self.read.operation(), &err))?;
-            for row in &rows {
-                found.push(parse(row)?);
+            for row in rows {
+                found.push(parse(&row)?);
             }
         }
         Ok(found)
