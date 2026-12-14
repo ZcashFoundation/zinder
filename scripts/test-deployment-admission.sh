@@ -142,6 +142,11 @@ for step in 'Check configured nextest selectors' 'Test read conformance selectio
   done
 done
 
+sed '/^      - name: Test (PostgreSQL 18 driver)$/,/^        run: /s/^        run: .*/&\n      # Driver\n        if: false/' \
+  "$ci_pr_workflow" > "$temporary_directory/disabled-postgres-driver.yml"
+expect_rejected_because "disabled PostgreSQL driver after a comment" "must run unconditionally" \
+  --ci-pr-workflow "$temporary_directory/disabled-postgres-driver.yml"
+
 sed 's/shard: \[1, 2, 3, 4\]/shard: [1, 2, 3]/' \
   "$ci_pr_workflow" > "$temporary_directory/missing-reader-shard.yml"
 expect_rejected_because "missing reader shard" "must cover partitions" \

@@ -184,11 +184,37 @@ class LaneArguments(unittest.TestCase):
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         self.assertEqual(outcome.stdout.split("\0")[:-1], ["--profile=ci"])
 
+    def test_comments_after_run_cannot_hide_step_conditions(self):
+        step = self.postgres_step()
+        original = self.lane_args("ci-postgres")
+        self.assertEqual(original.returncode, 0, original.stderr)
+        for indent in ("", "      ", "        "):
+            comment = f"{step.rstrip()}\n{indent}# PostgreSQL driver\n"
+            with self.subTest(indent=indent):
+                control = self.lane_args("ci-postgres", self.edited(step, comment))
+                self.assertEqual(control.returncode, 0, control.stderr)
+                self.assertEqual(control.stdout, original.stdout)
+            for option in ("if: false", "continue-on-error: true"):
+                with self.subTest(indent=indent, option=option):
+                    workflow = self.edited(step, f"{comment}        {option}\n")
+                    outcome = self.lane_args("ci-postgres", workflow)
+                    self.assertEqual(outcome.returncode, 2, outcome.stdout)
+                    self.assertIn("must run unconditionally", outcome.stderr)
+
+    def test_quoted_keys_cannot_make_a_reader_step_or_job_optional(self):
+        for header, option in ((POSTGRES_STEP, "        'if': false"),
+                               ("  test-tiers:", '    "continue-on-error": true')):
+            with self.subTest(header=header):
+                workflow = self.edited(f"\n{header}\n", f"\n{header}\n{option}\n")
+                outcome = self.lane_args("ci-postgres", workflow)
+                self.assertEqual(outcome.returncode, 2, outcome.stdout)
+
     def test_the_matrix_must_run_every_partition(self):
         for old, new in (
             ("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]"),
             ("shard: [1, 2, 3, 4]", "shard: [1, 2, 2, 4]"),
             ("shard: [1, 2, 3, 4]", "shard: [1, 2, 3, 4]\n        exclude: [{shard: 4}]"),
+            ("shard: [1, 2, 3, 4]", "shard: [1, 2, 3, 4]\n      # Subset\n        exclude: [{shard: 4}]"),
             ("          SHARD: ${{ matrix.shard }}", "          SHARD: 1"),
             ("hash:${SHARD}/4", "hash:${SHARD}/5"),
             ("hash:${SHARD}/4", "hash:1/4"),

@@ -65,11 +65,31 @@ def indent(line):
     return len(line) - len(line.lstrip(" "))
 
 
+def has_content(line):
+    text = line.lstrip()
+    return bool(text) and not text.startswith("#")
+
+
 def block_end(lines, start, depth):
-    """Returns the index after the block opened at `start`, which ends at the
-    next nonblank line indented `depth` spaces or less."""
-    return next((index for index in range(start + 1, len(lines))
-                 if lines[index].strip() and indent(lines[index]) <= depth), len(lines))
+    """Comments at any indentation can separate fields in the same YAML block."""
+    end = start + 1
+    for index in range(end, len(lines)):
+        if not has_content(lines[index]):
+            continue
+        if indent(lines[index]) <= depth:
+            break
+        end = index + 1
+    return end
+
+
+def mapping_fields(lines, depth):
+    for line in lines:
+        if indent(line) != depth or not has_content(line):
+            continue
+        key = re.match(r"""(['"]?)([\w-]+)\1 *:""", line[depth:])
+        if not key:
+            raise SelectionError("cannot read a YAML key in a required reader job or step")
+        yield key[2], line
 
 
 def find_step(lines, name, job_name):
@@ -77,18 +97,18 @@ def find_step(lines, name, job_name):
     if len(starts) != 1:
         raise SelectionError(f"expected one step named {name!r}, found {len(starts)}")
     start = starts[0]
-    end = block_end(lines, start, 6)
-    if any(re.match(r"^        (if|continue-on-error|shell) *:", line) for line in lines[start:end]):
+    step = lines[start:block_end(lines, start, 6)]
+    if any(key in {"if", "continue-on-error", "shell"} for key, _ in mapping_fields(step, 8)):
         raise SelectionError(f"step {name!r} must run unconditionally and fail its job on errors")
     jobs = [index for index in range(start) if re.fullmatch(r"  [A-Za-z0-9_-]+:", lines[index])]
     if not jobs or lines[jobs[-1]] != f"  {job_name}:":
         raise SelectionError(f"step {name!r} must run in {job_name}")
     job = lines[jobs[-1]:block_end(lines, jobs[-1], 2)]
-    conditions = [line for line in job if re.match(r"^    (if|continue-on-error) *:", line)]
+    conditions = [line for key, line in mapping_fields(job, 4) if key in {"if", "continue-on-error"}]
     required = [] if job_name == "dependencies" else ["    if: needs.changes.outputs.rust_needed == 'true'"]
     if conditions != required:
         raise SelectionError(f"job {job_name} must keep its CI scope and fail on errors")
-    return lines[start:end], job
+    return step, job
 
 
 def run_command(step):
@@ -121,7 +141,7 @@ def check_partitions(value, step, job):
         raise SelectionError("expected one matrix for the nextest partitions")
     start = matrices[0]
     entries = [line.strip() for line in job[start + 1:block_end(job, start, 6)]
-               if line.strip() and not line.lstrip().startswith("#")]
+               if has_content(line)]
     shards = re.fullmatch(r"shard: \[([0-9]+(?:, *[0-9]+)*)\]", entries[0]) if len(entries) == 1 else None
     if not shards:
         raise SelectionError("expected a single shard list covering every nextest partition")
