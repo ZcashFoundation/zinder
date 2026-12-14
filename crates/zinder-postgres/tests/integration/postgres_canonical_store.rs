@@ -31,7 +31,7 @@ use zinder_segment_store::{
     FsSegmentBlobStore, SegmentBlobError, SegmentBlobKey, SegmentBlobStore, SegmentBlobStoreUsage,
 };
 use zinder_store::{
-    CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
+    ArtifactFamily, CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
     EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
@@ -3703,6 +3703,61 @@ async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()>
         .await?;
     assert!(whole.iter().map(|block| block.height().value()).eq(1..=6));
     Ok(())
+}
+
+/// A bounded compact page that reaches a height no settled segment holds
+/// fails as corrupt in either order rather than skip it, while a page that
+/// closes before the gap still answers.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_bounded_compact_page_refuses_a_missing_settled_segment() -> Result<()> {
+    let env = PostgresTestEnv::setup("bounded_compact_page_gap").await?;
+    let (network, _) = build_prefetch_baseline(&env).await?;
+    // Segments hold heights 1-2, 3-4, 5-6, and 7-8. The catalog loses 3-4.
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let deleted = client
+        .execute(
+            &format!(
+                "DELETE FROM {}.settled_segment_catalog WHERE start_height = 3",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?;
+    driver.abort();
+    assert_eq!(deleted, 1);
+    let (_reader, snap, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let range = heights(1, 6);
+    for (order, missing, kept_height) in [
+        (HeightOrder::Ascending, 3, 1),
+        (HeightOrder::Descending, 4, 6),
+    ] {
+        let refusal = snap
+            .compact_blocks_in_range_up_to(range, order, usize::MAX)
+            .await;
+        assert!(
+            matches!(
+                &refusal,
+                Err(PostgresStoreError::ArtifactCorrupt {
+                    family: ArtifactFamily::CompactBlock,
+                    reason,
+                }) if reason.starts_with(&format!("settled compact block {missing} "))
+            ),
+            "{order:?}: {refusal:?}"
+        );
+        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
+        assert_eq!(
+            page.iter()
+                .map(|block| block.height().value())
+                .collect::<Vec<_>>(),
+            [kept_height],
+            "{order:?}"
+        );
+    }
+    env.cleanup().await
 }
 
 /// A page whose live rows the writer seals and prunes after planning reads

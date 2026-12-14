@@ -3941,18 +3941,37 @@ async fn load_headers_map_for_heights(
 }
 
 /// Reads the settled `sections` of a page in `order` until the page closes.
+///
+/// The writer seals settled history into adjacent segments, so a height of
+/// `settled` that the page reaches outside every segment means the catalog
+/// lost one, and the page fails rather than skip it.
 async fn admit_settled_compact_sections(
     shared: &Arc<PostgresCanonicalShared>,
     page: &mut BoundedCompactPage,
     (descriptors, settled): (&[SettledSegmentDescriptor], BlockHeightRange),
     order: HeightOrder,
 ) -> Result<(), PostgresStoreError> {
+    let mut expected = Some(match order {
+        HeightOrder::Ascending => settled.start,
+        HeightOrder::Descending => settled.end,
+    });
     for (desc, section) in settled_sections(descriptors, settled.start, settled.end, order) {
         // A page whose kept blocks take its whole budget never opens another
         // segment, so an unreadable segment past the page cannot fail it.
         if page.is_closed() {
             break;
         }
+        let (first, after) = match order {
+            HeightOrder::Ascending => (section.start, section.end.next()),
+            HeightOrder::Descending => (
+                section.end,
+                section.start.value().checked_sub(1).map(BlockHeight::new),
+            ),
+        };
+        if Some(first) != expected {
+            return Err(missing_settled_compact_block(expected.unwrap_or(first)));
+        }
+        expected = after;
         let Some(mut kept) = read_settled_compact_blocks_bounded(
             SegmentReadTarget {
                 cache: &shared.index_cache,
@@ -3978,7 +3997,10 @@ async fn admit_settled_compact_sections(
             break;
         }
     }
-    Ok(())
+    match expected.filter(|height| settled.start <= *height && *height <= settled.end) {
+        Some(missing) if !page.is_closed() => Err(missing_settled_compact_block(missing)),
+        _ => Ok(()),
+    }
 }
 
 fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
@@ -3986,6 +4008,16 @@ fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
         ArtifactFamily::CompactBlock,
         format!(
             "live tail compact block {} is absent below the pinned tip",
+            height.value()
+        ),
+    )
+}
+
+fn missing_settled_compact_block(height: BlockHeight) -> PostgresStoreError {
+    PostgresStoreError::corrupt(
+        ArtifactFamily::CompactBlock,
+        format!(
+            "settled compact block {} is in no settled segment below the sealed tip",
             height.value()
         ),
     )
