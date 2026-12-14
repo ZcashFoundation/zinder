@@ -11,7 +11,8 @@ import math
 from blocks import GATEWAY_MAX_SPAN, OK, decode, encode
 from probe import CheckFailed, known_failure, require
 from transactions import ALREADY_IN_CHAIN
-from transport import RANGE_IDLE_NS, RANGE_TOTAL_NS, READS, SEALED_TARGET, range_idle_ns, samples
+from transport import (RANGE_IDLE_NS, RANGE_TOTAL_NS, READS, SEALED_TARGET, SEND_TOTAL_NS, range_idle_ns,
+                       samples)
 
 WAVE_CLIENTS = (32, 128)
 PERCENTILES = (50, 90, 99)
@@ -50,7 +51,7 @@ GATEWAY_COUNTERS = (
     ('hedges', 'ohttp_lwd_hedges_total', ('event',), (HEDGE_EVENTS,), {}),
     ('read_retries', 'ohttp_lwd_read_retries_total', ('reason',), ({'error', 'timeout'},), {}),
     ('lwd_timeouts', 'ohttp_lwd_timeouts_total', ('class', 'phase'),
-     ({'unary', 'stream'}, {'head', 'body', 'gap'}), {}),
+     ({'unary', 'stream', 'send'}, {'head', 'body', 'gap'}), {}),
     ('send_results', 'ohttp_send_tx_results_total', ('result',), (SEND_RESULTS,), {}),
     ('replay_write_waits', 'ohttp_replay_write_wait_total', ('result',), ({'ok', 'failed'},), {}),
 )
@@ -241,9 +242,8 @@ def range_wave(route, clients, first_height, blocks):
 def send_wave(route, clients, raw):
     """Sends `clients` separately sealed copies of `raw`, a transaction the chain already holds.
 
-    A call succeeds when it ends with OK and one `SendResponse` whose code is
-    the duplicate refusal and a sealed response under `SEALED_TARGET`. Any
-    other OK answer is a violation.
+    Keep each OK answer in the tally. Only a single duplicate refusal below
+    the client time and size targets counts as a success.
     """
     _require_clients(clients)
     require(raw, 'the send wave needs a mined transaction')
@@ -259,9 +259,11 @@ def send_wave(route, clients, raw):
             code = None
         answer = {ALREADY_IN_CHAIN: 'duplicate', 0: 'accepted'}.get(code, 'other')
         answers[answer] += 1
-        if answer != 'duplicate':
-            violations.add('send_not_duplicate')
-        return answer == 'duplicate'
+        failed = {name for name, reached in (('send_not_duplicate', answer != 'duplicate'),
+                                             ('send_total_limit', row['total_ns'] >= SEND_TOTAL_NS))
+                  if reached}
+        violations.update(failed)
+        return not failed
 
     report = _wave(route, [('SendTransaction', '-', body)] * clients, judge, summary=False)
     return dict(kind='send', transaction_bytes=len(raw), answers=dict(sorted(answers.items())),

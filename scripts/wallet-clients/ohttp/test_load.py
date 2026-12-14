@@ -130,7 +130,7 @@ class RangeWave(unittest.TestCase):
             run(Route(bare), load.range_wave, 32, 1, 10)
 
 
-IDLE, TOTAL, SEALED = load.RANGE_IDLE_NS, load.RANGE_TOTAL_NS, load.SEALED_TARGET
+IDLE, TOTAL, SEALED, SEND = load.RANGE_IDLE_NS, load.RANGE_TOTAL_NS, load.SEALED_TARGET, load.SEND_TOTAL_NS
 
 
 def range_report(last, *, clients=32):
@@ -328,6 +328,58 @@ class SendWave(unittest.TestCase):
         report = run(Route(rows, replies), load.send_wave, 32, RAW)
         self.assertEqual((report['successes'], report['violations']), (31, []))
         self.assertEqual(report['bytes']['max_sealed'], SEALED)
+
+    def test_send_total_limit_boundary(self):
+        for total, violations in ((SEND - 1, []), (SEND, ['send_total_limit']), (SEND + 1, ['send_total_limit'])):
+            with self.subTest(total=total):
+                rows = [done(i, messages=1) for i in range(31)] + [done(31, messages=1, total=total)]
+                report = run(Route(rows, [send_reply(-27) for _ in rows]), load.send_wave, 32, RAW)
+                passed = not violations
+                self.assertEqual(report['violations'], violations)
+                self.assertEqual(report['answers'], {'duplicate': 32})
+                self.assertEqual(report['statuses'], {'ok': 32})
+                self.assertEqual(report['successes'], 31 + passed)
+                self.assertEqual(report['latency_ms']['all']['max'], _ms(total))
+                self.assertEqual(report['latency_ms']['successful']['count'], 31 + passed)
+                self.assertEqual(report['bytes']['sealed'], 32 * 1_000)
+                self.assertEqual(report['bytes']['successful_sealed'], (31 + passed) * 1_000)
+
+    def test_late_send_reports_every_limit_it_reaches(self):
+        for sealed, code, violations in (
+                (1_000, 0, ['send_not_duplicate', 'send_total_limit']),
+                (SEALED, -27, ['sealed_target', 'send_total_limit']),
+                (SEALED, 0, ['sealed_target', 'send_not_duplicate', 'send_total_limit'])):
+            with self.subTest(sealed=sealed, code=code):
+                rows = [done(i, messages=1) for i in range(31)]
+                rows.append(done(31, messages=1, total=SEND, sealed=sealed))
+                replies = [send_reply(-27) for _ in range(31)] + [send_reply(code)]
+                report = run(Route(rows, replies), load.send_wave, 32, RAW)
+                self.assertEqual(report['violations'], violations)
+                self.assertEqual(report['successes'], 31)
+                self.assertEqual(sum(report['answers'].values()), 32)
+
+    def test_refused_or_failed_send_past_the_total_limit_is_not_a_violation(self):
+        rows = [done(i, messages=1) for i in range(30)]
+        rows += [done(30, status=4, messages=0, total=SEND + 1), failed(31, 'timeout', total=SEND + 1)]
+        replies = [send_reply(-27) for _ in range(30)] + [[], []]
+        report = run(Route(rows, replies), load.send_wave, 32, RAW)
+        self.assertEqual((report['successes'], report['violations']), (30, []))
+        self.assertEqual(report['answers'], {'duplicate': 30})
+        self.assertEqual((report['statuses'], report['errors']), ({'deadline_exceeded': 1, 'ok': 30},
+                                                                  {'timeout': 1}))
+        self.assertEqual(report['latency_ms']['all']['max'], _ms(SEND + 1))
+
+    def test_gateway_send_timeouts_keep_their_class(self):
+        bumps = ((GATEWAY, sample('ohttp_lwd_timeouts_total', 2, network='regtest',
+                                  phase='head', **{'class': 'send'})),
+                 (GATEWAY, sample('ohttp_lwd_timeouts_total', 1, network='regtest',
+                                  phase='body', **{'class': 'unary'})),
+                 (GATEWAY, sample('ohttp_lwd_timeouts_total', 3, network='regtest',
+                                  phase='head', **{'class': 'novel'})))
+        rows = [done(i, messages=1) for i in range(32)]
+        report = run(Route(rows, [send_reply(-27) for _ in rows], bumps), load.send_wave, 32, RAW)
+        self.assertEqual(report['gateway']['lwd_timeouts'], {'other/head': 3, 'send/head': 2, 'unary/body': 1})
+        self.assertEqual(report['violations'], [])
 
     def test_controls(self):
         with self.assertRaises(CheckFailed):

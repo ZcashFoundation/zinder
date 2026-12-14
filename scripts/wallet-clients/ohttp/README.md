@@ -193,7 +193,8 @@ with gateway connection pooling off and then on for each workload.
 
 - Each `SendTransaction` carries a freshly sealed copy of the same small
   transaction mined earlier. Each copy must wait for the replay replica,
-  reach one reader, and return the duplicate code `-27`.
+  reach one reader, and return the duplicate code `-27` in under 80 seconds.
+  Late replies count toward the status and latency totals and fail the wave.
 - Each `GetBlockRange` requests 1,000 blocks, starting one block later
   than the previous request. The gateway can combine overlapping reads.
   The probe counts messages and enforces the timing and size limits. The

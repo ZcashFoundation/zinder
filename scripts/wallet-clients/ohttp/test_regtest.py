@@ -35,7 +35,7 @@ class Command(unittest.TestCase):
         self.assertNotIn('sensitive', self.output.read_text() + errors.getvalue())
 
     def test_mining_failure_identifies_the_step_and_redacts_the_command(self):
-        def fail_mining(result):
+        def fail_mining(result, *, include_load):
             result['stage'] = 'readers'
             raise regtest.fleet.MiningFailed(7, 'sensitive endpoint', output='sensitive payload')
 
