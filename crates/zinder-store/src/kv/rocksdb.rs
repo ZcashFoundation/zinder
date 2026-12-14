@@ -1313,6 +1313,60 @@ fn usize_to_u64(bytes: usize) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
+/// Opens the table reader of every live file of `db` once, on up to
+/// `threads` threads, stopping early when `stop` returns `true`, and returns
+/// how many files it sought.
+///
+/// Each file is sought at its own first key with an iterator over its column
+/// family. An iterator seek positions every level, so it opens the reader of
+/// the file that holds that key even when a newer file or the memtable holds
+/// the same key, which a point read would answer without touching the older
+/// file. With `cache_index_and_filter_blocks`, opening a table reader loads
+/// its index and filter blocks into the block cache. The reads change nothing
+/// a later read returns, and a file that cannot be sought is skipped.
+pub fn open_live_table_readers(
+    db: &DB,
+    threads: std::num::NonZeroUsize,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> usize {
+    let Ok(files) = db.live_files() else {
+        return 0;
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let sought = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.get().min(files.len()) {
+            scope.spawn(|| {
+                while !stop() {
+                    let Some(file) =
+                        files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    else {
+                        break;
+                    };
+                    let Some(start_key) = file.start_key.as_ref() else {
+                        continue;
+                    };
+                    // A database opened without column-family descriptors
+                    // has no handle for the default family.
+                    let family = db.cf_handle(&file.column_family_name);
+                    let mut iterator = match &family {
+                        Some(family) => db.raw_iterator_cf(family),
+                        None if file.column_family_name == DEFAULT_COLUMN_FAMILY_NAME => {
+                            db.raw_iterator()
+                        }
+                        None => continue,
+                    };
+                    iterator.seek(start_key);
+                    if iterator.status().is_ok() {
+                        sought.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    sought.into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     use rust_rocksdb::statistics::Histogram;
@@ -2507,6 +2561,62 @@ mod tests {
             io_mode: bounded_open.io_mode,
             resource_budget: budget,
         });
+        Ok(())
+    }
+
+    #[test]
+    fn opening_live_table_readers_opens_a_file_whose_keys_a_newer_file_shadows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.set_disable_auto_compactions(true);
+        options.enable_statistics();
+        {
+            let db = DB::open(&options, directory.path())?;
+            for key in [b"a".as_slice(), b"m", b"z"] {
+                db.put(key, b"old")?;
+            }
+            db.flush()?;
+            // The newer file holds both boundary keys of the older one, so a
+            // point read at them never opens the older file.
+            for key in [b"a".as_slice(), b"z"] {
+                db.put(key, b"new")?;
+            }
+            db.flush()?;
+        }
+        let db = DB::open(&options, directory.path())?;
+        assert_eq!(db.live_files()?.len(), 2);
+        // The database may open both table readers itself while it opens, so
+        // the reads are counted instead: each file sought reads its own first
+        // data block, which a point read at the shadowed key never does for
+        // the older file.
+        let misses_before = options.get_ticker_count(Ticker::BlockCacheDataMiss);
+
+        let sought = open_live_table_readers(&db, std::num::NonZeroUsize::MIN, &|| false);
+
+        assert_eq!(sought, 2);
+        assert_eq!(
+            options.get_ticker_count(Ticker::BlockCacheDataMiss) - misses_before,
+            2
+        );
+        assert_eq!(db.get(b"a")?.as_deref(), Some(b"new".as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn opening_live_table_readers_stops_when_asked() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let db = DB::open(&options, directory.path())?;
+        db.put(b"a", b"value")?;
+        db.flush()?;
+
+        assert_eq!(
+            open_live_table_readers(&db, std::num::NonZeroUsize::MIN, &|| true),
+            0
+        );
         Ok(())
     }
 }

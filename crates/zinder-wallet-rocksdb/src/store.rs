@@ -1312,7 +1312,7 @@ impl RocksDbWalletStore {
 /// What [`RocksDbWalletFollowingStore::warm_table_readers`] did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletTableWarmReport {
-    /// Live table files whose reader was opened.
+    /// Live table files sought, each opening its reader.
     pub table_files: usize,
     /// Wall time the warm-up took.
     pub elapsed: std::time::Duration,
@@ -1322,48 +1322,23 @@ impl RocksDbWalletFollowingStore {
     /// Opens the table reader of every live file once, on up to `threads`
     /// threads, so the index and filter blocks a point read needs are in the
     /// block cache before the first transition instead of read from disk
-    /// during it.
+    /// during it. It stops early once `stop` returns `true`.
     ///
-    /// Each table is opened by one point read at its first and last key; with
-    /// `cache_index_and_filter_blocks`, opening a table reader loads its index
-    /// and filter partitions into the store's block cache. Nothing is pinned:
-    /// the blocks are charged to that cache and stay evictable, so the
-    /// store's memory bound is unchanged. A failed read is skipped; the
-    /// warm-up never changes what a later read returns.
+    /// See [`zinder_store::open_live_table_readers`]: each file is sought at
+    /// its first key, which opens it even when newer data shadows that key.
+    /// Nothing is pinned: the blocks are charged to the store's block cache
+    /// and stay evictable, so the store's memory bound is unchanged.
     #[must_use]
-    pub fn warm_table_readers(&self, threads: std::num::NonZeroUsize) -> WalletTableWarmReport {
+    pub fn warm_table_readers(
+        &self,
+        threads: std::num::NonZeroUsize,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> WalletTableWarmReport {
         let started = std::time::Instant::now();
-        let db = &self.store.bounded_open.db;
-        let Ok(files) = db.live_files() else {
-            return WalletTableWarmReport {
-                table_files: 0,
-                elapsed: started.elapsed(),
-            };
-        };
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let opened = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..threads.get().min(files.len().max(1)) {
-                scope.spawn(|| {
-                    while let Some(file) =
-                        files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                    {
-                        let Some(family) = db.cf_handle(&file.column_family_name) else {
-                            continue;
-                        };
-                        for key in [file.start_key.as_ref(), file.end_key.as_ref()]
-                            .into_iter()
-                            .flatten()
-                        {
-                            let _ignored = db.get_pinned_cf(&family, key);
-                        }
-                        opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                });
-            }
-        });
+        let table_files =
+            zinder_store::open_live_table_readers(&self.store.bounded_open.db, threads, stop);
         WalletTableWarmReport {
-            table_files: opened.into_inner(),
+            table_files,
             elapsed: started.elapsed(),
         }
     }

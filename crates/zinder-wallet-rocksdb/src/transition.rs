@@ -3557,7 +3557,8 @@ mod tests {
         let (live_files, cached_before) = following.test_table_cache_state()?;
         assert!(live_files > 0, "the published wallet must hold table files");
 
-        let report = following.warm_table_readers(std::num::NonZeroUsize::new(4).ok_or("4")?);
+        let report =
+            following.warm_table_readers(std::num::NonZeroUsize::new(4).ok_or("4")?, &|| false);
 
         let (_, cached_after) = following.test_table_cache_state()?;
         assert_eq!(report.table_files, live_files);
