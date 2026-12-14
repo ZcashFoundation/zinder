@@ -485,43 +485,8 @@ mod tests {
         )?;
         let reader_cfg =
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
-        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
-        let inputs = readiness.dependencies();
-        // Before the writer creates the schema, startup reports syncing and
-        // keeps waiting.
-        {
-            let wait = open_postgres_canonical(
-                &reader_cfg,
-                zinder_store::CanonicalReorgPolicy::new(1)?,
-                &inputs,
-            );
-            tokio::pin!(wait);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    tokio::select! {
-                        opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
-                        () = tokio::time::sleep(Duration::from_millis(5)) => {
-                            if matches!(readiness.runtime().report().cause, ReadinessCause::Syncing { .. }) {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            })
-            .await??;
-        }
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
-        let mut writer = build_slot_store(config, &schedule).await?;
-        assert!(matches!(
-            open_postgres_canonical(
-                &reader_cfg,
-                zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
-                &inputs,
-            )
-            .await,
-            Err(PostgresStoreError::AdmissionRefused { reason })
-                if reason.contains("reorg_window_blocks")
-        ));
+        let mut writer = open_after_schema_creation(&reader_cfg, config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);
@@ -548,6 +513,50 @@ mod tests {
             .await?;
         driver.abort();
         Ok(())
+    }
+
+    async fn open_after_schema_creation(
+        reader_cfg: &PostgresReaderConfig,
+        config: zinder_postgres::PostgresWriterConfig,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
+        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let inputs = readiness.dependencies();
+        // Before the writer creates the schema, startup reports syncing and
+        // keeps waiting.
+        {
+            let wait = open_postgres_canonical(
+                reader_cfg,
+                zinder_store::CanonicalReorgPolicy::new(1)?,
+                &inputs,
+            );
+            tokio::pin!(wait);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {
+                            if matches!(readiness.runtime().report().cause, ReadinessCause::Syncing { .. }) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            })
+            .await??;
+        }
+        let writer = build_slot_store(config, schedule).await?;
+        assert!(matches!(
+            open_postgres_canonical(
+                reader_cfg,
+                zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
+                &inputs,
+            )
+            .await,
+            Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason.contains("reorg_window_blocks")
+        ));
+        Ok(writer)
     }
 
     async fn verify_stale_mempool_lookup(

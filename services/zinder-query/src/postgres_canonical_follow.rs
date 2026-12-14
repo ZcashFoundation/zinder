@@ -171,9 +171,8 @@ pub struct PostgresCanonicalRefresh {
 /// Refreshes the snapshot of `reader` until `refresh.cancel` fires, and
 /// hands each changed snapshot to `publish`.
 ///
-/// A snapshot changes when its epoch is newer, or when the writer raised the
-/// reorg window or admitted a newer network upgrade schedule within the
-/// served epoch.
+/// A newer epoch or an updated upgrade schedule replaces the served snapshot.
+/// A change to the reorg window requires the reader to reopen.
 ///
 /// Storage readiness follows each refresh: a lagging or conflicting epoch,
 /// an unready store, and a writer whose lease has lapsed past the staleness
@@ -216,17 +215,15 @@ where
             match refreshed {
                 Ok((snapshot, fence)) => {
                     let epoch = snapshot.chain_epoch();
-                    let settings = ServedSettings::of(&snapshot);
+                    let schedule = snapshot.network_upgrade_schedule();
                     match params.epoch_floor.advance(epoch) {
                         Ok(true) => {
-                            params.served_settings = settings;
+                            params.served_schedule = schedule.cloned();
                             publish(snapshot)?;
                             readiness.runtime_readiness().set_served_chain_epoch(&epoch);
                         }
-                        // The writer admits a newer schedule or raises the
-                        // reorg window without committing a block.
-                        Ok(false) if settings != params.served_settings => {
-                            params.served_settings = settings;
+                        Ok(false) if schedule != params.served_schedule.as_ref() => {
+                            params.served_schedule = schedule.cloned();
                             publish(snapshot)?;
                         }
                         Ok(false) => {}
@@ -307,7 +304,7 @@ fn publish_storage(readiness: &WalletServingReadiness, storage: ReadinessState) 
 
 struct RefreshTaskParams {
     epoch_floor: EpochFloor,
-    served_settings: ServedSettings,
+    served_schedule: Option<CanonicalActivationSchedule>,
     last_active_lease_at: Option<Instant>,
     catchup_interval: Duration,
     staleness_ceiling: Duration,
@@ -319,7 +316,7 @@ impl From<PostgresCanonicalRefresh> for RefreshTaskParams {
     fn from(refresh: PostgresCanonicalRefresh) -> Self {
         Self {
             epoch_floor: EpochFloor(refresh.served.chain_epoch()),
-            served_settings: ServedSettings::of(&refresh.served),
+            served_schedule: refresh.served.network_upgrade_schedule().cloned(),
             last_active_lease_at: refresh.last_active_lease_at,
             catchup_interval: refresh.catchup_interval,
             staleness_ceiling: refresh.staleness_ceiling,
@@ -361,23 +358,6 @@ impl RefreshTaskParams {
                 None
             }
             outcome = work => Some(outcome),
-        }
-    }
-}
-
-/// The writer-admitted settings a served snapshot reports that can change
-/// within one epoch.
-#[derive(Debug, Eq, PartialEq)]
-struct ServedSettings {
-    reorg_window_blocks: u32,
-    activation_schedule: Option<CanonicalActivationSchedule>,
-}
-
-impl ServedSettings {
-    fn of(snapshot: &PostgresCanonicalSnapshot) -> Self {
-        Self {
-            reorg_window_blocks: snapshot.reorg_window_blocks(),
-            activation_schedule: snapshot.network_upgrade_schedule().cloned(),
         }
     }
 }
