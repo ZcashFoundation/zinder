@@ -941,3 +941,19 @@ async fn a_chain_view_level_with_or_behind_the_pair_is_never_read() -> eyre::Res
     assert_eq!(latest_block(&level).await?, pair_tip);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_chain_view_more_than_a_block_ahead_is_never_read() -> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(SERVED_TIP + 1);
+    let mut chain_view_writer = lagging_writer(&chain)?;
+    chain_view_writer.append_live_block(&chain)?;
+    chain_view_writer.append_live_block(&chain)?;
+    let chain_view = Generation::admit(&mut chain_view_writer)?;
+    let pair = Generation::admit(&mut lagging_writer(&chain)?)?;
+    let wallet = wallet_with_chain_view(&pair, Some(&chain_view))?;
+
+    // Two blocks ahead means the wallet projection is not keeping up: the
+    // chain-only methods stay with the pair rather than run further ahead.
+    assert_eq!(latest_block(&wallet).await?.height, u64::from(LAGGING_TIP));
+    Ok(())
+}

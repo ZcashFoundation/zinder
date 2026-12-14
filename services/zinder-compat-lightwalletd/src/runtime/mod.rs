@@ -481,9 +481,10 @@ async fn execute_wallet(
 /// secondary generations under `<storage.secondary_path>/chain-view`, and
 /// admits each writer commit by the same persisted evidence, without the
 /// wallet projection. Its readiness is detached from the runtime's: a chain
-/// view that stops publishing only stops being ahead of the pair, so the
-/// chain-only methods fall back to the pair. Returns `None` once `shutdown`
-/// is cancelled.
+/// view that stalls only stops being ahead of the pair, so the chain-only
+/// methods fall back to the pair, while a publisher that fails stops the
+/// server as the pair publisher's failure does. Returns `None` once
+/// `shutdown` is cancelled.
 async fn bootstrap_chain_view(
     lightwalletd_config: &LightwalletdConfig,
     ingest_control: &AdmittedIngestControl,

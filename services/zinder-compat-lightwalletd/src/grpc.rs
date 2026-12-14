@@ -179,8 +179,9 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     donation_address: Option<Arc<str>>,
     ping: LightwalletdPing,
     response_compression: ResponseCompression,
-    /// Canonical-only view the chain-only methods read while its tip is above
-    /// the serving pair's, when `compat.chain_view_fast_publication` is on.
+    /// Canonical-only view the chain-only methods read while its tip is one
+    /// block above the serving pair's, when
+    /// `compat.chain_view_fast_publication` is on.
     chain_view: Option<CanonicalReaderSlot>,
 }
 
@@ -364,8 +365,9 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// `GetBlockRangeNullifiers`, and `GetLightdInfo` read it; every method
     /// that reads wallet state, combines stores, or names a transaction keeps
     /// reading the pair. Each request reads one pinned view, so an answer is
-    /// internally consistent, and a chain view that falls behind the pair is
-    /// never read.
+    /// internally consistent, and the chain view is read only while it is one
+    /// block above the pair: never behind it, and never further ahead while
+    /// the wallet projection is stalled.
     #[must_use]
     pub fn with_chain_view(mut self, chain_view: CanonicalReaderSlot) -> Self {
         self.chain_view = Some(chain_view);
@@ -1625,15 +1627,22 @@ where
     }
 }
 
-/// Returns `adapter`'s chain view when one is configured and its visible tip
-/// is above the serving pair's, for a chain-only method to read instead of
-/// the pair.
+/// Most blocks the chain view may be ahead of the serving pair when read.
 ///
-/// The chain view admits a commit before the pair does, so it is above the
-/// pair right after each block and level with it once the pair converges. A
-/// chain view that is level or behind is never chosen, nor is one while the
+/// This keeps chain-only answers at most one block ahead of the wallet
+/// answers, even while the wallet projection is stalled.
+const CHAIN_VIEW_MAX_BLOCKS_AHEAD: u32 = 1;
+
+/// Returns `adapter`'s chain view when one is configured and its visible tip
+/// is one block above the serving pair's, for a chain-only method to read
+/// instead of the pair.
+///
+/// The chain view admits a commit before the pair does, so it is a block
+/// above the pair right after each block and level with it once the pair
+/// converges. A chain view that is level, behind, or more than
+/// [`CHAIN_VIEW_MAX_BLOCKS_AHEAD`] ahead is never chosen, nor is one while the
 /// pair's tip cannot be read, so a request never answers from a view older
-/// than the pair.
+/// than the pair or far ahead of it.
 async fn ahead_chain_view<Backend: CompatBackend>(
     adapter: &LightwalletdGrpcAdapter<Backend>,
 ) -> Option<&CanonicalReaderSlot> {
@@ -1645,7 +1654,10 @@ async fn ahead_chain_view<Backend: CompatBackend>(
         .peek_visible_tip_height()
         .await
         .ok()?;
-    (chain_tip > pair_tip).then_some(chain_view)
+    let ahead = chain_tip.value().checked_sub(pair_tip.value())?;
+    (1..=CHAIN_VIEW_MAX_BLOCKS_AHEAD)
+        .contains(&ahead)
+        .then_some(chain_view)
 }
 
 #[tonic::async_trait]
