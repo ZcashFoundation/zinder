@@ -3632,11 +3632,11 @@ impl ChainEventStreamProgression {
     }
 
     fn validate(&mut self, envelope: &ChainEventEnvelope) -> Result<(), IndexerError> {
-        // An unfiltered visible stream delivers every transition, so it has
-        // nothing to advance past.
+        // A visible stream delivers every transition, and an address filter
+        // passes through only the steps its source stream sends, so neither
+        // has a cursor-only step.
         if matches!(envelope.event, ChainEvent::CursorAdvanced)
             && self.family == ChainEventStreamFamily::Visible
-            && !self.address_filtered
         {
             return Err(IndexerError::malformed(
                 "event",
@@ -5014,7 +5014,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_only_steps_keep_the_settled_tip_and_never_reach_unfiltered_visible_streams()
+    fn cursor_only_steps_keep_the_settled_tip_and_never_reach_visible_streams()
     -> Result<(), IndexerError> {
         let event_at = |family, sequence: u8, settled_height: u32, cursor_only: bool| {
             let mut epoch = synthetic_chain_epoch(EXPECTED_NETWORK);
@@ -5054,13 +5054,13 @@ mod tests {
         filtered.validate(&event_at(settled, 2, 41, true)?)?;
 
         let visible = ChainEventStreamFamily::Visible;
-        assert!(
-            ChainEventStreamProgression::new(visible, false)
-                .validate(&event_at(visible, 1, 40, true)?)
-                .is_err()
-        );
-        ChainEventStreamProgression::new(visible, true)
-            .validate(&event_at(visible, 1, 40, true)?)?;
+        for address_filtered in [false, true] {
+            assert!(
+                ChainEventStreamProgression::new(visible, address_filtered)
+                    .validate(&event_at(visible, 1, 40, true)?)
+                    .is_err()
+            );
+        }
         Ok(())
     }
 

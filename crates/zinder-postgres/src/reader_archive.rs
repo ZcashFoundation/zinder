@@ -613,14 +613,7 @@ async fn check_cursor_history(
     identity: &ArchiveReadIdentity,
     payload: &ChainEventCursorPayload,
 ) -> Result<(), PostgresStoreError> {
-    let chain_epoch = read_epoch_of_event(txn, schema, identity, payload.event_sequence)
-        .await?
-        .ok_or_else(|| {
-            PostgresStoreError::corrupt(
-                ArtifactFamily::BlockHeader,
-                format!("chain event {} has no chain epoch", payload.event_sequence),
-            )
-        })?;
+    let chain_epoch = read_cursor_epoch(txn, schema, identity, payload.event_sequence).await?;
     let tip = chain_event_family_tip(chain_epoch, payload.family);
     if payload.locator.tip()
         != (ChainEventCursorAnchor {
@@ -633,6 +626,24 @@ async fn check_cursor_history(
         });
     }
     Ok(())
+}
+
+/// Reads the epoch a cursor's event committed. Every event at or below the
+/// visible head has one, because `chain_epoch` rows are never deleted.
+async fn read_cursor_epoch(
+    txn: &Transaction<'_>,
+    schema: &str,
+    identity: &ArchiveReadIdentity,
+    event_sequence: u64,
+) -> Result<ChainEpoch, PostgresStoreError> {
+    read_epoch_of_event(txn, schema, identity, event_sequence)
+        .await?
+        .ok_or_else(|| {
+            PostgresStoreError::corrupt(
+                ArtifactFamily::BlockHeader,
+                format!("chain event {event_sequence} has no chain epoch"),
+            )
+        })
 }
 
 pub(crate) struct WalletChainEventHistoryQuery {
@@ -1189,12 +1200,8 @@ async fn synthesize_wallet_reorg(
     identity: &ArchiveReadIdentity,
     input: ReorgSynthesisInput<'_>,
 ) -> Result<ChainEventEnvelope, PostgresStoreError> {
-    let reverted_epoch = read_epoch_of_event(txn, schema, identity, input.payload.event_sequence)
-        .await?
-        .ok_or(PostgresStoreError::EventCursorExpired {
-            event_sequence: input.payload.event_sequence,
-            oldest_retained_sequence: input.oldest_retained_sequence,
-        })?;
+    let reverted_epoch =
+        read_cursor_epoch(txn, schema, identity, input.payload.event_sequence).await?;
     let mut fork_point = input.fork_point;
     if fork_point.height < reverted_epoch.settled_tip_height {
         let settled_anchor = ChainEventCursorAnchor {

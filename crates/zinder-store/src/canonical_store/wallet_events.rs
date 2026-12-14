@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use zinder_core::{BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId};
 
 use crate::{
-    ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventHistoryRequest,
+    ArtifactFamily, ChainEpochCommitted, ChainEvent, ChainEventEnvelope, ChainEventHistoryRequest,
     ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint, ChainRangeReverted,
     EventStreamStartPosition, StoreLineageId, StreamCursorError, StreamCursorTokenV1,
     chain_event_family_tip,
@@ -41,7 +41,7 @@ impl RocksDbCanonicalSecondary {
                 reason: "cursor sequence is outside canonical history",
             });
         }
-        self.check_cursor_history(&payload)?;
+        let cursor_epoch = self.check_cursor_history(&payload)?;
         let start_sequence = payload.event_sequence.checked_add(1).ok_or(
             CanonicalStoreError::CanonicalEventCursorMalformed {
                 reason: "cursor sequence cannot advance",
@@ -63,8 +63,12 @@ impl RocksDbCanonicalSecondary {
         }
         for &anchor in &payload.locator.entries()[1..] {
             if self.anchor_is_canonical(anchor)? {
-                let reorg =
-                    self.synthesize_wallet_reorg(&payload, anchor, oldest_retained_sequence)?;
+                let reorg = self.synthesize_wallet_reorg(
+                    &payload,
+                    cursor_epoch,
+                    anchor,
+                    oldest_retained_sequence,
+                )?;
                 return Ok(vec![reorg]);
             }
         }
@@ -163,8 +167,8 @@ impl RocksDbCanonicalSecondary {
             })
     }
 
-    /// Refuses a cursor whose tip is not the tip its family followed in the
-    /// epoch its event committed.
+    /// Returns the epoch the cursor's event committed, refusing a cursor
+    /// whose tip is not the tip its family followed in that epoch.
     ///
     /// The store mints every cursor of its lineage at exactly that tip, and
     /// epoch records are never pruned, so a different tip means another
@@ -173,8 +177,22 @@ impl RocksDbCanonicalSecondary {
     fn check_cursor_history(
         &self,
         payload: &ChainEventCursorPayload,
-    ) -> Result<(), CanonicalStoreError> {
-        let chain_epoch = self.chain_epoch_at(ChainEpochId::new(payload.event_sequence))?;
+    ) -> Result<ChainEpoch, CanonicalStoreError> {
+        let chain_epoch = self
+            .chain_epoch_at(ChainEpochId::new(payload.event_sequence))
+            .map_err(|error| {
+                if matches!(error, CanonicalStoreError::CanonicalEpochNotRetained { .. }) {
+                    CanonicalStoreError::ArtifactCorrupt {
+                        family: ArtifactFamily::BlockHeader,
+                        reason: format!(
+                            "chain event {} has no chain epoch",
+                            payload.event_sequence
+                        ),
+                    }
+                } else {
+                    error
+                }
+            })?;
         let tip = chain_event_family_tip(chain_epoch, payload.family);
         if payload.locator.tip()
             != (ChainEventCursorAnchor {
@@ -186,7 +204,7 @@ impl RocksDbCanonicalSecondary {
                 reason: "cursor tip does not match its historical chain epoch",
             });
         }
-        Ok(())
+        Ok(chain_epoch)
     }
 
     /// Resolves and authenticates one wallet subscription start position.
@@ -243,11 +261,10 @@ impl RocksDbCanonicalSecondary {
     fn synthesize_wallet_reorg(
         &self,
         payload: &ChainEventCursorPayload,
+        reverted_epoch: ChainEpoch,
         mut fork_point: ChainEventCursorAnchor,
         oldest_retained_sequence: u64,
     ) -> Result<ChainEventEnvelope, CanonicalStoreError> {
-        // `check_cursor_history` already matched the cursor tip to this epoch.
-        let reverted_epoch = self.chain_epoch_at(ChainEpochId::new(payload.event_sequence))?;
         let expired = || CanonicalStoreError::CanonicalEventCursorExpired {
             event_sequence: payload.event_sequence,
             oldest_retained_sequence,
