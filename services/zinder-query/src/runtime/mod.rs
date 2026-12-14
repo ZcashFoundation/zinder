@@ -295,6 +295,12 @@ async fn serve_query(
             return Ok(());
         }
     };
+    // Aborted when this runtime returns; the warm-up also stops on shutdown.
+    let _recent_block_warm = crate::spawn_recent_block_warm(
+        pair_slot.clone(),
+        query_config.storage.recent_block_warm_blocks,
+        startup_cancel.clone(),
+    );
     let visible_height = pair_slot
         .capture_ephemeral()
         .canonical_fence()
