@@ -45,25 +45,56 @@ pub struct MethodOmission {
     pub omitted_classes: Vec<DataClass>,
 }
 
+/// The classes a canonical store can hold. Full blocks and post-quantum data
+/// need retained raw block blobs.
+const CANONICAL_DATA_CLASSES: [DataClass; 5] = [
+    DataClass::BlockHeaders,
+    DataClass::CompactBlocks,
+    DataClass::FullBlocks,
+    DataClass::TreeStates,
+    DataClass::PostQuantumData,
+];
+
+/// Returns the data classes the canonical store `canonical` reads holds.
+fn canonical_data_classes(canonical: &dyn CanonicalReader) -> impl Iterator<Item = DataClass> {
+    let raw_blobs = canonical.raw_blob_retention().retains_block_blobs();
+    CANONICAL_DATA_CLASSES.into_iter().filter(move |class| {
+        raw_blobs || !matches!(class, DataClass::FullBlocks | DataClass::PostQuantumData)
+    })
+}
+
+/// Returns the part of `coverage` that canonical storage states: every
+/// class but those of a wallet index, with the same floors and sealed tip.
+///
+/// A service that relays a `ChainIndex` endpoint's coverage but serves only
+/// canonical data, such as the Explorer, states this part.
+#[must_use]
+pub fn canonical_coverage_part(coverage: ChainCoverage) -> ChainCoverage {
+    let mut canonical = ChainCoverage::new(coverage.history_floor(), coverage.sealed_tip());
+    if let Some(floor) = coverage.visible_event_floor() {
+        canonical = canonical.with_visible_event_floor(floor);
+    }
+    if let Some(floor) = coverage.settled_event_floor() {
+        canonical = canonical.with_settled_event_floor(floor);
+    }
+    coverage
+        .classes()
+        .filter(|(class, _)| CANONICAL_DATA_CLASSES.contains(class))
+        .fold(canonical, |canonical, (class, first_height)| {
+            canonical.with_class(class, first_height)
+        })
+}
+
 /// Returns the data classes an endpoint reading `canonical` and advertising
 /// `capabilities` serves.
 fn served_data_classes(
     canonical: &dyn CanonicalReader,
     capabilities: &NativeWalletEndpointCapabilities,
 ) -> impl Iterator<Item = DataClass> {
-    let full_blocks = canonical.raw_blob_retention().retains_block_blobs();
     let wallet_index = capabilities::capabilities_for_surface(CapabilitySurface::Wallet)
         .any(|spec| capabilities.contains(spec.string));
-    [
-        (DataClass::BlockHeaders, true),
-        (DataClass::CompactBlocks, true),
-        (DataClass::FullBlocks, full_blocks),
-        (DataClass::TreeStates, true),
-        (DataClass::PostQuantumData, full_blocks),
-        (DataClass::TransparentAddressIndex, wallet_index),
-    ]
-    .into_iter()
-    .filter_map(|(class, served)| served.then_some(class))
+    canonical_data_classes(canonical)
+        .chain(wallet_index.then_some(DataClass::TransparentAddressIndex))
 }
 
 /// Returns the discovery policy of an endpoint reading `canonical` and
@@ -94,15 +125,44 @@ pub(crate) fn data_coverage_policy(
 /// newer of `answering`'s and `current`'s, each read when that reader was
 /// admitted. The store can prune further before its next epoch, so the floor
 /// only marks events that are certainly gone.
+pub(crate) fn chain_coverage_at(
+    answering: &dyn CanonicalReader,
+    current: &dyn CanonicalReader,
+    capabilities: &NativeWalletEndpointCapabilities,
+    chain_epoch: &ChainEpoch,
+) -> Option<ChainCoverage> {
+    coverage_of_classes(
+        answering,
+        current,
+        served_data_classes(answering, capabilities),
+        chain_epoch,
+    )
+}
+
+/// Returns the coverage of the canonical store `reader` reads for a response
+/// at `chain_epoch`: every class the store holds, from its history floor.
+///
+/// A service that reads canonical storage but serves no `WalletIndex`, such
+/// as the Explorer, states this coverage. It returns `None` unless `reader`
+/// holds exactly the response's epoch.
+#[must_use]
+pub fn canonical_chain_coverage_at(
+    reader: &dyn CanonicalReader,
+    chain_epoch: &ChainEpoch,
+) -> Option<ChainCoverage> {
+    coverage_of_classes(reader, reader, canonical_data_classes(reader), chain_epoch)
+}
+
+/// Returns the coverage of `classes` from `answering`'s history floor.
 ///
 /// Returns `None`, so the response states no coverage, unless `answering`
 /// holds exactly the response's epoch. A newer reader cannot vouch for an
 /// older epoch without reading the chain, because a reorg since then may
 /// have displaced that epoch's tip.
-pub(crate) fn chain_coverage_at(
+fn coverage_of_classes(
     answering: &dyn CanonicalReader,
     current: &dyn CanonicalReader,
-    capabilities: &NativeWalletEndpointCapabilities,
+    classes: impl Iterator<Item = DataClass>,
     chain_epoch: &ChainEpoch,
 ) -> Option<ChainCoverage> {
     if !holds_epoch(&answering.chain_epoch(), chain_epoch) {
@@ -112,7 +172,7 @@ pub(crate) fn chain_coverage_at(
     let event_floor = answering
         .oldest_retained_event_sequence()
         .max(current.oldest_retained_event_sequence());
-    let coverage = served_data_classes(answering, capabilities).fold(
+    let coverage = classes.fold(
         ChainCoverage::new(
             history_floor,
             answering.sealed_tip_at_or_below(chain_epoch.settled_tip_height),
@@ -220,5 +280,28 @@ mod tests {
         ] {
             assert!(!holds_epoch(&served, &other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_canonical_part_drops_wallet_classes_and_keeps_floors() {
+        let height = BlockHeight::new(1);
+        let served = ChainCoverage::new(height, None)
+            .with_visible_event_floor(4)
+            .with_class(DataClass::CompactBlocks, height)
+            .with_class(DataClass::TreeStates, height)
+            .with_class(DataClass::TransparentAddressIndex, height);
+
+        let canonical = canonical_coverage_part(served);
+
+        assert_eq!(
+            canonical.classes().collect::<Vec<_>>(),
+            vec![
+                (DataClass::CompactBlocks, height),
+                (DataClass::TreeStates, height)
+            ]
+        );
+        assert_eq!(canonical.history_floor(), served.history_floor());
+        assert_eq!(canonical.visible_event_floor(), Some(4));
+        assert_eq!(canonical.settled_event_floor(), None);
     }
 }

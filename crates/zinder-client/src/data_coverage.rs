@@ -41,6 +41,16 @@ impl DataCoverage {
         }
     }
 
+    /// Coverage of a response that names no chain epoch, which fails every
+    /// check.
+    #[cfg(feature = "remote")]
+    pub(crate) const fn without_epoch() -> Self {
+        Self {
+            visible_tip_height: BlockHeight::new(0),
+            stated: None,
+        }
+    }
+
     /// Coverage the server stated for `chain_epoch`.
     ///
     /// A statement that contradicts the epoch, such as a sealed tip above

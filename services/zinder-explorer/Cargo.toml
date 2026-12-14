@@ -53,6 +53,7 @@ tonic = { workspace = true, features = ["transport"] }
 tonic-health.workspace = true
 tracing.workspace = true
 zebra-chain.workspace = true
+zinder-client.workspace = true
 zinder-ingest.workspace = true
 zinder-materializer.workspace = true
 zinder-testkit = { workspace = true, features = ["nu8-serving-store"] }

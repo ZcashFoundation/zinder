@@ -4,9 +4,9 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use eyre::{Result, eyre};
@@ -18,7 +18,8 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations,
+    BlockHeight, ChainFreshness, ChainFreshnessState, Network, NetworkUpgradeActivations,
+    UpstreamHeights,
     explorer_reasons::VALUE_POOLS_AT_ANOTHER_TIP,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
@@ -47,7 +48,7 @@ use zinder_proto::{
         },
         ops::{ErrorReason, UpgradeNotDecodableDetail},
     },
-    wire::OVERVIEW_VALUE_POOLS_FIELD_PATH,
+    wire::{OVERVIEW_VALUE_POOLS_FIELD_PATH, chain_freshness_message, decode_chain_freshness},
 };
 use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
@@ -606,6 +607,14 @@ pub(super) struct ScriptedWalletQuery {
     /// The tip `ChainValuePoolsAtTip` reports its pools at, when the
     /// writer's node is not at `reported_tip`.
     value_pools_tip: Option<chain::BlockTip>,
+    settled_tips: SettledTipScript,
+}
+
+/// How `SettledTipBlock` answers: after `delay`, counting each call.
+#[derive(Clone, Default)]
+struct SettledTipScript {
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
 }
 
 impl ScriptedWalletQuery {
@@ -622,6 +631,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -640,6 +650,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -655,6 +666,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -674,6 +686,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -686,6 +699,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -698,6 +712,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -732,6 +747,12 @@ impl ScriptedWalletQuery {
     /// holds below `park` does, and serves the rest of its chain view.
     fn holding_at(mut self, park: UpgradeNotDecodableDetail) -> Self {
         self.holds_at = Some(park);
+        self
+    }
+
+    /// Answers each `SettledTipBlock` call after `delay`.
+    fn delaying_settled_tips(mut self, delay: Duration) -> Self {
+        self.settled_tips.delay = delay;
         self
     }
 
@@ -773,6 +794,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -785,6 +807,7 @@ impl ScriptedWalletQuery {
             stalls_epoch_pins: false,
             holds_at: None,
             value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 }
@@ -828,11 +851,15 @@ impl ChainIndex for ScriptedWalletQuery {
         &self,
         _request: Request<chain::SettledTipBlockRequest>,
     ) -> Result<Response<chain::SettledTipBlockResponse>, Status> {
+        self.settled_tips.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.settled_tips.delay.is_zero() {
+            tokio::time::sleep(self.settled_tips.delay).await;
+        }
         if self.holds_at.is_none() {
             return unused_wallet_method();
         }
         Ok(Response::new(chain::SettledTipBlockResponse {
-            chain_view: Some(test_chain_view(1)),
+            chain_view: Some(held_chain_view()),
             settled_tip_block: Some(chain::BlockId {
                 height: test_block_tip().height,
                 block_hash: test_block_tip().hash,
@@ -1526,6 +1553,43 @@ const HELD_AT: UpgradeNotDecodableDetail = UpgradeNotDecodableDetail {
     transaction_version: Some(7),
 };
 
+/// Concurrent responses at one epoch share one read of their stamp's
+/// sources, so a burst of reads asks the `ChainIndex` endpoint for its chain
+/// view once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_reads_at_one_epoch_shares_one_stamp_read() -> Result<()> {
+    const BURST: usize = 8;
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .delaying_settled_tips(Duration::from_millis(400));
+    let settled_tip_calls = Arc::clone(&wallet.settled_tips.calls);
+    let (client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..BURST {
+        let mut client = client.clone();
+        reads.spawn(async move {
+            client
+                .block_summaries_in_range(BlockSummariesInRangeRequest {
+                    start_height: 1,
+                    end_height: 1,
+                    at_epoch_id: None,
+                })
+                .await
+                .map(|response| response.into_inner().summaries.len())
+        });
+    }
+    let mut answered = 0;
+    while let Some(read) = reads.join_next().await {
+        assert_eq!(read??, 1);
+        answered += 1;
+    }
+    assert_eq!(answered, BURST);
+    assert_eq!(settled_tip_calls.load(Ordering::SeqCst), 1);
+
+    guard.shutdown().await;
+    Ok(())
+}
+
 /// The Explorer serves the held chain view while the wallet plane's writer
 /// holds at an upgrade.
 ///
@@ -1550,6 +1614,16 @@ async fn a_held_wallet_plane_refuses_explorer_tip_answers_and_serves_its_chain_v
             .map_err(|status| eyre!("block summaries at {at_epoch_id:?} refused: {status:?}"))?
             .into_inner();
         assert_eq!(summaries.summaries.len(), 1, "{summaries:?}");
+        // The held writer's attestation reaches the Explorer's clients.
+        let freshness = summaries
+            .freshness
+            .and_then(|freshness| freshness.chain_view)
+            .and_then(|chain_view| chain_view.freshness)
+            .ok_or_else(|| eyre!("the held response carries no attestation"))?;
+        assert_eq!(
+            decode_chain_freshness(&freshness)?.state,
+            ChainFreshnessState::Parked
+        );
     }
     for query in ["1".to_owned(), test_block_tip().hash] {
         let search = client
@@ -2431,6 +2505,21 @@ fn test_chain_view(epoch_id: u64) -> chain::ChainView {
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+/// The chain view a wallet plane serves while its writer holds below an
+/// undecodable upgrade, attesting that the writer is parked.
+fn held_chain_view() -> chain::ChainView {
+    chain::ChainView {
+        freshness: Some(chain_freshness_message(&ChainFreshness::observed(
+            ChainFreshnessState::Parked,
+            SystemTime::now(),
+            Duration::ZERO,
+            None,
+            UpstreamHeights::default(),
+        ))),
+        ..test_chain_view(1)
     }
 }
 

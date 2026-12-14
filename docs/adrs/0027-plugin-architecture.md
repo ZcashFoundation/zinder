@@ -253,9 +253,9 @@ native contract, although it holds every fact they read.
     against the released crates after it.
 15. **Explorer data has a typed handle.** Explorer responses carry the same
     freshness and coverage types as `ChainIndex`. `zinder-client` provides an
-    `ExplorerIndex` handle with pin and paging handling. Until it exists, the
-    generated `ExplorerQuery` client is documented as low-level access
-    ([ADR-0019](0019-explorer-plane.md)).
+    `ExplorerIndex` handle with pin and paging handling. The generated
+    `ExplorerQuery` client stays public as low-level access to the wire
+    contract ([ADR-0019](0019-explorer-plane.md)).
 16. **Public names follow the consumer's need, not storage vocabulary.**
 
     | Replaced | Name |

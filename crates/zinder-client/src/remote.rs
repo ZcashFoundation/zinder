@@ -53,6 +53,7 @@ use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff, ReadRetry};
 use crate::tls::{self, TlsRoots};
 
 mod confirm_current;
+mod explorer_index;
 mod follow_blocks;
 mod preflight;
 use crate::{
@@ -66,17 +67,24 @@ use crate::{
     TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
     TransparentHistoryCursor, TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
+pub use explorer_index::{
+    ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo, ExplorerSnapshot,
+    explorer_messages,
+};
 
-/// Options for opening a remote chain index over the native wallet gRPC API.
+/// Options for opening a remote handle: [`RemoteChainIndex`] or
+/// [`ExplorerIndex`].
 #[derive(Clone, Debug)]
 pub struct RemoteOpenOptions {
-    /// Native query endpoint URI, which serves `ChainIndex` and `WalletIndex`.
+    /// Endpoint URI: the native query endpoint, which serves `ChainIndex` and
+    /// `WalletIndex`, or an `ExplorerQuery` endpoint.
     pub endpoint: String,
     /// Expected network served by the endpoint.
     pub network: Network,
 }
 
-/// Optional transport and read retry settings for [`RemoteChainIndex`].
+/// Optional transport and read retry settings for [`RemoteChainIndex`] and
+/// [`ExplorerIndex`].
 ///
 /// The default uses system TLS roots, a direct connection, and one attempt
 /// per RPC.
@@ -344,7 +352,7 @@ pub const MIN_SUPPORTED_CONTRACT_REVISION: u32 = 20;
 /// spec value, discarding these larger sizes.
 fn build_endpoint(uri: String) -> Result<Endpoint, IndexerError> {
     let endpoint = Channel::from_shared(uri)
-        .map_err(|_| IndexerError::invalid_request("invalid wallet endpoint URI"))?;
+        .map_err(|_| IndexerError::invalid_request("invalid endpoint URI"))?;
     Ok(endpoint
         .keep_alive_while_idle(true)
         .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)

@@ -79,6 +79,7 @@ use zinder_testkit::{
 };
 
 mod ahead_views;
+mod explorer_index;
 use zinder_testkit::nu8_serving_store::build_tailer;
 
 mod nu8_chain;

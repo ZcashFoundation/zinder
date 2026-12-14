@@ -10,7 +10,7 @@ use std::pin::Pin;
 
 use prost::Message as _;
 use tokio_stream::Stream;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Status};
 use zinder_core::wire::decode_rpc_transaction_id_hex;
 use zinder_core::{BlockHeight, TransactionId};
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_RECENT_V1;
@@ -48,14 +48,14 @@ pub(crate) type RecentTransactionsStream =
 /// Executes one `ExplorerQuery.RecentTransactions` request.
 #[allow(
     clippy::too_many_lines,
-    reason = "the streaming handler keeps admission, hydration, and response construction together"
+    reason = "the handler keeps admission, hydration, and response construction together"
 )]
 pub(crate) async fn query_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
     chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<RecentTransactionsRequest>,
-) -> Result<Response<RecentTransactionsStream>, Status> {
+) -> Result<RecentTransactionsChunk, Status> {
     let inner = request.into_inner();
     let max_entries = clamp_max_entries(
         inner.max_entries,
@@ -131,8 +131,7 @@ pub(crate) async fn query_recent_transactions(
         cursor,
         entries,
     };
-    let stream = tokio_stream::iter(std::iter::once(Ok(chunk)));
-    Ok(Response::new(Box::pin(stream)))
+    Ok(chunk)
 }
 
 /// Hydrates `entries[*].paid_fee_zat` from the `transaction_fees` materialized view

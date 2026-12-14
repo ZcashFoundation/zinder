@@ -145,7 +145,9 @@ pub struct ChainView {
     #[prost(message, optional, tag = "5")]
     pub coverage: ::core::option::Option<ChainCoverage>,
     /// Writer-attested freshness. `ChainIndex` and `WalletIndex` responses set
-    /// it; other services leave it absent.
+    /// it, and so does every `ExplorerQuery` response that names a chain epoch
+    /// when the Explorer can read the attestation. Other services leave it
+    /// absent. Absent means `UNKNOWN`.
     #[prost(message, optional, tag = "6")]
     pub freshness: ::core::option::Option<ChainFreshness>,
 }
