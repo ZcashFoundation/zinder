@@ -22,6 +22,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE_IMAGE = 'docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
+MINER_ADDRESS = 'tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx'
 SERVICES = {'index': 5, 'serve': 8}
 NODE_RELAY_PORT = (32, 39232)
 ZINDER_RELAY_PORTS = [(2, 9102), (5, 9105), (8, 9108), (67, 9067)]
@@ -429,7 +430,7 @@ def provision(args, directory):
     model['services']['node'] = dict(image=node_image, pull_policy='never', restart='no',
         networks=['node'], environment={'CONFIG_FILE_PATH': '/etc/zebrad/zebrad.toml',
         'ZEBRA_RPC__LISTEN_ADDR': '0.0.0.0:39232', 'ZEBRA_NETWORK__LISTEN_ADDR': '127.0.0.1:18233', 'ZEBRA_RPC__ENABLE_COOKIE_AUTH': 'false',
-        'ZEBRA_MINING__MINER_ADDRESS': 'tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx'},
+        'ZEBRA_MINING__MINER_ADDRESS': MINER_ADDRESS},
         volumes=[{'type': 'bind', 'source': str(directory / 'zebra.toml'),
                   'target': '/etc/zebrad/zebrad.toml', 'read_only': True},
                  'node-state:/home/zebra/.cache/zebra'])
