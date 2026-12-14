@@ -23,7 +23,10 @@ use zinder_runtime::{
     ResolvedSegmentStoreSettings,
 };
 use zinder_segment_store::SegmentBlobError;
-use zinder_store::{CanonicalActivationSchedule, CanonicalReorgPolicy, RawBlobRetention};
+use zinder_store::{
+    CanonicalActivationSchedule, CanonicalReorgPolicy, CanonicalStoreRequirements,
+    CanonicalStoredData,
+};
 
 use crate::{
     QueryError, WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadiness,
@@ -60,8 +63,8 @@ pub type OpenedPostgresCanonical = (
 /// store with.
 ///
 /// The reader admits only a store whose reorg window covers
-/// `reorg_policy`, and one that retains raw blobs when
-/// `raw_blob_retention` keeps any.
+/// `reorg_policy` and that holds the data and history `requirements` name,
+/// as a `RocksDB` reader admits a store.
 ///
 /// # Errors
 ///
@@ -72,7 +75,7 @@ pub fn postgres_reader_config(
     postgres: &ResolvedPostgresPoolSettings,
     segment_store: &ResolvedSegmentStoreSettings,
     reorg_policy: CanonicalReorgPolicy,
-    raw_blob_retention: RawBlobRetention,
+    requirements: &CanonicalStoreRequirements,
 ) -> Result<PostgresReaderConfig, SegmentBlobError> {
     let mut reader_config = PostgresReaderConfig::new(
         build_postgres_pool_config(postgres),
@@ -80,7 +83,11 @@ pub fn postgres_reader_config(
         network,
     );
     reader_config.min_reorg_window_blocks = reorg_policy.reorg_window_blocks();
-    reader_config.require_raw_blobs = raw_blob_retention != RawBlobRetention::None;
+    reader_config.require_raw_blobs = requirements.requires(CanonicalStoredData::TransactionBodies)
+        || requirements.requires(CanonicalStoredData::BlockBodies);
+    reader_config.required_history_from = requirements.first_required_height();
+    reader_config.require_complete_subtree_root_prefix =
+        requirements.requires_complete_subtree_root_prefix();
     Ok(reader_config)
 }
 

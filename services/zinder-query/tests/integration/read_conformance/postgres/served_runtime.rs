@@ -16,9 +16,10 @@ use zinder_core::{
 use zinder_postgres::{PostgresReaderConfig, PostgresStoreError};
 use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
 use zinder_query::{
-    WalletServingReadiness, open_postgres_canonical,
+    PostgresCanonicalFollowError, WalletServingReadiness, open_postgres_canonical,
     runtime::{
-        QueryConfigOverrides, load_query_config_with_env, run_process_from_args, serve_supervised,
+        QueryConfigError, QueryConfigOverrides, load_query_config_with_env, run_process_from_args,
+        serve_supervised,
     },
 };
 use zinder_runtime::{Readiness, ReadinessCause};
@@ -297,6 +298,61 @@ async fn a_postgres_query_refuses_a_store_it_cannot_serve() -> eyre::Result<()> 
     ensure!(
         refuses(&harness, Network::ZcashRegtest).await?,
         "a query for another schema version must be refused"
+    );
+    Ok(())
+}
+
+/// A light-wallet query refuses a store built from a checkpoint before it
+/// serves a pair.
+///
+/// The profile serves history from height 1 and every subtree root, so a
+/// light-wallet reader of a `RocksDB` store refuses such a store too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_light_wallet_postgres_query_refuses_a_checkpoint_built_store() -> eyre::Result<()> {
+    let chain = chain(RawBlobRetention::None);
+    let harness = PostgresReaderHarness::publish(
+        &CanonicalBaseline::new(&chain)
+            .with_history_floor(BlockHeight::new(1))
+            .with_settled_tip(BlockHeight::new(SETTLED))
+            .with_reorg_policy(CanonicalReorgPolicy::new(REORG_WINDOW)?),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let config = load_query_config_with_env(
+        None,
+        QueryConfigOverrides {
+            reorg_window_blocks: Some(REORG_WINDOW),
+            ..QueryConfigOverrides::default()
+        },
+        harness.query_environment()?,
+    )?;
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let _stop = cancel.clone().drop_guard();
+    let served = tokio::time::timeout(
+        WAIT,
+        serve_supervised(
+            config,
+            readiness.clone(),
+            cancel,
+            TcpListener::bind("127.0.0.1:0").await?,
+        ),
+    )
+    .await?;
+    let Err(QueryConfigError::PostgresCanonical(PostgresCanonicalFollowError::Store(
+        PostgresStoreError::AdmissionRefused { reason },
+    ))) = served
+    else {
+        return Err(eyre!("expected an admission refusal, got {served:?}"));
+    };
+    ensure!(
+        reason
+            == "store lacks required block history coverage (required from height 1, available from height 2)",
+        "{reason}"
+    );
+    ensure!(
+        readiness.report().served_epoch_age_seconds.is_none(),
+        "the query served the store before refusing it"
     );
     Ok(())
 }

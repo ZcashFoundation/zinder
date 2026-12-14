@@ -119,6 +119,8 @@ impl PostgresTestEnv {
             expected_network: network,
             require_raw_blobs,
             min_reorg_window_blocks: 1,
+            required_history_from: None,
+            require_complete_subtree_root_prefix: false,
             index_cache_entries: 64,
         }
     }

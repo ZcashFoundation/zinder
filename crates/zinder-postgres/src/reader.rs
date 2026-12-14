@@ -74,6 +74,14 @@ pub struct PostgresReaderConfig {
     pub require_raw_blobs: bool,
     /// Minimum canonical reorg retention window required at admission.
     pub min_reorg_window_blocks: u32,
+    /// Refuses a store whose block history starts above this height, as one
+    /// built from a checkpoint does.
+    pub required_history_from: Option<BlockHeight>,
+    /// Refuses a store that lacks completed subtree roots from index zero.
+    ///
+    /// The writer stores the roots its retained history completes, so only a
+    /// store whose history starts at height 1 holds them all.
+    pub require_complete_subtree_root_prefix: bool,
     /// Optional entry ceiling per segment kind, in addition to the reader's byte budget.
     ///
     /// Defaults to no entry ceiling. A value of zero retains one entry per kind.
@@ -94,6 +102,8 @@ impl PostgresReaderConfig {
             expected_network,
             require_raw_blobs: false,
             min_reorg_window_blocks: 1,
+            required_history_from: None,
+            require_complete_subtree_root_prefix: false,
             index_cache_entries: DEFAULT_SEGMENT_INDEX_CACHE_ENTRIES,
         }
     }
@@ -375,6 +385,13 @@ impl PostgresCanonicalReader {
                 init.reorg_window_blocks, config.min_reorg_window_blocks
             )));
         }
+        require_stored_history(
+            (
+                config.required_history_from,
+                config.require_complete_subtree_root_prefix,
+            ),
+            init.history_bounds,
+        )?;
 
         let shared = Arc::new(PostgresCanonicalShared {
             pool,
@@ -4001,6 +4018,30 @@ async fn admit_settled_compact_sections(
         Some(missing) if !page.is_closed() => Err(missing_settled_compact_block(missing)),
         _ => Ok(()),
     }
+}
+
+/// Refuses a store whose history does not start by `required_from`, or that
+/// lacks a complete subtree-root prefix when `complete_prefix` requires one.
+fn require_stored_history(
+    (required_from, complete_prefix): (Option<BlockHeight>, bool),
+    history_bounds: CanonicalHistoryBounds,
+) -> Result<(), PostgresStoreError> {
+    let available_from = history_bounds.first_available_height();
+    if let Some(required_from) = required_from
+        && required_from < available_from
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "store lacks required block history coverage (required from height {}, available from height {})",
+            required_from.value(),
+            available_from.value()
+        )));
+    }
+    if complete_prefix && history_bounds.preceding_checkpoint().is_some() {
+        return Err(PostgresStoreError::admission(
+            "store lacks the required complete subtree-root prefix",
+        ));
+    }
+    Ok(())
 }
 
 fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {

@@ -199,7 +199,7 @@ async fn open_chain_index_pair(
         &postgres.reader,
         &postgres.segment_store,
         query_config.canonical_reorg_policy,
-        query_config.storage.expected_raw_blob_retention,
+        &query_config.canonical_requirements(),
     )?;
     let (pg_reader, snapshot, fence) = tokio::select! {
         opened = open_postgres_canonical(&reader_config, serving_readiness) => {

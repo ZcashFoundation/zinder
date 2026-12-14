@@ -269,7 +269,7 @@ async fn open_initial_postgres_reader(
         pg_settings,
         seg_settings,
         config.canonical_reorg_policy,
-        config.storage.expected_raw_blob_retention,
+        &config.canonical_requirements(),
     )?;
 
     open_postgres_canonical(&reader_cfg, &serving_readiness.dependencies())
