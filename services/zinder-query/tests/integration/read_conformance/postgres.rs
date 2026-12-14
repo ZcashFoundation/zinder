@@ -189,7 +189,7 @@ impl SpentOutputHarness for PostgresReaderHarness {
                     range,
                 )
             })?;
-            block_on(spent_output_writer.commit_spent_outputs(&run))?;
+            block_on(spent_output_writer.commit_spent_outputs(run))?;
         }
         Ok(())
     }
