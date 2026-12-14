@@ -65,6 +65,29 @@ class Measurements(unittest.TestCase):
             with self.subTest(records=records), self.assertRaises(CheckFailed):
                 receive(records, ['Ping'])
 
+    def test_failures_keep_observed_messages_and_may_hold_a_partial_frame(self):
+        valid = (([], 'E 0 timeout 0 0 0 0 0 10 100 0 0 -', False),
+                 ([], 'E 0 truncated 0 2 0 0 0 10 100 3 0 -', False),
+                 (['M 0 3 aa'], 'E 0 timeout 1 2 3 3 0 10 100 7 1 -', False),
+                 ([], 'E 0 message_too_large 1 2 3 3 0 10 100 9 1 -', True))
+        for messages, end, summary in valid:
+            with self.subTest(end=end):
+                rows, _ = receive([*messages, end], ['Ping'], summary=summary)
+                self.assertEqual(rows[0]['messages'], len(messages) or int(summary))
+        invalid = ((['M 0 3 aa'], 'E 0 timeout 0 0 0 0 0 10 100 0 0 -', False),
+                   (['M 0 3 aa'], 'E 0 timeout 1 2 3 3 0 10 100 12 2 -', False),
+                   (['M 0 3 aa'], 'E 0 timeout 1 2 3 4 0 10 100 7 1 -', False),
+                   (['M 0 3 aa'], 'E 0 timeout 1 2 3 3 0 10 100 5 1 -', False),
+                   (['M 0 3 aa'], 'D 0 0 1 2 3 3 0 10 100 7 1 -', False),
+                   (['M 0 3 aa'], 'E 0 panic 0 0 0 0 0 0 0 0 0 -', False),
+                   (['M 0 3 aa'], 'E 0 output 1 2 3 4 1 10 100 12 2 -', False),
+                   ([], 'E 0 timeout 1 2 3 3 0 10 100 4 1 -', True),
+                   ([], 'E 0 timeout 1 2 0 3 0 10 100 0 0 -', True),
+                   ([], 'D 0 0 1 2 3 3 0 10 100 0 0 -', True))
+        for messages, end, summary in invalid:
+            with self.subTest(end=end), self.assertRaises(CheckFailed):
+                receive([*messages, end], ['Ping'], summary=summary)
+
     def test_do_not_retry_and_no_pushback_are_distinct(self):
         rows, _ = receive(['D 0 14 0 1 0 0 0 8 16400 0 0 -1',
                            'D 1 0 0 1 0 0 0 8 16400 0 0 -'], ['Ping', 'GetSubtreeRoots'])

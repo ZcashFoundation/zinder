@@ -100,18 +100,22 @@ def receive(lines, methods, *, summary=False, on_message=None):
                 result['status'] = int(outcome)
                 require(0 <= result['status'] <= 16, 'invalid gRPC status')
                 require(result['sealed_bytes'] > 0, 'missing sealed response')
-                require(result['grpc_bytes'] >= result['messages'] * 5, 'truncated probe frame count')
-                if not summary:
-                    require(result['last_ns'] == last_message[i] and
-                            result['messages'] == len(replies[i]) and result['grpc_bytes'] ==
-                            sum(5 + len(msg) for msg in replies[i]), 'probe message counts disagree')
             else:
                 require(known_failure(outcome), 'invalid probe failure')
                 result['error'] = outcome
+            require(result['grpc_bytes'] >= result['messages'] * 5, 'truncated probe frame count')
+            if not summary:
+                # A failure may count bytes of an incomplete or rejected next frame.
+                framed = sum(5 + len(msg) for msg in replies[i])
+                require(result['last_ns'] == last_message[i] and
+                        result['messages'] == len(replies[i]) and
+                        (result['grpc_bytes'] == framed if kind == 'D' else result['grpc_bytes'] >= framed),
+                        'probe message counts disagree')
             require(result['head_ns'] <= result['total_ns'] and
                     result['first_ns'] <= result['last_ns'] <= result['total_ns'] and
                     result['max_gap_ns'] <= result['last_ns'] - result['first_ns'] and
-                    (not result['messages'] or result['head_ns'] <= result['first_ns']),
+                    (result['head_ns'] <= result['first_ns'] if result['messages'] else
+                     not result['last_ns']),
                     'invalid probe timing')
             results[i] = dict(method=methods[i], **result)
         else:
