@@ -108,7 +108,7 @@ const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_
 /// a row. Running these reads together makes a request wait for about one
 /// read per this many addresses instead of one per address, and the bound
 /// keeps one request from taking more than this many blocking-pool threads.
-const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 64;
+const ADDRESS_UTXO_FIRST_READ_CONCURRENCY: usize = 16;
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
 ///
 /// The stream remembers each id it sent so it can skip repeats, and that set
