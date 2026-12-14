@@ -34,6 +34,17 @@ class Command(unittest.TestCase):
         self.assertNotIn('gateway', result)
         self.assertNotIn('sensitive', self.output.read_text() + errors.getvalue())
 
+    def test_mining_failure_identifies_the_step_and_redacts_the_command(self):
+        def fail_mining(result):
+            result['stage'] = 'readers'
+            raise regtest.fleet.MiningFailed(7, 'sensitive endpoint', output='sensitive payload')
+
+        errors = StringIO()
+        with patch.object(regtest, 'run', side_effect=fail_mining), redirect_stderr(errors):
+            self.assertEqual(regtest.main(self.args), 1)
+        self.assertIn('miner exit status 7', errors.getvalue())
+        self.assertNotIn('sensitive', self.output.read_text() + errors.getvalue())
+
     def test_teardown_failure_keeps_observations_and_fails_the_run(self):
         def finish(result):
             result.update(stage='teardown', calls=[dict(method='GetBlock', status=0)])

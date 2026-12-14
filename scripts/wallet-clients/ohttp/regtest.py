@@ -54,7 +54,10 @@ def main(argv=None):
             run(result)
             result['outcome'] = 'passed'
         except Exception as error:
-            reason = str(error) if isinstance(error, probe.CheckFailed) else type(error).__name__
+            if isinstance(error, fleet.MiningFailed):
+                reason = f'miner exit status {error.returncode}'
+            else:
+                reason = str(error) if isinstance(error, probe.CheckFailed) else type(error).__name__
             print(f"OHTTP check failed during {result['stage']} ({reason})", file=sys.stderr)
             return 1
         finally:

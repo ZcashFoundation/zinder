@@ -1,5 +1,6 @@
 """Contract checks for the disposable OHTTP route and its streaming probe."""
 
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -7,11 +8,13 @@ import tempfile
 import tomllib
 from types import SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from blocks import SERVICE, _METHODS
 from fleet import COMMAND_TIMEOUT
 from probe import CheckFailed
+import transport
 from transport import Route, check_relay_headers, composition, settings
 
 
@@ -39,6 +42,82 @@ class Measurements(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(CheckFailed, 'qualification'):
                         route.call('GetSubtreeRoots')
+
+
+def health_response(body=b''):
+    response = io.BytesIO(body)
+    response.status = 200
+    return response
+
+
+class Startup(unittest.TestCase):
+    READERS = ['10.252.1.2:9067', '10.252.1.3:9067']
+
+    def enter(self, replies):
+        """Start a Route against stubbed Docker and relay health, returning its observations."""
+        with tempfile.TemporaryDirectory() as name:
+            fleet = SimpleNamespace(directory=Path(name) / 'fleet', gateway_ip='192.0.2.1', network='private',
+                                    readers=self.READERS)
+            route = Route(fleet, Path(name) / 'bin')
+            commands, urls = [], []
+
+            def compose(*args):
+                commands.append(args)
+                if args[-1] == 'DBSIZE':
+                    return '0'
+                if args[-2:] == ('ahostsv4', 'readers'):
+                    return '\n'.join(f"{peer.split(':')[0]} STREAM readers" for peer in self.READERS)
+                if args[-2:] == ('ahostsv4', 'relay'):
+                    return '10.253.0.4 STREAM relay\n10.253.0.4 DGRAM\n10.253.0.4 RAW'
+                return 'container' if args[:2] == ('ps', '-q') else ''
+
+            def open_health(url, timeout):
+                urls.append((url, timeout))
+                reply = next(replies)
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+
+            clock = SimpleNamespace(monotonic=iter(range(100)).__next__, sleep=lambda _: None)
+            with patch.object(route, 'compose', side_effect=compose), \
+                    patch.object(route, 'wait_replica'), patch.object(route, 'probe') as probe, \
+                    patch('transport.fetch', return_value='ok'), \
+                    patch.object(transport.HTTP, 'open', side_effect=open_health), \
+                    patch.object(transport.fixture, 'time', clock), \
+                    patch('transport.fixture.verify_owner') as verify, patch('transport.verify_removed'):
+                try:
+                    with route:
+                        entered = route.directory.exists()
+                    error = None
+                except RuntimeError as failure:
+                    entered, error = False, failure
+            return SimpleNamespace(entered=entered, error=error, commands=commands, urls=urls,
+                                   probe=probe, verify=verify, directory=route.directory)
+
+    def test_delayed_relay_health_is_awaited_before_the_route_is_used(self):
+        refused = urllib.error.URLError(ConnectionRefusedError())
+        unavailable = urllib.error.HTTPError('http://relay', 503, 'unavailable', None, io.BytesIO())
+        self.addCleanup(unavailable.close)
+        outcome = self.enter(iter([refused, unavailable, health_response()]))
+        self.assertTrue(outcome.entered)
+        self.assertIsNone(outcome.error)
+        self.assertEqual(outcome.urls, [('http://10.253.0.4:8081/health', 5)] * 3)
+        self.assertIn(('exec', '-T', 'client', 'getent', 'ahostsv4', 'relay'), outcome.commands)
+        outcome.probe.assert_not_called()
+        self.assertFalse(outcome.directory.exists())
+
+    def test_relay_that_never_reports_ready_tears_down_before_any_call(self):
+        never = iter(lambda: urllib.error.URLError(ConnectionRefusedError()), None)
+        for replies in (never, iter(lambda: health_response(b'starting'), None)):
+            with self.subTest(replies=replies):
+                outcome = self.enter(replies)
+                self.assertFalse(outcome.entered)
+                self.assertRegex(str(outcome.error), 'readiness deadline')
+                self.assertTrue(outcome.urls)
+                outcome.probe.assert_not_called()
+                outcome.verify.assert_called_once()
+                self.assertEqual(outcome.commands[-1][0], 'down')
+                self.assertFalse(outcome.directory.exists())
 
 
 class Isolation(unittest.TestCase):

@@ -1,5 +1,6 @@
 """One disposable external relay, gateway, and replicated replay store."""
 
+import ipaddress
 import json
 import os
 import secrets
@@ -26,6 +27,7 @@ WAIT_MS = 100
 SEALED_TARGET = 256 << 20
 RANGE_IDLE_NS = 20 * 10**9
 RANGE_TOTAL_NS = 80 * 10**9
+RELAY_PORT = 8081
 RELAY_HEADERS = {'content-type', 'content-length', 'host', 'user-agent', 'x-relay-secret',
                  'x-request-id', 'accept'}
 
@@ -101,6 +103,11 @@ def fetch(url):
         return response.read().decode()
 
 
+def relay_ready(url):
+    with HTTP.open(url, timeout=5) as response:
+        return response.status == 200 and not response.read(1)
+
+
 def samples(url):
     return [sample for group in text_string_to_metric_families(fetch(url + '/metrics'))
             for sample in group.samples]
@@ -166,6 +173,11 @@ class Route:
                     {peer.split(':')[0] for peer in self.fleet.readers}, 'gateway DNS differs from reader set')
             self.client = self.compose('ps', '-q', 'client')
             fixture.wait(lambda: fetch(self.gateway + '/health/live'), bool, 30)
+            relay = self.compose('exec', '-T', 'client', 'getent', 'ahostsv4', 'relay')
+            addresses = {line.split()[0] for line in relay.splitlines()}
+            require(len(addresses) == 1, 'relay must resolve to one wallet address')
+            url = f'http://{ipaddress.IPv4Address(addresses.pop())}:{RELAY_PORT}/health'
+            fixture.wait(lambda: relay_ready(url), bool, 30)
             return self
         except BaseException:
             self.close()

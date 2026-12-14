@@ -95,13 +95,17 @@ python -B scripts/wallet-clients/ohttp/regtest.py --output .tmp/ohttp/result.jso
 Choose a new output file for each run. A successful run exits zero and
 writes `"outcome": "passed"` after teardown. On failure, check the last
 stage and the counts in the JSON file. The result omits payloads, private
-addresses, and keys.
+addresses, and keys. If mining fails, the command reports the miner's
+exit status and suppresses node output that could contain payloads.
 
-The client can reach only the relay simulator. The gateway starts with an
-empty Redis cache and a separate replay database on the same Redis server,
-with one replica. Only the gateway side of this route joins the private
-reader network. The host checks both readers directly against the same
-frozen Zebra tip.
+The client can reach only the relay simulator. Before the first request,
+the fixture resolves the relay from the client container and waits for
+its health endpoint. The client makes one attempt per request.
+
+The gateway starts with an empty Redis cache and a separate replay
+database on the same Redis server, with one replica. Only the gateway
+side of this route joins the private reader network. The host checks both
+readers directly against the same frozen Zebra tip.
 
 The first calls compare the latest block, a 1,152-block range across
 Ironwood activation, and the first Ironwood subtree with the readers and
