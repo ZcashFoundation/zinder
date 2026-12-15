@@ -9,7 +9,10 @@
 //! (`ChainView::outpoint_spend_status`) and librustzcash
 //! `TransactionDataRequest::GetSpendingTx`.
 
-use std::{num::NonZeroU16, sync::Arc};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    sync::Arc,
+};
 
 use eyre::eyre;
 use parking_lot::Mutex;
@@ -20,6 +23,7 @@ use zinder_core::{
     TransactionId, TransactionVersion, TransparentInputFact, TransparentInputKind,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
     TransparentOutputFact, TransparentSpendFact, TransparentUnspentOutput,
+    wire::encode_post_quantum_lookup,
 };
 use zinder_proto::capabilities::WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V2;
 use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
@@ -28,8 +32,9 @@ use zinder_proto::v1::{chain, ops, wallet};
 use zinder_proto::wire::{outpoint_message, transparent_outpoint_spend_status_entry_from_message};
 use zinder_query::{
     NativeIndexGrpcAdapter, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
-    SpendStatusReadEnd, StorageReadError, WalletEndpointMetadata, WalletProjectionReader,
-    WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    SpendStatusReadEnd, StorageReadError, TransparentAddressTxIdsInRangeRequest,
+    WalletEndpointMetadata, WalletProjectionReader, WalletQueryApi, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
@@ -353,6 +358,263 @@ async fn miss_on_checkpointed_history_reports_history_unavailable() -> eyre::Res
         );
     }
     Ok(())
+}
+
+/// A store whose history starts after a checkpoint refuses transparent tx-id
+/// ranges that reach below its first retained height instead of pretending
+/// earlier history is empty.
+#[tokio::test]
+async fn checkpointed_history_rejects_transparent_tx_ids_in_excluded_range() -> eyre::Result<()> {
+    let first_retained_height = BlockHeight::new(2);
+    let spend_chain = spend_chain_created_at(first_retained_height)?;
+    let writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&spend_chain.chain).with_history_floor(BlockHeight::new(1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (wallet_query, _store_fixture) = serving_query_from(writer.into_serving_store_fixture()?)?;
+    let visible_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
+    let lock_hash = TransparentLockHash::of_script_pub_key(SCRIPT_PUB_KEY);
+
+    for at_epoch_id in [None, Some(visible_epoch.id)] {
+        let excluded = wallet_query
+            .transparent_address_tx_ids_in_range(
+                TransparentAddressTxIdsInRangeRequest {
+                    lock_hash,
+                    start_height: BlockHeight::new(1),
+                    end_height: BlockHeight::new(3),
+                    max_entries: NonZeroU32::MAX,
+                    from_cursor: None,
+                },
+                at_epoch_id,
+            )
+            .await;
+        assert!(
+            matches!(
+                excluded,
+                Err(QueryError::CanonicalHistoryUnavailable {
+                    first_available_height
+                }) if first_available_height == first_retained_height
+            ),
+            "expected the history floor for pin {at_epoch_id:?}, got {excluded:?}"
+        );
+
+        let retained = wallet_query
+            .transparent_address_tx_ids_in_range(
+                TransparentAddressTxIdsInRangeRequest {
+                    lock_hash,
+                    start_height: first_retained_height,
+                    end_height: BlockHeight::new(3),
+                    max_entries: NonZeroU32::MAX,
+                    from_cursor: None,
+                },
+                at_epoch_id,
+            )
+            .await?;
+        assert_eq!(retained.artifacts.len(), 2);
+        let retained_tx_ids: Vec<_> = retained
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.transaction_id)
+            .collect();
+        assert_checkpointed_history_cursor_continuation(
+            &wallet_query,
+            lock_hash,
+            first_retained_height,
+            at_epoch_id,
+            &retained_tx_ids,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn assert_checkpointed_history_cursor_continuation(
+    wallet_query: &WalletServingQuery<()>,
+    lock_hash: TransparentLockHash,
+    first_retained_height: BlockHeight,
+    at_epoch_id: Option<zinder_core::ChainEpochId>,
+    retained_tx_ids: &[TransactionId],
+) -> eyre::Result<()> {
+    let page_one = wallet_query
+        .transparent_address_tx_ids_in_range(
+            TransparentAddressTxIdsInRangeRequest {
+                lock_hash,
+                start_height: first_retained_height,
+                end_height: BlockHeight::new(3),
+                max_entries: NonZeroU32::MIN,
+                from_cursor: None,
+            },
+            at_epoch_id,
+        )
+        .await?;
+    assert_eq!(page_one.artifacts.len(), 1);
+    let cursor = page_one
+        .next_cursor
+        .ok_or_else(|| eyre!("expected continuation cursor after first retained entry"))?;
+
+    // Resuming from a valid cursor ignores start_height = 0 even on a checkpointed store.
+    let page_two = wallet_query
+        .transparent_address_tx_ids_in_range(
+            TransparentAddressTxIdsInRangeRequest {
+                lock_hash,
+                start_height: BlockHeight::new(0),
+                end_height: BlockHeight::new(3),
+                max_entries: NonZeroU32::MIN,
+                from_cursor: Some(cursor),
+            },
+            at_epoch_id,
+        )
+        .await?;
+    assert_eq!(page_two.artifacts.len(), 1);
+    assert_eq!(
+        [
+            page_one.artifacts[0].transaction_id,
+            page_two.artifacts[0].transaction_id,
+        ]
+        .as_slice(),
+        retained_tx_ids
+    );
+    Ok(())
+}
+
+/// Checkpointed native gRPC history reads enforce bounds on fresh calls and
+/// allow cursor continuations with `start_height = 0`.
+#[tokio::test]
+async fn native_endpoint_checkpointed_history_bounds_and_cursor_continuation() -> eyre::Result<()> {
+    let first_retained_height = BlockHeight::new(2);
+    let (adapter, _store_fixture, address) =
+        checkpointed_pq_history_adapter(first_retained_height)?;
+    let address_lookup = wallet::AddressLookup {
+        selector: Some(wallet::address_lookup::Selector::Address(address)),
+    };
+    let Err(excluded) = WalletIndexService::transparent_address_tx_ids_in_range(
+        &adapter,
+        Request::new(wallet::TransparentAddressTxIdsInRangeRequest {
+            address: Some(address_lookup.clone()),
+            start_height: 1,
+            end_height: 3,
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        }),
+    )
+    .await
+    else {
+        return Err(eyre!(
+            "expected FAILED_PRECONDITION for fresh range below first_available_height"
+        ));
+    };
+    assert_eq!(excluded.code(), Code::FailedPrecondition);
+    assert_eq!(
+        excluded
+            .get_error_details()
+            .error_info()
+            .map(|info| info.reason.as_str()),
+        Some("CANONICAL_HISTORY_UNAVAILABLE")
+    );
+
+    let (page_one_heights, page_one_cursor) = collect_native_history_page(
+        &adapter,
+        wallet::TransparentAddressTxIdsInRangeRequest {
+            address: Some(address_lookup.clone()),
+            start_height: first_retained_height.value(),
+            end_height: 3,
+            max_entries: 1,
+            from_cursor: Vec::new(),
+        },
+    )
+    .await?;
+    assert_eq!(page_one_heights, vec![2]);
+    assert_ne!(page_one_cursor, [] as [u8; 0]);
+
+    let (page_two_heights, page_two_cursor) = collect_native_history_page(
+        &adapter,
+        wallet::TransparentAddressTxIdsInRangeRequest {
+            address: Some(address_lookup),
+            start_height: 0,
+            end_height: 3,
+            max_entries: 1,
+            from_cursor: page_one_cursor,
+        },
+    )
+    .await?;
+    assert_eq!(page_two_heights, vec![3]);
+    assert_eq!(page_two_cursor, [] as [u8; 0]);
+    Ok(())
+}
+
+fn checkpointed_pq_history_adapter(
+    first_retained_height: BlockHeight,
+) -> eyre::Result<(
+    NativeIndexGrpcAdapter<WalletServingQuery<()>>,
+    zinder_testkit::WalletServingStoreFixture,
+    String,
+)> {
+    let commitment = [0x5c; 32];
+    let address = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &commitment);
+    let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let b2 = chain
+        .block_at(first_retained_height)
+        .cloned()
+        .ok_or_else(|| eyre!("missing block 2"))?;
+    let b3 = chain
+        .block_at(BlockHeight::new(3))
+        .cloned()
+        .ok_or_else(|| eyre!("missing block 3"))?;
+    let tx_b = TransactionId::from_bytes([0x82; 32]);
+    let mut rows_b =
+        FixtureTransactionRows::from_raw_transaction(tx_b, b2.height, b2.hash, 0, vec![0xB2]);
+    rows_b.facts.public_facts.version = TransactionVersion::V7;
+    rows_b.facts.transparent_outputs = vec![TransparentOutputFact::post_quantum(
+        0, 5_000, 0, 1, commitment,
+    )];
+    let tx_c = TransactionId::from_bytes([0x83; 32]);
+    let mut rows_c =
+        FixtureTransactionRows::from_raw_transaction(tx_c, b3.height, b3.hash, 0, vec![0xC3]);
+    rows_c.facts.public_facts.version = TransactionVersion::V7;
+    rows_c.post_quantum_inputs = vec![TransparentInputFact::new(
+        0,
+        TransparentOutPoint::new(tx_b, 0),
+    )];
+    chain = chain
+        .with_transaction_rows(rows_b)
+        .with_transaction_rows(rows_c);
+
+    let writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (wallet_query, store_fixture) = serving_query_from(writer.into_serving_store_fixture()?)?;
+    Ok((
+        NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default()),
+        store_fixture,
+        address,
+    ))
+}
+
+async fn collect_native_history_page(
+    adapter: &NativeIndexGrpcAdapter<WalletServingQuery<()>>,
+    request: wallet::TransparentAddressTxIdsInRangeRequest,
+) -> eyre::Result<(Vec<u32>, Vec<u8>)> {
+    use tokio_stream::StreamExt as _;
+    use wallet::transparent_address_tx_ids_chunk::Body;
+
+    let mut stream =
+        WalletIndexService::transparent_address_tx_ids_in_range(adapter, Request::new(request))
+            .await?
+            .into_inner();
+    let mut heights = Vec::new();
+    let mut cursor = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk?.body {
+            Some(Body::Header(_)) => {}
+            Some(Body::Item(entry)) => {
+                heights.push(entry.block_height);
+                cursor = entry.cursor;
+            }
+            None => return Err(eyre!("history chunk omitted body")),
+        }
+    }
+    Ok((heights, cursor))
 }
 
 /// The projection tracks post-quantum coins like script coins, so a spend

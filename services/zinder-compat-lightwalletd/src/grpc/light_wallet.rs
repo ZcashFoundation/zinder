@@ -36,21 +36,21 @@ use zinder_query::{
     ForwardedReadLimit, ForwardedReadRefused, ForwardedResponseKind, ForwardedResponsePermit,
     ForwardedTransactionError, LightWalletNodeQuery, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES,
     MinedTransactionDigest, QueryError, ServedCanonicalReader, StorageReadError, SubtreeRoots,
-    VerifiedNodeTarget, read_on_blocking_thread, status_from_query_error,
+    VerifiedNodeTarget, parse_transparent_lookup, read_on_blocking_thread, status_from_query_error,
 };
 use zinder_runtime::RetryPushback;
 use zinder_source::{
     SourceError, SourceTransparentUnspentOutput, SourceTransparentUtxoPage,
     TransactionBroadcaster as _, TransparentAddressLookup, TransparentAddressRowLimit,
-    ZebraJsonRpcSource,
+    ZebraJsonRpcSource, parse_transparent_receiver,
 };
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
 use super::{
     AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, CompatBackend,
     GrpcStream, LightwalletdGrpcAdapter, SubtreeRootReads, address_utxo_height_limit_exceeded,
-    lightwalletd_tree_state_from_hex, parse_compat_balance_address,
-    parse_compat_receivable_address, reject_future_tree_state_height, reject_genesis_tree_state,
+    lightwalletd_tree_state_from_hex, parse_compat_receivable_address,
+    reject_future_tree_state_height, reject_genesis_tree_state, require_post_quantum_index,
     standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
     tree_state_status, u32_to_usize, wire_decode_error_to_status,
 };
@@ -371,8 +371,11 @@ impl NodeBackedLightWallet {
     ) -> Result<lightwalletd::Balance, Status> {
         let network = self.slot.capture().network();
         let mut distinct = HashMap::new();
+        let mut post_quantum = false;
         while let Some(address) = addresses.next().await {
-            let receiver = parse_compat_balance_address(&address?, network, false)?;
+            let receiver = parse_transparent_lookup(&address?, network)
+                .map_err(|error| status_from_query_error(&error))?;
+            post_quantum |= receiver.is_post_quantum();
             distinct.insert(receiver.lock_hash(), receiver);
             if distinct.len() > u32_to_usize(MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES) {
                 return Err(status_from_query_error(
@@ -385,6 +388,9 @@ impl NodeBackedLightWallet {
         }
         if distinct.is_empty() {
             return Err(Status::invalid_argument(super::EMPTY_BALANCE_ADDRESSES));
+        }
+        if post_quantum {
+            require_post_quantum_index(false)?;
         }
         let lookup = TransparentAddressLookup::new(network, distinct.into_values())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -435,8 +441,15 @@ impl NodeBackedLightWallet {
         }
         let network = self.slot.capture().network();
         let mut addresses = Vec::with_capacity(request.addresses.len());
+        let mut post_quantum = false;
         for text in request.addresses {
-            addresses.push(parse_compat_receivable_address(&text, network, false)?);
+            let receiver = parse_transparent_receiver(&text, network)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            post_quantum |= receiver.is_post_quantum();
+            addresses.push(receiver);
+        }
+        if post_quantum {
+            require_post_quantum_index(false)?;
         }
         let lookup = TransparentAddressLookup::new(network, addresses)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;

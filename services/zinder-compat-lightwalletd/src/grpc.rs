@@ -975,22 +975,22 @@ where
             .await
             .map_err(|error| status_from_query_error(&error))?;
         merge.hold = hold;
-        let mut seen_addresses = HashSet::new();
+        let mut seen_lock_hashes = HashSet::new();
         let mut distinct_addresses = Vec::new();
         let mut post_quantum = false;
         for address in request.addresses {
-            if !seen_addresses.insert(address.clone()) {
+            let receiver =
+                parse_transparent_receiver(&address, visible_tip_block.chain_epoch.network)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let lock_hash = receiver.lock_hash();
+            if !seen_lock_hashes.insert(lock_hash) {
                 continue;
             }
-            let receiver = parse_compat_receivable_address(
-                &address,
-                visible_tip_block.chain_epoch.network,
-                self.wallet_address_index,
-            )?;
             post_quantum |= receiver.is_post_quantum();
-            distinct_addresses.push((address, receiver.lock_hash()));
+            distinct_addresses.push((receiver.canonical_text(), lock_hash));
         }
         if post_quantum {
+            require_post_quantum_index(self.wallet_address_index)?;
             self.require_post_quantum_schedule().await?;
         }
         let address_count = distinct_addresses.len();
@@ -1086,8 +1086,8 @@ where
         while let Some(address) = addresses.next().await {
             let address = address?;
             let lock_hash = if has_post_quantum_lookup_prefix(&address) {
-                let receiver =
-                    parse_compat_balance_address(&address, network, self.wallet_address_index)?;
+                let receiver = parse_transparent_lookup(&address, network)
+                    .map_err(|error| status_from_query_error(&error))?;
                 post_quantum = true;
                 receiver.lock_hash()
             } else {
@@ -1106,6 +1106,7 @@ where
             .await
             .map_err(|error| status_from_query_error(&error))?;
         if post_quantum {
+            require_post_quantum_index(self.wallet_address_index)?;
             self.require_post_quantum_schedule().await?;
         }
         let balance = self
@@ -1177,29 +1178,23 @@ fn parse_compat_receivable_address(
 ) -> Result<TransparentReceiver, Status> {
     let receiver = parse_transparent_receiver(text, network)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    admit_compat_receiver(receiver, text, wallet_address_index)
+    admit_compat_receiver(receiver, wallet_address_index)
 }
 
-/// Parses an address for a balance read with native wallet errors.
-fn parse_compat_balance_address(
-    text: &str,
-    network: Network,
-    wallet_address_index: bool,
-) -> Result<TransparentReceiver, Status> {
-    let receiver =
-        parse_transparent_lookup(text, network).map_err(|error| status_from_query_error(&error))?;
-    admit_compat_receiver(receiver, text, wallet_address_index)
+fn require_post_quantum_index(wallet_address_index: bool) -> Result<(), Status> {
+    if wallet_address_index {
+        Ok(())
+    } else {
+        Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED))
+    }
 }
 
 fn admit_compat_receiver(
     receiver: TransparentReceiver,
-    text: &str,
     wallet_address_index: bool,
 ) -> Result<TransparentReceiver, Status> {
-    if let TransparentReceiver::PostQuantum(lookup) = &receiver
-        && (!wallet_address_index || text != lookup.canonical())
-    {
-        return Err(Status::unimplemented(POST_QUANTUM_ADDRESS_UNIMPLEMENTED));
+    if receiver.is_post_quantum() {
+        require_post_quantum_index(wallet_address_index)?;
     }
     Ok(receiver)
 }

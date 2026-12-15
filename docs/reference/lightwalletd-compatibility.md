@@ -288,7 +288,7 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. Only `GetBlockRange` requests that include `TRANSPARENT` fall back to reconstructing canonical `zinder_core::CompactBlock` rows under the normal chunk budget.
 
-For both range methods, repeated pool values select a pool once, and unrecognized numeric values select no transactions. A list containing only unrecognized values still returns every requested block with an empty `vtx`. A mixed list selects the recognized pools.
+For both range methods, repeated pool values select a pool once. Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT` before checking support. Otherwise, raw `PoolType` 5 (post-quantum) is handled explicitly while `pqCompactSupport` is false: `GetBlockRange` rejects `PoolType` 5 with `UNIMPLEMENTED`, and `GetBlockRangeNullifiers` ignores it like `TRANSPARENT` (falling back to the default shielded pools when no other recognized pool is requested).
 
 A Sapling-only request includes transactions with Sapling outputs even when they have no Sapling spends. For those transactions, the response contains only the transaction’s position in the block, its ID, and its fee.
 
@@ -300,7 +300,7 @@ These outcomes fail the call before any block is sent:
 | --- | --- |
 | Missing bound or height above `uint32` | `INVALID_ARGUMENT` |
 | No block-range stream slot returned within 10 seconds, or the queue for one is full | `UNAVAILABLE` |
-| An admitted request includes `POOL_TYPE_INVALID` (0) | `UNKNOWN` |
+| An admitted request includes `POOL_TYPE_INVALID` (0) or an unrecognized numeric value outside `{1, 2, 3, 4, 5}` | `INVALID_ARGUMENT` |
 | Higher bound above the visible tip, once the [tip wait](#waiting-for-a-height-just-past-the-tip) ends | `OUT_OF_RANGE` |
 | One of the first 1,000 heights the stream would send is outside retained history, including height 0 | `NOT_FOUND` |
 | A block missing inside retained history, where the read of the first chunk reaches it | `UNAVAILABLE` |
@@ -510,7 +510,7 @@ Both methods resolve `range` the way lightwalletd does on Zebra:
 
 lightwalletd rejects a span wider than 10,000,000 blocks. Zinder clamps the end to the tip and serves it, so a request with `end = u64::MAX` succeeds.
 
-Wallet serving uses the local lock-hash index for script and [post-quantum](#post-quantum-addresses) addresses. It includes funding and spending transactions even when the spend has no output to that address. Both methods return full mined transaction bytes and heights. Wallet serving pins the history to one epoch. It reads 1,000 entries at a time and streams transactions in canonical order, overlapping up to 8 transaction reads ahead of the client (capped at the `history` forwarded-read allowance when bodies are fetched from the node). A stream still reading one minute after a new block replaces its epoch ends with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+Wallet serving uses the local lock-hash index for script and [post-quantum](#post-quantum-addresses) addresses. It includes funding and spending transactions even when the spend has no output to that address. Both methods return full mined transaction bytes and heights. Wallet serving pins the history to one epoch. It reads 1,000 entries at a time and streams transactions in canonical order, overlapping up to 8 transaction reads ahead of the client (capped at the `history` forwarded-read allowance when bodies are fetched from the node). A stream still reading one minute after a new block replaces its epoch ends with `CHAIN_EPOCH_PIN_UNAVAILABLE`. On a checkpointed store whose history starts above genesis, a range whose start precedes the first retained height fails before streaming with `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`.
 
 Light-wallet serving bounds forwarded history to the captured tip and releases the reader before the node calls. It checks the node's hash at that tip's height before and after each ID lookup. For each returned transaction, it reads the indexed `transaction_location` record first. The location must fall inside the page's height range and follow the previous row in canonical order. The body then comes from the verified cache or the node, checked against the record's block and digest. Rows need no tip check of their own, because each one is bound to the served view through its local record. The stream checks the tip once more before it ends. These checks validate returned rows. Completeness still depends on the node's address index, and a fork the node leaves and returns to between the two hash checks can go undetected. The stream is best-effort.
 
@@ -628,18 +628,20 @@ Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport
 When it is true, the RocksDB `wallet` preset serves that address through
 `GetTaddressTransactions`, `GetTaddressTxids`, `GetTaddressBalance`,
 `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`.
-The address must be the canonical lowercase ZIP 316 Revision 2 string
-(`tu1`, `tutest1`, or `turegtest1` for the served network), with one
-post-quantum receiver (typecode `0x04`, a scheme byte, and a 32-byte
-commitment) and no metadata.
+The address must be a valid ZIP 316 Revision 2 string (`tu1`, `tutest1`, or
+`turegtest1` for the served network) holding a single post-quantum receiver
+(typecode `0x04`, a scheme byte, and a 32-byte commitment) and optional valid
+metadata, in all-lowercase or all-uppercase Bech32m. Indexed UTXO replies return
+the canonical lowercase lookup string in `GetAddressUtxosReply.address`, and
+UTXO merges deduplicate addresses by lock hash.
 
-RocksDB and PostgreSQL `light-wallet` serving return `UNIMPLEMENTED` before
-forwarding a valid post-quantum address. PostgreSQL supports only
-`light-wallet` on this service. Indexed serving also returns
-`UNIMPLEMENTED` when NU8 is absent from the admitted schedule or when an
-otherwise valid address uses a noncanonical form, including an address with
-a companion receiver. Wrong-network and
-malformed addresses return `INVALID_ARGUMENT`.
+RocksDB and PostgreSQL `light-wallet` serving validate all requested addresses
+first (rejecting multi-receiver unified addresses, companion Orchard or
+unrecognized data receivers, wrong-network addresses, and malformed encodings
+with `INVALID_ARGUMENT`), and return `UNIMPLEMENTED` for valid post-quantum
+addresses when NU8 is absent from the admitted schedule or when wallet address
+indexing is unavailable. PostgreSQL supports only `light-wallet` on this
+service.
 
 The vendored v0.6.0 schema carries two additive fields from the
 [post-quantum protocol draft](https://github.com/zcash/lightwallet-protocol/pull/39).
@@ -687,7 +689,7 @@ When suffixes overlap, the shortest matching suffix takes precedence, as in Go l
 
 Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
+Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction; otherwise raw `PoolType` 5 fails with `UNIMPLEMENTED` while compact post-quantum projection is unsupported. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 

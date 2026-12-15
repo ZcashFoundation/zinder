@@ -152,7 +152,7 @@ with a `type` and `subject`.
 | `DEPENDENCY_NOT_CONFIGURED` | An explorer request needs a dependency that is not configured: the canonical store, a materialized view, or a wallet query endpoint. Waiting never clears it. |
 | `NODE_CAPABILITY_MISSING` | The node lacks a capability the request needs: broadcast, or a read forwarded to a node that cannot answer it, such as an address lookup on a node without transparent address indexes or a post-quantum lookup string the node cannot parse. Retrying the same node never clears it. |
 | `EXPLORER_PRECONDITION_UNSATISFIED` | An explorer read cannot serve the requested transaction or block state. It includes an epoch pin that `BlockTransactions` or a block-production method cannot serve, and a `BlockDetail` hash whose block the views have replaced or not yet applied at the epoch the read resolved ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). |
-| `CANONICAL_HISTORY_UNAVAILABLE` | The store's history starts at a checkpoint, so a transaction lookup or `TransparentOutpointSpendStatus` miss cannot prove an absence. An unpinned lookup checks the live mempool first. Metadata: `first_available_height`. Client policy: `OperatorActionRequired`. A store with complete history answers with a proven absence instead. |
+| `CANONICAL_HISTORY_UNAVAILABLE` | The store's history starts at a checkpoint, so a transaction lookup, `TransparentOutpointSpendStatus` miss, or transparent address history range reaching below the checkpoint cannot prove an absence or complete history. An unpinned transaction lookup checks the live mempool first. Metadata: `first_available_height`. Client policy: `OperatorActionRequired`. A store with complete history answers with a proven absence instead. |
 
 ### `NOT_FOUND`
 

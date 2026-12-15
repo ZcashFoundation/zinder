@@ -468,7 +468,7 @@ An address is given as an `AddressLookup`: either the 32-byte lock hash its outp
 Address text is one of:
 
 - A P2PKH or P2SH address in base58 form, at most 64 bytes.
-- A post-quantum lookup string, at most 256 bytes, in all-lowercase or all-uppercase text. It names one post-quantum key, and a transparent read ignores any other receiver it holds.
+- A post-quantum lookup string, at most 256 bytes, in all-lowercase or all-uppercase text holding a single post-quantum receiver (`0x04`) and optional valid metadata. Any companion data receiver is refused.
 
 Text is taken exactly as sent: leading or trailing whitespace is refused, never trimmed, and oversized text is refused before decoding. Any other text, an invalid address, a TEX address, or an address for another network fails with `INVALID_ARGUMENT` and `INVALID_ADDRESS`. `zinder_client::TransparentLockHash::of_address` applies the same rules before a request is sent, and its `TransparentAddressError` tells a wrong network, an address without a transparent lock, and malformed text apart. Balance, unspent outputs, history, and spend status read script and post-quantum coins alike.
 

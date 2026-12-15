@@ -227,34 +227,34 @@ fn post_quantum_lookup_string_classifies_as_a_transparent_address() -> Result<()
     Ok(())
 }
 
-/// An Orchard receiver beside the post-quantum receiver is reported as the
-/// shielded part of the unified address, and the post-quantum part stays a
-/// routable transparent candidate.
+/// An Orchard receiver beside the post-quantum receiver is decomposed as a unified address.
+///
+/// The post-quantum receiver and Orchard receiver are both listed inside the unified
+/// classification without admitting the string itself as a transparent lookup candidate.
 #[test]
 fn orchard_beside_post_quantum_reports_both_receivers() -> Result<()> {
     let (address, _) = regtest_lookup_vector("orchard_and_pq")?;
     let (_, post_quantum_only) = regtest_lookup_vector("pq_only")?;
     let post_quantum_only = post_quantum_only.ok_or_else(|| eyre!("pq_only is a lookup string"))?;
     let candidates = classify_search_input(&address, Network::ZcashRegtest);
-    let [
-        SearchClassification::TransparentAddress(transparent),
-        SearchClassification::UnifiedAddress(unified),
-    ] = candidates.as_slice()
-    else {
+    let [SearchClassification::UnifiedAddress(unified)] = candidates.as_slice() else {
         return Err(eyre!("{candidates:?}"));
     };
-    assert_eq!(transparent.canonical_form, post_quantum_only);
-    assert!(transparent.post_quantum.is_some());
     assert_eq!(unified.canonical_form, address);
     assert_eq!(unified.network, Network::ZcashRegtest);
     assert_eq!(unified.receivers.len(), 2);
-    assert!(
-        unified
-            .receivers
-            .contains(&UnifiedAddressReceiverClassification::PostQuantum(
-                transparent.clone()
-            ))
-    );
+    let pq_receiver = unified
+        .receivers
+        .iter()
+        .find_map(|receiver| match receiver {
+            UnifiedAddressReceiverClassification::PostQuantum(transparent) => Some(transparent),
+            UnifiedAddressReceiverClassification::Transparent(_)
+            | UnifiedAddressReceiverClassification::Shielded { .. }
+            | UnifiedAddressReceiverClassification::Unknown { .. } => None,
+        })
+        .ok_or_else(|| eyre!("missing PQ receiver in {:?}", unified.receivers))?;
+    assert_eq!(pq_receiver.canonical_form, post_quantum_only);
+    assert!(pq_receiver.post_quantum.is_some());
     assert!(
         unified
             .receivers
@@ -269,31 +269,29 @@ fn orchard_beside_post_quantum_reports_both_receivers() -> Result<()> {
     Ok(())
 }
 
-/// An unrecognized receiver beside the post-quantum receiver is reported as
-/// unknown, and the post-quantum part stays a routable transparent candidate.
+/// An unrecognized receiver beside the post-quantum receiver is reported as unknown.
+///
+/// The unified classification keeps both the post-quantum receiver and the unknown
+/// receiver without admitting the string itself as a standalone transparent lookup candidate.
 #[test]
 fn unrecognized_receiver_beside_post_quantum_is_reported_as_unknown() -> Result<()> {
     let (address, _) = regtest_lookup_vector("pq_and_unknown_receiver")?;
     let (_, post_quantum_only) = regtest_lookup_vector("pq_only")?;
     let post_quantum_only = post_quantum_only.ok_or_else(|| eyre!("pq_only is a lookup string"))?;
     let candidates = classify_search_input(&address, Network::ZcashRegtest);
-    let [
-        SearchClassification::TransparentAddress(transparent),
-        SearchClassification::UnifiedAddress(unified),
-    ] = candidates.as_slice()
-    else {
+    let [SearchClassification::UnifiedAddress(unified)] = candidates.as_slice() else {
         return Err(eyre!("{candidates:?}"));
     };
-    assert_eq!(transparent.canonical_form, post_quantum_only);
-    assert!(transparent.post_quantum.is_some());
     assert_eq!(unified.canonical_form, address);
-    assert_eq!(
-        unified.receivers,
-        [
-            UnifiedAddressReceiverClassification::PostQuantum(transparent.clone()),
-            UnifiedAddressReceiverClassification::Unknown { typecode: 0x05 },
-        ]
-    );
+    let [
+        UnifiedAddressReceiverClassification::PostQuantum(pq_receiver),
+        UnifiedAddressReceiverClassification::Unknown { typecode: 0x05 },
+    ] = unified.receivers.as_slice()
+    else {
+        return Err(eyre!("{:?}", unified.receivers));
+    };
+    assert_eq!(pq_receiver.canonical_form, post_quantum_only);
+    assert!(pq_receiver.post_quantum.is_some());
     Ok(())
 }
 
@@ -316,14 +314,16 @@ fn refused_lookup_strings_are_not_transparent_candidates() -> Result<()> {
     };
     assert!(hint.contains("post-quantum address prefix"), "{hint}");
 
-    let (address, _) = regtest_lookup_vector("pq_and_p2pkh")?;
-    let candidates = classify_search_input(&address, Network::ZcashRegtest);
-    assert!(
-        !candidates
-            .iter()
-            .any(|candidate| matches!(candidate, SearchClassification::TransparentAddress(_))),
-        "{candidates:?}"
-    );
+    for vector_name in ["pq_and_p2pkh", "orchard_and_pq", "pq_and_unknown_receiver"] {
+        let (address, _) = regtest_lookup_vector(vector_name)?;
+        let candidates = classify_search_input(&address, Network::ZcashRegtest);
+        assert!(
+            !candidates
+                .iter()
+                .any(|candidate| matches!(candidate, SearchClassification::TransparentAddress(_))),
+            "{vector_name}: {candidates:?}"
+        );
+    }
     Ok(())
 }
 
