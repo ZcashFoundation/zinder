@@ -169,7 +169,8 @@ RocksDB applies these codecs per data column family:
 
 | Canonical column families | Upper levels | Bottommost level and bulk SSTs | Filter |
 | --- | --- | --- | --- |
-| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block`, `block_spent_outputs`, `block_spent_output_scripts` | LZ4 | Zstandard level 3 | None |
+| `displaced_block_facts`, `live_tail_raw_block`, `block_spent_outputs`, `block_spent_output_scripts` | LZ4 | Zstandard level 3 | None |
+| `tree_state_checkpoint` | LZ4 | Zstandard level 3 | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `block_hash_index`, `transaction_location` | None | None | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `chain_epoch`, `chain_event` | LZ4 | LZ4 | Full-table Bloom (`10` bits/key) |
 | `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
