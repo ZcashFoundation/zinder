@@ -15,11 +15,11 @@ use zinder_compat_lightwalletd::{
     MempoolSurfaceError, MempoolTransactionLookup,
 };
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata,
-    CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactTransaction,
-    CompactTransactionData, CompactTransparentOutput, MempoolEntry, MempoolObservation, Network,
-    RawTransactionBytes, TransactionComponentCounts, TransactionId, TransparentOutPoint,
-    TransparentUnspentOutput, UnixTimestampMillis,
+    BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, ChainTipMetadata, CompactBlock,
+    CompactChainMetadata, CompactSaplingOutput, CompactTransaction, CompactTransactionData,
+    CompactTransparentOutput, MempoolEntry, MempoolObservation, Network, RawTransactionBytes,
+    TransactionComponentCounts, TransactionId, TransparentOutPoint, TransparentUnspentOutput,
+    UnixTimestampMillis,
     wire::{encode_branch_id_hex, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd::{
@@ -61,7 +61,7 @@ async fn current_android_sdk_rpc_contract_uses_admitted_production_pair() -> eyr
         .block_at(BLOCK_HEIGHT)
         .ok_or_else(|| eyre::eyre!("Android SDK contract fixture must contain block 1"))?
         .clone();
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         Network::ZcashRegtest.genesis_hash(),
         block.block_time_seconds,
@@ -102,7 +102,8 @@ async fn current_android_sdk_rpc_contract_uses_admitted_production_pair() -> eyr
         orchard_action_count: 0,
         ironwood_action_count: 0,
         sprout_joinsplit_count: 0,
-        transparent_input_size_bytes: 0,
+        transparent_legacy_input_size_bytes: 0,
+        transparent_pq_input_size_bytes: 0,
         transparent_output_size_bytes: 9 + u32::try_from(transparent_script.len())?,
     };
     let chain = base_chain

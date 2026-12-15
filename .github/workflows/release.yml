@@ -5,7 +5,8 @@ name: release
 # readiness, and two independent uncached binary builds per platform. The
 # reproduction also packages every release image from its archive without
 # pushing. The protected release environment is requested only after both
-# builds of every platform match byte for byte. Its one review gates crate
+# builds of every platform match byte for byte and the validated commit has
+# passed core CI, SDK packaging, and node checks. Its one review gates crate
 # publication, the first credentialed job, and every job that receives an OIDC
 # token or writes to a registry depends on it. Images package the proven
 # archive binaries without compiling again. Exact image tags and API assets are
@@ -123,7 +124,7 @@ jobs:
           retention-days: 7
 
       - name: Verify release topology
-        run: bash scripts/test-deployment-admission.sh
+        run: bash scripts/validate-deployment-admission.sh --release-workflow .github/workflows/release.yml
 
       - name: Resolve release images
         id: images
@@ -189,16 +190,8 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - name: Verify public SDK packages
-        id: package-readiness
-        continue-on-error: true
-        env:
-          PROTOC: /does/not/exist
-        run: scripts/verify-sdk-packages.sh
-
       - name: Check desired SDK release state
         id: cargo-release
-        continue-on-error: true
         uses: ZcashFoundation/cargo-release@f212e2569995d569baeb6cdeb7ed99b7602303a4 # v0.1.1
         with:
           phase: check
@@ -213,7 +206,6 @@ jobs:
         if: always()
         env:
           CARGO_RELEASE_RESULT: ${{ steps.cargo-release.outcome }}
-          PACKAGE_RESULT: ${{ steps.package-readiness.outcome }}
           PLAN: ${{ steps.cargo-release.outputs.plan }}
           REPORT: ${{ steps.cargo-release.outputs.report }}
         run: |
@@ -221,7 +213,6 @@ jobs:
             echo "## SDK release readiness"
             echo "| Validation | Result |"
             echo "| --- | --- |"
-            echo "| Hermetic packages | \`${PACKAGE_RESULT}\` |"
             echo "| Cargo Release | \`${CARGO_RELEASE_RESULT}\` |"
             if [[ -n "${PLAN}" ]]; then
               echo "### Plan"
@@ -236,17 +227,6 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Require successful SDK release readiness
-        if: always()
-        env:
-          CARGO_RELEASE_RESULT: ${{ steps.cargo-release.outcome }}
-          PACKAGE_RESULT: ${{ steps.package-readiness.outcome }}
-        run: |
-          if [[ "$PACKAGE_RESULT" != success || "$CARGO_RELEASE_RESULT" != success ]]; then
-            echo "::error::Review each failed SDK readiness step and the job summary."
-            exit 1
-          fi
 
   compile:
     name: compile release binaries (${{ matrix.platform.name }})
@@ -577,6 +557,31 @@ jobs:
             awk '{ printf "| `%s` | `%s` |\n", $2, $1 }' dist/build/binaries.sha256
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # The node workflows start on the main push. Check them after the binary
+  # comparisons so a runner waits only for work that outlasts the builds.
+  qualification:
+    name: verify release commit checks
+    needs:
+      - validate
+      - compare-binaries
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+
+      - name: Require core CI, SDK packages, and both node runtimes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+        run: python3 -I scripts/check-release-qualification.py "$RELEASE_COMMIT"
+
   # Enable the wallet gate here after provisioning the pinned client bundle.
   # See scripts/release-wallet-roundtrip.md for the publication prerequisite.
   publish-sdk-crates:
@@ -586,6 +591,7 @@ jobs:
       - api-docs
       - sdk-packages
       - compare-binaries
+      - qualification
     environment: release
     permissions:
       contents: read
@@ -833,8 +839,6 @@ jobs:
     timeout-minutes: 10
     strategy:
       fail-fast: false
-      # Both variants attach SBOM attestations to the same arm64 manifest.
-      max-parallel: 1
       matrix:
         image: ${{ fromJSON(needs.validate.outputs.release_images) }}
         variant:
@@ -919,7 +923,7 @@ jobs:
             "${image}@${arm64_build_digest}"
 
           mkdir -p dist/image-evidence
-          manifest_path="dist/image-evidence/${IMAGE_NAME}.manifest.json"
+          manifest_path="dist/image-evidence/${IMAGE_NAME}${TAG_SUFFIX}.manifest.json"
           scripts/resolve-release-image-manifest.sh \
             --image "$image" \
             --tag "$RELEASE_TAG" \
@@ -962,7 +966,9 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
+      # Both indexes share one ARM64 child and one attestation.
       - name: Attest arm64 image SBOM
+        if: matrix.variant.suffix == ''
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ steps.evidence.outputs.image }}
@@ -985,35 +991,11 @@ jobs:
           ROOT_DIGEST: ${{ steps.evidence.outputs.root_digest }}
         run: cosign sign --yes "${IMAGE}@${ROOT_DIGEST}"
 
-      - name: Verify image signature and attestations
-        env:
-          AMD64_DIGEST: ${{ steps.evidence.outputs.amd64_digest }}
-          ARM64_DIGEST: ${{ steps.evidence.outputs.arm64_digest }}
-          BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}
-          GH_TOKEN: ${{ github.token }}
-          IMAGE: ${{ steps.evidence.outputs.image }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          ROOT_DIGEST: ${{ steps.evidence.outputs.root_digest }}
-        run: |
-          set -euo pipefail
-
-          scripts/verify-release-image-attestations.sh \
-            --image "$IMAGE" \
-            --root-digest "$ROOT_DIGEST" \
-            --amd64-digest "$AMD64_DIGEST" \
-            --arm64-digest "$ARM64_DIGEST" \
-            --repository "$GITHUB_REPOSITORY" \
-            --workflow release.yml \
-            --tag "$RELEASE_TAG" \
-            --commit "$BUILD_GIT_COMMIT"
-          mkdir -p verified-digests
-          printf '%s\n' "$ROOT_DIGEST" > "verified-digests/${IMAGE_NAME}${TAG_SUFFIX}"
-
-      - name: Upload verified image digest
+      - name: Upload signed image manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: verified-digest-${{ matrix.image }}${{ matrix.variant.suffix }}
-          path: verified-digests/
+          name: signed-manifest-${{ matrix.image }}${{ matrix.variant.suffix }}
+          path: dist/image-evidence/${{ matrix.image }}${{ matrix.variant.suffix }}.manifest.json
           if-no-files-found: error
           retention-days: 7
 
@@ -1027,9 +1009,10 @@ jobs:
     permissions:
       attestations: read
       contents: read
+      packages: read
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout validated commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1056,12 +1039,58 @@ jobs:
           scripts/install-release-gh.sh "$RUNNER_TEMP/release-tools"
           printf '%s\n' "$RUNNER_TEMP/release-tools" >> "$GITHUB_PATH"
 
-      - name: Download verified image digests
+      - name: Log in to GHCR for verification
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download signed image manifests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: verified-digest-*
+          pattern: signed-manifest-*
           merge-multiple: true
-          path: verified-digests
+          path: image-manifests
+
+      # The default and portable jobs can start in either order. Both must
+      # finish before the shared ARM64 attestation is available to verify.
+      - name: Verify signed image manifests
+        env:
+          BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_IMAGES_JSON: ${{ needs.validate.outputs.release_images }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p verified-digests
+          image_names="$(jq -er '.[]' <<< "$RELEASE_IMAGES_JSON")"
+          while IFS= read -r image_name; do
+            IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${image_name}"
+            shared_arm64=""
+            for suffix in '' -portable; do
+              manifest="image-manifests/${image_name}${suffix}.manifest.json"
+              ROOT_DIGEST="$(jq -er '.digest' "$manifest")"
+              AMD64_DIGEST="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' "$manifest")"
+              ARM64_DIGEST="$(jq -er '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest' "$manifest")"
+              if [[ -n "$shared_arm64" && "$ARM64_DIGEST" != "$shared_arm64" ]]; then
+                echo "::error::The two indexes for $IMAGE disagree on the ARM64 digest"
+                exit 1
+              fi
+              shared_arm64="$ARM64_DIGEST"
+              scripts/verify-release-image-attestations.sh \
+                --image "$IMAGE" \
+                --root-digest "$ROOT_DIGEST" \
+                --amd64-digest "$AMD64_DIGEST" \
+                --arm64-digest "$ARM64_DIGEST" \
+                --repository "$GITHUB_REPOSITORY" \
+                --workflow release.yml \
+                --tag "$RELEASE_TAG" \
+                --commit "$BUILD_GIT_COMMIT"
+              printf '%s\n' "$ROOT_DIGEST" > "verified-digests/${image_name}${suffix}"
+            done
+          done <<< "$image_names"
 
       - name: Verify attestations and assemble the exact catalog
         env:
@@ -1139,6 +1168,14 @@ jobs:
             --certificate-identity "$certificate_identity" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             dist/release-assets/SHA256SUMS
+
+      - name: Upload verified image digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-image-digests
+          path: verified-digests/
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload final release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1342,8 +1379,7 @@ jobs:
       - name: Download verified image digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: verified-digest-*
-          merge-multiple: true
+          name: verified-image-digests
           path: verified-digests
 
       - name: Verify exact manifests and promote latest

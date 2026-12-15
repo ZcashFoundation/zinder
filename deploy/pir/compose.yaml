@@ -1,0 +1,35 @@
+name: zinder-pir
+
+services:
+  pir:
+    platform: linux/amd64
+    build: .
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 16
+    mem_limit: 112g
+    memswap_limit: 112g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    restart: unless-stopped
+    # The server finishes verified publication writes before it exits.
+    stop_grace_period: -1s
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - data:/srv/wallet-pir-query
+    ports:
+      - "127.0.0.1:8090:8090"
+    healthcheck:
+      test: ["CMD", "pir-replica", "alive"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  data:

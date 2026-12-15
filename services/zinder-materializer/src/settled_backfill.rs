@@ -23,6 +23,7 @@ use zinder_store::RocksDbCanonicalSecondary;
 
 use crate::{
     CanonicalBlockContextReader, MaterializerError,
+    canonical_block_context::resolve_batch_activations,
     materialized_view_replay::materialized_view_write_guard,
     replay_schedule::{
         ViewBackfillGate, nonzero_u32, sleep_or_cancel, wait_until_backfill_admitted_or_cancelled,
@@ -474,9 +475,10 @@ fn read_next_backfill_batch<V: SettledBackfillView>(
             .saturating_add(config.batch_blocks.get().saturating_sub(1))
             .min(target_height.value()),
     );
+    let activations = resolve_batch_activations(&canonical, Some(&context.activations))?;
     let contexts = read_canonical_context_batch(
         &canonical,
-        &context.activations,
+        &activations,
         BlockHeightRange::inclusive(from_height, through_height),
     )?;
     drop(canonical);
@@ -532,8 +534,9 @@ fn next_backfill_height<V: SettledBackfillView>(
 
 /// Hydrates one connected settled range into ordered block contexts.
 ///
-/// The contexts carry no final note-commitment roots: the backfills and tail
-/// seeds that call this never read them.
+/// The contexts carry no final note-commitment roots and no transparent spend
+/// facts: the backfills and tail seeds that call this never read them, so
+/// they also never wait for the spent-output record.
 fn read_canonical_context_batch(
     canonical: &RocksDbCanonicalSecondary,
     activations: &NetworkUpgradeActivations,
@@ -541,6 +544,7 @@ fn read_canonical_context_batch(
 ) -> Result<Vec<BlockCommitContext>, MaterializerError> {
     let contexts = CanonicalBlockContextReader::new(canonical, activations)
         .without_final_roots()
+        .without_transparent_spends()
         .read_ordered_block_commit_contexts(range)?;
     if contexts.len() != range.into_iter().len() {
         return Err(dispatch_error(format!(

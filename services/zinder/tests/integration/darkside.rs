@@ -34,6 +34,8 @@ use zinder_testkit::{
     grpc_web::{decode_grpc_web_message, decode_grpc_web_messages, encode_grpc_web_frame},
 };
 
+mod pir;
+
 const BROWSER_ORIGIN: &str = "http://127.0.0.1:5173";
 
 struct TestProcess {
@@ -972,9 +974,8 @@ async fn darkside_bounds_listener_lifetime_and_refuses_implicit_remote_access() 
 #[tokio::test]
 async fn darkside_stages_serialized_fixtures_and_preserves_active_state_on_failed_apply()
 -> Result<()> {
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
-    ))?;
+    let fixture: serde_json::Value =
+        serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
     let hex_block = fixture["raw_block_hex"]
         .as_str()
         .wrap_err("missing raw block fixture")?

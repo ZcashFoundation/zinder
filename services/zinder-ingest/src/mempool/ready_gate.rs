@@ -60,6 +60,13 @@ struct SourceCertification {
     replacement_deadline: OnceLock<tokio::time::Instant>,
 }
 
+#[derive(Debug)]
+enum SourceReadiness {
+    Uncertified,
+    Recovering(tokio::time::Instant),
+    Certified(SourceCertification),
+}
+
 /// The active node endpoint as the mempool owner observed it.
 ///
 /// Take it with [`MempoolReadySignal::observe_node_endpoint`] before checking
@@ -95,7 +102,7 @@ impl ObservedNodeEndpoint {
 /// Read-side handle observed by the tip-follow state machine.
 #[derive(Clone, Debug)]
 pub struct MempoolReadyGate {
-    certified_source_tip: watch::Receiver<Option<SourceCertification>>,
+    source_readiness: watch::Receiver<SourceReadiness>,
     writer_halt: watch::Sender<Option<ParkedWriterHalt>>,
     /// When the certified source tip and the canonical tip began to disagree.
     tip_disagreement_since: Arc<Mutex<Option<Instant>>>,
@@ -110,20 +117,20 @@ impl MempoolReadyGate {
     /// could leave ingest readiness permanently admitted.
     #[must_use]
     pub fn certified_source_tip(&self) -> Option<BlockId> {
-        if self.certified_source_tip.has_changed().is_err() {
+        if self.source_readiness.has_changed().is_err() {
             return None;
         }
-        self.certified_source_tip
-            .borrow()
-            .as_ref()
-            .filter(|certification| {
-                certification.endpoint.is_active()
-                    && certification
-                        .replacement_deadline
-                        .get()
-                        .is_none_or(|deadline| tokio::time::Instant::now() < *deadline)
-            })
-            .map(|certification| certification.source_tip)
+        if let SourceReadiness::Certified(certification) = &*self.source_readiness.borrow()
+            && certification.endpoint.is_active()
+            && certification
+                .replacement_deadline
+                .get()
+                .is_none_or(|deadline| tokio::time::Instant::now() < *deadline)
+        {
+            Some(certification.source_tip)
+        } else {
+            None
+        }
     }
 
     /// Returns whether the serving source generation admits the supplied
@@ -166,7 +173,7 @@ impl MempoolReadyGate {
     /// The canonical follower uses this to withdraw or restamp readiness
     /// immediately instead of waiting for its next tip poll.
     pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
-        self.certified_source_tip.changed().await
+        self.source_readiness.changed().await
     }
 
     /// Halts the live mempool owner because the canonical writer parked.
@@ -179,7 +186,7 @@ impl MempoolReadyGate {
 /// cheap; every clone shares the same hydration state.
 #[derive(Clone, Debug)]
 pub struct MempoolReadySignal {
-    certified_source_tip: watch::Sender<Option<SourceCertification>>,
+    source_readiness: watch::Sender<SourceReadiness>,
     writer_halt: watch::Receiver<Option<ParkedWriterHalt>>,
     endpoint_switches: Option<watch::Receiver<usize>>,
 }
@@ -208,21 +215,26 @@ impl MempoolReadySignal {
     /// Marks the serving source generation as hydrated and certified against
     /// `source_tip`, from the mempool of the `observed` endpoint.
     pub fn certify_source_tip(&self, source_tip: BlockId, observed: ObservedNodeEndpoint) {
-        // `send_replace` ignores the "no receivers" condition that `send`
-        // returns, so optional readiness wiring does not make source
-        // ownership fail.
-        let _ = self
-            .certified_source_tip
-            .send_replace(Some(SourceCertification {
+        if !observed.is_active() {
+            self.withdraw_certification();
+            return;
+        }
+        let previous = self
+            .source_readiness
+            .send_replace(SourceReadiness::Certified(SourceCertification {
                 source_tip,
                 endpoint: observed,
                 replacement_deadline: OnceLock::new(),
             }));
+        if let SourceReadiness::Recovering(started) = previous {
+            metrics::histogram!("zinder_mempool_recovery_duration_seconds")
+                .record(started.elapsed().as_secs_f64());
+        }
     }
 
     /// Shares the owner's deadline without waking the follower on ordinary tip changes.
     pub(super) fn stage_replacement_until(&self, deadline: tokio::time::Instant) {
-        if let Some(certification) = self.certified_source_tip.borrow().as_ref() {
+        if let SourceReadiness::Certified(certification) = &*self.source_readiness.borrow() {
             let _first_deadline = certification.replacement_deadline.set(deadline);
         }
     }
@@ -233,8 +245,22 @@ impl MempoolReadySignal {
     /// the gate: a source that keeps failing to reconnect must not keep
     /// cancelling the canonical follower's in-flight node requests.
     pub fn withdraw_certification(&self) {
-        self.certified_source_tip
-            .send_if_modified(|certified_source_tip| certified_source_tip.take().is_some());
+        self.withdraw_into(SourceReadiness::Uncertified);
+    }
+
+    /// Times one interruption from loss of certification through all retries.
+    pub(crate) fn withdraw_for_rebuild(&self) {
+        self.withdraw_into(SourceReadiness::Recovering(tokio::time::Instant::now()));
+    }
+
+    fn withdraw_into(&self, next: SourceReadiness) {
+        self.source_readiness.send_if_modified(|current| {
+            if !matches!(current, SourceReadiness::Certified(_)) {
+                return false;
+            }
+            *current = next;
+            true
+        });
     }
 
     /// Resolves once the canonical writer parks and halts the owner.
@@ -257,16 +283,16 @@ impl MempoolReadySignal {
 /// Constructs a fresh, unhydrated gate plus its sender.
 #[must_use]
 pub fn mempool_ready_channel() -> (MempoolReadySignal, MempoolReadyGate) {
-    let (tx, rx) = watch::channel(None);
+    let (tx, rx) = watch::channel(SourceReadiness::Uncertified);
     let (halt_tx, halt_rx) = watch::channel(None);
     (
         MempoolReadySignal {
-            certified_source_tip: tx,
+            source_readiness: tx,
             writer_halt: halt_rx,
             endpoint_switches: None,
         },
         MempoolReadyGate {
-            certified_source_tip: rx,
+            source_readiness: rx,
             writer_halt: halt_tx,
             tip_disagreement_since: Arc::new(Mutex::new(None)),
         },
@@ -293,6 +319,58 @@ mod tests {
             BlockHeight::new(u32::from(tag)),
             BlockHash::from_bytes([tag; 32]),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_spans_failed_reopens_until_an_active_endpoint_certifies() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local_recorder = metrics::set_default_local_recorder(&recorder);
+        let (active, endpoints) = watch::channel(0_usize);
+        let (signal, gate) = mempool_ready_channel();
+        let signal = signal.following_node_endpoints(endpoints);
+        let tip = source_tip(1);
+        signal.withdraw_for_rebuild();
+        signal.certify_source_tip(tip, signal.observe_node_endpoint());
+        signal.withdraw_certification();
+        signal.certify_source_tip(tip, signal.observe_node_endpoint());
+        assert!(
+            !handle
+                .render()
+                .contains("zinder_mempool_recovery_duration_seconds")
+        );
+
+        signal.withdraw_for_rebuild();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        signal.clone().withdraw_certification();
+        signal.withdraw_for_rebuild();
+        let stale_endpoint = signal.observe_node_endpoint();
+        active.send_replace(1);
+        signal.certify_source_tip(tip, stale_endpoint);
+        assert!(!gate.admits_canonical_tip(tip));
+        assert!(
+            !handle
+                .render()
+                .contains("zinder_mempool_recovery_duration_seconds")
+        );
+
+        tokio::time::advance(Duration::from_secs(3)).await;
+        signal.certify_source_tip(tip, signal.observe_node_endpoint());
+        signal.certify_source_tip(tip, signal.observe_node_endpoint());
+        assert!(gate.admits_canonical_tip(tip));
+        let rendered = handle.render();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "zinder_mempool_recovery_duration_seconds_count 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == "zinder_mempool_recovery_duration_seconds_sum 5"),
+            "{rendered}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

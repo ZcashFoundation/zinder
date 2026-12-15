@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verifies a Zinder build against a running Zakura NU8 Regtest node.
+# Verifies a Zinder build against a running NU8 Regtest node, such as the one
+# scripts/load-nu8-regtest-chain.sh loads.
 #
 # The script starts `zinder serve --preset explorer --full-blocks` from an
 # empty data directory while the node sits below its NU8 activation, lets
@@ -62,8 +63,9 @@ timeout_secs="${VERIFY_NU8_TIMEOUT_SECS:-180}"
 postgres_wanted="${VERIFY_NU8_POSTGRES:-1}"
 postgres_image="${VERIFY_NU8_POSTGRES_IMAGE:-postgres:17.6-alpine}"
 proto="$repo_root/crates/zinder-proto/proto"
-# Every compact pool, so CompactTxStreamer serves the transparent parts too.
-all_pools='["TRANSPARENT","SAPLING","ORCHARD","IRONWOOD"]'
+# Every compact pool, so CompactTxStreamer serves the transparent and
+# post-quantum compact parts too.
+all_pools='["TRANSPARENT","SAPLING","ORCHARD","IRONWOOD","PQ_TRANSPARENT"]'
 
 for tool in curl jq grpcurl xxd base64 ss sha256sum python3; do
   command -v "$tool" >/dev/null \
@@ -309,10 +311,19 @@ pages() {
   done
 }
 
-wallet() { grpc "$query_port" "$proto" zinder/v1/wallet/wallet.proto "zinder.v1.wallet.WalletQuery/$1" "$2"; }
-# wallet_range METHOD FROM TO streams a WalletQuery block range method from
+# wallet METHOD BODY calls METHOD on the native query listener: the
+# transparent-address methods on WalletIndex, and every other method on
+# ChainIndex.
+wallet() {
+  case "$1" in
+    Transparent*)
+      grpc "$query_port" "$proto" zinder/v1/wallet/wallet.proto "zinder.v1.wallet.WalletIndex/$1" "$2" ;;
+    *) grpc "$query_port" "$proto" zinder/v1/chain/chain.proto "zinder.v1.chain.ChainIndex/$1" "$2" ;;
+  esac
+}
+# wallet_range METHOD FROM TO streams a ChainIndex block range method from
 # height FROM to TO in requests of at most 1,000 blocks, the longest range
-# WalletQuery accepts.
+# ChainIndex accepts.
 wallet_range() { in_batches 1000 "$2" "$3" wallet_block_range "$1"; }
 wallet_block_range() { wallet "$1" "{\"start_height\":$2,\"end_height\":$3}"; }
 explorer() { grpc "$explorer_port" "$proto" zinder/v1/explorer/explorer.proto "zinder.v1.explorer.ExplorerQuery/$1" "$2"; }
@@ -419,13 +430,15 @@ abort() {
   exit 1
 }
 
-# Waits until WalletQuery, CompactTxStreamer, and ExplorerQuery all serve the
+# Waits until ChainIndex, CompactTxStreamer, and ExplorerQuery all serve the
 # block HASH at HEIGHT as the tip, and the Explorer serves no block above it.
 wait_for_tip() {
   local height=$1 hash=$2 deadline=$((SECONDS + timeout_secs))
   local wallet_tip="" lightwalletd_tip="" explorer_tip="" want_lightwalletd
   want_lightwalletd="$height $(hex_to_base64 rev "$hash")"
-  while (( SECONDS < deadline )); do
+  # Probe before checking the deadline: SECONDS counts whole seconds, so a
+  # short timeout can expire before the first probe runs.
+  while :; do
     kill -0 "$zinder_pid" 2>/dev/null || { echo >&2 "zinder exited; see $work/zinder.log"; return 1; }
     wallet_tip=$(wallet VisibleTipBlock '{}' 2>/dev/null \
       | jq -r '"\(.visibleTipBlock.height) \(.visibleTipBlock.blockHash)"') || wallet_tip=""
@@ -440,10 +453,11 @@ wait_for_tip() {
       && "$explorer_tip" == "$hash" ]]; then
       return 0
     fi
+    (( SECONDS < deadline )) || break
     sleep 1
   done
   echo >&2 "Zinder did not serve tip $height $hash within ${timeout_secs}s:" \
-    "WalletQuery=[$wallet_tip] CompactTxStreamer=[$lightwalletd_tip] ExplorerQuery=[$explorer_tip]"
+    "ChainIndex=[$wallet_tip] CompactTxStreamer=[$lightwalletd_tip] ExplorerQuery=[$explorer_tip]"
   return 1
 }
 
@@ -582,11 +596,9 @@ start_postgres_composition() {
 
 # Writes the node's blocks FROM to TO (default: genesis to the tip) to FILE,
 # one JSON line per block, with every byte field Zinder serves converted to
-# base64. `compact` counts the parts a mined compact transaction carries:
-# script inputs and outputs, Sapling spends and outputs, and Orchard and
-# Ironwood actions. `mempool_compact` counts the parts
-# CompactTxStreamer.GetMempoolTx serves, which leaves out script inputs as the
-# reference lightwalletd does.
+# base64. `compact` counts the parts a compact transaction carries in both mined
+# blocks and `CompactTxStreamer.GetMempoolTx`: script and post-quantum inputs
+# and outputs, Sapling spends and outputs, and Orchard and Ironwood actions.
 snapshot_node_chain() {
   local out=$1 from=${2:-0} to=${3:-} height hash block="$1.block"
   [[ -n "$to" ]] || to=$(rpc getblockcount) || return 1
@@ -623,11 +635,12 @@ snapshot_node_chain() {
         ironwood: ((.ironwood.actions // []) | length),
         shielded: (((.vShieldedSpend // []) | length) + ((.vShieldedOutput // []) | length)
           + ((.orchard.actions // []) | length))}
-        | .mempool_compact = ((.vout | length) + .shielded + .ironwood)
-        | .compact = (.mempool_compact + (.vin | length))]}' >"$block.json" \
+        | .compact = ((.vin | length) + (.vout | length) + (.pqvin | length) + (.pqvout | length)
+            + .shielded + .ironwood)]}' >"$block.json" \
       || return 1
     { jq -r '"raw \(.)"' "$block.raw"; jq -r '"rev \(.hash)", (.txs[] | "rev \(.txid)", "raw \(.hex)",
-        (.vin[] | "rev \(.txid)"), (.vout[] | "raw \(.script)"), (.pqvout[] | "raw \(.commitment)"))' \
+        (.vin[] | "rev \(.txid)"), (.vout[] | "raw \(.script)"),
+        (.pqvin[] | "rev \(.txid)"), (.pqvout[] | "raw \(.commitment)"))' \
         "$block.json"; } | base64_map >"$block.map" || return 1
     jq -c --slurpfile maps "$block.map" --slurpfile raws "$block.raw" '
       $maps[0] as $m
@@ -636,6 +649,7 @@ snapshot_node_chain() {
       | .txs |= map(.txid_b64 = $m["rev:\(.txid)"] | .hex_b64 = $m["raw:\(.hex)"]
           | .vin |= map(.txid_b64 = $m["rev:\(.txid)"])
           | .vout |= map(.script_b64 = $m["raw:\(.script)"])
+          | .pqvin |= map(.txid_b64 = $m["rev:\(.txid)"])
           | .pqvout |= map(.commitment_b64 = $m["raw:\(.commitment)"]))' "$block.json" >>"$out" \
       || return 1
   done
@@ -645,7 +659,7 @@ snapshot_node_chain() {
     >>"$work/node-blocks-seen.jsonl"
 }
 
-# Compares each block in SNAPSHOT above genesis with WalletQuery.FullBlocksInRange
+# Compares each block in SNAPSHOT above genesis with ChainIndex.FullBlocksInRange
 # (hash and raw bytes) and ExplorerQuery.BlockDetail (hash and transaction IDs).
 # Zinder stores genesis as the build predecessor, not as a block, so the
 # genesis check is the parent hash of block 1.
@@ -656,7 +670,7 @@ compare_chain() {
   wallet_range FullBlocksInRange "$from" "$to" 2>>"$work/grpc-errors.log" \
     | jq -c 'select(.fullBlock != null) | .fullBlock
       | {height, hash: .blockHash, parent: .parentBlockHash, raw: .payloadBytes}' >"$work/full-blocks.jsonl" \
-    || mismatch "$id" "WalletQuery.FullBlocksInRange from $from to $to failed; see grpc-errors.log"
+    || mismatch "$id" "ChainIndex.FullBlocksInRange from $from to $to failed; see grpc-errors.log"
   for ((height = from; height <= to; height++)); do
     explorer BlockDetail "{\"block_height\":$height}" \
       | jq -c --argjson h "$height" '{height: $h, hash: .summary.blockHash, txids: .transactionIds}' \
@@ -668,13 +682,13 @@ compare_chain() {
     --argjson from "$from" '
     INDEX($full[]; .height) as $f | INDEX($detail[]; .height) as $d | INDEX($node[]; .height) as $n
     | $node[] | select(.height >= $from) | .height as $h | ($h | tostring) as $k | [.txs[].txid] as $ids
-    | (if $f[$k] == null then "height \($h): WalletQuery.FullBlocksInRange omitted the block"
+    | (if $f[$k] == null then "height \($h): ChainIndex.FullBlocksInRange omitted the block"
        elif $f[$k].hash != .hash then
-         "height \($h): WalletQuery.FullBlocksInRange hash \($f[$k].hash), node getblock \(.hash)"
+         "height \($h): ChainIndex.FullBlocksInRange hash \($f[$k].hash), node getblock \(.hash)"
        elif $f[$k].raw != .raw_b64 then
-         "height \($h): WalletQuery.FullBlocksInRange bytes differ from node getblock verbosity 0"
+         "height \($h): ChainIndex.FullBlocksInRange bytes differ from node getblock verbosity 0"
        elif $h == 1 and $n["0"] != null and $f[$k].parent != $n["0"].hash then
-         "height 1: WalletQuery.FullBlocksInRange parent \($f[$k].parent), node genesis \($n["0"].hash)"
+         "height 1: ChainIndex.FullBlocksInRange parent \($f[$k].parent), node genesis \($n["0"].hash)"
        else empty end),
       (if ($d[$k] // {error: true}).error then "height \($h): ExplorerQuery.BlockDetail failed"
        elif $d[$k].hash != .hash then
@@ -711,7 +725,7 @@ check_activation_schedule() {
     | sort_by(.height, .name)') && [[ -n "$node" ]] || abort "the node's upgrade schedule could not be read"
   zinder=$(wallet NetworkUpgradeActivations '{}' 2>>"$work/grpc-errors.log" | jq -c '
     [.activations[] | {name, branch: .consensusBranchId, height: .activationHeight}] | sort_by(.height, .name)') \
-    && [[ -n "$zinder" ]] || abort "WalletQuery.NetworkUpgradeActivations failed; see grpc-errors.log"
+    && [[ -n "$zinder" ]] || abort "ChainIndex.NetworkUpgradeActivations failed; see grpc-errors.log"
   if [[ "$node" != "$zinder" ]]; then
     abort "Zinder serves upgrade schedule $zinder but the node reports $node"
   fi
@@ -786,7 +800,7 @@ node_address() {
       utxos: [.[1][] | {txid, index: .outputIndex, value: .satoshis, height, script}]}'
 }
 
-# Prints WalletQuery.TransparentAddressTxIdsInRange for SELECTOR up to END,
+# Prints WalletIndex.TransparentAddressTxIdsInRange for SELECTOR up to END,
 # following every page, with the tip of each page.
 native_history() {
   local selector=$1 end=$2
@@ -880,16 +894,16 @@ compare_address_program='
   | $zinder.activity.summary as $s
   | ($node.txids | length) as $count
   | (if $zinder.balance.value != $node.balance then
-       "\($a): WalletQuery.TransparentAddressBalances confirmed_zat \($zinder.balance.value), node getaddressbalance balance \($node.balance)"
+       "\($a): WalletIndex.TransparentAddressBalances confirmed_zat \($zinder.balance.value), node getaddressbalance balance \($node.balance)"
      else empty end),
     (if $zinder.by_lock.value != $node.balance then
-       "\($a): WalletQuery.TransparentAddressBalances by lock hash \($r.lock_hash) confirmed_zat \($zinder.by_lock.value), node getaddressbalance balance \($node.balance)"
+       "\($a): WalletIndex.TransparentAddressBalances by lock hash \($r.lock_hash) confirmed_zat \($zinder.by_lock.value), node getaddressbalance balance \($node.balance)"
      else empty end),
     (if $got_utxos != $want_utxos then
-       "\($a): WalletQuery.TransparentAddressUnspentOutputs \($got_utxos | map("\(.txid):\(.index)=\(.value)@\(.height)")) differ from node getaddressutxos \($want_utxos | map("\(.txid):\(.index)=\(.value)@\(.height)")) or in block hash, lock, or lock hash"
+       "\($a): WalletIndex.TransparentAddressUnspentOutputs \($got_utxos | map("\(.txid):\(.index)=\(.value)@\(.height)")) differ from node getaddressutxos \($want_utxos | map("\(.txid):\(.index)=\(.value)@\(.height)")) or in block hash, lock, or lock hash"
      else empty end),
     (if $got_history != $want_history then
-       "\($a): WalletQuery.TransparentAddressTxIdsInRange \($got_history | map("\(.txid)@\(.height)/\(.index)")), node getaddresstxids \($want_history | map("\(.txid)@\(.height)/\(.index)"))"
+       "\($a): WalletIndex.TransparentAddressTxIdsInRange \($got_history | map("\(.txid)@\(.height)/\(.index)")), node getaddresstxids \($want_history | map("\(.txid)@\(.height)/\(.index)"))"
      else empty end),
     (if ($s.balanceZat | tonumber) != $node.balance
         or (($s.totalReceivedZat // "0") | tonumber) != $node.received
@@ -1018,7 +1032,7 @@ check_addresses() {
 }
 
 # Compares the spend status of every post-quantum outpoint seen so far with
-# the node's view in DIR: WalletQuery.TransparentOutpointSpendStatus for each
+# the node's view in DIR: WalletIndex.TransparentOutpointSpendStatus for each
 # outpoint, and the spent_by of each post-quantum output that
 # ExplorerQuery.TransactionDetail lists. The node's answer is its
 # getaddressutxos for the output's lookup string (unspent or spent) and the
@@ -1044,7 +1058,7 @@ check_spend_status() {
     "$expected")
   tally "$id" "$(jq 'length' "$expected")" "$lines"
   outpoint_spend_statuses "$expected" >"$dir/spend-answers.json"
-  lines=$(compared "$label WalletQuery.TransparentOutpointSpendStatus" \
+  lines=$(compared "$label WalletIndex.TransparentOutpointSpendStatus" \
     spend_status_mismatches "$expected" "$dir/spend-answers.json")
   tally "$id" "$(jq 'length' "$expected")" "$lines"
   # Explorer detail of every mined transaction with post-quantum outputs.
@@ -1085,9 +1099,9 @@ post_quantum_detail() {
     <<<"$answer"
 }
 
-# Prints WalletQuery.TransparentOutpointSpendStatus's entry for each outpoint
+# Prints WalletIndex.TransparentOutpointSpendStatus's entry for each outpoint
 # ({txid, n}) in the JSON array in FILE, as one array in the same order. A
-# request names at most 1,024 outpoints, the most WalletQuery accepts.
+# request names at most 1,024 outpoints, the most WalletIndex accepts.
 outpoint_spend_statuses() {
   local count
   count=$(jq length "$1")
@@ -1124,21 +1138,21 @@ outpoint_spend_status_batch() {
 
 # Prints one line for each outpoint in the JSON array in EXPECTED_FILE (the
 # node's status of each) that the entry at the same position of the JSON array
-# in ANSWERS_FILE (WalletQuery.TransparentOutpointSpendStatus) describes
+# in ANSWERS_FILE (WalletIndex.TransparentOutpointSpendStatus) describes
 # differently.
 spend_status_mismatches() {
   jq -rn --slurpfile want "$1" --slurpfile got "$2" '
     [$want[0][] | {key, status, spender}] as $w | $got[0] as $g
     | range(0; $w | length) as $i | $w[$i] as $e | ($g[$i] // {}) as $z
     | if $e.status == "unspent" and $z.unspent == null then
-        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: unspent"
+        "\($e.key): WalletIndex.TransparentOutpointSpendStatus \($z), node: unspent"
       elif $e.status == "not_found" and $z.notFound == null then
-        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: no mined transaction creates it"
+        "\($e.key): WalletIndex.TransparentOutpointSpendStatus \($z), node: no mined transaction creates it"
       elif $e.status == "spent" and ($z.spentBy == null
           or $z.spentBy.spendingTransactionId != $e.spender.txid or $z.spentBy.inputIndex != $e.spender.input
           or $z.spentBy.block != {height: $e.spender.height, blockHash: $e.spender.hash}
           or $z.spentBy.postQuantumInput != true) then
-        "\($e.key): WalletQuery.TransparentOutpointSpendStatus \($z), node: spent by post-quantum input \($e.spender.input) of \($e.spender.txid) at \($e.spender.height)"
+        "\($e.key): WalletIndex.TransparentOutpointSpendStatus \($z), node: spent by post-quantum input \($e.spender.input) of \($e.spender.txid) at \($e.spender.height)"
       else empty end'
 }
 
@@ -1173,7 +1187,7 @@ post_quantum_detail_mismatches() {
       end'
 }
 
-# Reads WalletQuery.Transaction and ExplorerQuery.TransactionDetail for each
+# Reads ChainIndex.Transaction and ExplorerQuery.TransactionDetail for each
 # transaction ID on standard input and writes them to FILE, keyed by ID.
 read_transactions() {
   local out=$1 txid
@@ -1199,12 +1213,12 @@ check_e4() {
     | ([$chain[].txs[] | .txid as $t | .pqvout[] | {key: "\($t):\(.n)", value: .value}] | from_entries) as $values
     | $txs[] | select((.pqvin | length) + (.pqvout | length) > 0) | . as $tx
     | ($r[.txid].native.location.mined // null) as $m | ($r[.txid].detail // null) as $d
-    | (if $m == null then "\(.txid): WalletQuery.Transaction does not report it mined"
+    | (if $m == null then "\(.txid): ChainIndex.Transaction does not report it mined"
        elif $m.location.blockHeight != .height or $m.location.txIndexInBlock != .index then
-         "\(.txid): WalletQuery.Transaction location \($m.location), node height \(.height) index \(.index)"
+         "\(.txid): ChainIndex.Transaction location \($m.location), node height \(.height) index \(.index)"
        else empty end),
       (if $m != null and $m.rawTransactionBytes != .hex_b64 then
-         "\(.txid): WalletQuery.Transaction bytes differ from node getrawtransaction verbosity 0"
+         "\(.txid): ChainIndex.Transaction bytes differ from node getrawtransaction verbosity 0"
        else empty end),
       (if $d == null then "\(.txid): ExplorerQuery.TransactionDetail failed"
        elif $d.facts.counts.transparentInputCount != ($tx.script_input_count + ($tx.pqvin | length))
@@ -1263,15 +1277,19 @@ collect_compact_blocks() {
       | {txid_b64: .transactionId, fee: .data.feeZat,
          vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
          vout: [.data.transparentOutputs[] | {value: (.valueZat | tonumber), script_b64: .scriptPubKey}],
+         pqvin: [(.data.postQuantumInputs // [])[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
+         pqvout: [(.data.postQuantumOutputs // [])[] | {value: (.valueZat | tonumber), format, scheme, commitment_b64: .commitment}],
          ironwood: (.data.ironwoodActions | length)}]}' >"$work/native-compact.jsonl" \
     || for id in E7 E11; do
-      mismatch "$id" "WalletQuery.CompactBlocksInRange from $activation to $tip failed; see grpc-errors.log"
+      mismatch "$id" "ChainIndex.CompactBlocksInRange from $activation to $tip failed; see grpc-errors.log"
     done
   lightwalletd GetBlockRange "{\"start\":{\"height\":$activation},\"end\":{\"height\":$tip},
       \"poolTypes\":$all_pools}" 2>>"$work/grpc-errors.log" \
     | jq -c '{height: (.height | tonumber), hash, txs: [(.vtx // [])[] | {txid_b64: .txid, fee,
         vin: [.vin[] | {txid_b64: .prevoutTxid, vout: .prevoutIndex}],
         vout: [.vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}],
+        pqvin: [(.pqVin // [])[] | {txid_b64: .prevoutTxid, vout: .prevoutIndex}],
+        pqvout: [(.pqVout // [])[] | {value: (.value | tonumber), format, scheme, commitment_b64: .commitment, index}],
         ironwood: (.ironwoodActions | length)}]}' >"$work/lightwalletd-compact.jsonl" \
     || for id in E7 E11; do
       mismatch "$id" "CompactTxStreamer.GetBlockRange from $activation to $tip failed; see grpc-errors.log"
@@ -1281,7 +1299,7 @@ collect_compact_blocks() {
 # Definitions the fee checks share: `zat` reads an optional uint64 string, and
 # `compact_fee` maps a stated fee to the fee the compact surfaces serve. Their
 # fee fields are uint32, so ingest leaves out a fee of 2^32 zatoshis or more:
-# WalletQuery serves no fee_zat and CompactTxStreamer serves fee 0.
+# ChainIndex serves no fee_zat and CompactTxStreamer serves fee 0.
 fee_definitions='
   def zat: if . == null then null else tonumber end;
   def compact_fee: if . != null and . < 4294967296 then . else null end;
@@ -1313,11 +1331,11 @@ check_e7_mined() {
     | (-(.fee_delta // 0)) as $fee | ($fee | compact_fee) as $compact_fee
     | (if $fee < 0 then "\(.txid): the node reports a positive fee delta \(.fee_delta)" else empty end),
       (if $n[.txid_b64] == null then
-         (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
+         (if .compact > 0 then "\(.txid): ChainIndex.CompactBlocksInRange omits it" else empty end)
        elif $n[.txid_b64].listed then
-         "\(.txid): WalletQuery.CompactBlocksInRange lists it \($n[.txid_b64].listed) times"
+         "\(.txid): ChainIndex.CompactBlocksInRange lists it \($n[.txid_b64].listed) times"
        elif ($n[.txid_b64].fee | zat) != $compact_fee then
-         "\(.txid): WalletQuery.CompactBlocksInRange fee_zat \($n[.txid_b64].fee), node fee \($fee)"
+         "\(.txid): ChainIndex.CompactBlocksInRange fee_zat \($n[.txid_b64].fee), node fee \($fee)"
        else empty end),
       (if $l[.txid_b64] == null then
          (if .compact > 0 then "\(.txid): CompactTxStreamer.GetBlockRange omits it" else empty end)
@@ -1335,15 +1353,14 @@ check_e7_mined() {
     '[.[] | select(.version == 7 and .index > 0 and .compact == 0)] | length' "$work/v7-transactions.jsonl") without compact parts, so absent from both compact surfaces)"
 }
 
-# E11 (compact half): CompactTxStreamer and WalletQuery compact blocks list
-# exactly the node's script inputs and outputs, never a post-quantum coin, and
-# serve Ironwood actions in the same transactions. They serve the node's block
-# identities and list the transactions with compact parts in consensus order.
-# The absent post-quantum parts are a documented gap.
+# E11 (compact half): CompactTxStreamer and ChainIndex compact blocks list
+# the node's script and post-quantum inputs and outputs and serve Ironwood
+# actions in the same transactions. They serve the node's block identities
+# and list every transaction with compact parts in consensus order.
 check_e11() {
-  local lines total both
+  local lines total both pq_notes
   total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a)]
-    | 2 * length + (5 * ([.[].txs[]] | length))' "$snapshot")
+    | 2 * length + (7 * ([.[].txs[]] | length))' "$snapshot")
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "mined compact blocks" jq -rn --slurpfile node "$snapshot" \
     --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
@@ -1361,8 +1378,8 @@ check_e11() {
     | [$node[] | select(.height >= $a)] as $blocks
     | [$blocks[].txs[]] as $txs | INDEX($txs[]; .txid_b64) as $mined
     | compare_blocks("CompactTxStreamer.GetBlockRange"; $lwd; ($blocks | map(.hash = .hash_b64))),
-      compare_blocks("WalletQuery.CompactBlocksInRange"; $native; $blocks),
-      (["CompactTxStreamer.GetBlockRange", $l], ["WalletQuery.CompactBlocksInRange", $n]
+      compare_blocks("ChainIndex.CompactBlocksInRange"; $native; $blocks),
+      (["CompactTxStreamer.GetBlockRange", $l], ["ChainIndex.CompactBlocksInRange", $n]
        | .[0] as $surface | .[1] | keys[] | select($mined[.] == null)
        | "\($surface) lists transaction \(.) (base64), which the node did not mine from height \($a)"),
     ($txs[] | ($l[.txid_b64] // null) as $z | ($n[.txid_b64] // null) as $w
@@ -1379,22 +1396,30 @@ check_e11() {
         (if $z.vin != [.vin[] | {txid_b64, vout}] then
            "\(.txid): CompactTx.vin has \($z.vin | length) inputs, node vin \(.vin | length) and pqvin \(.pqvin | length)"
          else empty end),
+        (if $z.pqvin != [(.pqvin // [])[] | {txid_b64, vout}]
+            or $z.pqvout != [(.pqvout // [])[] | {value, format, scheme, commitment_b64, index: .n}] then
+           "\(.txid): CompactTx.pqVin/pqVout (\($z.pqvin | length) in, \($z.pqvout | length) out) differ from node (\(.pqvin | length) pqvin, \(.pqvout | length) pqvout)"
+         else empty end),
         (if $z.ironwood != .ironwood then
            "\(.txid): CompactTx.ironwoodActions has \($z.ironwood), node ironwood actions \(.ironwood)"
          else empty end)
       end,
       if $w == null then
-        (if .compact > 0 then "\(.txid): WalletQuery.CompactBlocksInRange omits it" else empty end)
+        (if .compact > 0 then "\(.txid): ChainIndex.CompactBlocksInRange omits it" else empty end)
       elif $w.listed then
-        "\(.txid): WalletQuery.CompactBlocksInRange lists it \($w.listed) times"
+        "\(.txid): ChainIndex.CompactBlocksInRange lists it \($w.listed) times"
       elif .compact == 0 then
-        "\(.txid): WalletQuery.CompactBlocksInRange lists it without compact parts"
+        "\(.txid): ChainIndex.CompactBlocksInRange lists it without compact parts"
       else
         (if $w.vout != [.vout[] | {value, script_b64}] or $w.vin != [.vin[] | {txid_b64, vout}] then
-           "\(.txid): WalletQuery compact data has \($w.vin | length) inputs and \($w.vout | length) outputs, node vin \(.vin | length) and pqvin \(.pqvin | length), vout \(.vout | length) and pqvout \(.pqvout | length)"
+           "\(.txid): ChainIndex compact data has \($w.vin | length) inputs and \($w.vout | length) outputs, node vin \(.vin | length) and pqvin \(.pqvin | length), vout \(.vout | length) and pqvout \(.pqvout | length)"
+         else empty end),
+        (if $w.pqvin != [(.pqvin // [])[] | {txid_b64, vout}]
+            or $w.pqvout != [(.pqvout // [])[] | {value, format, scheme, commitment_b64}] then
+           "\(.txid): ChainIndex compact PQ data (\($w.pqvin | length) in, \($w.pqvout | length) out) differs from node (\(.pqvin | length) pqvin, \(.pqvout | length) pqvout)"
          else empty end),
         (if $w.ironwood != .ironwood then
-           "\(.txid): WalletQuery compact data has \($w.ironwood) Ironwood actions, node \(.ironwood)"
+           "\(.txid): ChainIndex compact data has \($w.ironwood) Ironwood actions, node \(.ironwood)"
          else empty end)
       end)')
   tally E11 "$total" "$lines"
@@ -1405,9 +1430,9 @@ check_e11() {
   else
     mismatch E11 "no transaction after NU8 holds both post-quantum parts and Ironwood actions"
   fi
-  note E11 "$both transactions with post-quantum parts and Ironwood actions"
-  documented_gap E11 "$(jq -sr --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] as $t
-    | "native and lightwalletd compact blocks leave out the post-quantum outputs (\([$t[].pqvout[]] | length)) and inputs (\([$t[].pqvin[]] | length)) after NU8, and the transactions with only post-quantum parts (\([$t[] | select(.compact == 0 and .index > 0)] | length)); see docs/architecture/wallet-data-plane.md and docs/reference/lightwalletd-compatibility.md#post-quantum-addresses"' "$snapshot")"
+  pq_notes=$(jq -sr --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] as $t
+    | "\([$t[].pqvout[]] | length) post-quantum outputs, \([$t[].pqvin[]] | length) post-quantum inputs, \([$t[] | select(((.pqvin | length) + (.pqvout | length)) > 0 and (.vin | length) + (.vout | length) + .shielded + .ironwood == 0)] | length) post-quantum-only transactions"' "$snapshot")
+  note E11 "$both transactions with post-quantum parts and Ironwood actions; compact blocks match $pq_notes"
 }
 
 # PostgreSQL light-wallet refuses PQ addresses. At the final checkpoint
@@ -1436,7 +1461,7 @@ check_lightwalletd_refusals() {
   note E11 "$total PostgreSQL light-wallet calls with a post-quantum address refused"
 }
 
-# Reads every page of WalletQuery.MempoolSnapshot (up to 1,024 entries a
+# Reads every page of ChainIndex.MempoolSnapshot (up to 1,024 entries a
 # page) and ExplorerQuery.MempoolActivity (up to 256), and the
 # CompactTxStreamer.GetMempoolTx stream, into PREFIX-snapshot.json and
 # PREFIX-activity.json (each {entries}) and PREFIX-lightwalletd.json (an array).
@@ -1451,7 +1476,7 @@ read_mempool_surfaces() {
     && lightwalletd GetMempoolTx "{\"poolTypes\":$all_pools}" | jq -sc . >"$prefix-lightwalletd.json"
 }
 
-# Writes the transaction IDs that WalletQuery.MempoolSnapshot,
+# Writes the transaction IDs that ChainIndex.MempoolSnapshot,
 # ExplorerQuery.MempoolActivity, and CompactTxStreamer.GetMempoolTx list to
 # FILE, as one JSON object of three arrays.
 mempool_listing() {
@@ -1464,7 +1489,7 @@ mempool_listing() {
 }
 
 # Waits until every transaction in FILE is listed (`present`) by
-# WalletQuery.MempoolSnapshot, and each version 7 one also by
+# ChainIndex.MempoolSnapshot, and each version 7 one also by
 # ExplorerQuery.MempoolActivity and, when it has parts GetMempoolTx serves, by
 # CompactTxStreamer.GetMempoolTx; or until none of the three mempool surfaces
 # lists any of them (`absent`).
@@ -1476,7 +1501,7 @@ wait_for_mempool() {
         $m[0] as $m
         | if $want == "present" then all(.[]; .txid as $t | $m.snapshot | index($t))
             and all(.[] | select(.version == 7); .txid as $t | .txid_b64 as $b
-              | ($m.activity | index($t)) != null and (.mempool_compact == 0 or ($m.lightwalletd | index($b)) != null))
+              | ($m.activity | index($t)) != null and (.compact == 0 or ($m.lightwalletd | index($b)) != null))
           else all(.[]; .txid as $t | .txid_b64 as $b | ($m.snapshot | index($t)) == null
             and ($m.activity | index($t)) == null and ($m.lightwalletd | index($b)) == null) end' \
         "$file" >/dev/null; then
@@ -1516,7 +1541,7 @@ check_mempool_surfaces() {
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "pending transaction listings" jq -rn "${inputs[@]}" --slurpfile mempool "$mempool" '
     ($mempool[0] | keys) as $pending | INDEX($txs[]; .txid_b64) as $by_b64
-    | (["WalletQuery.MempoolSnapshot", [$snap[0].entries[].transactionId]],
+    | (["ChainIndex.MempoolSnapshot", [$snap[0].entries[].transactionId]],
        ["ExplorerQuery.MempoolActivity", [$activity[0].entries[].transactionId]],
        ["CompactTxStreamer.GetMempoolTx", [$lwd[0][].txid | $by_b64[.].txid // "transaction \(.) (base64)"]])
     | .[0] as $surface | .[1] | group_by(.)[]
@@ -1527,15 +1552,15 @@ check_mempool_surfaces() {
   # listing check above reports a transaction a surface lists more than once.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines+=${lines:+$'\n'}$(compared "pending version 7 transactions" jq -rn "${inputs[@]}" "$prelude"'
-    | (if $s[.txid] == null then "\(.txid): WalletQuery.MempoolSnapshot does not list it"
+    | (if $s[.txid] == null then "\(.txid): ChainIndex.MempoolSnapshot does not list it"
        elif $s[.txid].listed then empty
-       elif $s[.txid].compactTransactionData == null then "\(.txid): WalletQuery.MempoolSnapshot entry is opaque"
-       elif $s[.txid].rawTransactionBytes != .hex_b64 then "\(.txid): WalletQuery.MempoolSnapshot bytes differ from the node"
+       elif $s[.txid].compactTransactionData == null then "\(.txid): ChainIndex.MempoolSnapshot entry is opaque"
+       elif $s[.txid].rawTransactionBytes != .hex_b64 then "\(.txid): ChainIndex.MempoolSnapshot bytes differ from the node"
        else empty end),
       (if ($r[.txid].native.location.inMempool // null) == null then
-         "\(.txid): WalletQuery.Transaction location \($r[.txid].native.location // "failed"), expected in_mempool"
+         "\(.txid): ChainIndex.Transaction location \($r[.txid].native.location // "failed"), expected in_mempool"
        elif $r[.txid].native.location.inMempool.compactTransactionData == null then
-         "\(.txid): WalletQuery.Transaction mempool entry is opaque"
+         "\(.txid): ChainIndex.Transaction mempool entry is opaque"
        else empty end),
       (if $e[.txid] == null then "\(.txid): ExplorerQuery.MempoolActivity does not list it"
        elif $e[.txid].listed then empty
@@ -1545,7 +1570,7 @@ check_mempool_surfaces() {
       (if ($r[.txid].detail.location.inMempool // null) == null then
          "\(.txid): ExplorerQuery.TransactionDetail does not report it in the mempool"
        else empty end),
-      (if $l[.txid_b64] == null and .mempool_compact > 0 then
+      (if $l[.txid_b64] == null and .compact > 0 then
          "\(.txid): CompactTxStreamer.GetMempoolTx does not list it" else empty end)')
   tally E8 $((total * 5)) "$lines"
   # E7: the pending fee equals the fee `getrawmempool true` reports, which
@@ -1564,29 +1589,40 @@ check_mempool_surfaces() {
          "\(.txid): ExplorerQuery.MempoolActivity paid_fee_zat \($z), node mempool fee \($fee)" else empty end end),
       (($r[.txid].detail.paidFeeZat // null | zat) as $z | if $z != $fee then
          "\(.txid): ExplorerQuery.TransactionDetail paid_fee_zat \($z), node mempool fee \($fee)" else empty end),
-      (if $s[.txid].listed then "\(.txid): WalletQuery.MempoolSnapshot lists it \($s[.txid].listed) times"
+      (if $s[.txid].listed then "\(.txid): ChainIndex.MempoolSnapshot lists it \($s[.txid].listed) times"
        else ($s[.txid].compactTransactionData.feeZat // null | zat) as $z | if $z != $compact_fee then
-         "\(.txid): WalletQuery.MempoolSnapshot fee_zat \($z), node mempool fee \($fee)" else empty end end),
+         "\(.txid): ChainIndex.MempoolSnapshot fee_zat \($z), node mempool fee \($fee)" else empty end end),
       (($r[.txid].native.location.inMempool.compactTransactionData.feeZat // null | zat) as $z
        | if $z != $compact_fee then
-           "\(.txid): WalletQuery.Transaction in_mempool fee_zat \($z), node mempool fee \($fee)" else empty end),
+           "\(.txid): ChainIndex.Transaction in_mempool fee_zat \($z), node mempool fee \($fee)" else empty end),
       (if $l[.txid_b64] == null then empty
        elif $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
        else ($l[.txid_b64].fee // 0) as $z | if $z != ($compact_fee // 0) then
          "\(.txid): CompactTxStreamer.GetMempoolTx fee \($z), node mempool fee \($fee)" else empty end end)')
   tally E7 $((total * 5 + listed)) "$lines"
   note E7 "pending version 7 transactions: $total at five surfaces, $listed of them also listed by GetMempoolTx; every pending fee surface serves the stated fee"
-  # E11: only transactions with compact parts are listed, and the pending
-  # CompactTx excludes script inputs.
+  # E11: only transactions with compact parts are listed, and each pending
+  # CompactTx matches the node's script and post-quantum inputs and outputs.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
-  lines=$(compared "pending CompactTx outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
+  lines=$(compared "pending CompactTx inputs and outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
     | if $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
-      elif .mempool_compact == 0 then "\(.txid): CompactTxStreamer.GetMempoolTx lists it without mempool compact parts"
-      elif ($l[.txid_b64].vin // [] | length) != 0 then "\(.txid): pending CompactTx.vin must be empty"
-      else ([$l[.txid_b64].vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
-      | if $vout != [.vout[] | {value, script_b64}] then
-          "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
-        else empty end end')
+      elif .compact == 0 then "\(.txid): CompactTxStreamer.GetMempoolTx lists it without compact parts"
+      else ([($l[.txid_b64].vin // [])[] | {txid_b64: .prevoutTxid, vout: (.prevoutIndex // 0)}]) as $vin
+      | ([($l[.txid_b64].vout // [])[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
+      | ([($l[.txid_b64].pqVin // [])[] | {txid_b64: .prevoutTxid, vout: (.prevoutIndex // 0)}]) as $pqvin
+      | ([($l[.txid_b64].pqVout // [])[] | {value: (.value | tonumber), format: (.format // 0), scheme: (.scheme // 0), commitment_b64: .commitment, index: (.index // 0)}]) as $pqvout
+      | (if $vin != [(.vin // [])[] | {txid_b64, vout}] then
+           "\(.txid): pending CompactTx.vin has \($vin | length) inputs, node vin \(.vin // [] | length) and pqvin \(.pqvin // [] | length)"
+         else empty end),
+        (if $vout != [(.vout // [])[] | {value, script_b64}] then
+           "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout // [] | length) and pqvout \(.pqvout // [] | length)"
+         else empty end),
+        (if $pqvin != [(.pqvin // [])[] | {txid_b64, vout}] then
+           "\(.txid): pending CompactTx.pqVin has \($pqvin | length) inputs, node pqvin \(.pqvin // [] | length)"
+         else empty end),
+        (if $pqvout != [(.pqvout // [])[] | {value, format, scheme, commitment_b64, index: .n}] then
+           "\(.txid): pending CompactTx.pqVout has \($pqvout | length) outputs, node pqvout \(.pqvout // [] | length)"
+         else empty end) end')
   tally E11 "$listed" "$lines"
 }
 
@@ -1601,7 +1637,7 @@ e8_replacement_height() {
   chain=$(snapshot_node_chain "$work/e8-candidates.jsonl" "$activation" "$tip" \
     && cat "$work/e8-candidates.jsonl") || return 1
   newest=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7)) | .height] | max // empty' <<<"$chain")
-  compact=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7 and .mempool_compact > 0)) | .height] | max // empty' <<<"$chain")
+  compact=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7 and .compact > 0)) | .height] | max // empty' <<<"$chain")
   [[ -n "$newest" ]] || return 0
   if [[ -n "$compact" ]] && (( compact < newest )) && jq -se --argjson f "$compact" '
       [.[] | select(.height >= $f) | .txs[1:][]] as $txs | [$txs[].txid] as $ids
@@ -1614,7 +1650,7 @@ e8_replacement_height() {
 
 # Prints one line for each resubmitted transaction that the node's block TIP,
 # with hash HASH and the transaction IDs in the JSON array MINED, does not hold,
-# or that WalletQuery.Transaction does not report mined there. A read that
+# or that ChainIndex.Transaction does not report mined there. A read that
 # fails is such a line.
 mined_again_mismatches() {
   local tip=$1 hash=$2 mined=$3 txid
@@ -1626,8 +1662,8 @@ mined_again_mismatches() {
     wallet Transaction "{\"transaction_id\":\"$txid\"}" 2>&1 | jq -r --arg t "$txid" --arg h "$hash" \
       --argjson height "$tip" '(.location.mined.location // null) as $m
       | if $m == null or $m.blockHeight != $height or $m.blockHash != $h then
-          "\($t): WalletQuery.Transaction location \(.location // .), node mined it at \($height) \($h)"
-        else empty end' 2>/dev/null || echo "$txid: WalletQuery.Transaction failed after mining"
+          "\($t): ChainIndex.Transaction location \(.location // .), node mined it at \($height) \($h)"
+        else empty end' 2>/dev/null || echo "$txid: ChainIndex.Transaction failed after mining"
   done < <(jq -r .txid "$work/resubmitted.jsonl")
 }
 
@@ -1707,7 +1743,7 @@ reorganized_spends() {
           spender: {txid: $t, input: .key, height: $h, hash: $b}}]' "$work/reorg-range.jsonl"
 }
 
-# Looks up each reorganized outpoint in the checkpoint's node and WalletQuery
+# Looks up each reorganized outpoint in the checkpoint's node and WalletIndex
 # answers. The replacement must unspend it, and the original branch must
 # restore its original spender.
 check_reorganized_spends() {
@@ -1728,11 +1764,11 @@ check_reorganized_spends() {
       else
         ($answers[0][$entry.key] // {}) as $g
         | if $want == "unspent" and $g.unspent == null then
-            "\($label) \($e.key): WalletQuery.TransparentOutpointSpendStatus \($g), node: unspent again"
+            "\($label) \($e.key): WalletIndex.TransparentOutpointSpendStatus \($g), node: unspent again"
           elif $want == "spent" and ($g.spentBy.spendingTransactionId != $e.spender.txid
             or $g.spentBy.inputIndex != $e.spender.input or $g.spentBy.postQuantumInput != true
             or $g.spentBy.block != {height: $e.spender.height, blockHash: $e.spender.hash}) then
-            "\($label) \($e.key): WalletQuery.TransparentOutpointSpendStatus \($g), node: spent by \($e.spender.txid) at \($e.spender.height)"
+            "\($label) \($e.key): WalletIndex.TransparentOutpointSpendStatus \($g), node: spent by \($e.spender.txid) at \($e.spender.height)"
           else empty end
       end')
   tally E6 "$(jq length "$spends")" "$lines"
@@ -1815,14 +1851,14 @@ check_e6() {
 # E12: each native service advertises the capabilities whose bytes changed
 # meaning with post-quantum keys under their new names, none of the names they
 # replace, and contract revision 18 or later. Ingest advertises its mempool
-# names whichever mempool source it reads, and WalletQuery advertises its
+# names whichever mempool source it reads, and ChainIndex advertises its
 # mempool names when ingest control does, so every name is expected with or
 # without the node indexer.
 check_capabilities() {
   local lines
   {
-    wallet ServerInfo '{}' | jq -c '{service: "WalletQuery", info: .info.common}' \
-      || echo '{"service":"WalletQuery"}'
+    wallet ServerInfo '{}' | jq -c '{service: "ChainIndex", info: .info.common}' \
+      || echo '{"service":"ChainIndex"}'
     explorer ServerInfo '{}' | jq -c '{service: "ExplorerQuery", info: .info.common}' \
       || echo '{"service":"ExplorerQuery"}'
     ingest_control ServerInfo '{}' | jq -c '{service: "IngestControl", info: .serverInfo}' \
@@ -1830,9 +1866,9 @@ check_capabilities() {
   } >"$work/server-info.jsonl" 2>>"$work/grpc-errors.log"
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared ServerInfo jq -rn --slurpfile infos "$work/server-info.jsonl" '
-    {WalletQuery: {
-       current: ["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
-         "wallet.snapshot.mempool_v4", "wallet.events.mempool_v3"],
+    {ChainIndex: {
+       current: ["chain.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
+         "chain.snapshot.mempool_v4", "chain.events.mempool_v3"],
        retired: ["wallet.read.transaction_by_id_v2", "wallet.read.transparent_outpoint_spend_status_v1",
          "wallet.snapshot.mempool_v3", "wallet.events.mempool_v2"]},
      ExplorerQuery: {
@@ -1995,13 +2031,13 @@ breakdown_at_tip() {
 
 # Reads /api/supply/transparent-breakdown into DIR until it answers at TIP or
 # DEADLINE passes. Prints `gap` when it answers that no wallet endpoint serves
-# chain value pools, which `zinder-query` never does.
+# chain value pools, which happens when the writer's node does not report them.
 await_breakdown() {
   local dir=$1 tip=$2 deadline=$3
   while :; do
     cipherscan /api/supply/transparent-breakdown >"$dir/breakdown.json" 2>>"$dir/errors.log" || true
     breakdown_at_tip "$dir/breakdown.json" "$tip" && return
-    if jq -e '.code == "upstream_error" and (.error | contains("wallet.read.chain_value_pools_at_tip_v1"))' \
+    if jq -e '.code == "upstream_error" and (.error | contains("chain.read.chain_value_pools_at_tip_v1"))' \
       "$dir/breakdown.json" >/dev/null 2>&1; then
       echo gap
       return
@@ -2030,7 +2066,7 @@ check_cipherscan_supply() {
   pool=$(rpc getblockchaininfo | jq '[.valuePools[] | select(.id == "transparent")][0].chainValueZat')
   deadline=$((SECONDS + timeout_secs))
   if [[ "$(await_breakdown "$dir" "$tip" "$deadline")" == gap ]]; then
-    documented_gap E14 "/api/supply/transparent-breakdown answers 502 because no wallet endpoint in this composition serves wallet.read.chain_value_pools_at_tip_v1"
+    documented_gap E14 "/api/supply/transparent-breakdown answers 502 because no wallet endpoint in this composition serves chain.read.chain_value_pools_at_tip_v1"
     while :; do
       fetch_rich_list "$dir/rich-list.jsonl"
       lines=$(compared /api/rich-list rich_list_mismatches "$dir")
@@ -2131,12 +2167,12 @@ check_e16() {
     | $txs[] | select(.nsm_delta != null)
     | ($r[.txid].native.location.mined // null) as $m | ($r[.txid].detail // null) as $d
     | (-(.fee_delta // 0)) as $fee
-    | (if $m == null then "\(.txid): WalletQuery.Transaction does not report it mined"
+    | (if $m == null then "\(.txid): ChainIndex.Transaction does not report it mined"
        elif $m.location.blockHeight != .height or $m.location.txIndexInBlock != .index then
-         "\(.txid): WalletQuery.Transaction location \($m.location), node height \(.height) index \(.index)"
+         "\(.txid): ChainIndex.Transaction location \($m.location), node height \(.height) index \(.index)"
        else empty end),
       (if $m != null and $m.rawTransactionBytes != .hex_b64 then
-         "\(.txid): WalletQuery.Transaction bytes differ from node getrawtransaction verbosity 0"
+         "\(.txid): ChainIndex.Transaction bytes differ from node getrawtransaction verbosity 0"
        else empty end),
       (if $d == null then "\(.txid): ExplorerQuery.TransactionDetail failed"
        elif $d.facts.version.kind != "TRANSACTION_VERSION_KIND_V7" then
@@ -2155,7 +2191,7 @@ check_e16() {
 }
 
 not_run[E9]="run the Zebra 7.3.0 and Zakura 1.9.1 live suites in the Testing runbook"
-not_run[E10]="covered offline; a Zakura NU8 node schedules no upgrade this build cannot decode"
+not_run[E10]="covered offline; the NU8 Regtest node schedules no upgrade this build cannot decode"
 checkpoint_count=0
 last_checkpoint=""
 reorganized_spend_count=0

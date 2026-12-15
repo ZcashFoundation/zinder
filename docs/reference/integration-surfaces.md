@@ -11,19 +11,23 @@ You make two independent choices: which protocol your client speaks, and which Z
 Zinder serves two wallet protocols on separate endpoints. A client speaks one of them.
 
 - **You have a lightwalletd wallet or SDK.** Keep it. It speaks `CompactTxStreamer`, and `zinder-compat-lightwalletd` serves that protocol unchanged.
-- **You are writing a new client.** Use the native `zinder.v1.wallet.WalletQuery` API, served by `zinder-query`. It adds reads pinned to one chain snapshot and a resumable event stream, which [Use cases](../use-cases.md) describes for wallets, backends, and payment tracking. The Rust `zinder-client` crate is a typed wrapper over this same API, so it needs a native endpoint.
+- **You are writing a new client.** Use the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` API, served by `zinder-query`. It adds reads pinned to one chain snapshot and a resumable event stream, which [Use cases](../use-cases.md) describes for wallets, backends, and payment tracking. The Rust `zinder-client` crate is a typed wrapper over this same API, so it needs a native endpoint.
 
 | You have | Use | Service | Compose port |
 | --- | --- | --- | --- |
 | An existing lightwalletd client or SDK | `CompactTxStreamer` | `zinder-compat-lightwalletd` | 9067 |
 | A browser wallet using lightwalletd | gRPC-Web on the same `CompactTxStreamer` endpoint | `zinder-compat-lightwalletd` | 9067 |
-| A new native application or backend | Native `zinder.v1.wallet.WalletQuery` gRPC | `zinder-query` | 9102 |
-| A new browser wallet or dashboard | gRPC-Web on the configured `WalletQuery` or `ExplorerQuery` listener | `zinder-query` or `zinder-explorer` | 9102 or 9068 |
-| A Rust application | The `zinder-client` crate over `WalletQuery` | `zinder-query` | 9102 |
-| An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, plus `WalletQuery` | `zinder-explorer` (`--preset explorer`) | 9068 |
+| A new native application or backend | Native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC | `zinder-query` | 9102 |
+| A new browser wallet or dashboard | gRPC-Web on the configured native query or `ExplorerQuery` listener | `zinder-query` or `zinder-explorer` | 9102 or 9068 |
+| A Rust application | The `zinder-client` crate over `ChainIndex` and `WalletIndex` | `zinder-query` | 9102 |
+| An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, through `zinder-client`'s `ExplorerIndex` in Rust, plus `ChainIndex` | `zinder-explorer` (`--preset explorer`) | 9068 |
 | A Cipherscan frontend | Cipherscan-compatible REST and WebSocket | `zinder-compat-cipherscan` (`--preset explorer`) | 9070 |
 | A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-query` | 9102 |
 | A wallet SDK test suite | `DarksideStreamer` plus `CompactTxStreamer` | `zinder dev darkside` | Not in Compose (`127.0.0.1:9067` by default) |
+
+A wallet that supports private information retrieval (PIR) can [select a
+private query server separately](../runbooks/private-wallet-lookup.md)
+and keep using `CompactTxStreamer` for sync.
 
 All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports. To test a wallet SDK against a scripted in-memory chain with no node, see [Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
 
@@ -62,14 +66,15 @@ buf generate
 ```
 
 For example, install `grpcio-tools` at your project's pinned version in a
-Python environment. Generate the `WalletQuery` client and its messages from
-the extracted archive.
+Python environment. Generate the `ChainIndex` and `WalletIndex` clients and
+their messages from the extracted archive.
 
 ```bash
 mkdir -p gen/grpc-python
 python -m grpc_tools.protoc -I proto \
   --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
-  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/wallet/wallet.proto
+  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
+  proto/zinder/v1/wallet/wallet.proto
 ```
 
 For other languages, pin the Protobuf and gRPC plugins in your own template
@@ -112,14 +117,14 @@ Regtest is a private chain for local development and exists only on a Zinder you
 
 Use the endpoint that matches both choices. On your own deployment, that is the Compose port from the protocol table. Compose adds 10000 to each port on Testnet and 20000 on Regtest. [Deploying Zinder](../runbooks/deploying.md) starts a deployment beside your own node.
 
-The Zcash Foundation also runs public Mainnet and Testnet lightwalletd endpoints. [Public endpoints](public-endpoints.md) lists the hosts and how to retry against them. The Foundation hosts no native `WalletQuery` or `ExplorerQuery` endpoint.
+The Zcash Foundation also runs public Mainnet and Testnet lightwalletd endpoints. [Public endpoints](public-endpoints.md) lists the hosts and how to retry against them. The Foundation hosts no native `ChainIndex`, `WalletIndex`, or `ExplorerQuery` endpoint.
 
 ## What every client must handle
 
-**Transport.** WalletQuery, lightwalletd compatibility, and ExplorerQuery use
+**Transport.** The native query listener, lightwalletd compatibility, and ExplorerQuery use
 plaintext HTTP/2 (h2c) by default. Operators can enable built-in PEM TLS per
 listener or terminate TLS at a proxy with private backends. Connect to the
-public `https://` address. WalletQuery can require a trusted TLS client
+public `https://` address. The native query listener can require a trusted TLS client
 certificate. ExplorerQuery can require a shared bearer token, which clients
 send as `authorization: Bearer <token>`. Use an edge proxy for lightwalletd
 client authentication, Explorer client certificates, managed certificate
@@ -134,9 +139,9 @@ issuance, HTTP/3, and per-client request-rate limits.
 2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 17 or later.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
-On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `WalletQuery` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
+On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
 
-**Message compression.** Native gRPC clients of `CompactTxStreamer`, `WalletQuery`, and `ExplorerQuery` can send `gzip` or `zstd` requests. Each compressed request must fit the [request message limits](configuration.md#public-grpc-listeners). Responses are uncompressed unless the operator enables [response compression](configuration.md#response-compression) on the listener. On such a listener, a client that lists an enabled encoding in `grpc-accept-encoding` receives compressed responses. Read the `grpc-encoding` response header to see which codec the server chose.
+**Message compression.** Native gRPC clients of `CompactTxStreamer`, `ChainIndex`, `WalletIndex`, and `ExplorerQuery` can send `gzip` or `zstd` requests. Each compressed request must fit the [request message limits](configuration.md#public-grpc-listeners). Responses are uncompressed unless the operator enables [response compression](configuration.md#response-compression) on the listener. On such a listener, a client that lists an enabled encoding in `grpc-accept-encoding` receives compressed responses. Read the `grpc-encoding` response header to see which codec the server chose.
 
 **Errors.** Most native failures carry a `google.rpc.ErrorInfo` with `domain = "zinder.dev"` and a stable reason string. Branch on the reason, not the message. Some rejections carry only a gRPC status code. Listener overload returns `UNAVAILABLE` with [retry pushback metadata](error-vocabulary.md#retry-pushback). Malformed request fields, such as a missing block selector or an oversized repeated field, return `INVALID_ARGUMENT`. Handle a status without `ErrorInfo` by its code. [Error vocabulary](error-vocabulary.md) gives each reason's status code and retry rule.
 
@@ -168,11 +173,11 @@ WebZjs requests binary gRPC-Web by default. If your SDK supports binary server s
 
 ## Browser clients for the native APIs
 
-Generate a gRPC-Web client from the `WalletQuery` or `ExplorerQuery` protobuf
+Generate a gRPC-Web client from the `ChainIndex`, `WalletIndex`, or `ExplorerQuery` protobuf
 definitions. Point it at the same HTTPS URL as native gRPC after the operator
 [enables your site's origin](../runbooks/exposing-over-tls.md#enable-browser-clients).
 Use binary or text gRPC-Web for unary RPCs. For server streams such as
-WalletQuery's `CompactBlocksInRange` and `ChainEvents` or ExplorerQuery's
+ChainIndex's `CompactBlocksInRange` and `ChainEvents` or ExplorerQuery's
 `RecentTransactions`, choose an encoding your client supports for streaming.
 Read through the terminal gRPC status before treating a stream as complete.
 A gRPC-Web client that sends no `Origin` header, such as a server-side client,
@@ -192,13 +197,13 @@ bearer token, send it in the RPC's `authorization` metadata.
 
 ## Native gRPC clients
 
-`zinder-query` serves `WalletQuery` and also exposes gRPC reflection:
+`zinder-query` serves `ChainIndex` and `WalletIndex` on one listener and also exposes gRPC reflection, which lists only the services that listener serves. On PostgreSQL storage the listener serves `ChainIndex` alone:
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9102 \
-  zinder.v1.wallet.WalletQuery/ServerInfo
+  zinder.v1.chain.ChainIndex/ServerInfo
 grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
-  zinder.v1.wallet.WalletQuery/CompactBlocksInRange
+  zinder.v1.chain.ChainIndex/CompactBlocksInRange
 ```
 
 It also serves `grpc.health.v1.Health`, which agrees with `/readyz`; see [gRPC health](readiness.md#grpc-health). The Foundation's [public endpoints](public-endpoints.md) serve neither reflection nor health.
@@ -207,7 +212,8 @@ To generate a client, vendor the `.proto` files from `crates/zinder-proto/proto/
 
 | If you call | Vendor |
 | --- | --- |
-| `WalletQuery` | `zinder/v1/wallet/wallet.proto`, `zinder/v1/ops/server_info.proto` |
+| `ChainIndex` | `zinder/v1/chain/chain.proto`, `zinder/v1/ops/server_info.proto` |
+| `WalletIndex` | the chain set, plus `zinder/v1/wallet/wallet.proto` |
 | `ExplorerQuery` | the wallet set, plus `zinder/v1/explorer/explorer.proto` |
 | any service | `zinder/v1/ops/error.proto`, which defines the `ErrorReason` names that `ErrorInfo` carries |
 
@@ -342,25 +348,28 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 
 ### A native endpoint is not a lightwalletd endpoint
 
-`zinder-client` speaks the native `zinder.v1.wallet.WalletQuery` protocol, which `zinder-query` serves. It does not speak lightwalletd's `CompactTxStreamer` protocol, which `zinder-compat-lightwalletd` serves on a different address. A lightwalletd URL does not work with `zinder-client`, and a lightwalletd client does not work against a native endpoint. If you have an existing lightwalletd client, keep it and follow [Lightwalletd clients](#lightwalletd-clients).
+`zinder-client` speaks the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` protocol, which `zinder-query` serves. It does not speak lightwalletd's `CompactTxStreamer` protocol, which `zinder-compat-lightwalletd` serves on a different address. A lightwalletd URL does not work with `zinder-client`, and a lightwalletd client does not work against a native endpoint. If you have an existing lightwalletd client, keep it and follow [Lightwalletd clients](#lightwalletd-clients).
 
 ### Beyond the quickstart
 
 - `ChainIndex` holds every read and live endpoint call. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
 - `compact_blocks_in_range` accepts any range inside retained history.
-  - With `wallet.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
+  - With `chain.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
   - Without that capability, a request wider than 1,000 blocks fails closed with `IndexerError::FailedPrecondition`.
   - A range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`). A dropped connection ends it with `IndexerError::CompactRangeInterrupted`. Both carry the snapshot's settled tip as a settlement cutoff, not as the last block received, and `IndexerError::compact_range_settled_tip` returns it.
   - Keep the received blocks at or below the cutoff, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.
   - `compact_range_settled_tip` returns `None` when the range ended before its header, so it sent no blocks, and when the server broke the stream contract, including as the cause of a `CompactRangeInterrupted`. After a broken contract, discard the partial range or verify it independently.
-- Use `RemoteChainIndex::sync_compact_blocks(range, saved_checkpoint)` for a resumable compact-block download. Keep the original start height. The SDK verifies the last applied hash after reopening and provides a checkpoint for any verified rewind. On a broken call, it provides the checkpoint to restore and the failure to surface. Visibility or settlement lag leaves saved progress pending and can be retried with backoff. A displaced applied settlement block returns `CompactBlockSyncBasisChanged`. The first call passes `None` as the checkpoint. Each `SyncedCompactBlock` carries the `block`, the `checkpoint` to save, and the opening `chain_epoch`. Save every `CompactBlockSyncCheckpoint` field (`range_start`, `block`, `settled_tip`, `previous_block`, and `range_parent`) in the same wallet transaction that applies the block, because the SDK stores nothing for you.
+- Use `RemoteChainIndex::follow_blocks(start, family)` to keep local state in step with the chain. It needs `chain.follow.blocks_v1`. The server resolves every fork: a reorg arrives as `FollowStep::Rewind` naming the exact common ancestor, followed by `FollowStep::Apply` steps for the new branch. `FollowStep::Settle` marks blocks that will never be rewound, and `FollowStep::Idle` reports the writer's `ChainFreshness` when no other step was due, so a stalled index reads as `Unknown` or `Disconnected` rather than silence. Apply each step and save its `FollowCheckpoint` in the same transaction, because the SDK stores nothing for you, and resume with `FollowStart::Checkpoint(FollowCheckpoint::from_bytes(saved)?)`. The checkpoint is an opaque, versioned token that only the issuing store accepts. Another store's or network's checkpoint fails with `FOLLOW_CHECKPOINT_INVALID` and changes nothing. `FollowFamily::Settled` delivers only settled blocks and never rewinds. A stream that cannot reach your saved state fails with `IndexerError::ResnapshotRequired`: rebuild from a fresh snapshot.
+- To check every capability your program needs when it connects, use `RemoteChainIndex::connect_and_preflight(options, required)`, or `connect_and_preflight_with_options` with the [settings above](#remote-client-settings). A server that falls short fails with one `IndexerError::IncompatibleServer` listing each missing capability and an unsupported contract revision. The handle checks each replacement channel it opens later the same way, so no call runs on a server that has lost a required capability. A handle from `connect` reports only the missing capability of the call that needs it, as `FailedPrecondition`.
+- Before publishing output built through a tip, call `confirm_current(tip)`. It returns `TipConfirmation::Current`, valid until `CurrentTip::valid_until`, or `TipConfirmation::Withheld` with a `WithholdReason`. It needs `chain.read.block_id_by_selector_v1` and `chain.read.visible_tip_pin_v1`. [Confirm a tip before publishing](../architecture/wallet-data-plane.md#confirm-a-tip-before-publishing) gives each reason.
 - A snapshot also scans and batches at its epoch:
-  - `scan_compact_blocks` and `scan_compact_nullifiers` take a `CompactRangeQuery` with an optional pool filter. A start height above the end height scans in descending order. A descending or pool-filtered block scan needs `wallet.read.compact_block_range_v3`, and a nullifier scan needs `wallet.read.compact_nullifier_range_v1` and shielded pools only. `scan_compact_nullifiers` and `full_blocks_in_range` stay bounded at 1,000 blocks per call.
+  - `scan_compact_blocks` and `scan_compact_nullifiers` take a `CompactRangeQuery` with an optional pool filter. A start height above the end height scans in descending order. A descending or pool-filtered block scan needs `chain.read.compact_block_range_v3`, and a nullifier scan needs `chain.read.compact_nullifier_range_v1` and shielded pools only. `scan_compact_nullifiers` and `full_blocks_in_range` stay bounded at 1,000 blocks per call.
   - `transparent_address_balances` and `transparent_addresses_unspent_outputs` take 1 to 256 addresses.
   - `transparent_outpoint_spend_status` takes any number of outpoints and sends them in requests of at most 1,024, all pinned to the first response's epoch.
+- `ChainSnapshot::coverage()` returns the data coverage the server stated for the snapshot's epoch. Call `require(&[DataClass::CompactBlocks], range)` before a read that needs history from a height or an optional data class. It fails with a `CoverageError` that converts into `IndexerError::DataNotCovered`, including when the server stated no coverage. `ServerInfo::data_coverage` lists the classes the endpoint serves. See [Data coverage](../architecture/wallet-data-plane.md#data-coverage).
 - `ServerInfo::compact_block_range_limit()` returns `BOUNDED_RANGE_MAX_BLOCKS` for bounded endpoints and `None` for wide ranges within retained history and through the visible tip.
 - Check a capability with `ServerInfo::supports`, a `CapabilityDescriptor` trait method, so import the trait first.
-- To require raw transaction bytes on `transaction_by_id`, require `Capability::TransactionBytesForProcessLifetime` (`wallet.read.transaction_bytes_v1`) if you check capabilities once and cache the answer for the life of your process, as a wallet backend on an archive store does at startup. Otherwise require `Capability::TransactionBytes` (`wallet.read.transaction_bytes_v2`) and read it from a fresh `ServerInfo` per request, because a store without bodies advertises it only while its node is a verified archive. See [Capabilities](capabilities.md).
+- To require raw transaction bytes on `transaction_by_id`, require `Capability::TransactionBytesForProcessLifetime` (`chain.read.transaction_bytes_v1`) if you check capabilities once and cache the answer for the life of your process, as a wallet backend on an archive store does at startup. Otherwise require `Capability::TransactionBytes` (`chain.read.transaction_bytes_v2`) and read it from a fresh `ServerInfo` per request, because a store without bodies advertises it only while its node is a verified archive. See [Capabilities](capabilities.md).
 - `server_info`, `standard_fee`, broadcast, chain events, and mempool reads need a live endpoint and are not pinned to a snapshot. Call them on the `ChainIndex` handle.
 - Use the [retry policy](error-vocabulary.md#retry-dispositions) on an `IndexerError` to decide how to recover.
 - The client checks the server's streams. A stream that breaks its contract, such as a repeated event cursor or a missing range header, fails with `IndexerError::MalformedResponse`. Reconnect from the last accepted cursor.
@@ -376,7 +385,7 @@ fn next_step(error: &IndexerError) -> &'static str {
         RetryPolicy::RefreshChainEpoch => "take a new snapshot and restart the operation",
         RetryPolicy::RefreshMempoolSnapshot => "read a new mempool snapshot, then resubscribe",
         RetryPolicy::RestartFromEarliestRetained => "rebuild from the earliest retained event",
-        RetryPolicy::RewindLocalState => "roll back wallet state, then resume the sync",
+        RetryPolicy::Resnapshot => "rebuild followed state from a fresh snapshot",
         RetryPolicy::OperatorActionRequired | RetryPolicy::ClientError => "stop and report",
         _ => "report an unrecognized policy",
     }
@@ -410,7 +419,48 @@ Run `observe_mempool_to_confirmed` the same way, with the same three arguments.
 
 ## Explorer and analytics backends
 
-Use `ExplorerQuery` on `zinder-explorer` for derived views: block and transaction pages, address activity, search, fees, mempool summaries, and value-pool history. Use `WalletQuery` directly for canonical blocks, transactions, tree states, broadcast, and chain events. [Explorer plane](../architecture/explorer-plane.md) covers freshness and privacy refusals, and [Chain data catalog](chain-data-catalog.md) maps data to methods.
+Use `ExplorerQuery` on `zinder-explorer` for derived views: block and transaction pages, address activity, search, fees, mempool summaries, and value-pool history. Use `ChainIndex` directly for canonical blocks, transactions, tree states, broadcast, and chain events. [Explorer plane](../architecture/explorer-plane.md) covers freshness and privacy refusals, and [Chain data catalog](chain-data-catalog.md) maps data to methods.
+
+Explorer data has three access paths:
+
+| Access path | What it supports |
+| --- | --- |
+| `zinder_client::ExplorerIndex` | The supported Rust SDK path. It refuses a read the endpoint does not advertise before sending it, pins reads to one chain epoch through `snapshot_at`, follows cursors with the `*_pages` streams, and decodes each response's chain epoch, writer-attested `ChainFreshness`, and `DataCoverage`. Responses keep the generated message. |
+| The generated `ExplorerQuery` client | Low-level access to the wire contract, for other languages and for code that needs only the messages. The caller checks `ServerInfo` capabilities, sets `at_epoch_id`, loops over cursors, and decodes `freshness.chain_view` itself. |
+| Cipherscan REST and WebSocket on `zinder-compat-cipherscan` | Cipherscan's own routes and JSON shapes, kept for the Cipherscan frontend ([Cipherscan adapter](../architecture/cipherscan-adapter.md)). Use one of the paths above for anything else. |
+
+Which reads a deployment serves depends on its storage engine:
+
+- **RocksDB.** The `explorer` preset serves every `ExplorerQuery` read its views and `ChainIndex` support, and Cipherscan REST.
+- **PostgreSQL.** The `explorer` preset runs `zinder-explorer` alone over the canonical store. It serves `ServerInfo`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`, and no materialized-view, `ChainIndex`-composed, or Cipherscan reads.
+
+`ExplorerQuery.ServerInfo` lists exactly the reads served now on either engine, and `ExplorerIndex` checks it for you. On both engines, a response that names a chain epoch carries the writer's freshness attestation, and the data coverage behind it when the Explorer or its `ChainIndex` reads exactly that epoch. A response without an attestation reads as `ChainFreshnessState::Unknown`, and coverage the Explorer did not state fails every check.
+
+```rust
+use zinder_client::explorer_messages::{BlockDetailRequest, block_detail_request};
+use zinder_client::{
+    BlockHeight, BlockHeightRange, ChainFreshnessState, DataClass, ExplorerIndex, Network,
+    RemoteOpenOptions,
+};
+
+let explorer = ExplorerIndex::connect(RemoteOpenOptions {
+    endpoint: "http://127.0.0.1:9068".to_owned(),
+    network: Network::ZcashMainnet,
+})?;
+let block = explorer
+    .block_detail(BlockDetailRequest {
+        selector: Some(block_detail_request::Selector::BlockHeight(3_000_000)),
+        at_epoch_id: None,
+    })
+    .await?;
+let stale = block.freshness().state != ChainFreshnessState::Current;
+let height = BlockHeight::new(3_000_000);
+block
+    .coverage()
+    .require(&[DataClass::FullBlocks], BlockHeightRange::inclusive(height, height))?;
+```
+
+To read several answers from one chain state, call `explorer.snapshot_at(epoch)` with the epoch of an earlier response and read through the snapshot. Once the Explorer no longer retains the epoch, a snapshot read fails, and the error depends on the store that resolves the pin, as [Epoch pins](../architecture/explorer-plane.md#epoch-pins) lists. Reads resolved through `ChainIndex` fail with `IndexerError::ChainEpochPinUnavailable`. `block_transactions`, `block_production_series`, and `block_production_in_time_range` fail with `IndexerError::RemoteFailure` and the reason `ExplorerPreconditionUnsatisfied`. Take a new snapshot in either case. An Explorer behind a bearer token needs `ExplorerIndex::with_bearer_token`.
 
 ## Server-side wallets
 

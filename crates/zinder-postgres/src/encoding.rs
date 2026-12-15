@@ -567,7 +567,6 @@ pub(crate) const EVENT_KIND_REVERTED: u8 = 2;
 pub(crate) struct ChainEventDecodeContext {
     pub(crate) network: Network,
     pub(crate) cursor_auth_key: [u8; 32],
-    pub(crate) family: ChainEventStreamFamily,
     pub(crate) artifact_schema_version: ArtifactSchemaVersion,
 }
 
@@ -578,7 +577,9 @@ impl PersistedChainEventRecord {
         })
     }
 
-    pub(crate) fn to_envelope(
+    /// Decodes the Visible-family envelope, whose cursor carries the locator
+    /// the writer recorded at the visible tip.
+    pub(crate) fn to_visible_envelope(
         &self,
         event_sequence: u64,
         ctx: &ChainEventDecodeContext,
@@ -601,7 +602,7 @@ impl PersistedChainEventRecord {
         })?;
         let cursor = StreamCursorTokenV1::chain_event(
             ctx.network,
-            ctx.family,
+            ChainEventStreamFamily::Visible,
             event_sequence,
             &locator,
             ctx.cursor_auth_key,
@@ -629,6 +630,48 @@ impl PersistedChainEventRecord {
             epoch.settled_tip_height,
             event,
         ))
+    }
+
+    /// Returns the Settled-family commit of this transition, or `None` when it
+    /// left the settled tip at or below `previous_settled_tip`.
+    ///
+    /// The commit covers the blocks above `previous_settled_tip` through this
+    /// transition's settled tip. The baseline, which has no previous epoch,
+    /// covers its first stored block through its settled tip.
+    pub(crate) fn settled_commit(
+        &self,
+        previous_settled_tip: Option<BlockHeight>,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> Option<ChainEpochCommitted> {
+        let start = match previous_settled_tip {
+            Some(previous) => previous.next()?,
+            None => BlockHeight::new(self.range_start),
+        };
+        let settled_tip = BlockHeight::new(self.settled_tip_height);
+        (start <= settled_tip).then(|| {
+            ChainEpochCommitted::new(
+                self.decode_visible_epoch(network, artifact_schema_version),
+                zinder_core::BlockHeightRange::inclusive(start, settled_tip),
+            )
+        })
+    }
+
+    /// Returns the epoch this transition made visible.
+    pub(crate) fn chain_epoch(
+        &self,
+        network: Network,
+        artifact_schema_version: ArtifactSchemaVersion,
+    ) -> ChainEpoch {
+        self.decode_visible_epoch(network, artifact_schema_version)
+    }
+
+    /// Returns the settled tip this transition published.
+    pub(crate) fn settled_tip(&self) -> ChainEventCursorAnchor {
+        ChainEventCursorAnchor {
+            height: BlockHeight::new(self.settled_tip_height),
+            hash: BlockHash::from_bytes(self.settled_tip_hash),
+        }
     }
 
     fn decode_visible_epoch(
@@ -844,7 +887,6 @@ mod tests {
         ChainEventDecodeContext {
             network: Network::ZcashRegtest,
             cursor_auth_key: [0x42; 32],
-            family: ChainEventStreamFamily::Visible,
             artifact_schema_version: ArtifactSchemaVersion::new(1),
         }
     }
@@ -890,7 +932,7 @@ mod tests {
     fn decode_stored(stored: &serde_json::Value) -> Result<ChainEventEnvelope, PostgresStoreError> {
         let record = PersistedChainEventRecord::deserialize(stored)
             .map_err(|err| test_failure(err.to_string()))?;
-        record.to_envelope(5, &decode_context())
+        record.to_visible_envelope(5, &decode_context())
     }
 
     #[test]
@@ -969,6 +1011,164 @@ mod tests {
 
         assert!(matches!(envelope.event, ChainEvent::ChainCommitted { .. }));
         assert_eq!(envelope.chain_epoch.id, ChainEpochId::new(8));
+        Ok(())
+    }
+
+    #[test]
+    fn settled_commit_covers_the_blocks_above_the_previous_settled_tip()
+    -> Result<(), PostgresStoreError> {
+        let record = chain_event_record(EVENT_KIND_COMMITTED);
+        let commit = |previous: Option<u32>| {
+            record.settled_commit(
+                previous.map(BlockHeight::new),
+                Network::ZcashRegtest,
+                ArtifactSchemaVersion::new(1),
+            )
+        };
+        let range = |start, end| {
+            zinder_core::BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
+        };
+
+        let advanced = commit(Some(0))
+            .ok_or_else(|| test_failure("a settlement advance must commit its range"))?;
+        assert_eq!(advanced.chain_epoch.id, ChainEpochId::new(8));
+        assert_eq!(advanced.block_range, range(1, 2));
+        let baseline = chain_event_record(EVENT_KIND_COMMITTED);
+        let mut baseline = baseline;
+        baseline.range_start = 1;
+        assert_eq!(
+            baseline
+                .settled_commit(None, Network::ZcashRegtest, ArtifactSchemaVersion::new(1))
+                .map(|commit| commit.block_range),
+            Some(range(1, 2))
+        );
+        for held in [2, 3] {
+            assert!(
+                commit(Some(held)).is_none(),
+                "a settled tip held at {held} must commit nothing"
+            );
+        }
+        Ok(())
+    }
+
+    fn v7_replay_parity_fixture(height: BlockHeight) -> CanonicalBlockFacts {
+        use zinder_core::{
+            BlockHeaderArtifact, CanonicalTransactionFacts, ConsensusBranchId, LockTime,
+            LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+            TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts,
+            TransactionVersion, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
+        };
+
+        let counts = TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_legacy_input_size_bytes: 179,
+            transparent_pq_input_size_bytes: 1_506,
+            transparent_output_size_bytes: 42,
+            ..TransactionComponentCounts::EMPTY
+        };
+        let tx = CanonicalTransactionFacts {
+            public_facts: TransactionPublicFacts {
+                transaction_id: TransactionId::from_bytes([0x44; 32]),
+                auth_digest: Some(zinder_core::AuthDigest::from_bytes([0x55; 32])),
+                wtxid: Some(zinder_core::Wtxid::from_bytes([0x66; 64])),
+                version: TransactionVersion::V7,
+                consensus_branch_id: Some(ConsensusBranchId::new(0x42E1_3092)),
+                lock_time: LockTime::Unlocked,
+                expiry_height: None,
+                size_bytes: 1_750,
+                counts,
+                orchard_value_balance_zat: None,
+                orchard_anchor: None,
+                ironwood_value_balance_zat: None,
+                privacy_shape: PrivacyShape::TransparentOnly,
+                is_coinbase: false,
+                unsupported_sections: Vec::new(),
+                explicit_fee_zat: Some(4_000),
+                zip233_amount_zat: Some(100),
+            },
+            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0x77; 32]),
+            intrinsic_value_balances: TransactionIntrinsicValueBalances::new(0, 0, 0, 0),
+            transparent_inputs: vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(TransactionId::from_bytes([0x12; 32]), 0),
+            )],
+            post_quantum_inputs: vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(TransactionId::from_bytes([0x13; 32]), 1),
+            )],
+            transparent_outputs: vec![TransparentOutputFact::post_quantum(
+                0, 9_000, 0, 1, [0x88; 32],
+            )],
+            lockbox_deposits: vec![LockboxDeposit::new(0, 500)],
+        };
+        CanonicalBlockFacts {
+            block_header: BlockHeaderArtifact::new(
+                height,
+                BlockHash::from_bytes([0x02; 32]),
+                BlockHash::from_bytes([0x01; 32]),
+                [0xAA; 32],
+                [0xBB; 32],
+                1_750_000_000,
+                0x1d00_ffff,
+                [0xCC; 32],
+                4,
+                2_000,
+            ),
+            serialized_bytes_digest: SerializedBytesDigest::from_bytes([0xDD; 32]),
+            transactions: vec![tx],
+        }
+    }
+
+    #[test]
+    fn canonical_replay_v5_postgres_decode_preserves_disjoint_input_sizes()
+    -> Result<(), PostgresStoreError> {
+        use zinder_core::{
+            ActionCountingRule, CanonicalBlockFactsDigestVersion,
+            CanonicalBlockReplayFormatVersion, ConsensusBranchId, NetworkUpgradeActivation,
+            NetworkUpgradeActivations, ZIP317_REVISION_3_UPGRADE_NAME,
+            encode_canonical_block_replay,
+        };
+
+        let height = BlockHeight::new(115);
+        let facts = v7_replay_parity_fixture(height);
+        let envelope = encode_canonical_block_replay(
+            &facts,
+            CanonicalBlockReplayFormatVersion::V5,
+            CanonicalBlockFactsDigestVersion::V5,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+        let pg_decoded = decode_canonical_replay_for_block(envelope.as_bytes())?;
+        assert_eq!(pg_decoded, facts);
+
+        let activations = NetworkUpgradeActivations::new(
+            Network::ZcashRegtest,
+            vec![NetworkUpgradeActivation {
+                branch_id: ConsensusBranchId::new(0x42E1_3092),
+                activation_height: BlockHeight::new(110),
+                name: ZIP317_REVISION_3_UPGRADE_NAME.to_owned(),
+            }],
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?;
+        let tx_facts = &pg_decoded.transactions[0];
+        assert_eq!(
+            tx_facts
+                .public_facts
+                .zip317_logical_actions(&activations, height),
+            Some(4)
+        );
+        assert_eq!(
+            tx_facts
+                .public_facts
+                .counts
+                .logical_actions(ActionCountingRule::Revision3),
+            Some(4)
+        );
+        assert_eq!(tx_facts.fee_facts(), facts.transactions[0].fee_facts());
         Ok(())
     }
 }

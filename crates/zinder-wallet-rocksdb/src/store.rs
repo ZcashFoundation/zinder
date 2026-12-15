@@ -359,6 +359,10 @@ pub struct RocksDbWalletStore {
     /// transition reads the whole suffix.
     pub(crate) verified_undo_suffix_generation: Option<u64>,
     pub(crate) last_transition_footprint: Option<WalletTransitionFootprint>,
+    /// Whether the write-ahead log holds a published transition this handle
+    /// has not synced yet. At most one does: the next transition syncs it
+    /// before it plans.
+    pub(crate) transition_sync_pending: bool,
 }
 
 /// A cold-admitted READY wallet held only for canonical following.
@@ -733,6 +737,7 @@ impl ValidatedRocksDbWalletBuild {
             ready_evidence,
             block_hash_cache,
             verified_undo_suffix_generation: None,
+            transition_sync_pending: false,
             last_transition_footprint: None,
         }
     }
@@ -797,6 +802,7 @@ impl RocksDbWalletStore {
                 control,
                 block_hash_cache,
                 verified_undo_suffix_generation: None,
+                transition_sync_pending: false,
                 last_transition_footprint: None,
             },
         })
@@ -939,7 +945,7 @@ impl RocksDbWalletStore {
         // more 0xFF bytes than a key carries after the prefix, so the scan
         // stops at the address boundary instead of stepping over the deleted
         // rows of the addresses after it.
-        let mut read_options = ReadOptions::default();
+        let mut read_options = address_prefix_read_options();
         read_options.set_iterate_upper_bound(
             [
                 address_prefix.as_slice(),
@@ -1096,11 +1102,11 @@ impl RocksDbWalletStore {
         {
             let cache_guard = self.block_hash_cache.state.read();
             let mut last_chunk = None;
-            for row in self
-                .bounded_open
-                .db
-                .iterator_cf(&family, IteratorMode::From(start, Direction::Forward))
-            {
+            for row in self.bounded_open.db.iterator_cf_opt(
+                &family,
+                address_prefix_read_options(),
+                IteratorMode::From(start, Direction::Forward),
+            ) {
                 let (key_bytes, encoded_transaction) = row.map_err(|source| {
                     RocksDbWalletError::rocksdb("address transaction history page scan", source)
                 })?;
@@ -1153,6 +1159,13 @@ impl RocksDbWalletStore {
         self.read_optional(REORG_UNDO_COLUMN_FAMILY, &key, |encoded| {
             WalletReorgUndo::decode(&key, encoded)
         })
+    }
+
+    /// Returns the DB-wide `RocksDB` statistics ticker count since this
+    /// handle opened, or zero when the resource budget turned statistics off.
+    #[must_use]
+    pub fn rocksdb_ticker_count(&self, ticker: rust_rocksdb::statistics::Ticker) -> u64 {
+        self.bounded_open.statistics.get_ticker_count(ticker)
     }
 
     /// Returns one address's current balance, with an absent row represented as zero.
@@ -1490,6 +1503,13 @@ impl RocksDbWalletFollowingStore {
         self.store.last_transition_footprint()
     }
 
+    /// Waits until the transitions this handle published are on the disk.
+    ///
+    /// See [`RocksDbWalletStore::sync_published_transitions`].
+    pub fn sync_published_transitions(&mut self) -> Result<(), RocksDbWalletError> {
+        self.store.sync_published_transitions()
+    }
+
     /// Returns the immutable network admitted from the persisted wallet control.
     #[must_use]
     pub const fn network(&self) -> Network {
@@ -1755,10 +1775,13 @@ pub(crate) struct WalletColumnFamilyOptions {
 
 impl WalletColumnFamilyOptions {
     pub(crate) fn new(block_cache: &Cache, resource_budget: RocksDbResourceBudget) -> Self {
-        let (address_range, address_range_bulk_sst) = wallet_compressed_options(
+        let (mut address_range, mut address_range_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, ADDRESS_RANGE_BLOCK_SIZE_BYTES),
             resource_budget,
         );
+        for options in [&mut address_range, &mut address_range_bulk_sst] {
+            set_address_prefix_extractor(options);
+        }
         let (outpoint_point_lookup, outpoint_point_lookup_bulk_sst) = wallet_compressed_options(
             &point_lookup_table_options(block_cache, OUTPOINT_POINT_LOOKUP_BLOCK_SIZE_BYTES),
             resource_budget,
@@ -1854,6 +1877,34 @@ fn wallet_compressed_options(
     bulk.set_compression_type(DBCompressionType::Zstd);
     bulk.set_compression_options(ZSTD_COMPRESSION_WINDOW_BITS, ZSTD_COMPRESSION_LEVEL, 0, 0);
     (live, bulk)
+}
+
+/// Bytes of the lock hash every key of the two address-index families
+/// starts with.
+const ADDRESS_INDEX_PREFIX_BYTES: usize = 32;
+
+/// Makes an address-index family's filters record each key's lock hash.
+///
+/// The filters keep the 32-byte lock hash prefix of every key beside the whole
+/// key, so a seek for an address that a file does not hold skips that file
+/// without reading a data block.
+///
+/// `RocksDB` stores the extractor in each file's properties and uses a prefix
+/// filter only in files built with the same extractor, so files written
+/// before the setting was turned on keep answering as they did. Whole-key
+/// filtering stays on, so point reads are unchanged.
+fn set_address_prefix_extractor(options: &mut Options) {
+    options.set_prefix_extractor(rust_rocksdb::SliceTransform::create_fixed_prefix(
+        ADDRESS_INDEX_PREFIX_BYTES,
+    ));
+}
+
+/// Read options for a scan that stays inside one address's key prefix: it
+/// may use the family's prefix filters, when they exist, to skip files.
+fn address_prefix_read_options() -> ReadOptions {
+    let mut options = ReadOptions::default();
+    options.set_prefix_same_as_start(true);
+    options
 }
 
 fn wallet_uncompressed_options(
@@ -3687,6 +3738,9 @@ pub(crate) fn column_family<'db>(
 
 fn validation_read_options() -> ReadOptions {
     let mut options = ReadOptions::default();
+    // Validation scans cross address prefixes, so they never consult the
+    // address families' prefix filters.
+    options.set_total_order_seek(true);
     options.fill_cache(false);
     options.set_readahead_size(2 * 1024 * 1024);
     options
@@ -6136,21 +6190,25 @@ mod tests {
         }
         flush_wallet_rows(&bounded_open)?;
 
-        for (name, filtered) in [
-            (TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, true),
-            (TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY, true),
-            (TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, true),
-            (TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY, true),
-            (TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, false),
-            (REORG_UNDO_COLUMN_FAMILY, false),
-            (BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, false),
-            (DEFAULT_COLUMN_FAMILY_NAME, false),
+        for (name, expected_filter_entries) in [
+            (TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, Some(1)),
+            (TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY, Some(2)),
+            (TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, Some(1)),
+            (TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY, Some(2)),
+            (TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, None),
+            (REORG_UNDO_COLUMN_FAMILY, None),
+            (BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, None),
+            (DEFAULT_COLUMN_FAMILY_NAME, None),
         ] {
             let property = |field| aggregated_table_property(&bounded_open, name, field);
             assert_eq!(property("# entries")?, Some(1), "{name} was not flushed");
-            if filtered {
+            if let Some(expected_entries) = expected_filter_entries {
                 assert!(property("filter block size")? > Some(0), "{name}");
-                assert_eq!(property("# entries for filter")?, Some(1), "{name}");
+                assert_eq!(
+                    property("# entries for filter")?,
+                    Some(expected_entries),
+                    "{name}"
+                );
                 assert!(property("# index partitions")? > Some(0), "{name}");
             } else {
                 assert_eq!(property("filter block size")?, Some(0), "{name}");

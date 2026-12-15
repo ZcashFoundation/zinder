@@ -11,7 +11,7 @@ use zinder_client::{
     Capability, CapabilityDescriptor, ChainIndex, Network, RemoteChainIndex, RemoteOpenOptions,
     ServerInfo,
 };
-use zinder_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingQuery};
+use zinder_query::{NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletServingQuery};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
@@ -78,7 +78,7 @@ async fn server_info_for(retention: RawBlobRetention) -> Result<ServerInfo> {
     let mut store =
         WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
     let (slot, control, _control_fixture) = serving_fixture(&mut store).await?;
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(slot, control),
         WalletEndpointMetadata::default(),
     ))

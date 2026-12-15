@@ -15,7 +15,7 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 1. Run the start command from [Deploying Zinder](deploying.md#quickstart-with-docker-compose) or [Deploying on a VM](deploying-on-a-vm.md).
 2. In Compose, poll the writer's `/readyz` on port `9105` for Mainnet while stores are building. Once the readers start, poll their `/readyz` on port `9108` and run the smoke calls in the [quickstart](deploying.md#quickstart-with-docker-compose). In a single `zinder serve` process, follow the whole startup on port `9108`. See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
 
-When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the next writer starts. On the `explorer` preset, the materializer starts next and the projector right after it; nothing waits for the materializer to become ready. On the `wallet` and `explorer` presets, readers start once the wallet store is READY, which a restart finds at once and a first build reaches when the projector publishes it. A reader that starts behind the projector waits for it to catch up before it listens. The Explorer serves its canonical methods at once and attaches the view store once the materializer has recorded its manifest. The supervisor's `/readyz` never requires the materializer. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader.
+When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the next writer starts. On the `explorer` preset, the materializer starts next and the projector right after it; nothing waits for the materializer to become ready. On the `wallet` and `explorer` presets, readers start once the wallet store is READY, which a restart finds at once and a first build reaches when the projector publishes it. A reader that starts behind the projector waits for it to catch up before it listens. The Explorer serves its canonical methods at once and attaches the view store once the materializer has recorded its manifest. The supervisor's `/readyz` never requires the materializer, nor the Explorer and Cipherscan when they run beside `zinder-query`. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader.
 
 A startup log line with `phase=ready` means startup wiring finished, not that `/readyz` is `200`.
 
@@ -68,12 +68,15 @@ directories under the writer's control while processes may be running. See
 
 ## Rebuild a refused wallet store
 
-Zinder opens wallet stores and backups written with schema 5 from a canonical store with facts digest version 3. A refusal leaves the existing store on disk.
+Zinder opens schema 5 wallet stores and backups built against RocksDB
+canonical schema 8 with facts digest version 5. A refusal leaves the existing
+store on disk. If the canonical store also fails [schema admission](../architecture/storage-backend.md#schema-admission),
+rebuild it before rebuilding the wallet.
 
 | Opened by | Message |
 | --- | --- |
 | Projector or reader opening a `wallet.path` written under another schema, such as schema 4 | `wallet store uses projection schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store` |
-| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 3; rebuild the wallet store from the canonical store` |
+| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5; rebuild the wallet store from the canonical store` |
 | `zinder backup verify` or `restore` of a backup written under another schema, such as schema 4 | `wallet checkpoint uses wallet schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store and capture a new state bundle` |
 
 To rebuild:
@@ -83,7 +86,7 @@ To rebuild:
 3. Start the writers. The projector builds a schema-5 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
 4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
 
-To roll back across the canonical schema 3 to 4 upgrade, stop all Zinder
+To roll back across a canonical schema change, stop all Zinder
 processes and restore the earlier release's compatible canonical store and
 projections together. If you have no matching set, start the earlier release
 with fresh paths for the canonical store, wallet projection, and any Explorer

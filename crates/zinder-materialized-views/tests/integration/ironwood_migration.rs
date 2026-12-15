@@ -99,6 +99,9 @@ fn block(height: u32, transactions: Vec<TransactionFactsArtifact>) -> BlockCommi
     BlockCommitContext::new(
         BlockCommitInput {
             network: zinder_core::Network::ZcashRegtest,
+            activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                zinder_core::Network::ZcashRegtest,
+            )),
             height: BlockHeight::new(height),
             block_hash: BlockHash::from_bytes([0xAB; 32]),
             previous_block_hash: BlockHash::from_bytes([0xCD; 32]),

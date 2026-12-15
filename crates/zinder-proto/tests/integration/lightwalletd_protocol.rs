@@ -52,6 +52,17 @@ fn compact_block_decodes_current_lightwalletd_fields() -> eyre::Result<()> {
                 value: 5_000,
                 script_pub_key: vec![0x76, 0xa9],
             }],
+            pq_vin: vec![lightwalletd::CompactTxIn {
+                prevout_txid: transparent_output_transaction_id.clone(),
+                prevout_index: 8,
+            }],
+            pq_vout: vec![lightwalletd::CompactPqTxOut {
+                value: 6_000,
+                format: 0,
+                scheme: 1,
+                commitment: vec![0x58; 32],
+                index: 1,
+            }],
         }],
         chain_metadata: Some(lightwalletd::ChainMetadata {
             sapling_commitment_tree_size: 123,
@@ -73,6 +84,14 @@ fn compact_block_decodes_current_lightwalletd_fields() -> eyre::Result<()> {
         .vout
         .first()
         .ok_or_else(|| eyre!("decoded compact transaction is missing transparent output"))?;
+    let pq_input = compact_transaction
+        .pq_vin
+        .first()
+        .ok_or_else(|| eyre!("decoded compact transaction is missing PQ input"))?;
+    let pq_output = compact_transaction
+        .pq_vout
+        .first()
+        .ok_or_else(|| eyre!("decoded compact transaction is missing PQ output"))?;
     let ironwood_action = compact_transaction
         .ironwood_actions
         .first()
@@ -90,6 +109,13 @@ fn compact_block_decodes_current_lightwalletd_fields() -> eyre::Result<()> {
     assert_eq!(transparent_input.prevout_index, 7);
     assert_eq!(transparent_output.value, 5_000);
     assert_eq!(transparent_output.script_pub_key, vec![0x76, 0xa9]);
+    assert_eq!(pq_input.prevout_txid, transparent_output_transaction_id);
+    assert_eq!(pq_input.prevout_index, 8);
+    assert_eq!(pq_output.value, 6_000);
+    assert_eq!(pq_output.format, 0);
+    assert_eq!(pq_output.scheme, 1);
+    assert_eq!(pq_output.commitment, vec![0x58; 32]);
+    assert_eq!(pq_output.index, 1);
     assert_eq!(ironwood_action.nullifier, vec![0x54; 32]);
     assert_eq!(ironwood_action.cmx, vec![0x55; 32]);
     assert_eq!(ironwood_action.ephemeral_key, vec![0x56; 32]);
@@ -116,6 +142,7 @@ fn block_range_decodes_pool_type_filters() -> eyre::Result<()> {
             lightwalletd::PoolType::Sapling as i32,
             lightwalletd::PoolType::Orchard as i32,
             lightwalletd::PoolType::Ironwood as i32,
+            lightwalletd::PoolType::PqTransparent as i32,
         ],
     };
     let decoded_block_range = round_trip(&block_range)?;
@@ -126,6 +153,7 @@ fn block_range_decodes_pool_type_filters() -> eyre::Result<()> {
             lightwalletd::PoolType::Sapling as i32,
             lightwalletd::PoolType::Orchard as i32,
             lightwalletd::PoolType::Ironwood as i32,
+            lightwalletd::PoolType::PqTransparent as i32,
         ]
     );
 
@@ -154,6 +182,7 @@ fn lightd_info_decodes_protocol_version_fields() -> eyre::Result<()> {
         upgrade_height: 3,
         lightwallet_protocol_version: LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
         pq_transparent_support: true,
+        pq_compact_support: true,
     };
     let decoded_lightd_info = round_trip(&lightd_info)?;
 
@@ -181,6 +210,29 @@ fn post_quantum_extension_round_trips_at_the_published_tags() -> eyre::Result<()
     };
     let flag = field(message("LightdInfo")?, "pqTransparentSupport")?;
     assert_eq!((flag.number(), flag.r#type()), (19, Type::Bool));
+    let compact_flag = field(message("LightdInfo")?, "pqCompactSupport")?;
+    assert_eq!(
+        (compact_flag.number(), compact_flag.r#type()),
+        (20, Type::Bool)
+    );
+    let pq_vin = field(message("CompactTx")?, "pqVin")?;
+    assert_eq!((pq_vin.number(), pq_vin.r#type()), (10, Type::Message));
+    assert_eq!(pq_vin.type_name(), ".cash.z.wallet.sdk.rpc.CompactTxIn");
+    let pq_vout = field(message("CompactTx")?, "pqVout")?;
+    assert_eq!((pq_vout.number(), pq_vout.r#type()), (11, Type::Message));
+    assert_eq!(pq_vout.type_name(), ".cash.z.wallet.sdk.rpc.CompactPqTxOut");
+    let compact_pq_out = message("CompactPqTxOut")?;
+    for (name, number, field_type) in [
+        ("value", 1, Type::Uint64),
+        ("format", 2, Type::Uint32),
+        ("scheme", 3, Type::Uint32),
+        ("commitment", 4, Type::Bytes),
+        ("index", 5, Type::Uint32),
+    ] {
+        let field = field(compact_pq_out, name)?;
+        assert_eq!((field.number(), field.r#type()), (number, field_type));
+    }
+    assert_eq!(lightwalletd::PoolType::PqTransparent as i32, 5);
     let pq = field(message("GetAddressUtxosReply")?, "pq")?;
     assert_eq!((pq.number(), pq.r#type()), (7, Type::Message));
     assert_eq!(pq.type_name(), ".cash.z.wallet.sdk.rpc.PqOutputData");

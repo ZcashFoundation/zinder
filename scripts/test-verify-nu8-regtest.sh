@@ -193,7 +193,7 @@ long_body=$(jq -nc '{outpoints: [range(0; 2000) | {transaction_id: ("0" * 64), o
 sent=$(
   PATH="$stub_bin:$PATH"
   eval "$(extract_function grpc)"
-  grpc 1 "$fixture_root" wallet.proto zinder.v1.wallet.WalletQuery/TransparentOutpointSpendStatus "$long_body" \
+  grpc 1 "$fixture_root" wallet.proto zinder.v1.wallet.WalletIndex/TransparentOutpointSpendStatus "$long_body" \
     2>/dev/null
 ) || true
 [[ "$sent" == 2000 ]] || fail "grpc did not send a ${#long_body}-character body (sent: ${sent:-nothing})"
@@ -225,7 +225,7 @@ grep -q '^t:0: ExplorerQuery.TransactionDetail repeats a post-quantum output$' \
 
 # E12 expects every mempool capability without the node indexer, because
 # ingest advertises its mempool names for either mempool source and
-# WalletQuery advertises its own when ingest control does.
+# ChainIndex advertises its own when ingest control does.
 eval "$(extract_function check_capabilities)"
 capability_mismatches() {
   local wallet_names=$1 ingest_names=$2
@@ -246,16 +246,16 @@ capability_mismatches() {
     check_capabilities
   )
 }
-wallet_reads='["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2"]'
-wallet_all='["wallet.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
-  "wallet.snapshot.mempool_v4", "wallet.events.mempool_v3"]'
+wallet_reads='["chain.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2"]'
+wallet_all='["chain.read.transaction_by_id_v3", "wallet.read.transparent_outpoint_spend_status_v2",
+  "chain.snapshot.mempool_v4", "chain.events.mempool_v3"]'
 ingest_all='["ingest.control.mempool_snapshot_v4", "ingest.control.mempool_transaction_v3",
   "ingest.control.mempool_events_v3"]'
 mismatches=$(capability_mismatches "$wallet_all" "$ingest_all")
 [[ -z "$mismatches" ]] || fail "E12 reported a complete capability set: $mismatches"
 mismatches=$(capability_mismatches "$wallet_reads" '[]')
-grep -q '^WalletQuery does not advertise .*"wallet.events.mempool_v3"' <<<"$mismatches" \
-  || fail "E12 accepted a WalletQuery without mempool capabilities: $mismatches"
+grep -q '^ChainIndex does not advertise .*"chain.events.mempool_v3"' <<<"$mismatches" \
+  || fail "E12 accepted a ChainIndex without mempool capabilities: $mismatches"
 grep -q '^IngestControl does not advertise .*"ingest.control.mempool_snapshot_v4"' <<<"$mismatches" \
   || fail "E12 accepted an IngestControl without mempool capabilities: $mismatches"
 
@@ -306,7 +306,7 @@ if (
 fi
 
 # A transfer from a script input into a post-quantum output carries its
-# script input in a mined compact block, but GetMempoolTx serves no part of it.
+# script input in both mined compact blocks and GetMempoolTx.
 transfer_parts() (
   local mode=$1
   work="$fixture_root/transfer-parts-$mode"
@@ -327,7 +327,8 @@ transfer_parts() (
               {bundleType: 4, bundleVariant: 0, valueZat: -2}],
             pqvout: [{n: 0, valueZat: 5, format: 1, scheme: 1, commitment: "cc"}]},
             {txid: "03", version: 7, hex: "0700008020a38787", vin: [{coinbase: "00"}],
-              vout: [], pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
+              vout: [{n: 0, valueZat: 10, scriptPubKey: {hex: "76a9"}}],
+              pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
           | if $mode == "old-group" then .tx[0].hex = "07000080f7ffffff"
             elif $mode == "duplicate-fee" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[0]]
             elif $mode == "duplicate-nsm" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[2]]
@@ -341,11 +342,11 @@ transfer_parts() (
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
   snapshot_node_chain "$work/chain.jsonl" 5 5 \
-    && jq -c '.txs[] | {compact, mempool_compact, script_input_count, fee_delta, nsm_delta}' "$work/chain.jsonl"
+    && jq -c '.txs[] | {compact, script_input_count, fee_delta, nsm_delta, vout_scripts: [.vout[].script_b64]}' "$work/chain.jsonl"
 )
 parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID, fee, and NSM delta"
-[[ "$parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000}
-{"compact":0,"mempool_compact":0,"script_input_count":1,"fee_delta":null,"nsm_delta":null}' ]] \
+[[ "$parts" == '{"compact":2,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000,"vout_scripts":[]}
+{"compact":2,"script_input_count":1,"fee_delta":null,"nsm_delta":null,"vout_scripts":["dqk="]}' ]] \
   || fail "the verifier misread the transfer's parts, ZIP 248 fee, or ZIP 233 NSM delta: $parts"
 if transfer_parts old-group >"$fixture_root/old-group.log" 2>&1; then
   fail "the verifier accepted the former version 7 group ID"
@@ -365,15 +366,15 @@ fi
 grep -Fq 'positive ZIP 233 NSM delta' "$fixture_root/positive-nsm.log" || fail "missing positive NSM refusal"
 
 # E8 replaces blocks down to the newest one holding a version 7 transaction
-# that GetMempoolTx serves, which a transfer from only script inputs into
-# post-quantum outputs is not.
+# that GetMempoolTx serves (including script-input-only and PQ transactions),
+# skipping only a version 7 transaction with zero compact parts.
 e8_height=$(
   work="$fixture_root/e8-mempool-compact"
   mkdir -p "$work"
   activation=1
   printf '%s\n' \
-    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2,"mempool_compact":1}]}' \
-    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[{"txid":"y","vout":0}],"pqvin":[],"compact":1,"mempool_compact":0}]}' \
+    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2}]}' \
+    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[],"pqvin":[],"compact":0}]}' \
     >"$work/chain.jsonl"
   snapshot_node_chain() { cp "$work/chain.jsonl" "$1"; }
   eval "$(extract_function e8_replacement_height)"
@@ -381,6 +382,20 @@ e8_height=$(
 )
 [[ "$e8_height" == 5 ]] \
   || fail "E8 did not replace down to a version 7 transaction that GetMempoolTx serves: $e8_height"
+e8_script_input_only_height=$(
+  work="$fixture_root/e8-script-input-only"
+  mkdir -p "$work"
+  activation=1
+  printf '%s\n' \
+    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2}]}' \
+    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[{"txid":"y","vout":0}],"vout":[],"pqvin":[],"compact":1}]}' \
+    >"$work/chain.jsonl"
+  snapshot_node_chain() { cp "$work/chain.jsonl" "$1"; }
+  eval "$(extract_function e8_replacement_height)"
+  e8_replacement_height 6
+)
+[[ "$e8_script_input_only_height" == 6 ]] \
+  || fail "E8 did not recognize a script-input-only transaction as served by GetMempoolTx: $e8_script_input_only_height"
 
 # The mempool surfaces count as empty only when every listing answers; a
 # CompactTxStreamer.GetMempoolTx that fails without output is not an empty
@@ -408,7 +423,7 @@ fi
 
 # A pending version 7 transaction counts as listed only once every surface
 # that E8 compares lists it, so a surface that lags behind
-# WalletQuery.MempoolSnapshot is read again rather than failing E8.
+# ChainIndex.MempoolSnapshot is read again rather than failing E8.
 mempool_present_reads=$(
   timeout_secs=30
   work="$fixture_root/mempool-present"
@@ -425,39 +440,41 @@ mempool_present_reads=$(
   eval "$(extract_function read_mempool_surfaces)"
   eval "$(extract_function mempool_listing)"
   eval "$(extract_function wait_for_mempool)"
-  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1, "mempool_compact": 1}' \
-    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1, "mempool_compact": 1}' >"$work/pending.jsonl"
+  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1}' \
+    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1}' >"$work/pending.jsonl"
   wait_for_mempool present "$work/pending.jsonl" 2>/dev/null || echo "wait failed"
   wc -l <"$work/activity-reads"
 )
 [[ "$mempool_present_reads" == 3 ]] \
   || fail "wait_for_mempool present did not wait for every compared mempool surface: $mempool_present_reads"
 
-# A pending version 7 transfer from a script input into post-quantum outputs
-# has compact parts in a mined block, its script input, but none that
-# CompactTxStreamer.GetMempoolTx serves, so neither the wait nor E8 expects
-# GetMempoolTx to list it.
-pending_input_only=$(
+# A pending post-quantum-only version 7 transfer IS served with pqVin/pqVout
+# under lightwallet-protocol v0.7.0, while a script-input-only transfer is
+# listed with its vin; both pass E8 and E11.
+pending_pq_only=$(
   timeout_secs=2
-  work="$fixture_root/pending-input-only"
+  work="$fixture_root/pending-pq-only"
   mkdir -p "$work"
-  all_pools='["TRANSPARENT"]'
+  all_pools='["TRANSPARENT","PQ_TRANSPARENT"]'
   sleep() { :; }
-  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,"vin":[{"txid":"p","vout":0}],
-    "vout":[],"pqvin":[],"pqvout":[{"n":0}],"fee_delta":-1000,"compact":1,"mempool_compact":0}' \
+  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,"vin":[],
+    "vout":[],"pqvin":[{"txid":"p","txid_b64":"cA==","vout":0}],
+    "pqvout":[{"n":0,"value":5,"format":0,"scheme":1,"commitment_b64":"Y2M="}],"fee_delta":-1000,"compact":2}' \
     | jq -c . >"$work/resubmitted.jsonl"
   echo '{"u": {"fee": 0.00001}}' >"$work/node-mempool.json"
   wallet() { echo '{"entries": [{"transactionId": "u", "rawTransactionBytes": "aGV4", "compactTransactionData": {"feeZat": "1000"}}]}'; }
   explorer() {
     echo '{"entries": [{"transactionId": "u", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"}, "paidFeeZat": "1000"}]}'
   }
-  lightwalletd() { :; }
+  lightwalletd() {
+    echo '{"txid":"dQ==","fee":"1000","vin":[],"vout":[],"pqVin":[{"prevoutTxid":"cA==","prevoutIndex":0}],"pqVout":[{"value":"5","format":0,"scheme":1,"commitment":"Y2M=","index":0}]}'
+  }
   read_transactions() {
     cat >/dev/null
     echo '{"u": {"native": {"location": {"inMempool": {"compactTransactionData": {"feeZat": "1000"}}}},
       "detail": {"location": {"inMempool": {}}, "paidFeeZat": "1000"}}}' >"$1"
   }
-  tally() { [[ "$1" != E8 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
+  tally() { [[ "$1" != E8 && "$1" != E11 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
   note() { :; }
   eval "$jq_definitions"
   eval "$(extract_function pages)"
@@ -468,10 +485,49 @@ pending_input_only=$(
   wait_for_mempool present "$work/resubmitted.jsonl" 2>/dev/null || echo "wait failed"
   check_mempool_surfaces "$work/node-mempool.json"
 )
-[[ "$pending_input_only" == "E8 5" ]] \
-  || fail "a pending transfer with only script inputs was expected from GetMempoolTx: $pending_input_only"
+[[ "$pending_pq_only" == "E8 5
+E11 1" ]] \
+  || fail "a pending post-quantum-only transfer failed GetMempoolTx verification: $pending_pq_only"
 
-# A chain longer than the 1,000 blocks one WalletQuery range request may cover
+pending_input_only=$(
+  timeout_secs=2
+  work="$fixture_root/pending-input-only"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  sleep() { :; }
+  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,
+    "vin":[{"txid":"p","txid_b64":"cA==","vout":0}],
+    "vout":[],"pqvin":[],"pqvout":[],"fee_delta":-1000,"compact":1}' \
+    | jq -c . >"$work/resubmitted.jsonl"
+  echo '{"u": {"fee": 0.00001}}' >"$work/node-mempool.json"
+  wallet() { echo '{"entries": [{"transactionId": "u", "rawTransactionBytes": "aGV4", "compactTransactionData": {"feeZat": "1000"}}]}'; }
+  explorer() {
+    echo '{"entries": [{"transactionId": "u", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"}, "paidFeeZat": "1000"}]}'
+  }
+  lightwalletd() {
+    echo '{"txid":"dQ==","fee":"1000","vin":[{"prevoutTxid":"cA==","prevoutIndex":0}],"vout":[],"pqVin":[],"pqVout":[]}'
+  }
+  read_transactions() {
+    cat >/dev/null
+    echo '{"u": {"native": {"location": {"inMempool": {"compactTransactionData": {"feeZat": "1000"}}}},
+      "detail": {"location": {"inMempool": {}}, "paidFeeZat": "1000"}}}' >"$1"
+  }
+  tally() { [[ "$1" != E8 && "$1" != E11 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
+  note() { :; }
+  eval "$jq_definitions"
+  eval "$(extract_function pages)"
+  eval "$(extract_function read_mempool_surfaces)"
+  eval "$(extract_function mempool_listing)"
+  eval "$(extract_function wait_for_mempool)"
+  eval "$(extract_function check_mempool_surfaces)"
+  wait_for_mempool present "$work/resubmitted.jsonl" 2>/dev/null || echo "wait failed"
+  check_mempool_surfaces "$work/node-mempool.json"
+)
+[[ "$pending_input_only" == "E8 5
+E11 1" ]] \
+  || fail "a pending transfer with only script inputs failed GetMempoolTx verification: $pending_input_only"
+
+# A chain longer than the 1,000 blocks one ChainIndex range request may cover
 # is read in bounded requests, so every block is compared.
 long_chain_tally=$(
   work="$fixture_root/long-chain"
@@ -504,7 +560,7 @@ long_chain_tally=$(
   || fail "compare_chain did not read a 1,001-block chain in bounded requests: $(head -3 <<<"$long_chain_tally")"
 
 # More post-quantum outpoints than the 1,024 one
-# WalletQuery.TransparentOutpointSpendStatus request may name are read in
+# WalletIndex.TransparentOutpointSpendStatus request may name are read in
 # bounded requests, each read again until it answers at the node tip, and
 # compared in order. The outpoint list is also longer than one command-line
 # argument may hold.
@@ -612,7 +668,7 @@ t: ExplorerQuery.TransactionDetail answered at {\"height\":1999,\"hash\":\"old\"
 u: ExplorerQuery.TransactionDetail reported spent_by unavailable after 0s" ]] \
   || fail "answers that never reached the node tip were not each reported: $stale_answers"
 
-# A mempool larger than one WalletQuery.MempoolSnapshot page (1,024 entries)
+# A mempool larger than one ChainIndex.MempoolSnapshot page (1,024 entries)
 # or one ExplorerQuery.MempoolActivity page (256) is read page by page.
 mempool_pages=$(
   work="$fixture_root/mempool-pages"
@@ -690,7 +746,7 @@ mismatches=$(e7_mined_mismatches 4294967296)
 [[ -z "$mismatches" ]] || fail "E7 rejected a fee outside the compact uint32 range: $mismatches"
 grep -q '^a: ExplorerQuery.TransactionDetail paid_fee_zat 0, node fee 4294967296$' \
   <<<"$(e7_mined_mismatches 0)" || fail "E7 no longer compares Explorer's paid fee with the full fee"
-[[ "$(e7_mined_mismatches 4294967296 repeated)" == "a: WalletQuery.CompactBlocksInRange lists it 2 times
+[[ "$(e7_mined_mismatches 4294967296 repeated)" == "a: ChainIndex.CompactBlocksInRange lists it 2 times
 a: CompactTxStreamer.GetBlockRange lists it 2 times" ]] \
   || fail "E7 compared one copy of a compact transaction listed twice: $(e7_mined_mismatches 4294967296 repeated)"
 
@@ -755,9 +811,9 @@ e7_zero_fee_outcome() {
 grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat null, node fee 0' \
   <<<"$(e7_zero_fee_outcome missing-explorer-fee)" \
   || fail "E7 accepted an omitted Explorer paid_fee_zat for a zero-fee transaction: $(e7_zero_fee_outcome missing-explorer-fee)"
-grep -Fq 'a: WalletQuery.CompactBlocksInRange fee_zat null, node fee 0' \
+grep -Fq 'a: ChainIndex.CompactBlocksInRange fee_zat null, node fee 0' \
   <<<"$(e7_zero_fee_outcome missing-native-fee)" \
-  || fail "E7 accepted an omitted WalletQuery fee_zat for a zero-fee transaction: $(e7_zero_fee_outcome missing-native-fee)"
+  || fail "E7 accepted an omitted ChainIndex fee_zat for a zero-fee transaction: $(e7_zero_fee_outcome missing-native-fee)"
 grep -Fq 'a: the node reports a positive fee delta 100' \
   <<<"$(e7_zero_fee_outcome positive-delta)" \
   || fail "E7 accepted a positive non-coinbase fee delta: $(e7_zero_fee_outcome positive-delta)"
@@ -821,7 +877,7 @@ e11_mismatches=$(
 )
 grep -q '^c: CompactTxStreamer.GetBlockRange lists it without compact parts$' <<<"$e11_mismatches" \
   || fail "E11 accepted a GetBlockRange entry without compact parts: $e11_mismatches"
-grep -q '^c: WalletQuery.CompactBlocksInRange lists it without compact parts$' <<<"$e11_mismatches" \
+grep -q '^c: ChainIndex.CompactBlocksInRange lists it without compact parts$' <<<"$e11_mismatches" \
   || fail "E11 accepted a CompactBlocksInRange entry without compact parts: $e11_mismatches"
 
 # Extracts the multi-line jq program assigned to NAME in the script.
@@ -951,8 +1007,7 @@ snapshot_block() {
       txid: "t\($height)\($index)", txid_b64: "dA==", version: 5, hex: "00", hex_b64: "AA==", vin: [],
       vout: [], pqvin: [], pqvout: [], fee_delta: null, ironwood: 0, shielded: 0} + .value
       | .script_input_count //= (.vin | length)
-      | .mempool_compact = ((.vout | length) + .shielded + .ironwood)
-      | .compact = (.mempool_compact + (.vin | length))]}'
+      | .compact = ((.vin | length) + (.vout | length) + (.pqvin | length) + (.pqvout | length) + .shielded + .ironwood)]}'
 }
 
 # E1 passes on a chain whose blocks after NU8 fund and spend a post-quantum
@@ -991,12 +1046,12 @@ unread_chain=$(
   done
   compare_chain E2 "$work/chain.jsonl"
 )
-[[ "$unread_chain" == "mismatch E2 WalletQuery.FullBlocksInRange from 1 to 1 failed; see grpc-errors.log
+[[ "$unread_chain" == "mismatch E2 ChainIndex.FullBlocksInRange from 1 to 1 failed; see grpc-errors.log
 tally E2 2
-height 1: WalletQuery.FullBlocksInRange omitted the block
+height 1: ChainIndex.FullBlocksInRange omitted the block
 height 1: ExplorerQuery.BlockDetail failed" ]] || fail "E2 did not report block reads that failed: $unread_chain"
 
-# The mined compact surfaces are read from WalletQuery.CompactBlocksInRange
+# The mined compact surfaces are read from ChainIndex.CompactBlocksInRange
 # and CompactTxStreamer.GetBlockRange as grpcurl prints them, and E11 compares
 # them with the node chain: a script spend with post-quantum and Ironwood
 # parts passes, and a chain with no transaction after NU8 fails only the
@@ -1009,12 +1064,16 @@ e11_outcome() {
     mkdir -p "$work"
     activation=2
     snapshot="$work/chain.jsonl"
-    all_pools='["TRANSPARENT"]'
+    all_pools='["TRANSPARENT","PQ_TRANSPARENT"]'
     script='{"n": 0, "value": 3, "script": "76a9", "address": "tmA", "script_b64": "dqk="}'
+    pqout='{"n": 1, "value": 5, "format": 0, "scheme": 1, "commitment_b64": "Y2M="}'
+    pqonly='{"n": 0, "value": 9, "format": 0, "scheme": 1, "commitment_b64": "ZGQ="}'
     if [[ "$mode" != empty ]]; then
       snapshot_block 2 h2 "[{\"txid_b64\": \"Yw==\", \"version\": 7, \"vout\": [$script]},
         {\"txid_b64\": \"dA==\", \"version\": 7, \"vin\": [{\"txid\": \"70\", \"vout\": 1, \"txid_b64\": \"cA==\"}],
-         \"vout\": [$script], \"pqvout\": [{\"n\": 1, \"value\": 5}], \"ironwood\": 2}]" >"$snapshot"
+         \"vout\": [$script], \"pqvout\": [$pqout], \"ironwood\": 2},
+        {\"txid_b64\": \"cHE=\", \"version\": 7, \"pqvin\": [{\"txid\": \"71\", \"vout\": 0, \"txid_b64\": \"cQ==\"}],
+         \"pqvout\": [$pqonly]}]" >"$snapshot"
       snapshot_block 3 h3 '[]' | jq -c '.hash_b64 = "aDM="' >>"$snapshot"
     else
       : >"$snapshot"
@@ -1036,7 +1095,9 @@ e11_outcome() {
           saplingSpends: [], saplingOutputs: [], orchardActions: [],
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}],
           transparentInputs: [.vin[] | {previousTransactionId: .txid_b64, previousOutputIndex: .vout}],
-          transparentOutputs: [.vout[] | {valueZat: (.value | tostring), scriptPubKey: .script_b64}]}}]}}' \
+          transparentOutputs: [.vout[] | {valueZat: (.value | tostring), scriptPubKey: .script_b64}],
+          postQuantumInputs: (if $mode == "missing-pq" then [] else [.pqvin[] | {previousTransactionId: .txid_b64, previousOutputIndex: .vout}] end),
+          postQuantumOutputs: (if $mode == "missing-pq" then [] else [.pqvout[] | {valueZat: (.value | tostring), format, scheme, commitment: .commitment_b64}] end)}}]}}' \
         "$snapshot"
     }
     lightwalletd() {
@@ -1046,6 +1107,8 @@ e11_outcome() {
         vtx: [.txs[] | {index: (.index | tostring), txid: .txid_b64, fee: 0, spends: [], outputs: [], actions: [],
           vin: [.vin[] | {prevoutTxid: .txid_b64, prevoutIndex: .vout}],
           vout: [.vout[] | {value: (.value | tostring), scriptPubKey: .script_b64}],
+          pqVin: (if $mode == "missing-pq" then [] else [.pqvin[] | {prevoutTxid: .txid_b64, prevoutIndex: .vout}] end),
+          pqVout: (if $mode == "missing-pq" then [] else [.pqvout[] | {value: (.value | tostring), format, scheme, commitment: .commitment_b64, index: .n}] end),
           ironwoodActions: [range(0; .ironwood) | {nullifier: "", cmx: "", ephemeralKey: "", ciphertext: ""}]}],
         chainMetadata: {}}' "$snapshot"
     }
@@ -1057,12 +1120,16 @@ e11_outcome() {
     check_e11
   )
 }
-[[ "$(e11_outcome populated)" == "tally E11 14
+[[ "$(e11_outcome populated)" == "tally E11 25
 passed E11" ]] || fail "E11 rejected compact blocks that match the node: $(e11_outcome populated)"
+grep -Fq 'CompactTx.pqVin/pqVout' <<<"$(e11_outcome missing-pq | tallied E11)" \
+  || fail "E11 accepted missing GetBlockRange PQ fields"
+grep -Fq 'ChainIndex compact PQ data' <<<"$(e11_outcome missing-pq | tallied E11)" \
+  || fail "E11 accepted missing ChainIndex PQ fields"
 [[ "$(e11_outcome empty)" == "tally E11 0
 mismatch E11 no transaction after NU8 holds both post-quantum parts and Ironwood actions" ]] \
   || fail "E11 did not report a chain without post-quantum and Ironwood parts: $(e11_outcome empty)"
-for surface in WalletQuery.CompactBlocksInRange CompactTxStreamer.GetBlockRange; do
+for surface in ChainIndex.CompactBlocksInRange CompactTxStreamer.GetBlockRange; do
   for id in E7 E11; do
     grep -qx "mismatch $id $surface from 2 to 3 failed; see grpc-errors.log" <<<"$(e11_outcome failing)" \
       || fail "$id did not report a $surface read that failed: $(e11_outcome failing)"
@@ -1129,13 +1196,13 @@ no_server_info=$(
   eval "$(extract_function check_capabilities)"
   check_capabilities
 )
-for service in WalletQuery ExplorerQuery IngestControl; do
+for service in ChainIndex ExplorerQuery IngestControl; do
   grep -q "^mismatch E12 $service does not advertise" <<<"$no_server_info" \
     || grep -q "^$service does not advertise" <<<"$no_server_info" \
     || fail "E12 accepted a $service without capabilities: $no_server_info"
 done
-grep -qx 'WalletQuery.ServerInfo failed' <<<"$no_server_info" \
-  || fail "E12 did not report a WalletQuery.ServerInfo read that failed: $no_server_info"
+grep -qx 'ChainIndex.ServerInfo failed' <<<"$no_server_info" \
+  || fail "E12 did not report a ChainIndex.ServerInfo read that failed: $no_server_info"
 
 # The checks below share one node chain after NU8 activates at 2: block 2
 # pays its coinbase to tmC and a script output to tmA and a post-quantum
@@ -1205,7 +1272,7 @@ for preimage in sys.argv[1:]:
 # `populated` serves the chain above, `empty` an address history with
 # nothing in it, and `first-page` the chain above with an Explorer activity
 # read that ends after its first page. `node-fails` and `zinder-fails` fail
-# every node or WalletQuery read, and `malformed` serves an unspent output
+# every node or native index read, and `malformed` serves an unspent output
 # value that is not a number.
 address_checkpoint() {
   local mode=$1
@@ -1271,7 +1338,7 @@ address_checkpoint() {
             | if .transaction_id == "a1" and .output_index == 1 then {spentBy: {spendingTransactionId: "b1",
                 inputIndex: 0, block: {height: 3, blockHash: "h3"}, postQuantumInput: true}}
               else {notFound: {}} end]}
-          else error("unexpected WalletQuery.\($method)") end' <<<"$2"
+          else error("unexpected native index method \($method)") end' <<<"$2"
     }
     explorer() {
       jq -c --arg method "$1" --arg mode "$mode" --argjson view "$view" --slurpfile truth "$work/truth.json" "
@@ -1346,13 +1413,13 @@ node_fails=$(address_checkpoint node-fails 2>/dev/null)
   || fail "an address checkpoint passed node address reads that failed: $node_fails"
 zinder_fails=$(address_checkpoint zinder-fails)
 [[ "$(grep -c '^mismatch E5 final .*: a read failed after 0s: {}$' <<<"$zinder_fails")" == 3 ]] \
-  || fail "an address checkpoint passed WalletQuery address reads that failed: $zinder_fails"
-grep -q '^a1:1: WalletQuery.TransparentOutpointSpendStatus {"notAtNodeTip":null}, node: spent' <<<"$zinder_fails" \
+  || fail "an address checkpoint passed WalletIndex address reads that failed: $zinder_fails"
+grep -q '^a1:1: WalletIndex.TransparentOutpointSpendStatus {"notAtNodeTip":null}, node: spent' <<<"$zinder_fails" \
   || fail "an address checkpoint passed a spend status read that failed: $zinder_fails"
 grep -qx 'final tmA: the comparison could not read its answers' <<<"$(address_checkpoint malformed 2>/dev/null)" \
   || fail "an address checkpoint passed an answer it could not read: $(address_checkpoint malformed 2>/dev/null)"
 
-# E4 compares each mined transaction with post-quantum parts as WalletQuery and
+# E4 compares each mined transaction with post-quantum parts as ChainIndex and
 # ExplorerQuery serve it: here the funding and the spend of a post-quantum coin.
 e4_populated=$(
   work="$fixture_root/e4-populated"
@@ -1412,9 +1479,9 @@ e4_unread=$(
   check_e4_spent_values
 )
 [[ "$e4_unread" == "tally E4 12
-a1: WalletQuery.Transaction does not report it mined
+a1: ChainIndex.Transaction does not report it mined
 a1: ExplorerQuery.TransactionDetail failed
-b1: WalletQuery.Transaction does not report it mined
+b1: ChainIndex.Transaction does not report it mined
 b1: ExplorerQuery.TransactionDetail failed
 mismatch E4 ExplorerQuery.TransactionDetail resolves the spent value of none of 1 post-quantum inputs" ]] \
   || fail "E4 did not report transaction reads that failed: $e4_unread"
@@ -1453,7 +1520,7 @@ tally E6 1" ]] || fail "E6 rejected a coin $want as the node reports it: $(reorg
 done
 [[ -z "$(reorganized_outcome 2 spent)" ]] \
   || fail "E6 checked a coin that no block below the replaced ones created: $(reorganized_outcome 2 spent)"
-grep -q '^deep a1:1: WalletQuery.TransparentOutpointSpendStatus .*node: unspent again' \
+grep -q '^deep a1:1: WalletIndex.TransparentOutpointSpendStatus .*node: unspent again' \
   <<<"$(reorganized_outcome 3 unspent spent)" \
   || fail "E6 accepted a coin still spent after the replacement branch"
 grep -q '^deep a1:1: the node reports spent' <<<"$(reorganized_outcome 3 unspent spent spent)" \
@@ -1461,7 +1528,7 @@ grep -q '^deep a1:1: the node reports spent' <<<"$(reorganized_outcome 3 unspent
 grep -q '^deep a1:1: the checkpoint does not cover' <<<"$(reorganized_outcome 3 unspent unspent missing)" \
   || fail "E6 accepted a checkpoint missing the reorganized outpoint"
 for want in spent unspent; do
-  grep -q '^deep a1:1: WalletQuery.TransparentOutpointSpendStatus {"notAtNodeTip":null}' \
+  grep -q '^deep a1:1: WalletIndex.TransparentOutpointSpendStatus {"notAtNodeTip":null}' \
     <<<"$(reorganized_outcome 3 "$want" failing)" \
     || fail "E6 passed a spend status read that failed: $(reorganized_outcome 3 "$want" failing)"
 done
@@ -1486,8 +1553,11 @@ pending_surfaces() {
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
   jq -nc --arg mode "$mode" '{txid: "a1", txid_b64: "oQ==", version: 7, hex_b64: "AA==", height: 2,
-    vout: [{n: 0, value: 10, script_b64: "dqk="}], pqvout: [{n: 1, value: 5}], mempool_compact: 1,
-    fee_delta: -1000} | if $mode == "no-parts" then .vout = [] | .mempool_compact = 0 else . end' \
+    vin: [{txid: "p0", txid_b64: "cDA=", vout: 0}],
+    vout: [{n: 0, value: 10, script_b64: "dqk="}],
+    pqvin: [{txid: "p1", txid_b64: "cDE=", vout: 2}],
+    pqvout: [{n: 1, value: 5, format: 0, scheme: 1, commitment_b64: "Y2M="}], compact: 4,
+    fee_delta: -1000} | if $mode == "no-parts" then .vin = [] | .vout = [] | .pqvin = [] | .pqvout = [] | .compact = 0 else . end' \
     >"$work/resubmitted.jsonl"
   echo '{"a1": {"fee": 0.00001}}' >"$work/node-mempool.json"
   # Prints ENTRY, after a copy with a fee it cannot have when MODE is
@@ -1513,10 +1583,12 @@ pending_surfaces() {
   }
   lightwalletd() {
     [[ "$1" == GetMempoolTx ]] || return 1
-    local entry='{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}'
+    local entry='{"txid": "oQ==", "fee": 1000, "vin": [{"prevoutTxid": "cDA=", "prevoutIndex": 0}], "vout": [{"value": "10", "scriptPubKey": "dqk="}], "pqVin": [{"prevoutTxid": "cDE=", "prevoutIndex": 2}], "pqVout": [{"value": "5", "format": 0, "scheme": 1, "commitment": "Y2M=", "index": 1}]}'
     case "$mode" in
-      no-parts) entry=$(jq -c '.vout = []' <<<"$entry") ;;
-      unexpected-vin) entry=$(jq -c '.vin = [{prevoutTxid: "eg==", prevoutIndex: 0}]' <<<"$entry") ;;
+      no-parts) entry=$(jq -c '.vin = [] | .vout = [] | .pqVin = [] | .pqVout = []' <<<"$entry") ;;
+      missing-vin) entry=$(jq -c '.vin = []' <<<"$entry") ;;
+      wrong-vin) entry=$(jq -c '.vin = [{prevoutTxid: "eg==", prevoutIndex: 1}]' <<<"$entry") ;;
+      wrong-pqvout) entry=$(jq -c '.pqVout = []' <<<"$entry") ;;
     esac
     listed "$entry" eg==
   }
@@ -1537,10 +1609,10 @@ pending_surfaces() {
 tally E7 6
 tally E11 1" ]] || fail "the mempool checks rejected a pending transaction every surface serves: $(pending_surfaces served)"
 pending_repeated=$(pending_surfaces repeated)
-for line in "E8 a1: WalletQuery.MempoolSnapshot lists it 2 times" \
+for line in "E8 a1: ChainIndex.MempoolSnapshot lists it 2 times" \
   "E8 a1: ExplorerQuery.MempoolActivity lists it 2 times" \
   "E8 a1: CompactTxStreamer.GetMempoolTx lists it 2 times" \
-  "E7 a1: WalletQuery.MempoolSnapshot lists it 2 times" \
+  "E7 a1: ChainIndex.MempoolSnapshot lists it 2 times" \
   "E7 a1: ExplorerQuery.MempoolActivity lists it 2 times" \
   "E7 a1: CompactTxStreamer.GetMempoolTx lists it 2 times" \
   "E11 a1: CompactTxStreamer.GetMempoolTx lists it 2 times"; do
@@ -1548,18 +1620,24 @@ for line in "E8 a1: WalletQuery.MempoolSnapshot lists it 2 times" \
     || fail "the mempool checks compared one copy of a transaction a surface lists twice: $pending_repeated"
 done
 pending_extra=$(pending_surfaces extra)
-for line in "WalletQuery.MempoolSnapshot lists z9" "ExplorerQuery.MempoolActivity lists z9" \
+for line in "ChainIndex.MempoolSnapshot lists z9" "ExplorerQuery.MempoolActivity lists z9" \
   "CompactTxStreamer.GetMempoolTx lists transaction eg== (base64)"; do
   grep -qx "$line, which the node mempool does not hold" <<<"$(tallied E8 <<<"$pending_extra")" \
     || fail "E8 accepted a pending transaction the node does not hold: $pending_extra"
 done
 
-grep -qx 'a1: CompactTxStreamer.GetMempoolTx lists it without mempool compact parts' \
+grep -qx 'a1: CompactTxStreamer.GetMempoolTx lists it without compact parts' \
   <<<"$(pending_surfaces no-parts | tallied E11)" \
-  || fail "E11 accepted a listed transaction with no mempool compact parts"
-grep -qx 'a1: pending CompactTx.vin must be empty' \
-  <<<"$(pending_surfaces unexpected-vin | tallied E11)" \
-  || fail "E11 accepted a pending compact transaction with transparent inputs"
+  || fail "E11 accepted a listed transaction with no compact parts"
+grep -qx 'a1: pending CompactTx.vin has 0 inputs, node vin 1 and pqvin 1' \
+  <<<"$(pending_surfaces missing-vin | tallied E11)" \
+  || fail "E11 accepted a pending compact transaction missing transparent inputs"
+grep -qx 'a1: pending CompactTx.vin has 1 inputs, node vin 1 and pqvin 1' \
+  <<<"$(pending_surfaces wrong-vin | tallied E11)" \
+  || fail "E11 accepted a pending compact transaction with mismatched transparent inputs"
+grep -qx 'a1: pending CompactTx.pqVout has 0 outputs, node pqvout 1' \
+  <<<"$(pending_surfaces wrong-pqvout | tallied E11)" \
+  || fail "E11 accepted a pending compact transaction missing post-quantum outputs"
 
 # A mempool surface read that fails is an E8 mismatch, not an empty mempool.
 pending_unread=$(
@@ -1579,8 +1657,8 @@ pending_unread=$(
   || fail "the mempool checks passed mempool reads that failed: $pending_unread"
 
 # After the next block mines the resubmitted transactions, each must be in the
-# node's block and reported mined there by WalletQuery.Transaction. MODE
-# `failing` fails every WalletQuery read, and `unmined` stands for a node block
+# node's block and reported mined there by ChainIndex.Transaction. MODE
+# `failing` fails every ChainIndex read, and `unmined` stands for a node block
 # read that failed.
 mined_again() {
   local mode=$1
@@ -1597,9 +1675,9 @@ mined_again() {
   )
 }
 [[ -z "$(mined_again populated)" ]] || fail "E8 rejected transactions mined as the node holds them: $(mined_again populated)"
-[[ "$(mined_again failing)" == "a1: WalletQuery.Transaction failed after mining
-b1: WalletQuery.Transaction failed after mining" ]] \
-  || fail "E8 passed WalletQuery.Transaction reads that failed: $(mined_again failing)"
+[[ "$(mined_again failing)" == "a1: ChainIndex.Transaction failed after mining
+b1: ChainIndex.Transaction failed after mining" ]] \
+  || fail "E8 passed ChainIndex.Transaction reads that failed: $(mined_again failing)"
 [[ "$(mined_again unmined)" == "a1: the node did not mine it into block 5
 b1: the node did not mine it into block 5" ]] || fail "E8 passed a node block read that failed: $(mined_again unmined)"
 
@@ -1705,7 +1783,7 @@ supply_outcome() {
     cipherscan() {
       case "$mode $1" in
         "empty /api/supply/transparent-breakdown" | "rich-list-malformed /api/supply/transparent-breakdown")
-          echo '{"code": "upstream_error", "error": "no endpoint serves wallet.read.chain_value_pools_at_tip_v1"}'
+          echo '{"code": "upstream_error", "error": "no endpoint serves chain.read.chain_value_pools_at_tip_v1"}'
           return 22 ;;
         "breakdown-unreadable /api/supply/transparent-breakdown")
           echo '<html>502 Bad Gateway</html>'
@@ -1821,17 +1899,17 @@ grep -q '^Zinder and the node agree on the upgrade schedule: \[{"name":"Overwint
   || fail "the schedule check rejected a matching schedule: $(schedule_outcome populated)"
 grep -q '^abort: Zinder serves upgrade schedule \[\] but the node reports' <<<"$(schedule_outcome empty || true)" \
   || fail "the schedule check accepted an empty schedule: $(schedule_outcome empty || true)"
-[[ "$(schedule_outcome zinder-fails || true)" == "abort: WalletQuery.NetworkUpgradeActivations failed; see grpc-errors.log" ]] \
+[[ "$(schedule_outcome zinder-fails || true)" == "abort: ChainIndex.NetworkUpgradeActivations failed; see grpc-errors.log" ]] \
   || fail "the schedule check accepted a schedule read that failed: $(schedule_outcome zinder-fails || true)"
 [[ "$(schedule_outcome unanswered || true)" == "abort: the node's upgrade schedule could not be read" ]] \
   || fail "the schedule check accepted two schedule reads that failed: $(schedule_outcome unanswered || true)"
 
-# Zinder reaches a tip only when WalletQuery, CompactTxStreamer, and
+# Zinder reaches a tip only when ChainIndex, CompactTxStreamer, and
 # ExplorerQuery all serve it and ExplorerQuery serves nothing above it.
 tip_outcome() {
   local mode=$1
   (
-    timeout_secs=1 zinder_pid=$$
+    timeout_secs=${2:-1} zinder_pid=$$
     wallet() { [[ "$mode" != unanswered ]] || return 1; echo '{"visibleTipBlock": {"height": 3, "blockHash": "0a0b"}}'; }
     lightwalletd() { [[ "$mode" != unanswered ]] || return 1; echo '{"height": "3", "hash": "Cwo="}'; }
     explorer() {
@@ -1845,7 +1923,9 @@ tip_outcome() {
   )
 }
 [[ "$(tip_outcome served)" == reached ]] || fail "the tip wait did not accept a served tip: $(tip_outcome served)"
-[[ "$(tip_outcome unanswered)" == "Zinder did not serve tip 3 0a0b within 1s: WalletQuery=[] CompactTxStreamer=[] ExplorerQuery=[]" ]] \
+[[ "$(tip_outcome served 0)" == reached ]] \
+  || fail "the tip wait expired before its first probe: $(tip_outcome served 0)"
+[[ "$(tip_outcome unanswered)" == "Zinder did not serve tip 3 0a0b within 1s: ChainIndex=[] CompactTxStreamer=[] ExplorerQuery=[]" ]] \
   || fail "the tip wait accepted services that do not answer: $(tip_outcome unanswered)"
 grep -q 'ExplorerQuery=\[0a0b, and a block at 4\]$' <<<"$(tip_outcome ahead)" \
   || fail "the tip wait accepted an Explorer that serves a block above the tip: $(tip_outcome ahead)"
@@ -1918,8 +1998,8 @@ grep -Fq 'a: ExplorerQuery.TransactionDetail paid_fee_zat null, node fee 0 (nsm_
 grep -Fq 'a: the node reports a positive fee delta 100' \
   <<<"$(e16_outcome positive-fee)" \
   || fail "E16 accepted a positive non-coinbase fee delta: $(e16_outcome positive-fee)"
-grep -Fq 'a: WalletQuery.Transaction does not report it mined' <<<"$(e16_outcome missing-read)" \
-  || fail "E16 accepted a missing WalletQuery.Transaction read: $(e16_outcome missing-read)"
+grep -Fq 'a: ChainIndex.Transaction does not report it mined' <<<"$(e16_outcome missing-read)" \
+  || fail "E16 accepted a missing ChainIndex.Transaction read: $(e16_outcome missing-read)"
 grep -Fq 'a: ExplorerQuery.TransactionDetail failed' <<<"$(e16_outcome missing-read)" \
   || fail "E16 accepted a failed ExplorerQuery.TransactionDetail read: $(e16_outcome missing-read)"
 [[ "$(e16_outcome empty)" == "not_run E16 the node chain holds no ZIP 233 NSM transaction" ]] \

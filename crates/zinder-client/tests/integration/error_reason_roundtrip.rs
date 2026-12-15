@@ -8,7 +8,7 @@ use tonic::Status;
 use tonic_types::StatusExt;
 use zinder_client::{ErrorReason, IndexerError, MAX_SUBTREE_ROOTS_PER_REQUEST, RetryPolicy};
 use zinder_core::BlockHeight;
-use zinder_proto::capabilities::WALLET_READ_FULL_BLOCK_AT_V1;
+use zinder_proto::capabilities::CHAIN_READ_FULL_BLOCK_AT_V1;
 use zinder_proto::v1::ops::ErrorReason as WireErrorReason;
 use zinder_query::{QueryError, status_from_query_error};
 
@@ -66,7 +66,7 @@ fn subtree_root_range_limit_round_trips_as_client_error() {
 #[test]
 fn unavailable_endpoint_capability_requires_operator_action() {
     let status = status_from_query_error(&QueryError::EndpointCapabilityUnavailable {
-        capability: WALLET_READ_FULL_BLOCK_AT_V1,
+        capability: CHAIN_READ_FULL_BLOCK_AT_V1,
     });
     let details = status.get_error_details();
     let violation = details
@@ -78,7 +78,7 @@ fn unavailable_endpoint_capability_requires_operator_action() {
         violation,
         Some(violation)
             if violation.r#type == "ENDPOINT_CAPABILITY_UNAVAILABLE"
-                && violation.subject == WALLET_READ_FULL_BLOCK_AT_V1
+                && violation.subject == CHAIN_READ_FULL_BLOCK_AT_V1
     ));
 
     let client_error = into_client_error(&status);

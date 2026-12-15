@@ -454,15 +454,13 @@ mod tests {
     /// The first version 6 transaction of the Ironwood fixture, whose header
     /// the tests rewrite into newer-protocol forms.
     fn version_six_transaction() -> Result<FixtureTransaction, Box<dyn std::error::Error>> {
-        fixture_transactions(include_str!(
-            "../../tests/fixtures/z3-regtest-ironwood-block-603.json"
-        ))?
-        .into_iter()
-        .find(|(transaction, transaction_bytes)| {
-            transaction.auth_digest().is_some()
-                && transaction_bytes.get(..4) == Some(&0x8000_0006_u32.to_le_bytes()[..])
-        })
-        .ok_or_else(|| "fixture block has no version 6 transaction".into())
+        fixture_transactions(zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603)?
+            .into_iter()
+            .find(|(transaction, transaction_bytes)| {
+                transaction.auth_digest().is_some()
+                    && transaction_bytes.get(..4) == Some(&0x8000_0006_u32.to_le_bytes()[..])
+            })
+            .ok_or_else(|| "fixture block has no version 6 transaction".into())
     }
 
     fn with_header_field(mut bytes: Vec<u8>, offset: usize, field: u32) -> Vec<u8> {
@@ -797,7 +795,7 @@ mod tests {
     fn build_mempool_entry_rejects_source_transaction_id_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
         let (transaction, raw_transaction_bytes) =
-            first_transaction(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
+            first_transaction(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
         let parsed_transaction_id = transaction.transaction_id();
         let source_entry = MempoolSourceEntry {
             transaction_id: TransactionId::from_bytes([0xFF; 32]),
@@ -823,7 +821,7 @@ mod tests {
     fn build_mempool_entry_rejects_source_auth_digest_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
         let (transaction, raw_transaction_bytes) =
-            first_transaction(include_str!("../../tests/fixtures/z3-regtest-block-1.json"))?;
+            first_transaction(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
         let source_entry = MempoolSourceEntry {
             transaction_id: transaction.transaction_id(),
             auth_digest: Some(AuthDigest::from_bytes([0xAB; 32])),
@@ -846,9 +844,9 @@ mod tests {
     #[test]
     fn build_mempool_entry_derives_auth_digest_when_source_omits_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (transaction, raw_transaction_bytes) = first_witnessed_transaction(include_str!(
-            "../../tests/fixtures/z3-regtest-ironwood-block-603.json"
-        ))?;
+        let (transaction, raw_transaction_bytes) = first_witnessed_transaction(
+            zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
+        )?;
         let source_entry = MempoolSourceEntry {
             transaction_id: transaction.transaction_id(),
             auth_digest: None,
@@ -865,9 +863,9 @@ mod tests {
     #[test]
     fn build_mempool_entry_strictly_rejects_supplied_witness_digest_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (transaction, raw_transaction_bytes) = first_witnessed_transaction(include_str!(
-            "../../tests/fixtures/z3-regtest-ironwood-block-603.json"
-        ))?;
+        let (transaction, raw_transaction_bytes) = first_witnessed_transaction(
+            zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
+        )?;
         let source_entry = MempoolSourceEntry {
             transaction_id: transaction.transaction_id(),
             auth_digest: Some(AuthDigest::from_bytes([0xAB; 32])),
@@ -897,8 +895,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let activations = zinder_core::NetworkUpgradeActivations::empty(Network::ZcashRegtest);
         for fixture_json in [
-            include_str!("../../tests/fixtures/z3-regtest-block-1.json"),
-            include_str!("../../tests/fixtures/z3-regtest-ironwood-block-603.json"),
+            zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1,
+            zinder_testkit::block_fixtures::Z3_REGTEST_IRONWOOD_BLOCK_603,
         ] {
             for (transaction, transaction_bytes) in fixture_transactions(fixture_json)? {
                 let entry = build_mempool_entry(

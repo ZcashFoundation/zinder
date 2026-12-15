@@ -7,12 +7,12 @@
 //! ([`SearchClassification::ShieldedAddress`],
 //! [`SearchClassification::ViewingKey`], shielded receivers inside
 //! [`SearchClassification::UnifiedAddress`]) short-circuit before the
-//! handler in `zinder-explorer` issues any `WalletQuery` lookup, which is
+//! handler in `zinder-explorer` issues any `ChainIndex` lookup, which is
 //! the structural invariant required by
 //! [ADR-0019](../../../docs/adrs/0019-explorer-plane.md).
 //!
 //! The handler in `services/zinder-explorer/src/grpc/search.rs` composes
-//! the classifier output with optional `WalletQuery` confirmations:
+//! the classifier output with optional `ChainIndex` confirmations:
 //! [`SearchClassification::Block`] and
 //! [`SearchClassification::HashCandidate`] route to existence probes;
 //! transparent and unified-address arms route through without probing,
@@ -24,12 +24,11 @@
 //! [`SEARCH_QUERY_MAX_BYTES`]-bounded transport limits as well.
 
 use crate::wire::{
-    POST_QUANTUM_RECEIVER_TYPECODE, PostQuantumLookup, PostQuantumLookupError,
-    TransparentAddressError, decode_rpc_transaction_id_hex, has_post_quantum_lookup_prefix,
-    parse_post_quantum_lookup,
+    PostQuantumLookup, PostQuantumLookupError, TransparentAddressError,
+    decode_rpc_transaction_id_hex, has_post_quantum_lookup_prefix, parse_post_quantum_lookup,
 };
 use crate::{Network, TransparentLock, TransparentLockHash};
-use zcash_address::unified::{Container as _, Encoding as _, Receiver as UnifiedReceiver, Uitem};
+use zcash_address::unified::{Container as _, Receiver as UnifiedReceiver, Uitem};
 use zcash_address::{
     ConversionError, ParseError as ZcashAddressParseError, ToAddress, TryFromAddress, ZcashAddress,
     unified::Address as UnifiedAddressData,
@@ -61,8 +60,8 @@ pub enum SearchClassification {
     /// 64-character lowercase or uppercase hex the user pasted in
     /// canonical RPC byte order (matching `zcash-cli`, wallets, and every
     /// block explorer). The handler resolves whether it names a block or
-    /// a transaction by probing both `WalletQuery.BlockIdBySelector` and
-    /// `WalletQuery.Transaction`.
+    /// a transaction by probing both `ChainIndex.BlockIdBySelector` and
+    /// `ChainIndex.Transaction`.
     HashCandidate {
         /// User-provided hex in RPC byte order, lowercase, exactly 64
         /// characters. Forwarded verbatim to the upstream wallet plane
@@ -320,11 +319,10 @@ fn classify_zcash_address(query: &str, network: Network) -> Option<SearchClassif
 /// Classifies text with a `tu` prefix through the parser every address read
 /// uses, so a string the reads accept is a transparent address candidate.
 ///
-/// A lookup string with an Orchard or unrecognized receiver beside its
-/// post-quantum receiver also yields the unified address with every receiver,
-/// so the shielded part is refused truthfully and an unrecognized one is
-/// reported as unknown. A valid `tu` address that is not a lookup string, such
-/// as one with a P2PKH receiver, is classified like any unified address.
+/// Multi-receiver unified addresses (for example with companion Orchard,
+/// Sapling, P2PKH, P2SH, or unknown receivers beside the post-quantum one) are
+/// refused as lookup strings and decomposed through `classify_zcash_address`
+/// into their constituent receivers instead.
 fn classify_post_quantum_address(query: &str, network: Network) -> Vec<SearchClassification> {
     let lookup = match parse_post_quantum_lookup(query, network) {
         Ok(lookup) => lookup,
@@ -348,52 +346,7 @@ fn classify_post_quantum_address(query: &str, network: Network) -> Vec<SearchCla
         }
     };
     let transparent = TransparentAddressClassification::post_quantum(lookup);
-    let unified = receivers_beside_post_quantum(query, &transparent).map(|receivers| {
-        SearchClassification::UnifiedAddress(UnifiedAddressClassification {
-            canonical_form: query.to_ascii_lowercase(),
-            network,
-            receivers,
-        })
-    });
-    let mut classifications = vec![SearchClassification::TransparentAddress(transparent)];
-    classifications.extend(unified);
-    classifications
-}
-
-/// Receivers of a lookup string in declared order, or `None` when the
-/// post-quantum receiver is its only one.
-///
-/// The lookup parser already accepted `query`, so its other receivers are
-/// Orchard or unrecognized ones.
-fn receivers_beside_post_quantum(
-    query: &str,
-    transparent: &TransparentAddressClassification,
-) -> Option<Vec<UnifiedAddressReceiverClassification>> {
-    let (_, _, unified) = UnifiedAddressData::decode(&query.to_ascii_lowercase()).ok()?;
-    let receivers: Vec<_> = unified
-        .items_as_parsed()
-        .iter()
-        .filter_map(|parsed_item| match parsed_item {
-            Uitem::Data(UnifiedReceiver::PqP2sh(_)) => Some(
-                UnifiedAddressReceiverClassification::PostQuantum(transparent.clone()),
-            ),
-            Uitem::Data(UnifiedReceiver::Orchard(_)) => {
-                Some(UnifiedAddressReceiverClassification::Shielded {
-                    kind: ShieldedReceiverKind::Orchard,
-                })
-            }
-            Uitem::Data(UnifiedReceiver::Unknown { typecode, .. }) => {
-                Some(UnifiedAddressReceiverClassification::Unknown {
-                    typecode: *typecode,
-                })
-            }
-            Uitem::Data(
-                UnifiedReceiver::P2pkh(_) | UnifiedReceiver::P2sh(_) | UnifiedReceiver::Sapling(_),
-            )
-            | Uitem::Metadata(_) => None,
-        })
-        .collect();
-    (receivers.len() > 1).then_some(receivers)
+    vec![SearchClassification::TransparentAddress(transparent)]
 }
 
 /// Returns the script lock of `address` when it is a P2PKH or P2SH address in
@@ -551,7 +504,9 @@ impl ClassifiedAddress {
                     .items_as_parsed()
                     .iter()
                     .filter_map(|parsed_item| match parsed_item {
-                        Uitem::Data(receiver) => Some(classify_unified_receiver(net, receiver)),
+                        Uitem::Data(receiver) => {
+                            Some(classify_unified_receiver(network, net, receiver))
+                        }
                         Uitem::Metadata(_) => None,
                     })
                     .collect();
@@ -599,6 +554,7 @@ impl ClassifiedAddress {
 }
 
 fn classify_unified_receiver(
+    network: Network,
     net: ZcashNetworkType,
     receiver: &UnifiedReceiver,
 ) -> UnifiedAddressReceiverClassification {
@@ -621,9 +577,13 @@ fn classify_unified_receiver(
                 *hash160,
             ))
         }
-        UnifiedReceiver::PqP2sh(_) => UnifiedAddressReceiverClassification::Unknown {
-            typecode: POST_QUANTUM_RECEIVER_TYPECODE,
-        },
+        UnifiedReceiver::PqP2sh(pq) => UnifiedAddressReceiverClassification::PostQuantum(
+            TransparentAddressClassification::post_quantum(PostQuantumLookup::from_receiver(
+                network,
+                pq.scheme().to_u8(),
+                *pq.commitment(),
+            )),
+        ),
         UnifiedReceiver::Unknown { typecode, .. } => {
             UnifiedAddressReceiverClassification::Unknown {
                 typecode: *typecode,

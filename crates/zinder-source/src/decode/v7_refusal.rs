@@ -35,9 +35,6 @@ pub(super) const V7_VERSION_GROUP_ID: u32 = zcash_protocol::constants::V7_VERSIO
 /// Header field of an overwintered version 7 transaction.
 pub(super) const V7_HEADER: u32 = 0x8000_0007;
 
-/// Bytes of a transparent output's value.
-const OUTPUT_VALUE_SIZE: usize = 8;
-
 /// Fixed wire size of a ZIP 248 version 7 header: version header, version
 /// group ID, consensus branch ID, and expiry height.
 const V7_HEADER_SIZE: usize = 16;
@@ -359,21 +356,18 @@ fn validates_with_defined_post_quantum_outputs(parsed_bytes: &TransactionBytes) 
     else {
         return false;
     };
-    let mut defined_outputs = Vec::with_capacity(transparent.pq_outputs().len());
-    for output in transparent.pq_outputs() {
-        let mut encoded = Vec::with_capacity(pq::OUTPUT_BYTES);
-        if output.write(&mut encoded).is_err() {
-            return false;
-        }
-        let Some(pair) = encoded.get_mut(OUTPUT_VALUE_SIZE..OUTPUT_VALUE_SIZE + 2) else {
-            return false;
-        };
-        pair.copy_from_slice(&[pq::Format::V0.to_byte(), pq::Scheme::BONSAI.to_byte()]);
-        let Ok(defined) = PqOutputBytes::read(Cursor::new(encoded)) else {
-            return false;
-        };
-        defined_outputs.push(defined);
-    }
+    let defined_outputs: Vec<PqOutputBytes> = transparent
+        .pq_outputs()
+        .iter()
+        .map(|output| {
+            PqOutputBytes::from_parts(
+                output.value(),
+                pq::Format::V0,
+                pq::Scheme::BONSAI,
+                *output.commitment(),
+            )
+        })
+        .collect();
     *transparent = TransparentEffectsBytes::from_parts(
         transparent.inputs().to_vec(),
         transparent.outputs().to_vec(),

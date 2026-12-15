@@ -17,7 +17,9 @@ pub const CHAIN_EVENT_FAMILY_HEADER: &str = "zinder-chain-event-family";
 mod activation_schedule;
 mod canonical_store_damaged;
 mod canonical_writer_fence;
+mod chain_freshness;
 mod compact_range_settled_tip;
+mod data_coverage;
 mod explorer_field_path;
 mod lightwalletd;
 mod mempool_entry_size;
@@ -35,17 +37,33 @@ pub use activation_schedule::{
 };
 pub use canonical_store_damaged::{canonical_store_damaged_detail, canonical_store_damaged_pool};
 pub use canonical_writer_fence::canonical_writer_fence_message;
+pub use chain_freshness::{
+    ChainFreshnessWireError, chain_freshness_message, decode_chain_freshness,
+    decode_chain_freshness_state, encode_chain_freshness_state,
+};
 pub use compact_range_settled_tip::{
     COMPACT_RANGE_SETTLED_TIP_HASH_KEY, COMPACT_RANGE_SETTLED_TIP_HEIGHT_KEY,
     CompactRangeSettledTipError, decode_compact_range_settled_tip,
     encode_compact_range_settled_tip,
 };
-pub use explorer_field_path::{
-    OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
-    OVERVIEW_VALUE_POOLS_FIELD_PATH, TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
+pub use data_coverage::{
+    ChainCoverageWireError, chain_coverage_from_message, chain_coverage_message, decode_data_class,
+    decode_history_retention, encode_data_class, encode_history_retention,
 };
-pub use lightwalletd::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message};
-pub use mempool_entry_size::mempool_entry_encoded_len;
+pub use explorer_field_path::{
+    OVERVIEW_FEE_SUMMARY_FIELD_PATH, OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH,
+    OVERVIEW_MEMPOOL_FIELD_PATH, OVERVIEW_VALUE_POOLS_FIELD_PATH,
+    TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
+};
+#[allow(
+    deprecated,
+    reason = "Preserve legacy constant re-export during transition to PoolType::PqTransparent."
+)]
+pub use lightwalletd::{
+    LIGHTWALLETD_POOL_TYPE_POST_QUANTUM, LightwalletdAddressUtxoError,
+    lightwalletd_address_utxo_message,
+};
+pub use mempool_entry_size::{mempool_entry_encoded_len, mempool_snapshot_entry_encoded_len};
 pub use node_retained_history::node_retained_history_insufficient_detail;
 pub use privacy_shape::{decode_privacy_shape, encode_privacy_shape};
 pub use reorg_window_exceeded::{

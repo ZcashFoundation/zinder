@@ -20,6 +20,7 @@ use crate::{
 };
 
 const DEFAULT_SECONDARY_CATCHUP_INTERVAL_MS: u64 = 1_000;
+const DEFAULT_POSTGRES_CATCHUP_INTERVAL_MS: u64 = 250;
 const DEFAULT_INITIAL_CATCHUP_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS: u64 = 4;
 const DEFAULT_CANONICAL_SECONDARY_RAW_BLOB_RETENTION: RawBlobRetention = RawBlobRetention::None;
@@ -611,6 +612,47 @@ pub fn resolve_canonical_secondary_storage(
         initial_catchup_timeout: Duration::from_millis(initial_catchup_timeout_ms),
         secondary_replica_lag_threshold_chain_epochs,
         serving_pair_staleness_ceiling,
+        canonical_rocksdb_budget,
+    })
+}
+
+/// Validates and resolves the reader timing a [`StorageSection`] sets for a
+/// `storage.engine = "postgres"` reader.
+///
+/// A PostgreSQL reader opens no `RocksDB` secondary, so the returned paths are
+/// empty. `secondary_catchup_interval_ms` sets the refresh cadence and
+/// defaults to 250 ms; the other timing fields default as in
+/// [`resolve_canonical_secondary_storage`].
+pub fn resolve_postgres_reader_timing(
+    section: &StorageSection,
+) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
+    let expected_raw_blob_retention =
+        resolve_manual_raw_blob_retention(section.full_blocks, section.raw_blob_policy)?
+            .unwrap_or(DEFAULT_CANONICAL_SECONDARY_RAW_BLOB_RETENTION);
+    let catchup_ms = positive_u64_or(
+        section.secondary_catchup_interval_ms,
+        DEFAULT_POSTGRES_CATCHUP_INTERVAL_MS,
+        "storage.secondary_catchup_interval_ms must be greater than zero",
+    )?;
+    let initial_catchup_timeout_ms = positive_u64_or(
+        section.initial_catchup_timeout_ms,
+        DEFAULT_INITIAL_CATCHUP_TIMEOUT_MS,
+        "storage.initial_catchup_timeout_ms must be greater than zero",
+    )?;
+    let canonical_rocksdb_budget =
+        resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
+    Ok(ResolvedCanonicalSecondaryStorage {
+        data_dir: None,
+        path: PathBuf::new(),
+        secondary_path: PathBuf::new(),
+        full_blocks: section.full_blocks,
+        expected_raw_blob_retention,
+        secondary_catchup_interval: Duration::from_millis(catchup_ms),
+        initial_catchup_timeout: Duration::from_millis(initial_catchup_timeout_ms),
+        secondary_replica_lag_threshold_chain_epochs: section
+            .secondary_replica_lag_threshold_chain_epochs
+            .unwrap_or(DEFAULT_SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS),
+        serving_pair_staleness_ceiling: section.resolve_serving_pair_staleness_ceiling()?,
         canonical_rocksdb_budget,
     })
 }

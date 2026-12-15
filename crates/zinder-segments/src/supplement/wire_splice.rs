@@ -1,4 +1,4 @@
-//! Byte-level wire splice and lossless [`CompactBlockArtifact`] reconstruction.
+//! Byte-level wire splice and lossless [`CompactBlock`] reconstruction.
 
 use std::ops::Range;
 
@@ -8,7 +8,7 @@ use prost::{
     encoding::{WireType, decode_key, decode_varint, encode_key, encode_varint},
 };
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
     wire::{
         decode_internal_block_hash, decode_internal_transaction_id, encode_internal_transaction_id,
@@ -46,6 +46,8 @@ const COMPACT_TX_TAG_ACTIONS: u32 = 6;
 const COMPACT_TX_TAG_VIN: u32 = 7;
 const COMPACT_TX_TAG_VOUT: u32 = 8;
 const COMPACT_TX_TAG_IRONWOOD_ACTIONS: u32 = 9;
+const COMPACT_TX_TAG_PQ_VIN: u32 = 10;
+const COMPACT_TX_TAG_PQ_VOUT: u32 = 11;
 
 const SAPLING_SPEND_TAG_NF: u32 = 1;
 const SAPLING_OUTPUT_TAG_CMU: u32 = 1;
@@ -66,10 +68,16 @@ const EMPTY_CHAIN_METADATA_WIRE: [u8; 2] = [0x42, 0x00];
 /// Selection flags controlling how [`splice_compact_block_wire`] merges
 /// `ZSTSUP01` Tag-1 supplements onto a `ZSHRNG02` `CompactBlock`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Four orthogonal splice selection flags preserve ergonomic const configuration."
+)]
 pub struct CompactBlockSpliceSelection {
-    /// Merge transparent inputs (`vin`), outputs (`vout`), and transparent-only transactions.
+    /// Merge legacy transparent inputs (`vin`), outputs (`vout`), and legacy transparent-only transactions.
     pub include_transparent: bool,
-    /// Emit nullifier-only form (strip outputs/ciphertexts/metadata and omit `vin`/`vout`).
+    /// Merge post-quantum transparent inputs (`pqVin`), outputs (`pqVout`), and PQ transparent-only transactions.
+    pub include_pq_transparent: bool,
+    /// Emit nullifier-only form (strip outputs/ciphertexts/metadata and omit `vin`/`vout`/`pqVin`/`pqVout`).
     pub nullifiers_only: bool,
     /// Retain componentless transactions and `{index, txid, fee}` shells for
     /// transactions omitted by shielded or transparent pool filtering (`GetBlock` /
@@ -78,9 +86,10 @@ pub struct CompactBlockSpliceSelection {
 }
 
 impl CompactBlockSpliceSelection {
-    /// Full unary compact block (`GetBlock`), retaining all transactions.
+    /// Full unary compact block (`GetBlock`), retaining all transactions and PQ transparent pools.
     pub const FULL_BLOCK: Self = Self {
         include_transparent: true,
+        include_pq_transparent: true,
         nullifiers_only: false,
         retain_all_transactions: true,
     };
@@ -90,6 +99,15 @@ impl CompactBlockSpliceSelection {
     /// excluded pool shells or componentless transactions.
     pub const RANGE_WITH_TRANSPARENT: Self = Self {
         include_transparent: true,
+        include_pq_transparent: false,
+        nullifiers_only: false,
+        retain_all_transactions: false,
+    };
+
+    /// Filtered range splice (`GetBlockRange` with `PQ_TRANSPARENT` enabled).
+    pub const RANGE_WITH_PQ_TRANSPARENT: Self = Self {
+        include_transparent: false,
+        include_pq_transparent: true,
         nullifiers_only: false,
         retain_all_transactions: false,
     };
@@ -97,6 +115,7 @@ impl CompactBlockSpliceSelection {
     /// Default shielded range (`GetBlockRange` without transparent pool).
     pub const DEFAULT_SHIELDED: Self = Self {
         include_transparent: false,
+        include_pq_transparent: false,
         nullifiers_only: false,
         retain_all_transactions: false,
     };
@@ -104,6 +123,7 @@ impl CompactBlockSpliceSelection {
     /// Default nullifier range (`GetBlockRangeNullifiers`).
     pub const DEFAULT_NULLIFIERS: Self = Self {
         include_transparent: false,
+        include_pq_transparent: false,
         nullifiers_only: true,
         retain_all_transactions: false,
     };
@@ -112,6 +132,7 @@ impl CompactBlockSpliceSelection {
     /// transactions as `{index, txid, fee}` shells.
     pub const BLOCK_NULLIFIERS: Self = Self {
         include_transparent: false,
+        include_pq_transparent: false,
         nullifiers_only: true,
         retain_all_transactions: true,
     };
@@ -121,9 +142,29 @@ impl CompactBlockSpliceSelection {
     pub const fn new(include_transparent: bool, nullifiers_only: bool) -> Self {
         Self {
             include_transparent,
+            include_pq_transparent: false,
             nullifiers_only,
             retain_all_transactions: false,
         }
+    }
+
+    /// Constructs a non-nullifier range splice selection for any combination of
+    /// legacy script and post-quantum transparent pools.
+    #[must_use]
+    pub const fn range(include_transparent: bool, include_pq_transparent: bool) -> Self {
+        Self {
+            include_transparent,
+            include_pq_transparent,
+            nullifiers_only: false,
+            retain_all_transactions: false,
+        }
+    }
+
+    /// Sets whether post-quantum transparent inputs and outputs are included.
+    #[must_use]
+    pub const fn with_include_pq_transparent(mut self, include_pq: bool) -> Self {
+        self.include_pq_transparent = include_pq;
+        self
     }
 
     /// Enables retaining `{index, txid, fee}` shells for unmatched Tag-1 entries
@@ -319,7 +360,7 @@ pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
 /// its `ZSTSUP01` Tag-1 transparent supplement into one gRPC-framed [`EncodedBlock`].
 ///
 /// The emitted `vtx` entries are strictly ordered by ascending `CompactTx.index`
-/// and are byte-identical to `prost` encoding of [`CompactBlockArtifact`].
+/// and are byte-identical to `prost` encoding of [`CompactBlock`].
 ///
 /// # Errors
 ///
@@ -655,6 +696,7 @@ fn emit_transparent_only_if_selected(
 ) -> Result<(), SettledSupplementSegmentError> {
     let has_transparent =
         !sup_tx.transparent_inputs.is_empty() || !sup_tx.transparent_outputs.is_empty();
+    let has_pq = !sup_tx.post_quantum_inputs.is_empty() || !sup_tx.post_quantum_outputs.is_empty();
     let fee = fee_to_wire_u32(sup_tx.fee_zat)?;
     if selection.nullifiers_only {
         if selection.retain_all_transactions {
@@ -662,8 +704,10 @@ fn emit_transparent_only_if_selected(
         }
         return Ok(());
     }
-    if selection.include_transparent && has_transparent {
-        encode_full_transparent_compact_tx(sup_tx, fee, out);
+    let include_legacy = selection.include_transparent && has_transparent;
+    let include_pq = selection.include_pq_transparent && has_pq;
+    if include_legacy || include_pq {
+        encode_full_transparent_compact_tx(sup_tx, fee, selection, out)?;
     } else if selection.retain_all_transactions {
         encode_shell_compact_tx(sup_tx.index, sup_tx.transaction_id, fee, out);
     }
@@ -680,13 +724,15 @@ fn emit_mixed_tx(
         write_vtx_wrapper(&ctx.scratch.tx_buf, ctx.out);
         return Ok(());
     }
-    if !ctx.selection.include_transparent
-        || (sup_tx.transparent_inputs.is_empty() && sup_tx.transparent_outputs.is_empty())
-    {
+    let include_legacy = ctx.selection.include_transparent
+        && (!sup_tx.transparent_inputs.is_empty() || !sup_tx.transparent_outputs.is_empty());
+    let include_pq = ctx.selection.include_pq_transparent
+        && (!sup_tx.post_quantum_inputs.is_empty() || !sup_tx.post_quantum_outputs.is_empty());
+    if !include_legacy && !include_pq {
         write_vtx_wrapper(tx_bytes, ctx.out);
         return Ok(());
     }
-    splice_transparent_into_tx(tx_bytes, sup_tx, ctx.scratch)?;
+    splice_transparent_into_tx(tx_bytes, sup_tx, ctx.selection, ctx.scratch)?;
     write_vtx_wrapper(&ctx.scratch.tx_buf, ctx.out);
     Ok(())
 }
@@ -709,23 +755,32 @@ fn emit_shielded_only_tx(
 fn splice_transparent_into_tx(
     tx_bytes: &[u8],
     sup_tx: &CompactTransparentSupplementTx,
+    selection: CompactBlockSpliceSelection,
     scratch: &mut SpliceScratch,
 ) -> Result<(), SettledSupplementSegmentError> {
     scratch.tx_buf.clear();
     let mut cursor = tx_bytes;
-    let mut injected = false;
+    let mut injected_legacy = !selection.include_transparent;
+    let mut injected_pq = !selection.include_pq_transparent;
     while !cursor.is_empty() {
         let field_start = cursor;
         let (tag, wire_type) = decode_key(&mut cursor).map_err(|err| wire_error(&err))?;
-        if !injected && tag > COMPACT_TX_TAG_VOUT {
+        if !injected_legacy && tag > COMPACT_TX_TAG_VOUT {
             encode_transparent_fields(sup_tx, &mut scratch.tx_buf, &mut scratch.sub_buf);
-            injected = true;
+            injected_legacy = true;
+        }
+        if !injected_pq && tag > COMPACT_TX_TAG_PQ_VOUT {
+            encode_pq_transparent_fields(sup_tx, &mut scratch.tx_buf, &mut scratch.sub_buf)?;
+            injected_pq = true;
         }
         skip_wire_field(wire_type, &mut cursor)?;
         copy_consumed(field_start, cursor, &mut scratch.tx_buf);
     }
-    if !injected {
+    if !injected_legacy {
         encode_transparent_fields(sup_tx, &mut scratch.tx_buf, &mut scratch.sub_buf);
+    }
+    if !injected_pq {
+        encode_pq_transparent_fields(sup_tx, &mut scratch.tx_buf, &mut scratch.sub_buf)?;
     }
     Ok(())
 }
@@ -762,7 +817,10 @@ fn redact_tx_to_nullifiers(
                 encode_varint(nf_wire.len() as u64, tx_buf);
                 tx_buf.extend_from_slice(nf_wire);
             }
-            COMPACT_TX_TAG_VIN | COMPACT_TX_TAG_VOUT => {
+            COMPACT_TX_TAG_VIN
+            | COMPACT_TX_TAG_VOUT
+            | COMPACT_TX_TAG_PQ_VIN
+            | COMPACT_TX_TAG_PQ_VOUT => {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(
                     "unexpected transparent field inside shielded payload".to_owned(),
                 ));
@@ -835,9 +893,12 @@ fn encode_shell_compact_tx(
 fn encode_full_transparent_compact_tx(
     sup_tx: &CompactTransparentSupplementTx,
     fee: u32,
+    selection: CompactBlockSpliceSelection,
     out: &mut Vec<u8>,
-) {
-    let mut tx_buf = Vec::with_capacity(64 + sup_tx.transparent_inputs.len() * 42);
+) -> Result<(), SettledSupplementSegmentError> {
+    let mut tx_buf = Vec::with_capacity(
+        64 + sup_tx.transparent_inputs.len() * 42 + sup_tx.post_quantum_inputs.len() * 42,
+    );
     let mut sub_buf = Vec::new();
     if sup_tx.index != 0 {
         encode_key(COMPACT_TX_TAG_INDEX, WireType::Varint, &mut tx_buf);
@@ -851,8 +912,34 @@ fn encode_full_transparent_compact_tx(
         encode_key(COMPACT_TX_TAG_FEE, WireType::Varint, &mut tx_buf);
         encode_varint(u64::from(fee), &mut tx_buf);
     }
-    encode_transparent_fields(sup_tx, &mut tx_buf, &mut sub_buf);
+    if selection.include_transparent {
+        encode_transparent_fields(sup_tx, &mut tx_buf, &mut sub_buf);
+    }
+    if selection.include_pq_transparent {
+        encode_pq_transparent_fields(sup_tx, &mut tx_buf, &mut sub_buf)?;
+    }
     write_vtx_wrapper(&tx_buf, out);
+    Ok(())
+}
+
+fn encode_compact_tx_in(
+    outer_tag: u32,
+    tx_in: &zinder_core::CompactTransparentInput,
+    tx_buf: &mut Vec<u8>,
+    sub_buf: &mut Vec<u8>,
+) {
+    sub_buf.clear();
+    let prev_wire = encode_internal_transaction_id(tx_in.previous_transaction_id);
+    encode_key(1, WireType::LengthDelimited, sub_buf);
+    encode_varint(prev_wire.len() as u64, sub_buf);
+    sub_buf.extend_from_slice(&prev_wire);
+    if tx_in.previous_output_index != 0 {
+        encode_key(2, WireType::Varint, sub_buf);
+        encode_varint(u64::from(tx_in.previous_output_index), sub_buf);
+    }
+    encode_key(outer_tag, WireType::LengthDelimited, tx_buf);
+    encode_varint(sub_buf.len() as u64, tx_buf);
+    tx_buf.extend_from_slice(sub_buf);
 }
 
 fn encode_transparent_fields(
@@ -861,18 +948,7 @@ fn encode_transparent_fields(
     sub_buf: &mut Vec<u8>,
 ) {
     for tx_in in &sup_tx.transparent_inputs {
-        sub_buf.clear();
-        let prev_wire = encode_internal_transaction_id(tx_in.previous_transaction_id);
-        encode_key(1, WireType::LengthDelimited, sub_buf);
-        encode_varint(prev_wire.len() as u64, sub_buf);
-        sub_buf.extend_from_slice(&prev_wire);
-        if tx_in.previous_output_index != 0 {
-            encode_key(2, WireType::Varint, sub_buf);
-            encode_varint(u64::from(tx_in.previous_output_index), sub_buf);
-        }
-        encode_key(COMPACT_TX_TAG_VIN, WireType::LengthDelimited, tx_buf);
-        encode_varint(sub_buf.len() as u64, tx_buf);
-        tx_buf.extend_from_slice(sub_buf);
+        encode_compact_tx_in(COMPACT_TX_TAG_VIN, tx_in, tx_buf, sub_buf);
     }
     for tx_out in &sup_tx.transparent_outputs {
         sub_buf.clear();
@@ -889,6 +965,46 @@ fn encode_transparent_fields(
         encode_varint(sub_buf.len() as u64, tx_buf);
         tx_buf.extend_from_slice(sub_buf);
     }
+}
+
+fn encode_pq_transparent_fields(
+    sup_tx: &CompactTransparentSupplementTx,
+    tx_buf: &mut Vec<u8>,
+    sub_buf: &mut Vec<u8>,
+) -> Result<(), SettledSupplementSegmentError> {
+    for tx_in in &sup_tx.post_quantum_inputs {
+        encode_compact_tx_in(COMPACT_TX_TAG_PQ_VIN, tx_in, tx_buf, sub_buf);
+    }
+    let legacy_output_count = sup_tx.transparent_outputs.len();
+    for (pq_pos, tx_out) in sup_tx.post_quantum_outputs.iter().enumerate() {
+        sub_buf.clear();
+        if tx_out.value_zat != 0 {
+            encode_key(1, WireType::Varint, sub_buf);
+            encode_varint(tx_out.value_zat, sub_buf);
+        }
+        if tx_out.format != 0 {
+            encode_key(2, WireType::Varint, sub_buf);
+            encode_varint(u64::from(tx_out.format), sub_buf);
+        }
+        if tx_out.scheme != 0 {
+            encode_key(3, WireType::Varint, sub_buf);
+            encode_varint(u64::from(tx_out.scheme), sub_buf);
+        }
+        encode_key(4, WireType::LengthDelimited, sub_buf);
+        encode_varint(tx_out.commitment.len() as u64, sub_buf);
+        sub_buf.extend_from_slice(&tx_out.commitment);
+        let shared_index = u32::try_from(legacy_output_count + pq_pos).map_err(|_| {
+            SettledSupplementSegmentError::InvalidFormat("Tag 1 pq_vout index overflow".to_owned())
+        })?;
+        if shared_index != 0 {
+            encode_key(5, WireType::Varint, sub_buf);
+            encode_varint(u64::from(shared_index), sub_buf);
+        }
+        encode_key(COMPACT_TX_TAG_PQ_VOUT, WireType::LengthDelimited, tx_buf);
+        encode_varint(sub_buf.len() as u64, tx_buf);
+        tx_buf.extend_from_slice(sub_buf);
+    }
+    Ok(())
 }
 
 fn write_vtx_wrapper(tx_buf: &[u8], out: &mut Vec<u8>) {
@@ -960,7 +1076,7 @@ fn validate_transparent_supplement_wire_fees(
     Ok(())
 }
 
-/// Losslessly reconstructs a [`CompactBlockArtifact`] from a `ZSHRNG02` `Slab 0`
+/// Losslessly reconstructs a [`CompactBlock`] from a `ZSHRNG02` `Slab 0`
 /// `CompactBlock` protobuf payload and its decoded `ZSTSUP01` [`BlockSupplementRecord`].
 ///
 /// # Errors
@@ -970,7 +1086,7 @@ fn validate_transparent_supplement_wire_fees(
 pub fn reconstruct_compact_block_artifact(
     shielded_payload: &[u8],
     supplement: &BlockSupplementRecord,
-) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
+) -> Result<CompactBlock, SettledSupplementSegmentError> {
     validate_shielded_block_wire(shielded_payload)?;
     let proto_block = lightwalletd::CompactBlock::decode(shielded_payload).map_err(|err| {
         SettledSupplementSegmentError::PayloadIntegrity(format!(
@@ -980,7 +1096,7 @@ pub fn reconstruct_compact_block_artifact(
     reconstruct_compact_block_from_proto(&proto_block, supplement)
 }
 
-/// Losslessly reconstructs a [`CompactBlockArtifact`] from an already-validated and
+/// Losslessly reconstructs a [`CompactBlock`] from an already-validated and
 /// decoded `CompactBlock` protobuf message paired with its [`BlockSupplementRecord`].
 ///
 /// # Errors
@@ -990,7 +1106,7 @@ pub fn reconstruct_compact_block_artifact(
 pub fn reconstruct_compact_block_from_proto(
     proto_block: &lightwalletd::CompactBlock,
     supplement: &BlockSupplementRecord,
-) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
+) -> Result<CompactBlock, SettledSupplementSegmentError> {
     validate_transparent_supplement_order(&supplement.transparent_transactions)?;
     validate_canonical_order(supplement.canonical_metadata.as_ref())?;
     let height = u32::try_from(proto_block.height).map_err(|_| {
@@ -1014,7 +1130,7 @@ pub fn reconstruct_compact_block_from_proto(
         &supplement.transparent_transactions,
         supplement.canonical_metadata.as_ref(),
     )?;
-    CompactBlockArtifact::new(
+    CompactBlock::new(
         BlockId::new(BlockHeight::new(height), block_hash),
         prev_hash,
         proto_block.time,
@@ -1027,7 +1143,7 @@ pub fn reconstruct_compact_block_from_proto(
     )
     .map_err(|err| {
         SettledSupplementSegmentError::PayloadIntegrity(format!(
-            "reconstructed CompactBlockArtifact transaction order invalid: {err}"
+            "reconstructed CompactBlock transaction order invalid: {err}"
         ))
     })
 }
@@ -1145,6 +1261,8 @@ fn transparent_only_compact_tx(sup_tx: &CompactTransparentSupplementTx) -> Compa
             fee_zat: sup_tx.fee_zat,
             transparent_inputs: sup_tx.transparent_inputs.clone(),
             transparent_outputs: sup_tx.transparent_outputs.clone(),
+            post_quantum_inputs: sup_tx.post_quantum_inputs.clone(),
+            post_quantum_outputs: sup_tx.post_quantum_outputs.clone(),
             ..CompactTransactionData::default()
         },
     }
@@ -1159,20 +1277,23 @@ fn reconstruct_shielded_or_mixed_tx(
         SettledSupplementSegmentError::PayloadIntegrity(format!("invalid CompactTx.txid: {err}"))
     })?;
     let fee_zat = resolve_reconstructed_fee(proto_tx, transaction_id, mixed_sup, meta_tx)?;
-    let (transparent_inputs, transparent_outputs) = match mixed_sup {
-        Some(sup) => {
-            if sup.transaction_id != transaction_id {
-                return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                    "mixed transaction txid disagrees on reconstruction".to_owned(),
-                ));
+    let (transparent_inputs, transparent_outputs, post_quantum_inputs, post_quantum_outputs) =
+        match mixed_sup {
+            Some(sup) => {
+                if sup.transaction_id != transaction_id {
+                    return Err(SettledSupplementSegmentError::PayloadIntegrity(
+                        "mixed transaction txid disagrees on reconstruction".to_owned(),
+                    ));
+                }
+                (
+                    sup.transparent_inputs.clone(),
+                    sup.transparent_outputs.clone(),
+                    sup.post_quantum_inputs.clone(),
+                    sup.post_quantum_outputs.clone(),
+                )
             }
-            (
-                sup.transparent_inputs.clone(),
-                sup.transparent_outputs.clone(),
-            )
-        }
-        None => (Vec::new(), Vec::new()),
-    };
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        };
     Ok(CompactTransaction {
         index: proto_tx.index,
         transaction_id,
@@ -1184,6 +1305,8 @@ fn reconstruct_shielded_or_mixed_tx(
             ironwood_actions: decode_shielded_actions(&proto_tx.ironwood_actions, "ironwood")?,
             transparent_inputs,
             transparent_outputs,
+            post_quantum_inputs,
+            post_quantum_outputs,
         },
     })
 }
@@ -1489,7 +1612,10 @@ fn inspect_and_validate_shielded_tx(
                 };
                 pool_presence = pool_presence.union(pool);
             }
-            COMPACT_TX_TAG_VIN | COMPACT_TX_TAG_VOUT => {
+            COMPACT_TX_TAG_VIN
+            | COMPACT_TX_TAG_VOUT
+            | COMPACT_TX_TAG_PQ_VIN
+            | COMPACT_TX_TAG_PQ_VOUT => {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(
                     "unexpected transparent field inside shielded payload".to_owned(),
                 ));

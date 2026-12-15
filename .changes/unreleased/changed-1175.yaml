@@ -1,0 +1,7 @@
+kind: changed
+body: In wallet serving, `GetAddressUtxos` and `GetAddressUtxosStream` read the first output of up to 16 of the requested addresses at once instead of one address after another, so a request waits for about one storage read per 16 addresses it lists rather than one per address.
+time: 2026-12-13T03:13:39Z
+custom:
+    Bump: patch
+    PR: "1175"
+    Upgrade: compatible

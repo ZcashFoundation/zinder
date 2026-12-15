@@ -14,11 +14,11 @@ use zinder_materialized_views::{
     TransactionComponentTotals as ProjectedTransactionComponentTotals,
 };
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     TransactionComponentCoverage, TransactionComponentDay, TransactionComponentSummaryRequest,
     TransactionComponentSummaryResponse, TransactionComponentTotals,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{resolve_chain_epoch, visible_tip_height};
@@ -31,7 +31,7 @@ use super::freshness::{
 /// Executes one `ExplorerQuery.TransactionComponentSummary` request.
 pub(crate) async fn query_transaction_component_summary(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<TransactionComponentSummaryRequest>,
 ) -> Result<Response<TransactionComponentSummaryResponse>, Status> {
@@ -49,7 +49,7 @@ pub(crate) async fn query_transaction_component_summary(
     .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let coverage = TransactionComponentSummaryConsumer::coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
@@ -57,7 +57,7 @@ pub(crate) async fn query_transaction_component_summary(
             materialized_view_store,
             EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )

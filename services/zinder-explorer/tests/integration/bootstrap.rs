@@ -39,6 +39,7 @@ use zinder_proto::capabilities::{
     EXPLORER_TRANSACTION_FEES_V1, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V2,
     EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_SUMMARY_V1,
 };
+use zinder_proto::v1::chain::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_proto::v1::explorer::{
     BlockActivityDistributionRequest, BlockSummariesInRangeRequest, BlockSummary,
     BlockSummaryRecord, ChainReorgHistoryRequest, MempoolEventCountsRequest,
@@ -47,14 +48,11 @@ use zinder_proto::v1::explorer::{
     TransparentDeltaKind, UnavailableReason, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    AddressLookup, MaterializedViewHealth, MaterializedViewStatus,
-    address_lookup::Selector as AddressSelector,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup::Selector as AddressSelector};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
     BearerToken, BearerTokenClientInterceptor, MAX_DECODING_MESSAGE_BYTES, ResponseCompression,
@@ -238,17 +236,17 @@ async fn explorer_query_serves_block_summary_from_secondary_materialized_view_st
         chain_view.chain_epoch.is_none(),
         "ServerInfo makes no snapshot-consistency claim",
     );
-    let indexed_tip = chain_view
-        .indexed_tip
+    let materialized_tip = chain_view
+        .materialized_tip
         .as_ref()
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
-        .ok_or_else(|| eyre!("ServerInfo freshness missing indexed_tip"))?;
+        .and_then(|materialized_tip| materialized_tip.tip.as_ref())
+        .ok_or_else(|| eyre!("ServerInfo freshness missing materialized_tip"))?;
     let fixture_block = chain_fixture
         .block_at(BlockHeight::new(1))
         .ok_or_else(|| eyre!("fixture block missing"))?;
-    assert_eq!(indexed_tip.height, 1);
+    assert_eq!(materialized_tip.height, 1);
     assert_eq!(
-        indexed_tip.hash,
+        materialized_tip.hash,
         encode_rpc_block_hash_hex(fixture_block.hash)
     );
 
@@ -475,6 +473,109 @@ async fn explorer_query_serves_overview_snapshot_with_seeded_materialized_view_s
     let second_visible_tip = freshness_visible_tip(second_freshness)?;
     assert_eq!(second_visible_tip.hash, first_visible_tip.hash);
     assert_eq!(second_visible_tip.height, first_visible_tip.height);
+
+    explorer_handle.abort();
+    let _ = explorer_handle.await;
+    wallet_handle.abort();
+    let _ = wallet_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_block_summary_only_degrades_the_affected_overview_window() -> Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (_store_fixture, wallet_addr, wallet_handle) = spawn_wallet_query_server(&chain).await?;
+    let seeded = seeded_block_summary_materialized_view_store(&chain)?;
+    let primary = reopen_seeded_primary(&seeded)?;
+    primary.put_consumer(
+        BLOCK_SUMMARY_COLUMN_FAMILY,
+        &BlockSummaryConsumer::key_for_height(BlockHeight::new(0)),
+        &BlockSummaryRecord {
+            fee_transaction_count: 1,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    seeded.secondary_store.try_catch_up()?;
+    let (mut client, explorer_handle) =
+        spawn_explorer_query_server(seeded.secondary_store, wallet_addr).await?;
+
+    for window in [2, 1] {
+        let snapshot = client
+            .overview_snapshot(OverviewSnapshotRequest {
+                fee_summary_block_count: window,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(snapshot.recent_blocks.len(), 1);
+        assert_eq!(snapshot.recent_blocks[0].block_height, 1);
+        assert!(snapshot.mempool.is_some());
+        assert_eq!(snapshot.fee_summary.is_none(), window == 2);
+        let freshness = snapshot
+            .freshness
+            .ok_or_else(|| eyre!("missing freshness"))?;
+        assert_eq!(
+            freshness.unavailable.iter().any(|field| {
+                field.field_path == zinder_proto::wire::OVERVIEW_FEE_SUMMARY_FIELD_PATH
+                    && field.reason() == UnavailableReason::UnavailableNotIndexed
+                    && field.human_reason
+                        == zinder_core::explorer_reasons::OVERVIEW_FEES_NOT_INDEXED
+            }),
+            window == 2
+        );
+    }
+
+    explorer_handle.abort();
+    let _ = explorer_handle.await;
+    wallet_handle.abort();
+    let _ = wallet_handle.await;
+    Ok(())
+}
+
+/// `OverviewSnapshot` takes its tip time from the anchored tip's header, not
+/// from the newest view row, when the views trail the wallet tip.
+///
+/// The wallet query serves blocks 1 and 2, and the views hold only block 1,
+/// so the newest canonical recent block is older than the tip.
+#[tokio::test]
+async fn overview_snapshot_reads_tip_time_from_the_tip_header_while_views_lag() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+    let tip_block = chain_fixture
+        .block_at(BlockHeight::new(2))
+        .ok_or_else(|| eyre!("fixture tip block missing"))?;
+    let (_store_fixture, wallet_addr, wallet_handle) =
+        spawn_wallet_query_server(&chain_fixture).await?;
+    let seeded_materialized_view_store =
+        seeded_block_summary_materialized_view_store(&chain_fixture)?;
+    let (mut client, explorer_handle) =
+        spawn_explorer_query_server(seeded_materialized_view_store.secondary_store, wallet_addr)
+            .await?;
+
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await?
+        .into_inner();
+    let visible_tip = freshness_visible_tip(
+        overview
+            .freshness
+            .as_ref()
+            .ok_or_else(|| eyre!("overview response missing freshness"))?,
+    )?;
+
+    assert_eq!(visible_tip.height, 2);
+    assert_eq!(overview.recent_blocks.len(), 1);
+    assert_eq!(overview.recent_blocks[0].block_height, 1);
+    assert!(overview.recent_blocks[0].is_canonical);
+    assert_eq!(overview.recent_blocks[0].confirmations, 2);
+    assert_eq!(
+        overview.tip_block_time_unix_seconds,
+        i64::from(tip_block.block_time_seconds)
+    );
+    assert_ne!(
+        overview.tip_block_time_unix_seconds,
+        overview.recent_blocks[0].block_time_unix_seconds
+    );
 
     explorer_handle.abort();
     let _ = explorer_handle.await;
@@ -810,10 +911,10 @@ async fn spawn_wallet_query_server(
     );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
@@ -914,6 +1015,7 @@ fn seed_block_summary(
             previous_block_hash: encode_rpc_block_hash_hex(fixture_block.parent_hash),
             total_size_bytes: u64::try_from(fixture_block.raw_block_bytes.len())?,
             fees_collected_zat: 0,
+            known_fee_subset: None,
             paid_fees_collected_zat: None,
             coinbase_reward_zat: 0,
             sapling_output_count: 0,
@@ -1138,7 +1240,7 @@ fn assert_overview_wallet_fields_from_production_endpoint(
     );
     assert_eq!(
         response.value_pools,
-        [] as [zinder_proto::v1::wallet::ChainValuePool; 0]
+        [] as [zinder_proto::v1::chain::ChainValuePool; 0]
     );
     let freshness = response
         .freshness
@@ -1322,7 +1424,7 @@ async fn await_with_retry(addr: std::net::SocketAddr) -> Result<Channel> {
 /// path the overview-snapshot coherence assertions read.
 fn freshness_visible_tip(
     freshness: &zinder_proto::v1::explorer::ExplorerFreshness,
-) -> Result<zinder_proto::v1::wallet::BlockTip> {
+) -> Result<zinder_proto::v1::chain::BlockTip> {
     freshness
         .chain_view
         .as_ref()

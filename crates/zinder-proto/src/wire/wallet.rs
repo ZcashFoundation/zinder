@@ -10,17 +10,17 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     ArtifactSchemaVersion, AuthDigest, BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId,
-    ChainEpochPin, ChainTipMetadata, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactChainMetadata, CompactPool, CompactSaplingOutput, CompactSaplingSpend,
-    CompactShieldedAction, CompactTransaction, CompactTransactionData,
-    CompactTransactionNullifiers, CompactTransparentInput, CompactTransparentOutput, MempoolEntry,
-    MempoolObservation, MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts,
-    RawTransactionBytes, StandardFee, TransactionId, TransparentInputKind, TransparentLock,
-    TransparentLockHash, TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
+    ChainEpochPin, ChainTipMetadata, CompactBlock, CompactBlockNullifiers, CompactChainMetadata,
+    CompactPool, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
+    CompactTransaction, CompactTransactionData, CompactTransactionNullifiers,
+    CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolObservation,
+    MempoolTransactionData, PostQuantumOutput, PostQuantumTransparentFacts, RawTransactionBytes,
+    StandardFee, TransactionId, TransparentInputKind, TransparentLock, TransparentLockHash,
+    TransparentMempoolOutput, TransparentMempoolSpend, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentUnspentOutput, UnixTimestampMillis,
 };
 
-use crate::v1::wallet;
+use crate::v1::{chain, wallet};
 
 /// Failure decoding a native wallet-protocol message.
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
@@ -110,7 +110,7 @@ impl WalletWireDecodeError {
 
 /// Encodes one structured compact block.
 #[must_use]
-pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlock {
+pub fn compact_block_message(block: &CompactBlock) -> chain::CompactBlock {
     compact_block_message_for_pools(block, &[])
 }
 
@@ -119,10 +119,10 @@ pub fn compact_block_message(block: &CompactBlockArtifact) -> wallet::CompactBlo
 /// The block identity and commitment-tree sizes describe the full block.
 #[must_use]
 pub fn compact_block_message_for_pools(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     pools: &[CompactPool],
-) -> wallet::CompactBlock {
-    wallet::CompactBlock {
+) -> chain::CompactBlock {
+    chain::CompactBlock {
         height: block.height().value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash()),
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_block_hash()),
@@ -140,10 +140,12 @@ pub fn compact_block_message_for_pools(
                     && scan_fields.ironwood_actions.is_empty()
                     && scan_fields.transparent_inputs.is_empty()
                     && scan_fields.transparent_outputs.is_empty()
+                    && scan_fields.post_quantum_inputs.is_empty()
+                    && scan_fields.post_quantum_outputs.is_empty()
                 {
                     return None;
                 }
-                Some(wallet::CompactTransaction {
+                Some(chain::CompactTransaction {
                     index: transaction.index,
                     transaction_id: encode_internal_transaction_id(transaction.transaction_id)
                         .to_vec(),
@@ -151,7 +153,7 @@ pub fn compact_block_message_for_pools(
                 })
             })
             .collect(),
-        chain_metadata: Some(wallet::CompactChainMetadata {
+        chain_metadata: Some(chain::CompactChainMetadata {
             sapling_commitment_tree_size: block.chain_metadata().sapling_commitment_tree_size,
             orchard_commitment_tree_size: block.chain_metadata().orchard_commitment_tree_size,
             ironwood_commitment_tree_size: block.chain_metadata().ironwood_commitment_tree_size,
@@ -161,14 +163,14 @@ pub fn compact_block_message_for_pools(
 
 /// Encodes one compact block as its public wire value.
 #[must_use]
-pub fn encode_compact_block(block: &CompactBlockArtifact) -> Vec<u8> {
+pub fn encode_compact_block(block: &CompactBlock) -> Vec<u8> {
     compact_block_message(block).encode_to_vec()
 }
 
 /// Decodes and validates one structured compact block.
 pub fn compact_block_from_message(
-    message: wallet::CompactBlock,
-) -> Result<CompactBlockArtifact, WalletWireDecodeError> {
+    message: chain::CompactBlock,
+) -> Result<CompactBlock, WalletWireDecodeError> {
     let metadata = message
         .chain_metadata
         .ok_or(WalletWireDecodeError::MissingField {
@@ -196,7 +198,7 @@ pub fn compact_block_from_message(
         BlockHeight::new(message.height),
         decode_block_hash("compact_block.block_hash", &message.block_hash)?,
     );
-    CompactBlockArtifact::new(
+    CompactBlock::new(
         block_id,
         decode_block_hash(
             "compact_block.previous_block_hash",
@@ -214,8 +216,8 @@ pub fn compact_block_from_message(
 }
 
 /// Decodes one encoded structured compact block.
-pub fn decode_compact_block(encoded: &[u8]) -> Result<CompactBlockArtifact, WalletWireDecodeError> {
-    compact_block_from_message(wallet::CompactBlock::decode(encoded).map_err(|_| {
+pub fn decode_compact_block(encoded: &[u8]) -> Result<CompactBlock, WalletWireDecodeError> {
+    compact_block_from_message(chain::CompactBlock::decode(encoded).map_err(|_| {
         WalletWireDecodeError::MalformedMessage {
             field: "compact_block",
         }
@@ -226,98 +228,141 @@ pub fn decode_compact_block(encoded: &[u8]) -> Result<CompactBlockArtifact, Wall
 #[must_use]
 pub fn compact_transaction_data_message(
     scan_data: &CompactTransactionData,
-) -> wallet::CompactTransactionData {
+) -> chain::CompactTransactionData {
     compact_transaction_data_message_for_pools(scan_data, &[])
+}
+
+fn map_if<T, U>(items: &[T], include: bool, map_fn: impl FnMut(&T) -> U) -> Vec<U> {
+    if include {
+        items.iter().map(map_fn).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn compact_transparent_input_messages(
+    inputs: &[CompactTransparentInput],
+    include: bool,
+) -> Vec<chain::CompactTransparentInput> {
+    map_if(inputs, include, |input| chain::CompactTransparentInput {
+        previous_transaction_id: encode_internal_transaction_id(input.previous_transaction_id)
+            .to_vec(),
+        previous_output_index: input.previous_output_index,
+    })
+}
+
+fn compact_transparent_inputs_from_messages(
+    field_name: &'static str,
+    inputs: Vec<chain::CompactTransparentInput>,
+) -> Result<Vec<CompactTransparentInput>, WalletWireDecodeError> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            Ok(CompactTransparentInput {
+                previous_transaction_id: TransactionId::from_bytes(fixed_bytes(
+                    field_name,
+                    input.previous_transaction_id,
+                )?),
+                previous_output_index: input.previous_output_index,
+            })
+        })
+        .collect()
+}
+
+fn compact_post_quantum_outputs_from_messages(
+    outputs: Vec<chain::CompactPostQuantumOutput>,
+) -> Result<Vec<PostQuantumOutput>, WalletWireDecodeError> {
+    outputs
+        .into_iter()
+        .map(|output| {
+            Ok(PostQuantumOutput {
+                value_zat: output.value_zat,
+                format: u8::try_from(output.format).map_err(|_| {
+                    WalletWireDecodeError::Overflow {
+                        field: "compact_post_quantum_output.format",
+                        target: "u8",
+                    }
+                })?,
+                scheme: u8::try_from(output.scheme).map_err(|_| {
+                    WalletWireDecodeError::Overflow {
+                        field: "compact_post_quantum_output.scheme",
+                        target: "u8",
+                    }
+                })?,
+                commitment: fixed_bytes(
+                    "compact_post_quantum_output.commitment",
+                    output.commitment,
+                )?,
+            })
+        })
+        .collect()
 }
 
 fn compact_transaction_data_message_for_pools(
     scan_data: &CompactTransactionData,
     pools: &[CompactPool],
-) -> wallet::CompactTransactionData {
+) -> chain::CompactTransactionData {
     let includes = |pool| pools.is_empty() || pools.contains(&pool);
-    wallet::CompactTransactionData {
+    chain::CompactTransactionData {
         fee_zat: scan_data.fee_zat,
-        sapling_spends: scan_data
-            .sapling_spends
-            .iter()
-            .take(if includes(CompactPool::Sapling) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|spend| wallet::CompactSaplingSpend {
+        sapling_spends: map_if(
+            &scan_data.sapling_spends,
+            includes(CompactPool::Sapling),
+            |spend| chain::CompactSaplingSpend {
                 nullifier: spend.nullifier.to_vec(),
-            })
-            .collect(),
-        sapling_outputs: scan_data
-            .sapling_outputs
-            .iter()
-            .take(if includes(CompactPool::Sapling) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|output| wallet::CompactSaplingOutput {
+            },
+        ),
+        sapling_outputs: map_if(
+            &scan_data.sapling_outputs,
+            includes(CompactPool::Sapling),
+            |output| chain::CompactSaplingOutput {
                 commitment: output.commitment.to_vec(),
                 ephemeral_key: output.ephemeral_key.to_vec(),
                 ciphertext: output.ciphertext.to_vec(),
-            })
-            .collect(),
-        orchard_actions: scan_data
-            .orchard_actions
-            .iter()
-            .take(if includes(CompactPool::Orchard) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(compact_action_message)
-            .collect(),
-        ironwood_actions: scan_data
-            .ironwood_actions
-            .iter()
-            .take(if includes(CompactPool::Ironwood) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(compact_action_message)
-            .collect(),
-        transparent_inputs: scan_data
-            .transparent_inputs
-            .iter()
-            .take(if includes(CompactPool::Transparent) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|input| wallet::CompactTransparentInput {
-                previous_transaction_id: encode_internal_transaction_id(
-                    input.previous_transaction_id,
-                )
-                .to_vec(),
-                previous_output_index: input.previous_output_index,
-            })
-            .collect(),
-        transparent_outputs: scan_data
-            .transparent_outputs
-            .iter()
-            .take(if includes(CompactPool::Transparent) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|output| wallet::CompactTransparentOutput {
+            },
+        ),
+        orchard_actions: map_if(
+            &scan_data.orchard_actions,
+            includes(CompactPool::Orchard),
+            compact_action_message,
+        ),
+        ironwood_actions: map_if(
+            &scan_data.ironwood_actions,
+            includes(CompactPool::Ironwood),
+            compact_action_message,
+        ),
+        transparent_inputs: compact_transparent_input_messages(
+            &scan_data.transparent_inputs,
+            includes(CompactPool::Transparent),
+        ),
+        transparent_outputs: map_if(
+            &scan_data.transparent_outputs,
+            includes(CompactPool::Transparent),
+            |output| chain::CompactTransparentOutput {
                 value_zat: output.value_zat,
                 script_pub_key: output.script_pub_key.clone(),
-            })
-            .collect(),
+            },
+        ),
+        post_quantum_inputs: compact_transparent_input_messages(
+            &scan_data.post_quantum_inputs,
+            pools.is_empty(),
+        ),
+        post_quantum_outputs: map_if(
+            &scan_data.post_quantum_outputs,
+            pools.is_empty(),
+            |output| chain::CompactPostQuantumOutput {
+                value_zat: output.value_zat,
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
+            },
+        ),
     }
 }
 
 /// Decodes and validates structured scan data.
 pub fn compact_transaction_data_from_message(
-    message: wallet::CompactTransactionData,
+    message: chain::CompactTransactionData,
 ) -> Result<CompactTransactionData, WalletWireDecodeError> {
     Ok(CompactTransactionData {
         fee_zat: message.fee_zat,
@@ -368,19 +413,10 @@ pub fn compact_transaction_data_from_message(
             },
             message.ironwood_actions,
         )?,
-        transparent_inputs: message
-            .transparent_inputs
-            .into_iter()
-            .map(|input| {
-                Ok(CompactTransparentInput {
-                    previous_transaction_id: TransactionId::from_bytes(fixed_bytes(
-                        "compact_transparent_input.previous_transaction_id",
-                        input.previous_transaction_id,
-                    )?),
-                    previous_output_index: input.previous_output_index,
-                })
-            })
-            .collect::<Result<Vec<_>, WalletWireDecodeError>>()?,
+        transparent_inputs: compact_transparent_inputs_from_messages(
+            "compact_transparent_input.previous_transaction_id",
+            message.transparent_inputs,
+        )?,
         transparent_outputs: message
             .transparent_outputs
             .into_iter()
@@ -389,6 +425,13 @@ pub fn compact_transaction_data_from_message(
                 script_pub_key: output.script_pub_key,
             })
             .collect(),
+        post_quantum_inputs: compact_transparent_inputs_from_messages(
+            "compact_post_quantum_input.previous_transaction_id",
+            message.post_quantum_inputs,
+        )?,
+        post_quantum_outputs: compact_post_quantum_outputs_from_messages(
+            message.post_quantum_outputs,
+        )?,
     })
 }
 
@@ -397,9 +440,9 @@ pub fn compact_transaction_data_from_message(
 /// An opaque entry omits `compact_transaction_data` and carries no transparent
 /// outputs or spends.
 #[must_use]
-pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
+pub fn mempool_entry_message(entry: &MempoolEntry) -> chain::MempoolEntry {
     let decoded = entry.decoded();
-    wallet::MempoolEntry {
+    chain::MempoolEntry {
         transaction_id: encode_rpc_transaction_id_hex(entry.transaction_id()),
         auth_digest: entry
             .auth_digest()
@@ -433,7 +476,7 @@ pub fn mempool_entry_message(entry: &MempoolEntry) -> wallet::MempoolEntry {
 /// `compact_transaction_data` decodes as an opaque entry and must carry no
 /// transparent outputs or spends.
 pub fn mempool_entry_from_message(
-    message: wallet::MempoolEntry,
+    message: chain::MempoolEntry,
 ) -> Result<MempoolEntry, WalletWireDecodeError> {
     let transaction_id =
         decode_transaction_id("mempool_entry.transaction_id", &message.transaction_id)?;
@@ -491,9 +534,9 @@ pub fn mempool_entry_from_message(
 /// Reads the post-quantum outputs and spends a mempool entry message lists,
 /// which its compact transaction data has no field for.
 fn post_quantum_mempool_facts_from_message(
-    message: &wallet::MempoolEntry,
+    message: &chain::MempoolEntry,
 ) -> Result<PostQuantumTransparentFacts, WalletWireDecodeError> {
-    use wallet::transparent_mempool_output::Lock;
+    use chain::transparent_mempool_output::Lock;
 
     let outputs = message
         .transparent_outputs
@@ -546,7 +589,7 @@ fn post_quantum_mempool_facts_from_message(
 /// Reads a post-quantum lock's format, scheme, and commitment, naming
 /// `fields` in that order on failure.
 fn post_quantum_lock_from_message(
-    lock: &wallet::PostQuantumLock,
+    lock: &chain::PostQuantumLock,
     fields: [&'static str; 3],
 ) -> Result<(u8, u8, [u8; 32]), WalletWireDecodeError> {
     let [format_field, scheme_field, commitment_field] = fields;
@@ -565,15 +608,15 @@ fn post_quantum_lock_from_message(
 
 /// Encodes a chain epoch for wallet messages.
 #[must_use]
-pub fn chain_epoch_message(epoch: ChainEpoch) -> wallet::ChainEpoch {
-    wallet::ChainEpoch {
+pub fn chain_epoch_message(epoch: ChainEpoch) -> chain::ChainEpoch {
+    chain::ChainEpoch {
         chain_epoch_id: epoch.id.value(),
         network_name: encode_zinder_native_chain_name(epoch.network).to_owned(),
-        visible_tip: Some(wallet::BlockTip {
+        visible_tip: Some(chain::BlockTip {
             height: epoch.visible_tip_height.value(),
             hash: encode_rpc_block_hash_hex(epoch.visible_tip_hash),
         }),
-        settled_tip: Some(wallet::BlockTip {
+        settled_tip: Some(chain::BlockTip {
             height: epoch.settled_tip_height.value(),
             hash: encode_rpc_block_hash_hex(epoch.settled_tip_hash),
         }),
@@ -587,8 +630,8 @@ pub fn chain_epoch_message(epoch: ChainEpoch) -> wallet::ChainEpoch {
 
 /// Encodes an epoch pin as the `at_visible_tip` of a wallet request.
 #[must_use]
-pub fn chain_epoch_pin_message(pin: ChainEpochPin) -> wallet::BlockTip {
-    wallet::BlockTip {
+pub fn chain_epoch_pin_message(pin: ChainEpochPin) -> chain::BlockTip {
+    chain::BlockTip {
         height: pin.visible_tip_height.value(),
         hash: encode_rpc_block_hash_hex(pin.visible_tip_hash),
     }
@@ -596,7 +639,7 @@ pub fn chain_epoch_pin_message(pin: ChainEpochPin) -> wallet::BlockTip {
 
 /// Decodes the `at_visible_tip` of a wallet request.
 pub fn chain_epoch_pin_from_message(
-    message: &wallet::BlockTip,
+    message: &chain::BlockTip,
 ) -> Result<ChainEpochPin, WalletWireDecodeError> {
     Ok(ChainEpochPin::new(
         BlockHeight::new(message.height),
@@ -606,7 +649,7 @@ pub fn chain_epoch_pin_from_message(
 
 /// Decodes a chain epoch from a wallet message.
 pub fn chain_epoch_from_message(
-    message: wallet::ChainEpoch,
+    message: chain::ChainEpoch,
 ) -> Result<ChainEpoch, WalletWireDecodeError> {
     let visible = message
         .visible_tip
@@ -654,8 +697,8 @@ pub fn chain_epoch_from_message(
     })
 }
 
-fn compact_action_message(action: &CompactShieldedAction) -> wallet::CompactShieldedAction {
-    wallet::CompactShieldedAction {
+fn compact_action_message(action: &CompactShieldedAction) -> chain::CompactShieldedAction {
+    chain::CompactShieldedAction {
         nullifier: action.nullifier.to_vec(),
         commitment: action.commitment.to_vec(),
         ephemeral_key: action.ephemeral_key.to_vec(),
@@ -665,8 +708,8 @@ fn compact_action_message(action: &CompactShieldedAction) -> wallet::CompactShie
 
 /// Encodes a transparent outpoint for the native wallet protocol.
 #[must_use]
-pub fn outpoint_message(outpoint: &TransparentOutPoint) -> wallet::OutPoint {
-    wallet::OutPoint {
+pub fn outpoint_message(outpoint: &TransparentOutPoint) -> chain::OutPoint {
+    chain::OutPoint {
         transaction_id: encode_rpc_transaction_id_hex(outpoint.transaction_id),
         output_index: outpoint.output_index,
     }
@@ -678,7 +721,7 @@ pub fn outpoint_message(outpoint: &TransparentOutPoint) -> wallet::OutPoint {
 /// RPC-form hex.
 pub fn outpoint_from_message(
     field: &'static str,
-    message: &wallet::OutPoint,
+    message: &chain::OutPoint,
 ) -> Result<TransparentOutPoint, WalletWireDecodeError> {
     Ok(TransparentOutPoint::new(
         decode_transaction_id(field, &message.transaction_id)?,
@@ -692,8 +735,8 @@ pub fn post_quantum_lock_message(
     format: u8,
     scheme: u8,
     commitment: &[u8; 32],
-) -> wallet::PostQuantumLock {
-    wallet::PostQuantumLock {
+) -> chain::PostQuantumLock {
+    chain::PostQuantumLock {
         format: u32::from(format),
         scheme: u32::from(scheme),
         commitment: commitment.to_vec(),
@@ -725,10 +768,14 @@ pub fn transparent_unspent_output_message(
         value_zat: output.value_zat,
         block_height: output.block_height.value(),
         block_hash: encode_rpc_block_hash_hex(output.block_hash),
+        tx_index_in_block: output.tx_index_in_block,
     }
 }
 
 /// Decodes one native `TransparentUnspentOutput`.
+///
+/// `tx_index_in_block` keeps its presence for script and post-quantum outputs
+/// alike: an absent field decodes to `None`, never to position 0.
 ///
 /// # Errors
 ///
@@ -775,16 +822,19 @@ pub fn transparent_unspent_output_from_message(
         .ok_or(WalletWireDecodeError::MissingField {
             field: "transparent_unspent_output.outpoint",
         })?;
-    Ok(TransparentUnspentOutput::with_lock(
-        lock,
-        outpoint_from_message(
-            "transparent_unspent_output.outpoint.transaction_id",
-            outpoint,
-        )?,
-        message.value_zat,
-        BlockHeight::new(message.block_height),
-        decode_block_hash("transparent_unspent_output.block_hash", &message.block_hash)?,
-    ))
+    Ok(TransparentUnspentOutput {
+        tx_index_in_block: message.tx_index_in_block,
+        ..TransparentUnspentOutput::with_lock(
+            lock,
+            outpoint_from_message(
+                "transparent_unspent_output.outpoint.transaction_id",
+                outpoint,
+            )?,
+            message.value_zat,
+            BlockHeight::new(message.block_height),
+            decode_block_hash("transparent_unspent_output.block_hash", &message.block_hash)?,
+        )
+    })
 }
 
 /// Encodes one outpoint and its spend status as a native
@@ -808,7 +858,7 @@ pub fn transparent_outpoint_spend_status_entry_message(
         } => Status::SpentBy(wallet::TransparentOutpointSpentBy {
             spending_transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             input_index,
-            block: Some(wallet::BlockId {
+            block: Some(chain::BlockId {
                 height: block.height.value(),
                 block_hash: encode_rpc_block_hash_hex(block.hash),
             }),
@@ -876,8 +926,8 @@ pub fn transparent_outpoint_spend_status_entry_from_message(
 
 fn transparent_mempool_output_message(
     output: &TransparentMempoolOutput,
-) -> wallet::TransparentMempoolOutput {
-    use wallet::transparent_mempool_output::Lock;
+) -> chain::TransparentMempoolOutput {
+    use chain::transparent_mempool_output::Lock;
 
     let lock = match &output.lock {
         TransparentLock::Script { script_pub_key, .. } => {
@@ -889,7 +939,7 @@ fn transparent_mempool_output_message(
             commitment,
         } => Lock::PostQuantum(post_quantum_lock_message(*format, *scheme, commitment)),
     };
-    wallet::TransparentMempoolOutput {
+    chain::TransparentMempoolOutput {
         lock_hash: encode_transparent_lock_hash(output.lock_hash()).to_vec(),
         lock: Some(lock),
         outpoint: Some(outpoint_message(&output.outpoint)),
@@ -899,8 +949,8 @@ fn transparent_mempool_output_message(
 
 fn transparent_mempool_spend_message(
     spend: &TransparentMempoolSpend,
-) -> wallet::TransparentMempoolSpend {
-    wallet::TransparentMempoolSpend {
+) -> chain::TransparentMempoolSpend {
+    chain::TransparentMempoolSpend {
         spent_outpoint: Some(outpoint_message(&spend.spent_outpoint)),
         spending_transaction_id: encode_rpc_transaction_id_hex(spend.spending_transaction_id),
         post_quantum_input: spend.input_kind == TransparentInputKind::PostQuantum,
@@ -909,7 +959,7 @@ fn transparent_mempool_spend_message(
 
 fn compact_actions_from_messages(
     fields: ActionFieldPaths,
-    actions: Vec<wallet::CompactShieldedAction>,
+    actions: Vec<chain::CompactShieldedAction>,
 ) -> Result<Vec<CompactShieldedAction>, WalletWireDecodeError> {
     actions
         .into_iter()
@@ -978,31 +1028,31 @@ fn decode_auth_digest(
 
 /// Encodes a compact scan pool for a native request.
 #[must_use]
-pub const fn compact_pool_message(pool: CompactPool) -> wallet::CompactPool {
+pub const fn compact_pool_message(pool: CompactPool) -> chain::CompactPool {
     match pool {
-        CompactPool::Sapling => wallet::CompactPool::Sapling,
-        CompactPool::Orchard => wallet::CompactPool::Orchard,
-        CompactPool::Ironwood => wallet::CompactPool::Ironwood,
-        CompactPool::Transparent => wallet::CompactPool::Transparent,
+        CompactPool::Sapling => chain::CompactPool::Sapling,
+        CompactPool::Orchard => chain::CompactPool::Orchard,
+        CompactPool::Ironwood => chain::CompactPool::Ironwood,
+        CompactPool::Transparent => chain::CompactPool::Transparent,
     }
 }
 
 /// Decodes a compact scan pool. Unspecified and unrecognized values return `None`.
 #[must_use]
 pub fn compact_pool_from_message(pool: i32) -> Option<CompactPool> {
-    match wallet::CompactPool::try_from(pool).ok()? {
-        wallet::CompactPool::Sapling => Some(CompactPool::Sapling),
-        wallet::CompactPool::Orchard => Some(CompactPool::Orchard),
-        wallet::CompactPool::Ironwood => Some(CompactPool::Ironwood),
-        wallet::CompactPool::Transparent => Some(CompactPool::Transparent),
-        wallet::CompactPool::Unspecified => None,
+    match chain::CompactPool::try_from(pool).ok()? {
+        chain::CompactPool::Sapling => Some(CompactPool::Sapling),
+        chain::CompactPool::Orchard => Some(CompactPool::Orchard),
+        chain::CompactPool::Ironwood => Some(CompactPool::Ironwood),
+        chain::CompactPool::Transparent => Some(CompactPool::Transparent),
+        chain::CompactPool::Unspecified => None,
     }
 }
 
 /// Encodes a verified node's recommended marginal fee.
 #[must_use]
-pub const fn standard_fee_message(fee: StandardFee) -> wallet::StandardFeeResponse {
-    wallet::StandardFeeResponse {
+pub const fn standard_fee_message(fee: StandardFee) -> chain::StandardFeeResponse {
+    chain::StandardFeeResponse {
         fee_zat: fee.fee_zat(),
         estimator_version: fee.estimator_version(),
     }
@@ -1010,9 +1060,7 @@ pub const fn standard_fee_message(fee: StandardFee) -> wallet::StandardFeeRespon
 
 /// Decodes a marginal fee. A zero fee is invalid.
 #[must_use]
-pub const fn standard_fee_from_message(
-    message: wallet::StandardFeeResponse,
-) -> Option<StandardFee> {
+pub const fn standard_fee_from_message(message: chain::StandardFeeResponse) -> Option<StandardFee> {
     StandardFee::new(message.fee_zat, message.estimator_version)
 }
 
@@ -1020,8 +1068,8 @@ pub const fn standard_fee_from_message(
 #[must_use]
 pub fn compact_block_nullifiers_message(
     block: &CompactBlockNullifiers,
-) -> wallet::CompactBlockNullifiers {
-    wallet::CompactBlockNullifiers {
+) -> chain::CompactBlockNullifiers {
+    chain::CompactBlockNullifiers {
         height: block.height.value(),
         block_hash: encode_rpc_block_hash_hex(block.block_hash),
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_block_hash),
@@ -1029,7 +1077,7 @@ pub fn compact_block_nullifiers_message(
         transactions: block
             .transactions
             .iter()
-            .map(|tx| wallet::CompactTransactionNullifiers {
+            .map(|tx| chain::CompactTransactionNullifiers {
                 index: tx.index,
                 transaction_id: encode_internal_transaction_id(tx.transaction_id).to_vec(),
                 sapling_nullifiers: tx.sapling_nullifiers.iter().map(|nf| nf.to_vec()).collect(),
@@ -1046,7 +1094,7 @@ pub fn compact_block_nullifiers_message(
 
 /// Decodes a canonical block's selected shielded nullifiers.
 pub fn compact_block_nullifiers_from_message(
-    block: wallet::CompactBlockNullifiers,
+    block: chain::CompactBlockNullifiers,
 ) -> Result<CompactBlockNullifiers, WalletWireDecodeError> {
     let transactions = block
         .transactions

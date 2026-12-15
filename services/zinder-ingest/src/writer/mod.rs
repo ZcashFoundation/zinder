@@ -3,6 +3,7 @@
 pub(crate) mod construction;
 pub(crate) mod control;
 pub(crate) mod follow;
+pub(crate) mod freshness;
 pub(crate) mod ingest_control;
 pub(crate) mod postgres_writer;
 pub(crate) mod upgrade_park;
@@ -369,7 +370,7 @@ fn open_existing_store(
     if !path_exists(&config.storage_path)? {
         return Ok(None);
     }
-    let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+    let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
         &config.storage_path,
         network_upgrade_activations,
         config.raw_blob_retention,
@@ -377,6 +378,7 @@ fn open_existing_store(
         config.resource_budget,
     )?;
     validate_retained_history_coverage(&store, config)?;
+    store.accept_admission();
     tracing::info!(
         target: "zinder::ingest",
         event = "canonical_ready_store_reopened",
@@ -415,7 +417,7 @@ fn recover_staged_store(
             validate_retained_history_coverage(&staged_ready, config)?;
             drop(staged_ready);
             install_staged_store(staging_path, &config.storage_path)?;
-            let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
                 &config.storage_path,
                 network_upgrade_activations,
                 config.raw_blob_retention,
@@ -423,6 +425,7 @@ fn recover_staged_store(
                 config.resource_budget,
             )?;
             validate_retained_history_coverage(&store, config)?;
+            store.accept_admission();
             Ok(Some(store))
         }
         Err(CanonicalStoreError::StoreNotReady { .. }) => {
@@ -563,7 +566,7 @@ where
     })?;
     let published_fence = publish_constructed_baseline(loaded, build_tip, cancel).await?;
     install_staged_store(staging_path, &config.storage_path)?;
-    let store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+    let mut store = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
         &config.storage_path,
         network_upgrade_activations,
         config.raw_blob_retention,
@@ -574,6 +577,7 @@ where
     if store.event_fence() != published_fence {
         return Err(CanonicalWriterError::InstalledFenceMismatch);
     }
+    store.accept_admission();
     tracing::info!(
         target: "zinder::ingest",
         event = "canonical_fresh_construction_ready",
@@ -851,10 +855,9 @@ mod tests {
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
         CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
-        CommitmentTreeFrontiersError, CompactBlockArtifact, CompactChainMetadata,
-        ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-        SerializedBytesDigest, ShieldedProtocol, UnixTimestampMillis,
-        encode_canonical_block_replay,
+        CommitmentTreeFrontiersError, CompactBlock, CompactChainMetadata, ConsensusBranchId,
+        Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SerializedBytesDigest,
+        ShieldedProtocol, UnixTimestampMillis, encode_canonical_block_replay,
     };
     use zinder_source::{
         NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceError,
@@ -869,9 +872,9 @@ mod tests {
     };
     use crate::{CanonicalConstructionConfig, CanonicalFollowConfig};
     use zinder_store::{
-        CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalReorgPolicy, RawBlobRetention,
-        RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-        RocksDbResourceBudget,
+        CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalReorgPolicy,
+        CanonicalStoreError, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
+        RocksDbCanonicalStore, RocksDbResourceBudget,
     };
 
     #[derive(Clone)]
@@ -1194,6 +1197,106 @@ mod tests {
         Ok(())
     }
 
+    /// The draft NU8 consensus branch this build decodes.
+    const NU8_BRANCH_ID: u32 = 0x42e1_3092;
+    /// A test fork copied from public Testnet at block 4,714,775 keeps the
+    /// Testnet genesis and activates NU8 here.
+    const TESTNET_FORK_NU8_HEIGHT: u32 = 4_714_777;
+
+    /// The writer refuses a Testnet fork that activates NU8 by the store tip.
+    ///
+    /// The refusal comes when the writer opens the store, so it never holds a
+    /// handle that could commit a fork block. Above the store's tip, the
+    /// fork's table is indistinguishable from a node release that announces
+    /// NU8, so it is admitted as a future-only revision; such a fork needs its
+    /// own store.
+    #[test]
+    fn writer_refuses_a_testnet_fork_that_activates_nu8_at_or_below_the_store_tip()
+    -> Result<(), Box<dyn Error>> {
+        let public = zebra_upgrade_activations(Network::ZcashTestnet, true)?;
+        let fork = with_activation(&public, NU8_BRANCH_ID, "NU8", TESTNET_FORK_NU8_HEIGHT)?;
+        for store_tip in [TESTNET_FORK_NU8_HEIGHT, TESTNET_FORK_NU8_HEIGHT + 1_000] {
+            let temporary = tempdir()?;
+            let store_path = temporary.path().join("canonical");
+            publish_checkpointed_store(&store_path, &public, BlockHeight::new(store_tip))?;
+            let public_config = checkpointed_writer_config(&store_path, &public, store_tip);
+            let fence_before = open_existing_store(&public, &public_config)?
+                .ok_or("published canonical store should reopen")?
+                .event_fence();
+
+            // The refused open requests a larger window, which it must not
+            // persist either.
+            let error = open_existing_store(
+                &fork,
+                &CanonicalWriterConfig {
+                    reorg_window_blocks: 1_000,
+                    ..checkpointed_writer_config(&store_path, &fork, store_tip)
+                },
+            )
+            .err()
+            .ok_or("a fork activating NU8 at or below the store tip must be refused")?;
+            assert!(
+                matches!(
+                    &error,
+                    CanonicalWriterError::Store(
+                        CanonicalStoreError::NetworkUpgradeScheduleConflict {
+                            admitted_revision: 1,
+                            canonical_tip_height,
+                            ..
+                        }
+                    ) if canonical_tip_height.value() == store_tip
+                ),
+                "{error}"
+            );
+
+            let unchanged = open_existing_store(&public, &public_config)?
+                .ok_or("the refused store must remain available")?;
+            assert_eq!(unchanged.event_fence(), fence_before);
+            assert_eq!(unchanged.reorg_policy(), CanonicalReorgPolicy::new(1)?);
+            assert_eq!(unchanged.network_upgrade_activations(), Some(&public));
+            assert_eq!(
+                unchanged
+                    .network_upgrade_schedule()
+                    .map(zinder_store::CanonicalActivationSchedule::revision),
+                Some(1)
+            );
+        }
+
+        let temporary = tempdir()?;
+        let store_path = temporary.path().join("canonical");
+        let store_tip = TESTNET_FORK_NU8_HEIGHT - 1;
+        publish_checkpointed_store(&store_path, &public, BlockHeight::new(store_tip))?;
+        let admitted = open_existing_store(
+            &fork,
+            &checkpointed_writer_config(&store_path, &fork, store_tip),
+        )?
+        .ok_or("published canonical store should reopen")?;
+        assert_eq!(admitted.network_upgrade_activations(), Some(&fork));
+        assert_eq!(
+            admitted
+                .network_upgrade_schedule()
+                .map(zinder_store::CanonicalActivationSchedule::revision),
+            Some(2)
+        );
+        Ok(())
+    }
+
+    /// Returns `table` with `name` activating `branch_id` at `height`.
+    fn with_activation(
+        table: &NetworkUpgradeActivations,
+        branch_id: u32,
+        name: &str,
+        height: u32,
+    ) -> Result<NetworkUpgradeActivations, zinder_core::NetworkUpgradeActivationsError> {
+        let mut entries = table.activations().to_vec();
+        entries.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(branch_id),
+            activation_height: BlockHeight::new(height),
+            name: name.to_owned(),
+        });
+        NetworkUpgradeActivations::new(table.network(), entries)
+    }
+
     fn checkpointed_writer_config(
         storage_path: &std::path::Path,
         activations: &NetworkUpgradeActivations,
@@ -1368,6 +1471,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         }
     }
@@ -1452,7 +1556,7 @@ mod tests {
             })
             .transpose()?;
         Ok(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
                 height.value(),
@@ -1553,6 +1657,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let plan = resolve_build_plan(
@@ -1635,6 +1740,7 @@ mod tests {
                     max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                     node_failover: None,
                     retained_history_check_interval: None,
+                    source_tip_wake: None,
                 },
             };
             let readiness =
@@ -1715,6 +1821,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let readiness =
@@ -1773,6 +1880,7 @@ mod tests {
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
                 retained_history_check_interval: None,
+                source_tip_wake: None,
             },
         };
         let readiness =

@@ -1,0 +1,6 @@
+kind: fixed
+body: Post-quantum transparent lookup strings now enforce the strict single-receiver rule, rejecting companion Orchard and unrecognized data receivers with `INVALID_ARGUMENT` while accepting uppercase and metadata-bearing single-receiver spellings, deduplicating UTXO reads by lock hash, validating all requested addresses before returning `UNIMPLEMENTED`, and normalizing reply addresses. Compact endpoints validate every entry in `poolTypes` and reject `POOL_TYPE_INVALID` (0) or any unrecognized value outside `{1, 2, 3, 4, 5}` with `INVALID_ARGUMENT` before checking `PoolType` 5 (`UNIMPLEMENTED` on `GetBlockRange` and `GetMempoolTx`, ignored on `GetBlockRangeNullifiers`). Checkpointed stores refuse transparent history ranges that reach below the first retained height instead of returning incomplete history. Upgrade or roll back by restarting the binaries against the same stores.
+time: 2026-12-14T23:35:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible

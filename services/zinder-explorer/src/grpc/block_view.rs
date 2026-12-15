@@ -19,11 +19,12 @@ use tonic::{Request, Response, Status};
 use zinder_core::wire::{decode_rpc_block_hash_hex, encode_height_key_ascending};
 use zinder_core::{BlockHeight, BlockId};
 use zinder_proto::capabilities::{EXPLORER_BLOCK_DETAIL_V1, EXPLORER_BLOCK_SUMMARY_V1};
+use zinder_proto::v1::chain::block_selector;
+use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, BlockDetailResponse, BlockSummariesInRangeRequest,
     BlockSummariesInRangeResponse, BlockSummary, BlockSummaryRecord, block_detail_request,
 };
-use zinder_proto::v1::wallet::{self, block_selector, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{epoch_block, resolve_chain_epoch};
@@ -48,7 +49,7 @@ struct MaterializedBlockView {
 
 pub(crate) async fn query_block_summaries_in_range(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<BlockSummariesInRangeRequest>,
 ) -> Result<Response<BlockSummariesInRangeResponse>, Status> {
@@ -57,10 +58,10 @@ pub(crate) async fn query_block_summaries_in_range(
     let end_height = inner.end_height;
     validate_block_view_range(start_height, end_height)?;
 
-    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, inner.at_epoch_id).await?;
     let mut summaries =
         read_materialized_block_summaries(materialized_view_store, start_height, end_height)?;
-    annotate_summaries_at_epoch(wallet_client, &chain_epoch, &mut summaries).await?;
+    annotate_summaries_at_epoch(chain_client, &chain_epoch, &mut summaries).await?;
 
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
@@ -135,7 +136,7 @@ fn read_materialized_block_records(
 
 pub(crate) async fn query_block_detail(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<BlockDetailRequest>,
 ) -> Result<Response<BlockDetailResponse>, Status> {
@@ -147,7 +148,7 @@ pub(crate) async fn query_block_detail(
         block_detail_request::Selector::BlockHeight(height) => {
             read_block_detail_at_height(
                 materialized_view_store,
-                wallet_client,
+                chain_client,
                 height,
                 inner.at_epoch_id,
             )
@@ -156,7 +157,7 @@ pub(crate) async fn query_block_detail(
         block_detail_request::Selector::BlockHash(hash) => {
             read_block_detail_by_hash(
                 materialized_view_store,
-                wallet_client,
+                chain_client,
                 hash,
                 inner.at_epoch_id,
             )
@@ -188,21 +189,21 @@ pub(crate) async fn query_block_detail(
 /// is reported as not materialized even while the wallet reader is down.
 async fn read_block_detail_at_height(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     height: u32,
     at_epoch_id: Option<u64>,
-) -> Result<(wallet::ChainEpoch, MaterializedBlockView), Status> {
+) -> Result<(chain::ChainEpoch, MaterializedBlockView), Status> {
     let pinned_epoch = match at_epoch_id {
-        Some(_) => Some(resolve_chain_epoch(wallet_client, at_epoch_id).await?),
+        Some(_) => Some(resolve_chain_epoch(chain_client, at_epoch_id).await?),
         None => None,
     };
     let mut materialized = read_materialized_block_view(materialized_view_store, height)?;
     let chain_epoch = match pinned_epoch {
         Some(chain_epoch) => chain_epoch,
-        None => resolve_chain_epoch(wallet_client, None).await?,
+        None => resolve_chain_epoch(chain_client, None).await?,
     };
     annotate_summaries_at_epoch(
-        wallet_client,
+        chain_client,
         &chain_epoch,
         std::slice::from_mut(&mut materialized.summary),
     )
@@ -218,13 +219,13 @@ async fn read_block_detail_at_height(
 /// present that block as the requested one.
 async fn read_block_detail_by_hash(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     hash: String,
     at_epoch_id: Option<u64>,
-) -> Result<(wallet::ChainEpoch, MaterializedBlockView), Status> {
-    let chain_epoch = resolve_chain_epoch(wallet_client, at_epoch_id).await?;
+) -> Result<(chain::ChainEpoch, MaterializedBlockView), Status> {
+    let chain_epoch = resolve_chain_epoch(chain_client, at_epoch_id).await?;
     let requested_block = epoch_block(
-        wallet_client,
+        chain_client,
         &chain_epoch,
         block_selector::Selector::Hash(hash),
     )
@@ -274,16 +275,24 @@ fn read_materialized_block_view(
 /// Sets `confirmations` and `is_canonical` on height-ascending `summaries`
 /// from whether each row's block is `chain_epoch`'s block at that height.
 async fn annotate_summaries_at_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    chain_epoch: &wallet::ChainEpoch,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
+    chain_epoch: &chain::ChainEpoch,
     summaries: &mut [BlockSummary],
 ) -> Result<(), Status> {
     let epoch_tip = epoch_tip_block(chain_epoch)?;
-    let mut epoch_blocks = WalletEpochBlocks {
-        wallet_client,
-        chain_epoch,
-    };
-    let on_epoch = rows_on_epoch(summaries, epoch_tip, &mut epoch_blocks).await?;
+    let mut epoch_blocks = WalletEpochBlocks::new(chain_client, chain_epoch);
+    annotate_summaries(summaries, epoch_tip, &mut epoch_blocks).await
+}
+
+/// Sets `confirmations` and `is_canonical` on height-ascending `summaries`
+/// from whether each row's block is the block `epoch_blocks` reports at that
+/// height on the chain ending at `epoch_tip`.
+pub(super) async fn annotate_summaries(
+    summaries: &mut [BlockSummary],
+    epoch_tip: BlockId,
+    epoch_blocks: &mut impl EpochBlocks,
+) -> Result<(), Status> {
+    let on_epoch = rows_on_epoch(summaries, epoch_tip, epoch_blocks).await?;
     for (summary, on_epoch) in summaries.iter_mut().zip(on_epoch) {
         annotate_epoch_fields(summary, epoch_tip.height.value(), on_epoch);
     }
@@ -292,20 +301,33 @@ async fn annotate_summaries_at_epoch(
 
 /// The epoch's block at a height, which the annotation asks for only about
 /// rows that local hash links leave undecided.
-trait EpochBlocks {
+pub(super) trait EpochBlocks {
     async fn at_height(&mut self, height: u32) -> Result<BlockId, Status>;
 }
 
-/// [`EpochBlocks`] answered by `WalletQuery.BlockIdBySelector`.
-struct WalletEpochBlocks<'a> {
-    wallet_client: &'a mut WalletQueryClient<AuthenticatedChannel>,
-    chain_epoch: &'a wallet::ChainEpoch,
+/// [`EpochBlocks`] answered by `ChainIndex.BlockIdBySelector`.
+pub(super) struct WalletEpochBlocks<'a> {
+    chain_client: &'a mut ChainIndexClient<AuthenticatedChannel>,
+    chain_epoch: &'a chain::ChainEpoch,
+}
+
+impl<'a> WalletEpochBlocks<'a> {
+    /// Answers with `chain_epoch`'s blocks through `chain_client`.
+    pub(super) const fn new(
+        chain_client: &'a mut ChainIndexClient<AuthenticatedChannel>,
+        chain_epoch: &'a chain::ChainEpoch,
+    ) -> Self {
+        Self {
+            chain_client,
+            chain_epoch,
+        }
+    }
 }
 
 impl EpochBlocks for WalletEpochBlocks<'_> {
     async fn at_height(&mut self, height: u32) -> Result<BlockId, Status> {
         epoch_block(
-            self.wallet_client,
+            self.chain_client,
             self.chain_epoch,
             block_selector::Selector::Height(height),
         )
@@ -456,7 +478,7 @@ fn summary_parent_block_id(summary: &BlockSummary) -> Result<Option<BlockId>, St
     Ok(Some(BlockId::new(BlockHeight::new(parent_height), hash)))
 }
 
-fn epoch_tip_block(chain_epoch: &wallet::ChainEpoch) -> Result<BlockId, Status> {
+pub(super) fn epoch_tip_block(chain_epoch: &chain::ChainEpoch) -> Result<BlockId, Status> {
     let visible_tip = chain_epoch.visible_tip.as_ref().ok_or_else(|| {
         ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
     })?;

@@ -36,8 +36,9 @@ use std::collections::HashMap;
 use prost::Message as _;
 use zinder_core::wire::encode_internal_transaction_id;
 use zinder_core::{
-    BlockHeight, TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
-    TransparentInputFact, TransparentOutPoint, TransparentSpendFact, transaction_fee_zat,
+    BlockHeight, NetworkUpgradeActivations, TransactionFactsArtifact, TransactionId,
+    TransactionIntrinsicValueBalances, TransparentInputFact, TransparentOutPoint,
+    TransparentSpendFact, transaction_fee_zat,
 };
 use zinder_proto::v1::explorer::{
     PrevoutResolutionStatus, TransactionFeesRecord, TransparentInputValueRecord,
@@ -73,7 +74,7 @@ pub const TRANSACTION_FEES_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const TRANSACTION_FEES_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_FEES_CONSUMER_NAME,
-        3,
+        4,
         TRANSACTION_FEES_COLUMN_FAMILIES,
     )
     .with_height_undo_index(TRANSACTION_FEES_INDEX_COLUMN_FAMILY);
@@ -177,6 +178,8 @@ impl BlockKeyedConsumer for TransactionFeesConsumer {
             let transaction_id_bytes = transaction.location.transaction_id.as_bytes();
             let record = build_fee_record(
                 transaction,
+                &block.activations,
+                block.height,
                 transparent_spends.as_deref(),
                 intrinsic_value_balances.as_deref(),
             );
@@ -209,6 +212,8 @@ impl BlockKeyedConsumer for TransactionFeesConsumer {
 /// post-quantum input resolved its previous output.
 fn build_fee_record(
     transaction: &TransactionFactsArtifact,
+    activations: &NetworkUpgradeActivations,
+    height: BlockHeight,
     transparent_spends: Option<&HashMap<TransparentOutPoint, TransparentSpendFact>>,
     intrinsic_value_balances: Option<&HashMap<TransactionId, TransactionIntrinsicValueBalances>>,
 ) -> TransactionFeesRecord {
@@ -246,12 +251,16 @@ fn build_fee_record(
     )
     .ok()
     .flatten();
+    let logical_actions = transaction
+        .public_facts
+        .zip317_logical_actions(activations, height)
+        .unwrap_or(0);
     if transparent_spends.is_none() {
         return TransactionFeesRecord {
             paid_fee_zat,
             prevout_resolution_status: PrevoutResolutionStatus::Unavailable as i32,
             transparent_inputs: Vec::new(),
-            logical_actions: transaction.public_facts.counts.logical_actions(),
+            logical_actions,
             post_quantum_inputs: Vec::new(),
         };
     }
@@ -268,7 +277,7 @@ fn build_fee_record(
         paid_fee_zat,
         prevout_resolution_status: status as i32,
         transparent_inputs: input_value_records(&transaction.transparent_inputs, script_values_zat),
-        logical_actions: transaction.public_facts.counts.logical_actions(),
+        logical_actions,
         post_quantum_inputs: input_value_records(
             &transaction.post_quantum_inputs,
             post_quantum_values_zat,
@@ -411,7 +420,8 @@ mod tests {
         let (transaction, transparent_spends) =
             transaction_with_resolved_transparent_input(counts, Some(TRANSPARENT_OUTPUT_VALUE_ZAT));
 
-        let record = build_fee_record(&transaction, Some(&transparent_spends), Some(&balances(0)));
+        let record =
+            build_test_fee_record(&transaction, Some(&transparent_spends), Some(&balances(0)));
 
         assert_eq!(record.paid_fee_zat, Some(10_000));
         assert_eq!(
@@ -460,9 +470,11 @@ mod tests {
         transaction.public_facts.explicit_fee_zat = Some(1_200);
         let unresolved =
             with_post_quantum_input(transaction.clone(), &mut transparent_spends, false);
-        let partial = build_fee_record(&unresolved, Some(&transparent_spends), Some(&balances(0)));
+        let partial =
+            build_test_fee_record(&unresolved, Some(&transparent_spends), Some(&balances(0)));
         let resolved = with_post_quantum_input(transaction, &mut transparent_spends, true);
-        let complete = build_fee_record(&resolved, Some(&transparent_spends), Some(&balances(0)));
+        let complete =
+            build_test_fee_record(&resolved, Some(&transparent_spends), Some(&balances(0)));
 
         assert_eq!(partial.paid_fee_zat, Some(1_200));
         assert_eq!(
@@ -489,7 +501,7 @@ mod tests {
         let (transaction, transparent_spends) =
             transaction_with_resolved_transparent_input(counts, None);
 
-        let record = build_fee_record(
+        let record = build_test_fee_record(
             &transaction,
             Some(&transparent_spends),
             Some(&balances(-45_000)),
@@ -513,7 +525,7 @@ mod tests {
         let (transaction, transparent_spends) =
             transaction_with_resolved_transparent_input(counts, Some(TRANSPARENT_OUTPUT_VALUE_ZAT));
 
-        let record = build_fee_record(
+        let record = build_test_fee_record(
             &transaction,
             Some(&transparent_spends),
             Some(&balances(-8_000)),
@@ -532,8 +544,8 @@ mod tests {
         let (transaction, transparent_spends) =
             transaction_with_resolved_transparent_input(counts, Some(TRANSPARENT_OUTPUT_VALUE_ZAT));
 
-        let offline = build_fee_record(&transaction, Some(&transparent_spends), None);
-        let missing_row = build_fee_record(
+        let offline = build_test_fee_record(&transaction, Some(&transparent_spends), None);
+        let missing_row = build_test_fee_record(
             &transaction,
             Some(&transparent_spends),
             Some(&HashMap::new()),
@@ -557,7 +569,7 @@ mod tests {
         };
         let (transaction, _) = transaction_with_resolved_transparent_input(counts, None);
 
-        let record = build_fee_record(&transaction, None, Some(&balances(10_000)));
+        let record = build_test_fee_record(&transaction, None, Some(&balances(10_000)));
 
         assert_eq!(record.paid_fee_zat, Some(10_000));
         assert_eq!(
@@ -576,12 +588,40 @@ mod tests {
         let (transaction, transparent_spends) =
             transaction_with_resolved_transparent_input(counts, Some(60_000));
 
-        let record = build_fee_record(&transaction, Some(&transparent_spends), Some(&balances(0)));
+        let record =
+            build_test_fee_record(&transaction, Some(&transparent_spends), Some(&balances(0)));
 
         assert_eq!(record.paid_fee_zat, None);
         assert_eq!(
             record.prevout_resolution_status,
             PrevoutResolutionStatus::Resolved as i32
         );
+    }
+
+    fn build_test_fee_record(
+        transaction: &TransactionFactsArtifact,
+        transparent_spends: Option<&HashMap<TransparentOutPoint, TransparentSpendFact>>,
+        intrinsic_value_balances: Option<
+            &HashMap<TransactionId, TransactionIntrinsicValueBalances>,
+        >,
+    ) -> super::TransactionFeesRecord {
+        let activations = zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            vec![zinder_core::NetworkUpgradeActivation {
+                branch_id: zinder_core::ConsensusBranchId::new(0x0088_8888),
+                activation_height: BlockHeight::new(100),
+                name: zinder_core::ZIP317_REVISION_3_UPGRADE_NAME.to_owned(),
+            }],
+        )
+        .unwrap_or_else(|_| {
+            zinder_core::NetworkUpgradeActivations::empty(zinder_core::Network::ZcashRegtest)
+        });
+        build_fee_record(
+            transaction,
+            &activations,
+            BlockHeight::new(100),
+            transparent_spends,
+            intrinsic_value_balances,
+        )
     }
 }

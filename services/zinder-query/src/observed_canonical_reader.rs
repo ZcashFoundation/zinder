@@ -1,6 +1,9 @@
-//! A canonical reader for tests that delegates to the `RocksDB` reader,
-//! counts the storage reads made through it, and can hold its tree-state
-//! replays until the test releases them.
+//! A canonical reader for tests that delegates to the `RocksDB` reader and
+//! counts the storage reads made through it.
+//!
+//! It can hold its tree-state replays and checkpoint loads until the test
+//! releases them, and can report its snapshot replaced as a `PostgreSQL`
+//! reorg does.
 
 use std::{
     num::NonZeroU32,
@@ -15,23 +18,23 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation,
+    BlockHeightRange, BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
+    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
+    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
+    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransactionLocation,
 };
 use zinder_store::{
-    BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
-    ChainEventStreamFamily, ChainEventStreamResume, CompactBlockSpliceSelection,
-    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome,
+    ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
+    CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
+    DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
+    ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
 };
 
 use crate::{
-    CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
-    RocksDbCanonicalReader, StorageReadError,
+    ArtifactKey, CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup,
+    IndexedTransaction, RocksDbCanonicalReader, StorageReadError,
 };
 
 /// A [`CanonicalReader`] that counts its storage reads and can hold replays.
@@ -40,13 +43,16 @@ pub(crate) struct ObservedCanonicalReader {
     reads: AtomicUsize,
     fail_latest_checkpoint: AtomicBool,
     fail_mined_transaction: AtomicBool,
+    fail_header_read: AtomicBool,
     replays: Arc<ReplayGate>,
+    checkpoint_loads: Mutex<Option<Arc<ReplayGate>>>,
+    snapshot_replaced: AtomicBool,
     encoded_ranges: bool,
     after_header_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Holds every tree-state replay of an [`ObservedCanonicalReader`] until
-/// [`ReplayGate::release`].
+/// Holds the tree-state replays or checkpoint loads of an
+/// [`ObservedCanonicalReader`] until [`ReplayGate::release`].
 pub(crate) struct ReplayGate {
     open: Semaphore,
     started: Notify,
@@ -55,6 +61,22 @@ pub(crate) struct ReplayGate {
 }
 
 impl ReplayGate {
+    fn held() -> Self {
+        Self {
+            open: Semaphore::new(0),
+            started: Notify::new(),
+            runs: AtomicUsize::new(0),
+            seed_lookups: AtomicUsize::new(0),
+        }
+    }
+
+    /// Notes that a read started and waits until the gate is released.
+    async fn hold(&self) {
+        self.started.notify_one();
+        // A released gate is closed, so it refuses the permit at once.
+        let _released = self.open.acquire().await;
+    }
+
     /// Waits until a replay has started and is held.
     pub(crate) async fn replay_started(&self) {
         self.started.notified().await;
@@ -69,19 +91,17 @@ impl ReplayGate {
 impl ObservedCanonicalReader {
     /// Observes `inner`, letting its replays run.
     pub(crate) fn new(inner: RocksDbCanonicalReader) -> Self {
-        let replays = ReplayGate {
-            open: Semaphore::new(0),
-            started: Notify::new(),
-            runs: AtomicUsize::new(0),
-            seed_lookups: AtomicUsize::new(0),
-        };
+        let replays = ReplayGate::held();
         replays.release();
         Self {
             inner,
             reads: AtomicUsize::new(0),
             fail_latest_checkpoint: AtomicBool::new(false),
             fail_mined_transaction: AtomicBool::new(false),
+            fail_header_read: AtomicBool::new(false),
             replays: Arc::new(replays),
+            checkpoint_loads: Mutex::new(None),
+            snapshot_replaced: AtomicBool::new(false),
             encoded_ranges: true,
             after_header_read: Mutex::new(None),
         }
@@ -90,19 +110,17 @@ impl ObservedCanonicalReader {
     /// Observes `inner`, holding every replay until the returned gate
     /// releases it.
     pub(crate) fn holding_replays(inner: RocksDbCanonicalReader) -> (Self, Arc<ReplayGate>) {
-        let replays = Arc::new(ReplayGate {
-            open: Semaphore::new(0),
-            started: Notify::new(),
-            runs: AtomicUsize::new(0),
-            seed_lookups: AtomicUsize::new(0),
-        });
+        let replays = Arc::new(ReplayGate::held());
         (
             Self {
                 inner,
                 reads: AtomicUsize::new(0),
                 fail_latest_checkpoint: AtomicBool::new(false),
                 fail_mined_transaction: AtomicBool::new(false),
+                fail_header_read: AtomicBool::new(false),
                 replays: Arc::clone(&replays),
+                checkpoint_loads: Mutex::new(None),
+                snapshot_replaced: AtomicBool::new(false),
                 encoded_ranges: true,
                 after_header_read: Mutex::new(None),
             },
@@ -122,9 +140,30 @@ impl ObservedCanonicalReader {
         self.fail_latest_checkpoint.store(true, Ordering::Release);
     }
 
+    /// Holds every later `tree_state_checkpoint_at_or_before` call until the
+    /// returned gate releases it.
+    pub(crate) fn hold_latest_checkpoints(&self) -> Arc<ReplayGate> {
+        let gate = Arc::new(ReplayGate::held());
+        *self.checkpoint_loads.lock() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// Makes every later snapshot validation fail with
+    /// [`StorageReadError::ReaderInvalidated`], as a `PostgreSQL` reader does
+    /// once a reorg replaces the tip of its snapshot.
+    pub(crate) fn replace_snapshot(&self) {
+        self.snapshot_replaced.store(true, Ordering::Release);
+    }
+
     /// Forces the next mined-transaction read to report an invalidated reader.
     pub(crate) fn fail_next_mined_transaction(&self) {
         self.fail_mined_transaction.store(true, Ordering::Release);
+    }
+
+    /// Forces the next header read to report its header unavailable, a
+    /// failure that keeps the reader.
+    pub(crate) fn fail_next_header_read(&self) {
+        self.fail_header_read.store(true, Ordering::Release);
     }
 
     /// Runs the callback after the next header read finishes.
@@ -153,6 +192,21 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.inner.network_upgrade_schedule()
     }
 
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        if self.snapshot_replaced.load(Ordering::Acquire) {
+            let chain_epoch = self.inner.chain_epoch();
+            return Err(StorageReadError::ReaderInvalidated {
+                source: Box::new(zinder_postgres::PostgresStoreError::SnapshotInvalidated {
+                    epoch_id: chain_epoch.id.value(),
+                    reason: zinder_postgres::PostgresSnapshotInvalidation::TipReplaced {
+                        pinned_height: chain_epoch.visible_tip_height,
+                    },
+                }),
+            });
+        }
+        self.inner.validate_snapshot().await
+    }
+
     async fn chain_epoch_at(
         &self,
         epoch_id: ChainEpochId,
@@ -162,6 +216,10 @@ impl CanonicalReader for ObservedCanonicalReader {
 
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.inner.raw_blob_retention()
+    }
+
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        self.inner.reorg_window_blocks()
     }
 
     fn event_fence(&self) -> CanonicalEventFence {
@@ -176,15 +234,37 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.inner.history_bounds()
     }
 
+    fn sealed_tip_at_or_below(
+        &self,
+        height: zinder_core::BlockHeight,
+    ) -> Option<zinder_core::BlockId> {
+        self.inner.sealed_tip_at_or_below(height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.inner.oldest_retained_event_sequence()
+    }
+
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         self.inner.history_predecessor_digest()
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        self.inner.stream_token_authenticator()
     }
 
     async fn block_header_at(
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
-        let header = self.count().block_header_at(height).await?;
+        let reader = self.count();
+        if self.fail_header_read.swap(false, Ordering::AcqRel) {
+            return Err(StorageReadError::ArtifactUnavailable {
+                family: ArtifactFamily::BlockHeader,
+                key: ArtifactKey::BlockHeight(height),
+            });
+        }
+        let header = reader.block_header_at(height).await?;
         let publish = self.after_header_read.lock().take();
         if let Some(publish) = publish {
             publish();
@@ -223,14 +303,14 @@ impl CanonicalReader for ObservedCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.count().compact_block_by_hash(block_hash).await
     }
 
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.count().compact_block_at(height).await
     }
 
@@ -257,7 +337,7 @@ impl CanonicalReader for ObservedCanonicalReader {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.count().compact_blocks_in_range(range).await
     }
 
@@ -266,7 +346,7 @@ impl CanonicalReader for ObservedCanonicalReader {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.count()
             .compact_blocks_in_range_up_to(range, order, max_bytes)
             .await
@@ -315,6 +395,15 @@ impl CanonicalReader for ObservedCanonicalReader {
         reader.mined_transaction(transaction_id).await
     }
 
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        self.count()
+            .mined_transaction_without_body(transaction_id)
+            .await
+    }
+
     async fn mined_transactions(
         &self,
         transaction_ids: &[TransactionId],
@@ -331,6 +420,10 @@ impl CanonicalReader for ObservedCanonicalReader {
             return Err(StorageReadError::ReaderInvalidated {
                 source: Box::new(std::io::Error::other("simulated missing table file")),
             });
+        }
+        let gate = self.checkpoint_loads.lock().clone();
+        if let Some(gate) = gate {
+            gate.hold().await;
         }
         self.count()
             .tree_state_checkpoint_at_or_before(height)
@@ -365,14 +458,13 @@ impl CanonicalReader for ObservedCanonicalReader {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
         self.replays.runs.fetch_add(1, Ordering::Relaxed);
-        self.replays.started.notify_one();
         if let Some(cancelled) = &cancel {
+            self.replays.started.notify_one();
             while !self.replays.open.is_closed() && !cancelled.load(Ordering::Relaxed) {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         } else {
-            // A released gate is closed, so it refuses the permit at once.
-            let _released = self.replays.open.acquire().await;
+            self.replays.hold().await;
         }
         self.count().replay_tree_state(replay, cancel).await
     }
@@ -403,6 +495,25 @@ impl CanonicalReader for ObservedCanonicalReader {
         heights: Vec<BlockHeight>,
     ) -> CanonicalReplayFactsStream<'_> {
         self.count().stream_block_replay_facts_at_heights(heights)
+    }
+
+    async fn block_spent_outputs_within_budget(
+        &self,
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        self.count()
+            .block_spent_outputs_within_budget(height, max_script_bytes)
+            .await
+    }
+
+    async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+        self.count()
+            .block_spent_output_values_at_heights(heights)
+            .await
     }
 
     async fn stored_final_note_commitment_roots_in_range(
@@ -472,5 +583,12 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.count()
             .resolve_wallet_chain_event_stream_start(start, requested_family)
             .await
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError> {
+        self.count().wallet_chain_event_resume_point(family).await
     }
 }

@@ -37,13 +37,12 @@ pub const TRANSACTION_HISTORY_CONSUMER_NAME: MaterializedViewConsumerName =
 
 /// On-disk schema declaration for canonical transaction history.
 ///
-/// Version 2 prices each entry's ZIP 317 conventional fee with the network's
-/// marginal fee at the block height. The consumer is additive to the
-/// separately retained `recent_transactions` consumer.
+/// Version 3 computes ZIP 317 Revision 3 logical actions and conventional fees
+/// from node-admitted NU8 activation heights.
 pub const TRANSACTION_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         TRANSACTION_HISTORY_CONSUMER_NAME,
-        2,
+        3,
         &[TRANSACTION_HISTORY_COLUMN_FAMILY],
     );
 
@@ -115,11 +114,13 @@ impl TransactionHistoryConsumer {
             size_bytes: facts.size_bytes,
             zip317_conventional_fee_zat: zip317_conventional_fee_zat(
                 facts,
-                block.network,
+                &block.activations,
                 block.height,
             ),
             paid_fee_zat: None,
-            logical_actions: counts.logical_actions(),
+            logical_actions: facts
+                .zip317_logical_actions(&block.activations, block.height)
+                .unwrap_or(0),
             transaction_index: in_block_position,
             intrinsic_value_balances: None,
         }

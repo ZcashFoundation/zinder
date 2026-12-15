@@ -367,7 +367,7 @@ fn postgres_tree_state_blocks(
     use zinder_core::{
         BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-        CommitmentTreeFrontiers, CompactBlockArtifact, SerializedBytesDigest,
+        CommitmentTreeFrontiers, CompactBlock, SerializedBytesDigest,
         encode_canonical_block_replay,
     };
     let activations = sample_regtest_upgrade_activations();
@@ -395,7 +395,7 @@ fn postgres_tree_state_blocks(
         )?;
         trees.append_block_commitments(block.height, &[], &[], &[])?;
         blocks.push(zinder_store::CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 block_id,
                 facts.block_header.parent_hash,
                 block.block_time_seconds,
@@ -920,5 +920,161 @@ async fn a_node_on_another_tip_fails_once_while_the_view_holds_still() -> Result
         "{refused:?}"
     );
     assert_eq!(view.calls("getblockhash")?, 1);
+    Ok(())
+}
+
+/// Waits until `runtime` admits traffic, or fails after `limit`.
+async fn until_ready(runtime: &zinder_runtime::Readiness, limit: Duration) -> Result<()> {
+    tokio::time::timeout(limit, async {
+        while !runtime.report().is_ready {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre!("readiness never admitted traffic: {:?}", runtime.report()))
+}
+
+/// A node double for the light-wallet readiness probe, verifications, and
+/// broadcast at `tip`, whose first `rpc.discover` answer waits `first_delay`,
+/// as a node behind a cold connection does.
+fn node_answering_first_after(
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    tip: zinder_core::BlockId,
+    first_delay: Duration,
+) -> Result<zinder_testkit::JsonRpcTestServer> {
+    use serde_json::json;
+    use zinder_testkit::{RpcReply, method};
+
+    let (tip_height, tip_hash) = (tip.height.value(), tip.hash);
+    let upgrades: serde_json::Map<String, serde_json::Value> = schedule
+        .activations()
+        .iter()
+        .map(|activation| {
+            (
+                zinder_core::wire::encode_branch_id_hex(activation.branch_id),
+                json!({"name": activation.name, "status": "active",
+                    "activationheight": activation.activation_height.value()}),
+            )
+        })
+        .collect();
+    let discover = || RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}));
+    zinder_testkit::JsonRpcTestServer::start([
+        method("rpc.discover").reply(RpcReply::delayed(first_delay, discover())),
+        method("rpc.discover").reply_with(move |_| discover()),
+        method("getblockchaininfo").reply_with(move |_| {
+            RpcReply::result(json!({"upgrades": upgrades, "blocks": tip_height}))
+        }),
+        method("getblockhash").reply_with(move |_| {
+            RpcReply::result(json!(zinder_core::wire::encode_rpc_block_hash_hex(
+                tip_hash
+            )))
+        }),
+        method("getbestblockheightandhash").reply_with(move |_| {
+            RpcReply::result(json!({"height": tip_height, "hash": tip_hash.as_bytes()}))
+        }),
+        method("sendrawtransaction").reply_with(|_| RpcReply::result(json!("ab".repeat(32)))),
+    ])
+}
+
+/// A light-wallet query that serves `reader` and forwards to `node`.
+fn query_serving(
+    reader: &Arc<RocksDbCanonicalReader>,
+    node: &zinder_testkit::JsonRpcTestServer,
+) -> Result<LightWalletNodeQuery> {
+    let served = Arc::clone(reader);
+    Ok(LightWalletNodeQuery::new(
+        move || Arc::clone(&served),
+        ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            node.url(),
+            NodeAuth::None,
+            Duration::from_secs(10),
+        )?,
+        Duration::from_secs(1),
+        NonZeroU32::MIN,
+    ))
+}
+
+/// A new reader whose node answers slowly at first stays out of traffic.
+///
+/// Readiness waits for the node probe's first observation, so the first
+/// node-backed lookup and broadcast reuse the warm node instead of waiting
+/// on the node themselves.
+#[tokio::test]
+async fn readiness_waits_out_a_slow_first_node_answer_and_requests_find_the_node_warm() -> Result<()>
+{
+    const FIRST_ANSWER_DELAY: Duration = Duration::from_millis(1_500);
+    let schedule = one_upgrade_per_height()?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let reader = Arc::new(RocksDbCanonicalReader::new(store.take_readers()?.0)?);
+    let tip = chain
+        .blocks()
+        .last()
+        .ok_or_else(|| eyre!("missing chain tip"))?;
+    let tip_height = tip.height.value();
+    let node = node_answering_first_after(
+        &schedule,
+        zinder_core::BlockId::new(tip.height, tip.hash),
+        FIRST_ANSWER_DELAY,
+    )?;
+    let query = query_serving(&reader, &node)?;
+    let runtime = zinder_runtime::Readiness::default();
+    let readiness = crate::WalletServingReadiness::new(runtime.clone());
+    readiness
+        .canonical_admission()
+        .publish_admission(zinder_runtime::ReadinessState::ready(Some(tip_height)));
+    assert_eq!(
+        runtime.report().cause,
+        zinder_runtime::ReadinessCause::Starting,
+        "admitted traffic before the node probe observed the node"
+    );
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _stop_probe = cancel.clone().drop_guard();
+    let probe_started = tokio::time::Instant::now();
+    let _probe = query.clone().spawn_node_readiness_probe(
+        readiness,
+        Duration::from_secs(60),
+        cancel.clone(),
+    );
+    until_ready(&runtime, Duration::from_secs(10)).await?;
+    assert!(
+        probe_started.elapsed() >= FIRST_ANSWER_DELAY,
+        "admitted traffic after {:?}, before the node's first answer",
+        probe_started.elapsed()
+    );
+    assert!(
+        runtime
+            .report()
+            .degraded
+            .iter()
+            .all(|dependency| { dependency.input != zinder_runtime::ReadinessInput::NodeSource })
+    );
+
+    let discover_calls = node.requests_for("rpc.discover")?.len();
+    let requests_started = tokio::time::Instant::now();
+    let lookup_target = super::VerifiedNodeTarget::of(&reader)?;
+    query.schedule_verified_node(&lookup_target).await?;
+    let broadcast = query
+        .broadcast(zinder_core::RawTransactionBytes::new(vec![0; 16]))
+        .await?;
+    assert!(
+        matches!(
+            broadcast,
+            zinder_core::TransactionBroadcastOutcome::Accepted(_)
+        ),
+        "{broadcast:?}"
+    );
+    assert!(
+        requests_started.elapsed() < FIRST_ANSWER_DELAY,
+        "node-backed requests took {:?} after readiness",
+        requests_started.elapsed()
+    );
+    assert_eq!(
+        node.requests_for("rpc.discover")?.len(),
+        discover_calls,
+        "requests verified the node again instead of reusing the probe's check"
+    );
     Ok(())
 }

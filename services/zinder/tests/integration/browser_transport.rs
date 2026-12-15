@@ -18,12 +18,13 @@ use zinder_ingest::{
     CanonicalStoreDamageSignal, canonical_control_channel,
 };
 use zinder_proto::v1::{
+    chain::{
+        self, chain_index_client::ChainIndexClient, chain_index_server,
+        compact_blocks_in_range_chunk::Body,
+    },
     explorer::{self, explorer_query_client::ExplorerQueryClient, explorer_query_server},
     ingest::{CanonicalWriterStatusResponse, ingest_control_server::IngestControlServer},
-    wallet::{
-        self, compact_blocks_in_range_chunk::Body, wallet_query_client::WalletQueryClient,
-        wallet_query_server,
-    },
+    wallet::{self, wallet_index_server},
 };
 use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 use zinder_query::runtime::{QueryConfigError, QueryConfigOverrides, load_query_config_with_env};
@@ -127,13 +128,19 @@ async fn wait_for_materialized_views(readiness: &Readiness) -> Result<()> {
     Ok(())
 }
 
-async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Client) -> Result<()> {
+/// Checks the CORS preflight for `method` from the allowed and denied
+/// origins, and that a call from the denied origin is refused.
+async fn assert_preflight_and_denied_post(
+    listener: &NativeListener,
+    http: &Client,
+    method: &str,
+) -> Result<()> {
     for (origin, expected) in [
         (ALLOWED_ORIGIN, StatusCode::OK),
         (DENIED_ORIGIN, StatusCode::FORBIDDEN),
     ] {
         let preflight = http
-            .request(Method::OPTIONS, listener.url("ServerInfo"))
+            .request(Method::OPTIONS, listener.url(method))
             .header(header::ORIGIN, origin)
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
             .header(
@@ -160,12 +167,13 @@ async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Clie
             assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
         }
     }
+    // An empty request encodes the same for every method.
     let denied = listener
         .post(
             http,
             BINARY,
             DENIED_ORIGIN,
-            ("ServerInfo", wallet::ServerInfoRequest {}),
+            (method, chain::ServerInfoRequest {}),
         )
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -178,7 +186,7 @@ async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Clie
 }
 
 async fn assert_native_only(listener: &NativeListener, http: &Client) -> Result<()> {
-    let request = wallet::ServerInfoRequest {};
+    let request = chain::ServerInfoRequest {};
     let http1 = listener
         .post(http, BINARY, ALLOWED_ORIGIN, ("ServerInfo", request))
         .await;
@@ -295,7 +303,7 @@ async fn assert_wallet_browser_compression(
             &http,
             BINARY,
             ALLOWED_ORIGIN,
-            ("ServerInfo", wallet::ServerInfoRequest {}),
+            ("ServerInfo", chain::ServerInfoRequest {}),
         )
         .await?;
     assert!(
@@ -312,24 +320,24 @@ async fn assert_wallet_browser_compression(
             .transpose()?,
         expected_encoding
     );
-    let messages = read_web_messages::<wallet::ServerInfoResponse>(response, BINARY).await?;
+    let messages = read_web_messages::<chain::ServerInfoResponse>(response, BINARY).await?;
     assert_eq!(messages.len(), 1);
     assert!(messages[0].info.is_some());
     Ok(())
 }
 
 async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Result<()> {
-    assert_preflight_and_denied_post(listener, http).await?;
+    assert_preflight_and_denied_post(listener, http, "ServerInfo").await?;
     for encoding in [BINARY, TEXT] {
         let unary = listener
             .post(
                 http,
                 encoding,
                 ALLOWED_ORIGIN,
-                ("ServerInfo", wallet::ServerInfoRequest {}),
+                ("ServerInfo", chain::ServerInfoRequest {}),
             )
             .await?;
-        let messages = read_web_messages::<wallet::ServerInfoResponse>(unary, encoding).await?;
+        let messages = read_web_messages::<chain::ServerInfoResponse>(unary, encoding).await?;
         assert_eq!(messages.len(), 1);
         assert!(messages[0].info.is_some());
 
@@ -340,7 +348,7 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
                 ALLOWED_ORIGIN,
                 (
                     "CompactBlocksInRange",
-                    wallet::CompactBlocksInRangeRequest {
+                    chain::CompactBlocksInRangeRequest {
                         start_height: 1,
                         end_height: 2,
                         at_epoch_id: None,
@@ -351,7 +359,7 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
             )
             .await?;
         let chunks =
-            read_web_messages::<wallet::CompactBlocksInRangeChunk>(stream, encoding).await?;
+            read_web_messages::<chain::CompactBlocksInRangeChunk>(stream, encoding).await?;
         ensure!(
             chunks.len() == 3,
             "expected one epoch header and two blocks, received {chunks:?}"
@@ -365,7 +373,70 @@ async fn wallet_browser_calls(listener: &NativeListener, http: &Client) -> Resul
     Ok(())
 }
 
-async fn spawn_control(
+/// Calls `WalletIndex`, which shares the listener and its gRPC-Web allowlist
+/// with `ChainIndex`, from a browser.
+async fn wallet_index_browser_calls(chain_index: &NativeListener, http: &Client) -> Result<()> {
+    let listener = NativeListener {
+        addr: chain_index.addr,
+        service: wallet_index_server::SERVICE_NAME,
+        bearer_token: None,
+    };
+    assert_preflight_and_denied_post(&listener, http, "TransparentAddressBalances").await?;
+    let addresses = vec![wallet::AddressLookup {
+        selector: Some(wallet::address_lookup::Selector::LockHash(vec![0x11; 32])),
+    }];
+    for encoding in [BINARY, TEXT] {
+        let unary = listener
+            .post(
+                http,
+                encoding,
+                ALLOWED_ORIGIN,
+                (
+                    "TransparentAddressBalances",
+                    wallet::TransparentAddressBalancesRequest {
+                        addresses: addresses.clone(),
+                        ..wallet::TransparentAddressBalancesRequest::default()
+                    },
+                ),
+            )
+            .await?;
+        let balances =
+            read_web_messages::<wallet::TransparentAddressBalancesResponse>(unary, encoding)
+                .await?;
+        ensure!(
+            matches!(balances.as_slice(), [balance]
+                if balance.chain_view.is_some() && balance.address_count == 1),
+            "expected one balance for one address, received {balances:?}"
+        );
+
+        let stream = listener
+            .post(
+                http,
+                encoding,
+                ALLOWED_ORIGIN,
+                (
+                    "TransparentAddressesUnspentOutputs",
+                    wallet::TransparentAddressesUnspentOutputsRequest {
+                        addresses: addresses.clone(),
+                        ..wallet::TransparentAddressesUnspentOutputsRequest::default()
+                    },
+                ),
+            )
+            .await?;
+        let chunks =
+            read_web_messages::<wallet::TransparentUnspentOutputsChunk>(stream, encoding).await?;
+        ensure!(
+            matches!(
+                chunks.first().and_then(|chunk| chunk.body.as_ref()),
+                Some(wallet::transparent_unspent_outputs_chunk::Body::Header(_))
+            ),
+            "an unspent-output stream must open with its epoch header, received {chunks:?}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn spawn_control(
     primary: &RocksDbCanonicalStore,
     staging: &Path,
 ) -> Result<(SocketAddr, JoinHandle<Result<(), tonic::transport::Error>>)> {
@@ -394,7 +465,7 @@ async fn spawn_control(
         let requests = async {
             while let Some(command) = commands.recv().await {
                 if let CanonicalControlCommand::WriterStatus { reply } = command {
-                    let _ = reply.send(Ok(status.clone()));
+                    let _ = reply.seal().send(Ok(status.clone()));
                 }
             }
         };
@@ -424,14 +495,13 @@ async fn assert_settled_chain_event_headers(
             ALLOWED_ORIGIN,
             (
                 "ChainEvents",
-                wallet::ChainEventsRequest {
-                    start: Some(wallet::EventStreamStart {
-                        position: Some(wallet::event_stream_start::Position::LiveTail(
-                            wallet::LiveTail {},
+                chain::ChainEventsRequest {
+                    start: Some(chain::EventStreamStart {
+                        position: Some(chain::event_stream_start::Position::LiveTail(
+                            chain::LiveTail {},
                         )),
                     }),
-                    family: wallet::ChainEventStreamFamily::Settled.into(),
-                    address_filter: Vec::new(),
+                    family: chain::ChainEventStreamFamily::Settled.into(),
                 },
             ),
         )
@@ -514,7 +584,7 @@ impl WalletFixture {
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let listener = NativeListener {
             addr: incoming.local_addr()?,
-            service: wallet_query_server::SERVICE_NAME,
+            service: chain_index_server::SERVICE_NAME,
             bearer_token: None,
         };
         let config = load_query_config_with_env(
@@ -572,10 +642,11 @@ async fn wallet_query_serves_browser_unary_and_streaming_when_configured() -> Re
         let (listener, task) = wallet
             .start(browser_enabled, response_compression, &cancel)
             .await?;
-        let mut native = WalletQueryClient::connect(format!("http://{}", listener.addr)).await?;
-        native.server_info(wallet::ServerInfoRequest {}).await?;
+        let mut native = ChainIndexClient::connect(format!("http://{}", listener.addr)).await?;
+        native.server_info(chain::ServerInfoRequest {}).await?;
         if browser_enabled {
             wallet_browser_calls(&listener, &http).await?;
+            wallet_index_browser_calls(&listener, &http).await?;
             assert_wallet_browser_compression(&listener, expected_encoding).await?;
         } else {
             assert_native_only(&listener, &http).await?;
@@ -587,7 +658,7 @@ async fn wallet_query_serves_browser_unary_and_streaming_when_configured() -> Re
 }
 
 async fn explorer_browser_calls(listener: &NativeListener, http: &Client) -> Result<()> {
-    assert_preflight_and_denied_post(listener, http).await?;
+    assert_preflight_and_denied_post(listener, http, "ServerInfo").await?;
     let unauthenticated = NativeListener {
         bearer_token: None,
         ..*listener
@@ -667,7 +738,7 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
     std::fs::create_dir(&secondary_path)?;
     let wallet = WalletFixture::new(&build_fixture_chain()?).await?;
     let canonical_path = wallet.writer.canonical_primary_path();
-    let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
+    let (_tail_dir, _views) = prepare_materialized_views(&wallet.writer)?;
     let wallet_cancel = CancellationToken::new();
     let _cancel_wallet_on_drop = wallet_cancel.clone().drop_guard();
     let (wallet_listener, wallet_task) = wallet.start(false, None, &wallet_cancel).await?;
@@ -797,8 +868,8 @@ async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<
         let denied = endpoint.clone().tls_config(tls)?.connect().await;
         if let Ok(channel) = denied {
             assert!(
-                WalletQueryClient::new(channel)
-                    .server_info(wallet::ServerInfoRequest {})
+                ChainIndexClient::new(channel)
+                    .server_info(chain::ServerInfoRequest {})
                     .await
                     .is_err()
             );
@@ -808,8 +879,8 @@ async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<
         .tls_config(tls.identity(client_identity(&ca)?))?
         .connect()
         .await?;
-    WalletQueryClient::new(channel)
-        .server_info(wallet::ServerInfoRequest {})
+    ChainIndexClient::new(channel)
+        .server_info(chain::ServerInfoRequest {})
         .await?;
     cancel.cancel();
     tokio::time::timeout(WAIT, task).await???;
@@ -823,7 +894,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
     std::fs::create_dir(&secondary_path)?;
     let wallet = WalletFixture::new(&build_fixture_chain()?).await?;
     let canonical_path = wallet.writer.canonical_primary_path();
-    let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
+    let (_tail_dir, _views) = prepare_materialized_views(&wallet.writer)?;
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let listener = NativeListener {
@@ -872,11 +943,7 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
     let fixture = WalletFixture::new(&chain).await?;
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await?,
-        TcpListener::bind("127.0.0.1:0").await?,
-    ];
-    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let (reservations, [query_addr, compat_addr]) = reserve_loopback_ports()?;
     let first = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let renewed = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let cert_path = fixture.storage.path().join("compat.pem");
@@ -888,7 +955,8 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
     command
         .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
         .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
-    drop(listeners);
+    #[cfg(not(target_os = "linux"))]
+    drop(reservations);
     let child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
     let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
@@ -909,6 +977,8 @@ async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Resu
         Ok::<(), eyre::Report>(())
     })
     .await;
+    #[cfg(target_os = "linux")]
+    drop(reservations);
     let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
     let output = tokio::time::timeout(WAIT, child.wait_with_output()).await??;
     observed
@@ -932,13 +1002,10 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
     let fixture = WalletFixture::new(&chain).await?;
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await?,
-        TcpListener::bind("127.0.0.1:0").await?,
-    ];
-    let addresses = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let (reservations, addresses) = reserve_loopback_ports()?;
     let mut command = wallet_supervisor_command(&fixture, addresses)?;
-    drop(listeners);
+    #[cfg(not(target_os = "linux"))]
+    drop(reservations);
     let mut child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
     let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
@@ -971,6 +1038,8 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
         Ok::<(), eyre::Report>(())
     }
     .await;
+    #[cfg(target_os = "linux")]
+    drop(reservations);
 
     if observed.is_err() {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
@@ -978,6 +1047,29 @@ async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Resu
         return observed.wrap_err_with(|| String::from_utf8_lossy(&output.stderr).into_owned());
     }
     observed
+}
+
+/// Binds two loopback ports without listening on them, so ephemeral port
+/// selection cannot hand either port to another socket before the `zinder`
+/// subprocess binds it.
+///
+/// Linux lets the subprocess's `SO_REUSEADDR` listener share the port with a
+/// bound socket that is not listening. A socket that explicitly binds the same
+/// port with `SO_REUSEADDR` can still win, so this narrows the race to such
+/// callers; removing it needs `zinder serve` to bind port 0 and report the
+/// bound address. Other systems refuse the shared bind, so callers there
+/// release the reservations before spawning.
+#[cfg(unix)]
+fn reserve_loopback_ports() -> Result<([tokio::net::TcpSocket; 2], [SocketAddr; 2])> {
+    let reserve = || -> Result<tokio::net::TcpSocket> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        Ok(socket)
+    };
+    let sockets = [reserve()?, reserve()?];
+    let addresses = [sockets[0].local_addr()?, sockets[1].local_addr()?];
+    Ok((sockets, addresses))
 }
 
 #[cfg(unix)]
@@ -1044,8 +1136,8 @@ async fn wait_for_tls_channel(
 
 #[cfg(unix)]
 async fn wallet_server_info(endpoint: &Endpoint) -> Result<()> {
-    WalletQueryClient::new(wait_for_channel(endpoint).await)
-        .server_info(wallet::ServerInfoRequest {})
+    ChainIndexClient::new(wait_for_channel(endpoint).await)
+        .server_info(chain::ServerInfoRequest {})
         .await?;
     Ok(())
 }
@@ -1070,16 +1162,11 @@ async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
     let fixture = WalletFixture::new(&chain).await?;
-    let listeners = [
-        TcpListener::bind("127.0.0.1:0").await?,
-        TcpListener::bind("127.0.0.1:0").await?,
-    ];
-    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let (reservations, [query_addr, compat_addr]) = reserve_loopback_ports()?;
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
     command.envs(listener_identity_env("QUERY", &identity));
 
-    drop(listeners);
     let mut supervisor = command.spawn()?;
     let supervisor_pid = supervisor
         .id()
@@ -1111,6 +1198,7 @@ async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
         Ok::<(), eyre::Report>(())
     }
     .await;
+    drop(reservations);
 
     if observed.is_err() {
         let _ = supervisor.kill().await;

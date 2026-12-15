@@ -11,8 +11,9 @@ use zinder_core::{
 use super::{
     CanonicalStoreBuildPlan, CanonicalStoreError, CanonicalSubtreeRootLoadCoverage,
     rocksdb::{
-        BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CHAIN_EPOCH_COLUMN_FAMILY,
-        CHAIN_EVENT_COLUMN_FAMILY, DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
+        BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY,
+        BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+        CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY, DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
         LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
         MEMPOOL_EVENT_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
         SUBTREE_ROOT_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
@@ -21,7 +22,7 @@ use super::{
 };
 use crate::RawBlobRetention;
 
-pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 12] = [
+pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 14] = [
     BLOCK_HEADER_COLUMN_FAMILY,
     BLOCK_HASH_INDEX_COLUMN_FAMILY,
     TRANSACTION_LOCATION_COLUMN_FAMILY,
@@ -34,6 +35,8 @@ pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 12] = [
     CHAIN_EVENT_COLUMN_FAMILY,
     MEMPOOL_EVENT_COLUMN_FAMILY,
     DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
+    BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+    BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
 ];
 
 pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 7] = [
@@ -46,11 +49,13 @@ pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 7] = [
     TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
 ];
 
-pub(super) const CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES: [&str; 4] = [
+pub(super) const CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES: [&str; 6] = [
     CHAIN_EPOCH_COLUMN_FAMILY,
     CHAIN_EVENT_COLUMN_FAMILY,
     MEMPOOL_EVENT_COLUMN_FAMILY,
     DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
+    BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+    BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
 ];
 
 /// Canonical block data a reader can require at admission.
@@ -98,6 +103,26 @@ impl CanonicalStoreRequirements {
     pub const fn with_complete_subtree_root_prefix(mut self) -> Self {
         self.complete_subtree_root_prefix = true;
         self
+    }
+
+    /// Returns the height the admitted history must start at or before, when
+    /// one is required.
+    #[must_use]
+    pub const fn first_required_height(&self) -> Option<BlockHeight> {
+        self.first_required_height
+    }
+
+    /// Returns whether every completed subtree root from index zero is
+    /// required.
+    #[must_use]
+    pub const fn requires_complete_subtree_root_prefix(&self) -> bool {
+        self.complete_subtree_root_prefix
+    }
+
+    /// Returns whether `kind` is required.
+    #[must_use]
+    pub fn requires(&self, kind: CanonicalStoredData) -> bool {
+        kind == CanonicalStoredData::BlockHistory || self.additional_data.contains(&kind)
     }
 
     /// Requires canonical history and the specified raw-blob coverage.

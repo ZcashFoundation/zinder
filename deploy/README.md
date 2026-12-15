@@ -8,7 +8,7 @@ Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or se
 
 | Preset | Roles started | Ports |
 | --- | --- | --- |
-| `light-wallet` | `ingest`, `compat-lightwalletd` | `9067` (compat), `9105`/`9108` (ops) |
+| `light-wallet` | `ingest`, `compat-lightwalletd`, and `query` on PostgreSQL storage | `9067` (compat), `9102` (query, PostgreSQL), `9105`/`9108` (ops) |
 | `wallet` | `ingest`, `projector`, `query`, `compat-lightwalletd` | `9067` (compat), `9102` (query), `9105`/`9108` (ops) |
 | `explorer` | `wallet` roles + `materializer`, `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
@@ -55,6 +55,10 @@ Stop or restart the stack with the same `--env-file` and `-f` arguments. Check r
 ## Tor onion service
 
 The [Tor overlay](docker-compose.tor.yml) adds a Tor v3 sidecar on the shared Zinder loopback. Follow [Serve wallets over Tor](../docs/runbooks/tor-onion-service.md) to configure access and verify the wallet endpoints, including [wallet connection patterns over Tor](../docs/runbooks/tor-onion-service.md#wallet-connection-patterns-over-tor).
+
+## Private wallet queries
+
+The [Mainnet PIR replica](pir/README.md) serves private queries from published data in a separate Compose project. To use an existing service, [check its coverage against Zinder](../docs/runbooks/private-wallet-lookup.md).
 
 ## Oblivious HTTP gateway backend
 

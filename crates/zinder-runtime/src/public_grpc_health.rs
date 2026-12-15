@@ -43,21 +43,21 @@ static ACTIVE_HEALTH_WATCHES: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_ACTIVE_HEALTH_WATCHES)));
 
 /// Returns the `grpc.health.v1.Health` service for a public listener that
-/// serves the service named `served_service`.
+/// serves the services named in `served_services`.
 ///
-/// An empty service name asks about the whole listener, and
-/// `served_service` asks about that service; both report the listener's
+/// An empty service name asks about the whole listener, and each served
+/// service name asks about that service; all report the listener's
 /// status. Any other name is unknown. Open `Watch` streams end once `drain`
 /// is cancelled.
 pub(crate) fn public_grpc_health(
     readiness: &Readiness,
     drain: &CancellationToken,
-    served_service: &'static str,
+    served_services: &'static [&'static str],
 ) -> HealthServer<impl Health> {
     HealthServer::new(ReadinessHealth {
         readiness: readiness.clone(),
         drain: drain.clone(),
-        served_service,
+        served_services,
         watch_permits: Arc::clone(&ACTIVE_HEALTH_WATCHES),
     })
     .max_decoding_message_size(crate::MAX_DECODING_MESSAGE_BYTES)
@@ -67,7 +67,7 @@ pub(crate) fn public_grpc_health(
 struct ReadinessHealth {
     readiness: Readiness,
     drain: CancellationToken,
-    served_service: &'static str,
+    served_services: &'static [&'static str],
     watch_permits: Arc<Semaphore>,
 }
 
@@ -80,7 +80,7 @@ enum HealthSubject {
 
 impl ReadinessHealth {
     fn subject(&self, service: &str) -> HealthSubject {
-        if service.is_empty() || service == self.served_service {
+        if service.is_empty() || self.served_services.contains(&service) {
             HealthSubject::Listener
         } else {
             HealthSubject::Unknown
@@ -280,7 +280,7 @@ mod tests {
         ReadinessHealth {
             readiness: readiness.clone(),
             drain: CancellationToken::new(),
-            served_service: SERVED,
+            served_services: &[SERVED],
             watch_permits: Arc::new(Semaphore::new(watch_permits)),
         }
     }

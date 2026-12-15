@@ -3,7 +3,7 @@
 use zinder_materializer::ViewBackfillGate;
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
 
-pub(super) use crate::common::construction_fixture::{
+pub(super) use zinder_testkit::construction_fixture::{
     fixture_orchard_source_block, fixture_sapling_source_block, fixture_source_block,
 };
 

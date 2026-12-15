@@ -946,7 +946,7 @@ native_wallet_grpc() {
   local method="$2"
   grpcurl -plaintext \
     -import-path "${ROOT_DIR}/crates/zinder-proto/proto" \
-    -proto zinder/v1/wallet/wallet.proto \
+    -proto zinder/v1/chain/chain.proto \
     -d "$request_json" \
     "$QUERY_GRPC_ADDR" \
     "$method"
@@ -1130,7 +1130,7 @@ run_restart_certification() {
   for service in zinder-compat-lightwalletd zinder-query zinder-projector zinder-ingest; do
     restart_service "$service"
     canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-after-restart-${service}.json"
-    native_wallet_grpc '{}' zinder.v1.wallet.WalletQuery/ServerInfo \
+    native_wallet_grpc '{}' zinder.v1.chain.ChainIndex/ServerInfo \
       >"${EVIDENCE_DIR}/grpc/native-server-info-after-restart-${service}.json"
     lightwalletd_grpc '{}' cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \
       >"${EVIDENCE_DIR}/grpc/lightd-info-after-restart-${service}.json"
@@ -1268,7 +1268,7 @@ generate_traffic() {
   wait_compat_tip "$TARGET_TIP_HEIGHT" 90
 
   run_grpc_call native-server-info \
-    native_wallet_grpc '{}' zinder.v1.wallet.WalletQuery/ServerInfo
+    native_wallet_grpc '{}' zinder.v1.chain.ChainIndex/ServerInfo
   run_grpc_call compat-latest-block \
     lightwalletd_grpc '{}' cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
   run_grpc_call compat-block \
@@ -1424,7 +1424,7 @@ archive_runtime_evidence() {
     curl -fsS "$metrics_url" >"${EVIDENCE_DIR}/metrics/${service}.prom"
   done
   canonical_control_grpc >"${EVIDENCE_DIR}/grpc/writer-status-final.json"
-  native_wallet_grpc '{}' zinder.v1.wallet.WalletQuery/ServerInfo \
+  native_wallet_grpc '{}' zinder.v1.chain.ChainIndex/ServerInfo \
     >"${EVIDENCE_DIR}/grpc/native-server-info-final.json"
   lightwalletd_grpc '{}' cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo \
     >"${EVIDENCE_DIR}/grpc/lightd-info-final.json"

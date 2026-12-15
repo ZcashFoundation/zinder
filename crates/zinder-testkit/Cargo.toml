@@ -11,6 +11,12 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Block fixtures whose note commitments come from the ingest artifact builder.
+construction-fixture = ["dep:zinder-ingest"]
+# The NU8 Regtest canonical store and the bundled views replayed from it.
+nu8-serving-store = ["dep:zinder-ingest", "dep:zinder-materializer"]
+
 [dependencies]
 async-trait.workspace = true
 color-eyre.workspace = true
@@ -28,6 +34,7 @@ parking_lot.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 rand = "0.10.4"
+secrecy.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 secp256k1 = { workspace = true, default-features = false, features = ["alloc"] }
@@ -45,6 +52,7 @@ tower.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 zcash_address = { workspace = true, features = ["std"] }
 zcash_keys = { workspace = true, features = ["transparent-inputs", "std"] }
 zcash_primitives = { workspace = true, features = ["circuits", "transparent-inputs", "std", "test-dependencies"] }
@@ -52,7 +60,9 @@ zcash_protocol = { workspace = true, features = ["local-consensus", "std"] }
 zcash_transparent = { workspace = true, features = ["transparent-inputs", "std"] }
 zebra-chain.workspace = true
 zinder-core.workspace = true
+zinder-ingest = { workspace = true, optional = true }
 zinder-materialized-views.workspace = true
+zinder-materializer = { workspace = true, optional = true }
 zinder-proto.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true

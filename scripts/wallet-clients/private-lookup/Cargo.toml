@@ -1,0 +1,55 @@
+[package]
+name = "zinder-private-wallet-regtest"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+# Keep the test service and its native PIR dependencies out of Zinder releases.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+hex = "0.4"
+parking_lot = "0.12"
+prost = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-stream = "0.1"
+tonic = { version = "0.14", default-features = false, features = ["transport", "tls-aws-lc", "tls-native-roots"] }
+tower = { version = "0.5", features = ["util"] }
+# Both proof libraries share maybe-rayon. Zinder's decoder enables threads,
+# so the PIR client's verifier must use the parallel iterator traits, too.
+zakura-halo2-proofs = { version = "5.4", default-features = false, features = ["multicore"] }
+zakura-pir-client = { version = "=0.0.1-rc7", features = ["transparent-wallet", "testing"] }
+zakura-pir-publisher = { version = "=0.0.1-rc7", features = ["transparent"] }
+zinder-client = { path = "../../../crates/zinder-client" }
+zinder-core = { path = "../../../crates/zinder-core", default-features = false }
+zinder-proto = { path = "../../../crates/zinder-proto" }
+zinder-source = { path = "../../../crates/zinder-source" }
+
+[dev-dependencies]
+zinder-testkit = { path = "../../../crates/zinder-testkit" }
+
+# prepare.py stages the published client with a patched SQLite dependency.
+[patch.crates-io]
+zakura-pir-client = { path = "../../../.tmp/zakura-pir-client-0.0.1-rc7" }
+
+[package.metadata.cargo-machete]
+# Align maybe-rayon features across the two proof libraries above.
+ignored = ["zakura-halo2-proofs"]
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2

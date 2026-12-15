@@ -9,18 +9,19 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
     TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
-    ChainEventStreamFamily, ChainEventStreamResume, CompactBlockSpliceSelection,
-    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
-    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome,
+    ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
+    CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
+    DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
+    ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
 };
 
 use crate::{
@@ -229,8 +230,16 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, chain_epoch_at(epoch_id)).await
     }
 
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        delegate_served_reader!(self, validate_snapshot()).await
+    }
+
     fn raw_blob_retention(&self) -> RawBlobRetention {
         delegate_served_reader!(self, raw_blob_retention())
+    }
+
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        delegate_served_reader!(self, reorg_window_blocks())
     }
 
     fn event_fence(&self) -> CanonicalEventFence {
@@ -247,6 +256,18 @@ impl CanonicalReader for ServedCanonicalReader {
 
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         delegate_served_reader!(self, history_predecessor_digest())
+    }
+
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        delegate_served_reader!(self, sealed_tip_at_or_below(height))
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        delegate_served_reader!(self, oldest_retained_event_sequence())
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        delegate_served_reader!(self, stream_token_authenticator())
     }
 
     async fn block_header_at(
@@ -287,14 +308,14 @@ impl CanonicalReader for ServedCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         delegate_served_reader!(self, compact_block_by_hash(block_hash)).await
     }
 
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         delegate_served_reader!(self, compact_block_at(height)).await
     }
 
@@ -317,7 +338,7 @@ impl CanonicalReader for ServedCanonicalReader {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         delegate_served_reader!(self, compact_blocks_in_range(range)).await
     }
 
@@ -326,7 +347,7 @@ impl CanonicalReader for ServedCanonicalReader {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         delegate_served_reader!(self, compact_blocks_in_range_up_to(range, order, max_bytes)).await
     }
 
@@ -357,6 +378,13 @@ impl CanonicalReader for ServedCanonicalReader {
         transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError> {
         delegate_served_reader!(self, mined_transaction(transaction_id)).await
+    }
+
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        delegate_served_reader!(self, mined_transaction_without_body(transaction_id)).await
     }
 
     async fn mined_transactions(
@@ -422,6 +450,25 @@ impl CanonicalReader for ServedCanonicalReader {
         heights: Vec<BlockHeight>,
     ) -> CanonicalReplayFactsStream<'_> {
         delegate_served_reader!(self, stream_block_replay_facts_at_heights(heights))
+    }
+
+    async fn block_spent_outputs_within_budget(
+        &self,
+        height: BlockHeight,
+        max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        delegate_served_reader!(
+            self,
+            block_spent_outputs_within_budget(height, max_script_bytes)
+        )
+        .await
+    }
+
+    async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+        delegate_served_reader!(self, block_spent_output_values_at_heights(heights)).await
     }
 
     async fn stored_final_note_commitment_roots_in_range(
@@ -497,5 +544,12 @@ impl CanonicalReader for ServedCanonicalReader {
             resolve_wallet_chain_event_stream_start(start, requested_family)
         )
         .await
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError> {
+        delegate_served_reader!(self, wallet_chain_event_resume_point(family)).await
     }
 }

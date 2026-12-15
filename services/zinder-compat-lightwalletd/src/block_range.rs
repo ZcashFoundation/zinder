@@ -38,7 +38,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -46,11 +46,10 @@ use std::{
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::Stream;
-use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, CompactBlockArtifact,
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, CompactBlock,
 };
 use zinder_query::DEFAULT_MAX_COMPACT_BLOCK_RANGE;
 use zinder_runtime::RetryPushback;
@@ -727,11 +726,11 @@ impl BlockRangeStreamSlot {
         Reader: Future<Output = ()> + Send + 'static,
     {
         let (next_chunk, next_chunks) = mpsc::channel(1);
-        let cancel = CancellationToken::new();
+        let cancel = Arc::new(AtomicBool::new(false));
         tokio::spawn(
             reader(BlockRangeSink {
                 next_chunk,
-                cancel: cancel.clone(),
+                cancel: Arc::clone(&cancel),
                 _stream_slot: self.clone(),
             })
             .instrument(tracing::Span::current()),
@@ -763,15 +762,15 @@ impl BlockRangeStreamSlot {
 #[derive(Debug)]
 pub(crate) struct BlockRangeSink<Message> {
     next_chunk: mpsc::Sender<Vec<Message>>,
-    cancel: CancellationToken,
+    cancel: Arc<AtomicBool>,
     _stream_slot: BlockRangeStreamSlot,
 }
 
 impl<Message> BlockRangeSink<Message> {
-    /// Returns a cooperative cancellation token signaled when the client drops
+    /// Returns a cooperative cancellation flag set when the client drops
     /// the response stream.
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.cancel.clone()
+    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
     /// Waits until the response has room for one more chunk and returns
     /// that room.
@@ -870,13 +869,13 @@ struct ChunkedMessages<Message> {
     current: Option<ChunkIter<Message>>,
     /// The chunks the stream's reader hands on, at most one ahead.
     next_chunks: mpsc::Receiver<Vec<Message>>,
-    /// Cooperative cancellation token signaled when this stream drops.
-    cancel: CancellationToken,
+    /// Cooperative cancellation flag set when this stream drops.
+    cancel: Arc<AtomicBool>,
 }
 
 impl<Message> Drop for ChunkedMessages<Message> {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -1031,7 +1030,7 @@ pub(crate) trait RangeBlock {
     fn previous_block_hash(&self) -> BlockHash;
 }
 
-impl RangeBlock for CompactBlockArtifact {
+impl RangeBlock for CompactBlock {
     fn height(&self) -> BlockHeight {
         self.height()
     }
@@ -1239,7 +1238,7 @@ mod tests {
     use tonic::{Code, Status};
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
-        ChainEpochId, ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata, Network,
+        ChainEpochId, ChainTipMetadata, CompactBlock, CompactChainMetadata, Network,
         UnixTimestampMillis,
     };
 
@@ -1263,8 +1262,8 @@ mod tests {
         BlockHash::from_bytes(bytes)
     }
 
-    fn block_at(height: u32, hash: BlockHash, parent_hash: BlockHash) -> CompactBlockArtifact {
-        CompactBlockArtifact::empty(
+    fn block_at(height: u32, hash: BlockHash, parent_hash: BlockHash) -> CompactBlock {
+        CompactBlock::empty(
             BlockId::new(BlockHeight::new(height), hash),
             parent_hash,
             0,
@@ -1278,7 +1277,7 @@ mod tests {
 
     /// Blocks `start..=end` in ascending order of the chain that follows
     /// branch 0 below `fork_height` and `branch` from it.
-    fn chain(start: u32, end: u32, branch: u8, fork_height: u32) -> Vec<CompactBlockArtifact> {
+    fn chain(start: u32, end: u32, branch: u8, fork_height: u32) -> Vec<CompactBlock> {
         let branch_at = |height: u32| if height >= fork_height { branch } else { 0 };
         (start..=end)
             .map(|height| {
@@ -1330,7 +1329,7 @@ mod tests {
         continuity: &mut BlockRangeContinuity,
         next_chunk: BlockHeightRange,
         read_at: &ChainEpoch,
-        blocks: &[CompactBlockArtifact],
+        blocks: &[CompactBlock],
     ) -> Result<(), tonic::Status> {
         let link = continuity.link(next_chunk, read_at.id, blocks);
         continuity.accept(link)
@@ -1469,11 +1468,8 @@ mod tests {
 
     #[test]
     fn an_empty_first_chunk_is_unavailable() {
-        let outcome = BlockRangeContinuity::after_first_chunk(
-            &[] as &[CompactBlockArtifact],
-            SENT_EPOCH,
-            false,
-        );
+        let outcome =
+            BlockRangeContinuity::after_first_chunk(&[] as &[CompactBlock], SENT_EPOCH, false);
         assert_eq!(
             outcome.err().map(|status| status.code()),
             Some(Code::Unavailable)
@@ -2195,7 +2191,7 @@ mod tests {
         let mut chunked_messages = ChunkedMessages {
             current: Some(super::ChunkIter::new(first_messages.clone())),
             next_chunks,
-            cancel: super::CancellationToken::new(),
+            cancel: Arc::default(),
         };
 
         let mut sent = Vec::new();

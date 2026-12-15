@@ -681,9 +681,21 @@ impl BlockFixture {
         balances: HashMap<TransactionId, TransactionIntrinsicValueBalances>,
         spends: HashMap<TransparentOutPoint, TransparentSpendFact>,
     ) -> BlockCommitContext {
+        let activations = zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashRegtest,
+            vec![zinder_core::NetworkUpgradeActivation {
+                branch_id: zinder_core::ConsensusBranchId::new(0x42E1_3092),
+                activation_height: BlockHeight::new(5),
+                name: zinder_core::ZIP317_REVISION_3_UPGRADE_NAME.to_owned(),
+            }],
+        )
+        .unwrap_or_else(|_| {
+            zinder_core::NetworkUpgradeActivations::empty(zinder_core::Network::ZcashRegtest)
+        });
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(activations),
                 height: self.height,
                 block_hash: self.block_hash,
                 previous_block_hash: self.previous_block_hash,
@@ -762,6 +774,8 @@ impl BlockFixture {
                         transparent_input_count: 1,
                         transparent_output_count: 2,
                         sapling_output_count: 1,
+                        transparent_legacy_input_size_bytes: 160,
+                        transparent_output_size_bytes: 68,
                         ..TransactionComponentCounts::EMPTY
                     },
                 },

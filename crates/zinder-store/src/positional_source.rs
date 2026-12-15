@@ -187,6 +187,13 @@ pub trait PositionalByteSource: Send + Sync {
         self.read_exact_at(offset, &mut owned)?;
         Ok(owned)
     }
+
+    /// Hints that `range` will be read soon, so the source can start fetching
+    /// it while the caller waits on another read.
+    ///
+    /// The hint never fails and never changes what a later read returns.
+    /// Sources that cannot fetch ahead ignore it.
+    fn prefetch(&self, _range: ByteRange) {}
 }
 
 impl PositionalByteSource for File {
@@ -201,7 +208,26 @@ impl PositionalByteSource for File {
     fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         read_vec_file_at(self, offset, len)
     }
+
+    fn prefetch(&self, range: ByteRange) {
+        prefetch_file_range(self, range);
+    }
 }
+
+#[cfg(target_os = "linux")]
+fn prefetch_file_range(file: &File, range: ByteRange) {
+    let Some(len) = u64::try_from(range.len).ok().and_then(NonZeroU64::new) else {
+        return;
+    };
+    if let Err(error) =
+        rustix::fs::fadvise(file, range.offset, Some(len), rustix::fs::Advice::WillNeed)
+    {
+        tracing::debug!(target: "zinder::store", %error, "could not prefetch settled segment range");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn prefetch_file_range(_file: &File, _range: ByteRange) {}
 
 /// Binds read metric handles once for a settled segment file.
 pub(crate) struct SegmentSource<S> {
@@ -268,6 +294,10 @@ impl<S: PositionalByteSource> PositionalByteSource for SegmentSource<S> {
     fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         self.read(len, |source| source.read_vec_at(offset, len))
     }
+
+    fn prefetch(&self, range: ByteRange) {
+        self.source.prefetch(range);
+    }
 }
 
 impl PositionalByteSource for Bytes {
@@ -314,6 +344,10 @@ impl<S: PositionalByteSource + ?Sized> PositionalByteSource for Arc<S> {
 
     fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         (**self).read_vec_at(offset, len)
+    }
+
+    fn prefetch(&self, range: ByteRange) {
+        (**self).prefetch(range);
     }
 }
 
@@ -448,6 +482,7 @@ mod tests {
         ));
 
         let shared_source = Arc::new(bytes_source);
+        shared_source.prefetch(ByteRange::new(0, 6));
         let mut exact = [0_u8; 6];
         shared_source.read_exact_at(0, &mut exact)?;
         assert_eq!(&exact, b"zinder");
@@ -456,6 +491,13 @@ mod tests {
         let path = dir.path().join("sample.bin");
         fs::write(&path, payload)?;
         let file = fs::File::open(&path)?;
+        for hint in [
+            ByteRange::new(18, 6),
+            ByteRange::new(0, 0),
+            ByteRange::new(u64::MAX - 2, 10),
+        ] {
+            file.prefetch(hint);
+        }
         assert_eq!(file.total_len()?, u64::try_from(payload.len())?);
         assert_eq!(file.read_vec_at(18, 6)?, b"source");
         assert!(matches!(

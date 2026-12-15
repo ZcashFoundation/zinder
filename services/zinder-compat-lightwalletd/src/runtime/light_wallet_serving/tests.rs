@@ -35,8 +35,8 @@ use zinder_query::{CanonicalReader, RocksDbCanonicalReader};
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessState};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend, CanonicalReorgPolicy,
-    CanonicalStoreBuildPlan, CanonicalStoreRequirements, RawBlobRetention, ResourceGaugeThrottle,
-    RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
+    CanonicalStoreBuildPlan, CanonicalStoreError, CanonicalStoreRequirements, RawBlobRetention,
+    ResourceGaugeThrottle, RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 
 use crate::{
@@ -55,6 +55,28 @@ impl LightWalletPublisher {
     async fn refresh(&mut self) {
         self.refresh_once(&CancellationToken::new()).await;
     }
+
+    /// Bootstraps with a shutdown signal that never fires.
+    async fn bootstrap_without_shutdown(
+        config: LightWalletServingConfig,
+        readiness: LightWalletServingReadiness,
+        writer_status_endpoint: &str,
+        bearer_token: Option<&zinder_runtime::BearerToken>,
+    ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
+        Self::bootstrap(
+            config,
+            readiness,
+            zinder_runtime::CanonicalWriterStatusClient::connect(
+                writer_status_endpoint,
+                bearer_token,
+            )
+            .await
+            .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?,
+            &CancellationToken::new(),
+        )
+        .await?
+        .ok_or_else(|| LightWalletServingError::Runtime("bootstrap was cancelled".to_owned()))
+    }
 }
 
 fn transaction_requirements() -> CanonicalStoreRequirements {
@@ -67,10 +89,13 @@ struct MutableCanonicalControl {
     /// Answers served once each, in order, before `writer_status`; `None`
     /// answers with an outage.
     queued_statuses: Arc<Mutex<std::collections::VecDeque<Option<CanonicalWriterStatusResponse>>>>,
+    busy_reads: Arc<Mutex<usize>>,
     available: Arc<std::sync::atomic::AtomicBool>,
     /// Leaves writer-status calls pending once all queued answers have been served.
     stalled: Arc<std::sync::atomic::AtomicBool>,
     stalled_read: Arc<tokio::sync::Notify>,
+    /// Writer-status calls left pending so far.
+    stalled_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// How long each writer-status call waits before it answers.
     answer_delay: Arc<Mutex<Duration>>,
 }
@@ -80,9 +105,11 @@ impl MutableCanonicalControl {
         Self {
             writer_status: Arc::new(Mutex::new(writer_status)),
             queued_statuses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            busy_reads: Arc::default(),
             available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stalled_read: Arc::default(),
+            stalled_reads: Arc::default(),
             answer_delay: Arc::new(Mutex::new(Duration::ZERO)),
         }
     }
@@ -127,6 +154,14 @@ impl CanonicalControl for MutableCanonicalControl {
         if !self.available.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(tonic::Status::unavailable("fixture writer status outage"));
         }
+        {
+            let mut remaining = self.busy_reads.lock();
+            if *remaining > 0 {
+                *remaining -= 1;
+                drop(remaining);
+                return Err(tonic::Status::resource_exhausted("busy writer"));
+            }
+        }
         let queued = self.queued_statuses.lock().pop_front();
         match queued {
             Some(Some(writer_status)) => Ok(tonic::Response::new(writer_status)),
@@ -134,6 +169,8 @@ impl CanonicalControl for MutableCanonicalControl {
                 "fixture queued writer status outage",
             )),
             None if self.stalled.load(std::sync::atomic::Ordering::Relaxed) => {
+                self.stalled_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.stalled_read.notify_one();
                 std::future::pending().await
             }
@@ -347,7 +384,7 @@ fn lifecycle_store(
 #[test]
 fn readiness_follows_the_published_generation_and_shutdown_is_irreversible() {
     let runtime = Readiness::default();
-    let readiness = LightWalletServingReadiness::new(runtime.clone());
+    let readiness = LightWalletServingReadiness::with_node_observed(runtime.clone());
     assert!(!runtime.report().is_ready);
     readiness.publish_storage(ReadinessState::ready(Some(10)));
     let report = runtime.report();
@@ -358,7 +395,9 @@ fn readiness_follows_the_published_generation_and_shutdown_is_irreversible() {
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
 }
 
-#[tokio::test]
+/// Bootstrap publishes nothing until the writer attests the schedule the
+/// candidate reads, and publishes once it does.
+#[tokio::test(flavor = "multi_thread")]
 async fn light_wallet_bootstrap_requires_writer_schedule_attestation()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = tempfile::tempdir()?;
@@ -373,19 +412,469 @@ async fn light_wallet_bootstrap_requires_writer_schedule_attestation()
         .revision += 1;
     let control = MutableCanonicalControl::new(status);
     let (endpoint, shutdown, server) = serve_control(&control).await?;
-    let readiness = LightWalletServingReadiness::new(Readiness::default());
-    let first =
-        LightWalletPublisher::bootstrap(config.clone(), readiness.clone(), &endpoint, None).await;
-    assert!(first.is_err(), "an unattested schedule was published");
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+    let bootstrap = spawn_single_attempt_bootstrap(config, readiness.clone(), endpoint);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap ended before the writer attested the schedule"
+    );
     assert!(!readiness.runtime().report().is_ready);
+
     control.set_writer_status(lifecycle_writer_status(&primary));
-    let (_publisher, slot) =
-        LightWalletPublisher::bootstrap(config, readiness.clone(), &endpoint, None).await?;
+    let (_publisher, slot) = tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
     assert!(readiness.runtime().report().is_ready);
     assert_eq!(
         slot.capture().network_upgrade_schedule(),
         primary.network_upgrade_schedule()
     );
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Starts bootstrapping a publisher whose every convergence round gives up
+/// after one attempt, so a test can hold it past many rounds.
+fn spawn_single_attempt_bootstrap(
+    config: LightWalletServingConfig,
+    readiness: LightWalletServingReadiness,
+    endpoint: String,
+) -> tokio::task::JoinHandle<
+    Result<(LightWalletPublisher, CanonicalReaderSlot), LightWalletServingError>,
+> {
+    let config = LightWalletServingConfig {
+        catchup_interval: Duration::from_millis(10),
+        convergence_timeout: Duration::from_millis(100),
+        convergence_attempts: 1,
+        ..config
+    };
+    tokio::spawn(async move {
+        LightWalletPublisher::bootstrap_without_shutdown(config, readiness, &endpoint, None).await
+    })
+}
+
+/// The canonical writer answers writer status only once it has reopened its
+/// store, so a reader that starts during the reopen waits for the answer
+/// instead of exiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_waits_for_a_writer_that_is_still_reopening()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.set_available(false);
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+    let bootstrap = spawn_single_attempt_bootstrap(config, readiness.clone(), endpoint);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap ended before the writer answered"
+    );
+    let waiting = readiness.runtime().report();
+    assert!(!waiting.is_ready);
+    assert_eq!(waiting.cause.metric_label(), "writer_status_unavailable");
+
+    control.set_available(true);
+    let (_publisher, slot) = tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+    assert!(readiness.runtime().report().is_ready);
+    assert_eq!(
+        slot.capture().event_fence().visible_tip().height,
+        BlockHeight::new(1)
+    );
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// A writer-status read the convergence deadline interrupts is an outage, not
+/// lag.
+///
+/// The writer here never answers, and each convergence round ends long
+/// before the writer-status request times out, so bootstrap must report the
+/// writer as unavailable instead of claiming the secondary trails it.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_reports_a_writer_that_never_answers_as_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.stall();
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+    let bootstrap = spawn_single_attempt_bootstrap(config, readiness.clone(), endpoint);
+    let stalled_reads = || {
+        control
+            .stalled_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+
+    // Until the first round ends, bootstrap may still report `starting`.
+    let first_round = ["starting", "writer_status_unavailable"];
+    hold_bootstrap_on_stalled_writer(&bootstrap, &readiness, &first_round, |_| {
+        stalled_reads() > 0
+    })
+    .await?;
+    hold_bootstrap_on_stalled_writer(&bootstrap, &readiness, &first_round, |cause| {
+        cause == "writer_status_unavailable"
+    })
+    .await?;
+    // A read after the next round's read starts only once that whole round
+    // has failed and republished its cause.
+    let reported_at = stalled_reads();
+    hold_bootstrap_on_stalled_writer(
+        &bootstrap,
+        &readiness,
+        &["writer_status_unavailable"],
+        |_| stalled_reads() >= reported_at + 2,
+    )
+    .await?;
+
+    control
+        .stalled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+    assert!(readiness.runtime().report().is_ready);
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Polls a bootstrap the stalled writer holds until `reached` accepts its
+/// readiness cause.
+///
+/// Fails at once if bootstrap ends, turns ready, or reports a cause outside
+/// `allowed_causes`, and names the last cause if `reached` never holds.
+async fn hold_bootstrap_on_stalled_writer<T>(
+    bootstrap: &tokio::task::JoinHandle<T>,
+    readiness: &LightWalletServingReadiness,
+    allowed_causes: &[&str],
+    reached: impl Fn(&str) -> bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let report = readiness.runtime().report();
+        let cause = report.cause.metric_label();
+        if bootstrap.is_finished() {
+            return Err(
+                format!("bootstrap ended while the writer stalled, last cause {cause}").into(),
+            );
+        }
+        if report.is_ready {
+            return Err("bootstrap turned ready while the writer stalled".into());
+        }
+        if !allowed_causes.contains(&cause) {
+            return Err(format!("stalled writer reported as {cause}").into());
+        }
+        if reached(cause) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("stalled writer wait expired, last cause {cause}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Shutdown ends a bootstrap whose open candidate awaits writer status.
+///
+/// The writer never answers and the convergence deadline is far away, so
+/// only the shutdown signal can end the wait. Bootstrap must return without
+/// a publisher once it has closed the candidate, instead of leaving the
+/// caller to drop it mid-convergence.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ends_a_bootstrap_waiting_on_writer_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config = LightWalletServingConfig {
+        convergence_timeout: Duration::from_mins(1),
+        ..light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?
+    };
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.stall();
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+    let cancel = CancellationToken::new();
+    let client = zinder_runtime::CanonicalWriterStatusClient::connect(&endpoint, None).await?;
+    let bootstrap = tokio::spawn({
+        let readiness = readiness.clone();
+        let cancel = cancel.clone();
+        async move {
+            LightWalletPublisher::bootstrap(config, readiness, client, &cancel)
+                .await
+                .map(|bootstrapped| bootstrapped.is_some())
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), control.stalled_read.notified()).await?;
+    cancel.cancel();
+    let published = tokio::time::timeout(Duration::from_secs(2), bootstrap).await???;
+    assert!(!published, "bootstrap published after shutdown");
+    assert!(!readiness.runtime().report().is_ready);
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn busy_writer_retries_on_one_candidate() -> Result<(), Box<dyn std::error::Error>> {
+    check_busy_writer(1).await
+}
+
+#[tokio::test]
+async fn sustained_writer_contention_reports_unavailable_instead_of_lag()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_busy_writer(4).await
+}
+
+async fn check_busy_writer(busy_reads: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    *control.busy_reads.lock() = busy_reads;
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let mut client = zinder_runtime::CanonicalWriterStatusClient::connect(&endpoint, None).await?;
+    let mut attestation = super::WriterAttestation::new(config.network, config.staleness_ceiling);
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+    let resources = super::SharedSecondaryResources::new(config.resource_budget);
+    let outcome = super::converge_candidate(
+        &mut client,
+        &config,
+        super::CandidateGeneration {
+            resources: &resources,
+            generation: 0,
+            recycled: None,
+        },
+        super::ServedReader {
+            attestation: &mut attestation,
+            readiness: &readiness,
+            active: None,
+        },
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(*control.busy_reads.lock(), 0);
+    if busy_reads == 1 {
+        let (candidate, _) = outcome?.ok_or("cancelled convergence")?;
+        super::close_unpublished_generation(Some(candidate)).await;
+    } else {
+        let failure = outcome.err().ok_or("busy writer admitted the candidate")?;
+        assert_eq!(
+            failure.bootstrap_readiness(0).cause,
+            ReadinessCause::WriterStatusUnavailable
+        );
+    }
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Bootstrap waits for a secondary the writer is ahead of.
+///
+/// The writer here attests a fence its store does not show the reader yet.
+/// Bootstrap keeps converging past every bounded round, reports the lag,
+/// and publishes once the store reaches the attested fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_waits_for_a_secondary_behind_the_writer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let activations = lifecycle_activations();
+    let (primary, blocks) = lifecycle_store(&config.canonical_primary_path, &activations)?;
+    let mut ahead = lifecycle_writer_status(&primary);
+    let fence = ahead
+        .fence
+        .as_mut()
+        .ok_or("lifecycle writer status has no fence")?;
+    fence.chain_epoch_id += 1;
+    fence.event_sequence += 1;
+    let control = MutableCanonicalControl::new(ahead);
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+    let bootstrap = spawn_single_attempt_bootstrap(config, readiness.clone(), endpoint);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap ended while the secondary trailed the writer"
+    );
+    let waiting = readiness.runtime().report();
+    assert!(!waiting.is_ready);
+    assert_eq!(waiting.cause.metric_label(), "replica_lagging");
+
+    let second = blocks
+        .get(1)
+        .cloned()
+        .ok_or("lifecycle fixture has no append block")?;
+    // Until the writer status names the appended fence, the store and the
+    // writer disagree on what the next sequence holds, so the writer is
+    // unreachable across the append instead.
+    control.set_available(false);
+    let expected_fence = primary.event_fence();
+    let (primary, _) = primary.commit_live_append(
+        CanonicalLiveAppend::new(
+            expected_fence,
+            lifecycle_build_block(&second, &activations)?,
+            Vec::new(),
+            expected_fence.visible_tip(),
+            UnixTimestampMillis::new(2_000),
+        ),
+        &activations,
+    )?;
+    control.set_writer_status(lifecycle_writer_status(&primary));
+    control.set_available(true);
+    let (_publisher, slot) = tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+    assert!(readiness.runtime().report().is_ready);
+    assert_eq!(
+        slot.capture().event_fence().visible_tip().height,
+        BlockHeight::new(2)
+    );
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Bootstrap waits for the writer to raise its reorg window.
+///
+/// A writer restarted with a larger reorg window raises it at the end of its
+/// reopen, after a reader may already have opened the store. The reader's
+/// admission refusal waits for the writer's first answer, and the reader
+/// then admits the raised store.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_waits_for_the_writer_to_raise_the_reorg_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let raised = CanonicalReorgPolicy::new(200)?;
+    let config = LightWalletServingConfig {
+        reorg_policy: raised,
+        ..light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?
+    };
+    let activations = lifecycle_activations();
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.set_available(false);
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let canonical_primary_path = config.canonical_primary_path.clone();
+    let bootstrap = spawn_single_attempt_bootstrap(
+        config,
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
+        endpoint,
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !bootstrap.is_finished(),
+        "bootstrap ended before the writer raised its reorg window"
+    );
+
+    drop(primary);
+    let primary = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+        canonical_primary_path,
+        &activations,
+        RawBlobRetention::None,
+        raised,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    control.set_writer_status(lifecycle_writer_status(&primary));
+    control.set_available(true);
+    tokio::time::timeout(Duration::from_secs(10), bootstrap).await???;
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Once the writer has answered, it has finished revising store control, so
+/// a reorg window it never raised refuses the reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_refuses_a_reorg_window_the_answering_writer_never_raised()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let config = LightWalletServingConfig {
+        reorg_policy: CanonicalReorgPolicy::new(200)?,
+        ..light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?
+    };
+    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let bootstrap = spawn_single_attempt_bootstrap(
+        config,
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
+        endpoint,
+    );
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), bootstrap).await??;
+    assert!(
+        matches!(
+            outcome,
+            Err(LightWalletServingError::Storage(
+                CanonicalStoreError::ReorgWindowMismatch {
+                    persisted_window_blocks: 100,
+                    requested_window_blocks: 200,
+                    ..
+                }
+            ))
+        ),
+        "unexpected bootstrap outcome: {:?}",
+        outcome.map(drop)
+    );
+    let _ = shutdown.send(());
+    server.await??;
+    Ok(())
+}
+
+/// A refusal the writer cannot resolve ends bootstrap at once.
+///
+/// Only a reorg window the writer has yet to raise waits for its first
+/// answer. A network the store was never built for, or a window smaller than
+/// the store records, refuses the reader even while writer status is still
+/// unavailable.
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_refuses_what_the_writer_cannot_resolve_without_waiting_for_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let base =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (primary, _) = lifecycle_store(&base.canonical_primary_path, &lifecycle_activations())?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    control.set_available(false);
+    let (endpoint, shutdown, server) = serve_control(&control).await?;
+    let configs = [
+        LightWalletServingConfig {
+            network: Network::ZcashTestnet,
+            ..base.clone()
+        },
+        LightWalletServingConfig {
+            reorg_policy: CanonicalReorgPolicy::new(50)?,
+            ..base
+        },
+    ];
+    for config in configs {
+        let bootstrap = spawn_single_attempt_bootstrap(
+            config,
+            LightWalletServingReadiness::with_node_observed(Readiness::default()),
+            endpoint.clone(),
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), bootstrap).await??;
+        assert!(
+            matches!(
+                &outcome,
+                Err(LightWalletServingError::Storage(source))
+                    if !source.awaits_reorg_window_raise()
+            ),
+            "unexpected bootstrap outcome: {:?}",
+            outcome.map(drop)
+        );
+    }
     let _ = shutdown.send(());
     server.await??;
     Ok(())
@@ -429,9 +918,9 @@ async fn bootstrap_rejects_a_writer_fence_with_a_different_visible_block_count()
         lag_threshold: 0,
     };
 
-    let outcome = LightWalletPublisher::bootstrap(
+    let outcome = LightWalletPublisher::bootstrap_without_shutdown(
         config,
-        LightWalletServingReadiness::new(Readiness::default()),
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
         &endpoint,
         None,
     )
@@ -486,9 +975,9 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
         lag_threshold: 0,
     };
     let bootstrap = tokio::spawn(async move {
-        LightWalletPublisher::bootstrap(
+        LightWalletPublisher::bootstrap_without_shutdown(
             config,
-            LightWalletServingReadiness::new(Readiness::default()),
+            LightWalletServingReadiness::with_node_observed(Readiness::default()),
             &endpoint,
             None,
         )
@@ -557,9 +1046,9 @@ async fn a_writer_that_never_answers_its_status_reaches_the_staleness_ceiling()
         staleness_ceiling: Duration::from_millis(50),
         lag_threshold: 0,
     };
-    let (mut publisher, _slot) = LightWalletPublisher::bootstrap(
+    let (mut publisher, _slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -625,7 +1114,7 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
                 .await
         }
     });
-    let serving_readiness = LightWalletServingReadiness::new(Readiness::default());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
     let budget = RocksDbResourceBudget::for_local_tests();
     let config = LightWalletServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
@@ -640,8 +1129,13 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let block_cache = publisher.resources.block_cache().clone();
     let initial = slot.capture();
     let first_block = initial.compact_block_at(BlockHeight::new(1)).await?;
@@ -699,14 +1193,14 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
             && line.contains("ticker=\"rocksdb.bytes.read\"")
     }));
     let generation_memtable_budget = u32::try_from(budget.memtable_budget_bytes)?;
-    publisher.record_resource_gauges().await;
+    publisher.maintain_readers().await;
     assert_eq!(
         gauge("zinder_store_memtable_budget_bytes"),
         Some(f64::from(generation_memtable_budget)),
         "the memory sample waits for its throttle interval after bootstrap"
     );
     publisher.instance_memory_throttle = ResourceGaugeThrottle::new(Duration::ZERO);
-    publisher.record_resource_gauges().await;
+    publisher.maintain_readers().await;
     assert_eq!(
         gauge("zinder_store_block_cache_capacity_bytes"),
         Some(f64::from(u32::try_from(budget.block_cache_bytes)?))
@@ -731,6 +1225,96 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
     assert_eq!(block_cache.pinned_usage_bytes(), 0);
     let _ = shutdown_sender.send(());
     server.await??;
+    Ok(())
+}
+
+/// After the first replacement, each commit catches the retired generation's
+/// open secondary up in place instead of opening a new one.
+#[tokio::test]
+async fn a_drained_generation_is_caught_up_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let rendered_metrics = recorder.handle();
+    let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+    let temporary = tempfile::tempdir()?;
+    let activations = lifecycle_activations();
+    let (mut primary, blocks) =
+        lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let server = tokio::spawn({
+        let control = control.clone();
+        async move {
+            Server::builder()
+                .add_service(CanonicalControlServer::new(control))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = shutdown_receiver.await;
+                })
+                .await
+        }
+    });
+    let config =
+        light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
+        &endpoint,
+        None,
+    )
+    .await?;
+
+    for (position, block) in blocks.iter().enumerate().skip(1) {
+        let expected_fence = primary.event_fence();
+        let (next_primary, _) = primary.commit_live_append(
+            CanonicalLiveAppend::new(
+                expected_fence,
+                lifecycle_build_block(block, &activations)?,
+                Vec::new(),
+                expected_fence.visible_tip(),
+                UnixTimestampMillis::new(2_000 + u64::try_from(position)?),
+            ),
+            &activations,
+        )?;
+        primary = next_primary;
+        control.set_writer_status(lifecycle_writer_status(&primary));
+        publisher.refresh().await;
+        publisher.maintain_readers().await;
+        assert_eq!(
+            slot.peek_visible_tip_height(),
+            block.height,
+            "each commit is published"
+        );
+    }
+    let rendered = rendered_metrics.render();
+
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let publisher_handle = publisher.spawn(cancel.clone(), drained.clone());
+    cancel.cancel();
+    drained.cancel();
+    publisher_handle.await??;
+    drop(slot);
+    let _ = shutdown_sender.send(());
+    server.await??;
+
+    let prepared = |kind: &str| {
+        rendered.lines().find_map(|line| {
+            line.strip_prefix("zinder_compat_light_wallet_candidate_prepared_total{kind=\"")?
+                .strip_prefix(kind)?
+                .strip_prefix("\"} ")?
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    // Bootstrap and the first replacement open a slot each; the second
+    // replacement reuses the slot the first one retired.
+    assert_eq!(prepared("cold"), Some(2));
+    assert_eq!(prepared("recycled"), Some(1));
+    assert!(rendered.lines().any(|line| {
+        line.starts_with("zinder_store_block_cache_capacity_bytes{")
+            && line.contains("store_role=\"canonical_secondary\"")
+    }));
     Ok(())
 }
 
@@ -771,7 +1355,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
                 .await
         }
     });
-    let serving_readiness = LightWalletServingReadiness::new(Readiness::default());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
     let budget = RocksDbResourceBudget::for_local_tests();
     let config = LightWalletServingConfig {
         canonical_primary_path: primary_path.clone(),
@@ -786,8 +1370,13 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     publisher.metrics_recorder = Some(Arc::clone(&recorder));
     let initial = slot.capture();
     let retained_live_tail_sst_bytes = initial
@@ -851,7 +1440,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
     );
 
     publisher.instance_memory_throttle = ResourceGaugeThrottle::new(Duration::ZERO);
-    publisher.record_resource_gauges().await;
+    publisher.maintain_readers().await;
     let exposition = rendered_metrics.render();
     let live_tail_sst_gauge = exposition.lines().find_map(|line| {
         (line.starts_with("zinder_store_rocksdb_property{")
@@ -927,7 +1516,7 @@ async fn publisher_lifecycle_replaces_and_preserves_readiness_while_leased()
 
     let staleness_ceiling = Duration::from_mins(1);
     let readiness = Readiness::default();
-    let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(readiness.clone());
     let config = LightWalletServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -941,8 +1530,13 @@ async fn publisher_lifecycle_replaces_and_preserves_readiness_while_leased()
         staleness_ceiling,
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let initial = slot.capture();
     assert_eq!(
         initial.event_fence().visible_tip().height,
@@ -1098,9 +1692,9 @@ async fn publisher_refuses_at_once_while_the_writer_reports_store_damage()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (mut publisher, slot) = LightWalletPublisher::bootstrap(
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1154,9 +1748,9 @@ async fn damage_reported_while_a_candidate_trails_survives_a_later_outage()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (mut publisher, slot) = LightWalletPublisher::bootstrap(
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1215,9 +1809,9 @@ async fn the_staleness_ceiling_holds_with_a_longer_catch_up_interval()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1244,6 +1838,143 @@ async fn the_staleness_ceiling_holds_with_a_longer_catch_up_interval()
     let _ = shutdown_sender.send(());
     server.await??;
     Ok(())
+}
+
+/// The feed receives the commit after bootstrap but before the publisher starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_received_before_publisher_start_triggers_catch_up()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let activations = lifecycle_activations();
+    let (primary, blocks) =
+        lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        light_wallet_serving_config(&temporary, Duration::from_hours(1), Duration::from_mins(5))?,
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
+        &endpoint,
+        None,
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let second = blocks
+        .get(1)
+        .cloned()
+        .ok_or("lifecycle fixture has no append block")?;
+    let expected_fence = primary.event_fence();
+    let (primary, fence) = primary.commit_live_append(
+        CanonicalLiveAppend::new(
+            expected_fence,
+            lifecycle_build_block(&second, &activations)?,
+            Vec::new(),
+            expected_fence.visible_tip(),
+            UnixTimestampMillis::new(2_000),
+        ),
+        &activations,
+    )?;
+    control.set_writer_status(lifecycle_writer_status(&primary));
+    let wake = crate::mempool::announced_chain_event_wake().await?;
+    let publisher_task = publisher
+        .with_chain_event_wake(wake)
+        .spawn(cancel.clone(), drained.clone());
+    let published_after_event = served_within(&slot, fence, Duration::from_secs(10)).await;
+    cancel.cancel();
+    drained.cancel();
+    publisher_task.await??;
+
+    assert!(
+        published_after_event,
+        "the announced commit must be published"
+    );
+    drop(slot);
+    drop(primary);
+    let _ = shutdown_sender.send(());
+    server.await??;
+    Ok(())
+}
+
+/// A commit the writer announces is published at once, instead of on the
+/// next catch-up interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announced_commit_is_published_before_the_next_catch_up_interval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempfile::tempdir()?;
+    let activations = lifecycle_activations();
+    let (primary, blocks) =
+        lifecycle_store(&temporary.path().join("canonical-primary"), &activations)?;
+    let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+    let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        light_wallet_serving_config(&temporary, Duration::from_hours(1), Duration::from_mins(5))?,
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
+        &endpoint,
+        None,
+    )
+    .await?;
+    let (event_sequences, received) = tokio::sync::watch::channel(0_u64);
+    let cancel = CancellationToken::new();
+    let drained = CancellationToken::new();
+    let publisher_task = publisher
+        .with_chain_event_wake(zinder_runtime::ChainEventWake::from_event_sequences(
+            received,
+        ))
+        .spawn(cancel.clone(), drained.clone());
+
+    let second = blocks
+        .get(1)
+        .cloned()
+        .ok_or("lifecycle fixture has no append block")?;
+    let expected_fence = primary.event_fence();
+    let (primary, fence) = primary.commit_live_append(
+        CanonicalLiveAppend::new(
+            expected_fence,
+            lifecycle_build_block(&second, &activations)?,
+            Vec::new(),
+            expected_fence.visible_tip(),
+            UnixTimestampMillis::new(2_000),
+        ),
+        &activations,
+    )?;
+    control.set_writer_status(lifecycle_writer_status(&primary));
+    let published_without_event = served_within(&slot, fence, Duration::from_millis(300)).await;
+    event_sequences.send_replace(fence.chain_event_sequence());
+    let published_after_event = served_within(&slot, fence, Duration::from_secs(10)).await;
+    cancel.cancel();
+    drained.cancel();
+    publisher_task.await??;
+
+    assert!(
+        !published_without_event,
+        "without an event the commit waits for the catch-up interval"
+    );
+    assert!(
+        published_after_event,
+        "the announced commit must be published"
+    );
+    drop(slot);
+    drop(primary);
+    let _ = shutdown_sender.send(());
+    server.await??;
+    Ok(())
+}
+
+/// Polls `slot` until it serves `fence`, for at most `limit`, and returns
+/// whether it did.
+async fn served_within(
+    slot: &CanonicalReaderSlot,
+    fence: zinder_store::CanonicalEventFence,
+    limit: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
+        if slot.capture().event_fence() == fence {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 #[tokio::test]
@@ -1274,6 +2005,69 @@ fn cancelled_convergence_waits_for_the_blocking_pool_to_close_its_candidate()
             refresh.await;
         }
         harness.stop().await
+    })
+}
+
+/// A convergence cancelled before it starts closes the recycled secondary it
+/// was handed on the blocking pool, never on the async worker.
+#[test]
+fn cancelled_convergence_closes_a_recycled_secondary_on_the_blocking_pool()
+-> Result<(), Box<dyn std::error::Error>> {
+    one_blocking_thread_runtime()?.block_on(async {
+        let temporary = tempfile::tempdir()?;
+        let config = light_wallet_serving_config(
+            &temporary,
+            Duration::from_millis(1),
+            Duration::from_mins(1),
+        )?;
+        let (primary, _) =
+            lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
+        let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
+        let (endpoint, server_shutdown, server) = serve_control(&control).await?;
+        let mut client =
+            zinder_runtime::CanonicalWriterStatusClient::connect(&endpoint, None).await?;
+        let mut attestation =
+            super::WriterAttestation::new(config.network, config.staleness_ceiling);
+        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let resources = super::SharedSecondaryResources::new(config.resource_budget);
+        let recycled = super::open_generation(
+            &config,
+            super::CandidateGeneration {
+                resources: &resources,
+                generation: 1,
+                recycled: None,
+            },
+        )
+        .await?;
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        {
+            let mut convergence = std::pin::pin!(super::converge_candidate(
+                &mut client,
+                &config,
+                super::CandidateGeneration {
+                    resources: &resources,
+                    generation: 1,
+                    recycled: Some(Box::new(recycled)),
+                },
+                super::ServedReader {
+                    attestation: &mut attestation,
+                    readiness: &readiness,
+                    active: None,
+                },
+                &shutdown,
+            ));
+            let held = BlockingGate::hold().await?;
+            assert!(
+                poll_once(&mut convergence).is_pending(),
+                "the recycled secondary must close on the held blocking thread"
+            );
+            held.release().await?;
+            assert!(convergence.await?.is_none());
+        }
+        let _ = server_shutdown.send(());
+        server.await??;
+        Ok(())
     })
 }
 
@@ -1364,9 +2158,9 @@ async fn assert_stalled_read_expires_at(
     let readiness = Readiness::default();
     let config =
         light_wallet_serving_config(&temporary, Duration::from_secs(1), staleness_ceiling)?;
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         config,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1414,9 +2208,9 @@ async fn a_publisher_that_starts_after_the_staleness_ceiling_ends_admission_at_o
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1467,9 +2261,9 @@ async fn an_answering_writer_keeps_admission_past_the_staleness_ceiling()
     let control = MutableCanonicalControl::new(lifecycle_writer_status(&primary));
     let (endpoint, shutdown_sender, server) = serve_control(&control).await?;
     let readiness = Readiness::default();
-    let (publisher, slot) = LightWalletPublisher::bootstrap(
+    let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
         light_wallet_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
-        LightWalletServingReadiness::new(readiness.clone()),
+        LightWalletServingReadiness::with_node_observed(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1590,7 +2384,7 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
         }
     });
     let readiness = Readiness::default();
-    let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(readiness.clone());
     let config = LightWalletServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1604,8 +2398,13 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     assert_eq!(
         readiness.report().cause,
         ReadinessCause::CanonicalTipUnconfirmed
@@ -1696,7 +2495,7 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
     });
 
     let readiness = Readiness::default();
-    let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(readiness.clone());
     let config = LightWalletServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1710,8 +2509,13 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let expected_halt = ReadinessCause::ReorgWindowExceeded {
         depth: 1_001,
         configured: 1_000,
@@ -1776,7 +2580,7 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
         }
     });
     let readiness = Readiness::default();
-    let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(readiness.clone());
     let config = LightWalletServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1790,8 +2594,13 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 0,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     assert!(readiness.report().is_ready);
 
     let second = blocks
@@ -1909,7 +2718,7 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
                 .await
         }
     });
-    let serving_readiness = LightWalletServingReadiness::new(Readiness::default());
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
     let config = LightWalletServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1923,8 +2732,13 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
         staleness_ceiling: Duration::from_mins(1),
         lag_threshold: 4,
     };
-    let (mut publisher, slot) =
-        LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+    let (mut publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+        config,
+        serving_readiness,
+        &endpoint,
+        None,
+    )
+    .await?;
     let adapter = light_wallet_adapter_for_test(slot.clone())?;
     let startup = adapter
         .get_lightd_info(Request::new(lightwalletd::Empty::default()))
@@ -2034,7 +2848,7 @@ impl LongRangeHarness {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::start_with_readiness(
             baseline,
-            LightWalletServingReadiness::new(Readiness::default()),
+            LightWalletServingReadiness::with_node_observed(Readiness::default()),
         )
         .await
     }
@@ -2076,8 +2890,13 @@ impl LongRangeHarness {
             staleness_ceiling: Duration::from_mins(1),
             lag_threshold: 0,
         };
-        let (publisher, slot) =
-            LightWalletPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
+        let (publisher, slot) = LightWalletPublisher::bootstrap_without_shutdown(
+            config,
+            serving_readiness,
+            &endpoint,
+            None,
+        )
+        .await?;
         let adapter = light_wallet_adapter_for_test(slot.clone())?;
         Ok(Self {
             writer,
@@ -2188,7 +3007,7 @@ async fn light_wallet_probe_halt_requires_a_confirmed_writer_at_the_served_fence
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
         .extend_blocks(2);
-    let readiness = LightWalletServingReadiness::new(Readiness::default());
+    let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
     let mut harness = LongRangeHarness::start_with_readiness(
         &zinder_testkit::CanonicalBaseline::new(&chain),
         readiness.clone(),
@@ -2337,7 +3156,7 @@ async fn light_wallet_replaces_the_reader_after_a_fixed_fence_schedule_change()
         .extend_blocks(3);
     let mut harness = LongRangeHarness::start_with_readiness(
         &zinder_testkit::CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
-        LightWalletServingReadiness::new(Readiness::default()),
+        LightWalletServingReadiness::with_node_observed(Readiness::default()),
     )
     .await?;
     let leased = harness.slot.capture();
@@ -3088,7 +3907,7 @@ fn range_parity_adapter() -> Result<TestLightWalletAdapter, Box<dyn std::error::
             };
             chain = chain.with_transaction_rows(rows);
         }
-        chain = chain.with_compact_block_artifact(zinder_core::CompactBlockArtifact::new(
+        chain = chain.with_compact_block_artifact(zinder_core::CompactBlock::new(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,
@@ -3223,7 +4042,7 @@ fn with_one_transaction_at(
     };
     Ok(chain
         .with_transaction_rows(rows)
-        .with_compact_block_artifact(zinder_core::CompactBlockArtifact::new(
+        .with_compact_block_artifact(zinder_core::CompactBlock::new(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,
@@ -4147,6 +4966,7 @@ async fn identity_responses_follow_the_documented_contract()
         lightwallet_protocol_version:
             zinder_proto::compat::lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
         pq_transparent_support: false,
+        pq_compact_support: false,
     };
     assert_eq!(info, expected);
     // The fixture tip is old, so the network estimate runs ahead of it,
@@ -4345,9 +5165,8 @@ async fn compact_blocks_listener_health_follows_readyz_through_readiness_and_shu
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
     let readiness = Readiness::default();
-    let serving_readiness = LightWalletServingReadiness::new(readiness.clone());
-    let runtime =
-        zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::CompatLightwalletd);
+    let serving_readiness = LightWalletServingReadiness::with_node_observed(readiness.clone());
+    let runtime = zinder_runtime::SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let router = runtime.public_grpc_router(
         light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
             RocksDbCanonicalReader::new(canonical)?,
@@ -4414,11 +5233,8 @@ async fn compact_blocks_listener_health_follows_readyz_through_readiness_and_shu
 async fn spawn_readyz(
     readiness: &Readiness,
 ) -> eyre::Result<(std::net::SocketAddr, zinder_runtime::OpsEndpointHandle)> {
-    let ops_reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let ops_address = ops_reservation.local_addr()?;
-    drop(ops_reservation);
     let handle = zinder_runtime::spawn_ops_endpoint(
-        ops_address,
+        "127.0.0.1:0".parse()?,
         zinder_runtime::OpsServer {
             service_name: "zinder-compat-lightwalletd",
             service_version: "0.0.0",
@@ -4428,14 +5244,14 @@ async fn spawn_readyz(
         readiness.clone(),
     )
     .await?;
-    Ok((ops_address, handle))
+    Ok((handle.local_addr()?, handle))
 }
 
 #[tokio::test]
 async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre::Result<()> {
     use zinder_runtime::{
         ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection,
-        RangeAdmissionPolicy, RuntimeService, SecretInput, SupervisedRuntime,
+        RangeAdmissionPolicy, SecretInput, SupervisedRuntime,
     };
 
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
@@ -4462,7 +5278,7 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
         },
         client_address,
     )?;
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let addr = incoming.local_addr()?;
     let readiness = Readiness::default();

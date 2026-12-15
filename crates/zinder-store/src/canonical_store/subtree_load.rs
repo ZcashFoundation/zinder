@@ -262,8 +262,8 @@ pub(super) fn validate_persisted_subtree_root_family(
             {
                 return Err(CanonicalStoreError::SubtreeRootReadbackMismatch);
             }
-            digest.update(key.as_ref());
-            digest.update(encoded_root.as_ref());
+            digest.update(key);
+            digest.update(encoded_root);
             family_evidence.observe(key, encoded_root)?;
             subtree_root_count = subtree_root_count.checked_add(1).ok_or_else(|| {
                 CanonicalStoreError::subtree_root_sequence("subtree-root count exceeds u64::MAX")
@@ -744,11 +744,10 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainTipMetadata,
-        CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers,
-        CompactBlockArtifact, CompactChainMetadata, FinalNoteCommitmentRoot, Network,
-        SUBTREE_LEAF_COUNT, SerializedBytesDigest, ShieldedProtocol, SubtreeRootArtifact,
-        SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, UnixTimestampMillis,
-        encode_canonical_block_replay,
+        CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlock,
+        CompactChainMetadata, FinalNoteCommitmentRoot, Network, SUBTREE_LEAF_COUNT,
+        SerializedBytesDigest, ShieldedProtocol, SubtreeRootArtifact, SubtreeRootHash,
+        SubtreeRootIndex, SubtreeRootRange, UnixTimestampMillis, encode_canonical_block_replay,
     };
 
     use super::{
@@ -1470,7 +1469,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 block_id,
                 parent_hash,
                 block_id.height.value(),

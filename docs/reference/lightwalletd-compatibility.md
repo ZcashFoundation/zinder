@@ -71,7 +71,7 @@ Both `wallet` and `light-wallet` serving support every method in the table below
 | `GetStandardFee` | Served when a configured node implements `getstandardfee` | See [`GetStandardFee`](#getstandardfee) |
 | `Ping` | Refused unless enabled | See above |
 
-Local wallet reads that span several lookups use the chain epoch captured by the handler. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
+Local wallet reads that span several lookups use the chain epoch captured by the handler. In wallet serving, the handler holds that epoch only while it needs it. Concurrent long-running requests can still occupy every serving generation and delay publication of a new tip. [Wallet data plane](../architecture/wallet-data-plane.md#how-long-an-epoch-stays-readable) gives the retention. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
 
 ## Node-forwarded reads
 
@@ -105,7 +105,7 @@ Twelve slots are shared at the default. Other budgets scale the same proportions
 
 The second layer bounds what a forwarded response holds while the client reads it. A request takes its response slot before any node-call slot and keeps it until its last row is sent. See [Response pools](#response-pools).
 
-A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (8,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`. Whether a wallet retries it depends on the wallet. [Stale tip](#stale-tip) lists each named wallet's handling of tip-call failures, and the block-range notes below list its retry paths. No named wallet's handling of a forwarded-read `UNAVAILABLE` has been verified. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. The [unary response budget](#rpc-wait-budgets) can end a unary wait sooner. A request whose client leaves gives up its place at once. Native `WalletQuery` refuses the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
+A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (8,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`. Whether a wallet retries it depends on the wallet. [Stale tip](#stale-tip) lists each named wallet's handling of tip-call failures, and the block-range notes below list its retry paths. No named wallet's handling of a forwarded-read `UNAVAILABLE` has been verified. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. The [unary response budget](#rpc-wait-budgets) can end a unary wait sooner. A request whose client leaves gives up its place at once. Native `ChainIndex` and `WalletIndex` refuse the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
 
 The admission metrics are listed in [Metrics](metrics.md#forwarded-reads).
 
@@ -168,7 +168,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `GetLightdInfo` fields | Rule |
 | --- | --- |
 | `chainName`, `saplingActivationHeight`, `consensusBranchId`, `upgradeName`, `upgradeHeight` | Comparable with lightwalletd at the same `blockHeight`. `chainName` is `main` or `test`; Regtest reports `test`. `consensusBranchId` is the lowercase hex branch active at the tip. `upgradeName` and `upgradeHeight` name the next pending upgrade and are empty and 0 when none is pending. See the [wallet handshake gate at NU7](../runbooks/testing.md#wallet-handshake-gate-at-nu7). |
-| `lightwalletProtocolVersion` | The vendored `lightwallet-protocol` release tag, `v0.6.0`. Wallets parse it as a version; zingolib (`846ae80`) refuses to sync below 0.5.0. |
+| `lightwalletProtocolVersion` | The vendored `lightwallet-protocol` release tag, `v0.7.0`. Wallets parse it as a version; zingolib (`846ae80`) refuses to sync below 0.5.0. Because no Go `lightwalletd` release image serves `v0.7.0` yet, parity checks assert Zinder's exact `v0.7.0` tag against the pinned `v0.6.3` (`v0.6.x`) reference server until upstream ships a `v0.7.0` image. |
 | `blockHeight` | The served visible tip. Compare with a tolerance of one block. |
 | `vendor`, `version`, `gitCommit` | `Zinder`, the crate version, and the build commit. Never compare. |
 | `zcashdBuild`, `zcashdSubversion` | The build and user agent from the selected node's latest background `getinfo` read. A missing field or one over 256 bytes is empty. Both are empty when there is no verified node or its metadata is unavailable. |
@@ -205,7 +205,13 @@ While the writer's node is reachable, reports itself in sync, and has no block a
 
 A node counts as behind the network when Zebra's `/ready` reports `syncing`, `insufficient peers`, or `no tip`, which come from its peers and its syncer. Zebra's other not-ready reports, `tip_age=…` and `lag=…`, and both reports of the JSON-RPC health fallback are computed from how old the node's tip is. A quiet chain raises them too, so they do not stop the node vouching, and a node that has stalled but keeps one peer, which reports only `tip_age=…`, looks the same as a quiet chain. On Testnet and Regtest, Zebra's `/ready` reports ready unless `enforce_on_test_networks` is set. Without a node health probe, only the node's reachability and its tip count.
 
-The process reads the writer's status from ingest control every `storage.secondary_catchup_interval_ms`, 1 second by default. A writer that reaches its node reports the node's committed tip there and reports none while the node is unreachable. A reading vouches for 30 seconds or three reading intervals, whichever is longer, so a stopped ingest control stops vouching within that time. Readings that fail or report no node tip stop the vouching once they have lasted 5 seconds or two reading intervals, whichever is longer, and never more than a minute, so one failed reading does not refuse a quiet chain's tip unless readings are a minute or more apart. Once the node reports a block above a tip, that tip keeps vouching for 10 seconds or three reading intervals, whichever is longer, while the reader catches up, and further blocks in that time do not shorten it. The tip calls answer again as soon as the node reports the served tip or a newer tip is served. A stale-tip refusal can occur while `/readyz` returns 200. `zinder_compat_stale_tip_refusals_total{method}` counts the refusals.
+With RocksDB, the process reads the writer's status from ingest control every `storage.secondary_catchup_interval_ms`, 1 second by default. A writer that reaches its node reports the node's committed tip there and reports none while the node is unreachable.
+
+With PostgreSQL, the light-wallet reader probes its own node every `node.health.poll_interval_ms`. The same probe reads the node's committed tip and checks its health through `/ready` or the JSON-RPC fallback. A tip RPC alone cannot renew the reading while the node reports that it is behind its peers.
+
+A reading vouches for 30 seconds or three reading intervals, whichever is longer. If readings fail, report no tip, or show the node behind its peers, the previous reading stops vouching after 5 seconds or two reading intervals, whichever is longer, up to one minute. A node that has never supplied an eligible reading cannot vouch during this delay.
+
+Once the node reports a block above a tip, that tip keeps vouching for 10 seconds or three reading intervals, whichever is longer, while the reader catches up, and further blocks in that time do not shorten it. The tip calls answer again as soon as the node reports the served tip or a newer tip is served. A stale-tip refusal can occur while `/readyz` returns 200. `zinder_compat_stale_tip_refusals_total{method}` counts the refusals.
 
 - The limit defaults to 25 minutes on every network. On a quiet Regtest chain, which mines on demand, the reachable node vouches for the tip.
 - 0 turns the limit off, for a private deployment that wants its wallets to keep syncing through a long outage. Its wallets then build transactions that expire on arrival once the tip is about 50 minutes old. Any other value must be at least 5 minutes.
@@ -234,7 +240,7 @@ These methods wait when they select a height:
 
 In light-wallet serving, forwarded `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, and `GetTaddressBalanceStream` calls also wait when the node answers at a tip height above the served tip. A waiting call drops any held forwarded-read permits first, waits up to the shorter of `compat.tip_wait_ms` and the request's remaining forwarded-read wait budget, then recaptures the served view and retries the node lookup at most once. Multi-page UTXO disagreement at the same tip and non-advancing forks fail at once without waiting.
 
-A hash-only selector never waits and keeps its immediate `NOT_FOUND`. `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState`, `SendTransaction`, the mempool methods, `GetTaddressTxids`, `GetTaddressTransactions`, wallet-serving transparent-address reads, `GetSubtreeRoots`, and native `WalletQuery` never wait.
+A hash-only selector never waits and keeps its immediate `NOT_FOUND`. `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState`, `SendTransaction`, the mempool methods, `GetTaddressTxids`, `GetTaddressTransactions`, wallet-serving transparent-address reads, `GetSubtreeRoots`, and native `ChainIndex` and `WalletIndex` reads never wait.
 
 A request waits only when its height is above the visible tip by at most `compat.tip_wait_max_blocks` blocks (default 2). It waits up to `compat.tip_wait_ms` milliseconds (default 3000, and 0 turns the wait off). At most `compat.tip_wait_max_waiters` requests (default 256) wait at once, and a request that finds them all taken immediately returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). [Configuration](configuration.md) lists the settings and their limits. Operators can raise the wait.
 
@@ -272,26 +278,21 @@ stated value.
 
 Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A client that reads the field from it always sees zero, so a nonzero fee from Zinder is extra information, not a conflict.
 
-`CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. [Post-quantum addresses](#post-quantum-addresses) explains why post-quantum coins are absent.
+`CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. When `LightdInfo.pqCompactSupport` is true, version 7 post-quantum inputs and outputs appear in `CompactTx.pqVin` and `CompactTx.pqVout`, with `CompactPqTxOut.index` continuing at `n + j` after the transaction's `n` script outputs even when `vout` is filtered out.
 
 ### `CompactTx` field 10
 
-Zinder reserves `CompactTx` field 10 for compatibility and never emits it.
-The upstream schema at `v0.6.0` leaves the number unused. Deployed ZSA clients
-already interpret it as [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48).
-On every network, Zkool's ZSA build [appends issuance note commitments](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L467-L481)
-to the Orchard tree after each transaction's actions. Reusing the field could
-shift the positions of later notes.
+`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48), and it [appends issuance note commitments](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L467-L481) to the Orchard tree after each transaction's actions. That build can read post-quantum inputs as issuances, which would shift the positions of later notes. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises only on networks where NU8 is active.
 
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
-`GetBlockRange` applies the requested `poolTypes` to every transaction and omits any transaction left with no spends, outputs, actions, or transparent inputs and outputs, as lightwalletd does. With no `poolTypes`, it returns the shielded pools, so a transparent-only coinbase is absent unless the request names the transparent pool. Each remaining transaction keeps its block position in `CompactTx.index`, so a gap marks an omitted transaction. A range with start above end is sent in descending order.
+`GetBlockRange` applies the requested `poolTypes` to every transaction and omits any transaction left with no spends, outputs, actions, script inputs/outputs, or post-quantum inputs/outputs, as `lightwallet-protocol` v0.7.0 specifies. With no `poolTypes`, it returns the shielded pools, so a transparent-only or post-quantum-only transaction is absent unless the request names the matching transparent pool. Each remaining transaction keeps its block position in `CompactTx.index`, so a gap marks an omitted transaction. A range with start above end is sent in descending order.
 
-`GetBlockRangeNullifiers` returns nullifiers for the shielded pools listed in `poolTypes`. It removes `TRANSPARENT` first. If the list is then empty, it selects all shielded pools.
+`GetBlockRangeNullifiers` returns nullifiers for the shielded pools listed in `poolTypes`. It removes `TRANSPARENT` and `PQ_TRANSPARENT` first (even when `pqCompactSupport` is false). If the list is then empty, it selects all shielded pools.
 
-Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. Only `GetBlockRange` requests that include `TRANSPARENT` fall back to reconstructing canonical `CompactBlockArtifact` rows under the normal chunk budget.
+Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. `GetBlockRange` requests that include `TRANSPARENT` or `PQ_TRANSPARENT` splice Tag-1 supplements from `ZSTSUP01` or `ZSLVTL01` onto the shielded wire frames under the same chunk budget, emitting only the selected transparent fields (omitting script bytes when only `PQ_TRANSPARENT` is requested) while preserving shared `n + j` outpoint indices.
 
-For both range methods, repeated pool values select a pool once, and unrecognized numeric values select no transactions. A list containing only unrecognized values still returns every requested block with an empty `vtx`. A mixed list selects the recognized pools.
+For both range methods, repeated pool values select a pool once. Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, every entry in `poolTypes` is validated first and any value outside `{1, 2, 3, 4, 5}` (including `POOL_TYPE_INVALID` (0) and unrecognized numeric values) fails with `INVALID_ARGUMENT` before checking support. When `LightdInfo.pqCompactSupport` is false, `GetBlockRange` rejects `PoolType::PQ_TRANSPARENT` (5) with `UNIMPLEMENTED` while `GetBlockRangeNullifiers` still ignores it; when `pqCompactSupport` is true, `GetBlockRange` serves `pqVin`, `pqVout`, and post-quantum-only transactions. `GetBlock` omits `pqVin` and `pqVout` when `pqCompactSupport` is false and populates them when true.
 
 A Sapling-only request includes transactions with Sapling outputs even when they have no Sapling spends. For those transactions, the response contains only the transaction’s position in the block, its ID, and its fee.
 
@@ -303,11 +304,11 @@ These outcomes fail the call before any block is sent:
 | --- | --- |
 | Missing bound or height above `uint32` | `INVALID_ARGUMENT` |
 | No block-range stream slot returned within 10 seconds, or the queue for one is full | `UNAVAILABLE` |
-| An admitted request includes `POOL_TYPE_INVALID` (0) | `UNKNOWN` |
+| An admitted request includes `POOL_TYPE_INVALID` (0) or an unrecognized numeric value outside `{1, 2, 3, 4, 5}` | `INVALID_ARGUMENT` |
 | Higher bound above the visible tip, once the [tip wait](#waiting-for-a-height-just-past-the-tip) ends | `OUT_OF_RANGE` |
 | One of the first 1,000 heights the stream would send is outside retained history, including height 0 | `NOT_FOUND` |
 | A block missing inside retained history, where the read of the first chunk reaches it | `UNAVAILABLE` |
-| A stored block of the first chunk that a lightwalletd message cannot carry, such as a transaction fee above `uint32` | `DATA_LOSS` |
+| A stored block of the first chunk that is corrupt or fails wire integrity checks | `DATA_LOSS` |
 
 The tip wait happens before the first header is sent and before the request takes a stream slot, so a stream never sends a prefix and then waits. The longest delay before a range response's headers is the tip wait plus the 10-second slot wait below.
 
@@ -359,7 +360,9 @@ A stalled stream keeps its range-stream slot until the server ends it at the sen
 
 Both serving modes answer every non-transparent `GetBlockRange` pool selection and every `GetBlockRangeNullifiers` pool selection directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`.
 
-Canonical `ZSHRNG02` settled segments store immutable pre-encoded `DEFAULT_RANGE` lightwalletd `CompactBlock` frames in a single payload section (`Slab 0`), alongside an 80-byte per-block row index recording `PoolPresenceMask` (distinguishing Sapling spends from Sapling outputs) and explicit artifact schema versioning so pre-v7 (52-byte ciphertext prefix) and future ZIP-231 full-ciphertext formats coexist without rewriting settled history. `live_tail_block` (`ZSLVTL01`) likewise stores each unsettled block's pre-encoded `DEFAULT_RANGE` shielded `CompactBlock` wire frame, `PoolPresenceMask`, and optional supplement/facts sections. Uncompressed `DEFAULT_RANGE` requests, and `SAPLING`-plus-`ORCHARD` selections whose highest requested height sits below Ironwood activation, stream the stored wire frames directly without protobuf decoding; `GetBlockRangeNullifiers` skips `Slab 0` completely on unmatched/empty blocks using `PoolPresenceMask` (synthesizing empty nullifier frames) and projects nullifiers on the fly for active blocks, while narrowed non-transparent pool subsets project protobuf wire fields over the authenticated slab or live-tail frame. `GetBlockRange` requests that include `TRANSPARENT` bypass direct encoded wire streaming and reconstruct canonical `CompactBlockArtifact` rows (splicing `ZSTSUP01` supplements or reading `ZSLVTL01` live-tail supplements) under the normal chunk byte budget.
+`CompactTxStreamer` returns exactly the first 52 bytes of each compact Sapling, Orchard, and Ironwood `ciphertext`. Each `nf`, `cmu`, `nullifier`, `cmx`, and `ephemeralKey` is exactly 32 bytes when present. These widths apply across NU6.3 and NU7 and are independent of the stored artifact schema ([ADR-0014, decision 8](../adrs/0014-consumer-neutral-wallet-data-plane.md#decision)). Nullifier-only requests omit ciphertexts, commitments, and ephemeral keys.
+
+Canonical `ZSHRNG02` settled segments store immutable pre-encoded `DEFAULT_RANGE` lightwalletd `CompactBlock` frames in a single payload section (`Slab 0`). Each segment records its artifact schema version and an 80-byte per-block row index with a `PoolPresenceMask` that distinguishes Sapling spends from Sapling outputs. `live_tail_block` (`ZSLVTL01`) likewise stores each unsettled block's pre-encoded `DEFAULT_RANGE` shielded `CompactBlock` wire frame, `PoolPresenceMask`, and optional supplement/facts sections. Uncompressed `DEFAULT_RANGE` requests, and `SAPLING`-plus-`ORCHARD` selections whose highest requested height sits below Ironwood activation, stream the stored wire frames directly without protobuf decoding; `GetBlockRangeNullifiers` skips `Slab 0` completely on unmatched/empty blocks using `PoolPresenceMask` (synthesizing empty nullifier frames) and projects nullifiers on the fly for active blocks, while narrowed non-transparent pool subsets project protobuf wire fields over the authenticated slab or live-tail frame. `GetBlockRange` requests that include `TRANSPARENT` or `PQ_TRANSPARENT` splice `ZSTSUP01` supplements or `ZSLVTL01` live-tail supplements onto projected wire frames under the normal chunk byte budget.
 
 Each chunk is read at the current canonical view and joins contiguous chunks by `(height, block_hash, previous_block_hash)` linkage (`ABORTED` on reorg discontinuity, `OUT_OF_RANGE` if the tip falls below remaining heights). Up to 16 direct encoded-range chunk reads can run at once in each compatibility process; the `reader_wait` stage of [`zinder_compat_block_range_stage_duration_seconds`](metrics.md#zinder-compat-lightwalletd) shows how long chunks queue for one of them. As active streams increase, the per-chunk native-byte target falls from 2 MiB toward 512 KiB, using `(16 * 2 MiB) / active streams` between those limits. The caller's offered budget can be smaller. The 512 KiB floor exceeds the 32 MiB scaling target above 64 active streams. At 100 active streams the new chunks target 50 MiB in total, and at 200 they target 100 MiB.
 
@@ -396,13 +399,15 @@ frames are under 256 bytes.
 | 0.4.15, 0.4.16, 0.4.18, and 0.4.20 | Completes | Completes | Not tested | Historical certification across earlier `h2` small-frame-guard releases |
 | 0.4.21, with the default budget and a 25,600-byte budget | Completes | Completes | Completes | Continuous workspace regression (`sparse_range_completes_for_slow_h2_clients`) |
 
-`PublicGrpcServer` sizes each stream's HTTP/2 send buffer to `1 MiB` and feeds response chunks in pieces of at most `64 KiB` bounded by the send-stall deadline and cooperative cancellation (`CancelBridge`). A disconnect propagates `AtomicBool` cancellation into blocking `zinder-store` segment and live-tail reads, halting queued work immediately. Every `ZSHRNG02` segment read validates frame lengths and payload SHA-256 digests (and kernel `fs-verity` measurements when enabled); a corrupt frame or digest mismatch terminates the affected stream with `DATA_LOSS`.
+`PublicGrpcServer` sets a `1 MiB` HTTP/2 send buffer per stream and sends pieces of at most `64 KiB` under the send-stall deadline. Dropping the call or response stream sets the cancellation flag shared with the active encoded read. Blocking segment and live-tail reads check that flag at cooperative cancellation points. The reader permit stays occupied until the read finishes.
+
+Every `ZSHRNG02` segment read validates frame lengths and authenticates each payload. It checks the payload's SHA-256 digest, or, when kernel `fs-verity` protects a file whose payloads an admission already checked, relies on the kernel's verification of every page it reads. [Storage backend](../architecture/storage-backend.md#external-settled-segments-and-cache) lists the checks for each case. A corrupt frame, a digest mismatch, or a page the kernel refuses ends the affected stream with `DATA_LOSS`.
 
 ### `GetTreeState` and `GetLatestTreeState`
 
 `GetTreeState` answers retained heights at or after Sapling activation from Zinder's store. For a retained block before activation, it returns `INVALID_ARGUMENT` with `GetTreeState: z_gettreestate did not return treestate` for either selector. The parity suite compares Zinder with Go lightwalletd v0.6.3 for both selectors at Sapling activation minus one on the same Zebra Regtest chain. [Reference handler](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L486-L489)
 
-Native WalletQuery tree-state reads return pre-activation states with inactive pools absent.
+Native `ChainIndex` tree-state reads return pre-activation states with inactive pools absent.
 
 A positive `height` takes precedence and ignores `hash`, as in Go lightwalletd. A request with both fields therefore returns the tree state at that height on the current chain, even when `hash` names a block that a reorg displaced. An empty hash at height zero is an unspecified selector and returns `INVALID_ARGUMENT`. The genesis hash returns the pre-Sapling error even when retained history starts at a later checkpoint. With `height = 0`, send the 32 bytes obtained by hex-decoding `TreeState.hash` in RPC byte order. A wallet starting from `CompactBlock.prevHash` reverses those bytes once to request the predecessor’s tree state. A hash outside the best chain and a height above the visible tip, once the [tip wait](#waiting-for-a-height-just-past-the-tip) ends, both return `INVALID_ARGUMENT`, matching lightwalletd's status for a failed `z_gettreestate` lookup. A refused rebuild returns `UNAVAILABLE`. Other height lookup statuses follow [Wallet data plane](../architecture/wallet-data-plane.md#tree-states-and-subtree-roots).
 
@@ -509,13 +514,13 @@ Both methods resolve `range` the way lightwalletd does on Zebra:
 
 lightwalletd rejects a span wider than 10,000,000 blocks. Zinder clamps the end to the tip and serves it, so a request with `end = u64::MAX` succeeds.
 
-Wallet serving uses the local lock-hash index for script and [post-quantum](#post-quantum-addresses) addresses. It includes funding and spending transactions even when the spend has no output to that address. Both methods return full mined transaction bytes and heights. Wallet serving pins the history to one epoch. It reads 1,000 entries at a time and streams transactions in canonical order, overlapping up to 8 transaction reads ahead of the client (capped at the `history` forwarded-read allowance when bodies are fetched from the node). A stream still reading one minute after a new block replaces its epoch ends with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
+Wallet serving uses the local lock-hash index for script and [post-quantum](#post-quantum-addresses) addresses. It includes funding and spending transactions even when the spend has no output to that address. Both methods return full mined transaction bytes and heights. Wallet serving pins the history to one epoch. It reads 1,000 entries at a time and streams transactions in canonical order, overlapping up to 8 transaction reads ahead of the client (capped at the `history` forwarded-read allowance when bodies are fetched from the node). A stream still reading one minute after a new block replaces its epoch ends with `CHAIN_EPOCH_PIN_UNAVAILABLE`. On a checkpointed store whose history starts above genesis, a range whose start precedes the first retained height fails before streaming with `FAILED_PRECONDITION` and `CANONICAL_HISTORY_UNAVAILABLE`.
 
 Light-wallet serving bounds forwarded history to the captured tip and releases the reader before the node calls. It checks the node's hash at that tip's height before and after each ID lookup. For each returned transaction, it reads the indexed `transaction_location` record first. The location must fall inside the page's height range and follow the previous row in canonical order. The body then comes from the verified cache or the node, checked against the record's block and digest. Rows need no tip check of their own, because each one is bound to the served view through its local record. The stream checks the tip once more before it ends. These checks validate returned rows. Completeness still depends on the node's address index, and a fork the node leaves and returns to between the two hash checks can go undetected. The stream is best-effort.
 
 Forwarded history waits for a stream slot and then for node-call slots as [Admission](#admission) describes. Each admitted request has 60 seconds from its arrival, including time spent waiting for a slot or for the client to read. At that deadline the stream ends with `DEADLINE_EXCEEDED` after any rows it has already sent. Treat those rows as an incomplete result and request the range again. When a stream is dropped while it prepares a row, the stream slot stays taken until that row's work ends. A stream dropped while it waits for the client frees its slot at once.
 
-`GetTaddressTxids` and `GetTaddressTransactions` do not return mempool transactions. A caller that needs pending transactions, or a status filter that includes them, reads them from the mempool methods instead. `GetMempoolTx` discovers pending transactions by their shielded and transparent outputs. Zinder leaves transparent inputs out of its compact mempool entries, as Go lightwalletd v0.6.3 does: it [builds each mempool entry at index 0](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L1004), which [carries no inputs](https://github.com/zcash/lightwalletd/blob/v0.6.3/parser/transaction.go#L410-L415). `GetMempoolTx` therefore cannot show a pending spend from a transparent address, and it leaves out a pending transaction whose only requested parts are transparent inputs, such as a version 7 transfer from transparent inputs into post-quantum outputs. `GetMempoolStream` returns the full `RawTransaction` bytes that the history methods return, and a caller can also fetch the full transaction by ID after discovery. The protocol states the exclusion for `GetTaddressTransactions`. librustzcash (`84ce70bd`, `zcash_client_backend/src/data_api.rs:1375-1394`) names `GetTaddressTxids` as a way to answer its address-transaction requests, so a caller that does so discovers mined transactions only.
+`GetTaddressTxids` and `GetTaddressTransactions` do not return mempool transactions. A caller that needs pending transactions, or a status filter that includes them, reads them from the mempool methods instead. `GetMempoolTx` discovers pending transactions by their shielded outputs/spends, script inputs (`vin`) and outputs (`vout`, aligned with [lightwalletd#646](https://github.com/zcash/lightwalletd/pull/646) so transparent-input-only transactions are retained when `TRANSPARENT` is requested), and (when `LightdInfo.pqCompactSupport` is true and `PQ_TRANSPARENT` is requested) post-quantum inputs (`pqVin`) and outputs (`pqVout`, including post-quantum-input-only transactions). `GetMempoolStream` returns the full `RawTransaction` bytes that the history methods return, and a caller can also fetch the full transaction by ID after discovery. The protocol states the exclusion for `GetTaddressTransactions`. librustzcash (`84ce70bd`, `zcash_client_backend/src/data_api.rs:1375-1394`) names `GetTaddressTxids` as a way to answer its address-transaction requests, so a caller that does so discovers mined transactions only.
 
 A failure can end either kind of stream after it has delivered rows. For forwarded history, a lost tip or unreachable node can return `UNAVAILABLE`, and a digest mismatch returns `DATA_LOSS`. Treat any stream that ends with an error as incomplete and request the range again.
 
@@ -536,6 +541,9 @@ The indexed methods look up script and [post-quantum addresses](#post-quantum-ad
 Both methods return confirmed unspent outputs mined at or above
 `startHeight`, ordered by block height, transaction position within the block,
 and output index. A repeated address counts once. Mempool state is excluded.
+In wallet serving, a request reads the first output of up to 16 of its
+addresses at once before it sends a row, so it waits for about one storage
+read per 16 addresses it lists rather than one per address.
 
 A positive `maxEntries` caps the output count. If the next height would exceed
 the limit, the page ends before that height. An exact fit includes the whole
@@ -624,35 +632,33 @@ Before sending a post-quantum address, check `GetLightdInfo.pqTransparentSupport
 When it is true, the RocksDB `wallet` preset serves that address through
 `GetTaddressTransactions`, `GetTaddressTxids`, `GetTaddressBalance`,
 `GetTaddressBalanceStream`, `GetAddressUtxos`, and `GetAddressUtxosStream`.
-The address must be the canonical lowercase ZIP 316 Revision 2 string
-(`tu1`, `tutest1`, or `turegtest1` for the served network), with one
-post-quantum receiver (typecode `0x04`, a scheme byte, and a 32-byte
-commitment) and no metadata.
+The address must be a valid ZIP 316 Revision 2 string (`tu1`, `tutest1`, or
+`turegtest1` for the served network) holding a single post-quantum receiver
+(typecode `0x04`, a scheme byte, and a 32-byte commitment) and optional valid
+metadata, in all-lowercase or all-uppercase Bech32m. Indexed UTXO replies return
+the canonical lowercase lookup string in `GetAddressUtxosReply.address`, and
+UTXO merges deduplicate addresses by lock hash.
 
-RocksDB and PostgreSQL `light-wallet` serving return `UNIMPLEMENTED` before
-forwarding a valid post-quantum address. PostgreSQL supports only
-`light-wallet` on this service. Indexed serving also returns
-`UNIMPLEMENTED` when NU8 is absent from the admitted schedule or when an
-otherwise valid address uses a noncanonical form, including an address with
-a companion receiver. Wrong-network and
-malformed addresses return `INVALID_ARGUMENT`.
+RocksDB and PostgreSQL `light-wallet` serving validate all requested addresses
+first (rejecting multi-receiver unified addresses, companion Orchard or
+unrecognized data receivers, wrong-network addresses, and malformed encodings
+with `INVALID_ARGUMENT`), and return `UNIMPLEMENTED` for valid post-quantum
+addresses when NU8 is absent from the admitted schedule or when wallet address
+indexing is unavailable. PostgreSQL supports only `light-wallet` on this
+service.
 
-The vendored v0.6.0 schema carries two additive fields from the
-[post-quantum protocol draft](https://github.com/zcash/lightwallet-protocol/pull/39).
-`LightdInfo.pqTransparentSupport` uses tag 19, and `GetAddressUtxosReply.pq`
-uses tag 7 with `PqOutputData`. Clients built from the pristine pin
-ignore those fields. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
+The vendored `v0.7.0` schema (`refs/tags/v0.7.0`) incorporates `LightdInfo.pqTransparentSupport` (tag 19), `PqOutputData`, and `GetAddressUtxosReply.pq` (tag 7), as well as compact post-quantum fields (`CompactTx.pqVin` tag 10, `CompactTx.pqVout` tag 11, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT = 5`, and `LightdInfo.pqCompactSupport` tag 20). `LightdInfo.pqCompactSupport` is true whenever compact serving admits NU8 on the chain schedule, in both `light-wallet` and `wallet` presets, independently of `pqTransparentSupport`. [Schema provenance](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
 
 The output fields follow the ztreamer and wallet-libraries schemas.
 [ztreamer output contract](https://github.com/zcashlabs/ztreamer/blob/f15229d509e9a436b6502b8dc4e0f748c1c53924/crates/protocol/proto/lightwalletd/service.proto#L234-L258)
 · [wallet-libraries output contract](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/lightwallet-protocol/walletrpc/service.proto#L221-L245).
 
-Bonsai checks the flag before revealing a receiver, reads full mined history
+Bonsai checks `pqTransparentSupport` before revealing a receiver, reads full mined history
 with explicit start and end heights and empty `poolTypes`, and rechecks the
 tip hash. Its transaction decoder and the server still need to support the
 same NU8 wire format. [Bonsai history client](https://github.com/zakura-core/wallet-libraries/blob/e2c304b41257a7b01c84ec1d4ee73d2fe9dd0c63/librustzcash/zcash_client_backend/src/pq_transparent/history.rs#L141-L248).
 
-Post-quantum inputs and outputs are absent from `CompactTx.vin` and `CompactTx.vout`. `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a transparent selection. Zinder never synthesizes a script for a post-quantum coin.
+Post-quantum inputs and outputs remain absent from `CompactTx.vin` and `CompactTx.vout` and appear only in `CompactTx.pqVin` and `CompactTx.pqVout` when selected (`PoolType.PQ_TRANSPARENT` in `GetBlockRange`/`GetMempoolTx`, or `GetBlock` with `pqCompactSupport = true`). `GetBlockRange` omits a transaction with nothing else left after the requested `poolTypes` apply, so a transaction that only moves post-quantum coins is absent from a `[TRANSPARENT]` or empty-`poolTypes` selection. Zinder never synthesizes a script for a post-quantum coin.
 
 ### Wallet mempool timing
 
@@ -683,13 +689,13 @@ When suffixes overlap, the shortest matching suffix takes precedence, as in Go l
 
 Zinder omits an [opaque mempool entry](../architecture/wallet-data-plane.md#opaque-mempool-entries) because it carries no compact form. Its suffix still counts toward exclusion matching. `GetMempoolStream` and `GetTransaction` still return its raw bytes.
 
-A pool list containing only unrecognized numeric values yields an empty stream. A request containing `POOL_TYPE_INVALID` (0) fails with `INVALID_ARGUMENT` before any transaction is sent. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
+Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#649`) rather than Go lightwalletd v0.6.3 empty selections, a request containing `POOL_TYPE_INVALID` (0) or any unrecognized numeric value outside `{1, 2, 3, 4, 5}` anywhere in `poolTypes` fails with `INVALID_ARGUMENT` before checking `PoolType` 5 or sending any transaction; otherwise `PoolType` 5 returns `UNIMPLEMENTED` when `LightdInfo.pqCompactSupport` is false and emits `pqVin` and `pqVout` for pending post-quantum entries when true. See [native mempool paging](../architecture/wallet-data-plane.md#mempool) for the snapshot limits.
 
 ### `GetMempoolStream`
 
 `GetMempoolStream` sends every current mempool transaction, then each new one, at height 0, and each transaction id at most once per stream, as lightwalletd does.
 
-- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. This notification is independent of the reader's one-second secondary catch-up poll. Clients reconnect, as with lightwalletd.
+- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. The stream does not wait for the reader to publish the new tip; the same notification starts the reader's catch-up. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.
 
@@ -705,33 +711,108 @@ A timed-out `SendTransaction` may already have reached the node. Check transacti
 | `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
 | `GetTreeState` | Up to 3 s for tip catch-up. RocksDB allows up to 2 s for replay admission by default. PostgreSQL allows up to 2 s for preparation admission, then reads storage and allows a fresh 2 s for hashing admission. `compat.tree_state_replay_wait_ms` controls each admission wait. All stages share the 9 s unary limit or the earlier deadline derived from `grpc-timeout`. If that deadline expires first, the listener returns `UNAVAILABLE` with `lightwalletd unary response budget expired` | Same unary budgets |
 | `GetTransaction` | Up to 8 s for forwarded-read admission of a mined body the store omits, up to 8 s for the mempool lookup (including up to 5 s for PostgreSQL tip certification), and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
-| `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
-| `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
+| `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | The OHTTP gateway allows 80 s total. Other clients use their usual unary budgets. |
+| `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | The OHTTP gateway allows 80 s for `SendTransaction` and 10 s for `GetStandardFee`. Other clients use their usual unary budgets. |
 | `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |
 | `GetBlockRange`, `GetBlockRangeNullifiers` | Up to 3 s for tip catch-up plus 10 s for range admission before headers. No fixed server message-gap or total limit | 15 s Zingo message gap, 20 s gateway idle, 30 s Slipstream idle, 90 s legacy ZODL Android and 120 s Zingo finite stream deadlines |
-| `GetTaddressTxids`, `GetTaddressTransactions` | Forwarded history has a 60 s total deadline including slot waits. Wallet serving reads local history with no fixed total limit | Same streaming budgets |
-| `GetAddressUtxosStream` | Up to 8 s to wait for forwarded-read slots, shared with tip catch-up. No fixed server total limit | Same streaming budgets |
-| `GetTaddressBalanceStream` | 20 s to receive each request message. After upload, up to 8 s for forwarded-read admission, shared with tip catch-up. No fixed server total limit | Client-streaming deadline when supplied |
-| `GetMempoolTx` | Up to 15 s per ingest-control snapshot page. No fixed server total limit | Same streaming budgets |
-| `GetMempoolStream` | Up to 15 s per ingest-control snapshot page or to establish the event subscription. The stream can then stay open until a tip change | Streaming idle budgets where applied by the client |
-| `GetSubtreeRoots` | Local paged reads with no fixed server message-gap or total limit | Same streaming budgets |
+| `GetTaddressTxids`, `GetTaddressTransactions` | Forwarded history has a 60 s total deadline including slot waits. Wallet serving reads local history with no fixed total limit | The gateway allows 80 s total and applies its 20 s idle limit after the first complete message. |
+| `GetAddressUtxosStream` | Up to 8 s to wait for forwarded-read slots, shared with tip catch-up. No fixed server total limit | The gateway allows 80 s total and applies its 20 s idle limit after the first complete message. |
+| `GetTaddressBalanceStream` | 20 s to receive each request message. After upload, up to 8 s for forwarded-read admission, shared with tip catch-up. No fixed server total limit | Client-streaming deadline when supplied. The gateway allows 80 s total. |
+| `GetMempoolTx` | Up to 15 s per ingest-control snapshot page. No fixed server total limit | Same streaming budgets as `GetBlockRange` |
+| `GetMempoolStream` | Up to 15 s per ingest-control snapshot page or to establish the event subscription. The stream can then stay open until a tip change | The gateway can end a poll after 25 s without a first message or 3 s of silence after data. |
+| `GetSubtreeRoots` | Local paged reads with no fixed server message-gap or total limit | Same streaming budgets as `GetBlockRange` |
 
 The streaming limits in the table bound specific waits. Whether a response meets a client idle or total deadline also depends on storage, upstream latency, and flow control.
 
 ## Behind an Oblivious HTTP gateway
 
-ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the route and the backend profile a gateway-fronted listener must meet. [Serve wallets behind an Oblivious HTTP gateway](../runbooks/oblivious-http-gateway.md) applies that profile. This listener is not yet qualified behind a running gateway. Measured against the profile:
+**No public route is qualified.** Zinder v0.40.1 served Regtest, a frozen Mainnet snapshot, and a live Testnet payment through a relay simulator. Some dense Mainnet ranges exceeded the client limit. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) defines the backend profile for the third-party gateway that ZODL wallets use by default. The [operator runbook](../runbooks/oblivious-http-gateway.md#qualify-a-route) describes how to qualify a deployment.
 
 | Profile requirement | Current behavior |
 | --- | --- |
 | Cleartext HTTP/2 (h2c) from the gateway over a private network | Served on a private bind |
 | `identity` responses, `grpc-status` in trailers, `grpc-timeout` honored | Met. Responses are compressed only when `compat.response_compression` enables an encoding that the request lists, and the gateway lists only `identity` |
-| Every unary call answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. |
-| A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
+| Ordinary unary calls answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. The gateway applies [longer deadlines to some methods](../runbooks/oblivious-http-gateway.md#stay-inside-the-gateways-deadlines) |
+| Ordinary streams below 20 seconds idle, 80 seconds total, and 256 MiB sealed | [Mainnet range results](#mainnet-range-results) depend on the block contents. The client library accepts up to 269,484,032 sealed bytes, including framing |
 | The gateway admitted as one aggregator peer | Met when `compat.range_admission.trusted_aggregator_cidrs` names the gateway. Its block ranges then count only against process-wide limits ([Wallet block-range admission](configuration.md#wallet-block-range-admission)) |
-| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. The gateway picks a reader for each call, so behind several readers `GetLatestBlock` can differ by a block between requests. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
+| Every reader the gateway reaches gives the same answer at the same tip | The two readers agreed in the checks below. Each gateway process serves `GetLatestBlock` from its chain follower while the tip is fresh. Without a fresh tip, it asks a reader and can expose differences between readers' tips. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
 
-The deployed gateway treats blocks 100 or more below its tip as final and caches them, while Zinder can replace blocks up to its 1,000-block reorg window ([GetBlockRange](#getblockrange-and-getblockrangenullifiers)). The deployed OHTTP clients support Mainnet and Testnet only.
+The gateway caches blocks at least 100 deep as final. Zinder can replace blocks within its [1,000-block reorg window](#getblockrange-and-getblockrangenullifiers). The checks started with empty gateway caches and exclude warm-cache reorgs and cache reuse across backends.
+
+### Simulated route checks
+
+Deployed OHTTP clients support Mainnet and Testnet only. A test client exercised Regtest and a frozen Mainnet snapshot at height 3,593,347. Each network ran on one host with Zebra 7.3.0, one writer, two stateless `light-wallet` readers, and shared filesystem segments. PostgreSQL 18.7 ran without TLS or a standby. A separate Mainnet control used one RocksDB reader.
+
+The client used `zodl-ohttp-client` 2.6.0 with the 2.0.0 relay simulator and gateway. It fetched unsigned key configurations on an isolated network. The gateway hedged reads after 150 ms, allowed 128 upstream calls including 32 heavy calls, and waited up to two seconds for a permit. Writes required one Redis replica to acknowledge the replay digest within 100 ms.
+
+The readers used the [gateway profile](../../deploy/profiles/ohttp-gateway.env). Only the gateway received the range quota exception. The tests disabled stale-tip rejection on both isolated networks and enabled delayed `Ping` calls on Regtest only.
+
+- **Regtest** passed a 1,152-block range across Ironwood activation. The latest hash matched the compact block and Zebra. Each reader received the hedged `GetTreeState` once. The winning response matched both direct reads byte for byte. A delayed `Ping` completed in 8.01 seconds. Longer calls returned `UNAVAILABLE` with pushback after 9.01 seconds, or 1.76 seconds with a two-second client timeout.
+- **Broadcasts** stopped before reaching a reader when the replay replica went offline. After recovery, the same transaction arrived once. Successive mempool streams delivered distinct transactions and closed on mining. The gateway preserved Zebra's fresh (`-25`) and cached (`-1`) duplicate-nullifier codes and message bytes.
+- **Ironwood subtree roots** were empty as expected on the short Regtest chain. On Mainnet the first root, its completing height of 3,451,206, and the block hash matched Zebra and both readers.
+
+### Mainnet range results
+
+The PostgreSQL runs used connection pooling and a fresh gateway cache per trial. Client idle time is the longest wait from dispatch to the first message, between messages, or from the last message to authenticated completion. The table shows maxima rounded up to 0.01 ms. When the client stopped at its byte limit, timing covered only the partial stream and there was no final status.
+
+| Inclusive heights | Calls | Sealed bytes read per call | Longest idle | Time to end or failure | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1,719,000 to 1,728,999 | 3 | 262,332,781 | 21.42 ms | 544.67 ms | 10,000 blocks, OK |
+| 1,720,000 to 1,729,999 | 1 | 269,484,928 | 23.00 ms | 968.60 ms | Byte limit after 9,408 messages |
+| 1,730,000 to 1,739,999 | 3 | 269,484,928 | 39.52 ms | 1,008.67 ms | Byte limit after 2,898 messages |
+| Same heights in five separate 2,000-block calls | 5 | 190,040,353 to 240,597,481 | 12.46 ms | 450.90 ms | All five OK |
+
+The first range met all three targets. Its longest gap between messages was 12.13 ms. A separate comparison matched every message in order against both readers.
+
+The byte count includes the read that crossed the limit. Message counts show what the client decoded before that read. The RocksDB control starting at 1,730,000 also stopped at 2,898 messages. The five shorter calls reproduced both readers' 1,083,157,403 gRPC bytes in order. The single 10,000-block request still failed.
+
+The SDK used by ZODL Android 3.22.0 also stopped at 2,898 blocks when it requested heights 1,730,000 to 1,739,999 in one call. A driver requested the same heights in 102 calls using the Android processor's batch boundaries. In a separate run, the native Slipstream 0.7.0 fetcher split the range into five 2,000-block calls. Both clients used a private test certificate and returned all 10,000 blocks in order, matching both readers byte for byte. These checks cover block downloads only.
+
+### Refusals under concurrency
+
+Each client made one call. Mainnet ranges started at height 1,730,000. Starting heights advanced by 400 for disjoint 400-block ranges and by one for overlapping 1,000-block ranges. Medians include inner gRPC refusals. Each pair of columns shows results with gateway connection pooling off and on.
+
+| Workload | Clients | Refused, off | Refused, on | Median, off | Median, on |
+| --- | ---: | --- | --- | ---: | ---: |
+| Disjoint ranges | 32 | 0 | 0 | 641 ms | 722 ms |
+| Disjoint ranges, five trials | 128 | 3, 0, 0, 0, 0 | 73, 18, 18, 20, 22 | 1.42 to 1.53 s | 1.69 to 2.07 s |
+| Overlapping ranges | 32 | 0 | 0 | 1.32 s | 1.82 s |
+| Overlapping ranges | 128 | 0 | 0 | 3.65 s | 3.92 s |
+| Regtest duplicate sends | 32 | 0 | 0 | 32 ms | 30 ms |
+| Regtest duplicate sends | 128 | 0 | 0 | 87 ms | 79 ms |
+
+All five pairs reached 128 simultaneous calls. Each burst of 128 successful disjoint ranges transferred about 4.54 GB sealed. In each burst the `UNAVAILABLE` count matched the increase in the gateway's heavy-call refusal counter. Reader refusal counts stayed at zero. With an 8-second permit wait for diagnosis, all eight 128-call bursts passed. The gateway could combine overlapping reads. Host load and database cache state limit comparisons between modes.
+
+Every 208-byte Regtest send returned the expected duplicate code `-27`. The table shows a run that reached both concurrency targets. Three earlier bursts of 128 sends peaked at 121 to 123 calls. These results establish no public capacity figure.
+
+A second development deployment used two PostgreSQL readers at the same frozen Mainnet tip. Six bursts of 128 disjoint 400-block ranges ran for each combination of limits and connection pooling. Each burst started with an empty gateway cache and kept the two-second permit wait. With the default limits, the gateway refused 103 of 768 pooled calls and no unpooled calls. With [160 total slots and 128 heavy slots](../runbooks/oblivious-http-gateway.md#tune-gateway-admission-for-dense-ranges), all 1,536 calls completed. Reader refusals stayed at zero.
+
+The highest per-burst 99th percentile, including refusals, rose from 2.55 to 3.37 seconds with pooling and from 2.36 to 2.49 seconds without it. Separate bursts at the higher limits completed all 512 ranges. All 21 `GetBlock` and `GetTreeState` calls issued while ranges were open matched both readers in less than 375 ms each.
+
+### Live Testnet payment with the Vizor wallet engine
+
+After NU8 activation, a restored wallet running the prerelease [Vizor v0.0.68-bonsai.8](https://github.com/chainapsis/vizor-wallet/tree/d69f98cba57ffd21dd1f0df6527bdf35c3270cb9) engine sent 0.1 TAZ through Zinder v0.40.1 on Testnet. The gateway forwarded the payment once. The recipient saw it pending before it was mined in block 4,743,729. Restoring both wallets from seed into fresh databases reproduced their addresses, balances, and transaction histories.
+
+A local driver called the engine's wallet and mempool APIs. A loopback gRPC adapter sealed each request with the ZODL 2.6.0 client. The same operator ran the relay simulator and gateway 2.0.0 on one development host with Zebra 8.0.0-rc.1 and two Zinder readers on PostgreSQL. The gateway started with fresh keys and empty stores.
+
+Stopping the relay made the wallet's tip lookup fail while it fetched the key configuration. The gateway received no request during the outage, and the lookup succeeded after the relay restarted. Network isolation blocked every direct connection, so the run leaves a released app's fallback behavior unverified.
+
+### Privacy and qualification limits
+
+In one Regtest run, all 38 posts came from the simulator. The gateway received no forwarded address header. All six observed backend connections came from the gateway and used h2c. No forwarded client address reached a reader.
+
+In a separate [Regtest privacy check](../../scripts/wallet-clients/ohttp/README.md#check-hedging-deadlines-and-reader-privacy), each reader served all five success and refusal cases. The scans before and after the probes found none of the tested addresses, request parameters, or per-call identifiers in either reader's default `info` logs or metric labels. The scans covered transaction IDs in hex and Rust debug byte arrays in both byte orders.
+
+On the frozen Mainnet deployment, both ingress proxies disabled access logs and limited local logs to one 1 MB file each. The readers saw only the gateway on the sampled h2c connections. None of the tested addresses or heights appeared in the inspected logs or metric labels. Repeating a rejected range produced a gateway request ID that appeared in no other component's logs.
+
+Two locally signed builds from the ZODL Android 3.22.0 release tag exercised Private mode. Local listeners counted direct connection attempts and closed them before any traffic could reach public servers.
+
+- On Testnet, the wallet tried both unavailable relays and displayed **Wallet Disconnected**. It made no direct connection attempt, including after a restart.
+- On the frozen Mainnet snapshot, a fresh empty wallet used temporary endpoints, a test configuration signer, and a private certificate issuer. Stopping the relay displayed **Private connection unavailable**. The wallet made no direct connection attempt during 72 seconds of observation. After the user chose **Keep waiting**, requests resumed through the gateway when the relay restarted.
+
+Explicitly selecting public servers triggered the listeners in both cases. One operator controlled the route. These checks leave the store-distributed app, independent relay operation, and reuse of an existing direct connection unverified.
+
+Any public deployment still needs its own range timings and ingress log checks, including access and retention. On Testnet a released wallet must restore, sync, send, and observe the mempool with private mode required. When its independent relay is unavailable, the wallet must report failure without retrying directly.
 
 ## Request limits
 
@@ -752,7 +833,7 @@ For `GetMempoolTx`, both servers return `INVALID_ARGUMENT` for 20,001 through 40
 
 The vendored protocol and the images the parity suite runs are:
 
-- `lightwallet-protocol` `v0.6.0` (`299805c19011a027d2c48c5e912dd05041f76156`);
+- `lightwallet-protocol` `v0.7.0` (`release/v0.7.0`, `f32801f231d57228546f4b237b5fdb10cbb7854b`);
 - `lightwalletd` `v0.6.3` (`becbf995922d54a778ca360bfc3c743677679ab1`) as the source reference, which parses the version-6 transactions that NU6.3 introduced;
 - `electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e`;
 - `docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
@@ -772,4 +853,4 @@ The following revisions identify the schemas consumers use. They do not establis
 | [librustzcash `84ce70bd`](https://github.com/zcash/librustzcash/blob/84ce70bda7502efb09d978f95c0da007d168efa6/zcash_client_backend/lightwallet-protocol/CHANGELOG.md#L8-L12) | `lightwallet-protocol` `v0.5.0` |
 | Zkool `4ec0b5c` | ZSA schema with [`CompactTx` field 10](#compacttx-field-10) |
 
-The `v0.5.0` schemas lack `GetStandardFee`. All three `v0.5.0` copies and the gateway's copy lack Zinder's [post-quantum fields](#post-quantum-addresses). See the [schema comparison](../../crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md#consumer-schema-differences) for the exact differences.
+The `v0.5.0` schemas lack `GetStandardFee`. None of these copies includes the `v0.7.0` [post-quantum](#post-quantum-addresses) fields, such as `CompactTx.pqVin` and `CompactTx.pqVout`.

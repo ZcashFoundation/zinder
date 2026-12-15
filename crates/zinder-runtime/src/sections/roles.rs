@@ -381,7 +381,7 @@ impl ProjectorFollowSection {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuerySection {
-    /// Socket address on which `WalletQuery` serves gRPC.
+    /// Socket address on which `ChainIndex` and `WalletIndex` serve gRPC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
     /// Opt-in PEM TLS for the public gRPC listener.
@@ -434,7 +434,7 @@ pub struct QuerySection {
     pub range_admission: GrpcRangeAdmission,
 }
 
-/// `WalletQuery` range admission takes no trusted aggregators, because
+/// Native query range admission takes no trusted aggregators, because
 /// `FullBlocksInRange` has no process-wide stream limit to bound one.
 #[derive(Deserialize)]
 #[serde(
@@ -708,13 +708,13 @@ pub struct ExplorerSection {
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
-    /// File path containing the bearer token sent on `WalletQuery` calls.
+    /// File path containing the bearer token sent on `ChainIndex` calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bearer_token_path: Option<PathBuf>,
-    /// Inline bearer token sent on `WalletQuery` calls (mutually exclusive with `bearer_token_path`).
+    /// Inline bearer token sent on `ChainIndex` calls (mutually exclusive with `bearer_token_path`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bearer_token: Option<SecretInput>,
-    /// Optional `WalletQuery` endpoint URL (`"none"` disables forwarded wallet lookups).
+    /// Optional `ChainIndex` endpoint URL (`"none"` disables forwarded wallet lookups).
     #[serde(default, skip_serializing_if = "Toggle::is_defaulted")]
     pub wallet_query_endpoint: Toggle<RedactedUrl>,
     /// Whether HTTP proxy headers supply the client address for admission.
@@ -765,7 +765,7 @@ pub struct CipherscanSection {
     /// Upstream `ExplorerQuery` gRPC endpoint URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explorer_query_endpoint: Option<RedactedUrl>,
-    /// Upstream `WalletQuery` gRPC endpoint URL.
+    /// Upstream `ChainIndex` gRPC endpoint URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wallet_query_endpoint: Option<RedactedUrl>,
     /// Upstream HTTP endpoint URL for spot market prices.

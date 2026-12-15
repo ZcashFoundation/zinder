@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a native WalletQuery server's live identity and canonical anchor.
+"""Verify a native ChainIndex server's live identity and canonical anchor.
 
 This probe is deliberately out-of-band from the wallet harness: it dials the
 selected native endpoint and compares `ServerInfo` and `TreeStateAtHeight`
@@ -15,7 +15,7 @@ import sys
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proto-dir", required=True, type=Path)
-    parser.add_argument("--endpoint", required=True, help="loopback native WalletQuery URL")
+    parser.add_argument("--endpoint", required=True, help="loopback native ChainIndex URL")
     parser.add_argument("--height", required=True, type=int)
     parser.add_argument("--hash", required=True)
     parser.add_argument("--revision", required=True)
@@ -24,20 +24,20 @@ def main():
         parser.error("explicit loopback endpoint required")
     sys.path.insert(0, str(args.proto_dir.resolve()))
     import grpc  # noqa: PLC0415
-    from zinder.v1.wallet import wallet_pb2  # noqa: PLC0415
+    from zinder.v1.chain import chain_pb2  # noqa: PLC0415
 
     target = args.endpoint.removeprefix("http://")
     channel = grpc.insecure_channel(target)
     info_call = channel.unary_unary(
-        "/zinder.v1.wallet.WalletQuery/ServerInfo",
-        request_serializer=wallet_pb2.ServerInfoRequest.SerializeToString,
-        response_deserializer=wallet_pb2.ServerInfoResponse.FromString)
+        "/zinder.v1.chain.ChainIndex/ServerInfo",
+        request_serializer=chain_pb2.ServerInfoRequest.SerializeToString,
+        response_deserializer=chain_pb2.ServerInfoResponse.FromString)
     anchor_call = channel.unary_unary(
-        "/zinder.v1.wallet.WalletQuery/TreeStateAtHeight",
-        request_serializer=wallet_pb2.TreeStateAtHeightRequest.SerializeToString,
-        response_deserializer=wallet_pb2.TreeStateResponse.FromString)
-    info = info_call(wallet_pb2.ServerInfoRequest(), timeout=20).info
-    anchor = anchor_call(wallet_pb2.TreeStateAtHeightRequest(height=args.height), timeout=30)
+        "/zinder.v1.chain.ChainIndex/TreeStateAtHeight",
+        request_serializer=chain_pb2.TreeStateAtHeightRequest.SerializeToString,
+        response_deserializer=chain_pb2.TreeStateResponse.FromString)
+    info = info_call(chain_pb2.ServerInfoRequest(), timeout=20).info
+    anchor = anchor_call(chain_pb2.TreeStateAtHeightRequest(height=args.height), timeout=30)
     channel.close()
     observed = {
         "network": info.common.network,

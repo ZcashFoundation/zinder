@@ -497,8 +497,7 @@ fn flipping_a_pre_version_5_transaction_byte_never_prepares() -> Result<(), Box<
 }
 
 fn regtest_fixture_block() -> Result<SourceBlock, Box<dyn Error>> {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../tests/fixtures/z3-regtest-block-1.json"))?;
+    let fixture: Value = serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
     let raw_block_hex = fixture
         .get("raw_block_hex")
         .and_then(Value::as_str)
@@ -566,6 +565,29 @@ fn has_payload_keeps_an_ironwood_only_transaction() {
 }
 
 #[test]
+fn has_payload_keeps_a_pq_only_transaction() {
+    let pq_only_transaction = CompactTransaction {
+        index: 0,
+        transaction_id: TransactionId::from_bytes([0; 32]),
+        data: CompactTransactionData {
+            post_quantum_outputs: vec![zinder_core::PostQuantumOutput {
+                value_zat: 1_000,
+                format: 0,
+                scheme: 1,
+                commitment: [0; 32],
+            }],
+            ..CompactTransactionData::default()
+        },
+    };
+
+    assert!(
+        compact_transaction_has_payload(&pq_only_transaction),
+        "a transaction with only PQ transparent components must not be dropped from the compact \
+         block's transaction list"
+    );
+}
+
+#[test]
 fn version_7_zip_233_nsm_block_preserves_nsm_fact_and_compact_fee() -> Result<(), Box<dyn Error>> {
     // Version 7 transaction with transparent delta +800, fee delta -700, and
     // ZIP 233 NSM delta -100 (bundle type 6).
@@ -608,8 +630,8 @@ fn version_7_zip_233_nsm_block_preserves_nsm_fact_and_compact_fee() -> Result<()
 
     let source_block =
         SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
-    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
-    let prepared = prepare_canonical_block(&source_block, &activations, RawBlobPolicy::None)?;
+    let prepared =
+        prepare_canonical_block(&source_block, fixture.activations(), RawBlobPolicy::None)?;
     let positioned =
         super::position_canonical_block(prepared, &mut CommitmentTreeSizes::default())?;
 

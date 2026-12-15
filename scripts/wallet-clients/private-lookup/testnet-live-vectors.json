@@ -1,0 +1,129 @@
+{
+  "archive": {
+    "script": "76a914677bf2a4fefb43edc3f851702919189e3cb66f4988ac",
+    "events": [
+      {
+        "height": 4725353,
+        "txid": "eb1ceafc421360a9bdba758fe2e36bdf34db6126d9ea24bafbb5729f4dccc9c8",
+        "received": 26041666
+      },
+      {
+        "height": 4725411,
+        "txid": "890c4191c8e995d831f9eb7c58d9364d1ad38f5ca9c74fb74b6f03759a5e0a3d",
+        "received": 26041666
+      },
+      {
+        "height": 4725431,
+        "txid": "388341a90a8f3b1d25084633009e89646e2a738ef29eb443c86f72c61502abbc",
+        "received": 26041666
+      }
+    ],
+    "display": {
+      "fee": 0,
+      "inputs": 0,
+      "outputs": 2,
+      "shielded": false
+    }
+  },
+  "received": {
+    "script": "76a9142525b4b9b7d4cf9336c6e398d84c524d5ccba6f588ac",
+    "events": [
+      {
+        "height": 4731452,
+        "txid": "95b2f9e9b8e0df2da215c37f7247d8717ab2db2cd5031d7c5ade0e532369c091",
+        "received": 12500000
+      },
+      {
+        "height": 4741116,
+        "txid": "1ae7376fb2812e07597e5f4a49ee8aa97738451cc580fdf5ab1acbc3a4ed978e",
+        "received": 12500000
+      }
+    ],
+    "display": {
+      "fee": 15000,
+      "inputs": 0,
+      "outputs": 1,
+      "shielded": true
+    }
+  },
+  "script_only": {
+    "script": "76a9148c6a2cb2c014da0b86ea86cb0b14eec59522b9a088ac",
+    "events": [
+      {
+        "height": 4731818,
+        "txid": "8a269d8f4c9931b8552b6f11853edfc2fb8b0137654c69263919980de109a59d",
+        "received": 1000000
+      },
+      {
+        "height": 4732144,
+        "txid": "7d2bacef47fb7be565e6261f8787ff5c87b0dc48c43adbff8344a79b363fb804",
+        "received": -1000000
+      },
+      {
+        "height": 4732146,
+        "txid": "3bf068f4dab11772bf74f3d8cfe1758b77e8b6b13faed92d45b8347ee03d6fdb",
+        "received": 945000
+      }
+    ],
+    "display": null
+  },
+  "no_script_output": {
+    "script": "76a9142ef1084c9c1015201bea0c4e9a90434f3cc414d688ac",
+    "events": [
+      {
+        "height": 4738635,
+        "txid": "18bfb420235cfd379380e48ac62ddab75198940dc9387abcb8c6ed025fc2bc1b",
+        "received": 20000000
+      },
+      {
+        "height": 4739065,
+        "txid": "09d4a44bc129d5a30dfa5f01d3ce6b8b24261d22402af6d829a1297c97704bb3",
+        "received": -20000000
+      }
+    ],
+    "display": null
+  },
+  "transparent": {
+    "script": "76a914ec9ffd86f926e99613236eb038393bf05a2fec9688ac",
+    "events": [
+      {
+        "height": 4740409,
+        "txid": "e3174ee33ae3ec1881f80290bfb10041b7a7d83262d07a07ac10ba9e92c48137",
+        "received": 12400000
+      }
+    ],
+    "display": {
+      "fee": 100000,
+      "inputs": 1,
+      "outputs": 1,
+      "shielded": false
+    }
+  },
+  "spent": {
+    "script": "76a914ab00c8304a3168cb22bc16dcc9860cf6b1481c9988ac",
+    "events": [
+      {
+        "height": 4741049,
+        "txid": "423ba2cbd77766c328d617d7f06a500e3cd830c3f1c7c907317b9a13f7a812ac",
+        "received": 400000
+      },
+      {
+        "height": 4741119,
+        "txid": "c7f3ffde79fe6c78511f50c542c7f522671b2d665b64f7c4a017f5793c41153e",
+        "received": -400000
+      }
+    ],
+    "prefix": {
+      "fee": 15000,
+      "inputs": 0,
+      "outputs": 1,
+      "shielded": true
+    },
+    "display": {
+      "fee": 25000,
+      "inputs": 3,
+      "outputs": 0,
+      "shielded": true
+    }
+  }
+}

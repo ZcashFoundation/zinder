@@ -1,16 +1,18 @@
 # Zebra 8 Regtest configuration through the draft NU8 upgrade.
 #
 # Runs docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
-# on the schedule of deploy/zebra/regtest.toml, then activates NU8:
+# on the schedule of the NU8 chain fixture,
+# crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json, so
+# `scripts/load-nu8-regtest-chain.sh` can load that chain into it:
 #
-#   height 1   Canopy  (Sapling coinbase from a unified miner address)
+#   height 1   Canopy
 #   height 2   NU5     (v5 transactions, Orchard)
 #   height 3   NU6     (lockbox funding stream)
 #   height 4   NU6.1
 #   height 5   NU6.2
 #   height 6   NU6.3   (v6 transactions, Ironwood)
-#   height 140 NU7     (ZIP 2003 rejects v4 transactions)
-#   height 150 NU8     (v7 transactions, ZIP 1018 FDLDF lockbox)
+#   height 7   NU7     (ZIP 2003 rejects v4 transactions)
+#   height 110 NU8     (v7 transactions, post-quantum coins, ZIP 1018 FDLDF lockbox)
 #
 # Environment variables cannot set these keys: config-rs lowercases them, and
 # `NU6.1` contains the separator. Mount this file and point `CONFIG_FILE_PATH`
@@ -35,8 +37,8 @@ NU6 = 3
 "NU6.1" = 4
 "NU6.2" = 5
 "NU6.3" = 6
-NU7 = 140
-NU8 = 150
+NU7 = 7
+NU8 = 110
 
 # NU6 until NU6.1: the ZIP 1015 lockbox and Major Grants streams.
 [[network.testnet_parameters.funding_streams]]
@@ -48,7 +50,7 @@ recipients = [
 
 # NU6.1 until NU8.
 [[network.testnet_parameters.funding_streams]]
-height_range = { start = 4, end = 150 }
+height_range = { start = 4, end = 110 }
 recipients = [
   { receiver = "Deferred", numerator = 12 },
   { receiver = "MajorGrants", numerator = 8, addresses = ["t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz"] },
@@ -57,7 +59,7 @@ recipients = [
 # NU8 onward, adding the ZIP 1018 FDLDF lockbox, which Zebra reports as the
 # `fdldf` value pool.
 [[network.testnet_parameters.funding_streams]]
-height_range = { start = 150, end = 100000 }
+height_range = { start = 110, end = 100000 }
 recipients = [
   { receiver = "Deferred", numerator = 12 },
   { receiver = "MajorGrants", numerator = 8, addresses = ["t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz"] },

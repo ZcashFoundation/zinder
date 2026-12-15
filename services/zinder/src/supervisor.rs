@@ -19,13 +19,13 @@ use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
-    cli::ServiceRole,
     config::{RoleLaunchSpec, SupervisionPlan},
     ops::{
         ChildReadyz, ChildReadyzPayload, RoleOpsSnapshot, SharedOpsState, StartupStage,
         SupervisorOpsError, SupervisorOpsHandle, fetch_child_capabilities, fetch_child_readyz,
         fetch_child_served_chain, spawn_supervisor_ops,
     },
+    roles::{FailureScope, ServiceRole, StartupGateRule},
 };
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -66,6 +66,19 @@ pub enum SupervisorError {
         #[source]
         source: std::io::Error,
     },
+    /// A role the supervisor's `/readyz` waits for kept failing after the
+    /// supervisor restarted it as many times in a row as it allows.
+    #[error(
+        "child role `{role}` stopped restarting after {restarts} restarts in a row ({last_exit})"
+    )]
+    RestartsExhausted {
+        /// Role label that kept failing.
+        role: &'static str,
+        /// Restarts in a row before the last failure.
+        restarts: u32,
+        /// How the role last exited or failed to start.
+        last_exit: String,
+    },
     /// A supervised child process exited unexpectedly.
     #[error("child role `{role}` exited unexpectedly ({status})")]
     ChildExited {
@@ -85,14 +98,163 @@ pub enum SupervisorError {
     },
 }
 
+/// How the supervisor restarts a role whose failure is its own.
+#[derive(Clone, Copy, Debug)]
+struct RestartPolicy {
+    /// Delay before the first restart in a row. Each further restart in a
+    /// row doubles it.
+    first_delay: Duration,
+    /// The longest delay before a restart.
+    max_delay: Duration,
+    /// Restarts in a row after which the role stays down.
+    limit: u32,
+    /// How long a run must last to end a row of restarts.
+    stable_after: Duration,
+}
+
+impl RestartPolicy {
+    const DEFAULT: Self = Self {
+        first_delay: Duration::from_secs(1),
+        max_delay: Duration::from_secs(30),
+        limit: 5,
+        stable_after: Duration::from_secs(300),
+    };
+
+    /// The delay before restart number `attempt` in a row, counted from 1,
+    /// or `None` once `attempt` passes the limit.
+    fn delay(self, attempt: u32) -> Option<Duration> {
+        if attempt == 0 || attempt > self.limit {
+            return None;
+        }
+        let factor = 1_u32.checked_shl(attempt - 1).unwrap_or(u32::MAX);
+        Some(self.first_delay.saturating_mul(factor).min(self.max_delay))
+    }
+}
+
+/// Where a role whose failure is its own is in its restart cycle.
+#[derive(Clone, Copy, Debug)]
+struct RestartState {
+    policy: RestartPolicy,
+    /// When the running process started.
+    started_at: Option<Instant>,
+    /// Failures since the last run that lasted [`RestartPolicy::stable_after`].
+    failures_in_a_row: u32,
+    /// When the supervisor starts the role again.
+    restart_at: Option<Instant>,
+}
+
+impl RestartState {
+    const fn new(policy: RestartPolicy) -> Self {
+        Self {
+            policy,
+            started_at: None,
+            failures_in_a_row: 0,
+            restart_at: None,
+        }
+    }
+}
+
+/// What happens to a role whose failure is its own after it stops.
+enum AfterFailure {
+    /// The supervisor starts it again after a delay.
+    Restart,
+    /// It failed more times in a row than the supervisor restarts a role.
+    StayDown,
+}
+
 struct ManagedChild {
     spec: RoleLaunchSpec,
+    program: PathBuf,
     config_file: PathBuf,
     ops_addr: SocketAddr,
     process: Option<tokio::process::Child>,
     snapshot: RoleOpsSnapshot,
+    restart: RestartState,
     #[cfg(target_os = "linux")]
     isolated_process_group: bool,
+}
+
+impl ManagedChild {
+    /// Whether the role stopped and the supervisor holds it down, for a
+    /// restart delay or for good. Only a role whose failure is its own stops
+    /// without stopping the deployment.
+    fn is_down(&self) -> bool {
+        self.process.is_none() && matches!(self.snapshot.state.as_str(), "exited" | "restarting")
+    }
+
+    /// Starts the role's process.
+    fn start(&mut self) -> Result<(), SupervisorError> {
+        let child = spawn_role_process(self)?;
+        self.process = Some(child);
+        self.restart.started_at = Some(Instant::now());
+        self.restart.restart_at = None;
+        tracing::info!(
+            target: "zinder::supervisor",
+            role = self.spec.role.label(),
+            ops_addr = %self.ops_addr,
+            "spawned supervised role"
+        );
+        Ok(())
+    }
+
+    /// Records that a role whose failure is its own stopped, as `reason`
+    /// describes, and decides whether the supervisor restarts it.
+    fn record_failure(&mut self, reason: String, exit_code: Option<i32>) -> AfterFailure {
+        let now = Instant::now();
+        let stable = self.restart.started_at.take().is_some_and(|started| {
+            now.saturating_duration_since(started) >= self.restart.policy.stable_after
+        });
+        if stable {
+            self.restart.failures_in_a_row = 0;
+        }
+        self.restart.failures_in_a_row = self.restart.failures_in_a_row.saturating_add(1);
+        let attempt = self.restart.failures_in_a_row;
+        mark_exited(&mut self.snapshot, reason, exit_code);
+        if let Some(delay) = self.restart.policy.delay(attempt) {
+            self.restart.restart_at = Some(now + delay);
+            mark_restarting(&mut self.snapshot, attempt, delay);
+            tracing::error!(
+                target: "zinder::supervisor",
+                role = self.spec.role.label(),
+                last_exit = self.snapshot.last_exit.as_deref().unwrap_or_default(),
+                attempt,
+                delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                "supervised role stopped; its routes are withdrawn until the supervisor restarts it"
+            );
+            return AfterFailure::Restart;
+        }
+        let restarts = attempt - 1;
+        self.snapshot.detail = Some(format!(
+            "{}; stopped restarting after {restarts} restarts in a row",
+            self.snapshot.last_exit.as_deref().unwrap_or_default()
+        ));
+        tracing::error!(
+            target: "zinder::supervisor",
+            role = self.spec.role.label(),
+            last_exit = self.snapshot.last_exit.as_deref().unwrap_or_default(),
+            restarts,
+            "supervised role keeps failing; the supervisor stopped restarting it"
+        );
+        AfterFailure::StayDown
+    }
+
+    /// Starts the role again once its restart delay has passed. A restart
+    /// that fails to start the process counts as a restart and a failure.
+    fn restart_if_due(&mut self) -> Option<AfterFailure> {
+        let restart_at = self.restart.restart_at?;
+        if Instant::now() < restart_at {
+            return None;
+        }
+        self.restart.restart_at = None;
+        self.snapshot.restarts = self.snapshot.restarts.saturating_add(1);
+        match self.start() {
+            Ok(()) => {
+                mark_restarted(&mut self.snapshot);
+                None
+            }
+            Err(error) => Some(self.record_failure(format!("failed to start: {error}"), None)),
+        }
+    }
 }
 
 enum StartupGate {
@@ -115,6 +277,37 @@ enum StartupGate {
 }
 
 impl StartupGate {
+    /// Resolves the gate the role table sets after `role` against the plan's
+    /// wiring. A gate the plan does not wire opens at once.
+    fn after(role: ServiceRole, plan: &SupervisionPlan) -> Self {
+        let listening = |addr: Option<SocketAddr>| {
+            addr.map_or(Self::None, |addr| Self::TcpEndpoint {
+                addr: loopback_connect_addr(addr),
+            })
+        };
+        match role.definition().startup_gate {
+            StartupGateRule::None => Self::None,
+            StartupGateRule::CanonicalWriterListening => {
+                plan.ingest_control_addr.map_or(Self::None, |control_addr| {
+                    Self::CanonicalPrimaryAndControl {
+                        canonical_path: plan.canonical_path.clone(),
+                        control_addr: loopback_connect_addr(control_addr),
+                    }
+                })
+            }
+            StartupGateRule::WalletPrimaryReady => {
+                plan.wallet_path.clone().map_or(Self::None, |wallet_path| {
+                    Self::WalletPrimaryReady {
+                        wallet_path,
+                        network: plan.network,
+                    }
+                })
+            }
+            StartupGateRule::WalletQueryListening => listening(plan.query_listen_addr),
+            StartupGateRule::ExplorerQueryListening => listening(plan.explorer_listen_addr),
+        }
+    }
+
     /// How often the supervisor checks this gate. A wallet store probe opens
     /// `RocksDB` read-only, so it runs at the store poll interval.
     const fn poll_interval(&self) -> Duration {
@@ -153,16 +346,15 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
 
     let mut managed = prepare_managed_children(
         &plan,
+        &std::env::current_exe()?,
         runtime_dir.path(),
         &ops_ports,
         isolate_tls_children(&reload),
     )?;
-    let exe_path = std::env::current_exe()?;
-    let run_outcome =
-        match start_children(&exe_path, &plan, &mut managed, &shared_ops, &cancel).await {
-            Ok(()) => monitor_children(&mut managed, &shared_ops, &cancel, reload).await,
-            Err(error) => Err(error),
-        };
+    let run_outcome = match start_children(&plan, &mut managed, &shared_ops, &cancel).await {
+        Ok(()) => monitor_children(&mut managed, &shared_ops, &cancel, reload).await,
+        Err(error) => Err(error),
+    };
 
     shared_ops.set_stage(if run_outcome.is_ok() {
         StartupStage::ShuttingDown
@@ -197,6 +389,7 @@ async fn bind_t0_ops(
 
 fn prepare_managed_children(
     plan: &SupervisionPlan,
+    program: &Path,
     dir: &Path,
     ops_ports: &[u16],
     isolated_process_group: bool,
@@ -212,10 +405,12 @@ fn prepare_managed_children(
             RoleOpsSnapshot::starting(spec.role, spec.required_for_readyz, Some(ops_addr));
         children.push(ManagedChild {
             spec: spec.clone(),
+            program: program.to_path_buf(),
             config_file,
             ops_addr,
             process: None,
             snapshot,
+            restart: RestartState::new(RestartPolicy::DEFAULT),
             #[cfg(target_os = "linux")]
             isolated_process_group,
         });
@@ -249,7 +444,6 @@ fn reserve_loopback_ports(count: usize) -> std::io::Result<Vec<u16>> {
 }
 
 async fn start_children(
-    exe_path: &Path,
     plan: &SupervisionPlan,
     managed: &mut [ManagedChild],
     shared_ops: &SharedOpsState,
@@ -264,17 +458,11 @@ async fn start_children(
             return Ok(());
         }
         let role = managed[idx].spec.role;
-        // Linux ties parent-death signals to the spawning thread. Spawn on the main thread.
-        let child = spawn_role_process(exe_path, &managed[idx])?;
-        managed[idx].process = Some(child);
-        tracing::info!(
-            target: "zinder::supervisor",
-            role = role.label(),
-            ops_addr = %managed[idx].ops_addr,
-            "spawned supervised role"
-        );
-        let gate = startup_gate_after(role, plan);
-        wait_for_gate(managed, &gate, shared_ops, cancel).await?;
+        // Linux ties parent-death signals to the spawning thread. Spawn on
+        // the main thread, as restarts in `poll_children_and_publish` do.
+        managed[idx].start()?;
+        let gate = StartupGate::after(role, plan);
+        wait_for_gate(managed, idx, &gate, shared_ops, cancel).await?;
     }
 
     Ok(())
@@ -287,7 +475,7 @@ async fn monitor_children(
     mut reload: TlsReloadSignal,
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
-        poll_children_and_publish(managed, shared_ops).await?;
+        poll_children_and_publish(managed, shared_ops, cancel).await?;
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
             () = tokio::time::sleep(STEADY_POLL_INTERVAL) => {}
@@ -520,61 +708,19 @@ fn can_retry_store_probe(error: &SupervisorError) -> bool {
     )
 }
 
-fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
-    match role {
-        ServiceRole::Ingest => plan
-            .ingest_control_addr
-            .map_or(StartupGate::None, |control_addr| {
-                StartupGate::CanonicalPrimaryAndControl {
-                    canonical_path: plan.canonical_path.clone(),
-                    control_addr: loopback_connect_addr(control_addr),
-                }
-            }),
-        ServiceRole::Projector => {
-            plan.wallet_path
-                .clone()
-                .map_or(StartupGate::None, |wallet_path| {
-                    StartupGate::WalletPrimaryReady {
-                        wallet_path,
-                        network: plan.network,
-                    }
-                })
-        }
-        ServiceRole::Query => {
-            plan.query_listen_addr
-                .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
-                    addr: loopback_connect_addr(addr),
-                })
-        }
-        ServiceRole::Explorer => {
-            plan.explorer_listen_addr
-                .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
-                    addr: loopback_connect_addr(addr),
-                })
-        }
-        // Nothing waits for the materializer: the Explorer attaches its views
-        // once they exist.
-        ServiceRole::Materializer
-        | ServiceRole::CompatLightwalletd
-        | ServiceRole::CompatCipherscan => StartupGate::None,
-    }
-}
-
-/// Roles whose unexpected exit the supervisor drops instead of draining the
-/// group, because no other role depends on them.
-const fn role_is_optional(role: ServiceRole) -> bool {
-    matches!(role, ServiceRole::Materializer)
-}
-
+/// Waits until `gate`, set after the role at `owner`, opens. A role whose
+/// failure is its own can stop before its gate opens; the roles after it then
+/// start without waiting for its restart.
 async fn wait_for_gate(
     managed: &mut [ManagedChild],
+    owner: usize,
     gate: &StartupGate,
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
-        poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await? {
+        poll_children_and_publish(managed, shared_ops, cancel).await?;
+        if managed.get(owner).is_some_and(ManagedChild::is_down) || gate_satisfied(gate).await? {
             return Ok(());
         }
         tokio::select! {
@@ -618,11 +764,8 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
     }
 }
 
-fn spawn_role_process(
-    exe_path: &Path,
-    entry: &ManagedChild,
-) -> Result<tokio::process::Child, SupervisorError> {
-    let mut cmd = Command::new(exe_path);
+fn spawn_role_process(entry: &ManagedChild) -> Result<tokio::process::Child, SupervisorError> {
+    let mut cmd = Command::new(&entry.program);
     cmd.arg("run")
         .arg(entry.spec.role.label())
         .arg("--config")
@@ -686,29 +829,43 @@ pub(crate) fn bind_to_supervisor() -> std::io::Result<()> {
 async fn poll_children_and_publish(
     managed: &mut [ManagedChild],
     shared_ops: &SharedOpsState,
+    cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
-    let mut exited_role: Option<(&'static str, ExitStatus)> = None;
+    let mut stop: Option<SupervisorError> = None;
     for entry in managed.iter_mut() {
+        // A snapshot refresh can take long enough for shutdown to begin
+        // mid-poll, and a role started then would only be stopped again.
+        if !cancel.is_cancelled()
+            && let Some(after) = entry.restart_if_due()
+            && let Some(error) = deployment_stop(entry, &after)
+        {
+            stop = Some(error);
+            break;
+        }
         let Some(child) = entry.process.as_mut() else {
             continue;
         };
         match child.try_wait() {
             Ok(Some(status)) => {
-                "exited".clone_into(&mut entry.snapshot.state);
-                entry.snapshot.ready = false;
-                entry.snapshot.served_chain = None;
-                entry.snapshot.detail = Some(format!("exited with {status}"));
-                if role_is_optional(entry.spec.role) {
-                    tracing::error!(
-                        target: "zinder::supervisor",
-                        role = entry.spec.role.label(),
-                        status = %status,
-                        "supervised optional role exited; the other roles keep running"
-                    );
-                    entry.process = None;
+                entry.process = None;
+                if entry.spec.failure_scope == FailureScope::Role {
+                    let after =
+                        entry.record_failure(format!("exited with {status}"), exit_code(status));
+                    if let Some(error) = deployment_stop(entry, &after) {
+                        stop = Some(error);
+                        break;
+                    }
                     continue;
                 }
-                exited_role = Some((entry.spec.role.label(), status));
+                mark_exited(
+                    &mut entry.snapshot,
+                    format!("exited with {status}"),
+                    exit_code(status),
+                );
+                stop = Some(SupervisorError::ChildExited {
+                    role: entry.spec.role.label(),
+                    status,
+                });
                 break;
             }
             Ok(None) => {}
@@ -722,10 +879,10 @@ async fn poll_children_and_publish(
         refresh_child_snapshot(entry).await;
     }
 
-    if let Some((role, status)) = exited_role {
+    if let Some(error) = stop {
         let snapshots = managed.iter().map(|entry| entry.snapshot.clone()).collect();
         shared_ops.update(StartupStage::Failed, snapshots);
-        return Err(SupervisorError::ChildExited { role, status });
+        return Err(error);
     }
 
     let stage = compute_startup_stage(managed);
@@ -734,11 +891,39 @@ async fn poll_children_and_publish(
     Ok(())
 }
 
+/// The error that stops the deployment when a role that fails alone stays
+/// down while the supervisor's `/readyz` waits for it.
+///
+/// Such a role would otherwise hold the deployment out of rotation for good
+/// while its liveness probe passes.
+fn deployment_stop(entry: &ManagedChild, after: &AfterFailure) -> Option<SupervisorError> {
+    match after {
+        AfterFailure::StayDown if entry.spec.required_for_readyz => {
+            Some(SupervisorError::RestartsExhausted {
+                role: entry.spec.role.label(),
+                restarts: entry.restart.failures_in_a_row.saturating_sub(1),
+                last_exit: entry.snapshot.last_exit.clone().unwrap_or_default(),
+            })
+        }
+        AfterFailure::StayDown | AfterFailure::Restart => None,
+    }
+}
+
+/// The status a shell reports for `status`: the exit code, or 128 plus the
+/// signal that ended the process.
+fn exit_code(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return Some(128 + signal);
+        }
+    }
+    status.code()
+}
+
 async fn refresh_child_snapshot(entry: &mut ManagedChild) {
-    let serves_wallet_chain = matches!(
-        entry.spec.role,
-        ServiceRole::Query | ServiceRole::CompatLightwalletd
-    );
+    let serves_wallet_chain = entry.spec.role.definition().reports_served_chain;
     let (readyz, served_chain) = tokio::join!(fetch_child_readyz(entry.ops_addr), async {
         if serves_wallet_chain {
             fetch_child_served_chain(entry.ops_addr).await
@@ -766,11 +951,14 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
             (ready, ChildReadyzPayload::default(), Some(detail))
         }
     };
+    // A role can answer before it advertises anything: a PostgreSQL
+    // `zinder-query` publishes its capabilities only once it opens the store.
     if !entry.snapshot.capabilities_loaded
+        && entry.spec.role.definition().advertises_capabilities
         && let Some(capabilities) = fetch_child_capabilities(entry.ops_addr).await
     {
+        entry.snapshot.capabilities_loaded = !capabilities.is_empty();
         entry.snapshot.capabilities = capabilities;
-        entry.snapshot.capabilities_loaded = true;
     }
     entry.snapshot.ready = is_ready;
     entry.snapshot.state = if is_ready {
@@ -785,22 +973,64 @@ async fn refresh_child_snapshot(entry: &mut ManagedChild) {
     entry.snapshot.detail = detail;
 }
 
+/// Replaces what a stopped role last reported with how it stopped.
+fn mark_exited(snapshot: &mut RoleOpsSnapshot, reason: String, exit_code: Option<i32>) {
+    "exited".clone_into(&mut snapshot.state);
+    snapshot.ready = false;
+    snapshot.cause = None;
+    snapshot.phase = None;
+    snapshot.current_height = None;
+    snapshot.target_height = None;
+    snapshot.served_chain = None;
+    // Its routes leave with it, so the supervisor stops advertising them.
+    snapshot.capabilities.clear();
+    snapshot.capabilities_loaded = false;
+    snapshot.restart_attempt = None;
+    snapshot.detail = Some(reason.clone());
+    snapshot.last_exit = Some(reason);
+    // A role that fails to start has no exit status, and the metric keeps
+    // reporting its last process's.
+    if exit_code.is_some() {
+        snapshot.last_exit_code = exit_code;
+    }
+}
+
+/// Reports a stopped role that the supervisor restarts after `delay`.
+fn mark_restarting(snapshot: &mut RoleOpsSnapshot, attempt: u32, delay: Duration) {
+    "restarting".clone_into(&mut snapshot.state);
+    snapshot.restart_attempt = Some(attempt);
+    snapshot.detail = Some(format!(
+        "{}; restart {attempt} in {} ms",
+        snapshot.last_exit.as_deref().unwrap_or_default(),
+        delay.as_millis()
+    ));
+}
+
+/// Reports a restarted role as starting until it answers its `/readyz`.
+fn mark_restarted(snapshot: &mut RoleOpsSnapshot) {
+    "starting".clone_into(&mut snapshot.state);
+    snapshot.restart_attempt = None;
+    snapshot.detail = None;
+}
+
 fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
-    let role_ready = |kind: ServiceRole| -> bool {
+    // The role table's order decides which stage wins when several roles
+    // that name one are not ready yet.
+    let pending_stage = ServiceRole::ALL.iter().find_map(|&role| {
+        let stage = role.definition().startup_stage?;
         managed
             .iter()
-            .find(|entry| entry.spec.role == kind)
-            .is_none_or(|entry| entry.snapshot.ready)
-    };
-    if !role_ready(ServiceRole::Ingest) {
-        return StartupStage::BootstrappingCanonical;
-    }
-    if !role_ready(ServiceRole::Projector) {
-        return StartupStage::CatchingUpWalletProjection;
+            .any(|entry| {
+                entry.spec.role == role && entry.snapshot.required && !entry.snapshot.ready
+            })
+            .then_some(stage)
+    });
+    if let Some(stage) = pending_stage {
+        return stage;
     }
     if managed
         .iter()
-        .any(|entry| entry.spec.required_for_readyz && !entry.snapshot.ready)
+        .any(|entry| entry.snapshot.required && !entry.snapshot.ready)
     {
         return StartupStage::WaitingForServingListeners;
     }
@@ -918,20 +1148,19 @@ mod tests {
                 role,
                 non_secret_toml: String::new(),
                 secret_env: std::collections::BTreeMap::new(),
+                failure_scope: FailureScope::Deployment,
                 required_for_readyz: true,
                 validation_config: zinder_runtime::ZinderConfig::default(),
             },
+            program: PathBuf::from("/bin/sh"),
             config_file: PathBuf::new(),
             ops_addr,
             process: None,
             snapshot: RoleOpsSnapshot::starting(role, true, Some(ops_addr)),
+            restart: RestartState::new(RestartPolicy::DEFAULT),
             #[cfg(target_os = "linux")]
             isolated_process_group: false,
         }
-    }
-
-    fn free_loopback_addr() -> io::Result<SocketAddr> {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()
     }
 
     /// Polls `managed`, then answers the supervisor's own `/readyz`.
@@ -946,9 +1175,8 @@ mod tests {
             compute_startup_stage(managed),
             managed.iter().map(|entry| entry.snapshot.clone()).collect(),
         );
-        let supervisor_addr = free_loopback_addr()?;
-        let supervisor = spawn_supervisor_ops(supervisor_addr, shared).await?;
-        let (status, body) = crate::ops::http_get_localhost(supervisor_addr, "/readyz")
+        let supervisor = spawn_supervisor_ops((Ipv4Addr::LOCALHOST, 0).into(), shared).await?;
+        let (status, body) = crate::ops::http_get_localhost(supervisor.local_addr()?, "/readyz")
             .await
             .map_err(|error| eyre::eyre!(error))?;
         supervisor.shutdown().await?;
@@ -962,9 +1190,8 @@ mod tests {
         let readiness = zinder_runtime::Readiness::new(
             zinder_runtime::ReadinessState::serving_pair_stale(2, 42, Some(109)),
         );
-        let query_addr = free_loopback_addr()?;
         let query = zinder_runtime::spawn_ops_endpoint(
-            query_addr,
+            (Ipv4Addr::LOCALHOST, 0).into(),
             zinder_runtime::OpsServer {
                 service_name: "zinder-query",
                 service_version: env!("CARGO_PKG_VERSION"),
@@ -974,7 +1201,7 @@ mod tests {
             readiness,
         )
         .await?;
-        let mut managed = vec![polled_child(ServiceRole::Query, query_addr)];
+        let mut managed = vec![polled_child(ServiceRole::Query, query.local_addr()?)];
 
         let (status, body) = aggregate_readyz(&mut managed).await?;
         query.shutdown().await?;
@@ -1021,7 +1248,16 @@ mod tests {
         Ok(())
     }
 
+    /// A child running `script`, with the failure scope its role has in the
+    /// `explorer` preset's writer plan.
     fn managed_child(role: ServiceRole, script: &str) -> std::io::Result<ManagedChild> {
+        let launched = [
+            ServiceRole::Ingest,
+            ServiceRole::Materializer,
+            ServiceRole::Projector,
+        ];
+        let failure_scope = role.failure_scope(&launched);
+        let required_for_readyz = role.required_for_readyz(&launched);
         let process = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1036,13 +1272,17 @@ mod tests {
                 role,
                 non_secret_toml: String::new(),
                 secret_env: std::collections::BTreeMap::new(),
-                required_for_readyz: role != ServiceRole::Materializer,
+                failure_scope,
+                required_for_readyz,
                 validation_config: zinder_runtime::ZinderConfig::default(),
             },
+            // A restart runs `sh run <role> ...`, which exits at once.
+            program: PathBuf::from("/bin/sh"),
             config_file: PathBuf::new(),
             ops_addr,
             process: Some(process),
-            snapshot: RoleOpsSnapshot::starting(role, role != ServiceRole::Materializer, None),
+            snapshot: RoleOpsSnapshot::starting(role, required_for_readyz, None),
+            restart: RestartState::new(RestartPolicy::DEFAULT),
             #[cfg(target_os = "linux")]
             isolated_process_group: false,
         })
@@ -1058,7 +1298,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_materializer_exit_is_dropped_while_the_wallet_roles_keep_running()
+    async fn a_materializer_exit_awaits_its_restart_while_the_wallet_roles_keep_running()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut managed = vec![
             managed_child(ServiceRole::Materializer, "exit 3")?,
@@ -1066,19 +1306,17 @@ mod tests {
         ];
         let shared = shared_ops(&managed);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while managed[0].snapshot.state != "exited" {
-            poll_children_and_publish(&mut managed, &shared).await?;
+        while !managed[0].is_down() {
+            poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
             if tokio::time::Instant::now() >= deadline {
                 return Err("the materializer exit was never observed".into());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        poll_children_and_publish(&mut managed, &shared).await?;
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
 
-        assert!(
-            managed[0].process.is_none(),
-            "the exited materializer is dropped"
-        );
+        assert_eq!(managed[0].snapshot.state, "restarting");
+        assert_eq!(managed[0].snapshot.restart_attempt, Some(1));
         let projector = managed[1]
             .process
             .as_mut()
@@ -1099,7 +1337,8 @@ mod tests {
         let shared = shared_ops(&managed);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            match poll_children_and_publish(&mut managed, &shared).await {
+            match poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await
+            {
                 Err(SupervisorError::ChildExited { role, .. }) => {
                     assert_eq!(role, ServiceRole::Projector.label());
                     return Ok(());
@@ -1110,25 +1349,6 @@ mod tests {
                 }
                 Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
-        }
-    }
-
-    #[test]
-    fn only_the_materializer_leaves_the_group_running_when_it_exits() {
-        assert!(role_is_optional(ServiceRole::Materializer));
-        for role in [
-            ServiceRole::Ingest,
-            ServiceRole::Projector,
-            ServiceRole::Query,
-            ServiceRole::CompatLightwalletd,
-            ServiceRole::Explorer,
-            ServiceRole::CompatCipherscan,
-        ] {
-            assert!(
-                !role_is_optional(role),
-                "{} must drain the group",
-                role.label()
-            );
         }
     }
 
@@ -1211,13 +1431,16 @@ mod tests {
         let sandbox = TempDir::new()?;
         let plan = wallet_serve_plan(sandbox.path())?;
         publish_ready_wallet(planned_wallet_path(&plan)?)?;
-        let mut managed = [polled_child(ServiceRole::Projector, free_loopback_addr()?)];
+        let mut managed = [polled_child(
+            ServiceRole::Projector,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )];
         let shared = shared_ops(&managed);
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = StartupGate::after(ServiceRole::Projector, &plan);
 
         tokio::time::timeout(
             Duration::from_secs(5),
-            wait_for_gate(&mut managed, &gate, &shared, &CancellationToken::new()),
+            wait_for_gate(&mut managed, 0, &gate, &shared, &CancellationToken::new()),
         )
         .await
         .map_err(|_| eyre::eyre!("readers waited for the projector to report ready"))??;
@@ -1233,7 +1456,7 @@ mod tests {
         let sandbox = TempDir::new()?;
         let plan = wallet_serve_plan(sandbox.path())?;
         let wallet_path = planned_wallet_path(&plan)?;
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = StartupGate::after(ServiceRole::Projector, &plan);
         assert!(!gate_satisfied(&gate).await?);
 
         let ready_path = sandbox.path().join("ready-wallet");
@@ -1269,7 +1492,7 @@ mod tests {
         std::fs::write(wallet_path.join("CURRENT"), "MANIFEST-000001\n")?;
         assert!(RocksDbWalletSecondary::primary_is_ready(wallet_path, plan.network).is_err());
 
-        let gate = startup_gate_after(ServiceRole::Projector, &plan);
+        let gate = StartupGate::after(ServiceRole::Projector, &plan);
         assert!(!gate_satisfied(&gate).await?);
         assert_eq!(gate.poll_interval(), STORE_POLL_INTERVAL);
         Ok(())
@@ -1303,11 +1526,625 @@ mod tests {
                 checked += 1;
             }
             waits_for_a_listener |= matches!(
-                startup_gate_after(spec.role, &plan),
+                StartupGate::after(spec.role, &plan),
                 StartupGate::TcpEndpoint { .. }
             );
         }
         assert_eq!(checked, 3);
+        Ok(())
+    }
+
+    /// Writes an executable stand-in for the `zinder` binary that runs
+    /// `body` whatever role it is asked to run.
+    fn role_program(dir: &Path, name: &str, body: &str) -> io::Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(path)
+    }
+
+    /// Restarts at once and gives up after `limit` restarts in a row.
+    const fn quick_restarts(limit: u32) -> RestartPolicy {
+        RestartPolicy {
+            first_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(40),
+            limit,
+            stable_after: Duration::from_secs(3600),
+        }
+    }
+
+    /// Starts a stand-in for `spec`'s role: `program` as its process, and an
+    /// ops endpoint that reports ready and advertises `capabilities`. The
+    /// endpoint outlives the process, so a restarted process answers again.
+    async fn running_role(
+        spec: &RoleLaunchSpec,
+        program: &Path,
+        capabilities: &[&'static str],
+    ) -> eyre::Result<(ManagedChild, zinder_runtime::OpsEndpointHandle)> {
+        let endpoint = zinder_runtime::spawn_ops_endpoint(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            zinder_runtime::OpsServer {
+                service_name: spec.role.service_name(),
+                service_version: env!("CARGO_PKG_VERSION"),
+                network_name: "zcash-regtest",
+                advertised_capabilities: Arc::from(capabilities),
+            },
+            zinder_runtime::Readiness::new(zinder_runtime::ReadinessState::ready(None)),
+        )
+        .await?;
+        let ops_addr = endpoint.local_addr()?;
+        let mut child = ManagedChild {
+            spec: spec.clone(),
+            program: program.to_path_buf(),
+            config_file: PathBuf::new(),
+            ops_addr,
+            process: None,
+            snapshot: RoleOpsSnapshot::starting(
+                spec.role,
+                spec.required_for_readyz,
+                Some(ops_addr),
+            ),
+            restart: RestartState::new(quick_restarts(5)),
+            #[cfg(target_os = "linux")]
+            isolated_process_group: false,
+        };
+        child.start()?;
+        Ok((child, endpoint))
+    }
+
+    /// Answers `path` on the supervisor's operational endpoint over `shared`.
+    async fn supervisor_get(
+        shared: &SharedOpsState,
+        path: &str,
+    ) -> eyre::Result<(StatusCode, serde_json::Value)> {
+        let supervisor =
+            spawn_supervisor_ops((Ipv4Addr::LOCALHOST, 0).into(), shared.clone()).await?;
+        let (status, body) = crate::ops::http_get_localhost(supervisor.local_addr()?, path)
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        supervisor.shutdown().await?;
+        Ok((status, serde_json::from_str(&body)?))
+    }
+
+    fn readyz_role(
+        readyz: &serde_json::Value,
+        role: ServiceRole,
+    ) -> eyre::Result<&serde_json::Value> {
+        readyz["roles"]
+            .as_array()
+            .and_then(|roles| roles.iter().find(|entry| entry["role"] == role.label()))
+            .ok_or_else(|| eyre::eyre!("{} is missing from /readyz", role.label()))
+    }
+
+    fn advertises(healthz: &serde_json::Value, capability: &str) -> bool {
+        healthz["capabilities"]
+            .as_array()
+            .is_some_and(|capabilities| capabilities.iter().any(|entry| entry == capability))
+    }
+
+    /// Polls `managed` until `role` runs ready again, and returns the
+    /// supervisor's `/healthz` then.
+    async fn await_ready_again(
+        managed: &mut [ManagedChild],
+        shared: &SharedOpsState,
+        role: ServiceRole,
+    ) -> eyre::Result<serde_json::Value> {
+        let index = managed
+            .iter()
+            .position(|entry| entry.spec.role == role)
+            .ok_or_else(|| eyre::eyre!("{} is not planned", role.label()))?;
+        poll_until_state(managed, shared, index, "ready").await??;
+        Ok(supervisor_get(shared, "/healthz").await?.1)
+    }
+
+    /// Kills the running `role` in `managed` and polls until the supervisor
+    /// holds it down.
+    async fn kill_and_await_down(
+        managed: &mut [ManagedChild],
+        shared: &SharedOpsState,
+        role: ServiceRole,
+    ) -> eyre::Result<()> {
+        let index = managed
+            .iter()
+            .position(|entry| entry.spec.role == role)
+            .ok_or_else(|| eyre::eyre!("{} is not planned", role.label()))?;
+        managed[index]
+            .process
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("{} is not running", role.label()))?
+            .start_kill()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !managed[index].is_down() {
+            poll_children_and_publish(managed, shared, &CancellationToken::new()).await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(eyre::eyre!("the {} exit was never observed", role.label()));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+
+    /// Killing the Explorer or Cipherscan in the `RocksDB` `explorer` preset
+    /// leaves the wallet ready, and the supervisor restarts the killed role.
+    ///
+    /// Neither role holds the supervisor's `/readyz`. An exit withdraws only
+    /// that role's routes: every other role keeps running and advertising
+    /// its capabilities, and the supervisor's `/readyz` stays ready. After
+    /// the restart delay, the role runs again and its routes return.
+    #[tokio::test]
+    async fn killing_the_explorer_or_cipherscan_leaves_the_wallet_ready_and_restarts_it()
+    -> eyre::Result<()> {
+        use zinder_proto::capabilities::{
+            CHAIN_READ_VISIBLE_TIP_BLOCK_V1, EXPLORER_SERVER_INFO_V1,
+        };
+
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
+        for killed in [ServiceRole::Explorer, ServiceRole::CompatCipherscan] {
+            // Cipherscan advertises no capability, so its exit withdraws none.
+            let advertised = killed.definition().advertises_capabilities;
+            let mut managed = Vec::new();
+            let mut endpoints = Vec::new();
+            for spec in &plan.roles {
+                let capabilities: &[&'static str] = if spec.role == killed {
+                    &[EXPLORER_SERVER_INFO_V1]
+                } else {
+                    &[CHAIN_READ_VISIBLE_TIP_BLOCK_V1]
+                };
+                let (child, endpoint) = running_role(spec, &program, capabilities).await?;
+                managed.push(child);
+                endpoints.push(endpoint);
+            }
+            let shared = shared_ops(&managed);
+            poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+            let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+            assert_eq!(status, StatusCode::OK, "{readyz}");
+            assert_eq!(readyz_role(&readyz, killed)?["required"], false, "{readyz}");
+            let healthz = supervisor_get(&shared, "/healthz").await?.1;
+            assert_eq!(advertises(&healthz, EXPLORER_SERVER_INFO_V1), advertised);
+
+            kill_and_await_down(&mut managed, &shared, killed).await?;
+
+            let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+            assert_eq!(status, StatusCode::OK, "{readyz}");
+            assert_eq!(readyz["status"], "ready");
+            assert_eq!(readyz["phase"], "ready");
+            let killed_role = readyz_role(&readyz, killed)?;
+            assert_eq!(killed_role["state"], "restarting", "{readyz}");
+            assert_eq!(killed_role["restart_attempt"], 1, "{readyz}");
+            assert_eq!(killed_role["restarts"], 0, "{readyz}");
+            assert!(
+                killed_role["last_exit"]
+                    .as_str()
+                    .is_some_and(|last_exit| last_exit.contains("signal")),
+                "{readyz}"
+            );
+            assert_eq!(killed_role["required"], false, "{readyz}");
+            let healthz = supervisor_get(&shared, "/healthz").await?.1;
+            assert!(
+                !advertises(&healthz, EXPLORER_SERVER_INFO_V1),
+                "the killed {} still advertises its capability",
+                killed.label()
+            );
+            assert!(
+                advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+                "{healthz}"
+            );
+            for entry in &mut managed {
+                if entry.spec.role != killed {
+                    let process = entry
+                        .process
+                        .as_mut()
+                        .ok_or_else(|| eyre::eyre!("{} was dropped", entry.spec.role.label()))?;
+                    assert!(
+                        process.try_wait()?.is_none(),
+                        "{} stopped",
+                        entry.spec.role.label()
+                    );
+                }
+            }
+
+            let healthz = await_ready_again(&mut managed, &shared, killed).await?;
+            assert_eq!(advertises(&healthz, EXPLORER_SERVER_INFO_V1), advertised);
+            let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+            assert_eq!(status, StatusCode::OK, "{readyz}");
+            let restarted = readyz_role(&readyz, killed)?;
+            assert_eq!(restarted["state"], "ready", "{readyz}");
+            assert_eq!(restarted["restarts"], 1, "{readyz}");
+            assert!(restarted.get("restart_attempt").is_none(), "{readyz}");
+            for endpoint in endpoints {
+                endpoint.shutdown().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The Explorer as the deployment's only PostgreSQL reader stops the
+    /// deployment when it exits, so the supervisor withdraws readiness.
+    #[tokio::test]
+    async fn the_explorer_as_the_only_postgres_reader_withdraws_readiness_when_it_exits()
+    -> eyre::Result<()> {
+        let scope = crate::config::ConfigScope::serve(crate::cli::ConfigScopeArgs {
+            preset: Some(crate::cli::Preset::Explorer),
+            readers_only: true,
+            full_blocks: false,
+            data_dir: None,
+            config_path: None,
+        });
+        let plan = crate::config::prepare_supervision_plan_with_env(
+            &scope,
+            [
+                ("ZINDER_NETWORK__NAME", "zcash-testnet"),
+                ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
+                ("ZINDER_STORAGE__ENGINE", "postgres"),
+                ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
+                (
+                    "ZINDER_STORAGE__POSTGRES__READ_URL",
+                    "postgres://reader:read-secret@127.0.0.1:6432/zinder",
+                ),
+                ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "s3"),
+                (
+                    "ZINDER_STORAGE__SEGMENT_STORE__ENDPOINT",
+                    "https://r2.example.invalid",
+                ),
+                ("ZINDER_STORAGE__SEGMENT_STORE__BUCKET", "zinder-segments"),
+                ("ZINDER_STORAGE__SEGMENT_STORE__ACCESS_KEY_ID", "s3-key"),
+                (
+                    "ZINDER_STORAGE__SEGMENT_STORE__SECRET_ACCESS_KEY",
+                    "s3-secret",
+                ),
+            ]
+            .map(|(name, entry)| (name.to_owned(), entry.to_owned())),
+        )?;
+        let [spec] = plan.roles.as_slice() else {
+            return Err(eyre::eyre!("expected one role, planned {:?}", plan.roles));
+        };
+        assert_eq!(spec.role, ServiceRole::Explorer);
+        assert_eq!(spec.failure_scope, FailureScope::Deployment);
+
+        let sandbox = TempDir::new()?;
+        let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
+        let (child, endpoint) = running_role(spec, &program, &[]).await?;
+        let mut managed = vec![child];
+        let shared = shared_ops(&managed);
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        assert_eq!(supervisor_get(&shared, "/readyz").await?.0, StatusCode::OK);
+
+        managed[0]
+            .process
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("the Explorer is not running"))?
+            .start_kill()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await
+            {
+                Err(SupervisorError::ChildExited { role, .. }) => {
+                    assert_eq!(role, ServiceRole::Explorer.label());
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+                Ok(()) if tokio::time::Instant::now() >= deadline => {
+                    return Err(eyre::eyre!("the Explorer exit was never observed"));
+                }
+                Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+
+        let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{readyz}");
+        assert_eq!(readyz["status"], "not_ready");
+        assert_eq!(readyz["phase"], "failed");
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A role whose failure is its own can exit before its gate opens; the
+    /// roles after it then start instead of waiting for it forever.
+    #[tokio::test]
+    async fn an_isolated_role_that_exits_before_its_gate_opens_releases_the_next_role()
+    -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Explorer)
+            .ok_or_else(|| eyre::eyre!("the explorer preset plans the Explorer"))?;
+        let mut managed = [managed_child(ServiceRole::Explorer, "exit 3")?];
+        managed[0].spec = spec.clone();
+        managed[0].snapshot.required = spec.required_for_readyz;
+        assert_eq!(managed[0].spec.failure_scope, FailureScope::Role);
+        let gate = StartupGate::after(ServiceRole::Explorer, &plan);
+        assert!(matches!(gate, StartupGate::TcpEndpoint { .. }));
+        let shared = shared_ops(&managed);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_gate(&mut managed, 0, &gate, &shared, &CancellationToken::new()),
+        )
+        .await
+        .map_err(|_| eyre::eyre!("the next role waited for an exited Explorer"))??;
+
+        assert!(managed[0].is_down());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_delays_double_up_to_the_ceiling_and_stop_at_the_limit() {
+        let delays: Vec<_> = (0..=6)
+            .map(|attempt| RestartPolicy::DEFAULT.delay(attempt))
+            .collect();
+        assert_eq!(
+            delays,
+            [None, Some(1), Some(2), Some(4), Some(8), Some(16), None]
+                .map(|secs| secs.map(Duration::from_secs))
+        );
+        let capped = RestartPolicy {
+            limit: 40,
+            ..RestartPolicy::DEFAULT
+        };
+        assert_eq!(capped.delay(6), Some(Duration::from_secs(30)));
+        assert_eq!(capped.delay(40), Some(Duration::from_secs(30)));
+    }
+
+    /// Polls `managed` until the role at `index` reaches `state`, or until a
+    /// poll fails.
+    async fn poll_until_state(
+        managed: &mut [ManagedChild],
+        shared: &SharedOpsState,
+        index: usize,
+        state: &str,
+    ) -> eyre::Result<Result<(), SupervisorError>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while managed[index].snapshot.state != state {
+            if let Err(error) =
+                poll_children_and_publish(managed, shared, &CancellationToken::new()).await
+            {
+                return Ok(Err(error));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(eyre::eyre!(
+                    "the role never reached `{state}`; it is `{}`",
+                    managed[index].snapshot.state
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(Ok(()))
+    }
+
+    /// An Explorer that keeps failing stops restarting at the limit and
+    /// reports why, while the deployment stays ready.
+    #[tokio::test]
+    async fn a_role_that_keeps_failing_stays_down_and_reports_why() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Explorer)
+            .ok_or_else(|| eyre::eyre!("the explorer preset plans the Explorer"))?;
+        let program = role_program(sandbox.path(), "role.sh", "exit 3")?;
+        let (mut child, endpoint) = running_role(spec, &program, &[]).await?;
+        child.restart.policy = quick_restarts(2);
+        let mut managed = [child];
+        let shared = shared_ops(&managed);
+
+        poll_until_state(&mut managed, &shared, 0, "exited").await??;
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+
+        let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+        assert_eq!(status, StatusCode::OK, "{readyz}");
+        let explorer = readyz_role(&readyz, ServiceRole::Explorer)?;
+        assert_eq!(explorer["restarts"], 2, "{readyz}");
+        assert_eq!(
+            explorer["last_exit"], "exited with exit status: 3",
+            "{readyz}"
+        );
+        assert_eq!(
+            explorer["detail"],
+            "exited with exit status: 3; stopped restarting after 2 restarts in a row",
+            "{readyz}"
+        );
+        assert!(managed[0].process.is_none());
+
+        let supervisor =
+            spawn_supervisor_ops((Ipv4Addr::LOCALHOST, 0).into(), shared.clone()).await?;
+        let (_, metrics) = crate::ops::http_get_localhost(supervisor.local_addr()?, "/metrics")
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        supervisor.shutdown().await?;
+        let sample = |name: &str| {
+            metrics.lines().find(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && line.contains(&format!("role=\"{}\"", ServiceRole::Explorer.label()))
+            })
+        };
+        assert!(
+            sample("zinder_supervisor_role_restarts_total")
+                .is_some_and(|line| line.ends_with(" 2")),
+            "{metrics}"
+        );
+        assert!(
+            sample("zinder_supervisor_role_last_exit_code")
+                .is_some_and(|line| line.ends_with(" 3")),
+            "{metrics}"
+        );
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A role that answers before it advertises anything, as a `PostgreSQL`
+    /// `zinder-query` does until it opens the store, joins `/healthz` once it
+    /// publishes its capabilities.
+    #[tokio::test]
+    async fn capabilities_published_after_startup_reach_healthz() -> eyre::Result<()> {
+        use zinder_proto::capabilities::CHAIN_READ_VISIBLE_TIP_BLOCK_V1;
+
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Wallet)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Query)
+            .ok_or_else(|| eyre::eyre!("the wallet preset plans zinder-query"))?;
+        let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
+        let (child, endpoint) = running_role(spec, &program, &[]).await?;
+        let mut managed = [child];
+        let shared = shared_ops(&managed);
+
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        assert_eq!(managed[0].snapshot.state, "ready");
+        let healthz = supervisor_get(&shared, "/healthz").await?.1;
+        assert!(
+            !advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+            "{healthz}"
+        );
+
+        endpoint.advertise_capabilities(Arc::from([CHAIN_READ_VISIBLE_TIP_BLOCK_V1]));
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        let healthz = supervisor_get(&shared, "/healthz").await?.1;
+        assert!(
+            advertises(&healthz, CHAIN_READ_VISIBLE_TIP_BLOCK_V1),
+            "{healthz}"
+        );
+
+        if let Some(mut process) = managed[0].process.take() {
+            process.kill().await?;
+        }
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A restart that cannot start the process counts toward the limit, and
+    /// a role held down at the limit is never started again.
+    #[tokio::test]
+    async fn a_role_that_cannot_start_again_stays_down_at_the_limit() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Explorer)
+            .ok_or_else(|| eyre::eyre!("the explorer preset plans the Explorer"))?;
+        let program = role_program(sandbox.path(), "role.sh", "exit 3")?;
+        let (mut child, endpoint) = running_role(spec, &program, &[]).await?;
+        child.restart.policy = quick_restarts(2);
+        child.program = sandbox.path().join("missing");
+        let mut managed = [child];
+        let shared = shared_ops(&managed);
+
+        poll_until_state(&mut managed, &shared, 0, "exited").await??;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        }
+
+        let explorer = &managed[0];
+        assert!(explorer.process.is_none());
+        assert!(explorer.restart.restart_at.is_none());
+        assert_eq!(explorer.snapshot.state, "exited");
+        assert_eq!(explorer.snapshot.restarts, 2);
+        assert_eq!(explorer.snapshot.last_exit_code, Some(3));
+        let detail = explorer.snapshot.detail.as_deref().unwrap_or_default();
+        assert!(detail.starts_with("failed to start: "), "{detail}");
+        assert!(
+            detail.ends_with("; stopped restarting after 2 restarts in a row"),
+            "{detail}"
+        );
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// A run that lasts long enough ends the row of failures, so the next
+    /// restart waits the first delay again.
+    #[tokio::test]
+    async fn a_stable_run_resets_the_restart_delay() -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = serve_plan(sandbox.path(), crate::cli::Preset::Explorer)?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::Explorer)
+            .ok_or_else(|| eyre::eyre!("the explorer preset plans the Explorer"))?;
+        let program = role_program(sandbox.path(), "role.sh", "exec sleep 30")?;
+        let (mut child, endpoint) = running_role(spec, &program, &[]).await?;
+        child.restart.policy = RestartPolicy {
+            stable_after: Duration::from_millis(50),
+            ..quick_restarts(5)
+        };
+        child.restart.failures_in_a_row = 4;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let after = child.record_failure("exited with signal: 9".to_owned(), Some(137));
+        assert!(matches!(after, AfterFailure::Restart));
+        assert_eq!(child.restart.failures_in_a_row, 1);
+        assert_eq!(child.snapshot.restart_attempt, Some(1));
+
+        child.restart.started_at = Some(Instant::now());
+        child.record_failure("exited with signal: 9".to_owned(), Some(137));
+        assert_eq!(child.restart.failures_in_a_row, 2);
+        assert_eq!(child.snapshot.restart_attempt, Some(2));
+
+        if let Some(mut process) = child.process.take() {
+            process.kill().await?;
+        }
+        endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    /// Lightwalletd compatibility beside `zinder-query` holds `/readyz` while
+    /// it restarts, and stops the deployment once it stops restarting, so a
+    /// dead `:9067` never stays in rotation.
+    #[tokio::test]
+    async fn lightwalletd_holds_readiness_while_it_restarts_and_stops_the_deployment_at_the_limit()
+    -> eyre::Result<()> {
+        let sandbox = TempDir::new()?;
+        let plan = wallet_serve_plan(sandbox.path())?;
+        let spec = plan
+            .roles
+            .iter()
+            .find(|spec| spec.role == ServiceRole::CompatLightwalletd)
+            .ok_or_else(|| eyre::eyre!("the wallet preset plans lightwalletd compatibility"))?;
+        assert_eq!(spec.failure_scope, FailureScope::Role);
+        assert!(spec.required_for_readyz);
+        let running = role_program(sandbox.path(), "running.sh", "exec sleep 30")?;
+        let (mut child, endpoint) = running_role(spec, &running, &[]).await?;
+        child.restart.policy = RestartPolicy {
+            first_delay: Duration::from_secs(3600),
+            max_delay: Duration::from_secs(3600),
+            ..quick_restarts(1)
+        };
+        let mut managed = [child];
+        let shared = shared_ops(&managed);
+        poll_children_and_publish(&mut managed, &shared, &CancellationToken::new()).await?;
+        assert_eq!(supervisor_get(&shared, "/readyz").await?.0, StatusCode::OK);
+
+        kill_and_await_down(&mut managed, &shared, ServiceRole::CompatLightwalletd).await?;
+        let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{readyz}");
+        assert_eq!(
+            readyz_role(&readyz, ServiceRole::CompatLightwalletd)?["state"],
+            "restarting"
+        );
+
+        managed[0].program = role_program(sandbox.path(), "failing.sh", "exit 4")?;
+        managed[0].restart.restart_at = Some(Instant::now());
+        let outcome = poll_until_state(&mut managed, &shared, 0, "never").await?;
+        let Err(SupervisorError::RestartsExhausted { role, restarts, .. }) = outcome else {
+            return Err(eyre::eyre!(
+                "expected the deployment to stop, got {outcome:?}"
+            ));
+        };
+        assert_eq!(role, ServiceRole::CompatLightwalletd.label());
+        assert_eq!(restarts, 1);
+        let (status, readyz) = supervisor_get(&shared, "/readyz").await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{readyz}");
+        assert_eq!(readyz["phase"], "failed", "{readyz}");
+        endpoint.shutdown().await?;
         Ok(())
     }
 }

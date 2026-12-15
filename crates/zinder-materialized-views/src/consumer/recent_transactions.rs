@@ -37,7 +37,7 @@ pub const RECENT_TRANSACTIONS_CONSUMER_NAME: MaterializedViewConsumerName =
 pub const RECENT_TRANSACTIONS_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         RECENT_TRANSACTIONS_CONSUMER_NAME,
-        2,
+        3,
         &[RECENT_TRANSACTIONS_COLUMN_FAMILY],
     );
 
@@ -101,11 +101,13 @@ impl BlockKeyedConsumer for RecentTransactionsConsumer {
             let facts = &transaction.public_facts;
             let is_coinbase = facts.is_coinbase;
             let counts = facts.counts;
-            let logical_actions = counts.logical_actions();
+            let logical_actions = facts
+                .zip317_logical_actions(&block.activations, block.height)
+                .unwrap_or(0);
             let privacy_shape = facts.privacy_shape;
             let size_bytes = facts.size_bytes;
             let zip317_conventional_fee_zat =
-                zip317_conventional_fee_zat(facts, block.network, block.height);
+                zip317_conventional_fee_zat(facts, &block.activations, block.height);
             let entry = RecentTransactionEntry {
                 transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
                 block_height: block.height.value(),

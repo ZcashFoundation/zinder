@@ -2,23 +2,24 @@
 
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
+use tokio::{net::TcpListener, sync::watch, time::Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use zinder_core::{ChainEpoch, wire::encode_zinder_native_chain_name};
+use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
-    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresReaderConfig,
-    PostgresStoreError, PostgresWriterFenceStatus, PostgresWriterUpgradePark,
+    PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot,
+    PostgresWriterFenceStatus,
 };
 use zinder_query::{
-    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalReader, ServedCanonicalReader,
-    build_postgres_pool_config, build_segment_blob_store,
+    ForwardedReadConfigSection, ForwardedReadLimit, PostgresCanonicalFollowError,
+    PostgresCanonicalReader, PostgresCanonicalRefresh, ServedCanonicalReader,
+    open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
+    spawn_postgres_canonical_refresh,
 };
 use zinder_runtime::{
-    ConfigError, Readiness, ReadinessCause, ReadinessInput, ReadinessState, RuntimeService,
-    StartupPhase, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint_for,
+    ConfigError, Readiness, StartupPhase, SupervisedRuntime, SupervisedTasks,
+    spawn_ops_endpoint_for,
 };
-use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, NodeSource as _, ZebraJsonRpcSource};
-use zinder_store::RawBlobRetention;
+use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
 use super::{
     LightwalletdConfig, LightwalletdConfigError, configured_ping, configured_tip_wait,
@@ -29,8 +30,6 @@ use crate::{
     CanonicalReaderSlot, LightwalletdGrpcAdapter, NodeTipWitness, WatchTipChangeWatcher,
     mempool::PostgresMempoolSurface,
 };
-
-const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 type GrpcServer = Pin<Box<dyn Future<Output = Result<(), std::io::Error>> + Send>>;
 
@@ -47,7 +46,7 @@ pub(super) async fn run_postgres_canonical(
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let cancel = runtime.stopping();
     let mut ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatLightwalletd,
+        crate::runtime::SERVICE.name,
         config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(config.network),
@@ -69,16 +68,16 @@ pub(super) async fn run_postgres_canonical(
     };
     let last_active_lease_at = initial_fence.lease_active.then(Instant::now);
     let initial_epoch = initial_snapshot.chain_epoch();
-    let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot));
+    let pg_reader_view = Arc::new(PostgresCanonicalReader::new(initial_snapshot.clone()));
     let slot = CanonicalReaderSlot::new(ServedCanonicalReader::Postgres(pg_reader_view));
     serving_readiness
         .runtime()
         .set_served_chain_epoch(&initial_epoch);
-    publish_pg_storage_readiness(
-        &serving_readiness,
+    publish_postgres_storage_readiness(
+        &serving_readiness.dependencies(),
         &initial_fence,
         config.storage.serving_pair_staleness_ceiling,
-        &pg_reader.mempool_reader(),
+        Some(&pg_reader.mempool_reader()),
     )
     .await;
     open_storage_phase.complete();
@@ -92,12 +91,7 @@ pub(super) async fn run_postgres_canonical(
     let (server, tasks, _stop_forwarded_read_warnings) = build_server_and_tasks(
         &config,
         (&runtime, &readiness, &serving_readiness, incoming),
-        (
-            slot,
-            pg_reader,
-            EpochFloor(initial_epoch),
-            last_active_lease_at,
-        ),
+        (slot, pg_reader, initial_snapshot, last_active_lease_at),
         (source, poll_interval, tip_tx, tip_rx),
         (node_tip_witness, ops_handle, cancel),
     )?;
@@ -134,10 +128,10 @@ fn build_server_and_tasks(
         &LightWalletServingReadiness,
         TcpListener,
     ),
-    (slot, pg_reader, epoch_floor, last_active_lease_at): (
+    (slot, pg_reader, served_snapshot, last_active_lease_at): (
         CanonicalReaderSlot,
         PgCanonicalReader,
-        EpochFloor,
+        PostgresCanonicalSnapshot,
         Option<Instant>,
     ),
     (source, poll_interval, tip_tx, tip_rx): (
@@ -155,22 +149,23 @@ fn build_server_and_tasks(
     let forwarded_reads = ForwardedReadLimit::new(config.forwarded_reads);
     let (mempool, mempool_poller) =
         PostgresMempoolSurface::spawn(pg_reader.mempool_reader(), cancel.clone());
-    let publisher_handle = spawn_postgres_refresh_task(
+    let publisher_handle = spawn_postgres_canonical_refresh(
         pg_reader,
-        slot.clone(),
-        serving_readiness.clone(),
-        tip_tx,
-        RefreshTaskParams {
-            epoch_floor,
+        serving_readiness.dependencies(),
+        PostgresCanonicalRefresh {
+            served: served_snapshot,
             last_active_lease_at,
             catchup_interval: config.storage.secondary_catchup_interval,
             staleness_ceiling: config.storage.serving_pair_staleness_ceiling,
+            requires_mempool_heartbeat: true,
             cancel: cancel.clone(),
+            serving_slot: None,
         },
+        publish_to_slot(slot.clone(), tip_tx),
     );
     let adapter = LightwalletdGrpcAdapter::for_light_wallet(
         slot,
-        source.clone(),
+        source,
         config.tree_state_replay_wait,
         config.tree_state_replay_waiters_per_slot,
         forwarded_reads.clone(),
@@ -185,13 +180,12 @@ fn build_server_and_tasks(
     .with_response_compression(config.response_compression)
     .with_mempool_surface(Arc::new(mempool))
     .with_tip_change_watcher(Arc::new(WatchTipChangeWatcher::new(tip_rx)));
-    let node_probe = adapter.spawn_node_readiness_probe(
+    let node_probe = adapter.spawn_node_probe_with_tip_witness(
         serving_readiness.dependencies(),
         poll_interval,
-        cancel.clone(),
+        cancel,
+        node_tip_witness,
     );
-    let witness_task =
-        spawn_direct_node_tip_witness(source, node_tip_witness, poll_interval, cancel);
     let server = listener::serve(runtime, adapter.into_server(), incoming, config, readiness)?;
     let (forwarded_read_warnings, stop_forwarded_read_warnings) = forwarded_reads
         .spawn_refusal_warnings(
@@ -203,7 +197,6 @@ fn build_server_and_tasks(
         .with("postgres mempool poller", mempool_poller)
         .with("light-wallet node probe", node_probe)
         .with("forwarded-read refusal warnings", forwarded_read_warnings)
-        .with("node-tip witness", witness_task)
         .with_operations_endpoint(ops_handle);
     Ok((server, tasks, stop_forwarded_read_warnings))
 }
@@ -269,288 +262,42 @@ async fn open_initial_postgres_reader(
         .ok_or(ConfigError::MissingField {
             field: "storage.segment_store.backend",
         })?;
-    let pool_cfg = build_postgres_pool_config(pg_settings);
-    let blob_store = build_segment_blob_store(seg_settings)?;
-    let mut reader_cfg = PostgresReaderConfig::new(pool_cfg, blob_store, config.network);
-    reader_cfg.min_reorg_window_blocks = config.canonical_reorg_policy.reorg_window_blocks();
-    reader_cfg.require_raw_blobs =
-        config.storage.expected_raw_blob_retention != RawBlobRetention::None;
+    let reader_cfg = postgres_reader_config(
+        config.network,
+        pg_settings,
+        seg_settings,
+        &config.canonical_requirements(),
+    )?;
 
-    wait_for_ready_store(&reader_cfg, serving_readiness).await
+    open_postgres_canonical(
+        &reader_cfg,
+        config.canonical_reorg_policy,
+        &serving_readiness.dependencies(),
+    )
+    .await
+    .map_err(LightwalletdConfigError::PostgresStore)
 }
 
-async fn wait_for_ready_store(
-    reader_cfg: &PostgresReaderConfig,
-    serving_readiness: &LightWalletServingReadiness,
-) -> Result<
-    (
-        PgCanonicalReader,
-        PostgresCanonicalSnapshot,
-        PostgresWriterFenceStatus,
-    ),
-    LightwalletdConfigError,
-> {
-    let mut first_wait = true;
-    loop {
-        match PgCanonicalReader::open(reader_cfg.clone()).await {
-            Ok(opened) => return Ok(opened),
-            Err(PostgresStoreError::StoreNotReady { schema }) => {
-                if first_wait {
-                    tracing::info!(
-                        target: "zinder::compat_lightwalletd",
-                        %schema,
-                        "waiting for PostgreSQL canonical construction to become ready"
-                    );
-                    first_wait = false;
-                }
-                serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
-                tokio::time::sleep(OPEN_RETRY_INTERVAL).await;
-            }
-            Err(error) => return Err(LightwalletdConfigError::PostgresStore(error)),
-        }
-    }
-}
-
-struct RefreshTaskParams {
-    epoch_floor: EpochFloor,
-    last_active_lease_at: Option<Instant>,
-    catchup_interval: Duration,
-    staleness_ceiling: Duration,
-    cancel: CancellationToken,
-}
-
-impl RefreshTaskParams {
-    async fn within_attestation<T>(
-        &mut self,
-        readiness: &LightWalletServingReadiness,
-        work: impl Future<Output = T>,
-    ) -> Option<T> {
-        let deadline = self
-            .last_active_lease_at
-            .and_then(|last_active| last_active.checked_add(self.staleness_ceiling));
-        let Some(deadline) = deadline else {
-            return self.cancel.run_until_cancelled(work).await;
-        };
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => None,
-            () = tokio::time::sleep_until(deadline) => {
-                self.last_active_lease_at = None;
-                let dependencies = readiness.dependencies();
-                let canonical = dependencies.canonical_admission();
-                canonical.publish_input(ReadinessInput::IngestControl, ReadinessCause::WriterStatusUnavailable);
-                let mut storage = canonical.admission_state();
-                if matches!(storage.cause, ReadinessCause::ServingPairStale { .. }) {
-                    storage.cause = ReadinessCause::Ready;
-                    canonical.publish_admission(storage);
-                }
-                None
-            }
-            outcome = work => Some(outcome),
-        }
-    }
-}
-
-fn spawn_postgres_refresh_task(
-    pg_reader: PgCanonicalReader,
+/// Serves each refreshed snapshot from `slot` and announces its epoch on
+/// `tip_tx`.
+fn publish_to_slot(
     slot: CanonicalReaderSlot,
-    serving_readiness: LightWalletServingReadiness,
     tip_tx: watch::Sender<u64>,
-    mut params: RefreshTaskParams,
-) -> JoinHandle<Result<(), LightwalletdConfigError>> {
-    tokio::spawn(async move {
-        let mempool_reader = pg_reader.mempool_reader();
-        let staleness_ceiling = params.staleness_ceiling;
-        let interval = params.catchup_interval.min(staleness_ceiling / 2);
-        while !params.cancel.is_cancelled() {
-            let refresh = Box::pin(async {
-                tokio::time::sleep(interval).await;
-                pg_reader.refresh_snapshot().await
-            });
-            let Some(refreshed) = params.within_attestation(&serving_readiness, refresh).await
-            else {
-                continue;
-            };
-            match refreshed {
-                Ok((snapshot, fence)) => {
-                    let epoch = snapshot.chain_epoch();
-                    match params.epoch_floor.advance(epoch) {
-                        Ok(true) => {
-                            let pg_reader_view = Arc::new(PostgresCanonicalReader::new(snapshot));
-                            let _retired =
-                                slot.publish(ServedCanonicalReader::Postgres(pg_reader_view));
-                            tip_tx.send_replace(epoch.id.value());
-                            serving_readiness.runtime().set_served_chain_epoch(&epoch);
-                        }
-                        Ok(false) => {}
-                        Err(refusal) => {
-                            serving_readiness.publish_storage(refusal);
-                            continue;
-                        }
-                    }
-                    if fence.lease_active {
-                        params.last_active_lease_at = Some(Instant::now());
-                    }
-                    let probe = Box::pin(publish_pg_storage_readiness(
-                        &serving_readiness,
-                        &fence,
-                        staleness_ceiling,
-                        &mempool_reader,
-                    ));
-                    params.within_attestation(&serving_readiness, probe).await;
-                }
-                Err(PostgresStoreError::StoreNotReady { .. }) => {
-                    serving_readiness.publish_storage(ReadinessState::syncing(None, None, None));
-                }
-                Err(error) if error.is_fatal_for_reader() => {
-                    serving_readiness
-                        .publish_storage(ReadinessState::not_ready(ReadinessCause::SchemaMismatch));
-                    return Err(LightwalletdConfigError::PostgresStore(error));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target: "zinder::compat_lightwalletd",
-                        event = "postgres_canonical_refresh_failed",
-                        %error,
-                        "PostgreSQL canonical snapshot refresh failed"
-                    );
-                    serving_readiness.publish_storage(ReadinessState::not_ready(
-                        ReadinessCause::StorageUnavailable,
-                    ));
-                }
-            }
-        }
+) -> impl FnMut(PostgresCanonicalSnapshot) -> Result<(), PostgresCanonicalFollowError> + Send + 'static
+{
+    move |snapshot| {
+        let epoch_id = snapshot.chain_epoch().id.value();
+        let reader = Arc::new(PostgresCanonicalReader::new(snapshot));
+        let _retired = slot.publish(ServedCanonicalReader::Postgres(reader));
+        // A snapshot republished for a changed setting keeps the tip, so
+        // tip watchers wake only for a new epoch.
+        tip_tx.send_if_modified(|served_epoch_id| {
+            let advanced = *served_epoch_id != epoch_id;
+            *served_epoch_id = epoch_id;
+            advanced
+        });
         Ok(())
-    })
-}
-
-struct EpochFloor(ChainEpoch);
-
-impl EpochFloor {
-    fn advance(&mut self, observed: ChainEpoch) -> Result<bool, ReadinessState> {
-        match observed.id.cmp(&self.0.id) {
-            std::cmp::Ordering::Less => Err(ReadinessState::replica_lagging(
-                self.0.id.value() - observed.id.value(),
-                Some(self.0.visible_tip_height.value()),
-            )),
-            std::cmp::Ordering::Equal if observed != self.0 => {
-                Err(ReadinessState::not_ready(ReadinessCause::SchemaMismatch))
-            }
-            std::cmp::Ordering::Equal => Ok(false),
-            std::cmp::Ordering::Greater => {
-                self.0 = observed;
-                Ok(true)
-            }
-        }
     }
-}
-
-async fn publish_pg_storage_readiness(
-    serving_readiness: &LightWalletServingReadiness,
-    fence: &PostgresWriterFenceStatus,
-    staleness_ceiling: Duration,
-    mempool_reader: &zinder_postgres::PostgresMempoolReader,
-) {
-    publish_pg_readiness(serving_readiness, fence, staleness_ceiling, async {
-        matches!(mempool_reader.live_heartbeat_age().await, Ok(Some(_)))
-    })
-    .await;
-}
-
-/// Publishes the admission and the writer's upgrade hold that `fence`
-/// carries in one publication, then the ingest-control dependency once
-/// `mempool_live` answers whether the mempool heartbeat is live.
-///
-/// The fence alone decides whether traffic is admitted, so a refusal it
-/// carries, such as a hold recorded with an unconfirmed tip, reaches request
-/// gates while a slow heartbeat probe is still running. The dependency never
-/// closes the traffic gate, so it can follow.
-async fn publish_pg_readiness(
-    serving_readiness: &LightWalletServingReadiness,
-    fence: &PostgresWriterFenceStatus,
-    staleness_ceiling: Duration,
-    mempool_live: impl Future<Output = bool>,
-) {
-    let expired_for = Duration::from_millis(fence.lease_expires_in_ms.min(0).unsigned_abs());
-    let within_ceiling = fence.owner_id.is_some() && expired_for < staleness_ceiling;
-    let dependencies = serving_readiness.dependencies();
-    let canonical_admission = dependencies.canonical_admission();
-    canonical_admission.publish_admission_and_writer_upgrade_park(
-        pg_admission(fence, expired_for, within_ceiling),
-        fence
-            .upgrade_not_decodable
-            .map(PostgresWriterUpgradePark::readiness_detail),
-    );
-    let dependency = if !fence.lease_active && !within_ceiling {
-        ReadinessCause::WriterStatusUnavailable
-    } else if mempool_live.await {
-        ReadinessCause::Ready
-    } else {
-        ReadinessCause::IngestControlUnavailable
-    };
-    canonical_admission.publish_input(ReadinessInput::IngestControl, dependency);
-}
-
-fn pg_admission(
-    fence: &PostgresWriterFenceStatus,
-    expired_for: Duration,
-    within_ceiling: bool,
-) -> ReadinessState {
-    let visible_height = Some(fence.epoch.visible_tip_height.value());
-    if let Some(damage) = fence.canonical_store_damaged {
-        // Damage refuses traffic first and has no staleness allowance.
-        return ReadinessState {
-            current_height: visible_height,
-            ..ReadinessState::not_ready(ReadinessCause::canonical_store_damaged(
-                damage.height(),
-                damage.pool,
-            ))
-        };
-    }
-    if fence
-        .upgrade_not_decodable
-        .is_some_and(|park| park.tip_unconfirmed)
-    {
-        // The node left the visible tip for a branch that forks at or above
-        // the upgrade the writer cannot decode, so nothing confirms that tip.
-        ReadinessState {
-            current_height: visible_height,
-            ..ReadinessState::not_ready(ReadinessCause::CanonicalTipUnconfirmed)
-        }
-    } else if !fence.lease_active && within_ceiling {
-        ReadinessState {
-            cause: ReadinessCause::ServingPairStale {
-                lag_chain_epochs: 0,
-                staleness_seconds: expired_for.as_secs(),
-            },
-            ..ReadinessState::ready(visible_height)
-        }
-    } else {
-        ReadinessState::ready(visible_height)
-    }
-}
-
-fn spawn_direct_node_tip_witness(
-    source: ZebraJsonRpcSource,
-    witness: NodeTipWitness,
-    poll_interval: Duration,
-    cancel: CancellationToken,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let Some(observed) = cancel.run_until_cancelled(source.tip_id()).await else {
-                return;
-            };
-            witness.observe(observed.ok().map(|block| block.height));
-            if cancel
-                .run_until_cancelled(tokio::time::sleep(poll_interval))
-                .await
-                .is_none()
-            {
-                return;
-            }
-        }
-    })
 }
 
 fn log_postgres_compat_started(
@@ -579,128 +326,13 @@ fn log_postgres_compat_started(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::JoinHandle;
     use zinder_core::{
-        BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, ChainTipMetadata, Network,
-        UnixTimestampMillis,
+        BlockHash, BlockHeight, BlockId, ChainEpoch, ChainTipMetadata, UnixTimestampMillis,
     };
-    use zinder_store::CanonicalEventFence;
-
-    fn epoch(id: u64, height: u32) -> ChainEpoch {
-        ChainEpoch {
-            id: ChainEpochId::new(id),
-            network: Network::ZcashRegtest,
-            visible_tip_height: BlockHeight::new(height),
-            visible_tip_hash: BlockHash::from_bytes([1; 32]),
-            settled_tip_height: BlockHeight::new(0),
-            settled_tip_hash: BlockHash::from_bytes([0; 32]),
-            artifact_schema_version: zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION,
-            tip_metadata: ChainTipMetadata::empty(),
-            created_at: UnixTimestampMillis::new(0),
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn postgres_catchup_sleep_and_stalled_refresh_degrade_at_attestation_deadline() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
-        let published = epoch(20, 100);
-        for (refresh_delay, storage, expected_cause) in [
-            (
-                Duration::ZERO,
-                ReadinessState::serving_pair_stale(0, 2, Some(100)),
-                ReadinessCause::Ready,
-            ),
-            (
-                Duration::from_secs(60),
-                ReadinessState::ready(Some(100)),
-                ReadinessCause::Ready,
-            ),
-            (
-                Duration::ZERO,
-                ReadinessState::replica_lagging(2, Some(100)),
-                ReadinessCause::ReplicaLagging {
-                    lag_chain_epochs: 2,
-                },
-            ),
-        ] {
-            let dependencies = readiness.dependencies();
-            let canonical = dependencies.canonical_admission();
-            canonical.publish_input(ReadinessInput::IngestControl, ReadinessCause::Ready);
-            readiness.publish_storage(storage);
-            let started = Instant::now();
-            let mut params = RefreshTaskParams {
-                epoch_floor: EpochFloor(published),
-                last_active_lease_at: Some(started),
-                catchup_interval: Duration::from_secs(60),
-                staleness_ceiling: Duration::from_secs(10),
-                cancel: CancellationToken::new(),
-            };
-            let refreshed = params
-                .within_attestation(&readiness, async {
-                    tokio::time::sleep(refresh_delay).await;
-                    std::future::pending::<()>().await;
-                })
-                .await;
-            assert_eq!(refreshed, None);
-            assert_eq!(started.elapsed(), Duration::from_secs(10));
-            assert!(params.last_active_lease_at.is_none());
-            assert_eq!(params.epoch_floor.0, published);
-
-            let report = readiness.runtime().report();
-            assert_eq!(report.is_ready, expected_cause.permits_traffic());
-            assert_eq!(report.cause, expected_cause);
-            assert_eq!(report.current_height, Some(100));
-            assert!(report.degraded.iter().any(|dependency| {
-                dependency.input == ReadinessInput::IngestControl
-                    && dependency.cause == ReadinessCause::WriterStatusUnavailable
-            }));
-        }
-    }
-
-    #[test]
-    fn epoch_floor_rejects_lag_and_same_epoch_conflicts_but_admits_reorgs() {
-        let published = epoch(20, 100);
-        let mut floor = EpochFloor(published);
-        assert!(matches!(floor.advance(published), Ok(false)));
-        assert!(matches!(
-            floor.advance(epoch(18, 98)),
-            Err(ReadinessState {
-                cause: ReadinessCause::ReplicaLagging {
-                    lag_chain_epochs: 2
-                },
-                current_height: Some(100),
-                ..
-            })
-        ));
-        let conflict = ChainEpoch {
-            visible_tip_hash: BlockHash::from_bytes([2; 32]),
-            ..published
-        };
-        assert!(matches!(
-            floor.advance(conflict),
-            Err(ReadinessState {
-                cause: ReadinessCause::SchemaMismatch,
-                ..
-            })
-        ));
-        let settled_conflict = ChainEpoch {
-            settled_tip_hash: BlockHash::from_bytes([3; 32]),
-            ..published
-        };
-        assert!(matches!(
-            floor.advance(settled_conflict),
-            Err(ReadinessState {
-                cause: ReadinessCause::SchemaMismatch,
-                ..
-            })
-        ));
-        assert_eq!(floor.0, published);
-
-        let reorg = epoch(21, 99);
-        assert!(matches!(floor.advance(reorg), Ok(true)));
-        assert!(floor.advance(published).is_err());
-        assert_eq!(floor.0, reorg);
-    }
+    use zinder_postgres::{PostgresReaderConfig, PostgresStoreError};
+    use zinder_runtime::{ReadinessCause, ReadinessInput, ReadinessState};
+    use zinder_store::{CanonicalEventFence, RawBlobRetention};
 
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database"]
@@ -725,8 +357,64 @@ mod tests {
             .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
             .await?;
         let reader_cfg = PostgresReaderConfig::new(pool, blobs, schedule.network());
-        let starting = LightWalletServingReadiness::new(Readiness::default());
-        let wait = wait_for_ready_store(&reader_cfg, &starting);
+        let (reader, opening, fence) =
+            open_during_construction(&reader_cfg, &client, &schema).await?;
+        let epoch = opening.chain_epoch();
+        let slot =
+            CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening.clone())));
+        let retired = slot.capture();
+
+        client
+            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
+            .await?;
+        build_slot_store(config, &schedule).await?;
+        let (tip_tx, _) = watch::channel(epoch.id.value());
+        let task = spawn_postgres_canonical_refresh(
+            reader,
+            LightWalletServingReadiness::with_node_observed(Readiness::default()).dependencies(),
+            PostgresCanonicalRefresh {
+                served: opening.clone(),
+                last_active_lease_at: fence.lease_active.then(Instant::now),
+                catchup_interval: Duration::from_millis(5),
+                staleness_ceiling: Duration::from_secs(30),
+                requires_mempool_heartbeat: true,
+                cancel: CancellationToken::new(),
+                serving_slot: None,
+            },
+            publish_to_slot(slot.clone(), tip_tx),
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert!(matches!(
+            stopped,
+            Err(PostgresCanonicalFollowError::Store(
+                PostgresStoreError::AdmissionRefused { .. }
+            ))
+        ));
+        assert!(slot.is_current(&retired));
+        assert!(matches!(
+            opening.validate_pin().await,
+            Err(PostgresStoreError::AdmissionRefused { .. })
+        ));
+
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        Ok(())
+    }
+
+    async fn open_during_construction(
+        reader_cfg: &PostgresReaderConfig,
+        client: &tokio_postgres::Client,
+        schema: &str,
+    ) -> eyre::Result<zinder_query::OpenedPostgresCanonical> {
+        let starting = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let starting_inputs = starting.dependencies();
+        let wait = open_postgres_canonical(
+            reader_cfg,
+            zinder_store::CanonicalReorgPolicy::new(1)?,
+            &starting_inputs,
+        );
         tokio::pin!(wait);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -743,48 +431,7 @@ mod tests {
         client
             .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = TRUE"))
             .await?;
-        let (reader, opening, fence) = tokio::time::timeout(Duration::from_secs(5), wait).await??;
-        let epoch = opening.chain_epoch();
-        let slot =
-            CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(opening.clone())));
-        let retired = slot.capture();
-
-        client
-            .batch_execute(&format!("UPDATE {schema}.store_metadata SET ready = FALSE"))
-            .await?;
-        build_slot_store(config, &schedule).await?;
-        let (tip_tx, _) = watch::channel(epoch.id.value());
-        let task = spawn_postgres_refresh_task(
-            reader,
-            slot.clone(),
-            LightWalletServingReadiness::new(Readiness::default()),
-            tip_tx,
-            RefreshTaskParams {
-                epoch_floor: EpochFloor(epoch),
-                last_active_lease_at: fence.lease_active.then(Instant::now),
-                catchup_interval: Duration::from_millis(5),
-                staleness_ceiling: Duration::from_secs(30),
-                cancel: CancellationToken::new(),
-            },
-        );
-        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await??;
-        assert!(matches!(
-            stopped,
-            Err(LightwalletdConfigError::PostgresStore(
-                PostgresStoreError::AdmissionRefused { .. }
-            ))
-        ));
-        assert!(slot.is_current(&retired));
-        assert!(matches!(
-            opening.validate_pin().await,
-            Err(PostgresStoreError::AdmissionRefused { .. })
-        ));
-
-        client
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        driver.abort();
-        Ok(())
+        Ok(tokio::time::timeout(Duration::from_secs(5), wait).await??)
     }
 
     #[tokio::test]
@@ -814,13 +461,8 @@ mod tests {
         )?;
         let reader_cfg =
             PostgresReaderConfig::new(pool.clone(), Arc::clone(&blobs), schedule.network());
-        assert!(matches!(
-            wait_for_ready_store(&reader_cfg, &LightWalletServingReadiness::new(Readiness::default())).await,
-            Err(LightwalletdConfigError::PostgresStore(PostgresStoreError::AdmissionRefused { reason }))
-                if reason.contains(&schema)
-        ));
         let config = zinder_postgres::PostgresWriterConfig::new(pool, blobs, "mempool-tip");
-        let mut writer = build_slot_store(config, &schedule).await?;
+        let mut writer = open_after_schema_creation(&reader_cfg, config, &schedule).await?;
         let (reader, opening, _) = PgCanonicalReader::open(reader_cfg).await?;
         let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(conn);
@@ -847,6 +489,50 @@ mod tests {
             .await?;
         driver.abort();
         Ok(())
+    }
+
+    async fn open_after_schema_creation(
+        reader_cfg: &PostgresReaderConfig,
+        config: zinder_postgres::PostgresWriterConfig,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+    ) -> eyre::Result<zinder_postgres::PostgresCanonicalWriter> {
+        let readiness = LightWalletServingReadiness::with_node_observed(Readiness::default());
+        let inputs = readiness.dependencies();
+        // Before the writer creates the schema, startup reports syncing and
+        // keeps waiting.
+        {
+            let wait = open_postgres_canonical(
+                reader_cfg,
+                zinder_store::CanonicalReorgPolicy::new(1)?,
+                &inputs,
+            );
+            tokio::pin!(wait);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        opened = &mut wait => return Err(eyre::eyre!("startup completed early: {:?}", opened.err())),
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {
+                            if matches!(readiness.runtime().report().cause, ReadinessCause::Syncing { .. }) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            })
+            .await??;
+        }
+        let writer = build_slot_store(config, schedule).await?;
+        assert!(matches!(
+            open_postgres_canonical(
+                reader_cfg,
+                zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
+                &inputs,
+            )
+            .await,
+            Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason.contains("reorg_window_blocks")
+        ));
+        Ok(writer)
     }
 
     async fn verify_stale_mempool_lookup(
@@ -1466,7 +1152,7 @@ mod tests {
                 zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
                 zinder_core::CanonicalBlockFactsDigestVersion::CURRENT,
             )?,
-            compact_block: zinder_core::CompactBlockArtifact::empty(
+            compact_block: zinder_core::CompactBlock::empty(
                 tip,
                 facts.block_header.parent_hash,
                 block.block_time_seconds,
@@ -1483,261 +1169,297 @@ mod tests {
             block_blob: None,
         })
     }
+    /// What the test's `/ready` endpoint answers: Zebra's status and body, or
+    /// `None` to close each connection unanswered.
+    type ReadyAnswer = Option<(u16, &'static str)>;
 
+    const PEER_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const PEER_HEALTH_WITHDRAWAL_DELAY: Duration = Duration::from_millis(300);
+
+    /// Stale tip calls follow Zebra peer health while stored reads stay available.
     #[tokio::test]
-    async fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
-        readiness
-            .dependencies()
-            .canonical_admission()
-            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
-        let epoch = epoch(20, 100);
-        let mut fence = PostgresWriterFenceStatus {
-            epoch,
-            fence: CanonicalEventFence::new(
-                epoch.id,
-                20,
-                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                    CanonicalBlockFactsSequenceDigestVersion::V1,
-                    100,
-                    [0; 32],
-                ),
-            ),
-            owner_id: Some("writer".to_owned()),
-            lease_term: Some(1),
-            lease_active: false,
-            lease_expires_in_ms: -299_999,
-            metadata_updated_age_ms: 301_000,
-            activation_schedule: None,
-            canonical_store_damaged: None,
-            upgrade_not_decodable: None,
-        };
-        let ceiling = Duration::from_secs(300);
-
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        let pre_ceiling = readiness.runtime().report();
-        assert!(pre_ceiling.is_ready);
-        assert!(matches!(
-            pre_ceiling.cause,
-            ReadinessCause::ServingPairStale { .. }
-        ));
-        assert_eq!(pre_ceiling.degraded, []);
-
-        fence.lease_expires_in_ms = -300_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(false)).await;
-        let prolonged = readiness.runtime().report();
-        assert!(prolonged.is_ready);
-        assert_eq!(prolonged.current_height, Some(100));
-        assert_eq!(prolonged.cause, ReadinessCause::Ready);
-        assert_eq!(
-            prolonged.degraded.as_slice(),
-            &[zinder_runtime::ReadinessDependency {
-                input: ReadinessInput::IngestControl,
-                cause: ReadinessCause::WriterStatusUnavailable,
-            }]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_stale_tip_calls_follow_the_node_peer_health() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_peer_health_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
         );
-
-        fence.lease_expires_in_ms = 301_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        let future_expiry = readiness.runtime().report();
-        assert!(matches!(
-            future_expiry.cause,
-            ReadinessCause::ServingPairStale {
-                staleness_seconds: 0,
-                ..
-            }
-        ));
-        assert_eq!(future_expiry.degraded, []);
-
-        fence.lease_active = true;
-        fence.lease_expires_in_ms = 1_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        assert_eq!(readiness.runtime().report().degraded, []);
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let config = zinder_postgres::PostgresWriterConfig::new(
+            pool.clone(),
+            Arc::clone(&blobs),
+            "peer-health",
+        );
+        let _writer = build_slot_store(config, &schedule).await?;
+        let (_reader, snapshot, _) =
+            PgCanonicalReader::open(PostgresReaderConfig::new(pool, blobs, schedule.network()))
+                .await?;
+        let (ready_answer, answer_feed) =
+            watch::channel::<ReadyAnswer>(Some((503, "insufficient peers")));
+        let (ready_url, ready_server) = serve_ready_endpoint(answer_feed).await?;
+        let checked =
+            check_tip_calls_follow_peer_health(snapshot, &schedule, &ready_url, &ready_answer)
+                .await;
+        ready_server.abort();
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        checked
     }
 
-    /// A park the writer recorded in the store becomes the reader's cause,
-    /// which still admits traffic, and leaves with the row.
-    ///
-    /// A park recorded with an unconfirmed tip refuses traffic instead.
-    #[tokio::test]
-    async fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clears_it() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
-        readiness
-            .dependencies()
-            .canonical_admission()
-            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
-        let epoch = epoch(20, 100);
-        let mut fence = PostgresWriterFenceStatus {
-            epoch,
-            fence: CanonicalEventFence::new(
-                epoch.id,
-                20,
-                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                    CanonicalBlockFactsSequenceDigestVersion::V1,
-                    100,
-                    [0; 32],
-                ),
-            ),
-            owner_id: Some("writer".to_owned()),
-            lease_term: Some(1),
-            lease_active: true,
-            lease_expires_in_ms: 10_000,
-            metadata_updated_age_ms: 0,
-            activation_schedule: None,
-            canonical_store_damaged: None,
-            upgrade_not_decodable: Some(zinder_postgres::PostgresWriterUpgradePark {
-                height: zinder_core::BlockHeight::new(101),
-                consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
-                transaction_version: None,
-                tip_unconfirmed: false,
-            }),
-        };
-        let ceiling = Duration::from_secs(300);
-
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        let parked = readiness.runtime().report();
-        assert!(parked.is_ready);
-        assert_eq!(parked.current_height, Some(100));
-        assert_eq!(
-            parked.cause,
-            ReadinessCause::upgrade_not_decodable(
-                zinder_proto::v1::ops::UpgradeNotDecodableDetail {
-                    height: 101,
-                    consensus_branch_id: 0xFFFF_FFF0,
-                    transaction_version: None,
-                }
-            )
-        );
-
-        // A writer whose node abandoned the visible tip at or above the
-        // upgrade refuses every call, as a RocksDB reader would.
-        if let Some(park) = fence.upgrade_not_decodable.as_mut() {
-            park.tip_unconfirmed = true;
-        }
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        let unconfirmed = readiness.runtime().report();
-        assert!(!unconfirmed.is_ready);
-        assert_eq!(unconfirmed.cause, ReadinessCause::CanonicalTipUnconfirmed);
-        assert_eq!(unconfirmed.current_height, Some(100));
-
-        fence.upgrade_not_decodable = None;
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
-    }
-
-    /// Damage the writer recorded in the store refuses traffic, even while
-    /// the writer's lease is within its staleness allowance, and leaves when
-    /// the writer clears the record.
-    #[tokio::test]
-    async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears_it() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
-        readiness
-            .dependencies()
-            .canonical_admission()
-            .publish_input(ReadinessInput::NodeSource, ReadinessCause::Ready);
-        let epoch = epoch(20, 100);
-        let damage = zinder_store::CanonicalStoreDamage {
-            site: zinder_store::CanonicalStoreDamageSite::Row(zinder_core::BlockHeight::new(42)),
-            pool: Some(zinder_core::ShieldedProtocol::Sapling),
-        };
-        let mut fence = PostgresWriterFenceStatus {
-            epoch,
-            fence: CanonicalEventFence::new(
-                epoch.id,
-                20,
-                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                    CanonicalBlockFactsSequenceDigestVersion::V1,
-                    100,
-                    [0; 32],
-                ),
-            ),
-            owner_id: Some("writer".to_owned()),
-            lease_term: Some(1),
-            lease_active: false,
-            lease_expires_in_ms: -1_000,
-            metadata_updated_age_ms: 0,
-            activation_schedule: None,
-            canonical_store_damaged: Some(damage),
-            upgrade_not_decodable: None,
-        };
-        let ceiling = Duration::from_secs(300);
-
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        let damaged = readiness.runtime().report();
-        assert!(!damaged.is_ready);
-        assert_eq!(damaged.current_height, Some(100));
-        assert_eq!(
-            damaged.cause,
-            ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
-        );
-
-        fence.canonical_store_damaged = None;
-        fence.lease_active = true;
-        fence.lease_expires_in_ms = 10_000;
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        let cleared = readiness.runtime().report();
-        assert!(cleared.is_ready);
-        assert_eq!(cleared.cause, ReadinessCause::Ready);
-    }
-
-    /// A hold recorded with an unconfirmed tip refuses traffic before the
-    /// mempool heartbeat probe answers, so a stalled probe cannot keep the
-    /// previous admitting state in front of requests.
-    #[tokio::test(start_paused = true)]
-    async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
-        let readiness = LightWalletServingReadiness::new(Readiness::default());
-        let epoch = epoch(20, 100);
-        let mut fence = PostgresWriterFenceStatus {
-            epoch,
-            fence: CanonicalEventFence::new(
-                epoch.id,
-                20,
-                BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                    CanonicalBlockFactsSequenceDigestVersion::V1,
-                    100,
-                    [0; 32],
-                ),
-            ),
-            owner_id: Some("writer".to_owned()),
-            lease_term: Some(1),
-            lease_active: true,
-            lease_expires_in_ms: 10_000,
-            metadata_updated_age_ms: 0,
-            activation_schedule: None,
-            canonical_store_damaged: None,
-            upgrade_not_decodable: None,
-        };
-        let ceiling = Duration::from_secs(300);
-        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
-        assert_eq!(readiness.runtime().report().cause, ReadinessCause::Ready);
-
-        let park = zinder_postgres::PostgresWriterUpgradePark {
-            height: zinder_core::BlockHeight::new(101),
-            consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
-            transaction_version: None,
-            tip_unconfirmed: true,
-        };
-        fence.upgrade_not_decodable = Some(park);
-        let stalled = tokio::time::timeout(
-            Duration::from_secs(1),
-            publish_pg_readiness(&readiness, &fence, ceiling, std::future::pending()),
+    async fn check_tip_calls_follow_peer_health(
+        snapshot: PostgresCanonicalSnapshot,
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        ready_url: &str,
+        ready_answer: &watch::Sender<ReadyAnswer>,
+    ) -> eyre::Result<()> {
+        let tip = snapshot.chain_epoch();
+        let node = peer_health_node(
+            schedule,
+            BlockId::new(tip.visible_tip_height, tip.visible_tip_hash),
+        )?;
+        let target = zinder_source::NodeTarget::new(
+            schedule.network(),
+            node.url(),
+            zinder_source::NodeAuth::None,
+            Duration::from_secs(2),
+            zinder_source::DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
         )
-        .await;
-
-        assert!(stalled.is_err(), "the heartbeat probe never answers");
-        let report = readiness.runtime().report();
-        assert!(!report.is_ready);
-        assert_eq!(report.cause, ReadinessCause::CanonicalTipUnconfirmed);
-        assert_eq!(
-            readiness
-                .dependencies()
-                .canonical_admission()
-                .writer_upgrade_park(),
-            Some(park.readiness_detail())
+        .with_health(Some(zinder_source::NodeHealthConfig::new(
+            ready_url.to_owned(),
+            PEER_HEALTH_POLL_INTERVAL,
+            0.999,
+            10,
+        )));
+        let witness = NodeTipWitness::for_poll_interval(PEER_HEALTH_POLL_INTERVAL)
+            .with_outage_withdrawal_delay(PEER_HEALTH_WITHDRAWAL_DELAY);
+        let adapter = LightwalletdGrpcAdapter::for_light_wallet(
+            CanonicalReaderSlot::new(Arc::new(PostgresCanonicalReader::new(snapshot))),
+            ZebraJsonRpcSource::from_node_target(&target)?,
+            Duration::from_secs(1),
+            std::num::NonZeroU32::MIN,
+            ForwardedReadLimit::default(),
+        )
+        .with_stale_tip_limit(crate::StaleTipLimit::after(Duration::from_mins(25)))
+        .with_node_tip_witness(witness.clone());
+        let readiness = LightWalletServingReadiness::new(Readiness::default());
+        readiness.publish_storage(ReadinessState::ready(Some(tip.visible_tip_height.value())));
+        readiness
+            .dependencies()
+            .canonical_admission()
+            .publish_input(ReadinessInput::IngestControl, ReadinessCause::Ready);
+        eyre::ensure!(
+            tip_call_answers(&adapter).await? == (false, false),
+            "a stale tip without a reading must refuse"
         );
+        let cancel = CancellationToken::new();
+        let probe = adapter.spawn_node_probe_with_tip_witness(
+            readiness.dependencies(),
+            PEER_HEALTH_POLL_INTERVAL,
+            cancel.clone(),
+            witness,
+        );
+        let checked = check_peer_health_transitions(&adapter, &readiness, ready_answer).await;
+        cancel.cancel();
+        probe.await?;
+        checked
+    }
+
+    async fn check_peer_health_transitions(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+        readiness: &LightWalletServingReadiness,
+        ready_answer: &watch::Sender<ReadyAnswer>,
+    ) -> eyre::Result<()> {
+        wait_for_node_health(readiness, |cause| {
+            reports_reason(cause, "insufficient peers")
+        })
+        .await?;
+        eyre::ensure!(
+            tip_call_answers(adapter).await? == (false, false),
+            "the first peer report must not vouch"
+        );
+        eyre::ensure!(
+            readiness.runtime().report().is_ready,
+            "peer health must not close stored reads"
+        );
+        ready_answer.send_replace(Some((200, "ok")));
+        wait_for_tip_calls(adapter, true).await?;
+        for reason in ["syncing", "no tip", "insufficient peers"] {
+            ready_answer.send_replace(Some((503, reason)));
+            wait_for_node_health(readiness, |cause| reports_reason(cause, reason)).await?;
+            wait_for_tip_calls(adapter, false).await?;
+            ready_answer.send_replace(Some((200, "ok")));
+            wait_for_tip_calls(adapter, true).await?;
+        }
+        // A quiet chain raises Zebra's age-derived reports. An unanswered
+        // `/ready` falls back to JSON-RPC, which a Regtest node passes.
+        for answer in [
+            Some((503, "tip_age=1800s")),
+            Some((503, "lag=24 blocks")),
+            None,
+        ] {
+            ready_answer.send_replace(answer);
+            wait_for_node_health(readiness, |cause| match answer {
+                Some((_, reason)) => reports_reason(cause, reason),
+                None => *cause == ReadinessCause::Ready,
+            })
+            .await?;
+            tokio::time::sleep(PEER_HEALTH_WITHDRAWAL_DELAY + 3 * PEER_HEALTH_POLL_INTERVAL).await;
+            eyre::ensure!(
+                tip_call_answers(adapter).await? == (true, true),
+                "{answer:?} must keep vouching"
+            );
+        }
+        Ok(())
+    }
+
+    fn reports_reason(cause: &ReadinessCause, reason: &str) -> bool {
+        let ReadinessCause::UpstreamNotReady(detail) = cause else {
+            return false;
+        };
+        detail.upstream_health.source == zinder_source::UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT
+            && detail.upstream_health.reason == reason
+    }
+
+    async fn wait_for_node_health(
+        readiness: &LightWalletServingReadiness,
+        reported: impl Fn(&ReadinessCause) -> bool + Send + Sync,
+    ) -> eyre::Result<()> {
+        let node_health = readiness.dependencies();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !node_health
+                .canonical_admission()
+                .input_cause(ReadinessInput::NodeSource)
+                .is_some_and(|cause| reported(&cause))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre::eyre!("the node probe never reported the expected health"))
+    }
+
+    async fn wait_for_tip_calls(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+        answer: bool,
+    ) -> eyre::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tip_call_answers(adapter).await? != (answer, answer) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, eyre::Report>(())
+        })
+        .await
+        .map_err(|_| eyre::eyre!("tip calls never settled on answering={answer}"))?
+    }
+
+    /// Returns whether `GetLatestBlock` and `GetLightdInfo` answer, after
+    /// checking that each refusal is a stale-tip `UNAVAILABLE` and that the
+    /// stored tip block still answers.
+    async fn tip_call_answers(
+        adapter: &LightwalletdGrpcAdapter<crate::NodeBackedLightWallet>,
+    ) -> eyre::Result<(bool, bool)> {
+        use zinder_proto::compat::lightwalletd::{
+            BlockId as WireBlockId, ChainSpec, Empty,
+            compact_tx_streamer_server::CompactTxStreamer as _,
+        };
+        let latest = adapter
+            .get_latest_block(tonic::Request::new(ChainSpec::default()))
+            .await;
+        let info = adapter
+            .get_lightd_info(tonic::Request::new(Empty::default()))
+            .await;
+        for status in [latest.as_ref().err(), info.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            eyre::ensure!(status.code() == tonic::Code::Unavailable, "{status}");
+        }
+        let stored = adapter
+            .get_block(tonic::Request::new(WireBlockId {
+                height: 1,
+                hash: Vec::new(),
+            }))
+            .await?
+            .into_inner();
+        eyre::ensure!(stored.height == 1, "stored read returned {}", stored.height);
+        Ok((latest.is_ok(), info.is_ok()))
+    }
+
+    /// Serves Zebra's `/ready` with the answer `answer_feed` holds when each
+    /// request arrives.
+    async fn serve_ready_endpoint(
+        answer_feed: watch::Receiver<ReadyAnswer>,
+    ) -> eyre::Result<(String, JoinHandle<()>)> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/ready", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                if stream.set_nodelay(true).is_err() {
+                    continue;
+                }
+                let mut request = [0_u8; 1024];
+                if stream.read(&mut request).await.is_err() {
+                    continue;
+                }
+                let reply = *answer_feed.borrow();
+                let Some((status, body)) = reply else {
+                    continue;
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}",
+                    if status == 200 {
+                        "OK"
+                    } else {
+                        "Service Unavailable"
+                    },
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).await.is_ok() {
+                    stream.shutdown().await.ok();
+                }
+            }
+        });
+        Ok((url, server))
+    }
+
+    /// Starts a Regtest node that passes light-wallet verification for a
+    /// store serving `schedule` at `tip`, and reports `tip` as its own.
+    fn peer_health_node(
+        schedule: &zinder_core::NetworkUpgradeActivations,
+        tip: BlockId,
+    ) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+        use serde_json::json;
+        use zinder_testkit::{RpcReply, method};
+        let height = tip.height.value();
+        let blockchain_info = RpcReply::blockchain_info(
+            json!({"blocks": height, "estimatedheight": height, "verificationprogress": 1.0}),
+            schedule,
+        )?;
+        zinder_testkit::JsonRpcTestServer::start([
+            method("rpc.discover").reply_with(|_| {
+                RpcReply::result(json!({"openrpc": "1.3.2", "methods": [
+                    {"name": "rpc.discover"},
+                    {"name": "sendrawtransaction"},
+                    {"name": "getstandardfee"},
+                ]}))
+            }),
+            method("getblockchaininfo").reply_with(move |_| blockchain_info.clone()),
+            method("getblockhash").reply_with(move |_| {
+                RpcReply::result(json!(zinder_core::wire::encode_rpc_block_hash_hex(
+                    tip.hash
+                )))
+            }),
+            method("getbestblockheightandhash").reply_with(move |_| {
+                RpcReply::result(json!({"height": height, "hash": tip.hash.as_bytes()}))
+            }),
+        ])
     }
 }

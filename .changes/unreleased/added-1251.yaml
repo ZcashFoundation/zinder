@@ -1,0 +1,7 @@
+kind: added
+body: Use `zinder pir check` to compare a private query server’s transparent history and transaction summaries with your lightwalletd tip without sending a wallet address or transaction ID. Add `--json` for per-operation coverage, lag, and failure reasons.
+time: 2026-12-13T19:51:49.945855289Z
+custom:
+    Bump: minor
+    PR: "1251"
+    Upgrade: compatible

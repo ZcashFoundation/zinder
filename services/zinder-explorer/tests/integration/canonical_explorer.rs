@@ -13,7 +13,11 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, Status, service::Interceptor as _, transport::Server};
+use tonic::{
+    Code, Status,
+    service::{Interceptor as _, interceptor::InterceptedService},
+    transport::Server,
+};
 use tonic_types::StatusExt as _;
 use zebra_chain::serialization::{ZcashDeserialize as _, ZcashSerialize as _};
 use zebra_chain::transaction::Transaction as ZebraTransaction;
@@ -23,7 +27,7 @@ use zinder_core::{
     BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainTipMetadata,
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, LockTime, Network,
     NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
@@ -57,19 +61,17 @@ use zinder_proto::v1::explorer::{
     block_detail_request, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{
-    AddressLookup, address_lookup, wallet_query_server::WalletQueryServer,
-};
+use zinder_proto::v1::wallet::{AddressLookup, address_lookup};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{AuthenticatedChannel, TrafficReadinessInterceptor, connect_zinder_grpc};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalStoreBuildPlan, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalBuilder,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget, SpentOutputResolver,
 };
 use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
@@ -77,7 +79,8 @@ use zinder_testkit::{
 };
 
 mod ahead_views;
-use super::nu8_store::build_tailer;
+mod explorer_index;
+use zinder_testkit::nu8_serving_store::build_tailer;
 
 mod nu8_chain;
 mod retained_epoch;
@@ -334,9 +337,8 @@ fn make_sprout_spend_spec(
     let (prev_txid, prev_vout) = outpoint;
     let (output_zat, recipient_hash) = output;
     let (vpub_old, vpub_new) = vpub_balances;
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../zinder-ingest/tests/fixtures/zcash-mainnet-sprout-block-396.json"
-    ))?;
+    let fixture: serde_json::Value =
+        serde_json::from_str(zinder_testkit::block_fixtures::ZCASH_MAINNET_SPROUT_BLOCK_396)?;
     let raw_block = hex::decode(
         fixture
             .get("raw_block_hex")
@@ -553,7 +555,7 @@ fn assemble_block(
     let block_id = BlockId::new(height, block_hash);
     let block_time_u32 = u32::try_from(blueprint.block_time)?;
     let committed = accumulate_commitments(&blueprint, activations, accumulator)?;
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         block_id,
         parent_hash,
         block_time_u32,
@@ -600,6 +602,9 @@ fn assemble_block(
     let commit_context = BlockCommitContext::new(
         BlockCommitInput {
             network: zinder_core::Network::ZcashRegtest,
+            activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                zinder_core::Network::ZcashRegtest,
+            )),
             height,
             block_hash,
             previous_block_hash: parent_hash,
@@ -621,6 +626,7 @@ fn clone_commit_context(ctx: &BlockCommitContext) -> BlockCommitContext {
     BlockCommitContext::new(
         BlockCommitInput {
             network: ctx.network,
+            activations: std::sync::Arc::clone(&ctx.activations),
             height: ctx.height,
             block_hash: ctx.block_hash,
             previous_block_hash: ctx.previous_block_hash,
@@ -803,6 +809,8 @@ fn publish_baseline_store(
         UnixTimestampMillis::new(1_750_000_000_000),
     ))?;
     let canonical_primary = validated.publish_baseline(publication)?;
+    canonical_primary
+        .record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     let mv_primary = open_test_materialized_view_store_for_canonical(canonical_path)?;
     let tail_canonical = Arc::new(RwLock::new(RocksDbCanonicalSecondary::open_ready(
         canonical_path,
@@ -945,6 +953,7 @@ fn apply_live_reorg_and_append(
         mid_primary,
         tx_b2_spend_id,
     )?;
+    next_primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     baseline.tail_canonical.write().try_catch_up()?;
     build_tailer(
         Arc::clone(&baseline.tail_canonical),
@@ -1080,26 +1089,31 @@ async fn serve_wallet_slot_with_traffic_readiness(
     )
     .await?;
     let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
-    let mut adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
-    let mut traffic_gate = traffic_readiness
+    let mut adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
+    let traffic_gate = traffic_readiness
         .clone()
         .map(TrafficReadinessInterceptor::new);
     if let Some(readiness) = traffic_readiness {
         adapter = adapter.with_traffic_readiness(readiness);
     }
+    let gate = move |mut traffic_gate: Option<TrafficReadinessInterceptor>| {
+        move |request| match traffic_gate.as_mut() {
+            Some(gate) => gate.call(request),
+            None => Ok(request),
+        }
+    };
+    let servers = adapter.into_servers();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let cancel = CancellationToken::new();
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(WalletQueryServer::with_interceptor(
-                adapter,
-                move |request| match traffic_gate.as_mut() {
-                    Some(gate) => gate.call(request),
-                    None => Ok(request),
-                },
+            .add_service(InterceptedService::new(
+                servers.chain,
+                gate(traffic_gate.clone()),
             ))
+            .add_service(InterceptedService::new(servers.wallet, gate(traffic_gate)))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),
@@ -2164,6 +2178,7 @@ fn append_block3_with_shared_root(
         ),
         activations,
     )?;
+    next_primary.record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?;
     baseline.tail_canonical.write().try_catch_up()?;
     build_tailer(
         Arc::clone(&baseline.tail_canonical),

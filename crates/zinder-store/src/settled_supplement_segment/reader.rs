@@ -14,7 +14,7 @@ use std::{
 
 use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
-use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtifact};
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlock};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 #[cfg(test)]
 use zinder_segments::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
@@ -249,6 +249,12 @@ impl ChunkCache {
         Some(bytes)
     }
 
+    fn contains(&self, reader_id: &Arc<()>, chunk_idx: usize) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| Arc::ptr_eq(&entry.reader_id, reader_id) && entry.chunk_idx == chunk_idx)
+    }
+
     fn insert(&mut self, entry: CachedChunk) {
         if self.get(&entry.reader_id, entry.chunk_idx).is_some() {
             return;
@@ -273,6 +279,8 @@ pub struct SettledSupplementSegmentReader<S = File> {
     source: SegmentSource<S>,
     index: SettledSupplementSegmentIndex,
     cache_id: Arc<()>,
+    #[cfg(test)]
+    chunk_decodes: std::sync::atomic::AtomicUsize,
 }
 
 impl SettledSupplementSegmentReader<File> {
@@ -350,6 +358,13 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         self.index.heap_metadata_bytes()
     }
 
+    /// Returns how many chunks this reader has read from its source, which
+    /// excludes chunks served from the decoded chunk cache.
+    #[cfg(test)]
+    pub(crate) fn chunk_decodes(&self) -> usize {
+        self.chunk_decodes.load(Ordering::Acquire)
+    }
+
     fn from_admitted(
         admitted: AdmittedSegmentContainer<S>,
         expected: &SupplementSegmentIdentity,
@@ -373,6 +388,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             source,
             index,
             cache_id: Arc::new(()),
+            #[cfg(test)]
+            chunk_decodes: std::sync::atomic::AtomicUsize::new(0),
         };
         if options.verify_full_payload {
             reader.verify_full_payload_with_raw(&header_bytes, &indexes_and_trailer)?;
@@ -610,18 +627,19 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(self.index.as_portable().has_wide_fee_at(row_idx))
     }
 
-    /// Returns `(has_wide_fee, has_transparent)` for `height` with a single
+    /// Returns `(has_wide_fee, splice_needs_tag1)` for `height` with a single
     /// row-index lookup and invalid-state check.
     pub(crate) fn unary_splice_flags_at(
         &self,
         height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
     ) -> Result<(bool, bool), SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
         self.index.ensure_row_not_invalid(row_idx)?;
         let portable = self.index.as_portable();
         Ok((
             portable.has_wide_fee_at(row_idx),
-            portable.has_transparent_at(row_idx),
+            portable.splice_needs_tag1(selection, row_idx),
         ))
     }
 
@@ -705,6 +723,45 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(records)
     }
 
+    /// Starts fetching `step`'s compressed chunk unless the shared chunk
+    /// cache already holds it decoded.
+    fn prefetch_chunk(&self, step: &SupplementChunkReadStep) {
+        if !CHUNK_CACHE
+            .lock()
+            .contains(&self.cache_id, step.chunk_idx())
+        {
+            self.source.prefetch(step.compressed_range());
+        }
+    }
+
+    /// Starts fetching the row index slice and compressed chunk that splicing
+    /// `height` for `selection` needs, without waiting for either.
+    ///
+    /// A block that needs no chunk is not spliced, so nothing is fetched for
+    /// it. A height the splice would refuse is ignored here; the splice
+    /// reports it.
+    pub(crate) fn prefetch_splice(
+        &self,
+        height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
+    ) {
+        let Ok(plan) = self.index.plan_splice_range(height, height, selection) else {
+            return;
+        };
+        let mut needed = plan
+            .chunks()
+            .iter()
+            .filter(|step| step.compressed_range().is_some())
+            .peekable();
+        if needed.peek().is_none() {
+            return;
+        }
+        self.source.prefetch(plan.row_index_range());
+        for step in needed {
+            self.prefetch_chunk(step.decode_step());
+        }
+    }
+
     fn read_chunk_rows(
         &self,
         step: &SupplementChunkReadStep,
@@ -720,6 +777,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                 .map_err(Into::into);
         }
         let range = step.compressed_range();
+        #[cfg(test)]
+        self.chunk_decodes.fetch_add(1, Ordering::AcqRel);
         let compressed = read_range_or_latch(&self.source, range, || {
             self.index.mark_chunk_invalid(chunk_idx);
         })?;
@@ -1070,7 +1129,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(true)
     }
 
-    /// Losslessly reconstructs one [`CompactBlockArtifact`] at `height` by combining
+    /// Losslessly reconstructs one [`CompactBlock`] at `height` by combining
     /// its `ZSHRNG02` `Slab 0` payload with this block's decoded supplement record.
     ///
     /// # Errors
@@ -1081,7 +1140,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         &self,
         height: BlockHeight,
         shielded_payload: &[u8],
-    ) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
+    ) -> Result<CompactBlock, SettledSupplementSegmentError> {
         let mut reconstructed = self.reconstruct_range(height, &[shielded_payload])?;
         reconstructed.pop().ok_or_else(|| {
             SettledSupplementSegmentError::InvalidFormat(
@@ -1090,7 +1149,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         })
     }
 
-    /// Losslessly reconstructs a contiguous slice of [`CompactBlockArtifact`] records
+    /// Losslessly reconstructs a contiguous slice of [`CompactBlock`] records
     /// starting at `start_height`.
     ///
     /// # Errors
@@ -1101,7 +1160,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         &self,
         start_height: BlockHeight,
         shielded_payloads: &[P],
-    ) -> Result<Vec<CompactBlockArtifact>, SettledSupplementSegmentError> {
+    ) -> Result<Vec<CompactBlock>, SettledSupplementSegmentError> {
         if shielded_payloads.is_empty() {
             return Ok(Vec::new());
         }

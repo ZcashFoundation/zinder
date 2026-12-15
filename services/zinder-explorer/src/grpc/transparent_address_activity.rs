@@ -15,14 +15,15 @@ use zinder_core::wire::{
 };
 use zinder_core::{BlockHeight, BlockId, Network, TransparentLock, TransparentLockHash};
 use zinder_proto::capabilities::EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V3;
+use zinder_proto::v1::chain::{PostQuantumLock, block_selector};
 use zinder_proto::v1::explorer::{
     TransparentAddressActivityEntry, TransparentAddressActivityRecord,
     TransparentAddressActivityRequest, TransparentAddressActivityResponse,
     TransparentAddressRankingCoverage, TransparentAddressSummary as WireTransparentAddressSummary,
 };
-use zinder_proto::v1::wallet::{
-    self, AddressLookup, PostQuantumLock, address_lookup::Selector as AddressSelector,
-    block_selector, wallet_query_client::WalletQueryClient,
+use zinder_proto::v1::{
+    chain::{self, chain_index_client::ChainIndexClient},
+    wallet::{AddressLookup, address_lookup::Selector as AddressSelector},
 };
 use zinder_proto::wire::post_quantum_lock_message;
 use zinder_query::{parse_transparent_lock, status_from_query_error};
@@ -65,7 +66,7 @@ pub(crate) struct TransparentAddressActivityContext<'store> {
 
 pub(crate) async fn query_transparent_address_activity(
     context: TransparentAddressActivityContext<'_>,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     request: Request<TransparentAddressActivityRequest>,
 ) -> Result<Response<TransparentAddressActivityResponse>, Status> {
     let TransparentAddressActivityContext {
@@ -84,7 +85,7 @@ pub(crate) async fn query_transparent_address_activity(
         DEFAULT_TRANSPARENT_ADDRESS_ACTIVITY_ENTRIES,
         MAX_TRANSPARENT_ADDRESS_ACTIVITY_ENTRIES_PER_REQUEST,
     );
-    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, inner.at_epoch_id).await?;
     let block = visible_tip_block(&chain_epoch)?;
     let store = materialized_view_store.clone();
     let address_read = tokio::task::spawn_blocking(move || {
@@ -108,7 +109,7 @@ pub(crate) async fn query_transparent_address_activity(
     })??;
     if let Some(trailing_tip) = address_read.trailing_tip {
         let epoch_block = epoch_block(
-            wallet_client,
+            chain_client,
             &chain_epoch,
             block_selector::Selector::Height(trailing_tip.height.value()),
         )
@@ -134,7 +135,7 @@ pub(crate) async fn query_transparent_address_activity(
     }))
 }
 
-fn visible_tip_block(chain_epoch: &wallet::ChainEpoch) -> Result<BlockId, Status> {
+fn visible_tip_block(chain_epoch: &chain::ChainEpoch) -> Result<BlockId, Status> {
     let visible_tip = chain_epoch.visible_tip.as_ref().ok_or_else(|| {
         ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
     })?;
@@ -711,8 +712,8 @@ mod tests {
     #[test]
     fn visible_tip_block_decodes_the_epoch_tip_identity() -> TestResult {
         let hash = test_block_hash(9);
-        let chain_epoch = wallet::ChainEpoch {
-            visible_tip: Some(wallet::BlockTip {
+        let chain_epoch = chain::ChainEpoch {
+            visible_tip: Some(chain::BlockTip {
                 height: 9,
                 hash: encode_rpc_block_hash_hex(hash),
             }),
@@ -1016,6 +1017,9 @@ mod tests {
         Ok(BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: block_height,
                 block_hash,
                 previous_block_hash: test_block_hash(height.saturating_sub(1)),

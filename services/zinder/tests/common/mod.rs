@@ -42,6 +42,23 @@ pub(crate) fn zinder_role_command(role: &str) -> Command {
     command
 }
 
+/// Whether the compatibility listener behind `channel` admits wallet traffic.
+///
+/// A listening port is not enough: a light-wallet reader refuses traffic
+/// until its node probe first observes the node.
+pub(crate) async fn compat_serves_wallet_traffic(channel: tonic::transport::Channel) -> bool {
+    use tonic_health::pb::{
+        HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
+    };
+
+    HealthClient::new(channel)
+        .check(HealthCheckRequest {
+            service: "cash.z.wallet.sdk.rpc.CompactTxStreamer".to_owned(),
+        })
+        .await
+        .is_ok_and(|response| response.into_inner().status() == ServingStatus::Serving)
+}
+
 /// Returns a `tokio::process::Command` that runs `zinder run <role>` with a
 /// cleared environment.
 pub(crate) fn zinder_role_tokio_command(role: &str) -> tokio::process::Command {

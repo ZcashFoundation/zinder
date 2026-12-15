@@ -1,4 +1,4 @@
-//! Live contract smoke for the standalone native `WalletQuery` runtime.
+//! Live contract smoke for the standalone native `ChainIndex` and `WalletIndex` runtime.
 
 #![allow(
     missing_docs,
@@ -17,19 +17,19 @@ use tonic_reflection::pb::v1::{
 };
 use zinder_proto::{
     capabilities::{
-        WALLET_EVENTS_CHAIN_V1, WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_SERVER_INFO_V2,
-        WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
-        WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-        WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+        CHAIN_EVENTS_CHAIN_V1, CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_SERVER_INFO_V2,
+        CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
+        CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1, CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
     },
-    v1::wallet::{self, wallet_query_client::WalletQueryClient},
+    v1::chain::{self, chain_index_client::ChainIndexClient},
     wire::{chain_epoch_from_message, compact_block_from_message},
 };
 use zinder_testkit::live::{init, optional_env, require_live};
 
 const QUERY_ENDPOINT_ENV: &str = "ZINDER_TEST_QUERY_GRPC_ADDR";
-const EXPECTED_SERVICE: &str = "zinder.v1.wallet.WalletQuery";
+const EXPECTED_SERVICES: [&str; 2] = ["zinder.v1.chain.ChainIndex", "zinder.v1.wallet.WalletIndex"];
 const CHAIN_STREAM_OPEN_DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::test]
@@ -46,11 +46,11 @@ async fn standalone_wallet_query_serves_native_contract() -> Result<()> {
     let channel = Endpoint::from_shared(endpoint.clone())?
         .connect()
         .await
-        .wrap_err_with(|| format!("connecting to standalone WalletQuery at {endpoint}"))?;
+        .wrap_err_with(|| format!("connecting to standalone query at {endpoint}"))?;
 
     verify_reflection(channel.clone()).await?;
 
-    let mut client = WalletQueryClient::new(channel);
+    let mut client = ChainIndexClient::new(channel);
     let expected_network = expected_network_name(env.network())?;
     verify_server_info(&mut client, expected_network).await?;
     let (current_epoch_id, settled_tip) =
@@ -76,18 +76,18 @@ async fn standalone_wallet_query_serves_native_contract() -> Result<()> {
 }
 
 async fn verify_server_info(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut ChainIndexClient<tonic::transport::Channel>,
     expected_network: &str,
 ) -> Result<()> {
     let server_info = client
-        .server_info(wallet::ServerInfoRequest {})
+        .server_info(chain::ServerInfoRequest {})
         .await?
         .into_inner()
         .info
-        .ok_or_else(|| eyre!("WalletQuery ServerInfo response omitted info"))?;
+        .ok_or_else(|| eyre!("ChainIndex ServerInfo response omitted info"))?;
     let common = server_info
         .common
-        .ok_or_else(|| eyre!("WalletQuery ServerInfo response omitted common identity"))?;
+        .ok_or_else(|| eyre!("ChainIndex ServerInfo response omitted common identity"))?;
     assert_eq!(common.service_name, "zinder-query");
     assert_eq!(common.network, expected_network);
     assert_eq!(
@@ -96,33 +96,33 @@ async fn verify_server_info(
         "live standalone query must serve the exact native contract under test"
     );
     for required_capability in [
-        WALLET_READ_SERVER_INFO_V2,
-        WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-        WALLET_READ_SETTLED_TIP_BLOCK_V1,
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-        WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
-        WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-        WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
-        WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-        WALLET_EVENTS_CHAIN_V1,
+        CHAIN_READ_SERVER_INFO_V2,
+        CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
+        CHAIN_READ_SETTLED_TIP_BLOCK_V1,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+        CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
+        CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
+        CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
+        CHAIN_EVENTS_CHAIN_V1,
     ] {
         assert!(
             common
                 .capabilities
                 .iter()
                 .any(|capability| capability == required_capability),
-            "standalone WalletQuery omitted a capability required by the P1 Zallet tracer: {required_capability}"
+            "standalone query omitted a capability required by the P1 Zallet tracer: {required_capability}"
         );
     }
     Ok(())
 }
 
 async fn resolve_pinned_settled_tip(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut ChainIndexClient<tonic::transport::Channel>,
     expected_network: &str,
-) -> Result<(u64, wallet::BlockId)> {
+) -> Result<(u64, chain::BlockId)> {
     let visible_response = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await?
         .into_inner();
     let current_epoch = visible_response
@@ -154,7 +154,7 @@ async fn resolve_pinned_settled_tip(
     assert!(epoch_settled_tip.height <= epoch_visible_tip.height);
 
     let settled_response = client
-        .settled_tip_block(wallet::SettledTipBlockRequest {
+        .settled_tip_block(chain::SettledTipBlockRequest {
             at_epoch_id: Some(current_epoch_id),
             at_visible_tip: None,
         })
@@ -176,13 +176,13 @@ async fn resolve_pinned_settled_tip(
 }
 
 async fn verify_compact_tip(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut ChainIndexClient<tonic::transport::Channel>,
     current_epoch_id: u64,
     expected_network: &str,
-    settled_tip: &wallet::BlockId,
-) -> Result<wallet::CompactChainMetadata> {
+    settled_tip: &chain::BlockId,
+) -> Result<chain::CompactChainMetadata> {
     let mut compact_tip_stream = client
-        .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+        .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
             start_height: settled_tip.height,
             end_height: settled_tip.height,
             at_epoch_id: Some(current_epoch_id),
@@ -195,8 +195,7 @@ async fn verify_compact_tip(
         .next()
         .await
         .ok_or_else(|| eyre!("one-block compact range closed without a header"))??;
-    let Some(wallet::compact_blocks_in_range_chunk::Body::Header(header)) = header_chunk.body
-    else {
+    let Some(chain::compact_blocks_in_range_chunk::Body::Header(header)) = header_chunk.body else {
         return Err(eyre!(
             "one-block compact range must open with its chain-view header"
         ));
@@ -206,7 +205,7 @@ async fn verify_compact_tip(
         .next()
         .await
         .ok_or_else(|| eyre!("one-block compact range closed without a block"))??;
-    let Some(wallet::compact_blocks_in_range_chunk::Body::Item(compact_tip)) = block_chunk.body
+    let Some(chain::compact_blocks_in_range_chunk::Body::Item(compact_tip)) = block_chunk.body
     else {
         return Err(eyre!(
             "one-block compact range must follow its header with a block"
@@ -226,14 +225,14 @@ async fn verify_compact_tip(
 }
 
 async fn verify_tree_state(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut ChainIndexClient<tonic::transport::Channel>,
     current_epoch_id: u64,
     expected_network: &str,
-    settled_tip: &wallet::BlockId,
-    chain_metadata: &wallet::CompactChainMetadata,
+    settled_tip: &chain::BlockId,
+    chain_metadata: &chain::CompactChainMetadata,
 ) -> Result<()> {
     let tree_state = client
-        .tree_state_at_height(wallet::TreeStateAtHeightRequest {
+        .tree_state_at_height(chain::TreeStateAtHeightRequest {
             height: settled_tip.height,
             at_epoch_id: Some(current_epoch_id),
             at_visible_tip: None,
@@ -275,20 +274,19 @@ async fn verify_tree_state(
 }
 
 async fn verify_chain_event_stream(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut ChainIndexClient<tonic::transport::Channel>,
 ) -> Result<()> {
-    let request = wallet::ChainEventsRequest {
-        start: Some(wallet::EventStreamStart {
-            position: Some(wallet::event_stream_start::Position::LiveTail(
-                wallet::LiveTail {},
+    let request = chain::ChainEventsRequest {
+        start: Some(chain::EventStreamStart {
+            position: Some(chain::event_stream_start::Position::LiveTail(
+                chain::LiveTail {},
             )),
         }),
-        family: wallet::ChainEventStreamFamily::Visible as i32,
-        address_filter: Vec::new(),
+        family: chain::ChainEventStreamFamily::Visible as i32,
     };
     let chain_events = timeout(CHAIN_STREAM_OPEN_DEADLINE, client.chain_events(request))
         .await
-        .wrap_err("standalone WalletQuery did not open the chain-event stream in time")??;
+        .wrap_err("standalone query did not open the chain-event stream in time")??;
     drop(chain_events.into_inner());
     Ok(())
 }
@@ -317,12 +315,12 @@ async fn verify_reflection(channel: tonic::transport::Channel) -> Result<()> {
         MessageResponse::ListServicesResponse(services) => services.service,
         other => return Err(eyre!("unexpected reflection response: {other:?}")),
     };
-    assert!(
-        services
-            .iter()
-            .any(|service| service.name == EXPECTED_SERVICE),
-        "reflection did not advertise {EXPECTED_SERVICE}: {services:?}"
-    );
+    for expected in EXPECTED_SERVICES {
+        assert!(
+            services.iter().any(|service| service.name == expected),
+            "reflection did not advertise {expected}: {services:?}"
+        );
+    }
     Ok(())
 }
 
@@ -335,7 +333,7 @@ fn normalize_endpoint(configured: &str) -> String {
 }
 
 fn assert_chain_view_epoch(
-    chain_view: Option<&wallet::ChainView>,
+    chain_view: Option<&chain::ChainView>,
     expected_epoch_id: u64,
     expected_network: &str,
 ) -> Result<()> {

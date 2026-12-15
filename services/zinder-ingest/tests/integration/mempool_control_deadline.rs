@@ -10,14 +10,12 @@ use zinder_core::Network;
 use zinder_ingest::{
     CanonicalIngestControlGrpcAdapter, LiveMempoolOwner, canonical_control_channel,
 };
-use zinder_proto::v1::{
-    ops::ErrorReason,
-    wallet::{self, wallet_query_server::WalletQuery as _},
-};
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as _;
+use zinder_proto::v1::{chain, ops::ErrorReason};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader,
-    WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, WalletEndpointMetadata, WalletQueryGrpcAdapter,
-    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, WalletEndpointMetadata, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_store::{EventStreamStartPosition, event_stream_start_message};
@@ -54,19 +52,24 @@ async fn stalled_owner_returns_storage_unavailable_through_native_wallet_query()
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let admitted = AdmittedIngestControl::connect(&address, None, network).await?;
-    let query = WalletQueryGrpcAdapter::new(
+    let query = NativeIndexGrpcAdapter::new(
         WalletServingQuery::from_admitted_native_serving_pair(slot, admitted),
         WalletEndpointMetadata::default(),
     );
     let stall = async {
-        let mut held = Vec::new();
-        for _ in 0..3 {
-            held.push(
-                commands
-                    .recv()
-                    .await
-                    .ok_or("writer command channel closed")?,
-            );
+        // The three requests reach the stalled owner as up to three commands:
+        // argument-free reads they share are queued once. Hold every command
+        // until none arrives for a moment.
+        let mut held = vec![
+            tokio::time::timeout(Duration::from_secs(30), commands.recv())
+                .await
+                .map_err(|_| "no request reached the writer")?
+                .ok_or("writer command channel closed")?,
+        ];
+        while let Ok(command) =
+            tokio::time::timeout(Duration::from_millis(100), commands.recv()).await
+        {
+            held.push(command.ok_or("writer command channel closed")?);
         }
         tokio::time::pause();
         tokio::time::advance(
@@ -79,13 +82,13 @@ async fn stalled_owner_returns_storage_unavailable_through_native_wallet_query()
     let start = tokio::time::Instant::now();
     let (held, snapshot, transaction, events) = tokio::join!(
         stall,
-        query.mempool_snapshot(Request::new(wallet::MempoolSnapshotRequest::default())),
-        query.transaction(Request::new(wallet::TransactionRequest {
+        query.mempool_snapshot(Request::new(chain::MempoolSnapshotRequest::default())),
+        query.transaction(Request::new(chain::TransactionRequest {
             transaction_id: "ff".repeat(32),
-            at_epoch_id: None,
-            at_visible_tip: None,
+            status_only: false,
+            ..chain::TransactionRequest::default()
         })),
-        query.mempool_events(Request::new(wallet::MempoolEventsRequest {
+        query.mempool_events(Request::new(chain::MempoolEventsRequest {
             start: Some(event_stream_start_message(
                 &EventStreamStartPosition::LiveTail
             ))

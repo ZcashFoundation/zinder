@@ -28,26 +28,25 @@ use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_zinder_native_chain_name};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreOptions};
-use zinder_materializer::{
-    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
-};
+use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
 use zinder_proto::{
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     v1::{
+        chain::VisibleTipBlockRequest,
+        chain::chain_index_client::ChainIndexClient,
         explorer::{
             BlockDetailRequest, BlockSummariesInRangeRequest, ServerInfoRequest,
             block_detail_request, explorer_query_client::ExplorerQueryClient,
         },
-        wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient},
     },
 };
 use zinder_query::{
-    AdmittedIngestControl, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
-    ClientAddressSource, HttpListenerLimits, OpsEndpointHandle, Readiness, RuntimeService,
-    connect_zinder_grpc, serve_http, spawn_ops_endpoint_for,
+    ClientAddressSource, HttpListenerLimits, OpsEndpointHandle, Readiness, connect_zinder_grpc,
+    serve_http, spawn_ops_endpoint_for,
 };
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalSecondary,
@@ -114,8 +113,10 @@ pub(super) fn build_fixture_chain() -> eyre::Result<ChainFixture> {
 }
 
 pub(super) fn prepare_materialized_views(
-    canon_path: &Path,
+    writer: &CanonicalWriterFixture,
 ) -> eyre::Result<(TempDir, MaterializedViewStore)> {
+    writer.record_spent_outputs()?;
+    let canon_path = writer.canonical_primary_path();
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let mv_tail_dir = TempDir::new()?;
     let canon_sec = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
@@ -135,7 +136,6 @@ pub(super) fn prepare_materialized_views(
         reorg_window_blocks: TEST_REORG_WINDOW,
         chain_event_retention_window: Some(Duration::from_hours(168)),
         cursor_at_risk_warning: Duration::from_hours(24),
-        prevout_caches: ReplayPrevoutCaches::default(),
         volume_space_guard: None,
     }
     .catch_up()?;
@@ -164,11 +164,11 @@ async fn spawn_wallet_and_compat(
     let wallet_addr = wallet_listener.local_addr()?;
     let wallet_shutdown = cancel.clone();
     let wallet_adapter =
-        WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
+        NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
     let wallet_task = tokio::spawn(async move {
         let _keep_fixture = store_fixture;
         Server::builder()
-            .add_service(wallet_adapter.into_server())
+            .add_routes(wallet_adapter.into_routes())
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(wallet_listener),
                 wallet_shutdown.cancelled_owned(),
@@ -579,10 +579,9 @@ struct SupervisedCipherscan {
 async fn spawn_cipherscan_ops(
     readiness: Readiness,
 ) -> eyre::Result<(SocketAddr, OpsEndpointHandle)> {
-    let ops_addr = reserve_loopback_addr().await?;
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::CompatCipherscan,
-        Some(ops_addr),
+        zinder_compat_cipherscan::runtime::SERVICE.name,
+        Some("127.0.0.1:0".parse()?),
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(Network::ZcashRegtest),
         readiness,
@@ -590,7 +589,7 @@ async fn spawn_cipherscan_ops(
     )
     .await?
     .ok_or_else(|| eyre!("expected ops endpoint handle for Cipherscan conformance test"))?;
-    Ok((ops_addr, ops_handle))
+    Ok((ops_handle.local_addr()?, ops_handle))
 }
 
 async fn verify_cipherscan_startup_gate_fails_closed(
@@ -767,7 +766,7 @@ async fn verify_cipherscan_runtime_explorer_outage(
 
     let wallet_channel =
         connect_zinder_grpc(&format!("http://{wallet_healthy_addr}"), None).await?;
-    let tip_response = WalletQueryClient::new(wallet_channel)
+    let tip_response = ChainIndexClient::new(wallet_channel)
         .visible_tip_block(VisibleTipBlockRequest::default())
         .await?;
     ensure!(
@@ -815,7 +814,7 @@ async fn two_stateless_reader_replicas_serve_consistent_grpc_grpc_web_explorer_a
     let mut writer =
         CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
     let canon_path = writer.canonical_primary_path().to_path_buf();
-    let (_mv_tail_dir, _mv_store) = prepare_materialized_views(&canon_path)?;
+    let (_mv_tail_dir, _mv_store) = prepare_materialized_views(&writer)?;
     let ingest_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let cancel = CancellationToken::new();
 

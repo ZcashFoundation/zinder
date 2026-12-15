@@ -7,11 +7,11 @@ use zinder_materialized_views::{
     ValuePoolBalanceHistoryConsumer, ValuePoolBalanceTailCoverage,
 };
 use zinder_proto::capabilities::EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
 use zinder_proto::v1::explorer::{
     ValuePoolBalance, ValuePoolBalanceHistoryCoverage, ValuePoolBalanceHistoryPoint,
     ValuePoolBalanceHistoryRequest, ValuePoolBalanceHistoryResponse,
 };
-use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::{resolve_chain_epoch, visible_tip_height};
@@ -29,7 +29,7 @@ const CURSOR_LEN: usize = CURSOR_PREFIX.len() + size_of::<i64>();
 /// Executes one `ExplorerQuery.ValuePoolBalanceHistory` request.
 pub(crate) async fn query_value_pool_balance_history(
     materialized_view_store: &MaterializedViewStore,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolBalanceHistoryRequest>,
 ) -> Result<Response<ValuePoolBalanceHistoryResponse>, Status> {
@@ -44,7 +44,7 @@ pub(crate) async fn query_value_pool_balance_history(
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail = ValuePoolBalanceHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let mut days = read_days_blocking(
         materialized_view_store,
@@ -70,7 +70,7 @@ pub(crate) async fn query_value_pool_balance_history(
             materialized_view_store,
             EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
             chain_epoch,
-            wallet_client,
+            chain_client,
         )
         .await?,
     )

@@ -10,9 +10,8 @@ use std::{
     },
 };
 
-use tokio_util::sync::CancellationToken;
 use tonic::Status;
-use zinder_core::{BlockHeightRange, ChainEpoch, CompactBlockArtifact};
+use zinder_core::{BlockHeightRange, ChainEpoch, CompactBlock};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, EncodedBlockFrame};
 use zinder_store::{
     EncodedCompactBlockLink, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
@@ -28,7 +27,7 @@ use crate::compact_block_messages::CompactBlockShape;
 
 enum EncodedChunkPayload {
     Direct(EncodedCompactBlockRange),
-    Fallback(Vec<CompactBlockArtifact>),
+    Fallback(Vec<CompactBlock>),
 }
 
 /// Chunk yielded by [`EncodedRangeRead`] or [`EncodedFrameRangeRead`].
@@ -53,8 +52,8 @@ impl EncodedRangeChunk {
         }
     }
 
-    fn fallback(blocks: Vec<CompactBlockArtifact>) -> Self {
-        let link = |block: &CompactBlockArtifact| EncodedCompactBlockLink {
+    fn fallback(blocks: Vec<CompactBlock>) -> Self {
+        let link = |block: &CompactBlock| EncodedCompactBlockLink {
             height: block.height(),
             block_hash: block.block_hash(),
             previous_block_hash: block.previous_block_hash(),
@@ -273,10 +272,10 @@ impl CanonicalEncodedMode {
         Output: Send + 'static,
         Convert: FnOnce(ChainEpoch, EncodedRangeChunk) -> Output + Send + 'static,
     {
-        if read.cancel.is_cancelled() {
+        if read.cancel.load(Ordering::Acquire) {
             return cancelled_outcome(None);
         }
-        let Some((selection, include_transparent)) = self.shape.encoded_range_selection() else {
+        let Some(range_selection) = self.shape.encoded_range_selection() else {
             return reads
                 .read_compact_block_chunk(read, move |epoch, blocks| {
                     convert(epoch, EncodedRangeChunk::fallback(blocks))
@@ -300,24 +299,23 @@ impl CanonicalEncodedMode {
         let request = EncodedCompactBlockRangeRequest {
             range: chunk,
             order,
-            selection,
-            include_transparent,
+            selection: range_selection.shielded,
+            include_transparent: range_selection.include_transparent,
+            include_pq_transparent: range_selection.include_pq_transparent,
             output,
             max_bytes,
             enforce_wire_fee_limit: true,
         };
-        let cancel_bridge = CancelBridge::new(&cancel);
         let outcome = reads
-            .read_encoded_compact_block_chunk(view, request, Arc::clone(&cancel_bridge.flag))
+            .read_encoded_compact_block_chunk(view, request, Arc::clone(&cancel))
             .await;
-        drop(cancel_bridge);
         match outcome {
             EncodedChunkReadOutcome::Direct {
                 read_at,
                 range,
                 read_duration,
             } => {
-                if cancel.is_cancelled() {
+                if cancel.load(Ordering::Acquire) {
                     return cancelled_outcome(Some(read_duration));
                 }
                 ChunkReadOutcome {
@@ -358,37 +356,5 @@ fn cancelled_outcome<Output>(
         converted: Err(ChunkReadFailure::Failed(Status::cancelled(
             "block-range stream cancelled",
         ))),
-    }
-}
-
-struct CancelBridge {
-    flag: Arc<AtomicBool>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl CancelBridge {
-    fn new(token: &CancellationToken) -> Self {
-        let flag = Arc::new(AtomicBool::new(token.is_cancelled()));
-        if token.is_cancelled() {
-            return Self { flag, task: None };
-        }
-        let token = token.clone();
-        let task_flag = Arc::clone(&flag);
-        let task = tokio::spawn(async move {
-            token.cancelled().await;
-            task_flag.store(true, Ordering::Release);
-        });
-        Self {
-            flag,
-            task: Some(task),
-        }
-    }
-}
-
-impl Drop for CancelBridge {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
     }
 }

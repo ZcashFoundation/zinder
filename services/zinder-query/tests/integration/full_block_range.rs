@@ -3,31 +3,43 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
 use eyre::eyre;
+use futures_util::StreamExt as _;
 use prost::Message;
+use tokio_util::sync::CancellationToken;
+use tonic::Request;
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_core::{
-    BlockBlobArtifact, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, Network,
-    TransactionId,
+    BlockBlobArtifact, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId, ChainFreshness,
+    ChainFreshnessState, Network, TransactionId, UpstreamHeights,
 };
 use zinder_proto::{
-    capabilities::{WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_FULL_BLOCK_RANGE_V1},
-    v1::wallet,
+    capabilities::{CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1},
+    v1::chain::{self, chain_index_server::ChainIndex as _},
+    wire::{chain_freshness_message, decode_chain_freshness},
 };
 use zinder_query::{
-    ArtifactKey, DEFAULT_MAX_FULL_BLOCK_RANGE, FullBlockStream, QueryError, RocksDbCanonicalReader,
-    RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
+    AdmittedIngestControl, ArtifactKey, DEFAULT_MAX_FULL_BLOCK_RANGE, FullBlockStream,
+    NativeIndexGrpcAdapter, QueryError, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair, WalletServingReadiness, spawn_wallet_ingest_control_readiness_probe,
 };
+use zinder_runtime::Readiness;
 use zinder_store::{ArtifactFamily, RawBlobRetention};
 use zinder_testkit::{
     ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
     sample_regtest_upgrade_activations,
 };
 
-use crate::common::{serving_query_after_live_append, serving_query_over};
+use crate::common::{
+    admitted_ingest_control_fixture, serving_pair_slot, serving_query_after_live_append,
+    serving_query_over,
+};
 
 /// Drains a full-block stream into its pinned epoch, the blobs delivered in
 /// order, and the single terminal error if the stream ended with one.
@@ -142,16 +154,16 @@ async fn full_block_range_chunk_uses_native_wallet_proto_shape() -> eyre::Result
         .into_iter()
         .next()
         .ok_or_else(|| eyre!("missing full block"))?;
-    let chunk = wallet::FullBlocksInRangeChunk {
+    let chunk = chain::FullBlocksInRangeChunk {
         chain_view: Some(zinder_store::chain_view_message(stream_chain_epoch)),
-        full_block: Some(wallet::FullBlock {
+        full_block: Some(chain::FullBlock {
             height: response_block_blob.height.value(),
             block_hash: encode_rpc_block_hash_hex(response_block_blob.block_hash),
             payload_bytes: response_block_blob.raw_block_bytes.clone(),
             parent_block_hash: encode_rpc_block_hash_hex(response_block_blob.parent_hash),
         }),
     };
-    let decoded_chunk = wallet::FullBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice())?;
+    let decoded_chunk = chain::FullBlocksInRangeChunk::decode(chunk.encode_to_vec().as_slice())?;
     let response_chain_epoch = decoded_chunk
         .chain_view
         .as_ref()
@@ -256,12 +268,12 @@ async fn serving_pair_with_all_retention_advertises_and_serves_full_blocks() -> 
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_AT_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_AT_V1)
     );
     assert!(
         query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_RANGE_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_RANGE_V1)
     );
 
     let tip = query.visible_tip_block(None).await?;
@@ -360,17 +372,17 @@ async fn serving_pair_without_block_retention_omits_and_rejects_full_blocks() ->
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_AT_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_AT_V1)
     );
     assert!(
         !query
             .native_endpoint_capabilities()
-            .contains(WALLET_READ_FULL_BLOCK_RANGE_V1)
+            .contains(CHAIN_READ_FULL_BLOCK_RANGE_V1)
     );
     assert!(matches!(
         query.full_block_at(BlockHeight::new(1), None).await,
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: WALLET_READ_FULL_BLOCK_AT_V1,
+            capability: CHAIN_READ_FULL_BLOCK_AT_V1,
         })
     ));
     assert!(matches!(
@@ -381,7 +393,7 @@ async fn serving_pair_without_block_retention_omits_and_rejects_full_blocks() ->
             )
             .await,
         Err(QueryError::EndpointCapabilityUnavailable {
-            capability: WALLET_READ_FULL_BLOCK_RANGE_V1,
+            capability: CHAIN_READ_FULL_BLOCK_RANGE_V1,
         })
     ));
     Ok(())
@@ -422,5 +434,79 @@ async fn full_block_at_serves_tail_sliced_block_and_transaction_blobs() -> eyre:
         mined.raw_transaction_bytes.as_deref(),
         Some(tx_bytes.as_slice())
     );
+    Ok(())
+}
+
+/// Each chunk of a full-block range carries the writer's attestation as of
+/// its send, so a range that outlives one attestation reports the next.
+#[tokio::test]
+async fn each_full_block_chunk_carries_the_attestation_current_at_its_send() -> eyre::Result<()> {
+    let chain = all_retention_chain(3);
+    let mut store_fixture =
+        WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+    let (admitted, ingest) = admitted_ingest_control_fixture().await?;
+    let probe = CancellationToken::new();
+    let _stop_probe = probe.clone().drop_guard();
+    drop(spawn_wallet_ingest_control_readiness_probe(
+        admitted.clone(),
+        WalletServingReadiness::new(Readiness::default()),
+        Duration::from_millis(20),
+        probe,
+    ));
+    let adapter = NativeIndexGrpcAdapter::new(
+        WalletServingQuery::from_admitted_native_serving_pair(
+            serving_pair_slot(&mut store_fixture)?,
+            admitted.clone(),
+        ),
+        WalletEndpointMetadata::default(),
+    );
+
+    attest(&ingest, &admitted, ChainFreshnessState::Current).await?;
+    let mut chunks = adapter
+        .full_blocks_in_range(Request::new(chain::FullBlocksInRangeRequest {
+            start_height: 1,
+            end_height: 3,
+            at_epoch_id: None,
+            at_visible_tip: None,
+        }))
+        .await?
+        .into_inner();
+    let mut next_state = async || -> eyre::Result<ChainFreshnessState> {
+        let chunk = chunks
+            .next()
+            .await
+            .ok_or_else(|| eyre!("the range ended early"))??;
+        let freshness = chunk
+            .chain_view
+            .and_then(|chain_view| chain_view.freshness)
+            .ok_or_else(|| eyre!("a full-block chunk omitted its freshness"))?;
+        Ok(decode_chain_freshness(&freshness)?.state)
+    };
+    assert_eq!(next_state().await?, ChainFreshnessState::Current);
+    attest(&ingest, &admitted, ChainFreshnessState::Disconnected).await?;
+    assert_eq!(next_state().await?, ChainFreshnessState::Disconnected);
+    Ok(())
+}
+
+/// Publishes an attestation in `state` and waits until the reader holds it.
+async fn attest(
+    ingest: &zinder_testkit::IngestControlFixture,
+    admitted: &AdmittedIngestControl,
+    state: ChainFreshnessState,
+) -> eyre::Result<()> {
+    ingest.set_freshness(Some(chain_freshness_message(&ChainFreshness::observed(
+        state,
+        SystemTime::now(),
+        Duration::ZERO,
+        None,
+        UpstreamHeights::default(),
+    ))));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while admitted.writer_freshness().state != state {
+        if Instant::now() >= deadline {
+            return Err(eyre!("the reader never received the {state:?} attestation"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     Ok(())
 }

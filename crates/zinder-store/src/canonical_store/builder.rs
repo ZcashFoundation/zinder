@@ -468,7 +468,7 @@ mod tests {
         CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
         CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
         CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalHistoryBounds,
-        CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CompactBlockArtifact,
+        CanonicalTransactionFacts, ChainEpochId, ChainTipMetadata, CompactBlock,
         CompactTransaction, CompactTransactionData, ConsensusBranchId,
         DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, LockTime, NetworkUpgradeActivation,
         NetworkUpgradeActivations, PrivacyShape, SerializedBytesDigest, TransactionBlobArtifact,
@@ -1394,7 +1394,7 @@ mod tests {
             .compact_block_at(BlockHeight::new(3))?
             .ok_or("the tip compact block is absent")?;
         let stray_height = BlockHeight::new(4);
-        let stray = CompactBlockArtifact::new(
+        let stray = CompactBlock::new(
             BlockId::new(stray_height, BlockHash::from_bytes([4; 32])),
             tip.block_hash(),
             tip.time(),
@@ -1485,15 +1485,14 @@ mod tests {
             ]
             .map(|ticker| statistics.get_ticker_count(ticker))
         };
-        let lookups_of =
-            |read: &dyn Fn() -> Result<Vec<CompactBlockArtifact>, CanonicalStoreError>,
-             expected_blocks: usize|
-             -> Result<[u64; 5], CanonicalStoreError> {
-                let before = tickers();
-                assert_eq!(read()?.len(), expected_blocks);
-                let after = tickers();
-                Ok([0, 1, 2, 3, 4].map(|ticker| after[ticker] - before[ticker]))
-            };
+        let lookups_of = |read: &dyn Fn() -> Result<Vec<CompactBlock>, CanonicalStoreError>,
+                          expected_blocks: usize|
+         -> Result<[u64; 5], CanonicalStoreError> {
+            let before = tickers();
+            assert_eq!(read()?.len(), expected_blocks);
+            let after = tickers();
+            Ok([0, 1, 2, 3, 4].map(|ticker| after[ticker] - before[ticker]))
+        };
 
         // Each entry counts multi-get calls, keys requested, and iterator
         // seeks, nexts, and prevs.
@@ -3926,7 +3925,7 @@ mod tests {
             [1; 32],
             Network::ZcashTestnet.genesis_hash().as_bytes(),
         )?;
-        compact_block.compact_block = CompactBlockArtifact::empty(
+        compact_block.compact_block = CompactBlock::empty(
             zinder_core::BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0xff; 32])),
             Network::ZcashTestnet.genesis_hash(),
             0,
@@ -3965,7 +3964,7 @@ mod tests {
             (BlockHash::from_bytes(parent_hash), height.value() + 1),
         ] {
             let mut block = canonical_build_block(height, block_hash, parent_hash)?;
-            block.compact_block = CompactBlockArtifact::empty(
+            block.compact_block = CompactBlock::empty(
                 BlockId::new(height, BlockHash::from_bytes(block_hash)),
                 parent,
                 time,
@@ -3983,7 +3982,7 @@ mod tests {
             (0, TransactionId::from_bytes([10; 32])),
         ] {
             let mut block = canonical_build_block_with_raw_blobs(height, block_hash, parent_hash)?;
-            block.compact_block = CompactBlockArtifact::new(
+            block.compact_block = CompactBlock::new(
                 BlockId::new(height, BlockHash::from_bytes(block_hash)),
                 BlockHash::from_bytes(parent_hash),
                 height.value(),
@@ -4531,7 +4530,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(crate::CanonicalBuildBlock {
-            compact_block: CompactBlockArtifact::empty(
+            compact_block: CompactBlock::empty(
                 zinder_core::BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,
                 height.value(),

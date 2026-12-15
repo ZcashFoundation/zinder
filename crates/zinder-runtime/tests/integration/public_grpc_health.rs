@@ -15,7 +15,7 @@ use tonic_reflection::pb::v1alpha::{
 };
 use zinder_runtime::{
     ClientAddressSource, OpsEndpointHandle, OpsServer, Readiness, ReadinessCause, ReadinessState,
-    RuntimeService, ShutdownRequest, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint,
+    ShutdownRequest, SupervisedRuntime, SupervisedTasks, spawn_ops_endpoint,
 };
 use zinder_testkit::{PublicListenerProbe, next_watch_status, watch_ends};
 
@@ -23,7 +23,7 @@ use zinder_testkit::{PublicListenerProbe, next_watch_status, watch_ends};
 /// for a wallet service.
 const GATED_SERVICE: &str = "grpc.reflection.v1alpha.ServerReflection";
 const HEALTH_SERVICE: &str = "grpc.health.v1.Health";
-const DESCRIBED_WALLET_SERVICE: &str = "zinder.v1.wallet.WalletQuery";
+const DESCRIBED_CHAIN_SERVICE: &str = "zinder.v1.chain.ChainIndex";
 
 struct TestListener {
     readiness: Readiness,
@@ -59,7 +59,7 @@ impl TestListener {
 /// start the drain while readiness still admits traffic.
 async fn serve(initial: ReadinessState) -> Result<TestListener> {
     let readiness = Readiness::new(initial);
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new("zinder-query");
     let gated = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)
         .build_v1alpha()?;
@@ -85,11 +85,8 @@ async fn serve(initial: ReadinessState) -> Result<TestListener> {
 }
 
 async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointHandle)> {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let ops_address = reservation.local_addr()?;
-    drop(reservation);
     let handle = spawn_ops_endpoint(
-        ops_address,
+        "127.0.0.1:0".parse()?,
         OpsServer {
             service_name: "zinder-health-test",
             service_version: "0.0.0",
@@ -99,7 +96,7 @@ async fn spawn_readyz(readiness: &Readiness) -> Result<(SocketAddr, OpsEndpointH
         readiness.clone(),
     )
     .await?;
-    Ok((ops_address, handle))
+    Ok((handle.local_addr()?, handle))
 }
 
 #[tokio::test]
@@ -195,10 +192,12 @@ async fn reflection_and_health_answer_while_the_wallet_service_is_refused() -> R
 
     let reflected = listener.probe.reflected_services().await?;
     assert!(
-        reflected
-            .iter()
-            .any(|name| name == DESCRIBED_WALLET_SERVICE),
-        "reflection did not describe {DESCRIBED_WALLET_SERVICE}: {reflected:?}"
+        reflected.iter().any(|name| name == GATED_SERVICE),
+        "reflection did not list {GATED_SERVICE}: {reflected:?}"
+    );
+    assert!(
+        !reflected.iter().any(|name| name == DESCRIBED_CHAIN_SERVICE),
+        "reflection listed {DESCRIBED_CHAIN_SERVICE}, which the listener only describes: {reflected:?}"
     );
     assert!(
         reflected.iter().any(|name| name == HEALTH_SERVICE),

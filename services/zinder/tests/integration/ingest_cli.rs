@@ -291,9 +291,8 @@ fn startup_fails_before_connecting_when_the_indexer_ca_file_is_missing()
 /// block refuses startup before storage is created.
 #[test]
 fn startup_refuses_a_single_node_on_another_chain() -> Result<(), Box<dyn Error>> {
-    let block_one: Value = serde_json::from_str(include_str!(
-        "../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
-    ))?;
+    let block_one: Value =
+        serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
     let raw_block_hex = block_one
         .get("raw_block_hex")
         .cloned()

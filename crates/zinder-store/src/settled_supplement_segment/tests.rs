@@ -15,9 +15,9 @@ use prost::{
 use sha2::{Digest as _, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
-    AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
-    CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
+    ActionCountingRule, AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
+    BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
+    CompactBlock, CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, Network, PrivacyShape,
     SerializedBytesDigest, TransactionComponentCounts, TransactionId,
@@ -127,8 +127,8 @@ const fn make_meta(height: u32) -> CompactChainMetadata {
     }
 }
 
-fn empty_block(height: u32) -> CompactBlockArtifact {
-    CompactBlockArtifact::empty(
+fn empty_block(height: u32) -> CompactBlock {
+    CompactBlock::empty(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height.saturating_sub(1)),
         1_735_000_000 + height,
@@ -136,7 +136,7 @@ fn empty_block(height: u32) -> CompactBlockArtifact {
     )
 }
 
-fn transparent_only_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn transparent_only_block(height: u32) -> TestOutcome<CompactBlock> {
     let coinbase = CompactTransaction {
         index: 0,
         transaction_id: det_txid(1),
@@ -156,7 +156,7 @@ fn transparent_only_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -165,7 +165,7 @@ fn transparent_only_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
     )?)
 }
 
-fn shielded_only_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn shielded_only_block(height: u32) -> TestOutcome<CompactBlock> {
     let tx = CompactTransaction {
         index: 1,
         transaction_id: det_txid(3),
@@ -178,7 +178,7 @@ fn shielded_only_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -187,7 +187,7 @@ fn shielded_only_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
     )?)
 }
 
-fn sapling_deposit_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn sapling_deposit_block(height: u32) -> TestOutcome<CompactBlock> {
     let tx = CompactTransaction {
         index: 0,
         transaction_id: det_txid(4),
@@ -197,7 +197,7 @@ fn sapling_deposit_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -206,7 +206,7 @@ fn sapling_deposit_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
     )?)
 }
 
-fn orchard_and_ironwood_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn orchard_and_ironwood_block(height: u32) -> TestOutcome<CompactBlock> {
     let orchard_tx = CompactTransaction {
         index: 1,
         transaction_id: det_txid(5),
@@ -225,7 +225,7 @@ fn orchard_and_ironwood_block(height: u32) -> TestOutcome<CompactBlockArtifact> 
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -234,7 +234,7 @@ fn orchard_and_ironwood_block(height: u32) -> TestOutcome<CompactBlockArtifact> 
     )?)
 }
 
-fn mixed_interleaved_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn mixed_interleaved_block(height: u32) -> TestOutcome<CompactBlock> {
     let coinbase = CompactTransaction {
         index: 0,
         transaction_id: det_txid(10),
@@ -294,7 +294,7 @@ fn mixed_interleaved_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -310,7 +310,7 @@ fn mixed_interleaved_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
     )?)
 }
 
-fn build_rich_corpus(start: u32) -> TestOutcome<Vec<CompactBlockArtifact>> {
+fn build_rich_corpus(start: u32) -> TestOutcome<Vec<CompactBlock>> {
     Ok(vec![
         empty_block(start),
         transparent_only_block(start + 1)?,
@@ -322,7 +322,7 @@ fn build_rich_corpus(start: u32) -> TestOutcome<Vec<CompactBlockArtifact>> {
     ])
 }
 
-fn make_canonical_facts(block: &CompactBlockArtifact) -> CanonicalBlockFacts {
+fn make_canonical_facts(block: &CompactBlock) -> CanonicalBlockFacts {
     let header = BlockHeaderArtifact::new(
         block.height(),
         block.block_hash(),
@@ -395,7 +395,8 @@ fn present_tx_tuple(tx: &CompactTransaction) -> TxFactsSummary {
             orchard_action_count: count_entries(&tx.data.orchard_actions),
             ironwood_action_count: count_entries(&tx.data.ironwood_actions),
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 148 * count_entries(&tx.data.transparent_inputs),
+            transparent_legacy_input_size_bytes: 148 * count_entries(&tx.data.transparent_inputs),
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: serialized_output_size(&tx.data.transparent_outputs),
         },
         (!tx.data.orchard_actions.is_empty()).then_some(-50_000),
@@ -416,7 +417,8 @@ fn placeholder_tx_tuple(pos: usize) -> TxFactsSummary {
             orchard_action_count: 0,
             ironwood_action_count: 0,
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 0,
+            transparent_legacy_input_size_bytes: 0,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: 0,
         },
         None,
@@ -499,7 +501,7 @@ fn make_tx_facts(
 }
 
 fn prost_compact_block(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     selection: CompactBlockSpliceSelection,
 ) -> TestOutcome<EncodedBlock> {
     let mut vtx = Vec::new();
@@ -591,6 +593,8 @@ fn prost_compact_tx(
         ironwood_actions,
         vin,
         vout,
+        pq_vin: Vec::new(),
+        pq_vout: Vec::new(),
     }))
 }
 
@@ -615,6 +619,8 @@ fn prost_transparent_only_tx(
                 ironwood_actions: Vec::new(),
                 vin: Vec::new(),
                 vout: Vec::new(),
+                pq_vin: Vec::new(),
+                pq_vout: Vec::new(),
             });
     }
     if selection.include_transparent && has_transparent {
@@ -629,6 +635,8 @@ fn prost_transparent_only_tx(
             ironwood_actions: Vec::new(),
             vin,
             vout,
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         });
     }
     selection
@@ -643,6 +651,8 @@ fn prost_transparent_only_tx(
             ironwood_actions: Vec::new(),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         })
 }
 
@@ -693,7 +703,7 @@ fn prost_transparent_parts(
 
 fn write_paired_segments(
     dir: &Path,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
     with_canonical: bool,
     options: SettledSupplementSegmentWriteOptions,
 ) -> TestOutcome<(
@@ -741,7 +751,7 @@ fn write_paired_segments(
 
 fn build_synthetic_segment_bytes(
     start_height: u32,
-    records: &[(CompactBlockArtifact, BlockSupplementRecord)],
+    records: &[(CompactBlock, BlockSupplementRecord)],
     codec: SupplementCompressionCodec,
     chunk_blocks: u16,
 ) -> TestOutcome<(Vec<u8>, SupplementSegmentIdentity)> {
@@ -805,7 +815,7 @@ fn build_synthetic_segment_bytes(
 
 fn assemble_segment_file(
     start_height: u32,
-    records: &[(CompactBlockArtifact, BlockSupplementRecord)],
+    records: &[(CompactBlock, BlockSupplementRecord)],
     encoding: (SupplementCompressionCodec, u16),
     parts: (&[u8], &[DecodedChunkIndexEntry], &[DecodedRowIndexEntry]),
 ) -> TestOutcome<(Vec<u8>, SupplementSegmentIdentity)> {
@@ -1023,7 +1033,7 @@ fn tag2_canonical_metadata_and_explicit_zero_anchors_roundtrip() -> TestOutcome 
     Ok(())
 }
 
-fn single_large_script_block(height: u32, script_len: usize) -> TestOutcome<CompactBlockArtifact> {
+fn single_large_script_block(height: u32, script_len: usize) -> TestOutcome<CompactBlock> {
     let tx = CompactTransaction {
         index: 0,
         transaction_id: det_txid(90),
@@ -1036,7 +1046,7 @@ fn single_large_script_block(height: u32, script_len: usize) -> TestOutcome<Comp
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -1267,7 +1277,7 @@ fn header_flags_codec_reserved_bytes_and_writer_linkage_fail_closed() -> TestOut
         SettledSupplementSegmentWriteOptions::default(),
     )?;
     writer.push(&b0, None)?;
-    let wrong_prev = CompactBlockArtifact::empty(
+    let wrong_prev = CompactBlock::empty(
         BlockId::new(b1.height(), b1.block_hash()),
         det_block_hash(999),
         123,
@@ -1441,7 +1451,10 @@ fn tag2_counts_without_transparent_sizes_fail_closed() -> TestOutcome {
         .iter_mut()
         .find(|tx| tx.public_facts.counts.transparent_input_count > 0)
         .ok_or("transparent block has no spend")?;
-    spend.public_facts.counts.transparent_input_size_bytes = 0;
+    spend
+        .public_facts
+        .counts
+        .transparent_legacy_input_size_bytes = 0;
 
     let path = dir.path().join("tag2_unsized.zstsup01");
     let end_id = BlockId::new(block.height(), block.block_hash());
@@ -1521,7 +1534,7 @@ fn build_section_bytes(tag: u16, version: u16, flags: u8, payload: &[u8]) -> Vec
 }
 
 fn rebuild_single_row_segment(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     row_bytes: &[u8],
 ) -> TestOutcome<(Vec<u8>, SupplementSegmentIdentity)> {
     let payload_sha256: [u8; 32] = Sha256::digest(row_bytes).into();
@@ -1574,6 +1587,8 @@ fn wire_splice_rejects_mismatched_txid_fee_unexpected_vin_or_wrong_hash() -> Tes
         fee_zat: Some(20_000),
         transparent_inputs: vec![t_in(22, 1)],
         transparent_outputs: vec![t_out(75_000, 0x56)],
+        post_quantum_inputs: Vec::new(),
+        post_quantum_outputs: Vec::new(),
     }];
     assert!(matches!(
         splice_compact_block_wire(
@@ -1739,8 +1754,8 @@ fn tamper_header_indexes_chunk_trailer_and_post_admission_sticky_invalid() -> Te
 }
 
 fn build_forged_interior_segment(
-    b0: &CompactBlockArtifact,
-    b1: &CompactBlockArtifact,
+    b0: &CompactBlock,
+    b1: &CompactBlock,
 ) -> TestOutcome<(Vec<u8>, SupplementSegmentIdentity)> {
     let sup_rec0 = BlockSupplementRecord {
         transparent_transactions: Vec::new(),
@@ -2234,7 +2249,7 @@ fn admit_portable_rejects_interleaved_row_flag_mutation_before_hash() -> TestOut
     Ok(())
 }
 
-fn componentless_and_zero_fee_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn componentless_and_zero_fee_block(height: u32) -> TestOutcome<CompactBlock> {
     let txs = vec![
         CompactTransaction {
             index: 0,
@@ -2279,7 +2294,7 @@ fn componentless_and_zero_fee_block(height: u32) -> TestOutcome<CompactBlockArti
             },
         },
     ];
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -2288,7 +2303,7 @@ fn componentless_and_zero_fee_block(height: u32) -> TestOutcome<CompactBlockArti
     )?)
 }
 
-fn shielded_no_fee_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn shielded_no_fee_block(height: u32) -> TestOutcome<CompactBlock> {
     let tx = CompactTransaction {
         index: 0,
         transaction_id: det_txid(68),
@@ -2298,7 +2313,7 @@ fn shielded_no_fee_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
             ..CompactTransactionData::default()
         },
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -2393,7 +2408,7 @@ fn reconstruct_rejects_non_ascending_tag2_tx_index() -> TestOutcome {
     Ok(())
 }
 
-fn sapling_plus_transparent_mix_block(height: u32) -> TestOutcome<CompactBlockArtifact> {
+fn sapling_plus_transparent_mix_block(height: u32) -> TestOutcome<CompactBlock> {
     let txs = vec![
         CompactTransaction {
             index: 0,
@@ -2454,7 +2469,7 @@ fn sapling_plus_transparent_mix_block(height: u32) -> TestOutcome<CompactBlockAr
             },
         },
     ];
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -2463,9 +2478,7 @@ fn sapling_plus_transparent_mix_block(height: u32) -> TestOutcome<CompactBlockAr
     )?)
 }
 
-fn prost_sapling_plus_transparent_oracle(
-    block: &CompactBlockArtifact,
-) -> TestOutcome<EncodedBlock> {
+fn prost_sapling_plus_transparent_oracle(block: &CompactBlock) -> TestOutcome<EncodedBlock> {
     let mut vtx = Vec::new();
     for tx in block.transactions() {
         let has_sapling = !tx.data.sapling_spends.is_empty() || !tx.data.sapling_outputs.is_empty();
@@ -2485,6 +2498,7 @@ fn prost_sapling_plus_transparent_oracle(
                 ironwood_actions: Vec::new(),
                 transparent_inputs: tx.data.transparent_inputs.clone(),
                 transparent_outputs: tx.data.transparent_outputs.clone(),
+                ..CompactTransactionData::default()
             },
         };
         let (vin, vout) = prost_transparent_parts(&filtered_tx);
@@ -2521,6 +2535,8 @@ fn prost_sapling_plus_transparent_oracle(
             ironwood_actions: Vec::new(),
             vin,
             vout,
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         });
     }
     let meta = block.chain_metadata();
@@ -3132,12 +3148,12 @@ fn reader_exposes_authenticated_boundary_hashes_and_bounded_metadata_visitor() -
     Ok(())
 }
 
-fn wide_fee_corpus() -> TestOutcome<Vec<CompactBlockArtifact>> {
+fn wide_fee_corpus() -> TestOutcome<Vec<CompactBlock>> {
     let wide_transparent_fee = u64::from(u32::MAX) + 7;
     let wide_mixed_fee = u64::from(u32::MAX) + 11;
     let wide_shielded_fee = u64::from(u32::MAX) + 19;
     Ok(vec![
-        CompactBlockArtifact::new(
+        CompactBlock::new(
             BlockId::new(BlockHeight::new(530), det_block_hash(530)),
             det_block_hash(529),
             1_735_000_530,
@@ -3152,7 +3168,7 @@ fn wide_fee_corpus() -> TestOutcome<Vec<CompactBlockArtifact>> {
             }],
             make_meta(530),
         )?,
-        CompactBlockArtifact::new(
+        CompactBlock::new(
             BlockId::new(BlockHeight::new(531), det_block_hash(531)),
             det_block_hash(530),
             1_735_000_531,
@@ -3169,7 +3185,7 @@ fn wide_fee_corpus() -> TestOutcome<Vec<CompactBlockArtifact>> {
             }],
             make_meta(531),
         )?,
-        CompactBlockArtifact::new(
+        CompactBlock::new(
             BlockId::new(BlockHeight::new(532), det_block_hash(532)),
             det_block_hash(531),
             1_735_000_532,
@@ -3232,7 +3248,7 @@ fn reconstruct_preserves_shielded_and_transparent_wide_fees_while_splice_rejects
 fn assert_wide_fee_shielded_and_splice_behavior(
     shielded_reader: &SettledShieldedSegmentReader,
     sup_reader: &SettledSupplementSegmentReader,
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> TestOutcome {
     let range = BlockHeightRange::inclusive(BlockHeight::new(530), BlockHeight::new(532));
     assert!(
@@ -3327,6 +3343,8 @@ fn build_exact_max_incompressible_record(
                 value_zat: 50_000,
                 script_pub_key: vec![0_u8; probe_len],
             }],
+            post_quantum_inputs: Vec::new(),
+            post_quantum_outputs: Vec::new(),
         }],
         canonical_metadata: None,
     };
@@ -3460,7 +3478,7 @@ fn zip317_regression_facts(height: BlockHeight) -> CanonicalBlockFacts {
     };
     let p2pkh_spend = TransactionComponentCounts {
         transparent_input_count: 1,
-        transparent_input_size_bytes: 148,
+        transparent_legacy_input_size_bytes: 148,
         transparent_output_count: 1,
         transparent_output_size_bytes: 34,
         ..TransactionComponentCounts::EMPTY
@@ -3541,8 +3559,46 @@ fn write_canonical_metadata_segment(
 fn zip317_logical_actions(meta: &CanonicalBlockSupplement) -> Vec<u32> {
     meta.transactions
         .iter()
-        .map(|tx| tx.public_facts.counts.logical_actions())
+        .map(|tx| {
+            tx.public_facts
+                .counts
+                .logical_actions(ActionCountingRule::PreNu8)
+                .unwrap_or(0)
+        })
         .collect()
+}
+
+#[test]
+fn tag2_preserves_full_width_fees_without_a_compact_frame_and_refuses_drift() -> TestOutcome {
+    let dir = TempDir::new()?;
+    let height = BlockHeight::new(610);
+    let mut facts = zip317_regression_facts(height);
+    let tx = &mut facts.transactions[1];
+    tx.public_facts.version = TransactionVersion::V7;
+    tx.public_facts.unsupported_sections.clear();
+    tx.public_facts.explicit_fee_zat = Some(u64::from(u32::MAX) + 1);
+    tx.public_facts.zip233_amount_zat = Some(100);
+    let expected = tx.fee_facts();
+    assert_eq!(expected.paid_fee_zat, Some(u64::from(u32::MAX) + 1));
+    assert_eq!(expected.burned_zat, Some(100));
+
+    let meta = CanonicalBlockSupplement::from_canonical_facts(&facts, None)?;
+    let reader =
+        write_canonical_metadata_segment(&dir.path().join("fees.zstsup01"), &facts, &meta)?;
+    let mut record = reader.read_block(height)?;
+    let restored = reconstruct_canonical_block_facts(facts.block_header.clone(), &record)?;
+    assert_eq!(restored.transactions[1].fee_facts(), expected);
+    let stored = &mut record
+        .canonical_metadata
+        .as_mut()
+        .ok_or("missing Tag 2")?
+        .transactions[1];
+    stored.encoded_fee_facts.clear();
+    assert!(matches!(
+        reconstruct_canonical_block_facts(facts.block_header, &record),
+        Err(SettledSupplementSegmentError::PayloadIntegrity(_))
+    ));
+    Ok(())
 }
 
 #[test]
@@ -3564,7 +3620,7 @@ fn tag2_round_trips_the_transparent_sizes_behind_zip317_logical_actions() -> Tes
     meta.transactions[3]
         .public_facts
         .counts
-        .transparent_input_size_bytes = 0;
+        .transparent_legacy_input_size_bytes = 0;
     let unsized_reader = write_canonical_metadata_segment(
         &dir.path().join("zip317-unsized.zstsup01"),
         &facts,
@@ -3720,7 +3776,7 @@ fn cold_open_source_reads_header_and_indexes_only_without_touching_chunks() -> T
     Ok(())
 }
 
-fn build_mixed_chunk_pair(start_height: u32) -> TestOutcome<Vec<CompactBlockArtifact>> {
+fn build_mixed_chunk_pair(start_height: u32) -> TestOutcome<Vec<CompactBlock>> {
     let mut blocks = Vec::with_capacity(32);
     for idx in 0..32_u32 {
         let height = start_height + idx;
@@ -3737,7 +3793,7 @@ fn build_mixed_chunk_pair(start_height: u32) -> TestOutcome<Vec<CompactBlockArti
 fn assert_sans_io_block_hashes(
     index: &SettledSupplementSegmentIndex,
     raw: &[u8],
-    blocks: &[CompactBlockArtifact],
+    blocks: &[CompactBlock],
 ) -> TestOutcome {
     for block in blocks {
         let hash_range = index.block_hash_byte_range(block.height())?;
@@ -3959,6 +4015,8 @@ fn rejected_first_record_allows_retry_with_corrected_prev_hash() -> TestOutcome 
                 fee_zat: Some(1_000),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: vec![t_out(50_000, 0x22)],
+                post_quantum_inputs: Vec::new(),
+                post_quantum_outputs: Vec::new(),
             },
             CompactTransparentSupplementTx {
                 index: 1,
@@ -3966,6 +4024,8 @@ fn rejected_first_record_allows_retry_with_corrected_prev_hash() -> TestOutcome 
                 fee_zat: Some(0),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: vec![t_out(100_000, 0x11)],
+                post_quantum_inputs: Vec::new(),
+                post_quantum_outputs: Vec::new(),
             },
         ],
         canonical_metadata: None,
@@ -4026,7 +4086,7 @@ fn expected_public_facts_len(facts: &TransactionPublicFacts) -> usize {
         + lock_len
         + (1 + usize::from(facts.expiry_height.is_some()) * 4)
         + 4
-        + 36
+        + 40
         + (1 + usize::from(facts.orchard_value_balance_zat.is_some()) * 8)
         + (1 + usize::from(facts.ironwood_value_balance_zat.is_some()) * 8)
         + 1
@@ -4035,7 +4095,7 @@ fn expected_public_facts_len(facts: &TransactionPublicFacts) -> usize {
         + facts.unsupported_sections.len()
 }
 
-fn expected_legacy_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usize {
+fn expected_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usize {
     let mut total = 32 + 4 + 2;
     for tx in &canonical.transactions {
         let anchors_count = usize::from(tx.shielded_anchors.orchard.is_some())
@@ -4049,13 +4109,15 @@ fn expected_legacy_tag2_payload_len(canonical: &CanonicalBlockSupplement) -> usi
             + 32
             + (3 + anchors_count * 32)
             + (2 + fee_burn_count * 8)
+            + 4
+            + tx.encoded_fee_facts.len()
             + 2;
     }
     total
 }
 
 fn assert_tag2_zero_extra_bytes(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     canonical: &CanonicalBlockSupplement,
 ) -> TestOutcome {
     let env = BlockEnvelopeIdentity {
@@ -4075,19 +4137,14 @@ fn assert_tag2_zero_extra_bytes(
         encoded[tag2_hdr_off + 5..tag2_hdr_off + 9].try_into()?,
     ))?;
     assert_eq!(encoded.len(), tag2_hdr_off + 9 + tag2_payload_len);
-    assert_eq!(
-        tag2_payload_len,
-        expected_legacy_tag2_payload_len(canonical)
-    );
+    assert_eq!(tag2_payload_len, expected_tag2_payload_len(canonical));
     if !canonical.transactions.is_empty() {
         assert_eq!(&encoded[encoded.len() - 4..], &[0_u8, 0, 0, 0]);
     }
     Ok(())
 }
 
-fn real_coinbase_and_spend_block(
-    height: u32,
-) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+fn real_coinbase_and_spend_block(height: u32) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
     let coinbase = CompactTransaction {
         index: 0,
         transaction_id: det_txid(70),
@@ -4107,7 +4164,7 @@ fn real_coinbase_and_spend_block(
             ..CompactTransactionData::default()
         },
     };
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -4118,7 +4175,7 @@ fn real_coinbase_and_spend_block(
     let coinbase_counts = &mut facts.transactions[0].public_facts.counts;
     coinbase_counts.transparent_input_count = 1;
     // A null outpoint, a 4-byte height script, and a sequence number.
-    coinbase_counts.transparent_input_size_bytes = 36 + 1 + 4 + 4;
+    coinbase_counts.transparent_legacy_input_size_bytes = 36 + 1 + 4 + 4;
     facts.transactions[0].public_facts.privacy_shape = PrivacyShape::Coinbase;
     facts.transactions[1].public_facts.privacy_shape = PrivacyShape::TransparentOnly;
     Ok((block, facts))
@@ -4128,7 +4185,7 @@ fn real_coinbase_and_spend_block(
 fn real_shaped_blocks_roundtrip_canonical_facts_with_zero_extra_tag2_bytes() -> TestOutcome {
     let dir = TempDir::new()?;
     let corpus = build_rich_corpus(1_200)?;
-    let mut pairs: Vec<(CompactBlockArtifact, CanonicalBlockFacts)> = corpus
+    let mut pairs: Vec<(CompactBlock, CanonicalBlockFacts)> = corpus
         .into_iter()
         .map(|block| {
             let facts = make_canonical_facts(&block);
@@ -4189,7 +4246,7 @@ fn real_shaped_blocks_roundtrip_canonical_facts_with_zero_extra_tag2_bytes() -> 
 
 fn build_divergent_sentinel_and_hash_block(
     height: u32,
-) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
     let coinbase = CompactTransaction {
         index: 0,
         transaction_id: det_txid(80),
@@ -4219,7 +4276,7 @@ fn build_divergent_sentinel_and_hash_block(
             ..CompactTransactionData::default()
         },
     };
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -4242,7 +4299,7 @@ fn build_divergent_sentinel_and_hash_block(
 
 fn build_divergent_omitted_and_cleared_block(
     height: u32,
-) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
     let tx1 = CompactTransaction {
         index: 1,
         transaction_id: det_txid(84),
@@ -4252,7 +4309,7 @@ fn build_divergent_omitted_and_cleared_block(
             ..CompactTransactionData::default()
         },
     };
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -4346,7 +4403,7 @@ fn divergent_blocks_roundtrip_canonical_facts_via_explicit_tlv() -> TestOutcome 
     Ok(())
 }
 
-fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
     let coinbase = CompactTransaction {
         index: 0,
         transaction_id: det_txid(90),
@@ -4365,7 +4422,7 @@ fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlockArtifact, Cano
             ..CompactTransactionData::default()
         },
     };
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(BlockHeight::new(height), det_block_hash(height)),
         det_block_hash(height - 1),
         1_735_000_000 + height,
@@ -4381,6 +4438,10 @@ fn build_version_7_block(height: u32) -> TestOutcome<(CompactBlockArtifact, Cano
     let spend = &mut facts.transactions[1];
     spend.public_facts.explicit_fee_zat = Some(21_200);
     spend.public_facts.zip233_amount_zat = Some(100);
+    spend.public_facts.counts.transparent_input_count += 1;
+    spend.public_facts.counts.transparent_pq_input_size_bytes = 7_903;
+    spend.public_facts.counts.transparent_output_count += 1;
+    spend.public_facts.counts.transparent_output_size_bytes += 42;
     spend.post_quantum_inputs = vec![TransparentInputFact::new(
         0,
         TransparentOutPoint::new(det_txid(89), 1),
@@ -4448,7 +4509,7 @@ fn version_7_blocks_roundtrip_post_quantum_facts_and_explicit_fees() -> TestOutc
 }
 
 fn version_7_test_record(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     facts: &CanonicalBlockFacts,
 ) -> TestOutcome<(BlockEnvelopeIdentity, BlockSupplementRecord)> {
     let env = BlockEnvelopeIdentity {
@@ -4551,7 +4612,7 @@ fn empty_version_7_facts_are_never_encoded() -> TestOutcome {
 /// the extension TLV `ext_tag` with `ext_payload`.
 fn read_block_with_appended_tlv(
     dir: &TempDir,
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     row_bytes: &[u8],
     ext_tag: u16,
     ext_payload: &[u8],
@@ -4681,7 +4742,7 @@ fn replace_single_tx_ext_tlvs(base_row: &[u8], tlvs: &[(u16, &[u8])]) -> TestOut
 fn read_single_row_block(
     dir: &Path,
     label: &str,
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     row_bytes: &[u8],
 ) -> TestOutcome<Result<BlockSupplementRecord, SettledSupplementSegmentError>> {
     let (seg_bytes, seg_id) = rebuild_single_row_segment(block, row_bytes)?;
@@ -4699,7 +4760,7 @@ fn read_single_row_block(
 fn tag2_explicit_transparent_tlv_rejects_malformed_truncated_trailing_and_duplicate() -> TestOutcome
 {
     let dir = TempDir::new()?;
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(BlockHeight::new(82), det_block_hash(82)),
         det_block_hash(81),
         1_735_000_082,
@@ -4757,7 +4818,7 @@ fn tag2_explicit_transparent_tlv_rejects_malformed_truncated_trailing_and_duplic
 
 fn assert_explicit_tlv_rejections(
     dir: &Path,
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     base_row: &[u8],
     valid_tlv: &[u8],
 ) -> TestOutcome {
@@ -4857,6 +4918,8 @@ fn reconstruct_canonical_block_facts_rejects_inconsistent_records() -> TestOutco
         fee_zat: Some(0),
         transparent_inputs: Vec::new(),
         transparent_outputs: vec![t_out(1, 0x01)],
+        post_quantum_inputs: Vec::new(),
+        post_quantum_outputs: Vec::new(),
     });
     assert_reconstruct_rejects_integrity(&header, extra_sup, Some(base_meta.clone()));
 
@@ -4890,7 +4953,7 @@ fn reconstruct_canonical_block_facts_rejects_inconsistent_records() -> TestOutco
 #[test]
 fn reconstruct_preserves_transparent_only_fee_above_u32_while_wire_splice_rejects() -> TestOutcome {
     let height = BlockHeight::new(1_401);
-    let block = CompactBlockArtifact::new(
+    let block = CompactBlock::new(
         BlockId::new(height, det_block_hash(height.value())),
         det_block_hash(height.value() - 1),
         1_700_001_401,
@@ -4909,7 +4972,7 @@ fn reconstruct_preserves_transparent_only_fee_above_u32_while_wire_splice_reject
             ironwood_commitment_tree_size: 0,
         },
     )?;
-    let empty_shielded = CompactBlockArtifact::new(
+    let empty_shielded = CompactBlock::new(
         BlockId::new(height, block.block_hash()),
         block.previous_block_hash(),
         block.time(),
@@ -4962,5 +5025,149 @@ fn store_supplement_wrappers_preserve_store_error_type_via_question_mark()
             },
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_shielded_and_pq_coinbase_with_unknown_fee_and_decoupled_pq_row_flag() -> TestOutcome {
+    use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
+
+    let height = BlockHeight::new(133);
+    let block_hash = det_block_hash(133);
+    let prev_hash = det_block_hash(132);
+    let identity = BlockEnvelopeIdentity {
+        height,
+        block_hash_wire: encode_internal_block_hash(block_hash),
+        prev_hash_wire: encode_internal_block_hash(prev_hash),
+        block_time: 1_774_670_133,
+    };
+
+    // Mixed shielded + PQ coinbase with fee_zat = None must stay in Tag 1, and set ONLY
+    // ROW_FLAG_HAS_PQ_TRANSPARENT (0x08), keeping ROW_FLAG_HAS_TRANSPARENT (0x01) unset.
+    let coinbase_block = CompactBlock::new(
+        BlockId::new(height, block_hash),
+        prev_hash,
+        identity.block_time,
+        vec![CompactTransaction {
+            index: 0,
+            transaction_id: det_txid(133),
+            data: CompactTransactionData {
+                fee_zat: None,
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment: [0x21; 32],
+                    ephemeral_key: [0x22; 32],
+                    ciphertext: [0x23; 52],
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 312_500_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0x31; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+        }],
+        CompactChainMetadata {
+            sapling_commitment_tree_size: 0,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    )?;
+    let sup = transparent_supplement_from_compact(&coinbase_block);
+    assert_eq!(sup.len(), 1);
+    let record = BlockSupplementRecord {
+        transparent_transactions: sup,
+        canonical_metadata: None,
+    };
+    let (encoded, row_flags) = encode_block_record(identity, &record)?;
+    assert_eq!(row_flags, 0x08);
+
+    // Mismatched row flags (missing 0x08, or spuriously setting 0x01) must fail closed.
+    assert!(decode_block_record(&encoded, identity, 0x00).is_err());
+    assert!(decode_block_record(&encoded, identity, 0x01).is_err());
+    assert!(decode_block_record(&encoded, identity, 0x09).is_err());
+
+    // Corrupt/truncated PQ trailer inside Tag 1 must fail closed.
+    let mut truncated_tag1 = encoded[..encoded.len() - 10].to_vec();
+    // Adjust Tag 1 section payload length header at offset 74+2+2+1 = 79 so frame parses into Tag 1.
+    let new_sec_len = u32::try_from(truncated_tag1.len() - 83)?;
+    truncated_tag1[79..83].copy_from_slice(&new_sec_len.to_be_bytes());
+    assert!(decode_block_record(&truncated_tag1, identity, row_flags).is_err());
+    Ok(())
+}
+
+#[test]
+fn unknown_pq_supplement_row_flag_fails_closed() -> TestOutcome {
+    use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
+
+    let height = BlockHeight::new(133);
+    let block_hash = det_block_hash(133);
+    let prev_hash = det_block_hash(132);
+    let coinbase_block = CompactBlock::new(
+        BlockId::new(height, block_hash),
+        prev_hash,
+        1_774_670_133,
+        vec![CompactTransaction {
+            index: 0,
+            transaction_id: det_txid(133),
+            data: CompactTransactionData {
+                fee_zat: None,
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment: [0x21; 32],
+                    ephemeral_key: [0x22; 32],
+                    ciphertext: [0x23; 52],
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 312_500_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0x31; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+        }],
+        CompactChainMetadata {
+            sapling_commitment_tree_size: 0,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    )?;
+    let record = BlockSupplementRecord {
+        transparent_transactions: transparent_supplement_from_compact(&coinbase_block),
+        canonical_metadata: None,
+    };
+    let (mut bad_segment, mut seg_identity) = build_synthetic_segment_bytes(
+        height.value(),
+        &[(coinbase_block, record)],
+        SupplementCompressionCodec::None,
+        16,
+    )?;
+    let header = SegmentHeader::decode_unchecked(bad_segment[..HEADER_LEN].try_into()?)?;
+    let row_off = usize::try_from(header.row_index_offset())?;
+    let mut row = DecodedRowIndexEntry::decode(
+        bad_segment[row_off..row_off + ROW_INDEX_ENTRY_LEN].try_into()?,
+    )?;
+    row.row_flags = 0x10;
+    bad_segment[row_off..row_off + ROW_INDEX_ENTRY_LEN].copy_from_slice(&row.encode());
+    let payload_end = bad_segment.len() - TRAILER_LEN;
+    let sha256: [u8; 32] = Sha256::digest(&bad_segment[..payload_end]).into();
+    bad_segment[payload_end..].copy_from_slice(&sha256);
+    let chunk_index_offset = usize::try_from(header.chunk_index_offset())?;
+    let mut index_digest = Sha256::new();
+    index_digest.update(&bad_segment[..HEADER_LEN]);
+    index_digest.update(&bad_segment[chunk_index_offset..]);
+    seg_identity.sha256 = sha256;
+    seg_identity.index_sha256 = index_digest.finalize().into();
+    let dir = TempDir::new()?;
+    let sup_path = dir.path().join("bad-flag.zstsup01");
+    std::fs::write(&sup_path, &bad_segment)?;
+    assert!(
+        SettledSupplementSegmentReader::open(
+            &sup_path,
+            &seg_identity,
+            SettledSupplementSegmentOpenOptions::default(),
+        )
+        .is_err()
+    );
     Ok(())
 }

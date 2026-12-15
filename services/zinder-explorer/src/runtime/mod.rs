@@ -15,9 +15,9 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_runtime::{
-    ComposedReadiness, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError,
-    Readiness, ReadinessInput, ReadinessState, RoleCommand, RoleProcess, RuntimeService,
-    RuntimeSupervisionError, StartupPhase, SupervisedRuntime, SupervisedTasks,
+    ComposedReadiness, ErrorChain, MergedConfig, OpsEndpointHandle, OpsHealthcheckArgs,
+    OpsServerError, Readiness, ReadinessInput, ReadinessState, RoleCommand, RoleProcess,
+    RuntimeSupervisionError, ServiceIdentity, StartupPhase, SupervisedRuntime, SupervisedTasks,
     guard_public_grpc_bind, install_metrics_recorder_for_service, load_role_config,
     run_role_process, spawn_ops_endpoint_for,
 };
@@ -86,7 +86,7 @@ pub struct Cli {
     /// Operational HTTP endpoint listen address for /healthz, /readyz, /metrics.
     #[arg(long = "ops-listen-addr")]
     pub ops_listen_addr: Option<SocketAddr>,
-    /// `WalletQuery` gRPC endpoint that backs the federated read paths.
+    /// `ChainIndex` gRPC endpoint that backs the federated read paths.
     /// Empty/unset disables every capability that needs upstream reads.
     #[arg(long = "wallet-query-endpoint")]
     pub wallet_query_endpoint: Option<String>,
@@ -103,6 +103,22 @@ pub enum Command {
     Healthcheck(OpsHealthcheckArgs),
 }
 
+/// How the shared runtime names this service and reports its fatal failure.
+pub const SERVICE: ServiceIdentity = ServiceIdentity {
+    name: "zinder-explorer",
+    default_ops_listen_addr: "127.0.0.1:9069",
+    log_run_failure,
+};
+
+fn log_run_failure(error: &ErrorChain<'_>) {
+    tracing::error!(
+        target: "zinder::explorer",
+        event = "explorer_run_failed",
+        error = %error,
+        "explorer run failed"
+    );
+}
+
 struct ExplorerRole;
 
 impl RoleProcess for ExplorerRole {
@@ -110,7 +126,7 @@ impl RoleProcess for ExplorerRole {
     type Subcommand = ();
     type Error = ExplorerConfigError;
 
-    const SERVICE: RuntimeService = RuntimeService::Explorer;
+    const SERVICE: ServiceIdentity = SERVICE;
 
     fn classify(mut cli: Cli) -> RoleCommand<Cli> {
         if let Some(Command::Healthcheck(args)) = cli.command.take() {
@@ -167,7 +183,7 @@ pub async fn serve_supervised(
         explorer_config.tls.as_ref(),
     )?;
     explorer_config.ops_listen_addr = None;
-    let runtime = SupervisedRuntime::new(RuntimeService::Explorer);
+    let runtime = SupervisedRuntime::new(SERVICE.name);
     let shutdown = runtime.shutdown_request();
     let cancel_bridge = tokio::spawn(async move {
         cancel.cancelled().await;
@@ -187,7 +203,7 @@ pub async fn serve_supervised(
 async fn run_explorer(cli: Cli, merged: MergedConfig) -> Result<(), ExplorerConfigError> {
     let explorer_config =
         load_role_config(|| config::load_explorer_config_from_merged(merged, cli.into()))?;
-    let runtime = SupervisedRuntime::new(RuntimeService::Explorer);
+    let runtime = SupervisedRuntime::new(SERVICE.name);
     let _signal_handle = runtime.request_shutdown_on_terminating_signal();
     serve_explorer(explorer_config, runtime, Readiness::default(), None).await
 }
@@ -264,7 +280,7 @@ async fn serve_explorer(
     }
     if explorer_config.ops_listen_addr.is_some()
         && let Err(error) = install_metrics_recorder_for_service(
-            RuntimeService::Explorer,
+            SERVICE.name,
             env!("CARGO_PKG_VERSION"),
             encode_zinder_native_chain_name(explorer_config.network),
         )
@@ -323,12 +339,12 @@ async fn serve_explorer(
                 .with_grpc_web_transport(
                     explorer_config.grpc_web,
                     &explorer_config.cors_origins,
-                    SERVICE_NAME,
+                    &[SERVICE_NAME],
                 )
         },
     )?;
     let ops_handle = spawn_ops_endpoint_for(
-        RuntimeService::Explorer,
+        SERVICE.name,
         explorer_config.ops_listen_addr,
         env!("CARGO_PKG_VERSION"),
         encode_zinder_native_chain_name(explorer_config.network),
@@ -347,7 +363,7 @@ async fn serve_explorer(
         runtime.stopping(),
     );
     // The RocksDB Explorer has no channel to the canonical writer, so it
-    // learns the writer's upgrade hold from the `WalletQuery` it composes.
+    // learns the writer's upgrade hold from the `ChainIndex` it composes.
     let wallet_upgrade_hold = grpc_adapter
         .spawn_wallet_upgrade_hold_follower(composed_readiness.clone(), runtime.stopping());
     let tasks = supervised_tasks(

@@ -12,7 +12,7 @@ The same Prometheus rules and Grafana dashboard ship with the reference Compose 
 2. Starts Prometheus and Grafana from `docker-compose.observability.yml`. They load `observability/prometheus/` and `observability/grafana/`.
 3. Builds a fresh store from a checkpoint 50 blocks below the node's tip.
 4. Starts the four runtimes as host processes and waits until every `/readyz` reports ready.
-5. Sends native `WalletQuery` and lightwalletd `CompactTxStreamer` requests with `grpcurl`.
+5. Sends native `ChainIndex` and lightwalletd `CompactTxStreamer` requests with `grpcurl`.
 6. Fails if Prometheus sees a runtime refusing traffic or fewer than four scrape targets up.
 7. Writes a readiness report and an evidence directory, and leaves everything running so you can inspect the dashboards.
 

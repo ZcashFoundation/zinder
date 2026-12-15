@@ -31,11 +31,12 @@ use zinder_core::{
     NetworkUpgradeActivations, ShieldedProtocol,
     wire::{encode_height_key_ascending, encode_rpc_block_hash_hex},
 };
-use zinder_proto::capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2;
-use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
+use zinder_proto::capabilities::CHAIN_READ_TREE_STATE_AT_HEIGHT_V2;
+use zinder_proto::v1::chain;
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 use zinder_query::{
-    AdmittedIngestControl, EpochPinRetention, OrderedBroadcaster, RocksDbCanonicalReader,
-    RocksDbWalletReader, WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    AdmittedIngestControl, EpochPinRetention, NativeIndexGrpcAdapter, OrderedBroadcaster,
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeCapabilities, NodeCapability};
@@ -71,7 +72,7 @@ async fn tree_state_around_checkpoints_and_activations_matches_the_trees_its_com
             .advertised_capabilities()
             .await?
             .iter()
-            .any(|capability| capability == WALLET_READ_TREE_STATE_AT_HEIGHT_V2),
+            .any(|capability| capability == CHAIN_READ_TREE_STATE_AT_HEIGHT_V2),
         "tree state at height must be advertised without a node"
     );
     for checkpoint in &expected {
@@ -321,9 +322,9 @@ async fn native_tree_state_rpcs_emit_the_literal_three_pool_payload_bytes() -> e
     let writer = CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
     let served = NodelessQuery::over(writer.into_serving_store_fixture()?).await?;
 
-    let at_height = WalletQueryService::tree_state_at_height(
+    let at_height = ChainIndexService::tree_state_at_height(
         &served.adapter,
-        Request::new(wallet::TreeStateAtHeightRequest {
+        Request::new(chain::TreeStateAtHeightRequest {
             height: tip_height.value(),
             at_epoch_id: None,
             at_visible_tip: None,
@@ -331,9 +332,9 @@ async fn native_tree_state_rpcs_emit_the_literal_three_pool_payload_bytes() -> e
     )
     .await?
     .into_inner();
-    let latest = WalletQueryService::latest_tree_state_checkpoint(
+    let latest = ChainIndexService::latest_tree_state_checkpoint(
         &served.adapter,
-        Request::new(wallet::LatestTreeStateCheckpointRequest::default()),
+        Request::new(chain::LatestTreeStateCheckpointRequest::default()),
     )
     .await?
     .into_inner();
@@ -396,7 +397,7 @@ fn gap_activations() -> eyre::Result<NetworkUpgradeActivations> {
 /// A native query whose node advertises nothing it can serve and counts
 /// every call it receives.
 struct NodelessQuery {
-    adapter: WalletQueryGrpcAdapter<
+    adapter: NativeIndexGrpcAdapter<
         WalletServingQuery<Option<OrderedBroadcaster<MockNodeSource>>, AdmittedIngestControl>,
     >,
     node: MockNodeSource,
@@ -421,7 +422,7 @@ impl NodelessQuery {
         let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control)
             .with_node_broadcast(Some(OrderedBroadcaster::new(node.clone(), [])));
         Ok(Self {
-            adapter: WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default()),
+            adapter: NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default()),
             node,
             _store_fixture: store_fixture,
             ingest_control_fixture,
@@ -429,16 +430,18 @@ impl NodelessQuery {
     }
 
     async fn advertised_capabilities(&self) -> eyre::Result<Vec<String>> {
-        Ok(WalletQueryService::server_info(
-            &self.adapter,
-            Request::new(wallet::ServerInfoRequest {}),
+        Ok(
+            ChainIndexService::server_info(
+                &self.adapter,
+                Request::new(chain::ServerInfoRequest {}),
+            )
+            .await?
+            .into_inner()
+            .info
+            .and_then(|server_info| server_info.common)
+            .ok_or_else(|| eyre!("ServerInfo omitted common metadata"))?
+            .capabilities,
         )
-        .await?
-        .into_inner()
-        .info
-        .and_then(|server_info| server_info.common)
-        .ok_or_else(|| eyre!("ServerInfo omitted common metadata"))?
-        .capabilities)
     }
 
     async fn assert_tree_state(&self, expected: &CommitmentTreeCheckpoint) -> eyre::Result<()> {
@@ -454,10 +457,10 @@ impl NodelessQuery {
         &self,
         height: BlockHeight,
         at_epoch_id: Option<u64>,
-    ) -> Result<wallet::TreeStateResponse, tonic::Status> {
-        Ok(WalletQueryService::tree_state_at_height(
+    ) -> Result<chain::TreeStateResponse, tonic::Status> {
+        Ok(ChainIndexService::tree_state_at_height(
             &self.adapter,
-            Request::new(wallet::TreeStateAtHeightRequest {
+            Request::new(chain::TreeStateAtHeightRequest {
                 height: height.value(),
                 at_epoch_id,
                 at_visible_tip: None,
@@ -474,11 +477,11 @@ impl NodelessQuery {
         height: BlockHeight,
         chain_epoch_id: u64,
     ) -> eyre::Result<PinnedSnapshot> {
-        let header = WalletQueryService::block_header_by_selector(
+        let header = ChainIndexService::block_header_by_selector(
             &self.adapter,
-            Request::new(wallet::BlockSelectorRequest {
-                selector: Some(wallet::BlockSelector {
-                    selector: Some(wallet::block_selector::Selector::Height(height.value())),
+            Request::new(chain::BlockSelectorRequest {
+                selector: Some(chain::BlockSelector {
+                    selector: Some(chain::block_selector::Selector::Height(height.value())),
                 }),
                 at_epoch_id: Some(chain_epoch_id),
                 at_visible_tip: None,
@@ -486,9 +489,9 @@ impl NodelessQuery {
         )
         .await?
         .into_inner();
-        let compact_block = WalletQueryService::compact_block(
+        let compact_block = ChainIndexService::compact_block(
             &self.adapter,
-            Request::new(wallet::CompactBlockRequest {
+            Request::new(chain::CompactBlockRequest {
                 height: height.value(),
                 at_epoch_id: Some(chain_epoch_id),
                 at_visible_tip: None,
@@ -521,9 +524,9 @@ impl NodelessQuery {
 /// Native reads at one height, each pinned to the same chain epoch.
 #[derive(Debug, PartialEq)]
 struct PinnedSnapshot {
-    header: wallet::BlockHeaderResponse,
-    compact_block: wallet::CompactBlockResponse,
-    tree_state: wallet::TreeStateResponse,
+    header: chain::BlockHeaderResponse,
+    compact_block: chain::CompactBlockResponse,
+    tree_state: chain::TreeStateResponse,
 }
 
 impl PinnedSnapshot {
@@ -562,7 +565,7 @@ impl PinnedSnapshot {
 }
 
 fn assert_tree_state_response(
-    response: &wallet::TreeStateResponse,
+    response: &chain::TreeStateResponse,
     expected: &CommitmentTreeCheckpoint,
 ) -> eyre::Result<()> {
     let height = expected.block_id.height.value();
@@ -586,7 +589,7 @@ fn assert_tree_state_response(
     Ok(())
 }
 
-fn epoch_id_of(chain_view: Option<&wallet::ChainView>) -> eyre::Result<u64> {
+fn epoch_id_of(chain_view: Option<&chain::ChainView>) -> eyre::Result<u64> {
     chain_view
         .and_then(|chain_view| chain_view.chain_epoch.as_ref())
         .map(|chain_epoch| chain_epoch.chain_epoch_id)

@@ -10,7 +10,7 @@ use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::SERVICE_NAME
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, OpsServer, PublicGrpcTls, PublicStatus,
-    RangeAdmissionPolicy, Readiness, RuntimeService, WalletRpcMetricsLayer, is_grpc_web_request,
+    RangeAdmissionPolicy, Readiness, WalletRpcMetricsLayer, is_grpc_web_request,
 };
 
 use super::config::{LightwalletdConfig, LightwalletdConfigError};
@@ -66,7 +66,7 @@ pub(crate) fn public_status(network: Network, readiness: &Readiness) -> PublicSt
     PublicStatus::new(
         readiness.clone(),
         OpsServer {
-            service_name: RuntimeService::CompatLightwalletd.binary_name(),
+            service_name: crate::runtime::SERVICE.name,
             service_version: env!("CARGO_PKG_VERSION"),
             network_name: encode_zinder_native_chain_name(network),
             advertised_capabilities: Arc::from([]),
@@ -117,7 +117,7 @@ where
                 .with_proxy_protocol(listener.proxy_protocol.clone())
                 .with_public_status(listener.public_status.clone())
                 .with_reflection(listener.reflection)
-                .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, SERVICE_NAME)
+                .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, &[SERVICE_NAME])
                 .layer(wallet_layers(
                     listener.range_admission.clone(),
                     listener.client_address,

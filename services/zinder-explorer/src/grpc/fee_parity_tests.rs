@@ -366,7 +366,8 @@ fn assert_view_fees(
         .filter(|case| !case.is_coinbase && case.expected_fee_zat.is_none())
         .count();
     eyre::ensure!(
-        block_total.paid_fee_zat == expected_fees.iter().sum::<u64>()
+        block_total.paid_fee_zat
+            == (expected_unavailable == 0).then(|| expected_fees.iter().sum::<u64>())
             && block_total.unavailable_transaction_count == u64::try_from(expected_unavailable)?,
         "paid-fee distribution block total {block_total:?}"
     );
@@ -556,6 +557,9 @@ fn block_commit_context(
     BlockCommitContext::new(
         BlockCommitInput {
             network: Network::ZcashMainnet,
+            activations: Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                Network::ZcashMainnet,
+            )),
             height: BLOCK_HEIGHT,
             block_hash,
             previous_block_hash: BlockHash::from_bytes([0xB4; 32]),
@@ -622,7 +626,8 @@ fn counts(values: [u32; 7]) -> TransactionComponentCounts {
         orchard_action_count: values[4],
         ironwood_action_count: values[5],
         sprout_joinsplit_count: values[6],
-        transparent_input_size_bytes: 0,
+        transparent_legacy_input_size_bytes: 0,
+        transparent_pq_input_size_bytes: 0,
         transparent_output_size_bytes: 0,
     })
 }

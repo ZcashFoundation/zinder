@@ -10,8 +10,8 @@ use zinder_client::{
     Network, RemoteChainIndex, RemoteOpenOptions, TransactionId,
 };
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
@@ -35,7 +35,7 @@ async fn connect_to_fixture(
         WalletServingPairSlot::new(Arc::new(pair)),
         ingest,
     );
-    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+    let endpoint = spawn_wallet_query(NativeIndexGrpcAdapter::new(
         query,
         WalletEndpointMetadata::default(),
     ))

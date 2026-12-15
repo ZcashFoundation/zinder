@@ -27,13 +27,14 @@ Use this procedure to confirm that an unchanged Cipherscan frontend works agains
    curl --fail http://127.0.0.1:9070/api/network/fees
    curl --fail http://127.0.0.1:9070/api/rich-list
    curl --fail http://127.0.0.1:9070/api/pools/flows
+   curl --fail http://127.0.0.1:9070/api/supply
    ```
 
-   Each must return 200 with Cipherscan's JSON shape. A body with `"degraded": true` is acceptable only where the matrix lists that route as degraded.
+   Each must return 200 with Cipherscan's JSON shape. `/api/supply` returns the node's value pools only when the node reports them; otherwise it returns 502 with `"code": "upstream_error"`, as the matrix lists. A body with `"degraded": true` is acceptable only where the matrix lists that route as degraded.
 
-3. Probe one route from each family the matrix lists as failing, and confirm the documented status. For example, `/api/supply` returns 502 with `"code": "upstream_error"` because `zinder-query` does not serve chain value pools, and `/api/network/emission` returns 503 with `"code": "upstream_field_unavailable"` because the Explorer does not advertise `explorer.value_pool.balance_history_v1`. A failing route must never return 200 with zeroes or an empty list.
+3. Probe one route from each family the matrix lists as failing, and confirm the documented status. For example, `/api/network/emission` returns 503 with `"code": "upstream_field_unavailable"` because the Explorer does not advertise `explorer.value_pool.balance_history_v1`. A failing route must never return 200 with zeroes or an empty list.
 
-4. Open the Cipherscan frontend and load the home page, one block, one transaction, the mempool, one transparent address, and the rich list. Each must leave its loading state and show real content, with no new application error. The shielded-flow panels on the pools and charts pages must also show content. Panels that read chain value pools or balance history fail with the status the matrix lists and stay in their loading state.
+4. Open the Cipherscan frontend and load the home page, one block, one transaction, the mempool, one transparent address, and the rich list. Each must leave its loading state and show real content, with no new application error. The shielded-flow panels on the pools and charts pages must also show content. Panels that read balance history fail with the status the matrix lists and stay in their loading state.
 
 The adapter passes when every check matches the matrix. Panels the matrix marks as sidecar-owned, unavailable, or failing are outside this check.
 

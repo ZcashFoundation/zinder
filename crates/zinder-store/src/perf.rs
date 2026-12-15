@@ -20,7 +20,7 @@ use std::{
 
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, Network, TransactionId,
 };
 
@@ -243,7 +243,7 @@ fn write_segment(dir: &Path, segment: u32) -> TestOutcome<(PathBuf, ShieldedSegm
                 ..CompactTransactionData::default()
             },
         };
-        let block = CompactBlockArtifact::new(
+        let block = CompactBlock::new(
             BlockId::new(BlockHeight::new(height), block_hash(height)),
             block_hash(height - 1),
             1_730_000_000 + height,

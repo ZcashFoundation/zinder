@@ -1,6 +1,7 @@
 //! Unified configuration loading, supervision planning, validation, and redacted rendering.
 
 mod plan;
+pub(crate) mod role_wiring;
 mod validate;
 
 use std::{collections::BTreeMap, fmt, net::SocketAddr, path::PathBuf};
@@ -12,7 +13,10 @@ use zinder_runtime::{
     DeploymentProfile, ResolvedPostgresPoolSettings, StorageEngine, ZinderConfig,
 };
 
-use crate::cli::{ConfigScopeArgs, Preset, ServiceRole};
+use crate::{
+    cli::{ConfigScopeArgs, Preset},
+    roles::{FailureScope, ServiceRole},
+};
 
 pub use validate::render_combined_redacted_toml;
 
@@ -88,7 +92,9 @@ pub struct RoleLaunchSpec {
     pub non_secret_toml: String,
     /// Secret `ZINDER_*` environment pairs scoped to this role.
     pub secret_env: BTreeMap<String, SecretString>,
-    /// Whether supervisor `/readyz` requires this role to be ready.
+    /// What the role's failure takes down in this plan.
+    pub failure_scope: FailureScope,
+    /// Whether the supervisor's `/readyz` waits for the role in this plan.
     pub required_for_readyz: bool,
     pub(crate) validation_config: ZinderConfig,
 }
@@ -101,6 +107,7 @@ impl fmt::Debug for RoleLaunchSpec {
             .field("role", &self.role)
             .field("non_secret_toml", &self.non_secret_toml)
             .field("secret_env_keys", &secret_keys)
+            .field("failure_scope", &self.failure_scope)
             .field("required_for_readyz", &self.required_for_readyz)
             .finish_non_exhaustive()
     }
@@ -129,7 +136,7 @@ pub struct SupervisionPlan {
     pub wallet_path: Option<PathBuf>,
     /// Internal `IngestControl` socket address when co-supervising writer and readers.
     pub ingest_control_addr: Option<SocketAddr>,
-    /// Native `WalletQuery` socket address when explorer or cipherscan depends on it.
+    /// Native `ChainIndex` socket address when explorer or cipherscan depends on it.
     pub query_listen_addr: Option<SocketAddr>,
     /// `ExplorerQuery` socket address when cipherscan depends on it.
     pub explorer_listen_addr: Option<SocketAddr>,

@@ -75,7 +75,7 @@ mkdir -p "$python_proto"
 "$wallet_python" -m grpc_tools.protoc -I crates/zinder-proto/proto \
   --python_out="$python_proto" \
   crates/zinder-proto/proto/zinder/v1/ops/server_info.proto \
-  crates/zinder-proto/proto/zinder/v1/wallet/wallet.proto
+  crates/zinder-proto/proto/zinder/v1/chain/chain.proto
 python3 scripts/wallet-clients/payment-roles.py --engine zally --base 51200 \
   --release-tag "$release_tag" --images "$images" --bin-dir "$release_bin" \
   --zingo "$zingo_cli" --zally-source "$zally_source" --zally-binary "$zally_driver" \

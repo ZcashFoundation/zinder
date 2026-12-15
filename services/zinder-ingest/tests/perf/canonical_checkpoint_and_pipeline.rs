@@ -37,10 +37,12 @@ use zinder_store::{
 };
 use zinder_testkit::MockNodeSource;
 
-use crate::common::construction_fixture::{
+use zinder_testkit::construction_fixture::{
     chained_source_block, fixture_orchard_source_block, fixture_sapling_source_block,
-    fixture_source_block, regtest_activations, shielded_transactions_with_lock_time,
+    fixture_source_block, shielded_transactions_with_lock_time,
 };
+
+use crate::common::construction_fixture::regtest_activations;
 
 const PERF_CHAIN_BLOCKS: u32 = 200;
 

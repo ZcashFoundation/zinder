@@ -3,13 +3,13 @@
 //! The compatibility shim does not own mempool state. In production, the
 //! ingest writer holds the live `MempoolIndex` and `MempoolEventLog` and
 //! exposes them through the private `IngestControl` gRPC. The compat shim
-//! reaches mempool data through the same public `WalletQuery` surface that
+//! reaches mempool data through the same public `ChainIndex` surface that
 //! native consumers use, encapsulated by this trait so the shim can be
 //! tested without standing up a full ingest deployment.
 //!
 //! The companion [`TipChangeWatcher`] trait carries best-chain tip
 //! transitions into the compat layer so [`GetMempoolStream`][gms] can close
-//! on tip change while the native `WalletQuery.MempoolEvents` keeps
+//! on tip change while the native `ChainIndex.MempoolEvents` keeps
 //! serving live events; that split lets Zinder honor the lightwalletd Go
 //! contract without bleeding tip semantics into the native event log.
 //!
@@ -149,7 +149,7 @@ pub type SharedMempoolSurface = Arc<dyn MempoolSurface>;
 /// Awaits the next best-chain tip change observed by the writer.
 ///
 /// `GetMempoolStream` (lightwalletd) closes cleanly when the upstream tip
-/// advances; native consumers use cursors through `WalletQuery.MempoolEvents`
+/// advances; native consumers use cursors through `ChainIndex.MempoolEvents`
 /// instead and never see this signal.
 #[async_trait]
 pub trait TipChangeWatcher: Send + Sync + 'static {

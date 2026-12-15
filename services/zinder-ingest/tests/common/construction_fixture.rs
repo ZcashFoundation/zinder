@@ -1,4 +1,6 @@
-//! Shared multi-block and fixture-chain construction helpers for ingest tests.
+//! Multi-block construction sources and writer configs for ingest tests.
+//!
+//! The block fixtures they build on live in `zinder_testkit::construction_fixture`.
 
 use std::{
     num::NonZeroU32,
@@ -11,297 +13,35 @@ use std::{
 };
 
 use async_trait::async_trait;
-use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use zcash_primitives::transaction::{Authorized, Transaction as ZcashTransaction, TransactionData};
-use zcash_transparent::bundle::Bundle as TransparentBundle;
-use zebra_chain::{
-    block::Block as ZebraBlock,
-    serialization::{ZcashDeserialize, ZcashDeserializeInto, ZcashSerialize},
-    transaction::Transaction as ZebraTransaction,
-};
+use zebra_chain::transaction::Transaction as ZebraTransaction;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
     CommitmentTreeFrontiers, Network, NetworkUpgradeActivations,
 };
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalWriterConfig,
-    DEFAULT_MAX_REPLACEMENT_BYTES, RawBlobPolicy, prepare_canonical_block,
+    DEFAULT_MAX_REPLACEMENT_BYTES,
 };
 use zinder_source::{
     NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceChainSegment,
-    SourceChainSegmentLimits, SourceError, decode_rpc_block_hash,
+    SourceChainSegmentLimits, SourceError,
 };
 use zinder_store::{RawBlobRetention, RocksDbResourceBudget};
-use zinder_testkit::{recompute_block_merkle_root, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    construction_fixture::{
+        chained_source_block, fixture_orchard_source_block, fixture_sapling_source_block,
+        fixture_source_block, pool_commitments_with_activations, shielded_transactions,
+    },
+    sample_regtest_upgrade_activations,
+};
 
 type DynError = Box<dyn std::error::Error>;
-
-const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;
-const SERIALIZED_HEADER_PARENT_END: usize = SERIALIZED_HEADER_PARENT_OFFSET + 32;
-const SERIALIZED_HEADER_TIME_OFFSET: usize = 100;
-const COINBASE_SCRIPT_LENGTH_OFFSET: usize = 1_533;
-const COINBASE_HEIGHT_OPCODE_OFFSET: usize = COINBASE_SCRIPT_LENGTH_OFFSET + 1;
 
 /// Sample Regtest network upgrade activation schedule for construction tests.
 pub(crate) fn regtest_activations() -> Arc<NetworkUpgradeActivations> {
     Arc::new(sample_regtest_upgrade_activations())
-}
-
-/// Decodes a captured block fixture JSON payload into a [`SourceBlock`].
-pub(crate) fn fixture_source_block_from(
-    network: Network,
-    fixture_json: &str,
-) -> Result<SourceBlock, DynError> {
-    let fixture: Value = serde_json::from_str(fixture_json)?;
-    let raw_block_hex = fixture_string_field(&fixture, "raw_block_hex")?;
-    let raw_block_bytes = hex::decode(raw_block_hex)?;
-    let height = fixture_u32_field(&fixture, "height")?;
-    let source_block =
-        SourceBlock::from_raw_block_bytes(network, BlockHeight::new(height), raw_block_bytes)?;
-
-    assert_eq!(
-        source_block.hash,
-        decode_rpc_block_hash(fixture_string_field(&fixture, "hash")?)?
-    );
-    assert_eq!(
-        source_block.parent_hash,
-        decode_rpc_block_hash(fixture_string_field(&fixture, "previousblockhash")?)?
-    );
-    assert_eq!(
-        source_block.block_time_seconds,
-        fixture_u32_field(&fixture, "time")?
-    );
-
-    Ok(source_block)
-}
-
-/// Regtest block 1 coinbase fixture.
-pub(crate) fn fixture_source_block() -> Result<SourceBlock, DynError> {
-    fixture_source_block_from(
-        Network::ZcashRegtest,
-        include_str!("../fixtures/z3-regtest-block-1.json"),
-    )
-}
-
-/// Testnet Sapling fixture block.
-pub(crate) fn fixture_sapling_source_block() -> Result<SourceBlock, DynError> {
-    fixture_source_block_from(
-        Network::ZcashTestnet,
-        include_str!("../fixtures/zcash-testnet-sapling-block-1842432.json"),
-    )
-}
-
-/// Testnet Orchard fixture block.
-pub(crate) fn fixture_orchard_source_block() -> Result<SourceBlock, DynError> {
-    fixture_source_block_from(
-        Network::ZcashTestnet,
-        include_str!("../fixtures/zcash-testnet-orchard-block-1842462.json"),
-    )
-}
-
-fn fixture_string_field<'fixture>(
-    fixture: &'fixture Value,
-    field_name: &'static str,
-) -> Result<&'fixture str, DynError> {
-    fixture
-        .get(field_name)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("fixture field {field_name} must be a string").into())
-}
-
-fn fixture_u32_field(fixture: &Value, field_name: &'static str) -> Result<u32, DynError> {
-    let number = fixture
-        .get(field_name)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("fixture field {field_name} must be an integer"))?;
-
-    Ok(u32::try_from(number)?)
-}
-
-/// Extracted Sapling, Orchard, and Ironwood note commitments from one block.
-#[derive(Default)]
-pub(crate) struct PoolCommitments {
-    pub(crate) sapling: Vec<[u8; 32]>,
-    pub(crate) orchard: Vec<[u8; 32]>,
-    pub(crate) ironwood: Vec<[u8; 32]>,
-}
-
-/// Extracts per-pool note commitments from a [`SourceBlock`].
-pub(crate) fn pool_commitments(source_block: &SourceBlock) -> Result<PoolCommitments, DynError> {
-    pool_commitments_with_activations(source_block, &sample_regtest_upgrade_activations())
-}
-
-/// Extracts per-pool note commitments using an explicit activation table.
-pub(crate) fn pool_commitments_with_activations(
-    source_block: &SourceBlock,
-    activations: &NetworkUpgradeActivations,
-) -> Result<PoolCommitments, DynError> {
-    let compact_block = prepare_canonical_block(source_block, activations, RawBlobPolicy::None)?
-        .partial_compact_block;
-    let mut commitments = PoolCommitments::default();
-    for transaction in compact_block.transactions() {
-        commitments.sapling.extend(
-            transaction
-                .data
-                .sapling_outputs
-                .iter()
-                .map(|output| output.commitment),
-        );
-        commitments.orchard.extend(
-            transaction
-                .data
-                .orchard_actions
-                .iter()
-                .map(|action| action.commitment),
-        );
-        commitments.ironwood.extend(
-            transaction
-                .data
-                .ironwood_actions
-                .iter()
-                .map(|action| action.commitment),
-        );
-    }
-    Ok(commitments)
-}
-
-/// Lifts a fixture block's note-commitment-bearing transactions into a synthetic chain.
-pub(crate) fn shielded_transactions(
-    fixture: &SourceBlock,
-) -> Result<Vec<Arc<ZebraTransaction>>, DynError> {
-    shielded_transactions_with_lock_time(fixture, None)
-}
-
-/// Lifts note-commitment-bearing transactions with an optional `lock_time` override.
-pub(crate) fn shielded_transactions_with_lock_time(
-    fixture: &SourceBlock,
-    lock_time: Option<u32>,
-) -> Result<Vec<Arc<ZebraTransaction>>, DynError> {
-    let block: ZebraBlock = fixture
-        .raw_block_bytes
-        .as_slice()
-        .zcash_deserialize_into()?;
-    let transactions = block
-        .transactions
-        .iter()
-        .filter(|transaction| !transaction.is_coinbase() && creates_note_commitments(transaction))
-        .map(|transaction| without_transparent_inputs(transaction, lock_time).map(Arc::new))
-        .collect::<Result<Vec<_>, _>>()?;
-    if transactions.is_empty() {
-        return Err("fixture must carry a note-commitment-bearing transaction".into());
-    }
-    Ok(transactions)
-}
-
-fn creates_note_commitments(transaction: &ZebraTransaction) -> bool {
-    transaction.sapling_outputs().next().is_some() || transaction.orchard_actions().next().is_some()
-}
-
-fn without_transparent_inputs(
-    transaction: &ZebraTransaction,
-    lock_time: Option<u32>,
-) -> Result<ZebraTransaction, DynError> {
-    let mut bytes = Vec::new();
-    transaction.zcash_serialize(&mut bytes)?;
-    let transaction_data =
-        ZcashTransaction::read(bytes.as_slice(), transaction.consensus_branch_id())?.into_data();
-    if !matches!(
-        transaction_data.version(),
-        zcash_primitives::transaction::TxVersion::V4 | zcash_primitives::transaction::TxVersion::V5
-    ) {
-        return Err("fixture shielded transactions must be v4 or v5".into());
-    }
-
-    let transparent_bundle = transaction_data.transparent_bundle().map(|bundle| {
-        TransparentBundle::from_legacy_parts(
-            Vec::new(),
-            bundle.vout().to_vec(),
-            *bundle.authorization(),
-        )
-    });
-    let rebuilt = TransactionData::<Authorized>::from_parts(
-        transaction_data.version(),
-        transaction_data.consensus_branch_id(),
-        lock_time.unwrap_or_else(|| transaction_data.lock_time()),
-        transaction_data.expiry_height(),
-        transparent_bundle,
-        transaction_data.sprout_bundle().cloned(),
-        transaction_data.sapling_bundle().cloned(),
-        transaction_data.orchard_bundle().cloned(),
-    )?
-    .freeze()?;
-    let mut rebuilt_bytes = Vec::new();
-    rebuilt.write(&mut rebuilt_bytes)?;
-    ZebraTransaction::zcash_deserialize(rebuilt_bytes.as_slice()).map_err(Into::into)
-}
-
-/// Builds a synthetic Regtest block chained to `parent_hash`.
-pub(crate) fn chained_source_block(
-    height: BlockHeight,
-    parent_hash: BlockHash,
-    time_nonce: u8,
-    extra_transactions: Vec<Arc<ZebraTransaction>>,
-) -> Result<SourceBlock, DynError> {
-    let fixture = fixture_source_block()?;
-    let mut raw_block_bytes = fixture.raw_block_bytes;
-    raw_block_bytes
-        .get_mut(SERIALIZED_HEADER_PARENT_OFFSET..SERIALIZED_HEADER_PARENT_END)
-        .ok_or("fixture block is too short to carry a parent hash")?
-        .copy_from_slice(&parent_hash.as_bytes());
-    let height_val = height.value();
-    let delta_seconds = if height_val > u32::from(u8::MAX) && time_nonce == 0 {
-        height_val
-    } else {
-        u32::from(time_nonce)
-    };
-    let time_bytes = fixture
-        .block_time_seconds
-        .wrapping_add(delta_seconds)
-        .to_le_bytes();
-    raw_block_bytes
-        .get_mut(SERIALIZED_HEADER_TIME_OFFSET..SERIALIZED_HEADER_TIME_OFFSET + 4)
-        .ok_or("fixture block is too short to carry a block time")?
-        .copy_from_slice(&time_bytes);
-    let coinbase_height_opcode = raw_block_bytes
-        .get_mut(COINBASE_HEIGHT_OPCODE_OFFSET)
-        .ok_or("fixture block is too short to carry a coinbase height")?;
-    if height_val <= 16 {
-        *coinbase_height_opcode = 0x50_u8.saturating_add(u8::try_from(height_val)?);
-    } else if height_val <= 127 {
-        *coinbase_height_opcode = 1;
-        raw_block_bytes.insert(COINBASE_HEIGHT_OPCODE_OFFSET + 1, u8::try_from(height_val)?);
-        let script_length = raw_block_bytes
-            .get_mut(COINBASE_SCRIPT_LENGTH_OFFSET)
-            .ok_or("fixture block is too short to carry a coinbase script length")?;
-        *script_length = script_length
-            .checked_add(1)
-            .ok_or("fixture coinbase script is too long")?;
-    } else {
-        assert!(
-            height_val <= 32_767,
-            "fixture needs a two-byte positive script integer"
-        );
-        let le_bytes = u16::try_from(height_val)?.to_le_bytes();
-        *coinbase_height_opcode = 2;
-        let insert_at = COINBASE_HEIGHT_OPCODE_OFFSET + 1;
-        raw_block_bytes.splice(insert_at..insert_at, le_bytes);
-        let script_length = raw_block_bytes
-            .get_mut(COINBASE_SCRIPT_LENGTH_OFFSET)
-            .ok_or("fixture block is too short to carry a coinbase script length")?;
-        *script_length = script_length
-            .checked_add(2)
-            .ok_or("fixture coinbase script is too long")?;
-    }
-    let mut block: ZebraBlock = raw_block_bytes.as_slice().zcash_deserialize_into()?;
-    block.transactions.extend(extra_transactions);
-    let raw_block_bytes = recompute_block_merkle_root(&block.zcash_serialize_to_vec()?)?;
-    Ok(SourceBlock::from_raw_block_bytes(
-        Network::ZcashRegtest,
-        height,
-        raw_block_bytes,
-    )?)
 }
 
 /// Multi-block Regtest source with exact per-height checkpoints and optional
@@ -617,6 +357,7 @@ pub(crate) fn held_construction_writer_config(
             max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
             retained_history_check_interval: None,
+            source_tip_wake: None,
         },
     }
 }

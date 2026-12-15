@@ -2,7 +2,7 @@ use eyre::Result;
 use tonic::transport::Server;
 use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactTransaction, CompactTransactionData, ShieldedProtocol,
     TransactionId,
 };
@@ -32,7 +32,7 @@ fn reseeded(mut chain: ChainFixture) -> Result<ChainFixture> {
         } else {
             block.parent_hash
         };
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             parent_hash,
             block.block_time_seconds,
@@ -242,7 +242,7 @@ fn with_sapling_output(chain: ChainFixture, commitment: [u8; 32]) -> Result<Chai
         } else {
             Vec::new()
         };
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
+        chain = chain.with_compact_block_artifact(CompactBlock::new(
             BlockId::new(block.height, block.hash),
             block.parent_hash,
             block.block_time_seconds,

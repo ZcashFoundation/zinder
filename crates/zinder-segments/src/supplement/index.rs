@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use sha2::{Digest as _, Sha256};
-use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtifact};
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlock};
 
 use crate::{ByteRange, IndexPageIntegrity};
 
@@ -415,12 +415,20 @@ impl SettledSupplementSegmentIndex {
             .map(CompactSupplementRow::validation_state)
     }
 
-    /// Returns `true` when Tag 1 recorded transparent data or fee metadata at `row_idx`.
+    /// Returns `true` when Tag 1 recorded transparent script data or fee metadata at `row_idx`.
     #[must_use]
     pub fn has_transparent_at(&self, row_idx: usize) -> bool {
         self.rows
             .get(row_idx)
             .is_some_and(CompactSupplementRow::has_transparent)
+    }
+
+    /// Returns `true` when Tag 1 recorded post-quantum transparent data at `row_idx`.
+    #[must_use]
+    pub fn has_pq_transparent_at(&self, row_idx: usize) -> bool {
+        self.rows
+            .get(row_idx)
+            .is_some_and(CompactSupplementRow::has_pq_transparent)
     }
 
     /// Returns `true` when `row_idx` carries at least one transaction fee exceeding `u32::MAX`.
@@ -1327,7 +1335,7 @@ pub fn verify_header_identity(
     Ok(())
 }
 
-/// Verifies a reconstructed [`CompactBlockArtifact`] against its `ZSTSUP01` envelope identity.
+/// Verifies a reconstructed [`CompactBlock`] against its `ZSTSUP01` envelope identity.
 ///
 /// # Errors
 ///
@@ -1336,7 +1344,7 @@ pub fn verify_header_identity(
 pub fn verify_reconstructed_identity(
     expected: BlockEnvelopeIdentity,
     expected_height: BlockHeight,
-    reconstructed: &CompactBlockArtifact,
+    reconstructed: &CompactBlock,
 ) -> Result<(), SettledSupplementSegmentError> {
     let expected_hash = block_hash_wire_to_domain(&expected.block_hash_wire)?;
     let expected_prev_hash = block_hash_wire_to_domain(&expected.prev_hash_wire)?;
@@ -1355,7 +1363,9 @@ pub fn verify_reconstructed_identity(
 }
 
 fn splice_needs_tag1(selection: CompactBlockSpliceSelection, row: &CompactSupplementRow) -> bool {
-    row.has_transparent() && (selection.include_transparent || selection.retain_all_transactions)
+    (row.has_transparent() && (selection.include_transparent || selection.retain_all_transactions))
+        || (row.has_pq_transparent()
+            && (selection.include_pq_transparent || selection.retain_all_transactions))
 }
 
 /// Validates chunk tiling, row bounds, and optional streamed chunk SHA-256 digests.

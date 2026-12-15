@@ -3,7 +3,9 @@
     reason = "Integration test names describe the production compatibility contract under test."
 )]
 
+mod compact_post_quantum;
 mod post_quantum;
+mod retention;
 
 use std::{
     collections::HashSet,
@@ -25,10 +27,11 @@ use zebra_chain::{
     parameters::NetworkKind as ZebraNetworkKind, transparent::Address as ZebraTransparentAddress,
 };
 use zinder_compat_lightwalletd::{
-    LightwalletdAdmissionError, LightwalletdGrpcAdapter, LightwalletdResponseLimits,
+    DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS, LightwalletdAdmissionError, LightwalletdGrpcAdapter,
+    LightwalletdResponseLimits,
 };
 use zinder_core::{
-    BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlockArtifact,
+    BlockBlobArtifact, BlockHeaderArtifact, BlockHeight, BlockHeightRange, CompactBlock,
     ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentLockHash, TransparentOutPoint,
     TransparentOutpointSpendStatus, TransparentOutputFact, TransparentUnspentOutput,
@@ -355,9 +358,7 @@ pub(super) const HELD_BELOW: u32 = 100_000_000;
 async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> eyre::Result<()> {
     use zinder_compat_lightwalletd::StaleTipLimit;
     use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
-    use zinder_runtime::{
-        ClientAddressSource, RuntimeService, SupervisedRuntime, WalletRpcMetricsLayer,
-    };
+    use zinder_runtime::{ClientAddressSource, SupervisedRuntime, WalletRpcMetricsLayer};
 
     let mined = TransactionId::from_bytes([0x5A; 32]);
     let chain = chain_mining_at_height_one(RawBlobRetention::All, mined)?;
@@ -374,7 +375,7 @@ async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> 
     let adapter = build_wallet_serving_adapter(&mut store_fixture)?
         .with_stale_tip_limit(StaleTipLimit::after(Duration::from_secs(60)))
         .with_serving_readiness(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router_with_transport(
         (
             adapter.into_server(),
@@ -429,9 +430,7 @@ async fn tip_calls_refuse_while_the_writer_holds_at_an_undecodable_upgrade() -> 
 /// fixture chain while no hold is active, through the same readiness gate.
 #[tokio::test]
 async fn tip_calls_serve_the_nu8_chain_while_no_hold_is_active() -> eyre::Result<()> {
-    use zinder_runtime::{
-        ClientAddressSource, RuntimeService, SupervisedRuntime, WalletRpcMetricsLayer,
-    };
+    use zinder_runtime::{ClientAddressSource, SupervisedRuntime, WalletRpcMetricsLayer};
 
     let chain = zinder_testkit::Nu8RegtestChain::load()?;
     let tip = chain.tip()?.clone();
@@ -439,7 +438,7 @@ async fn tip_calls_serve_the_nu8_chain_while_no_hold_is_active() -> eyre::Result
     let readiness = Readiness::new(ReadinessState::ready(Some(tip.height.value())));
     let adapter =
         build_wallet_serving_adapter(&mut store_fixture)?.with_serving_readiness(readiness.clone());
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(zinder_compat_lightwalletd::runtime::SERVICE.name);
     let router = runtime.public_grpc_router_with_transport(
         (
             adapter.into_server(),
@@ -1088,6 +1087,8 @@ async fn taddress_history_sends_a_transaction_before_reading_the_next_history_pa
             wallet_reader: RocksDbWalletReader::new(wallet_reader),
             unspent_output_reads: UnspentOutputReads::default(),
             history_page_gate: Some(Arc::clone(&gate)),
+            unspent_page_gate: None,
+            unspent_page_faults: None,
         }),
     )?;
     let request = transparent_history_filter(address_text, 2, 2);
@@ -1266,8 +1267,16 @@ async fn wallet_utxo_pages_continue_past_the_response_row_limit() -> eyre::Resul
 #[tokio::test]
 async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits() -> eyre::Result<()>
 {
-    const HEIGHTS: u32 = 200;
+    // A unary reply holds at most `DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS`
+    // entries and 16 MiB of encoded entries (the crate-private
+    // `ADDRESS_UTXO_RESPONSE_MAX_BYTES`). Each entry here encodes to about
+    // 105 bytes, so 165,000 outputs cross both limits with about 3% to spare.
+    const UNARY_REPLY_MAX_BYTES: usize = 16 * 1024 * 1024;
+    const HEIGHTS: u32 = 165;
     const OUTPUTS_PER_HEIGHT: u32 = 1_000;
+    const {
+        assert!(HEIGHTS * OUTPUTS_PER_HEIGHT > DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS.get());
+    }
     let (chain, address) = utxos_at_each_height(HEIGHTS, OUTPUTS_PER_HEIGHT)?;
     let mut fixture =
         WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
@@ -1298,7 +1307,10 @@ async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits()
             }
         }
         assert!(outputs.message().await?.is_none());
-        assert!(encoded_bytes > 16 * 1024 * 1024, "{encoded_bytes} bytes");
+        assert!(
+            encoded_bytes > UNARY_REPLY_MAX_BYTES,
+            "{encoded_bytes} bytes"
+        );
 
         let refusal = client
             .get_address_utxos(request)
@@ -1563,6 +1575,14 @@ async fn serve_utxo_writer_status(
     Ok((control, endpoint, task))
 }
 
+fn take_pair(store: &mut WalletServingStoreFixture) -> eyre::Result<Arc<WalletServingReadPair>> {
+    let (canonical, wallet) = store.take_readers()?;
+    Ok(Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?))
+}
+
 fn utxo_pair_config(
     writer: &CanonicalWriterFixture,
     directory: &std::path::Path,
@@ -1584,7 +1604,7 @@ fn utxo_pair_config(
         convergence_attempts: NonZeroU8::MIN.saturating_add(3),
         replica_lag_threshold_chain_epochs: 4,
         serving_pair_staleness_ceiling: Duration::from_secs(30),
-        epoch_pin_retention: EpochPinRetention::default(),
+        epoch_pin_retention: EpochPinRetention::default().request_scoped(),
     })
 }
 
@@ -1804,6 +1824,89 @@ async fn address_utxos_read_each_address_of_a_small_request_in_one_page() -> eyr
     assert_eq!(list, streamed);
     assert_eq!(list_pages, u32_to_usize(ADDRESSES));
     assert_eq!(reads.pages(), u32_to_usize(ADDRESSES));
+    Ok(())
+}
+
+/// A many-address request reads its addresses' first outputs together.
+///
+/// It then waits for about one read per 16 addresses rather than one per
+/// address, and it never has more than 16 of those reads in progress.
+#[tokio::test]
+async fn address_utxos_read_the_first_outputs_of_many_addresses_together() -> eyre::Result<()> {
+    const ADDRESSES: u32 = 100;
+    const FIRST_READ_CONCURRENCY: usize = 16;
+    let (mut store_fixture, addresses) = busy_addresses_fixture(0x40, ADDRESSES, 1)?;
+    let gate = ConcurrentPageReadGate::new(FIRST_READ_CONCURRENCY);
+    let (adapter, reads) =
+        gated_counting_utxo_adapter(&mut store_fixture, None, Some(Arc::clone(&gate)), None)?;
+    let request = lightwalletd::GetAddressUtxosArg {
+        addresses,
+        start_height: 0,
+        max_entries: 0,
+    };
+
+    let streamed = tokio::time::timeout(Duration::from_secs(30), async {
+        collect_stream(
+            adapter
+                .get_address_utxos_stream(Request::new(request.clone()))
+                .await?
+                .into_inner(),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the first reads of a many-address request ran one at a time"))??;
+    let list = adapter
+        .get_address_utxos(Request::new(request))
+        .await?
+        .into_inner()
+        .address_utxos;
+
+    assert_eq!(streamed.len(), u32_to_usize(ADDRESSES));
+    assert_eq!(list, streamed);
+    assert_eq!(reads.pages(), 2 * u32_to_usize(ADDRESSES));
+    assert_eq!(gate.peak_in_progress(), FIRST_READ_CONCURRENCY);
+    Ok(())
+}
+
+/// A many-address request fails with its first failing address's error.
+///
+/// It does so once every address before that one has its first output, even
+/// while a later address's first read never completes.
+#[tokio::test]
+async fn address_utxos_fail_at_the_first_failed_read_without_waiting_for_later_reads()
+-> eyre::Result<()> {
+    let (mut store_fixture, addresses) = busy_addresses_fixture(0x90, 4, 1)?;
+    let lock_hash = |byte| {
+        TransparentLockHash::of_script_pub_key(transparent_address(byte).script().as_raw_bytes())
+    };
+    let faults = UnspentPageFaults {
+        failing: lock_hash(0x91),
+        stalled: lock_hash(0x92),
+    };
+    let (adapter, _reads) =
+        gated_counting_utxo_adapter(&mut store_fixture, None, None, Some(faults))?;
+    let request = lightwalletd::GetAddressUtxosArg {
+        addresses,
+        start_height: 0,
+        max_entries: 0,
+    };
+
+    let stream = tokio::time::timeout(
+        Duration::from_secs(30),
+        adapter.get_address_utxos_stream(Request::new(request.clone())),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("the request waited for a read after its first failure"))?;
+    let unary = tokio::time::timeout(
+        Duration::from_secs(30),
+        adapter.get_address_utxos(Request::new(request)),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("the request waited for a read after its first failure"))?;
+
+    assert!(stream.is_err(), "a failed first read must fail the stream");
+    assert!(unary.is_err(), "a failed first read must fail the reply");
     Ok(())
 }
 
@@ -2325,12 +2428,25 @@ fn counting_utxo_adapter(
     store_fixture: &mut WalletServingStoreFixture,
     response_limit: Option<NonZeroU32>,
 ) -> eyre::Result<(WalletServingAdapter, UnspentOutputReads)> {
+    gated_counting_utxo_adapter(store_fixture, response_limit, None, None)
+}
+
+/// Builds the adapter of [`counting_utxo_adapter`], whose unspent-output page
+/// reads pass `unspent_page_gate` when one is given.
+fn gated_counting_utxo_adapter(
+    store_fixture: &mut WalletServingStoreFixture,
+    response_limit: Option<NonZeroU32>,
+    unspent_page_gate: Option<Arc<ConcurrentPageReadGate>>,
+    unspent_page_faults: Option<UnspentPageFaults>,
+) -> eyre::Result<(WalletServingAdapter, UnspentOutputReads)> {
     let (canonical_reader, wallet_reader) = store_fixture.take_readers()?;
     let outputs_read = UnspentOutputReads::default();
     let wallet_reader: Arc<dyn WalletProjectionReader> = Arc::new(CountingWalletReader {
         wallet_reader: RocksDbWalletReader::new(wallet_reader),
         unspent_output_reads: outputs_read.clone(),
         history_page_gate: None,
+        unspent_page_gate,
+        unspent_page_faults,
     });
     let adapter = match response_limit {
         None => build_wallet_serving_adapter_from_readers(
@@ -2552,11 +2668,21 @@ where
 }
 
 /// A wallet reader that counts the unspent outputs and pages it reads and
-/// can hold back a history page.
+/// can hold back a history page or its unspent-output page reads.
 struct CountingWalletReader {
     wallet_reader: RocksDbWalletReader,
     unspent_output_reads: UnspentOutputReads,
     history_page_gate: Option<Arc<HistoryPageGate>>,
+    unspent_page_gate: Option<Arc<ConcurrentPageReadGate>>,
+    unspent_page_faults: Option<UnspentPageFaults>,
+}
+
+/// Makes the unspent-output page reads of one address fail and those of
+/// another never complete.
+#[derive(Clone, Copy)]
+struct UnspentPageFaults {
+    failing: TransparentLockHash,
+    stalled: TransparentLockHash,
 }
 
 /// The unspent outputs, and the storage pages holding them, that a
@@ -2632,6 +2758,65 @@ impl HistoryPageGate {
     }
 }
 
+/// Holds every unspent-output page read until `opens_at` reads wait at once,
+/// then lets every read through, and records the most reads in progress at
+/// once.
+///
+/// Reads issued one after another never reach `opens_at`, so a caller that
+/// waits for each read before it starts the next one stalls at the first.
+struct ConcurrentPageReadGate {
+    opens_at: usize,
+    state: parking_lot::Mutex<ConcurrentPageReadGateState>,
+    opened: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct ConcurrentPageReadGateState {
+    in_progress: usize,
+    peak_in_progress: usize,
+    open: bool,
+}
+
+impl ConcurrentPageReadGate {
+    fn new(opens_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            opens_at,
+            state: parking_lot::Mutex::default(),
+            opened: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn around<Output>(&self, read: impl Future<Output = Output>) -> Output {
+        if self.enter() {
+            self.opened.notify_waiters();
+        }
+        loop {
+            // Created before the check, so an opening in between still wakes it.
+            let opened = self.opened.notified();
+            if self.state.lock().open {
+                break;
+            }
+            opened.await;
+        }
+        let output = read.await;
+        self.state.lock().in_progress -= 1;
+        output
+    }
+
+    /// Counts one more read in progress and reports whether the gate is open.
+    fn enter(&self) -> bool {
+        let mut state = self.state.lock();
+        state.in_progress += 1;
+        state.peak_in_progress = state.peak_in_progress.max(state.in_progress);
+        state.open |= state.in_progress >= self.opens_at;
+        state.open
+    }
+
+    fn peak_in_progress(&self) -> usize {
+        self.state.lock().peak_in_progress
+    }
+}
+
 #[async_trait::async_trait]
 impl WalletProjectionReader for CountingWalletReader {
     fn network(&self) -> Network {
@@ -2649,10 +2834,26 @@ impl WalletProjectionReader for CountingWalletReader {
         after: Option<zinder_wallet_projection::WalletAddressUnspentOutputKey>,
         page_size: NonZeroU16,
     ) -> Result<zinder_wallet_projection::WalletAddressUnspentOutputsPage, StorageReadError> {
-        let page = self
-            .wallet_reader
-            .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
-            .await?;
+        if let Some(faults) = self.unspent_page_faults {
+            if lock_hash == faults.failing {
+                return Err(StorageReadError::ReadTaskFailed {
+                    reason: "injected unspent-output page failure".to_owned(),
+                });
+            }
+            if lock_hash == faults.stalled {
+                std::future::pending::<()>().await;
+            }
+        }
+        let read = self.wallet_reader.address_unspent_outputs_page_from_height(
+            lock_hash,
+            start_height,
+            after,
+            page_size,
+        );
+        let page = match &self.unspent_page_gate {
+            Some(gate) => gate.around(read).await?,
+            None => read.await?,
+        };
         self.unspent_output_reads.record(&page);
         Ok(page)
     }
@@ -2735,6 +2936,17 @@ impl CanonicalReader for InstrumentedCanonicalReader {
         self.canonical_reader.history_bounds()
     }
 
+    fn sealed_tip_at_or_below(
+        &self,
+        height: zinder_core::BlockHeight,
+    ) -> Option<zinder_core::BlockId> {
+        self.canonical_reader.sealed_tip_at_or_below(height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.canonical_reader.oldest_retained_event_sequence()
+    }
+
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         self.canonical_reader.history_predecessor_digest()
     }
@@ -2763,7 +2975,7 @@ impl CanonicalReader for InstrumentedCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: zinder_core::BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.canonical_reader
             .compact_block_by_hash(block_hash)
             .await
@@ -2772,14 +2984,14 @@ impl CanonicalReader for InstrumentedCanonicalReader {
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         self.canonical_reader.compact_block_at(height).await
     }
 
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.canonical_reader.compact_blocks_in_range(range).await
     }
 
@@ -2788,7 +3000,7 @@ impl CanonicalReader for InstrumentedCanonicalReader {
         range: BlockHeightRange,
         order: zinder_store::HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         self.canonical_reader
             .compact_blocks_in_range_up_to(range, order, max_bytes)
             .await
@@ -2872,6 +3084,16 @@ impl CanonicalReader for InstrumentedCanonicalReader {
     ) -> Result<Vec<ChainEventEnvelope>, StorageReadError> {
         self.canonical_reader
             .wallet_chain_event_history(from_cursor, family, max_events)
+            .await
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+
+        family: ChainEventStreamFamily,
+    ) -> Result<zinder_store::ChainEventsResumePoint, StorageReadError> {
+        self.canonical_reader
+            .wallet_chain_event_resume_point(family)
             .await
     }
 

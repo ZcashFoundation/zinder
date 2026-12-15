@@ -15,16 +15,19 @@ use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, Network, RawTransactionBytes, ShieldedProtocol,
     SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
 };
-use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
+use zinder_proto::v1::wallet::wallet_index_server::WalletIndex as WalletIndexService;
+use zinder_proto::v1::{chain, wallet};
 use zinder_query::{
-    AdmittedIngestControl, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, RocksDbCanonicalReader,
-    RocksDbWalletReader, TransparentAddressTxIdsInRangeRequest, WalletEndpointMetadata,
-    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    AdmittedIngestControl, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, NativeIndexGrpcAdapter,
+    RocksDbCanonicalReader, RocksDbWalletReader, TransparentAddressTxIdsInRangeRequest,
+    WalletEndpointMetadata, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 use zinder_store::{
     ChainEventStreamFamily, EventStreamStartPosition, RawBlobRetention, event_stream_start_message,
 };
+use zinder_testkit::NativeIndexClients;
 use zinder_testkit::{
     ChainFixture, FixtureTransactionRows, IngestControlFixture, UNDECODABLE_TEST_BRANCH_ID,
     WalletServingStoreFixture, chain_mining_at_height_one, check_upgrade_park_refusal,
@@ -36,47 +39,47 @@ const FIRST_CHAIN_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 #[tokio::test]
 async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -> eyre::Result<()> {
     use tokio::net::TcpListener;
-    use wallet::wallet_query_client::WalletQueryClient;
     use zinder_runtime::{
-        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-        WalletRpcMetricsLayer,
+        ClientAddressSource, Readiness, ReadinessState, SupervisedRuntime, WalletRpcMetricsLayer,
     };
 
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let release = ReleaseAdapter::open().await?;
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let readiness = Readiness::new(ReadinessState::starting());
     let stream_shutdown = tokio_util::sync::CancellationToken::new();
-    let router = runtime.public_grpc_router_with_transport(
-        (
-            release
-                .adapter
-                .with_shutdown(stream_shutdown.clone())
-                .into_server(),
-            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
-        ),
+    let servers = release
+        .adapter
+        .with_shutdown(stream_shutdown.clone())
+        .into_servers();
+    let router = runtime.public_grpc_router_with_companion_and_transport(
+        crate::common::native_listener_services(servers),
         ClientAddressSource::Connection,
         &readiness,
-        |server| server.layer(WalletRpcMetricsLayer::WalletQuery),
+        |server| server.layer(WalletRpcMetricsLayer::NativeIndex),
     )?;
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", incoming.local_addr()?);
     let server =
         tokio::spawn(router.serve_with_incoming_shutdown(incoming, runtime.grpc_server_shutdown()));
-    let mut client = WalletQueryClient::connect(endpoint).await?;
+    let mut client = NativeIndexClients::connect(endpoint).await?;
     let baseline = handle.render();
-    assert!(baseline.contains(r#"zinder_wallet_rpc_readiness_refusals_total{surface="wallet_query",method="CompactBlocksInRange"} 0"#), "{baseline}");
+    assert!(baseline.contains(r#"zinder_wallet_rpc_readiness_refusals_total{surface="native_index",method="CompactBlocksInRange"} 0"#), "{baseline}");
     let refused = client
-        .server_info(wallet::ServerInfoRequest {})
+        .chain
+        .server_info(chain::ServerInfoRequest {})
         .await
         .err()
         .ok_or_else(|| eyre!("starting listener served ServerInfo"))?;
     assert_eq!(refused.code(), tonic::Code::Unavailable);
     readiness.set(ReadinessState::ready(Some(2)));
-    client.server_info(wallet::ServerInfoRequest {}).await?;
-    let range = wallet::CompactBlocksInRangeRequest {
+    client
+        .chain
+        .server_info(chain::ServerInfoRequest {})
+        .await?;
+    let range = chain::CompactBlocksInRangeRequest {
         start_height: 1,
         end_height: 2,
         at_epoch_id: None,
@@ -84,6 +87,7 @@ async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -
         pool_types: Vec::new(),
     };
     let mut chunks = client
+        .chain
         .compact_blocks_in_range(range.clone())
         .await?
         .into_inner();
@@ -98,14 +102,14 @@ async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -
     server.await??;
     let exposition = handle.render();
     for sample in [
-        r#"zinder_wallet_rpc_requests_total{surface="wallet_query",method="ServerInfo",grpc_code="unavailable",error_class="SERVICE_NOT_READY"} 1"#,
-        r#"zinder_wallet_rpc_requests_total{surface="wallet_query",method="ServerInfo",grpc_code="ok",error_class="none"} 1"#,
-        r#"zinder_wallet_rpc_readiness_refusals_total{surface="wallet_query",method="ServerInfo"} 1"#,
-        r#"zinder_wallet_rpc_requests_total{surface="wallet_query",method="CompactBlocksInRange",grpc_code="ok",error_class="none"} 1"#,
-        r#"zinder_wallet_rpc_requests_total{surface="wallet_query",method="CompactBlocksInRange",grpc_code="unavailable",error_class="SERVICE_NOT_READY"} 2"#,
-        r#"zinder_wallet_rpc_readiness_refusals_total{surface="wallet_query",method="CompactBlocksInRange"} 1"#,
-        r#"zinder_wallet_rpc_block_range_blocks_sum{surface="wallet_query",method="CompactBlocksInRange",grpc_code="ok",error_class="none"} 2"#,
-        r#"zinder_wallet_rpc_open_streams{surface="wallet_query",method="CompactBlocksInRange"} 0"#,
+        r#"zinder_wallet_rpc_requests_total{surface="native_index",method="ServerInfo",grpc_code="unavailable",error_class="SERVICE_NOT_READY"} 1"#,
+        r#"zinder_wallet_rpc_requests_total{surface="native_index",method="ServerInfo",grpc_code="ok",error_class="none"} 1"#,
+        r#"zinder_wallet_rpc_readiness_refusals_total{surface="native_index",method="ServerInfo"} 1"#,
+        r#"zinder_wallet_rpc_requests_total{surface="native_index",method="CompactBlocksInRange",grpc_code="ok",error_class="none"} 1"#,
+        r#"zinder_wallet_rpc_requests_total{surface="native_index",method="CompactBlocksInRange",grpc_code="unavailable",error_class="SERVICE_NOT_READY"} 2"#,
+        r#"zinder_wallet_rpc_readiness_refusals_total{surface="native_index",method="CompactBlocksInRange"} 1"#,
+        r#"zinder_wallet_rpc_block_range_blocks_sum{surface="native_index",method="CompactBlocksInRange",grpc_code="ok",error_class="none"} 2"#,
+        r#"zinder_wallet_rpc_open_streams{surface="native_index",method="CompactBlocksInRange"} 0"#,
     ] {
         assert!(
             exposition.lines().any(|line| line == sample),
@@ -126,11 +130,9 @@ async fn native_listener_counts_readiness_refusals_and_completed_ranges_once() -
 async fn native_listener_refuses_only_tip_answers_while_the_writer_holds_at_an_undecodable_upgrade()
 -> eyre::Result<()> {
     use tokio::net::TcpListener;
-    use wallet::wallet_query_client::WalletQueryClient;
     use zinder_proto::v1::ops::UpgradeNotDecodableDetail;
     use zinder_runtime::{
-        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-        WalletRpcMetricsLayer,
+        ClientAddressSource, Readiness, ReadinessState, SupervisedRuntime, WalletRpcMetricsLayer,
     };
 
     let mined = TransactionId::from_bytes([0x5A; 32]);
@@ -144,30 +146,28 @@ async fn native_listener_refuses_only_tip_answers_while_the_writer_holds_at_an_u
         .chain_epoch
         .id
         .value();
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let park = UpgradeNotDecodableDetail {
         height: 3,
         consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
         transaction_version: None,
     };
     let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(park, Some(2)));
-    let router = runtime.public_grpc_router_with_transport(
-        (
-            release
-                .adapter
-                .with_traffic_readiness(readiness.clone())
-                .into_server(),
-            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
-        ),
+    let servers = release
+        .adapter
+        .with_traffic_readiness(readiness.clone())
+        .into_servers();
+    let router = runtime.public_grpc_router_with_companion_and_transport(
+        crate::common::native_listener_services(servers),
         ClientAddressSource::Connection,
         &readiness,
-        |server| server.layer(WalletRpcMetricsLayer::WalletQuery),
+        |server| server.layer(WalletRpcMetricsLayer::NativeIndex),
     )?;
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", incoming.local_addr()?);
     let server =
         tokio::spawn(router.serve_with_incoming_shutdown(incoming, runtime.grpc_server_shutdown()));
-    let mut client = WalletQueryClient::connect(endpoint).await?;
+    let mut client = NativeIndexClients::connect(endpoint).await?;
 
     held_chain_view_serves(&mut client, epoch, mined).await?;
     for refused in tip_answer_refusals(&mut client).await? {
@@ -185,40 +185,36 @@ async fn native_listener_refuses_only_tip_answers_while_the_writer_holds_at_an_u
 #[tokio::test]
 async fn an_upgrade_hold_leaves_a_post_quantum_spend_status_served() -> eyre::Result<()> {
     use tokio::net::TcpListener;
-    use wallet::wallet_query_client::WalletQueryClient;
     use zinder_core::TransparentOutPoint;
     use zinder_proto::{v1::ops::UpgradeNotDecodableDetail, wire::outpoint_message};
     use zinder_runtime::{
-        ClientAddressSource, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
-        WalletRpcMetricsLayer,
+        ClientAddressSource, Readiness, ReadinessState, SupervisedRuntime, WalletRpcMetricsLayer,
     };
 
     let funding = TransactionId::from_bytes([0x30; 32]);
     let release = ReleaseAdapter::open_over(chain_funding_a_post_quantum_coin(funding)?).await?;
-    let runtime = SupervisedRuntime::new(RuntimeService::Query);
+    let runtime = SupervisedRuntime::new(zinder_query::runtime::SERVICE.name);
     let park = UpgradeNotDecodableDetail {
         height: 3,
         consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
         transaction_version: None,
     };
     let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(park, Some(2)));
-    let router = runtime.public_grpc_router_with_transport(
-        (
-            release
-                .adapter
-                .with_traffic_readiness(readiness.clone())
-                .into_server(),
-            zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET,
-        ),
+    let servers = release
+        .adapter
+        .with_traffic_readiness(readiness.clone())
+        .into_servers();
+    let router = runtime.public_grpc_router_with_companion_and_transport(
+        crate::common::native_listener_services(servers),
         ClientAddressSource::Connection,
         &readiness,
-        |server| server.layer(WalletRpcMetricsLayer::WalletQuery),
+        |server| server.layer(WalletRpcMetricsLayer::NativeIndex),
     )?;
     let incoming = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", incoming.local_addr()?);
     let server =
         tokio::spawn(router.serve_with_incoming_shutdown(incoming, runtime.grpc_server_shutdown()));
-    let mut client = WalletQueryClient::connect(endpoint).await?;
+    let mut client = NativeIndexClients::connect(endpoint).await?;
     let spend_status_request = wallet::TransparentOutpointSpendStatusRequest {
         outpoints: vec![outpoint_message(&TransparentOutPoint::new(funding, 0))],
         at_epoch_id: None,
@@ -227,6 +223,7 @@ async fn an_upgrade_hold_leaves_a_post_quantum_spend_status_served() -> eyre::Re
 
     for holding in [true, false] {
         let answered = client
+            .wallet
             .transparent_outpoint_spend_status(spend_status_request.clone())
             .await?
             .into_inner();
@@ -243,7 +240,8 @@ async fn an_upgrade_hold_leaves_a_post_quantum_spend_status_served() -> eyre::Re
             "{answered:?}"
         );
         let tip = client
-            .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+            .chain
+            .visible_tip_block(chain::VisibleTipBlockRequest::default())
             .await;
         if holding {
             let refused_tip = tip
@@ -294,14 +292,15 @@ fn chain_funding_a_post_quantum_coin(funding: TransactionId) -> eyre::Result<Cha
 /// Reads of the held chain view that a hold leaves serving: a range, a tree
 /// state, a mined transaction, and requests pinned to chain epoch `epoch`.
 async fn held_chain_view_serves(
-    client: &mut wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+    client: &mut NativeIndexClients<tonic::transport::Channel>,
     epoch: u64,
     mined: TransactionId,
 ) -> eyre::Result<()> {
     use zinder_core::wire::encode_rpc_transaction_id_hex;
 
     let mut chunks = client
-        .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
+        .chain
+        .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
             start_height: 1,
             end_height: 2,
             at_epoch_id: None,
@@ -316,7 +315,8 @@ async fn held_chain_view_serves(
     }
     assert_eq!(chunk_count, 3);
     let tree_state = client
-        .tree_state_at_height(wallet::TreeStateAtHeightRequest {
+        .chain
+        .tree_state_at_height(chain::TreeStateAtHeightRequest {
             height: 2,
             at_epoch_id: None,
             at_visible_tip: None,
@@ -324,16 +324,22 @@ async fn held_chain_view_serves(
         .await?
         .into_inner();
     assert_eq!(tree_state.height, 2);
-    client.server_info(wallet::ServerInfoRequest {}).await?;
     client
-        .transaction(wallet::TransactionRequest {
+        .chain
+        .server_info(chain::ServerInfoRequest {})
+        .await?;
+    client
+        .chain
+        .transaction(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(mined),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await?;
     let pinned_tip = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest {
+        .chain
+        .visible_tip_block(chain::VisibleTipBlockRequest {
             at_epoch_id: Some(epoch),
             at_visible_tip: None,
         })
@@ -344,16 +350,19 @@ async fn held_chain_view_serves(
         Some(2)
     );
     client
-        .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest {
+        .chain
+        .latest_tree_state_checkpoint(chain::LatestTreeStateCheckpointRequest {
             at_epoch_id: Some(epoch),
             at_visible_tip: None,
         })
         .await?;
     let pinned_absence = client
-        .transaction(wallet::TransactionRequest {
+        .chain
+        .transaction(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
             at_epoch_id: Some(epoch),
             at_visible_tip: None,
+            status_only: false,
         })
         .await
         .err()
@@ -369,35 +378,41 @@ async fn held_chain_view_serves(
 /// The refusals of every unpinned request whose answer depends on the chain
 /// tip.
 async fn tip_answer_refusals(
-    client: &mut wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+    client: &mut NativeIndexClients<tonic::transport::Channel>,
 ) -> eyre::Result<Vec<tonic::Status>> {
     use zinder_core::wire::encode_rpc_transaction_id_hex;
 
     let visible_tip = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+        .chain
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await
         .err()
         .ok_or_else(|| eyre!("a held writer's last block was served as the tip"))?;
     let latest_tree_state = client
-        .latest_tree_state_checkpoint(wallet::LatestTreeStateCheckpointRequest::default())
+        .chain
+        .latest_tree_state_checkpoint(chain::LatestTreeStateCheckpointRequest::default())
         .await
         .err()
         .ok_or_else(|| eyre!("a held writer's last tree state was served as the tip's"))?;
     let pools = client
-        .chain_value_pools_at_tip(wallet::ChainValuePoolsAtTipRequest {})
+        .chain
+        .chain_value_pools_at_tip(chain::ChainValuePoolsAtTipRequest {})
         .await
         .err()
         .ok_or_else(|| eyre!("a held writer's last value pools were served as the tip's"))?;
     let mempool = client
-        .mempool_snapshot(wallet::MempoolSnapshotRequest::default())
+        .chain
+        .mempool_snapshot(chain::MempoolSnapshotRequest::default())
         .await
         .err()
         .ok_or_else(|| eyre!("a held writer's mempool was served"))?;
     let unmined = client
-        .transaction(wallet::TransactionRequest {
+        .chain
+        .transaction(chain::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(TransactionId::from_bytes([0x22; 32])),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         })
         .await
         .err()
@@ -412,22 +427,27 @@ async fn tip_answer_refusals(
 }
 
 async fn compare_gate_and_stream_shutdown(
-    client: &mut wallet::wallet_query_client::WalletQueryClient<tonic::transport::Channel>,
+    client: &mut NativeIndexClients<tonic::transport::Channel>,
     readiness: &zinder_runtime::Readiness,
     stream_shutdown: &tokio_util::sync::CancellationToken,
-    range: wallet::CompactBlocksInRangeRequest,
+    range: chain::CompactBlocksInRangeRequest,
 ) -> eyre::Result<()> {
     use zinder_runtime::{ReadinessCause, ReadinessState};
 
     readiness.set(ReadinessState::not_ready(ReadinessCause::ShuttingDown));
     let refused = client
+        .chain
         .compact_blocks_in_range(range.clone())
         .await
         .err()
         .ok_or_else(|| eyre!("closed gate served a range"))?;
     readiness.set(ReadinessState::ready(Some(2)));
     stream_shutdown.cancel();
-    let mut admitted = client.compact_blocks_in_range(range).await?.into_inner();
+    let mut admitted = client
+        .chain
+        .compact_blocks_in_range(range)
+        .await?
+        .into_inner();
     let ended = admitted
         .message()
         .await
@@ -443,14 +463,14 @@ async fn compare_gate_and_stream_shutdown(
 fn release_native_reads_record_query_request_samples() -> eyre::Result<()> {
     let exposition = render_metrics_of(async {
         let release = ReleaseAdapter::open().await?;
-        WalletQueryService::visible_tip_block(
+        ChainIndexService::visible_tip_block(
             &release.adapter,
-            Request::new(wallet::VisibleTipBlockRequest::default()),
+            Request::new(chain::VisibleTipBlockRequest::default()),
         )
         .await?;
-        let past_tip = WalletQueryService::compact_blocks_in_range(
+        let past_tip = ChainIndexService::compact_blocks_in_range(
             &release.adapter,
-            Request::new(wallet::CompactBlocksInRangeRequest {
+            Request::new(chain::CompactBlocksInRangeRequest {
                 start_height: 1,
                 end_height: 1001,
                 at_epoch_id: None,
@@ -497,14 +517,13 @@ fn release_native_reads_record_query_request_samples() -> eyre::Result<()> {
 fn chain_event_streams_record_one_request_sample() -> eyre::Result<()> {
     let exposition = render_metrics_of(async {
         let release = ReleaseAdapter::open().await?;
-        let mut events = WalletQueryService::chain_events(
+        let mut events = ChainIndexService::chain_events(
             &release.adapter,
-            Request::new(wallet::ChainEventsRequest {
+            Request::new(chain::ChainEventsRequest {
                 start: Some(event_stream_start_message(
                     &EventStreamStartPosition::EarliestRetained,
                 )),
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: Vec::new(),
+                family: chain::ChainEventStreamFamily::Visible as i32,
             }),
         )
         .await?
@@ -624,14 +643,18 @@ fn every_serving_query_request_records_exactly_one_sample() -> eyre::Result<()> 
 fn an_idle_filtered_subscription_probes_each_quiet_commit_once() -> eyre::Result<()> {
     let exposition = render_metrics_of(async {
         let release = ReleaseAdapter::open().await?;
-        let mut events = WalletQueryService::chain_events(
+        let mut events = WalletIndexService::transparent_address_chain_events(
             &release.adapter,
-            Request::new(wallet::ChainEventsRequest {
+            Request::new(wallet::TransparentAddressChainEventsRequest {
                 start: Some(event_stream_start_message(
                     &EventStreamStartPosition::EarliestRetained,
                 )),
-                family: wallet::ChainEventStreamFamily::Visible as i32,
-                address_filter: vec!["tmBsTi2xWTjUdEXnuTceL7fecEQKeWaPDJd".to_owned()],
+                family: chain::ChainEventStreamFamily::Visible as i32,
+                addresses: vec![wallet::AddressLookup {
+                    selector: Some(wallet::address_lookup::Selector::Address(
+                        "tmBsTi2xWTjUdEXnuTceL7fecEQKeWaPDJd".to_owned(),
+                    )),
+                }],
             }),
         )
         .await?
@@ -793,7 +816,7 @@ fn shared_serving_query() -> eyre::Result<(WalletServingQuery<()>, WalletServing
 /// Release native adapter over the admitted serving query, with the fixtures
 /// that must outlive it.
 struct ReleaseAdapter {
-    adapter: WalletQueryGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>,
+    adapter: NativeIndexGrpcAdapter<WalletServingQuery<(), AdmittedIngestControl>>,
     adapter_query: WalletServingQuery<(), AdmittedIngestControl>,
     _store_fixture: WalletServingStoreFixture,
     _ingest_control_fixture: IngestControlFixture,
@@ -819,7 +842,7 @@ impl ReleaseAdapter {
             ingest_control,
         );
         Ok(Self {
-            adapter: WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default()),
+            adapter: NativeIndexGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default()),
             adapter_query: query,
             _store_fixture: store_fixture,
             _ingest_control_fixture: ingest_control_fixture,

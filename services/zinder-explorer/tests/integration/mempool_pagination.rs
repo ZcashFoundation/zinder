@@ -1,12 +1,12 @@
-//! Explorer pagination and aggregation across byte-split `WalletQuery.MempoolSnapshot` pages.
+//! Explorer pagination and aggregation across byte-split `ChainIndex.MempoolSnapshot` pages.
 
 use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use eyre::{Result, eyre};
@@ -18,7 +18,9 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 use tonic_types::StatusExt as _;
 use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations,
+    BlockHeight, ChainFreshness, ChainFreshnessState, Network, NetworkUpgradeActivations,
+    UpstreamHeights,
+    explorer_reasons::VALUE_POOLS_AT_ANOTHER_TIP,
     wire::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
@@ -28,29 +30,32 @@ use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
     MaterializedViewStore, MaterializedViewStoreOptions,
 };
+use zinder_proto::v1::explorer::TransactionVersionKind;
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::{
-        explorer::{
-            BlockSummariesInRangeRequest, BlockSummary, BlockSummaryRecord, MempoolActivityRequest,
-            MempoolSnapshotRequest, MempoolSummaryRequest, OverviewSnapshotRequest,
-            RecentTransactionsRequest, explorer_query_client::ExplorerQueryClient,
-        },
-        ops::{ErrorReason, UpgradeNotDecodableDetail},
-        wallet::{
+        chain::{
             self, ChainValuePoolsAtTipRequest, ChainValuePoolsAtTipResponse,
             MempoolSnapshotRequest as WalletMempoolSnapshotRequest,
             MempoolSnapshotResponse as WalletMempoolSnapshotResponse, VisibleTipBlockRequest,
             VisibleTipBlockResponse,
-            wallet_query_server::{WalletQuery, WalletQueryServer},
+            chain_index_server::{ChainIndex, ChainIndexServer},
         },
+        explorer::{
+            BlockSummariesInRangeRequest, BlockSummary, BlockSummaryRecord, MempoolActivityRequest,
+            MempoolSnapshotRequest, MempoolSummaryRequest, OverviewSnapshotRequest,
+            OverviewSnapshotResponse, RecentTransactionsRequest, UnavailableReason,
+            explorer_query_client::ExplorerQueryClient,
+        },
+        ops::{ErrorReason, UpgradeNotDecodableDetail},
     },
+    wire::{OVERVIEW_VALUE_POOLS_FIELD_PATH, chain_freshness_message, decode_chain_freshness},
 };
 use zinder_runtime::{
     ComposedReadiness, Readiness, ReadinessCause, ReadinessState, not_ready_status,
 };
 use zinder_source::decode::decode_transaction;
-use zinder_testkit::ChainFixture;
+use zinder_testkit::{ChainFixture, NU8_ACTIVATION_HEIGHT, Nu8RegtestChain};
 
 const NINE_KIB_SCRIPT_BYTES: usize = 9 * 1_024;
 const PAGE_ONE_ENTRIES: u32 = 250;
@@ -64,7 +69,7 @@ async fn explorer_mempool_walk_skips_an_opaque_page_and_counts_it_against_the_bu
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let first = build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?;
     let last = build_wallet_entries(1, 1, 1_750_000_002_000, &activations)?;
-    let opaque = wallet::MempoolEntry {
+    let opaque = chain::MempoolEntry {
         transaction_id: "ef".repeat(32),
         raw_transaction_bytes: vec![0xFF],
         first_seen_unix_millis: 1_750_000_001_000,
@@ -402,6 +407,159 @@ async fn explorer_prices_every_snapshot_page_at_the_block_after_the_walk_epoch_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn explorer_mempool_serves_pre_nu8_entries() -> Result<()> {
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let entries = build_grace_floor_wallet_entries(0, 2, 1_750_000_000_000, &activations)?;
+    let expected_ids = globally_sorted_txids(&[&entries]);
+    let wallet_service =
+        ScriptedWalletQuery::single_page_at_tip(Network::ZcashRegtest, 10, entries);
+    let (mut client, guard) = spawn_explorer_on(
+        Network::ZcashRegtest,
+        wallet_service,
+        tempfile::tempdir()?,
+        |adapter| adapter,
+    )
+    .await?;
+
+    let summary = client
+        .mempool_summary(MempoolSummaryRequest::default())
+        .await?
+        .into_inner();
+    let snapshot = client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let activity = client
+        .mempool_activity(MempoolActivityRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    assert_eq!(summary.transaction_count, 2);
+    for (surface, rows) in [
+        ("snapshot", &snapshot.entries),
+        ("activity", &activity.entries),
+    ] {
+        let ids: Vec<String> = rows.iter().map(|row| row.transaction_id.clone()).collect();
+        assert_eq!(ids, expected_ids, "{surface} txid order");
+        for row in rows {
+            assert_eq!(row.logical_actions, 1, "{surface} logical_actions");
+            // Independently derived Regtest ZIP 317 fee: 1,000 zat/action * max(2, 1) actions.
+            assert_eq!(row.zip317_conventional_fee_zat, Some(2_000), "{surface}");
+            assert_eq!(row.paid_fee_zat, None, "{surface}");
+        }
+    }
+    Ok(())
+}
+
+fn nu8_mempool_entry() -> Result<(zinder_testkit::Nu8TransactionOracle, chain::MempoolEntry)> {
+    let chain = Nu8RegtestChain::load()?;
+    let nu8_height = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() + 1);
+    let oracle = chain.oracles(nu8_height).get(1).cloned().ok_or_else(|| {
+        eyre!(
+            "NU8 fixture block {} has no spend transaction",
+            nu8_height.value()
+        )
+    })?;
+    let raw_transaction_bytes = chain.transaction_bytes(nu8_height, 1)?;
+    let entry = chain::MempoolEntry {
+        transaction_id: encode_rpc_transaction_id_hex(oracle.transaction_id),
+        auth_digest: oracle
+            .auth_digest
+            .map_or_else(String::new, zinder_core::wire::encode_rpc_auth_digest_hex),
+        raw_transaction_bytes,
+        compact_transaction_data: Some(chain::CompactTransactionData::default()),
+        first_seen_unix_millis: 1_750_000_000_000,
+        first_seen_chain_epoch: None,
+        transparent_outputs: Vec::new(),
+        transparent_spends: Vec::new(),
+    };
+    Ok((oracle, entry))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explorer_mempool_serves_nu8_v7_entry() -> Result<()> {
+    let (oracle, entry) = nu8_mempool_entry()?;
+    let wallet_service = ScriptedWalletQuery::single_page_at_tip(
+        Network::ZcashRegtest,
+        NU8_ACTIVATION_HEIGHT.value(),
+        vec![entry],
+    );
+    let (mut client, guard) = spawn_explorer_on(
+        Network::ZcashRegtest,
+        wallet_service,
+        tempfile::tempdir()?,
+        |adapter| adapter,
+    )
+    .await?;
+
+    let summary = client
+        .mempool_summary(MempoolSummaryRequest::default())
+        .await?
+        .into_inner();
+    let snapshot = client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let activity = client
+        .mempool_activity(MempoolActivityRequest {
+            max_entries: 10,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    assert_eq!(summary.transaction_count, 1);
+    for (surface, rows) in [
+        ("snapshot", &snapshot.entries),
+        ("activity", &activity.entries),
+    ] {
+        assert_eq!(rows.len(), 1, "{surface}");
+        let row = &rows[0];
+        assert_eq!(
+            row.version.as_ref().map(|version| version.kind),
+            Some(TransactionVersionKind::V7 as i32),
+            "{surface}"
+        );
+        assert_eq!(row.paid_fee_zat, oracle.explicit_fee_zat, "{surface}");
+        assert_eq!(
+            row.transparent_output_total_zat,
+            oracle.output_total_zat(),
+            "{surface}"
+        );
+        let counts = row
+            .component_counts
+            .as_ref()
+            .ok_or_else(|| eyre!("{surface} missing component_counts"))?;
+        assert_eq!(
+            usize::try_from(counts.transparent_input_count)?,
+            oracle.script_inputs.len() + oracle.post_quantum_inputs.len(),
+            "{surface}"
+        );
+        assert_eq!(
+            usize::try_from(counts.transparent_output_count)?,
+            oracle.script_outputs.len() + oracle.post_quantum_outputs.len(),
+            "{surface}"
+        );
+        // Block 111 tx 1 has 1 script input and 1 script + 1 post-quantum output (3 logical actions),
+        // priced at Regtest Revision 2 (1,000 zat/action).
+        assert_eq!(row.logical_actions, 3, "{surface}");
+        assert_eq!(row.zip317_conventional_fee_zat, Some(3_000), "{surface}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn explorer_preserves_point_in_time_membership_across_same_epoch_updates() -> Result<()> {
     let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
     let initial = build_wallet_entries(0, 2, 1_750_000_000_000, &activations)?;
@@ -560,28 +718,33 @@ async fn explorer_propagates_first_page_epoch_pin_and_unsupported_encoding_witho
 
 #[derive(Clone)]
 enum WalletSnapshotBehavior {
-    ThreePages([Vec<wallet::MempoolEntry>; 3]),
+    ThreePages([Vec<chain::MempoolEntry>; 3]),
     ExpireOnceThenTwoPages {
         expired_once: Arc<AtomicBool>,
-        pages: [Vec<wallet::MempoolEntry>; 2],
+        pages: [Vec<chain::MempoolEntry>; 2],
     },
-    TwoPinnedPages([Vec<wallet::MempoolEntry>; 2]),
+    TwoPinnedPages([Vec<chain::MempoolEntry>; 2]),
     ResumeCursorShiftThenUpdatedSet {
         shifted_once: Arc<AtomicBool>,
-        entries: Arc<[wallet::MempoolEntry; 3]>,
+        entries: Arc<[chain::MempoolEntry; 3]>,
     },
     FixedError(Status),
-    PerpetualEpochMismatch(Vec<wallet::MempoolEntry>),
+    PerpetualEpochMismatch(Vec<chain::MempoolEntry>),
     StalledEmptyCursor,
     MainnetPages {
         visible_tip_height: u32,
-        pages: [Vec<wallet::MempoolEntry>; 2],
+        pages: [Vec<chain::MempoolEntry>; 2],
     },
     /// Mainnet pages whose visible tip moves from 3,589,998 to 3,589,999
     /// once the second page has been served.
     MainnetTipAdvancesAfterFirstPage {
         advanced: Arc<AtomicBool>,
-        pages: [Vec<wallet::MempoolEntry>; 2],
+        pages: [Vec<chain::MempoolEntry>; 2],
+    },
+    SinglePageAtTip {
+        network: Network,
+        visible_tip_height: u32,
+        entries: Vec<chain::MempoolEntry>,
     },
 }
 
@@ -594,19 +757,30 @@ pub(super) struct ScriptedWalletQuery {
     recorded_max_entries: Arc<Mutex<Vec<u32>>>,
     during_call: Option<(&'static str, WalletCallHook)>,
     /// The tip `VisibleTipBlock` reports for the current epoch.
-    reported_tip: wallet::BlockTip,
+    reported_tip: chain::BlockTip,
     /// Whether a `VisibleTipBlock` pinned to an epoch never answers.
     stalls_epoch_pins: bool,
     /// The block the canonical writer behind this wallet plane cannot
     /// decode, so its tip answers refuse.
     holds_at: Option<UpgradeNotDecodableDetail>,
+    /// The tip `ChainValuePoolsAtTip` reports its pools at, when the
+    /// writer's node is not at `reported_tip`.
+    value_pools_tip: Option<chain::BlockTip>,
+    settled_tips: SettledTipScript,
+}
+
+/// How `SettledTipBlock` answers: after `delay`, counting each call.
+#[derive(Clone, Default)]
+struct SettledTipScript {
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
 }
 
 impl ScriptedWalletQuery {
     pub(super) fn three_page_snapshot(
-        first: Vec<wallet::MempoolEntry>,
-        second: Vec<wallet::MempoolEntry>,
-        third: Vec<wallet::MempoolEntry>,
+        first: Vec<chain::MempoolEntry>,
+        second: Vec<chain::MempoolEntry>,
+        third: Vec<chain::MempoolEntry>,
     ) -> Self {
         Self {
             behavior: WalletSnapshotBehavior::ThreePages([first, second, third]),
@@ -615,12 +789,14 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
     fn recovering_after_cursor_expiry(
-        first: Vec<wallet::MempoolEntry>,
-        second: Vec<wallet::MempoolEntry>,
+        first: Vec<chain::MempoolEntry>,
+        second: Vec<chain::MempoolEntry>,
     ) -> Self {
         Self {
             behavior: WalletSnapshotBehavior::ExpireOnceThenTwoPages {
@@ -632,12 +808,14 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
     fn two_pages_with_resume_cursors(
-        first: wallet::MempoolEntry,
-        second: wallet::MempoolEntry,
+        first: chain::MempoolEntry,
+        second: chain::MempoolEntry,
     ) -> Self {
         Self {
             behavior: WalletSnapshotBehavior::TwoPinnedPages([vec![first], vec![second]]),
@@ -646,13 +824,15 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
     fn resume_cursor_shift_then_updated_set(
-        entry_a: wallet::MempoolEntry,
-        entry_b: wallet::MempoolEntry,
-        entry_c: wallet::MempoolEntry,
+        entry_a: chain::MempoolEntry,
+        entry_b: chain::MempoolEntry,
+        entry_c: chain::MempoolEntry,
     ) -> Self {
         Self {
             behavior: WalletSnapshotBehavior::ResumeCursorShiftThenUpdatedSet {
@@ -664,6 +844,8 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -675,10 +857,12 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
-    fn perpetual_epoch_mismatch(entries: Vec<wallet::MempoolEntry>) -> Self {
+    fn perpetual_epoch_mismatch(entries: Vec<chain::MempoolEntry>) -> Self {
         Self {
             behavior: WalletSnapshotBehavior::PerpetualEpochMismatch(entries),
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
@@ -686,6 +870,8 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -698,8 +884,15 @@ impl ScriptedWalletQuery {
 
     /// Reports `tip` as the current epoch's visible tip; earlier blocks keep
     /// the fixture's block 1.
-    pub(super) fn reporting_tip(mut self, tip: wallet::BlockTip) -> Self {
+    pub(super) fn reporting_tip(mut self, tip: chain::BlockTip) -> Self {
         self.reported_tip = tip;
+        self
+    }
+
+    /// Reports value pools at `tip`, as a writer's node ahead of this
+    /// wallet reader does.
+    fn reporting_value_pools_at(mut self, tip: chain::BlockTip) -> Self {
+        self.value_pools_tip = Some(tip);
         self
     }
 
@@ -713,6 +906,12 @@ impl ScriptedWalletQuery {
     /// holds below `park` does, and serves the rest of its chain view.
     fn holding_at(mut self, park: UpgradeNotDecodableDetail) -> Self {
         self.holds_at = Some(park);
+        self
+    }
+
+    /// Answers each `SettledTipBlock` call after `delay`.
+    fn delaying_settled_tips(mut self, delay: Duration) -> Self {
+        self.settled_tips.delay = delay;
         self
     }
 
@@ -731,17 +930,33 @@ impl ScriptedWalletQuery {
         }
     }
 
-    fn mainnet_pages(visible_tip_height: u32, pages: [Vec<wallet::MempoolEntry>; 2]) -> Self {
+    fn mainnet_pages(visible_tip_height: u32, pages: [Vec<chain::MempoolEntry>; 2]) -> Self {
         Self::with_behavior(WalletSnapshotBehavior::MainnetPages {
             visible_tip_height,
             pages,
         })
     }
 
-    fn mainnet_tip_advancing_after_first_page(pages: [Vec<wallet::MempoolEntry>; 2]) -> Self {
+    fn mainnet_tip_advancing_after_first_page(pages: [Vec<chain::MempoolEntry>; 2]) -> Self {
         Self::with_behavior(WalletSnapshotBehavior::MainnetTipAdvancesAfterFirstPage {
             advanced: Arc::new(AtomicBool::new(false)),
             pages,
+        })
+    }
+
+    fn single_page_at_tip(
+        network: Network,
+        visible_tip_height: u32,
+        entries: Vec<chain::MempoolEntry>,
+    ) -> Self {
+        Self::with_behavior(WalletSnapshotBehavior::SinglePageAtTip {
+            network,
+            visible_tip_height,
+            entries,
+        })
+        .reporting_tip(chain::BlockTip {
+            height: visible_tip_height,
+            hash: "22".repeat(32),
         })
     }
 
@@ -753,6 +968,8 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 
@@ -764,6 +981,8 @@ impl ScriptedWalletQuery {
             reported_tip: test_block_tip(),
             stalls_epoch_pins: false,
             holds_at: None,
+            value_pools_tip: None,
+            settled_tips: SettledTipScript::default(),
         }
     }
 }
@@ -778,13 +997,12 @@ fn unused_wallet_method<T>() -> Result<Response<T>, Status> {
 }
 
 #[tonic::async_trait]
-impl WalletQuery for ScriptedWalletQuery {
-    type CompactNullifiersInRangeStream = EmptyWalletStream<wallet::CompactNullifiersInRangeChunk>;
-    type TransparentAddressesUnspentOutputsStream = Self::TransparentAddressUnspentOutputsStream;
+impl ChainIndex for ScriptedWalletQuery {
+    type CompactNullifiersInRangeStream = EmptyWalletStream<chain::CompactNullifiersInRangeChunk>;
 
     async fn compact_nullifiers_in_range(
         &self,
-        _: Request<wallet::CompactNullifiersInRangeRequest>,
+        _: Request<chain::CompactNullifiersInRangeRequest>,
     ) -> Result<Response<Self::CompactNullifiersInRangeStream>, Status> {
         Err(Status::unimplemented(
             "compact nullifier ranges are unavailable",
@@ -793,46 +1011,31 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn standard_fee(
         &self,
-        _: Request<wallet::StandardFeeRequest>,
-    ) -> Result<Response<wallet::StandardFeeResponse>, Status> {
+        _: Request<chain::StandardFeeRequest>,
+    ) -> Result<Response<chain::StandardFeeResponse>, Status> {
         Err(Status::unimplemented("standard fee is unavailable"))
     }
 
-    async fn transparent_address_balances(
-        &self,
-        _: Request<wallet::TransparentAddressBalancesRequest>,
-    ) -> Result<Response<wallet::TransparentAddressBalancesResponse>, Status> {
-        Err(Status::unimplemented("address balances are unavailable"))
-    }
-
-    async fn transparent_addresses_unspent_outputs(
-        &self,
-        _: Request<wallet::TransparentAddressesUnspentOutputsRequest>,
-    ) -> Result<Response<Self::TransparentAddressesUnspentOutputsStream>, Status> {
-        Err(Status::unimplemented(
-            "batched unspent outputs are unavailable",
-        ))
-    }
-
-    type CompactBlocksInRangeStream = EmptyWalletStream<wallet::CompactBlocksInRangeChunk>;
-    type FullBlocksInRangeStream = EmptyWalletStream<wallet::FullBlocksInRangeChunk>;
-    type ChainEventsStream = EmptyWalletStream<wallet::ChainEventEnvelope>;
-    type MempoolEventsStream = EmptyWalletStream<wallet::MempoolEventEnvelope>;
-    type TransparentAddressUnspentOutputsStream =
-        EmptyWalletStream<wallet::TransparentUnspentOutputsChunk>;
-    type TransparentAddressTxIdsInRangeStream =
-        EmptyWalletStream<wallet::TransparentAddressTxIdsChunk>;
+    type CompactBlocksInRangeStream = EmptyWalletStream<chain::CompactBlocksInRangeChunk>;
+    type FullBlocksInRangeStream = EmptyWalletStream<chain::FullBlocksInRangeChunk>;
+    type ChainEventsStream = EmptyWalletStream<chain::ChainEventEnvelope>;
+    type FollowBlocksStream = EmptyWalletStream<chain::FollowBlocksStep>;
+    type MempoolEventsStream = EmptyWalletStream<chain::MempoolEventEnvelope>;
 
     async fn settled_tip_block(
         &self,
-        _request: Request<wallet::SettledTipBlockRequest>,
-    ) -> Result<Response<wallet::SettledTipBlockResponse>, Status> {
+        _request: Request<chain::SettledTipBlockRequest>,
+    ) -> Result<Response<chain::SettledTipBlockResponse>, Status> {
+        self.settled_tips.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.settled_tips.delay.is_zero() {
+            tokio::time::sleep(self.settled_tips.delay).await;
+        }
         if self.holds_at.is_none() {
             return unused_wallet_method();
         }
-        Ok(Response::new(wallet::SettledTipBlockResponse {
-            chain_view: Some(test_chain_view(1)),
-            settled_tip_block: Some(wallet::BlockId {
+        Ok(Response::new(chain::SettledTipBlockResponse {
+            chain_view: Some(held_chain_view()),
+            settled_tip_block: Some(chain::BlockId {
                 height: test_block_tip().height,
                 block_hash: test_block_tip().hash,
             }),
@@ -841,18 +1044,18 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn block_id_by_selector(
         &self,
-        request: Request<wallet::BlockSelectorRequest>,
-    ) -> Result<Response<wallet::BlockIdResponse>, Status> {
+        request: Request<chain::BlockSelectorRequest>,
+    ) -> Result<Response<chain::BlockIdResponse>, Status> {
         let height = match request
             .into_inner()
             .selector
             .and_then(|selector| selector.selector)
         {
-            Some(wallet::block_selector::Selector::Height(height)) => height,
-            Some(wallet::block_selector::Selector::Hash(hash)) if hash == test_block_tip().hash => {
+            Some(chain::block_selector::Selector::Height(height)) => height,
+            Some(chain::block_selector::Selector::Hash(hash)) if hash == test_block_tip().hash => {
                 test_block_tip().height
             }
-            Some(wallet::block_selector::Selector::Hash(_)) => {
+            Some(chain::block_selector::Selector::Hash(_)) => {
                 return Err(Status::not_found("no block with that hash"));
             }
             _ => return unused_wallet_method(),
@@ -864,51 +1067,62 @@ impl WalletQuery for ScriptedWalletQuery {
         } else {
             return Err(Status::not_found("no block at that height"));
         };
-        Ok(Response::new(wallet::BlockIdResponse {
+        Ok(Response::new(chain::BlockIdResponse {
             chain_view: None,
-            block_id: Some(wallet::BlockId { height, block_hash }),
+            block_id: Some(chain::BlockId { height, block_hash }),
         }))
     }
 
     async fn block_header_by_selector(
         &self,
-        _request: Request<wallet::BlockSelectorRequest>,
-    ) -> Result<Response<wallet::BlockHeaderResponse>, Status> {
-        unused_wallet_method()
+        request: Request<chain::BlockSelectorRequest>,
+    ) -> Result<Response<chain::BlockHeaderResponse>, Status> {
+        let block_id = self
+            .block_id_by_selector(request)
+            .await?
+            .into_inner()
+            .block_id;
+        Ok(Response::new(chain::BlockHeaderResponse {
+            chain_view: None,
+            block_header: Some(chain::BlockHeader {
+                block_id,
+                ..chain::BlockHeader::default()
+            }),
+        }))
     }
 
     async fn compact_block(
         &self,
-        _request: Request<wallet::CompactBlockRequest>,
-    ) -> Result<Response<wallet::CompactBlockResponse>, Status> {
+        _request: Request<chain::CompactBlockRequest>,
+    ) -> Result<Response<chain::CompactBlockResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn compact_blocks_in_range(
         &self,
-        _request: Request<wallet::CompactBlocksInRangeRequest>,
+        _request: Request<chain::CompactBlocksInRangeRequest>,
     ) -> Result<Response<Self::CompactBlocksInRangeStream>, Status> {
         unused_wallet_method()
     }
 
     async fn full_block(
         &self,
-        _request: Request<wallet::FullBlockRequest>,
-    ) -> Result<Response<wallet::FullBlockResponse>, Status> {
+        _request: Request<chain::FullBlockRequest>,
+    ) -> Result<Response<chain::FullBlockResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn full_blocks_in_range(
         &self,
-        _request: Request<wallet::FullBlocksInRangeRequest>,
+        _request: Request<chain::FullBlocksInRangeRequest>,
     ) -> Result<Response<Self::FullBlocksInRangeStream>, Status> {
         unused_wallet_method()
     }
 
     async fn transaction(
         &self,
-        _request: Request<wallet::TransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+        _request: Request<chain::TransactionRequest>,
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         // No transaction is mined here, so a held wallet plane refuses the
         // mempool fallback of every lookup.
         self.refuse_while_held()?;
@@ -917,80 +1131,86 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn tree_state_at_height(
         &self,
-        _request: Request<wallet::TreeStateAtHeightRequest>,
-    ) -> Result<Response<wallet::TreeStateResponse>, Status> {
+        _request: Request<chain::TreeStateAtHeightRequest>,
+    ) -> Result<Response<chain::TreeStateResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn latest_tree_state_checkpoint(
         &self,
-        _request: Request<wallet::LatestTreeStateCheckpointRequest>,
-    ) -> Result<Response<wallet::TreeStateResponse>, Status> {
+        _request: Request<chain::LatestTreeStateCheckpointRequest>,
+    ) -> Result<Response<chain::TreeStateResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn subtree_roots(
         &self,
-        _request: Request<wallet::SubtreeRootsRequest>,
-    ) -> Result<Response<wallet::SubtreeRootsResponse>, Status> {
+        _request: Request<chain::SubtreeRootsRequest>,
+    ) -> Result<Response<chain::SubtreeRootsResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn broadcast_transaction(
         &self,
-        _request: Request<wallet::BroadcastTransactionRequest>,
-    ) -> Result<Response<wallet::BroadcastTransactionResponse>, Status> {
+        _request: Request<chain::BroadcastTransactionRequest>,
+    ) -> Result<Response<chain::BroadcastTransactionResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn chain_events(
         &self,
-        _request: Request<wallet::ChainEventsRequest>,
+        _request: Request<chain::ChainEventsRequest>,
     ) -> Result<Response<Self::ChainEventsStream>, Status> {
+        unused_wallet_method()
+    }
+
+    async fn chain_events_resume_point(
+        &self,
+        _request: Request<chain::ChainEventsResumePointRequest>,
+    ) -> Result<Response<chain::ChainEventsResumePointResponse>, Status> {
         unused_wallet_method()
     }
 
     async fn mempool_events(
         &self,
-        _request: Request<wallet::MempoolEventsRequest>,
+        _request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         unused_wallet_method()
     }
 
-    async fn transparent_address_unspent_outputs(
+    async fn follow_blocks(
         &self,
-        _request: Request<wallet::TransparentAddressUnspentOutputsRequest>,
-    ) -> Result<Response<Self::TransparentAddressUnspentOutputsStream>, Status> {
-        unused_wallet_method()
-    }
-
-    async fn transparent_address_tx_ids_in_range(
-        &self,
-        _request: Request<wallet::TransparentAddressTxIdsInRangeRequest>,
-    ) -> Result<Response<Self::TransparentAddressTxIdsInRangeStream>, Status> {
-        unused_wallet_method()
-    }
-
-    async fn transparent_outpoint_spend_status(
-        &self,
-        _request: Request<wallet::TransparentOutpointSpendStatusRequest>,
-    ) -> Result<Response<wallet::TransparentOutpointSpendStatusResponse>, Status> {
+        _request: Request<chain::FollowBlocksRequest>,
+    ) -> Result<Response<Self::FollowBlocksStream>, Status> {
         unused_wallet_method()
     }
 
     async fn server_info(
         &self,
-        _request: Request<wallet::ServerInfoRequest>,
-    ) -> Result<Response<wallet::ServerInfoResponse>, Status> {
+        _request: Request<chain::ServerInfoRequest>,
+    ) -> Result<Response<chain::ServerInfoResponse>, Status> {
         self.run_hook("ServerInfo")?;
         unused_wallet_method()
     }
 
     async fn network_upgrade_activations(
         &self,
-        _request: Request<wallet::NetworkUpgradeActivationsRequest>,
-    ) -> Result<Response<wallet::NetworkUpgradeActivationsResponse>, Status> {
-        unused_wallet_method()
+        _request: Request<chain::NetworkUpgradeActivationsRequest>,
+    ) -> Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
+        let activations = if self.reported_tip.height >= NU8_ACTIVATION_HEIGHT.value()
+            && self.reported_tip.height < 3_000_000
+        {
+            vec![chain::NetworkUpgradeActivation {
+                consensus_branch_id: 0x42E1_3092,
+                name: "NU8".to_owned(),
+                activation_height: NU8_ACTIVATION_HEIGHT.value(),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(chain::NetworkUpgradeActivationsResponse {
+            activations,
+        }))
     }
 
     async fn visible_tip_block(
@@ -1018,7 +1238,7 @@ impl WalletQuery for ScriptedWalletQuery {
         }
         Ok(Response::new(VisibleTipBlockResponse {
             chain_view: Some(chain_view),
-            visible_tip_block: Some(wallet::BlockId {
+            visible_tip_block: Some(chain::BlockId {
                 height: self.reported_tip.height,
                 block_hash: self.reported_tip.hash.clone(),
             }),
@@ -1032,8 +1252,12 @@ impl WalletQuery for ScriptedWalletQuery {
         self.refuse_while_held()?;
         Ok(Response::new(ChainValuePoolsAtTipResponse {
             chain_view: Some(test_chain_view(1)),
-            pools: Vec::new(),
-            source_tip: Some(test_block_tip()),
+            pools: test_value_pools(),
+            source_tip: Some(
+                self.value_pools_tip
+                    .clone()
+                    .unwrap_or_else(|| self.reported_tip.clone()),
+            ),
         }))
     }
 
@@ -1092,6 +1316,40 @@ impl ScriptedWalletQuery {
                     }
                 })
             }
+            WalletSnapshotBehavior::SinglePageAtTip {
+                network,
+                visible_tip_height,
+                entries,
+            } => {
+                if !from_cursor.is_empty() {
+                    return Err(Status::invalid_argument(format!(
+                        "unexpected cursor {from_cursor:?}"
+                    )));
+                }
+                let tip = chain::BlockTip {
+                    height: *visible_tip_height,
+                    hash: "22".repeat(32),
+                };
+                Ok(WalletMempoolSnapshotResponse {
+                    chain_view: Some(chain::ChainView {
+                        coverage: None,
+                        chain_epoch: Some(chain::ChainEpoch {
+                            chain_epoch_id: u64::from(tip.height),
+                            network_name: encode_zinder_native_chain_name(*network).to_owned(),
+                            visible_tip: Some(tip.clone()),
+                            settled_tip: Some(tip.clone()),
+                            artifact_schema_version: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    events_resume_cursor: Vec::new(),
+                    snapshot_age_millis: 25,
+                    entries: entries.clone(),
+                    next_cursor: Vec::new(),
+                    source_tip: Some(tip),
+                })
+            }
         }
     }
 }
@@ -1099,7 +1357,7 @@ impl ScriptedWalletQuery {
 /// Serves two Mainnet pages, each at the visible tip `tip_for_page` names for
 /// its page number.
 fn serve_mainnet_pages(
-    pages: &[Vec<wallet::MempoolEntry>; 2],
+    pages: &[Vec<chain::MempoolEntry>; 2],
     from_cursor: &[u8],
     tip_for_page: impl FnOnce(usize) -> u32,
 ) -> Result<WalletMempoolSnapshotResponse, Status> {
@@ -1112,13 +1370,14 @@ fn serve_mainnet_pages(
             )));
         }
     };
-    let tip = wallet::BlockTip {
+    let tip = chain::BlockTip {
         height: tip_for_page(page),
         hash: "22".repeat(32),
     };
     Ok(WalletMempoolSnapshotResponse {
-        chain_view: Some(wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch {
+        chain_view: Some(chain::ChainView {
+            coverage: None,
+            chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: u64::from(tip.height),
                 network_name: encode_zinder_native_chain_name(Network::ZcashMainnet).to_owned(),
                 visible_tip: Some(tip.clone()),
@@ -1137,7 +1396,7 @@ fn serve_mainnet_pages(
 }
 
 fn serve_three_pages(
-    pages: &[Vec<wallet::MempoolEntry>; 3],
+    pages: &[Vec<chain::MempoolEntry>; 3],
     from_cursor: &[u8],
 ) -> Result<WalletMempoolSnapshotResponse, Status> {
     match from_cursor {
@@ -1152,7 +1411,7 @@ fn serve_three_pages(
 
 fn serve_expire_once(
     expired_once: &AtomicBool,
-    pages: &[Vec<wallet::MempoolEntry>; 2],
+    pages: &[Vec<chain::MempoolEntry>; 2],
     from_cursor: &[u8],
 ) -> Result<WalletMempoolSnapshotResponse, Status> {
     match from_cursor {
@@ -1173,7 +1432,7 @@ fn serve_expire_once(
 }
 
 fn serve_epoch_mismatch(
-    entries: &[wallet::MempoolEntry],
+    entries: &[chain::MempoolEntry],
     from_cursor: &[u8],
 ) -> Result<WalletMempoolSnapshotResponse, Status> {
     match from_cursor {
@@ -1186,7 +1445,7 @@ fn serve_epoch_mismatch(
 }
 
 fn serve_pinned_pages(
-    pages: &[Vec<wallet::MempoolEntry>; 2],
+    pages: &[Vec<chain::MempoolEntry>; 2],
     from_cursor: &[u8],
 ) -> Result<WalletMempoolSnapshotResponse, Status> {
     match from_cursor {
@@ -1210,7 +1469,7 @@ fn serve_pinned_pages(
 
 fn serve_resume_cursor_shift(
     shifted_once: &AtomicBool,
-    entries: &[wallet::MempoolEntry; 3],
+    entries: &[chain::MempoolEntry; 3],
     from_cursor: &[u8],
 ) -> Result<WalletMempoolSnapshotResponse, Status> {
     match from_cursor {
@@ -1357,7 +1616,7 @@ async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> R
         .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
     assert!(chain_view.chain_epoch.is_some());
     assert_eq!(
-        (chain_view.indexed_tip, chain_view.materialized_views),
+        (chain_view.materialized_tip, chain_view.materialized_views),
         (None, None),
         "the views' parts are withheld"
     );
@@ -1480,7 +1739,7 @@ async fn a_stalled_view_read_after_the_mempool_walk_serves_the_wallet_page() -> 
         .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
     assert!(chain_view.chain_epoch.is_some());
     assert_eq!(
-        (chain_view.indexed_tip, chain_view.materialized_views),
+        (chain_view.materialized_tip, chain_view.materialized_views),
         (None, None),
         "the views' parts are withheld"
     );
@@ -1509,11 +1768,11 @@ async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()>
         .map_err(|status| eyre!("the search was refused: {status:?}"))?
         .into_inner();
     assert!(!search.candidates.is_empty(), "{search:?}");
-    let indexed_tip = search
+    let materialized_tip = search
         .freshness
         .and_then(|freshness| freshness.chain_view)
-        .and_then(|chain_view| chain_view.indexed_tip);
-    assert_eq!(indexed_tip, None, "the views' parts are withheld");
+        .and_then(|chain_view| chain_view.materialized_tip);
+    assert_eq!(materialized_tip, None, "the views' parts are withheld");
     Ok(())
 }
 
@@ -1522,6 +1781,43 @@ const HELD_AT: UpgradeNotDecodableDetail = UpgradeNotDecodableDetail {
     consensus_branch_id: 0x42e1_3092,
     transaction_version: Some(7),
 };
+
+/// Concurrent responses at one epoch share one read of their stamp's
+/// sources, so a burst of reads asks the `ChainIndex` endpoint for its chain
+/// view once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_reads_at_one_epoch_shares_one_stamp_read() -> Result<()> {
+    const BURST: usize = 8;
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .delaying_settled_tips(Duration::from_millis(400));
+    let settled_tip_calls = Arc::clone(&wallet.settled_tips.calls);
+    let (client, guard) = spawn_explorer_over_scripted_wallet(wallet).await?;
+
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..BURST {
+        let mut client = client.clone();
+        reads.spawn(async move {
+            client
+                .block_summaries_in_range(BlockSummariesInRangeRequest {
+                    start_height: 1,
+                    end_height: 1,
+                    at_epoch_id: None,
+                })
+                .await
+                .map(|response| response.into_inner().summaries.len())
+        });
+    }
+    let mut answered = 0;
+    while let Some(read) = reads.join_next().await {
+        assert_eq!(read??, 1);
+        answered += 1;
+    }
+    assert_eq!(answered, BURST);
+    assert_eq!(settled_tip_calls.load(Ordering::SeqCst), 1);
+
+    guard.shutdown().await;
+    Ok(())
+}
 
 /// The Explorer serves the held chain view while the wallet plane's writer
 /// holds at an upgrade.
@@ -1547,6 +1843,16 @@ async fn a_held_wallet_plane_refuses_explorer_tip_answers_and_serves_its_chain_v
             .map_err(|status| eyre!("block summaries at {at_epoch_id:?} refused: {status:?}"))?
             .into_inner();
         assert_eq!(summaries.summaries.len(), 1, "{summaries:?}");
+        // The held writer's attestation reaches the Explorer's clients.
+        let freshness = summaries
+            .freshness
+            .and_then(|freshness| freshness.chain_view)
+            .and_then(|chain_view| chain_view.freshness)
+            .ok_or_else(|| eyre!("the held response carries no attestation"))?;
+        assert_eq!(
+            decode_chain_freshness(&freshness)?.state,
+            ChainFreshnessState::Parked
+        );
     }
     for query in ["1".to_owned(), test_block_tip().hash] {
         let search = client
@@ -1669,7 +1975,7 @@ async fn a_status_that_ages_out_during_capability_discovery_is_not_reported_live
         .map(|status| status.health);
     assert_eq!(
         health,
-        Some(wallet::MaterializedViewHealth::Unspecified as i32),
+        Some(chain::MaterializedViewHealth::Unspecified as i32),
         "a status older than 30 seconds at the return is not live"
     );
     assert_eq!(envelope_health, health);
@@ -1812,6 +2118,76 @@ async fn a_replay_write_during_the_overview_wallet_await_refuses_the_overview() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn overview_serves_value_pools_the_node_reported_at_its_tip() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let wallet = overview_wallet()?;
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    guard.shutdown().await;
+    let overview = overview?.into_inner();
+
+    assert_eq!(overview.value_pools, test_value_pools());
+    assert_eq!(
+        value_pools_unavailable_reasons(&overview),
+        Vec::<(i32, &str)>::new()
+    );
+    Ok(())
+}
+
+/// The writer's node is a block ahead of this wallet reader, so its pools
+/// describe a tip the overview does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn overview_withholds_value_pools_the_node_reported_at_a_later_tip() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let wallet = overview_wallet()?.reporting_value_pools_at(chain::BlockTip {
+        height: 2,
+        hash: "22".repeat(32),
+    });
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    guard.shutdown().await;
+    let overview = overview?.into_inner();
+
+    assert_eq!(overview.value_pools, Vec::<chain::ChainValuePool>::new());
+    assert_eq!(
+        value_pools_unavailable_reasons(&overview),
+        vec![(
+            UnavailableReason::UnavailableStale as i32,
+            VALUE_POOLS_AT_ANOTHER_TIP
+        )]
+    );
+    Ok(())
+}
+
+/// A wallet query with a one-entry mempool page at each of three pages.
+fn overview_wallet() -> Result<ScriptedWalletQuery> {
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    Ok(ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    ))
+}
+
+fn value_pools_unavailable_reasons(overview: &OverviewSnapshotResponse) -> Vec<(i32, &str)> {
+    overview
+        .freshness
+        .iter()
+        .flat_map(|freshness| &freshness.unavailable)
+        .filter(|field| field.field_path == OVERVIEW_VALUE_POOLS_FIELD_PATH)
+        .map(|field| (field.reason, field.human_reason.as_str()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_replay_write_during_the_recent_transactions_tip_call_refuses_the_page() -> Result<()> {
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
@@ -1860,6 +2236,8 @@ fn seed_view_block(
             summary: Some(BlockSummary {
                 block_height: height,
                 block_hash: hash.to_owned(),
+                // The block summary consumer always records the parent hash.
+                previous_block_hash: "00".repeat(32),
                 transaction_count: 1,
                 confirmations: 1,
                 is_canonical: true,
@@ -1971,7 +2349,7 @@ async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Res
     assert_eq!(
         fees.freshness
             .and_then(|freshness| freshness.chain_view)
-            .and_then(|chain_view| chain_view.indexed_tip)
+            .and_then(|chain_view| chain_view.materialized_tip)
             .and_then(|indexed| indexed.tip)
             .map(|tip| tip.height),
         Some(1),
@@ -2011,7 +2389,7 @@ async fn server_info_capabilities(
 /// `status` as their persisted status.
 fn views_with_history_at_epoch(
     epoch_id: u64,
-    status: Option<&wallet::MaterializedViewStatus>,
+    status: Option<&chain::MaterializedViewStatus>,
 ) -> Result<(tempfile::TempDir, MaterializedViewStore)> {
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
@@ -2055,14 +2433,14 @@ fn advertises_history(capabilities: &[String]) -> bool {
     })
 }
 
-fn live_status_now() -> Result<wallet::MaterializedViewStatus> {
+fn live_status_now() -> Result<chain::MaterializedViewStatus> {
     let observed_at_millis = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis(),
     )?;
-    Ok(wallet::MaterializedViewStatus {
-        health: wallet::MaterializedViewHealth::Live as i32,
+    Ok(chain::MaterializedViewStatus {
+        health: chain::MaterializedViewHealth::Live as i32,
         indexed_height: 1,
         lag_blocks: 0,
         observed_at_millis,
@@ -2075,7 +2453,7 @@ async fn views_behind_a_newer_reported_tip_are_not_reported_live() -> Result<()>
     // has advanced to block 2 on the same chain.
     let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&live_status_now()?))?;
     let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
-        .reporting_tip(wallet::BlockTip {
+        .reporting_tip(chain::BlockTip {
             height: 2,
             hash: "22".repeat(32),
         });
@@ -2103,7 +2481,7 @@ async fn views_behind_a_newer_reported_tip_are_not_reported_live() -> Result<()>
         .map_or_else(Vec::new, |common| common.capabilities);
     assert_eq!(
         health,
-        Some(wallet::MaterializedViewHealth::CatchingUp as i32),
+        Some(chain::MaterializedViewHealth::CatchingUp as i32),
         "views below the reported tip are catching up, whatever their status says"
     );
     assert_eq!(envelope_health, health);
@@ -2224,7 +2602,7 @@ async fn spawn_explorer_on(
     let wallet_addr = wallet_listener.local_addr()?;
     let wallet_handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(WalletQueryServer::new(wallet_service))
+            .add_service(ChainIndexServer::new(wallet_service))
             .serve_with_incoming(TcpListenerStream::new(wallet_listener))
             .await
     });
@@ -2322,7 +2700,7 @@ async fn connect_loopback(addr: SocketAddr) -> Result<Channel> {
 
 fn snapshot_response(
     epoch_id: u64,
-    entries: Vec<wallet::MempoolEntry>,
+    entries: Vec<chain::MempoolEntry>,
     next_cursor: Vec<u8>,
 ) -> WalletMempoolSnapshotResponse {
     snapshot_response_with_resume(epoch_id, Vec::new(), entries, next_cursor)
@@ -2331,7 +2709,7 @@ fn snapshot_response(
 fn snapshot_response_with_resume(
     epoch_id: u64,
     events_resume_cursor: Vec<u8>,
-    entries: Vec<wallet::MempoolEntry>,
+    entries: Vec<chain::MempoolEntry>,
     next_cursor: Vec<u8>,
 ) -> WalletMempoolSnapshotResponse {
     WalletMempoolSnapshotResponse {
@@ -2344,9 +2722,10 @@ fn snapshot_response_with_resume(
     }
 }
 
-fn test_chain_view(epoch_id: u64) -> wallet::ChainView {
-    wallet::ChainView {
-        chain_epoch: Some(wallet::ChainEpoch {
+fn test_chain_view(epoch_id: u64) -> chain::ChainView {
+    chain::ChainView {
+        coverage: None,
+        chain_epoch: Some(chain::ChainEpoch {
             chain_epoch_id: epoch_id,
             network_name: "zcash-regtest".to_owned(),
             visible_tip: Some(test_block_tip()),
@@ -2358,22 +2737,41 @@ fn test_chain_view(epoch_id: u64) -> wallet::ChainView {
     }
 }
 
-fn test_block_tip() -> wallet::BlockTip {
-    wallet::BlockTip {
+/// The chain view a wallet plane serves while its writer holds below an
+/// undecodable upgrade, attesting that the writer is parked.
+fn held_chain_view() -> chain::ChainView {
+    chain::ChainView {
+        freshness: Some(chain_freshness_message(&ChainFreshness::observed(
+            ChainFreshnessState::Parked,
+            SystemTime::now(),
+            Duration::ZERO,
+            None,
+            UpstreamHeights::default(),
+        ))),
+        ..test_chain_view(1)
+    }
+}
+
+fn test_value_pools() -> Vec<chain::ChainValuePool> {
+    vec![chain::ChainValuePool {
+        id: "orchard".to_owned(),
+        monitored: true,
+        chain_value_zat: Some(1_250_000),
+    }]
+}
+
+fn test_block_tip() -> chain::BlockTip {
+    chain::BlockTip {
         height: 1,
         hash: "11".repeat(32),
     }
 }
 
-fn encoded_page_bytes(
-    epoch_id: u64,
-    entries: &[wallet::MempoolEntry],
-    next_cursor: &[u8],
-) -> usize {
+fn encoded_page_bytes(epoch_id: u64, entries: &[chain::MempoolEntry], next_cursor: &[u8]) -> usize {
     snapshot_response(epoch_id, entries.to_vec(), next_cursor.to_vec()).encoded_len()
 }
 
-fn globally_sorted_txids(pages: &[&[wallet::MempoolEntry]]) -> Vec<String> {
+fn globally_sorted_txids(pages: &[&[chain::MempoolEntry]]) -> Vec<String> {
     let mut rows: Vec<((u64, u32), String)> = pages
         .iter()
         .flat_map(|page| page.iter())
@@ -2406,18 +2804,18 @@ fn build_wallet_entries(
     count: u32,
     base_first_seen_millis: u64,
     activations: &NetworkUpgradeActivations,
-) -> Result<Vec<wallet::MempoolEntry>> {
+) -> Result<Vec<chain::MempoolEntry>> {
     let mut entries = Vec::with_capacity(usize::try_from(count)?);
     for offset in 0..count {
         let sequence = start_sequence + offset;
         let raw_transaction_bytes = synthetic_raw_transaction(sequence, NINE_KIB_SCRIPT_BYTES)?;
         let facts = decode_transaction(&raw_transaction_bytes)?.public_facts(None, activations)?;
         let _parsed = Transaction::zcash_deserialize(raw_transaction_bytes.as_slice())?;
-        entries.push(wallet::MempoolEntry {
+        entries.push(chain::MempoolEntry {
             transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
             auth_digest: String::new(),
             raw_transaction_bytes,
-            compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+            compact_transaction_data: Some(chain::CompactTransactionData::default()),
             first_seen_unix_millis: base_first_seen_millis + u64::from(offset),
             first_seen_chain_epoch: None,
             transparent_outputs: Vec::new(),
@@ -2434,7 +2832,7 @@ fn build_grace_floor_wallet_entries(
     count: u32,
     base_first_seen_millis: u64,
     activations: &NetworkUpgradeActivations,
-) -> Result<Vec<wallet::MempoolEntry>> {
+) -> Result<Vec<chain::MempoolEntry>> {
     (0..count)
         .map(|offset| {
             let sequence = start_sequence + offset;
@@ -2451,11 +2849,11 @@ fn build_grace_floor_wallet_entries(
             raw_transaction_bytes.extend_from_slice(&0_u32.to_le_bytes());
             let facts =
                 decode_transaction(&raw_transaction_bytes)?.public_facts(None, activations)?;
-            Ok(wallet::MempoolEntry {
+            Ok(chain::MempoolEntry {
                 transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
                 auth_digest: String::new(),
                 raw_transaction_bytes,
-                compact_transaction_data: Some(wallet::CompactTransactionData::default()),
+                compact_transaction_data: Some(chain::CompactTransactionData::default()),
                 first_seen_unix_millis: base_first_seen_millis + u64::from(offset),
                 first_seen_chain_epoch: None,
                 transparent_outputs: Vec::new(),

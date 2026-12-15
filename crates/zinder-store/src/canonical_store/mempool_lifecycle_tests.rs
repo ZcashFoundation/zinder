@@ -11,7 +11,7 @@ use zinder_core::{
     CompactTransparentOutput, MempoolEntry, MempoolEvictionReason, MempoolObservation, Network,
     RawTransactionBytes, TransactionId, UnixTimestampMillis,
 };
-use zinder_proto::v1::wallet;
+use zinder_proto::v1::chain;
 
 use super::{
     CanonicalStoreError, RocksDbCanonicalStore,
@@ -369,7 +369,7 @@ fn a_reopened_added_event_reports_the_canonical_artifact_schema_version()
         canonical_version
     );
     let message = mempool_event_envelope_message(replayed)?;
-    let Some(wallet::mempool_event_envelope::Event::Added(added)) = message.event else {
+    let Some(chain::mempool_event_envelope::Event::Added(added)) = message.event else {
         return Err("the replayed message must carry the added event".into());
     };
     assert_eq!(
@@ -944,6 +944,7 @@ fn synthetic_entry(
                 script_pub_key: vec![transaction_id_byte; 25],
                 value_zat: 1_000,
             }],
+            ..CompactTransactionData::default()
         },
         MempoolObservation {
             first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),

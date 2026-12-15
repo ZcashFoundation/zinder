@@ -1,0 +1,7 @@
+kind: added
+body: A PostgreSQL `light-wallet` deployment now runs `zinder-query` beside the lightwalletd reader and serves native `ChainIndex` reads from the canonical store. It advertises no `WalletIndex` capability, and broadcast only with a `[node]`. The query rejects `[wallet]` and `[ingest_control]` settings on PostgreSQL, and under `zinder serve` its reorg window defaults to `compat.reorg_window_blocks`. A standalone `zinder run query` defaults to 1000 and refuses a store with a smaller window. On both storage engines, `ServerInfo.reorg_window_blocks` now reports the reorg window of the store a listener serves, and gRPC reflection lists only the services that listener serves. No migration is required.
+time: 2026-12-13T21:00:33.406724927Z
+custom:
+    Bump: minor
+    PR: "1256"
+    Upgrade: compatible

@@ -36,8 +36,7 @@ use zinder_source::{
     decode::{decode_block, decode_block_without_merkle_check, transaction_merkle_root},
 };
 
-const NU8_CHAIN_FIXTURE: &str =
-    include_str!("../../../services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json");
+const NU8_CHAIN_FIXTURE: &str = include_str!("../fixtures/zakura-nu8-regtest-chain.json");
 
 /// Height at which the fixture chain activates NU8 and post-quantum
 /// transparent coins.
@@ -970,8 +969,8 @@ struct ValuePoolDelta {
 /// `compactSize` count. Value pool deltas are a `compactSize` type, a
 /// `compactSize` variant, and an 8-byte little-endian signed integer each.
 ///
-/// This walks the layout without the NU8 librustzcash pre-release packages,
-/// which only the decode module may use.
+/// This walks the layout without `zebra_chain` or `zcash_primitives`,
+/// which only `zinder_source::decode` uses for production decoding.
 fn value_pool_deltas_and_effects_offset(
     transaction: &[u8],
 ) -> Result<(Vec<ValuePoolDelta>, usize)> {

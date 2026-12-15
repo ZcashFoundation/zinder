@@ -60,7 +60,9 @@ fn missing_live_tail_replay_recovers_on_a_fresh_secondary() -> Result<(), Box<dy
         Some(Err(CanonicalStoreError::MissingLiveTailReplay { height: missing })) if missing == height
     ));
 
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     secondary.reopen_after_missing_live_tail(height)?;
+    assert_eq!(timed_admissions(&capture, "canonical_secondary"), 1);
     assert_eq!(secondary.event_fence(), store.event_fence());
     assert!(
         secondary
@@ -89,10 +91,12 @@ fn missing_live_tail_replay_fails_closed_when_a_reopen_cannot_admit_it()
         secondary.scan_canonical_replay_range(BlockHeightRange::inclusive(next, next)),
         Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
     ));
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
     assert!(matches!(
         secondary.reopen_after_missing_live_tail(height),
         Err(CanonicalStoreError::MissingLiveTailReplay { height: missing }) if missing == height
     ));
+    assert_eq!(timed_admissions(&capture, "canonical_secondary"), 0);
     assert_eq!(secondary.event_fence(), fence);
     assert_eq!(store.event_fence(), fence);
     assert!(secondary.live_tail_cache().is_none());
@@ -643,6 +647,7 @@ fn assert_encoded_prefix_on_stale_secondary(
         order,
         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
         include_transparent: false,
+        include_pq_transparent: false,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: usize::MAX,
         enforce_wire_fee_limit: true,
@@ -1451,6 +1456,124 @@ fn owner_checkpoint_reopens_at_the_visible_epoch() -> Result<(), Box<dyn std::er
 }
 
 #[test]
+fn canonical_admissions_record_each_phase_under_their_store_role()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    drop(published_store(
+        &path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?);
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let mut store = open_store(&path, &activations, REORG_WINDOW)?;
+    store.accept_admission();
+    store.accept_admission();
+    let _secondary = open_secondary(
+        &path,
+        temporary.path().join("secondary"),
+        &activations,
+        RawBlobRetention::All,
+    )??;
+
+    let exposition = recorder.handle().render();
+    let phases = ["open", "control", "settled_segments", "ready_publication"];
+    for role in ["canonical_primary", "canonical_secondary"] {
+        let admissions = capture
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.field("event") == Some("canonical_store_admission_timed")
+                    && event.field("store_role") == Some(role)
+            })
+            .collect::<Vec<_>>();
+        let [admission] = admissions.as_slice() else {
+            return Err(format!("{role} must log one timed admission").into());
+        };
+        let millis = |field: &str| -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(admission
+                .field(field)
+                .ok_or_else(|| format!("{role} admission lacks {field}"))?
+                .parse()?)
+        };
+        let phase_sum = phases
+            .iter()
+            .map(|phase| millis(&format!("{phase}_ms")))
+            .sum::<Result<u64, _>>()?;
+        let total = millis("total_ms")?;
+        // Each phase rounds down, so the sum trails the total by under 1 ms a phase.
+        assert!(phase_sum <= total && total - phase_sum < 4, "{role}");
+        assert_eq!(admission.field("settled_segment_count"), Some("0"));
+        for phase in phases {
+            let sample = format!(
+                "zinder_store_canonical_admission_phase_duration_seconds_count{{store_role=\"{role}\",phase=\"{phase}\"}} 1"
+            );
+            assert!(
+                exposition.lines().any(|line| line == sample),
+                "{sample}\n{exposition}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_writer_admission_records_only_once_the_writer_accepts_the_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let store = published_store(
+        &path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?;
+    let admitted = store
+        .network_upgrade_schedule()
+        .ok_or("missing admitted schedule")?
+        .clone();
+    drop(store);
+    let mut historical = admitted.activations().activations().to_vec();
+    historical[0].name = "Changed historical upgrade".to_owned();
+    let historical =
+        zinder_core::NetworkUpgradeActivations::new(Network::ZcashTestnet, historical)?;
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW)?;
+    let open_writer = |activations| {
+        RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            &path,
+            activations,
+            RawBlobRetention::All,
+            reorg_policy,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+    };
+
+    let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+    let refused = open_writer(&historical)
+        .err()
+        .ok_or("a historical schedule change must be refused")?;
+    assert!(refused.to_string().contains("at or below canonical tip"));
+    assert_eq!(timed_admissions(&capture, "canonical_primary"), 0);
+
+    let mut writer = open_writer(&extend_with_future_activation(admitted.activations())?)?;
+    assert_eq!(
+        writer
+            .network_upgrade_schedule()
+            .map(super::CanonicalActivationSchedule::revision),
+        Some(admitted.revision() + 1)
+    );
+    assert_eq!(timed_admissions(&capture, "canonical_primary"), 0);
+    writer.accept_admission();
+    assert_eq!(timed_admissions(&capture, "canonical_primary"), 1);
+    Ok(())
+}
+
+#[test]
 fn secondary_refuses_a_required_height_below_the_checkpointed_floor()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
@@ -1484,6 +1607,18 @@ fn secondary_refuses_a_required_height_below_the_checkpointed_floor()
         } if required == requested && available == BlockHeight::new(2)
     ));
     Ok(())
+}
+
+/// Counts the timed canonical admissions `capture` logged for `store_role`.
+fn timed_admissions(capture: &zinder_testkit::LogCapture, store_role: &str) -> usize {
+    capture
+        .events()
+        .into_iter()
+        .filter(|event| {
+            event.field("event") == Some("canonical_store_admission_timed")
+                && event.field("store_role") == Some(store_role)
+        })
+        .count()
 }
 
 /// Opens a wallet secondary, returning the admission outcome separately from
@@ -3309,12 +3444,12 @@ fn boundary_tx_variant(
     }
 }
 
-fn boundary_tx_and_facts(
-    height_num: u32,
-) -> (
+type BoundaryTransaction = (
     zinder_core::CompactTransaction,
     zinder_core::CanonicalTransactionFacts,
-) {
+);
+
+fn boundary_tx_and_facts(height_num: u32) -> BoundaryTransaction {
     use zinder_core::{
         CanonicalTransactionFacts, CompactTransaction, SerializedBytesDigest, TransactionId,
         TransactionIntrinsicValueBalances,
@@ -3354,6 +3489,22 @@ fn boundary_build_block(
     activations: &NetworkUpgradeActivations,
     with_checkpoint: bool,
 ) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
+    boundary_block_with_transaction(
+        height_num,
+        parent_hash,
+        activations,
+        with_checkpoint,
+        boundary_tx_and_facts(height_num),
+    )
+}
+
+fn boundary_block_with_transaction(
+    height_num: u32,
+    parent_hash: [u8; 32],
+    activations: &NetworkUpgradeActivations,
+    with_checkpoint: bool,
+    (compact_tx, tx_facts): BoundaryTransaction,
+) -> Result<crate::CanonicalBuildBlock, Box<dyn std::error::Error>> {
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CompactChainMetadata, SerializedBytesDigest,
@@ -3362,7 +3513,6 @@ fn boundary_build_block(
 
     let height = BlockHeight::new(height_num);
     let block_hash = boundary_det_hash(height_num);
-    let (compact_tx, tx_facts) = boundary_tx_and_facts(height_num);
     let facts = CanonicalBlockFacts {
         block_header: BlockHeaderArtifact::new(
             height,
@@ -3398,7 +3548,7 @@ fn boundary_build_block(
         })
         .transpose()?;
     Ok(crate::CanonicalBuildBlock {
-        compact_block: zinder_core::CompactBlockArtifact::new(
+        compact_block: zinder_core::CompactBlock::new(
             BlockId::new(height, BlockHash::from_bytes(block_hash)),
             BlockHash::from_bytes(parent_hash),
             1_750_000_000 + height_num,
@@ -3602,6 +3752,14 @@ fn published_boundary_store(
     store_path: &std::path::Path,
     tip_height: u32,
 ) -> Result<(RocksDbCanonicalStore, NetworkUpgradeActivations), Box<dyn std::error::Error>> {
+    published_boundary_store_with_transactions(store_path, tip_height, boundary_tx_and_facts)
+}
+
+fn published_boundary_store_with_transactions(
+    store_path: &std::path::Path,
+    tip_height: u32,
+    transaction: fn(u32) -> BoundaryTransaction,
+) -> Result<(RocksDbCanonicalStore, NetworkUpgradeActivations), Box<dyn std::error::Error>> {
     use crate::{
         CanonicalBaselinePublication, CanonicalStoreBuildPlan, RocksDbCanonicalBuilder,
         TREE_STATE_CHECKPOINT_STRIDE,
@@ -3632,7 +3790,8 @@ fn published_boundary_store(
     let mut parent = Network::ZcashTestnet.genesis_hash().as_bytes();
     for h in 1_u32..=tip_height {
         let with_ckpt = h == tip_height || h.is_multiple_of(TREE_STATE_CHECKPOINT_STRIDE);
-        let blk = boundary_build_block(h, parent, &activations, with_ckpt)?;
+        let blk =
+            boundary_block_with_transaction(h, parent, &activations, with_ckpt, transaction(h))?;
         parent = blk.facts.block_header.block_hash.as_bytes();
         blocks.push(Ok(blk));
     }
@@ -3820,6 +3979,7 @@ fn assert_compacted_boundary_behavior(
                     order: HeightOrder::Ascending,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: 160,
                     enforce_wire_fee_limit: true,
@@ -3841,6 +4001,7 @@ fn assert_compacted_boundary_behavior(
                         order,
                         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                         include_transparent,
+                        include_pq_transparent: false,
                         output: EncodedCompactBlockOutput::Blocks,
                         max_bytes: usize::MAX,
                         enforce_wire_fee_limit: true,
@@ -3931,6 +4092,7 @@ fn assert_post_catch_up_boundary_reads(
                         order,
                         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                         include_transparent,
+                        include_pq_transparent: false,
                         output: EncodedCompactBlockOutput::Blocks,
                         max_bytes: usize::MAX,
                         enforce_wire_fee_limit: true,
@@ -4014,6 +4176,7 @@ fn encoded_range_and_unary_reads_have_bounded_lookups_and_zero_table_scans()
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: true,
@@ -4055,6 +4218,7 @@ fn assert_boundary_range_tickers(
                     order,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent: true,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: usize::MAX,
                     enforce_wire_fee_limit: true,
@@ -4078,6 +4242,7 @@ fn assert_boundary_range_tickers(
                 order: HeightOrder::Descending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: true,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: true,
@@ -4184,3 +4349,244 @@ fn unary_encoded_compact_block_reports_missing_retained_live_tail_row_as_unavail
     }
     Ok(())
 }
+
+fn open_boundary_generation(
+    primary: &Path,
+    secondary: &Path,
+    resources: impl Into<RocksDbOpenResources>,
+) -> Result<RocksDbCanonicalSecondary, Box<dyn std::error::Error>> {
+    Ok(
+        RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+            primary,
+            secondary,
+            Network::ZcashTestnet,
+            crate::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+            CanonicalReorgPolicy::new(8)?,
+            resources,
+        )?,
+    )
+}
+
+#[test]
+fn shared_admission_rechecks_missing_and_symlinked_files_even_with_a_resident_reader()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::layout::{SettledSegmentFilePaths, SettledSegmentKind};
+
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let (_store, _) = published_4096_boundary_store(&primary)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    let cache = first
+        .segment_context()
+        .segment_cache
+        .ok_or("missing cache")?;
+    let entry = &first.sealed_segments[0];
+    let path = SettledSegmentFilePaths::for_entry(&primary, entry)?.shielded;
+    let moved = path.with_extension("moved");
+    let check_inventory = || -> Result<(), Box<dyn std::error::Error>> {
+        let next = TempDir::new_in(directory.path())?;
+        let error = open_boundary_generation(&primary, next.path(), &shared)
+            .err()
+            .ok_or("admitted a missing or symlinked segment")?;
+        assert!(
+            error
+                .to_string()
+                .contains("expected admitted regular segment file")
+        );
+        Ok(())
+    };
+    for resident in [false, true] {
+        if resident {
+            cache.get_or_open_shielded(entry)?;
+        }
+        assert_eq!(
+            cache.contains_module(entry.start_height, SettledSegmentKind::Shielded),
+            resident
+        );
+        std::fs::rename(&path, &moved)?;
+        check_inventory()?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&moved, &path)?;
+            check_inventory()?;
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::rename(&moved, &path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_recovery_leaves_the_shared_corpus_and_slot_unchanged()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let next = 2 * crate::DEFAULT_SETTLED_SEGMENT_BLOCKS + 8;
+    let (store, activations) = published_boundary_store(&primary, next - 1)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let mut first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    let observer = open_boundary_generation(&primary, &directory.path().join("gen-1"), &shared)?;
+    let cache = observer
+        .segment_context()
+        .segment_cache
+        .ok_or("missing cache")?;
+    let through = observer.sealed_segments[0].end_block.height;
+    assert_eq!(cache.measured_through(), Some(through));
+
+    let fence = store.event_fence();
+    let (_store, _) = store.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            boundary_build_block(next, boundary_det_hash(next - 1), &activations, true)?,
+            Vec::new(),
+            BlockId::new(
+                BlockHeight::new(next - 8),
+                BlockHash::from_bytes(boundary_det_hash(next - 8)),
+            ),
+            UnixTimestampMillis::new(1_750_000_000_001),
+        ),
+        &activations,
+    )?;
+    first.ready_evidence.visible_event_sequence += 2;
+    let error = first
+        .reopen_after_missing_live_tail(first.ready_evidence.visible_tip.height)
+        .err()
+        .ok_or("reopen accepted a regressed fence")?;
+    assert!(
+        error
+            .to_string()
+            .contains("canonical fence regressed or diverged")
+    );
+    assert_eq!(cache.measured_through(), Some(through));
+
+    let admitted = open_boundary_generation(&primary, &directory.path().join("gen-2"), &shared)?;
+    assert!(std::ptr::eq(
+        cache,
+        admitted
+            .segment_context()
+            .segment_cache
+            .ok_or("missing cache")?
+    ));
+    assert_eq!(cache.measured_through(), Some(BlockHeight::new(next - 8)));
+    Ok(())
+}
+
+#[test]
+fn a_new_generation_reads_settled_blocks_through_its_predecessors_readers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::layout::SettledSegmentKind::{Shielded, Supplement};
+    use crate::CompactBlockSpliceSelection;
+
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let (store, _) = published_4096_boundary_store(&primary)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let height = BlockHeight::new(2_048);
+    let selection = CompactBlockSpliceSelection::FULL_BLOCK;
+
+    let first = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    assert!(first.encoded_compact_block_at(height, selection)?.is_some());
+    let [entry] = first.sealed_segments.as_slice() else {
+        return Err("expected one sealed segment".into());
+    };
+    let cache = first
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    let shielded = cache.get_or_open_shielded(entry)?;
+    let supplement = cache
+        .get_or_open_supplement(entry)?
+        .ok_or("missing supplement reader")?;
+    let opens = (cache.open_count(Shielded), cache.open_count(Supplement));
+    let decodes = supplement.chunk_decodes();
+    assert!(decodes > 0, "the block must read a supplement chunk");
+
+    let second = open_boundary_generation(&primary, &directory.path().join("gen-1"), &shared)?;
+    let second_cache = second
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    if !cfg!(unix) {
+        assert!(!std::ptr::eq(cache, second_cache));
+        return Ok(());
+    }
+    assert!(std::ptr::eq(cache, second_cache));
+    assert!(
+        second
+            .encoded_compact_block_at(height, selection)?
+            .is_some()
+    );
+    assert_eq!(
+        (
+            second_cache.open_count(Shielded),
+            second_cache.open_count(Supplement)
+        ),
+        opens
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &shielded,
+        &second_cache.get_or_open_shielded(entry)?
+    ));
+    // The second generation's read found the chunk the first one decoded.
+    assert_eq!(supplement.chunk_decodes(), decodes);
+
+    // A secondary opened without shared resources authenticates its own readers.
+    let unshared = open_boundary_generation(
+        &primary,
+        &directory.path().join("unshared"),
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let own = unshared
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    assert!(!std::ptr::eq(cache, own));
+    assert!(
+        unshared
+            .encoded_compact_block_at(height, selection)?
+            .is_some()
+    );
+    let own_supplement = own
+        .get_or_open_supplement(entry)?
+        .ok_or("missing supplement reader")?;
+    assert!(!std::sync::Arc::ptr_eq(&supplement, &own_supplement));
+    assert_eq!(own_supplement.chunk_decodes(), decodes);
+    drop(store);
+    Ok(())
+}
+
+#[test]
+fn a_generation_over_a_rebuilt_store_does_not_read_through_the_old_readers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::CompactBlockSpliceSelection;
+
+    let directory = TempDir::new()?;
+    let primary = directory.path().join("canonical");
+    let (store, _) = published_4096_boundary_store(&primary)?;
+    let shared = SharedSecondaryResources::new(RocksDbResourceBudget::for_local_tests());
+    let height = BlockHeight::new(2_048);
+    let selection = CompactBlockSpliceSelection::FULL_BLOCK;
+    let old = open_boundary_generation(&primary, &directory.path().join("gen-0"), &shared)?;
+    assert!(old.encoded_compact_block_at(height, selection)?.is_some());
+    let old_cache = old
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+
+    drop(store);
+    std::fs::remove_dir_all(&primary)?;
+    let (rebuilt, _) = published_4096_boundary_store(&primary)?;
+    let new = open_boundary_generation(&primary, &directory.path().join("gen-1"), &shared)?;
+    let new_cache = new
+        .segment_context()
+        .segment_cache
+        .ok_or("missing settled cache")?;
+    assert!(!std::ptr::eq(old_cache, new_cache));
+    assert!(new.encoded_compact_block_at(height, selection)?.is_some());
+    drop(rebuilt);
+    Ok(())
+}
+
+mod spent_output_header_cache;

@@ -32,7 +32,7 @@ use crate::{
 #[tokio::test]
 async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() -> eyre::Result<()>
 {
-    use zinder_runtime::{GrpcProxyProtocol, RuntimeService, SupervisedRuntime};
+    use zinder_runtime::{GrpcProxyProtocol, SupervisedRuntime};
 
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
     let activations = zinder_testkit::sample_regtest_upgrade_activations();
@@ -42,7 +42,7 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
     let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
     )))?;
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
     let readiness = Readiness::new(ReadinessState::ready(Some(4)));
     let range = lightwalletd::BlockRange {
         start: Some(lightwalletd::BlockId {

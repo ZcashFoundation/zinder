@@ -87,7 +87,7 @@ Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACK
 | Port | Serves | Reachable from |
 | --- | --- | --- |
 | `9067` | lightwalletd `CompactTxStreamer` gRPC (plaintext) | Platform/cluster private network |
-| `9102` | Native `WalletQuery` gRPC (plaintext) | Platform/cluster private network |
+| `9102` | Native `ChainIndex` and `WalletIndex` gRPC (plaintext) | Platform/cluster private network |
 | `9068` | `ExplorerQuery` gRPC (plaintext, `explorer` preset) | Platform/cluster private network |
 | `9070` | Cipherscan REST adapter (`explorer` preset) | Platform/cluster private network |
 | `9108` | Supervisor T=0 `/healthz`, `/readyz`, and aggregated `/metrics` | Private network + platform/cluster probes |
@@ -117,7 +117,7 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 
 ## What a fresh sync looks like
 
-While building on empty `/var/lib/zinder`, `/healthz` answers HTTP 200 and `/readyz` reports `{"status":"not_ready","phase":"bootstrapping_canonical",...}` -> `"catching_up_wallet_projection"` -> `"waiting_for_serving_listeners"` -> `"ready"`. Under `explorer`, `ready` does not wait for the views: the Explorer attaches them once the materializer records the view store's manifest. Poll `:9108/readyz` (or exec `zinder healthcheck --ready`) to inspect per-role progress. See [Initial sync](initial-sync.md) for construction mechanics.
+While building on empty `/var/lib/zinder`, `/healthz` answers HTTP 200 and `/readyz` reports `{"status":"not_ready","phase":"bootstrapping_canonical",...}` -> `"catching_up_wallet_projection"` -> `"waiting_for_serving_listeners"` -> `"ready"`. Under `explorer`, `ready` waits for neither the views nor the Explorer and Cipherscan listeners. The Explorer attaches the views once the materializer records the view store's manifest. Poll `:9108/readyz` (or exec `zinder healthcheck --ready`) to inspect per-role progress. See [Initial sync](initial-sync.md) for construction mechanics.
 
 ## Private backups
 
@@ -125,16 +125,33 @@ See [Backups and Edge Snapshots](private-backups.md) for coherent `zinder backup
 
 ## Failure handling
 
-`zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, drains children for up to 20 seconds on `SIGTERM`, and **fails fast** (draining siblings and exiting non-zero) if any supervised role exits unexpectedly so Railway or Kubernetes restarts cleanly.
+`zinder serve` binds `/healthz` at T=0, monitors child processes and `/readyz`, and drains children for up to 20 seconds on `SIGTERM`. When a core role or the deployment's only reader exits unexpectedly, the supervisor **fails fast**: it drains the other roles and exits non-zero, so Railway or Kubernetes restarts the container cleanly.
+
+Beside `zinder-query`, `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer` fail alone ([Core and bundled roles](../architecture/overview.md#core-and-bundled-roles)). When one exits, the other roles keep serving and the supervisor restarts it, waiting 1 second and doubling the wait for each further failure in a row. A stopped role closes its listener until it restarts; a stopped materializer stops updating the views. `/readyz` returns HTTP 503 while lightwalletd compatibility restarts, because the platform routes `:9067` behind it, and stays ready while the other roles restart. After 5 restarts in a row, a role stays down and reports why in `/readyz`; lightwalletd compatibility instead drains every role so the platform restarts the container. Alert on `zinder_supervisor_role_ready` and `zinder_supervisor_role_restarts_total` for each role whose port the platform routes to.
 
 | Symptom | Cause | Container behavior | Action |
 | --- | --- | --- | --- |
-| Process exits | Crash, invalid config, or `schema_mismatch` / `node_capability_missing` | Fail-fast drains siblings and exits non-zero | Inspect failing role log (`child role ... exited`). |
+| A core role or the only reader exits | Crash, invalid config, or `schema_mismatch` / `node_capability_missing` | Fail-fast drains siblings and exits non-zero | Inspect failing role log (`child role ... exited`). |
+| Lightwalletd compatibility, the Explorer, Cipherscan, or the materializer exits beside `zinder-query` | Crash, invalid config, or a schema mismatch in that role | The other roles keep serving, and `/readyz` lists the role as `restarting` until the supervisor restarts it | Inspect its log (`supervised role stopped`). A transient fault needs no action. |
+| A role that fails alone keeps failing | A fault that a restart does not clear | After 5 restarts in a row, `/readyz` lists it as `exited` with its last exit. Lightwalletd compatibility instead drains every role and exits non-zero | Inspect its log (`supervised role keeps failing`), fix the cause, and restart the container to start it again. |
 | Ingest cannot reach node | Node outage | Readers keep serving stored data while ingest retries; `/readyz` reports `not_ready` on ingest / `degraded` on readers | Restore node (a restart cannot open ingest until a node answers). |
 | Ingest reports `upstream_not_ready` | Node syncing | Keeps serving stored data indefinitely | Wait for node. |
 | Readers refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `ZINDER_INGEST__REORG_WINDOW_BLOCKS` (default 1000) | Stays up serving typed refusal | Verify node chain, then rebuild on empty paths. |
 | Ingest/readers report `canonical_store_damaged` | Checkpoint row failed verification (`tree_state_verification_mismatch`) | Stays up; readers refuse with `SERVICE_NOT_READY` | Rebuild canonical store. |
+| Ingest logs `settled_segment_payload_verification_failed` | A background check failed | The writer can stay ready. Readers check unverified rows on first use. | [Check the affected stride and storage](#check-background-verification). |
 | Projector reports `wallet_transition_limit_exceeded` | Oversized atomic wallet transition | Stays up, parked | See [below](#wallet-transition-exceeds-its-logical-byte-limit). |
+
+### Check background verification
+
+After an upgrade or restore, ingest can become ready while it [verifies settled segments](../architecture/storage-backend.md#admission-and-background-verification). Watch the writer's [deferred stride count](../reference/metrics.md#settled-segment-readers) on `/metrics`. Let the scan finish while the count falls. Repeated restarts can keep interrupting the same stride.
+
+If the count stops falling or a check fails, look for these events in the ingest log.
+
+- `settled_segment_payload_verification_not_started` reports a thread or directory error. Correct it and restart the writer to retry.
+- `settled_segment_payload_verification_failed` identifies the affected height range. Save the error and check the volume for I/O errors. Leave `segments-verification-failed` in the canonical store so the next start checks unverified strides before serving.
+- `settled_segment_payload_verification_failure_not_recorded` means ingest could not save the marker. Check free space and write permissions. If the last attempt fails (`retrying=false`), a restart can defer the failed stride again.
+
+If the writer still refuses the data after you fix the storage problem, [restore a verified backup](private-backups.md#restore-on-an-empty-host) or rebuild on a fresh volume.
 
 ### Wallet transition exceeds its logical-byte limit
 

@@ -3,6 +3,7 @@ syntax = "proto3";
 package zinder.v1.explorer;
 
 import "zinder/v1/ops/server_info.proto";
+import "zinder/v1/chain/chain.proto";
 import "zinder/v1/wallet/wallet.proto";
 
 // Explorer-plane server descriptor returned by `ExplorerQuery.ServerInfo`.
@@ -21,8 +22,8 @@ message ExplorerServerInfo {
   // canonical tip, catching up, or paused. Lets an operator distinguish a
   // transient catch-up from a stalled materialized-view plane without scraping metrics.
   // Absent until the ingest plane writes its first status record. See
-  // `zinder.v1.wallet.MaterializedViewStatus`.
-  optional zinder.v1.wallet.MaterializedViewStatus materialized_view_status = 3;
+  // `zinder.v1.chain.MaterializedViewStatus`.
+  optional zinder.v1.chain.MaterializedViewStatus materialized_view_status = 3;
 
   // Consumer identities of the admitted Explorer view store. Empty when no
   // view store is admitted. Order is not significant; compare as a set.
@@ -82,7 +83,8 @@ enum UnavailableReason {
   // The derived index does not yet contain this entity.
   UNAVAILABLE_NOT_INDEXED = 4;
 
-  // Derived index is too far behind canonical to answer this view.
+  // Derived index is too far behind canonical to answer this view, or the
+  // source reported the field at a different tip than the response's.
   UNAVAILABLE_STALE = 5;
 
   // The transaction includes sections the parser cannot decode.
@@ -100,7 +102,7 @@ enum UnavailableReason {
 // consumers can read `response.freshness` unconditionally.
 message ExplorerFreshness {
   // Cross-plane chain-state envelope the response was produced from.
-  zinder.v1.wallet.ChainView chain_view = 1;
+  zinder.v1.chain.ChainView chain_view = 1;
 
   // Milliseconds since the current mempool source generation was certified;
   // zero for responses that do not touch mempool state.
@@ -174,7 +176,9 @@ message LockTimeUnlocked {}
 //
 // The counts carry no serialized sizes, and ZIP 317 counts transparent inputs
 // and outputs by size, so a transaction's logical actions cannot be derived
-// from them. Read the `logical_actions` field beside them instead.
+// from them. Read the `logical_actions` field beside them instead (which
+// reports `0` when Zinder does not read the transaction's value flow, or when
+// no valid fee-height / NU8 activation context applies).
 message TransactionComponentCounts {
   uint32 transparent_input_count = 1;
   uint32 transparent_output_count = 2;
@@ -282,7 +286,7 @@ message TransparentInputValueRecord {
 // their values and receivers are encrypted by protocol.
 message TransparentInput {
   uint32 input_index = 1;
-  zinder.v1.wallet.OutPoint spent_outpoint = 2;
+  zinder.v1.chain.OutPoint spent_outpoint = 2;
   optional uint64 value_zat = 3;
   optional bytes script_pub_key = 4;
 }
@@ -298,8 +302,8 @@ message TransparentInput {
 // this field.
 message TransparentOutput {
   uint32 output_index = 1;
-  zinder.v1.wallet.TransparentOutput output = 2;
-  zinder.v1.wallet.TransparentSpend spent_by = 3;
+  zinder.v1.chain.TransparentOutput output = 2;
+  zinder.v1.chain.TransparentSpend spent_by = 3;
 }
 
 // One post-quantum input of a version 7 transaction.
@@ -311,7 +315,7 @@ message TransparentOutput {
 // interpreted as zero.
 message PostQuantumInput {
   uint32 input_index = 1;
-  zinder.v1.wallet.OutPoint spent_outpoint = 2;
+  zinder.v1.chain.OutPoint spent_outpoint = 2;
   optional uint64 value_zat = 3;
 }
 
@@ -325,8 +329,8 @@ message PostQuantumInput {
 message PostQuantumOutput {
   uint32 output_index = 1;
   uint64 value_zat = 2;
-  zinder.v1.wallet.PostQuantumLock lock = 3;
-  zinder.v1.wallet.TransparentSpend spent_by = 4;
+  zinder.v1.chain.PostQuantumLock lock = 3;
+  zinder.v1.chain.TransparentSpend spent_by = 4;
 }
 
 // `ExplorerQuery.TransactionDetail` request.
@@ -348,8 +352,8 @@ message TransactionDetailRequest {
 // transaction bytes so consumers can keep parsed and raw forms together
 // (per the PRD's user story 16).
 //
-// `location` is the same `zinder.v1.wallet.TransactionLocation` oneof
-// `WalletQuery.Transaction` returns, so a consumer writes one match shape
+// `location` is the same `zinder.v1.chain.TransactionLocation` oneof
+// `ChainIndex.Transaction` returns, so a consumer writes one match shape
 // for both surfaces.
 //
 // `transparent_inputs` is populated for mined transactions from retained raw
@@ -373,11 +377,17 @@ message TransactionDetailRequest {
 // `zip317_conventional_fee_zat` is the ZIP 317 conventional fee for the
 // transaction's shape: the marginal fee at the mined block height, or at the
 // next block height for a mempool transaction, times its logical actions,
-// with the ZIP 317 grace floor. Transparent inputs and outputs count by
-// serialized size: one action per started 150 bytes of inputs or 34 bytes of
-// outputs, whichever is larger. It is absent for a coinbase and for a
-// transaction whose version or sections Zinder does not model. It is the fee
-// a wallet should attach, not the fee the transaction paid.
+// with the ZIP 317 grace floor. Transparent inputs count by serialized size
+// under the active rule at that height: `ceil((T + P) / 150)` before NU8
+// activation, or `ceil((5 * T + P) / 800)` from NU8 activation (ZIP 317
+// Revision 3), where `T` counts legacy inputs (including 2-byte `sighashInfo`
+// on v7 inputs) and `P` counts post-quantum inputs; transparent outputs count
+// as `ceil(tx_out_total_size / 34)` with 42 bytes per post-quantum output.
+// The larger of the transparent input and output terms contributes. It is
+// absent for a coinbase, for a transaction whose value flow Zinder does not
+// read (such as unmodeled versions or unsupported sections), and for a
+// version 7 transaction before NU8 activation. It is the fee a wallet should
+// attach, not the fee the transaction paid.
 //
 // `transparent_inputs` and `transparent_outputs` are ordered public facts for
 // mined and mempool transactions. Mined inputs may carry retained parent values
@@ -400,7 +410,7 @@ message TransactionDetailRequest {
 message TransactionDetailResponse {
   ExplorerFreshness freshness = 1;
   TransactionPublicFacts facts = 2;
-  zinder.v1.wallet.TransactionLocation location = 3;
+  zinder.v1.chain.TransactionLocation location = 3;
   optional uint64 paid_fee_zat = 5;
   PrevoutResolutionStatus prevout_resolution_status = 6;
   repeated TransparentInput transparent_inputs = 7;
@@ -415,6 +425,13 @@ message TransactionDetailResponse {
   // `transparent_outputs.spent_by` unavailable field also covers their
   // `spent_by`.
   repeated PostQuantumOutput post_quantum_outputs = 13;
+}
+
+// Marks a conventional-fee sum as a known-subset total. An absent marker
+// means every non-coinbase transaction contributed its conventional fee.
+message KnownFeeSubset {
+  // Number of non-coinbase transactions whose fee could not be priced.
+  uint32 unknown_transaction_count = 1;
 }
 
 // Compact summary of one canonical block.
@@ -447,17 +464,12 @@ message BlockSummary {
   // renders block size without re-fetching the block.
   uint64 total_size_bytes = 6;
 
-  // Sum of the ZIP 317 conventional fee, at this block's height, across
-  // every non-coinbase transaction whose logical actions Zinder can count.
-  // This is what wallets should have attached, not what they paid; the paid
-  // sum is `paid_fees_collected_zat`.
+  // Sum of the ZIP 317 conventional fees at each transaction's block height.
+  // When known_fee_subset is present, this covers only priced transactions.
   uint64 fees_collected_zat = 7;
 
-  // Sum of the fees the block's non-coinbase transactions paid, each their
-  // transparent input values plus shielded value balances minus transparent
-  // output values. Absent when any transaction's fee is unknown, such as when
-  // a previous output could not be resolved; consumers fall back to
-  // `fees_collected_zat`.
+  // Sum of the fees paid by non-coinbase transactions. Absent when any
+  // paid fee is unknown, including when a required previous output is missing.
   optional uint64 paid_fees_collected_zat = 8;
 
   // Sum of transparent coinbase outputs, in zatoshis. Shielded coinbase
@@ -486,6 +498,9 @@ message BlockSummary {
 
   // Sum of Ironwood action counts across every transaction in the block.
   uint32 ironwood_action_count = 14;
+
+  // Present only when fees_collected_zat is a known-subset total.
+  KnownFeeSubset known_fee_subset = 15;
 }
 
 // Materialized storage record for the `BlockSummary` materialized view.
@@ -545,7 +560,7 @@ message BlockProductionPoint {
 
   // Compact difficulty target (`nBits`) from the canonical block header.
   // This is the same unsigned integer exposed as
-  // `zinder.v1.wallet.BlockHeader.bits`.
+  // `zinder.v1.chain.BlockHeader.bits`.
   uint32 bits = 2;
 
   // Canonical coinbase facts when the transaction fact artifact is retained.
@@ -561,7 +576,7 @@ message CoinbaseTransactionSummary {
   string transaction_id = 1;
 
   // Intrinsic transparent coinbase outputs in ascending output-index order.
-  repeated zinder.v1.wallet.TransparentOutput transparent_outputs = 2;
+  repeated zinder.v1.chain.TransparentOutput transparent_outputs = 2;
 
   // True when the coinbase also creates Sapling, Orchard, Ironwood, or Sprout
   // shielded outputs. Absent when unsupported transaction sections prevent a
@@ -662,7 +677,7 @@ message BlockProductionTimeRangeCoverage {
 message BlockProductionTimeRangeReadFence {
   uint64 chain_epoch_id = 1;
   uint64 materialized_view_revision = 2;
-  zinder.v1.wallet.BlockTip materialized_view_tip = 3;
+  zinder.v1.chain.BlockTip materialized_view_tip = 3;
 }
 
 // `ExplorerQuery.BlockActivityDistribution` request.
@@ -711,7 +726,7 @@ message BlockActivityDistributionResponse {
 //
 // Either `block_height` or `block_hash` resolves the target block. Hash
 // lookups consult the upstream wallet plane's
-// `WalletQuery.BlockIdBySelector` indirection so the materialized-view store keeps a
+// `ChainIndex.BlockIdBySelector` indirection so the materialized-view store keeps a
 // single height-keyed schema.
 message BlockDetailRequest {
   oneof selector {
@@ -765,14 +780,17 @@ message BlockTransaction {
   // Transparent outputs in ascending output-index order. The index is the
   // zero-based position in this array; each entry carries its amount and raw
   // scriptPubKey but no inferred address label.
-  repeated zinder.v1.wallet.TransparentOutput transparent_outputs = 4;
+  repeated zinder.v1.chain.TransparentOutput transparent_outputs = 4;
 
 
   // Transparent inputs in ascending input-index order. Each entry identifies
-  // the spent outpoint and independently carries its retained value and
-  // scriptPubKey when the parent transaction fact is available. Missing parent
-  // facts remain absent, never zero or an empty script. Address decoding stays
-  // at the product edge.
+  // the spent outpoint and carries the spent output's value and scriptPubKey
+  // once ingest has recorded the outputs the block spends; until then only
+  // an entry that spends an output created earlier in the same block carries
+  // them. A response copies scriptPubKeys in block order while they
+  // fit in 32,000,000 bytes, and from the first script that does not fit,
+  // inputs carry only their values. Missing facts remain absent, never zero
+  // or an empty script. Address decoding stays at the product edge.
   repeated TransparentInput transparent_inputs = 6;
 
   // Post-quantum outputs of a version 7 transaction, in output order, without
@@ -920,7 +938,7 @@ message TransparentAddressMatch {
   bool is_p2pkh = 3;
 
   // The post-quantum key a lookup string names; unset for a script address.
-  zinder.v1.wallet.PostQuantumLock post_quantum = 4;
+  zinder.v1.chain.PostQuantumLock post_quantum = 4;
 }
 
 // ZIP-320 TEX address candidate.
@@ -1240,7 +1258,7 @@ message MempoolSnapshotRequest {
 // `ExplorerQuery.MempoolSnapshot` response.
 //
 // `summary`, `entries`, and `next_cursor` are all derived from one
-// `WalletQuery.MempoolSnapshot` response. This avoids combining global totals
+// `ChainIndex.MempoolSnapshot` response. This avoids combining global totals
 // with a page that may have been read after a transaction was mined or added.
 message MempoolSnapshotResponse {
   ExplorerFreshness freshness = 1;
@@ -1294,7 +1312,9 @@ message MempoolActivityEntry {
   // ZIP-317 logical-action count for this entry, the fee floor formula's
   // input. Transparent inputs and outputs count by serialized size, which
   // `component_counts` does not carry, so consumers cannot derive this count
-  // from them.
+  // from them. Reports `0` when Zinder does not read the entry's value flow
+  // (for example, unmodeled versions or unsupported sections), when the
+  // snapshot carries no tip height, or for a version 7 entry below NU8.
   uint32 logical_actions = 8;
 
   // Parsed transaction component counts. These are derived from the live
@@ -1320,7 +1340,7 @@ message MempoolActivityResponse {
 // Returns confirmed transparent-address activity from the materialized view.
 // ExplorerQuery has no per-address mempool read: `MempoolActivity` entries
 // carry no outputs or scripts. Pending activity for an address comes from
-// filtering `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+// filtering `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
 // `transparent_outputs` and `transparent_spends`.
 message TransparentAddressActivityRequest {
   // Selector for the transparent address being queried.
@@ -1436,7 +1456,7 @@ message TransparentAddressSummary {
   optional bytes script_pub_key = 1;
 
   // Lock of a post-quantum address.
-  zinder.v1.wallet.PostQuantumLock post_quantum = 8;
+  zinder.v1.chain.PostQuantumLock post_quantum = 8;
 
   uint64 balance_zat = 2;
   optional uint64 total_received_zat = 3;
@@ -1462,7 +1482,7 @@ message TransparentAddressActivityResponse {
 // output and per resolved spend, so the series is strictly finer than
 // `TransparentAddressActivity`, which folds the same events into one net row
 // per transaction. Pending deltas for an address come from filtering
-// `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+// `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
 // `transparent_outputs` and `transparent_spends`; ExplorerQuery has no
 // per-address mempool read.
 message TransparentAddressDeltasRequest {
@@ -1573,8 +1593,8 @@ message FeeSummaryResponse {
   // because they have no fee.
   uint32 transaction_count = 3;
 
-  // Sum of `zip317_conventional_fee_zat` across every non-coinbase
-  // transaction.
+  // Sum of the ZIP 317 conventional fees at each transaction's block height.
+  // When known_fee_subset is present, this covers only priced transactions.
   uint64 total_zip317_conventional_fee_zat = 4;
 
   // Smallest `zip317_conventional_fee_zat` observed across the range,
@@ -1584,6 +1604,9 @@ message FeeSummaryResponse {
   // Largest `zip317_conventional_fee_zat` observed across the range,
   // zero when the range carries no non-coinbase transactions.
   uint64 max_zip317_conventional_fee_zat = 6;
+
+  // Present only when total_zip317_conventional_fee_zat is a known-subset total.
+  KnownFeeSubset known_fee_subset = 7;
 }
 
 // `ExplorerQuery.MigrationOverview` request.
@@ -1940,7 +1963,7 @@ message TransparentAddressRankingEntry {
     bytes script_pub_key = 2;
 
     // Lock of a post-quantum address.
-    zinder.v1.wallet.PostQuantumLock post_quantum = 9;
+    zinder.v1.chain.PostQuantumLock post_quantum = 9;
   }
 
   uint64 balance_zat = 3;
@@ -2074,7 +2097,7 @@ service ExplorerQuery {
   // Returns the confirmed transparent-address activity feed materialized
   // by `TransparentAddressActivityConsumer`, newest first. ExplorerQuery has
   // no per-address mempool read; pending activity comes from filtering
-  // `WalletQuery.MempoolSnapshot` and `MempoolEvents` entries on their
+  // `ChainIndex.MempoolSnapshot` and `MempoolEvents` entries on their
   // `transparent_outputs` and `transparent_spends`. Capability:
   // `explorer.transparent_address.activity_v3`.
   rpc TransparentAddressActivity(TransparentAddressActivityRequest)
@@ -2109,7 +2132,7 @@ service ExplorerQuery {
       returns (PaidFeeDistributionResponse);
 
   // Returns chain-wide value pool totals at the upstream node's tip.
-  // Composed from `WalletQuery.ChainValuePoolsAtTip`. Capability:
+  // Composed from `ChainIndex.ChainValuePoolsAtTip`. Capability:
   // `explorer.value_pool.summary_v1`.
   rpc ValuePoolSummary(ValuePoolSummaryRequest) returns (ValuePoolSummaryResponse);
 
@@ -2191,7 +2214,7 @@ service ExplorerQuery {
 
   // Returns one coherent point-in-time bundle of every field a consumer
   // needs to render an overview dashboard. The handler anchors the bundle
-  // on a single `WalletQuery.VisibleTipBlock` tip and reads every other field
+  // on a single `ChainIndex.VisibleTipBlock` tip and reads every other field
   // from the materialized-view store in one pass, so all fields share one
   // `ExplorerFreshness` and one snapshot identity. This avoids a per-card
   // fan-out (`MempoolSummary` + `FeeSummary` + `ValuePoolSummary` +
@@ -2225,7 +2248,7 @@ message ValuePoolSummaryRequest {}
 
 // `ExplorerQuery.ValuePoolSummary` response.
 //
-// Mirrors `WalletQuery.ChainValuePoolsAtTipResponse` with the explorer's
+// Mirrors `ChainIndex.ChainValuePoolsAtTipResponse` with the explorer's
 // cross-cutting `ExplorerFreshness` envelope at field tag 1. Values are
 // the cumulative chain totals reported by the upstream node, not
 // per-block deltas.
@@ -2234,10 +2257,10 @@ message ValuePoolSummaryResponse {
 
   // Upstream value-pool entries, preserved in upstream order so unknown
   // future pools can flow through without a wire-shape change.
-  repeated zinder.v1.wallet.ChainValuePool pools = 2;
+  repeated zinder.v1.chain.ChainValuePool pools = 2;
 
   // Source tip returned by the same upstream observation as `pools`.
-  zinder.v1.wallet.BlockTip source_tip = 4;
+  zinder.v1.chain.BlockTip source_tip = 4;
 }
 
 // Direction of one net flow between the transparent and shielded value pools.
@@ -2245,7 +2268,7 @@ enum ValuePoolFlowDirection {
   VALUE_POOL_FLOW_DIRECTION_UNSPECIFIED = 0;
   // Transparent value enters one or more shielded pools.
   VALUE_POOL_FLOW_DIRECTION_SHIELD = 1;
-  // Shielded value exits to the transparent pool.
+  // Shielded value reaches the transparent pool.
   VALUE_POOL_FLOW_DIRECTION_DESHIELD = 2;
 }
 
@@ -2279,6 +2302,11 @@ message ValuePoolFlowEvent {
   uint32 transaction_index_in_block = 4;
   ValuePoolFlowDirection direction = 5;
   ValuePoolFlowPool pool = 6;
+  // Value that crossed the boundary, in zatoshis. For `SHIELD`, the value
+  // entering the shielded pools. For `DESHIELD`, the net transparent credit:
+  // the transaction's transparent and post-quantum output values minus the
+  // values its inputs spend, which excludes the fee and any ZIP 233 NSM
+  // removal.
   uint64 amount_zat = 7;
   // Signed transaction-intrinsic balances for every shielded pool.
   TransactionIntrinsicValueBalances pool_balances = 8;
@@ -2619,8 +2647,9 @@ message TransactionFeesRecord {
   repeated TransparentInputValueRecord transparent_inputs = 3;
 
   // ZIP-317 logical-action count, computed from the parsed component counts
-  // and transparent serialized sizes so the mempool path can populate
-  // `MempoolActivityEntry.logical_actions` without re-parsing.
+  // and transparent serialized sizes under the active NU8 rule so callers can
+  // surface `logical_actions` without re-parsing (`0` when Zinder does not read
+  // the transaction's value flow or for version 7 before NU8).
   uint32 logical_actions = 4;
 
   // Per-input post-quantum prevout values of a version 7 transaction,
@@ -2671,7 +2700,9 @@ message RecentTransactionEntry {
   optional uint64 paid_fee_zat = 10;
   // ZIP-317 logical-action count before applying the fee layer's grace
   // floor. Transparent inputs and outputs count by serialized size, so the
-  // count cannot be derived from `component_counts`.
+  // count cannot be derived from `component_counts`. Reports `0` when Zinder
+  // does not read the transaction's value flow (for example, unsupported
+  // sections) or when a version 7 transaction precedes NU8.
   uint32 logical_actions = 11;
 }
 
@@ -2796,9 +2827,11 @@ message TransactionHistoryEntry {
   optional uint64 zip317_conventional_fee_zat = 9;
   optional uint64 paid_fee_zat = 10;
   // ZIP-317 logical-action count for the transaction before the fee
-  // layer's grace floor. Always set, including for a coinbase. Transparent
-  // inputs and outputs count by serialized size, so the count cannot be
-  // derived from `component_counts`.
+  // layer's grace floor. Set for transactions whose value flow Zinder reads,
+  // including coinbase transactions; reports `0` when Zinder does not read
+  // the transaction's value flow (for example, unsupported sections) or when a
+  // version 7 transaction precedes NU8. Transparent inputs and outputs count by
+  // serialized size, so the count cannot be derived from `component_counts`.
   uint32 logical_actions = 11;
   // Canonical zero-based position inside the block.
   uint32 transaction_index = 12;
@@ -2882,16 +2915,16 @@ message ChainReorgHistoryEvent {
   uint64 chain_epoch_created_at_millis = 4;
 
   // Best visible block after the reorg.
-  zinder.v1.wallet.BlockTip visible_tip = 5;
+  zinder.v1.chain.BlockTip visible_tip = 5;
 
   // Highest settled block after the reorg.
-  zinder.v1.wallet.BlockTip settled_tip = 6;
+  zinder.v1.chain.BlockTip settled_tip = 6;
 
   // Previously visible range invalidated by this reorg.
-  zinder.v1.wallet.ChainRangeReverted reverted = 7;
+  zinder.v1.chain.ChainRangeReverted reverted = 7;
 
   // Replacement range committed by this reorg.
-  zinder.v1.wallet.ChainEpochCommitted committed = 8;
+  zinder.v1.chain.ChainEpochCommitted committed = 8;
 }
 
 // One transparent coinbase payout retained with a displaced block.
@@ -2912,7 +2945,7 @@ message DisplacedBlockCoinbaseOutput {
 message DisplacedBlockPostQuantumCoinbaseOutput {
   uint32 output_index = 1;
   uint64 value_zat = 2;
-  zinder.v1.wallet.PostQuantumLock lock = 3;
+  zinder.v1.chain.PostQuantumLock lock = 3;
 }
 
 // Product-neutral facts captured when a previously canonical block is
@@ -3072,7 +3105,7 @@ message OverviewSnapshotResponse {
 
   // Mempool snapshot (counts and freshness extremes) at the bundle's
   // observation instant. Absent when the wallet query structurally lacks
-  // `wallet.snapshot.mempool_v4`; `freshness.unavailable` then contains the
+  // `chain.snapshot.mempool_v4`; `freshness.unavailable` then contains the
   // field path `mempool`.
   OverviewMempool mempool = 3;
 
@@ -3088,10 +3121,14 @@ message OverviewSnapshotResponse {
   // Chain-wide value pool totals at the snapshot's tip. Preserves
   // upstream order so unknown future pools flow through without a wire
   // shape change. When the wallet query structurally lacks
-  // `wallet.read.chain_value_pools_at_tip_v1`, this list is empty and
+  // `chain.read.chain_value_pools_at_tip_v1`, this list is empty and
   // `freshness.unavailable` contains the field path `value_pools`, which
-  // distinguishes unavailable data from an observed empty list.
-  repeated zinder.v1.wallet.ChainValuePool value_pools = 6;
+  // distinguishes unavailable data from an observed empty list. The pools
+  // come from the writer's node, which can be ahead of the wallet reader:
+  // when the node reports them at a tip whose height or hash differs from
+  // the snapshot's, this list is empty and `freshness.unavailable` lists
+  // `value_pools` with `UNAVAILABLE_STALE`.
+  repeated zinder.v1.chain.ChainValuePool value_pools = 6;
 
   // Top-K block summaries ending at the snapshot's tip, ordered by
   // descending height. `recent_blocks[0]` is the tip; `recent_blocks[K-1]`
@@ -3167,8 +3204,8 @@ message OverviewFeeSummary {
   // window holds no transaction Zinder can price.
   uint32 transaction_count = 2;
 
-  // Sum of `zip317_conventional_fee_zat` across the window. Zero when
-  // `transaction_count == 0`.
+  // Sum of the ZIP 317 conventional fees at each transaction's block height.
+  // When known_fee_subset is present, this covers only priced transactions.
   uint64 total_zip317_conventional_fee_zat = 3;
 
   // Smallest `zip317_conventional_fee_zat` observed in the window. Zero
@@ -3178,4 +3215,7 @@ message OverviewFeeSummary {
   // Largest `zip317_conventional_fee_zat` observed in the window. Zero
   // when `transaction_count == 0`.
   uint64 max_zip317_conventional_fee_zat = 5;
+
+  // Present only when total_zip317_conventional_fee_zat is a known-subset total.
+  KnownFeeSubset known_fee_subset = 6;
 }

@@ -68,7 +68,9 @@ pub use source_chain_update::{
 };
 pub use source_error::{SourceError, SourceFailureClass};
 pub use source_subtree_root::{SourceSubtreeRoot, SourceSubtreeRoots};
-pub use source_transaction::parse_transaction_public_fact_set;
+pub use source_transaction::{
+    parse_transaction_public_fact_set, parse_unmined_transaction_public_fact_set,
+};
 pub use source_transparent_address::{
     MAX_TRANSPARENT_ADDRESS_LOOKUP_ADDRESSES, SourceTransparentAddressBalance,
     SourceTransparentUnspentOutput, SourceTransparentUtxoPage, TransparentAddressLookup,
@@ -89,6 +91,7 @@ pub use upstream_health::{
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK,
     UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT, UpstreamHealthSnapshot,
+    upstream_health_shows_node_behind_peers,
 };
 pub use zebra_indexer_block::{ZebraIndexerBlockSource, ZebraIndexerBlockSourceOptions};
 pub use zebra_indexer_chain_tip::{

@@ -13,13 +13,13 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
-    BlockHash, BlockHeight, Network, TransactionFactsArtifact, TransactionPublicFacts,
-    TransparentOutputFact, zip317_conventional_fee_zat,
+    BlockHash, BlockHeight, NetworkUpgradeActivations, TransactionFactsArtifact,
+    TransactionPublicFacts, TransparentOutputFact, zip317_conventional_fee_zat,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_DETAIL_V1, EXPLORER_BLOCK_SUMMARY_V1,
 };
-use zinder_proto::v1::explorer::{BlockSummary, BlockSummaryRecord};
+use zinder_proto::v1::explorer::{BlockSummary, BlockSummaryRecord, KnownFeeSubset};
 
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
@@ -48,7 +48,7 @@ pub const BLOCK_SUMMARY_CAPABILITIES: &[&str] = &[
 pub const BLOCK_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         BLOCK_SUMMARY_CONSUMER_NAME,
-        2,
+        4,
         &[BLOCK_SUMMARY_COLUMN_FAMILY],
     );
 
@@ -117,7 +117,7 @@ fn project_block_summary_record_from_commit_context(
     let aggregates = aggregate_committed_transaction_facts(
         &block.transactions,
         FeeSchedule {
-            network: block.network,
+            activations: &block.activations,
             height: block.height,
         },
     );
@@ -148,6 +148,9 @@ fn build_block_summary_record(
         previous_block_hash: encode_rpc_block_hash_hex(block.previous_hash),
         total_size_bytes: block.size_bytes,
         fees_collected_zat: aggregates.zip317_conventional_fees_collected_zat,
+        known_fee_subset: (aggregates.unknown_fee_count > 0).then_some(KnownFeeSubset {
+            unknown_transaction_count: aggregates.unknown_fee_count,
+        }),
         paid_fees_collected_zat: None,
         coinbase_reward_zat: aggregates.coinbase_reward_zat,
         sapling_output_count: aggregates.sapling_output_count,
@@ -182,20 +185,21 @@ struct BlockFactsAggregate {
     ironwood_action_count: u32,
     zip317_conventional_fees_collected_zat: u64,
     fee_transaction_count: u32,
+    unknown_fee_count: u32,
     min_zip317_conventional_fee_zat: Option<u64>,
     max_zip317_conventional_fee_zat: Option<u64>,
 }
 
-/// Network and block height that select the ZIP 317 marginal fee.
-#[derive(Clone, Copy, Debug)]
-struct FeeSchedule {
-    network: Network,
+/// Node-admitted upgrade activations and block height that select the ZIP 317 rule and marginal fee.
+#[derive(Clone, Copy)]
+struct FeeSchedule<'a> {
+    activations: &'a NetworkUpgradeActivations,
     height: BlockHeight,
 }
 
 fn aggregate_committed_transaction_facts(
     transactions: &[TransactionFactsArtifact],
-    schedule: FeeSchedule,
+    schedule: FeeSchedule<'_>,
 ) -> BlockFactsAggregate {
     let mut aggregate = BlockFactsAggregate::default();
     for transaction in transactions {
@@ -213,7 +217,7 @@ fn accumulate_transaction_facts(
     aggregate: &mut BlockFactsAggregate,
     public_facts: &TransactionPublicFacts,
     transparent_outputs: &[TransparentOutputFact],
-    schedule: FeeSchedule,
+    schedule: FeeSchedule<'_>,
 ) {
     let counts = public_facts.counts;
     aggregate.sapling_output_count = aggregate
@@ -234,8 +238,9 @@ fn accumulate_transaction_facts(
         return;
     }
     let Some(conventional_fee_zat) =
-        zip317_conventional_fee_zat(public_facts, schedule.network, schedule.height)
+        zip317_conventional_fee_zat(public_facts, schedule.activations, schedule.height)
     else {
+        aggregate.unknown_fee_count = aggregate.unknown_fee_count.saturating_add(1);
         return;
     };
     aggregate.fee_transaction_count = aggregate.fee_transaction_count.saturating_add(1);
@@ -293,6 +298,8 @@ mod tests {
         decode_canonical_block_replay, encode_canonical_block_replay,
     };
 
+    use zinder_proto::v1::explorer::KnownFeeSubset;
+
     use super::project_block_summary_record_from_commit_context;
     use crate::consumer::{BlockCommitContext, BlockCommitInput, TransparentSpendFacts};
 
@@ -324,6 +331,28 @@ mod tests {
             )),
             Some((3, 60_000, 625_000_000, 6, 2, 1))
         );
+    }
+
+    #[test]
+    fn missing_actions_label_the_total_as_a_known_subset() -> eyre::Result<()> {
+        let mut facts = representative_block_facts();
+        facts.transactions[1].public_facts.unsupported_sections =
+            vec![zinder_core::UnsupportedSection::FutureShieldedProtocol];
+        let record =
+            project_block_summary_record_from_commit_context(&block_commit_context_from(&facts));
+        assert_eq!(record.fee_transaction_count, 1);
+        let summary = record.summary.ok_or_else(|| eyre::eyre!("missing block"))?;
+        assert_eq!(
+            summary.known_fee_subset,
+            Some(KnownFeeSubset {
+                unknown_transaction_count: 1
+            })
+        );
+        assert_eq!(
+            summary.fees_collected_zat,
+            record.min_zip317_conventional_fee_zat
+        );
+        Ok(())
     }
 
     #[test]
@@ -454,7 +483,8 @@ mod tests {
                         orchard_action_count: 0,
                         ironwood_action_count: 0,
                         sprout_joinsplit_count: 0,
-                        transparent_input_size_bytes: 148,
+                        transparent_legacy_input_size_bytes: 148,
+                        transparent_pq_input_size_bytes: 0,
                         transparent_output_size_bytes: 20,
                     },
                     &[500_000_000, 125_000_000],
@@ -470,7 +500,8 @@ mod tests {
                         orchard_action_count: 0,
                         ironwood_action_count: 0,
                         sprout_joinsplit_count: 0,
-                        transparent_input_size_bytes: 148,
+                        transparent_legacy_input_size_bytes: 148,
+                        transparent_pq_input_size_bytes: 0,
                         transparent_output_size_bytes: 10,
                     },
                     &[75_000],
@@ -486,7 +517,8 @@ mod tests {
                         orchard_action_count: 2,
                         ironwood_action_count: 1,
                         sprout_joinsplit_count: 0,
-                        transparent_input_size_bytes: 444,
+                        transparent_legacy_input_size_bytes: 444,
+                        transparent_pq_input_size_bytes: 0,
                         transparent_output_size_bytes: 10,
                     },
                     &[50_000],
@@ -575,6 +607,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: NETWORK,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    NETWORK,
+                )),
                 height: facts.block_header.height,
                 block_hash: facts.block_header.block_hash,
                 previous_block_hash: facts.block_header.parent_hash,

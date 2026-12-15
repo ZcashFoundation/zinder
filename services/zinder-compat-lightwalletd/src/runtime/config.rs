@@ -23,15 +23,15 @@ use zinder_runtime::{
     GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PostgresStorageSection,
     PublicGrpcTls, RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
-    ResponseCompression, RuntimeService, SecuritySection, SegmentStoreSection, StorageEngine,
-    StorageRoleSection, StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
+    ResponseCompression, SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection,
+    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
     derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
     guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
-    resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
-    resolve_canonical_secondary_storage, resolve_ingest_control_reader,
-    resolve_manual_raw_blob_retention, resolve_ops_listen_addr, resolve_postgres_reader_storage,
-    resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
+    resolve_allow_public_bind, resolve_canonical_secondary_storage,
+    resolve_engine_ingest_control_reader, resolve_ops_listen_addr, resolve_postgres_reader_storage,
+    resolve_postgres_reader_timing, resolve_segment_store_settings,
+    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -327,7 +327,7 @@ fn load_raw_config_from_loader(
     overrides: LightwalletdConfigOverrides,
 ) -> Result<ZinderConfig, ConfigError> {
     loader
-        .with_ops_section(RuntimeService::CompatLightwalletd)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_if(
@@ -580,7 +580,7 @@ pub fn resolve_lightwalletd_config_from_raw(
         addr: ingest_control_addr,
         bearer_token_path: ingest_control_bearer_token_path,
         bearer_token: ingest_control_bearer_token,
-    } = resolve_compat_ingest_control(storage_engine, config.ingest_control)?;
+    } = resolve_engine_ingest_control_reader(storage_engine, config.ingest_control)?;
     let canonical_reorg_policy = resolve_reorg_policy(&config.compat)?;
     let listen_addr_string = config
         .compat
@@ -1097,7 +1097,7 @@ fn resolve_compat_storage_backend(
     let segment_store_section = std::mem::take(&mut storage_section.segment_store);
     let postgres_reader = resolve_postgres_reader_storage(&postgres_section)?;
     let segment_store = resolve_segment_store_settings(&segment_store_section, false)?;
-    let resolved = resolve_postgres_secondary_timing(storage_section)?;
+    let resolved = resolve_postgres_reader_timing(storage_section)?;
     Ok((
         resolved,
         Some(postgres_reader),
@@ -1105,76 +1105,6 @@ fn resolve_compat_storage_backend(
         postgres_section,
         segment_store_section,
     ))
-}
-
-fn resolve_postgres_secondary_timing(
-    section: &StorageSection,
-) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
-    let expected_raw_blob_retention =
-        resolve_manual_raw_blob_retention(section.full_blocks, section.raw_blob_policy)?
-            .unwrap_or(zinder_store::RawBlobRetention::None);
-    let catchup_ms = positive_storage_u64_or(
-        section.secondary_catchup_interval_ms,
-        250,
-        "storage.secondary_catchup_interval_ms must be greater than zero",
-    )?;
-    let initial_catchup_ms = positive_storage_u64_or(
-        section.initial_catchup_timeout_ms,
-        30_000,
-        "storage.initial_catchup_timeout_ms must be greater than zero",
-    )?;
-    let canonical_rocksdb_budget =
-        resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
-    Ok(ResolvedCanonicalSecondaryStorage {
-        data_dir: None,
-        path: PathBuf::new(),
-        secondary_path: PathBuf::new(),
-        full_blocks: section.full_blocks,
-        expected_raw_blob_retention,
-        secondary_catchup_interval: Duration::from_millis(catchup_ms),
-        initial_catchup_timeout: Duration::from_millis(initial_catchup_ms),
-        secondary_replica_lag_threshold_chain_epochs: section
-            .secondary_replica_lag_threshold_chain_epochs
-            .unwrap_or(4),
-        serving_pair_staleness_ceiling: section.resolve_serving_pair_staleness_ceiling()?,
-        canonical_rocksdb_budget,
-    })
-}
-
-fn positive_storage_u64_or(
-    configured: Option<u64>,
-    default_ms: u64,
-    zero_error: &'static str,
-) -> Result<u64, ConfigError> {
-    let resolved = configured.unwrap_or(default_ms);
-    if resolved == 0 {
-        return Err(ConfigError::invalid(zero_error));
-    }
-    Ok(resolved)
-}
-
-fn resolve_compat_ingest_control(
-    storage_engine: StorageEngine,
-    section: IngestControlSection,
-) -> Result<ResolvedIngestControlReader, ConfigError> {
-    if storage_engine == StorageEngine::Rocksdb {
-        return resolve_ingest_control_reader(section);
-    }
-    let has_any = section.addr.is_some()
-        || section.bearer_token.is_some()
-        || section.bearer_token_path.is_some()
-        || section.checkpoint_bearer_token.is_some()
-        || section.checkpoint_bearer_token_path.is_some();
-    if has_any {
-        return Err(ConfigError::invalid(
-            "storage.engine = \"postgres\" does not use ingest_control; remove [ingest_control] settings",
-        ));
-    }
-    Ok(ResolvedIngestControlReader {
-        addr: String::new(),
-        bearer_token_path: None,
-        bearer_token: None,
-    })
 }
 
 #[cfg(test)]

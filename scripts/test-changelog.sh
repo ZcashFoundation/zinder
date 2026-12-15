@@ -1272,4 +1272,146 @@ env CHANGIE_BIN="$changie_bin" \
 [[ "$(sha256sum "$prepare_repository/CHANGELOG.md")" == "$stable_digest" ]] \
   || fail "repeated stable preparation changed CHANGELOG.md"
 
+# A stable hotfix can batch its fragment in a separate commit on the same PR.
+(
+  cd "$prepare_repository"
+  commit_fixture() {
+    git add -A
+    git commit -qm "$1"
+  }
+  prepare_notes() {
+    CHANGIE_BIN="$changie_bin" bash scripts/prepare-changelog-release.sh "$1" >/dev/null
+    commit_fixture "prepare v$1"
+  }
+  validate_hotfix() {
+    run_validator pr "${1:-$hotfix_base}" "${2:-HEAD}" "$empty_body" "$prepare_repository"
+  }
+  reject_amendment() {
+    git add -A
+    git commit --amend -q --no-edit
+    expect_rejected "$1" validate_hotfix
+    git checkout -q --detach "$prepared"
+  }
+  add_fix() {
+    printf 'pub fn hotfix() {}\n' >> crates/zinder-core/src/lib.rs
+    set_prepare_product_version "$1"
+    cat > .changes/unreleased/fixed-hotfix.yaml <<'YAML'
+kind: fixed
+body: Fix a wallet sync regression.
+time: 2026-11-28T10:00:00Z
+custom:
+  Bump: patch
+  PR: "101"
+  Upgrade: compatible
+YAML
+    commit_fixture "fix wallet sync"
+  }
+
+  commit_fixture "prepare v0.28.0"
+  hotfix_base="$(git rev-parse HEAD)"
+  add_fix 0.28.1
+  parent="$(git rev-parse HEAD)"
+  prepare_notes 0.28.1
+  validate_hotfix
+
+  # Validation must reproduce notes even after the date rolls over.
+  git checkout -q --detach "$parent"
+  pinned_date_cfg="$temporary_directory/pinned-date.changie.yaml"
+  sed 's/{{.Time.Format "2006-01-02"}}/2025-01-15/' .changie.yaml > "$pinned_date_cfg"
+  CHANGIE_CONFIG_PATH="$pinned_date_cfg" prepare_notes 0.28.1
+  prepared="$(git rev-parse HEAD)"
+  validate_hotfix
+
+  sed -i 's/Fix a wallet/Change a wallet/' .changes/v0.28.1.md
+  reject_amendment "edited hotfix archive"
+  printf '\n' >> CHANGELOG.md
+  reject_amendment "edited changelog"
+  sed -i 's/2025-01-15/2025-01-16/' CHANGELOG.md
+  reject_amendment "mismatched dates"
+  sed -i 's/2025-01-15/2025-02-30/' .changes/v0.28.1.md CHANGELOG.md
+  reject_amendment "invalid hotfix date"
+  sed -i 's/compatible/store-migration/' .changes/v0.28.1.md CHANGELOG.md
+  reject_amendment "edited upgrade class"
+  printf '// extra edit\n' >> crates/zinder-core/src/lib.rs
+  reject_amendment "source changes during preparation"
+  touch .changes/extra.txt
+  reject_amendment "extra file in generated notes"
+  chmod +x CHANGELOG.md
+  reject_amendment "executable changelog"
+
+  # Reuse the same generated tree against different parents.
+  for change in historical-script missing-fragment wrong-bump wrong-version changed-history; do
+    git checkout -q --detach "$parent"
+    case "$change" in
+      historical-script)
+        sentinel="$temporary_directory/historical-script-executed"
+        printf 'touch "%s"\nexit 1\n' "$sentinel" > scripts/prepare-changelog-release.sh ;;
+      missing-fragment) git rm -q .changes/unreleased/fixed-hotfix.yaml ;;
+      wrong-bump) sed -i 's/Bump: patch/Bump: minor/' .changes/unreleased/fixed-hotfix.yaml ;;
+      wrong-version) set_prepare_product_version 0.28.0 ;;
+      changed-history) printf 'edit\n' >> .changes/v0.28.0.md ;;
+    esac
+    commit_fixture "$change"
+    git checkout "$prepared" -- CHANGELOG.md .changes/v0.28.1.md
+    git rm -q --ignore-unmatch .changes/unreleased/fixed-hotfix.yaml
+    commit_fixture "batch hotfix notes"
+    if [[ "$change" == historical-script ]]; then
+      validate_hotfix
+      [[ ! -e "$sentinel" ]] || fail "hotfix validation executed a historical script"
+    else
+      expect_rejected "$change" validate_hotfix
+    fi
+  done
+
+  git checkout -q --detach "$hotfix_base"
+  git checkout "$prepared" -- .
+  commit_fixture "squash hotfix and notes"
+  expect_rejected "squashed hotfix" validate_hotfix
+
+  git checkout -q --detach "$hotfix_base"
+  printf '// new commit\n' >> crates/zinder-client/src/lib.rs
+  commit_fixture "advance base"
+  advanced="$(git rev-parse HEAD)"
+  expect_rejected "stale hotfix base" validate_hotfix "$advanced" "$prepared"
+  git checkout -q --detach "$prepared"
+  git merge -q --no-ff --no-edit -m "merge side branch" "$advanced"
+  expect_rejected "hotfix merge head" validate_hotfix
+
+  git checkout -q --detach "$hotfix_base"
+  add_fix 0.28.1-rc.1
+  prepare_notes 0.28.1-rc.1
+  git rm -q .changes/unreleased/fixed-hotfix.yaml
+  git commit --amend -q --no-edit
+  expect_rejected "prerelease consuming the fragment" validate_hotfix
+
+  git checkout -q --detach "$hotfix_base"
+  cat > .changes/unreleased/added-existing.yaml <<'YAML'
+kind: added
+body: Add an optional index column.
+time: 2026-11-28T11:00:00Z
+custom:
+  Bump: minor
+  PR: "110"
+  Upgrade: additive-schema
+YAML
+  set_prepare_product_version 0.29.0-rc.1
+  prepare_notes 0.29.0-rc.1
+  prerelease="$(git rev-parse HEAD)"
+  add_fix 0.29.0
+  prepare_notes 0.29.0
+  validate_hotfix "$prerelease"
+
+  git checkout -q --detach "$prerelease"
+  set_prepare_product_version 0.29.0
+  commit_fixture "update version without a new fragment"
+  prepare_notes 0.29.0
+  expect_rejected "only a pre-existing fragment" validate_hotfix "$prerelease"
+
+  git checkout -q --detach "$prerelease"
+  git rm -q .changes/unreleased/added-existing.yaml
+  add_fix 0.28.1
+  prepare_notes 0.28.1
+  expect_rejected "dropped pending fragment" validate_hotfix "$prerelease"
+)
+
 echo "changelog policy tests passed"

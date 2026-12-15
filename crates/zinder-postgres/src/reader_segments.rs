@@ -11,10 +11,10 @@ use prost::Message as _;
 use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
-    CanonicalBlockFacts, ChainTipMetadata, CompactBlockArtifact, Network, TransactionBlobArtifact,
+    CanonicalBlockFacts, ChainTipMetadata, CompactBlock, Network, TransactionBlobArtifact,
     TransactionLocation,
 };
-use zinder_proto::compat::lightwalletd::{CompactBlock, EncodedBlock};
+use zinder_proto::compat::lightwalletd::{CompactBlock as LwdCompactBlock, EncodedBlock};
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
 use zinder_segments::raw_block::RAW_HEADER_LEN;
 use zinder_segments::shielded::SHIELDED_HEADER_LEN;
@@ -291,7 +291,7 @@ impl<V: Send + Sync> IndexCache<V> {
             .get_or_try_init(|| async {
                 let cached = self.ready.lock().get(&key);
                 if let Some(hit) = cached {
-                    return Ok(hit);
+                    return Ok::<_, PostgresStoreError>(hit);
                 }
                 let decoded = Arc::new(load.await?);
                 Ok(self.ready.lock().insert(key, decoded))
@@ -817,7 +817,7 @@ pub(crate) struct ReplayBlockCommitments {
 impl ReplayBlockCommitments {
     pub(crate) fn from_shielded_payload(payload: &[u8]) -> Result<Self, PostgresStoreError> {
         let corrupt = |reason| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, reason);
-        let block = CompactBlock::decode(payload).map_err(|err| corrupt(err.to_string()))?;
+        let block = LwdCompactBlock::decode(payload).map_err(|err| corrupt(err.to_string()))?;
         let height = u32::try_from(block.height).map_err(|err| corrupt(err.to_string()))?;
         let hash =
             decode_internal_block_hash(&block.hash).map_err(|err| corrupt(err.to_string()))?;
@@ -946,19 +946,12 @@ fn decode_shielded_payloads(
     Ok(payloads)
 }
 
-/// Decodes `CompactBlockArtifact` entries for `section` within one settled segment span.
+/// Decodes `CompactBlock` entries for `section` within one settled segment span.
 pub(crate) async fn read_settled_compact_blocks_section(
     target: SegmentReadTarget<'_>,
     section: BlockHeightRange,
-) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
-    let (sh_idx, sup_idx) = tokio::try_join!(
-        target
-            .cache
-            .shielded_index(target.blob_store, target.network, target.desc),
-        target
-            .cache
-            .supplement_index(target.blob_store, target.network, target.desc),
-    )?;
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
+    let (sh_idx, sup_idx) = load_compact_block_indexes(target).await?;
     let sh_plan = sh_idx
         .plan_block_range_with_wire_fee_check(
             section,
@@ -968,8 +961,89 @@ pub(crate) async fn read_settled_compact_blocks_section(
         .map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
+    read_planned_compact_blocks(target, (sh_idx, sup_idx), sh_plan, section).await
+}
+
+/// The blocks of one settled section that fit a byte-bounded page.
+pub(crate) struct BoundedSettledCompactBlocks {
+    /// The kept blocks in ascending height order.
+    pub(crate) blocks: Vec<CompactBlock>,
+    /// The encoded `CompactBlock` bytes the kept blocks take.
+    pub(crate) encoded_bytes: usize,
+    /// Whether the budget kept every block of the section.
+    pub(crate) complete: bool,
+}
+
+/// Decodes the blocks of `section` that fit `budget`, from the end `order`
+/// names.
+///
+/// The segment index records each block's encoded size, so the read fetches
+/// and decodes only the kept blocks. Returns `None` when no block fits.
+pub(crate) async fn read_settled_compact_blocks_bounded(
+    target: SegmentReadTarget<'_>,
+    section: BlockHeightRange,
+    order: HeightOrder,
+    budget: ShieldedRangeByteBudget,
+) -> Result<Option<BoundedSettledCompactBlocks>, PostgresStoreError> {
+    let sh_idx = target
+        .cache
+        .shielded_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let Some(bounded) = sh_idx
+        .plan_bounded_block_range(
+            section,
+            order,
+            budget,
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+        )
+        .map_err(|err| {
+            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+        })?
+    else {
+        return Ok(None);
+    };
+    // The supplement index loads only once the plan keeps a block, so a
+    // segment whose first block does not fit costs one index read.
+    let sup_idx = target
+        .cache
+        .supplement_index(target.blob_store, target.network, target.desc)
+        .await?;
+    let kept = BlockHeightRange::inclusive(bounded.lowest_height, bounded.highest_height);
+    let blocks = read_planned_compact_blocks(target, (sh_idx, sup_idx), bounded.plan, kept).await?;
+    Ok(Some(BoundedSettledCompactBlocks {
+        blocks,
+        encoded_bytes: bounded.kept_native_bytes,
+        complete: kept.start == section.start && kept.end == section.end,
+    }))
+}
+
+type CompactBlockIndexes = (
+    Arc<ResidentIndex<SettledShieldedSegmentIndex>>,
+    Arc<ResidentIndex<SettledSupplementSegmentIndex>>,
+);
+
+async fn load_compact_block_indexes(
+    target: SegmentReadTarget<'_>,
+) -> Result<CompactBlockIndexes, PostgresStoreError> {
+    tokio::try_join!(
+        target
+            .cache
+            .shielded_index(target.blob_store, target.network, target.desc),
+        target
+            .cache
+            .supplement_index(target.blob_store, target.network, target.desc),
+    )
+}
+
+/// Fetches and decodes the blocks `sh_plan` covers, which span `range`.
+async fn read_planned_compact_blocks(
+    target: SegmentReadTarget<'_>,
+    (sh_idx, sup_idx): CompactBlockIndexes,
+    sh_plan: zinder_segments::ShieldedRangePlan,
+    range: BlockHeightRange,
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
     let sup_plan = sup_idx
-        .plan_block_range(section.start, section.end)
+        .plan_block_range(range.start, range.end)
         .map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
@@ -1036,7 +1110,7 @@ struct CompactBlockDecodeInputs {
 
 fn decode_compact_blocks_sync(
     inputs: &CompactBlockDecodeInputs,
-) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
+) -> Result<Vec<CompactBlock>, PostgresStoreError> {
     let payloads = decode_shielded_payloads(&inputs.sh_idx, &inputs.sh_plan, &inputs.sh_runs)?;
 
     let sup_rows_bytes = inputs.sup_idx.slice(
@@ -1094,6 +1168,7 @@ pub(crate) async fn read_settled_encoded_compact_block(
         order: HeightOrder::Ascending,
         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
         include_transparent: selection.include_transparent,
+        include_pq_transparent: selection.include_pq_transparent,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: usize::MAX,
         enforce_wire_fee_limit: true,
@@ -1177,7 +1252,8 @@ impl<'a> PlannedEncodedSection<'a> {
     }
 
     pub(crate) async fn fetch(&self) -> Result<FetchedEncodedSection, PostgresStoreError> {
-        let want_supplement = (self.request.include_transparent
+        let want_supplement = ((self.request.include_transparent
+            || self.request.include_pq_transparent)
             && !self.request.selection.nullifiers_only)
             || self.splice_selection.retain_all_transactions;
         let (splice_context, sh_runs) = tokio::try_join!(
@@ -1851,7 +1927,10 @@ impl EncodedRangeAccumulator {
             &cb,
             compact_block_proto,
             self.request.selection,
-            self.request.include_transparent && !self.request.selection.nullifiers_only,
+            CompactBlockSpliceSelection::range(
+                self.request.include_transparent,
+                self.request.include_pq_transparent,
+            ),
             self.request.enforce_wire_fee_limit,
         )?;
         let link = EncodedCompactBlockLink {
@@ -1894,10 +1973,10 @@ impl EncodedRangeAccumulator {
 
 /// Produces one gRPC-framed `EncodedBlock` from stored live-tail bytes matching projection/splice options.
 pub(crate) fn encode_live_compact_block(
-    cb: &CompactBlockArtifact,
+    cb: &CompactBlock,
     compact_block_proto: &[u8],
     selection: ShieldedProjectionSelection,
-    include_transparent: bool,
+    splice_selection: CompactBlockSpliceSelection,
     enforce_wire_fee_limit: bool,
 ) -> Result<EncodedBlock, PostgresStoreError> {
     if enforce_wire_fee_limit {
@@ -1912,19 +1991,26 @@ pub(crate) fn encode_live_compact_block(
             }
         }
     }
-    let want_transparent = include_transparent && !selection.nullifiers_only;
+    let effective_splice = if selection.nullifiers_only {
+        CompactBlockSpliceSelection::DEFAULT_NULLIFIERS
+    } else {
+        CompactBlockSpliceSelection::range(
+            splice_selection.include_transparent,
+            splice_selection.include_pq_transparent,
+        )
+    };
     let passthrough =
         is_passthrough_shielded_block_wire(compact_block_proto, selection).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
     if selection == ShieldedProjectionSelection::DEFAULT_SHIELDED || passthrough {
-        return frame_or_splice_unframed_proto(cb, compact_block_proto, want_transparent);
+        return frame_or_splice_unframed_proto(cb, compact_block_proto, effective_splice);
     }
     let mut framed_projected = Vec::new();
     project_shielded_block_wire(compact_block_proto, selection, &mut framed_projected).map_err(
         |err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()),
     )?;
-    if want_transparent {
+    if effective_splice.include_transparent || effective_splice.include_pq_transparent {
         let transparent = transparent_supplement_from_compact(cb);
         if !transparent.is_empty() {
             let unframed = framed_projected
@@ -1938,7 +2024,7 @@ pub(crate) fn encode_live_compact_block(
             return zinder_segments::splice_compact_block_wire(
                 unframed,
                 &transparent,
-                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+                effective_splice,
             )
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
@@ -1950,17 +2036,17 @@ pub(crate) fn encode_live_compact_block(
 }
 
 fn frame_or_splice_unframed_proto(
-    cb: &CompactBlockArtifact,
+    cb: &CompactBlock,
     unframed_proto: &[u8],
-    include_transparent: bool,
+    splice_selection: CompactBlockSpliceSelection,
 ) -> Result<EncodedBlock, PostgresStoreError> {
-    if include_transparent {
+    if splice_selection.include_transparent || splice_selection.include_pq_transparent {
         let transparent = transparent_supplement_from_compact(cb);
         if !transparent.is_empty() {
             return zinder_segments::splice_compact_block_wire(
                 unframed_proto,
                 &transparent,
-                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+                splice_selection,
             )
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
@@ -1984,7 +2070,7 @@ mod tests {
     use zinder_core::{
         BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
         CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestBuilder,
-        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlockArtifact,
+        CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, CompactBlock,
         CompactChainMetadata, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
         CompactTransaction, CompactTransactionData, CompactTransparentOutput, LockTime, Network,
         PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
@@ -2127,7 +2213,7 @@ mod tests {
     fn shielded_block_fixture(
         height_num: u32,
         include_transparent: bool,
-    ) -> TestOutcome<(CompactBlockArtifact, CanonicalBlockFacts)> {
+    ) -> TestOutcome<(CompactBlock, CanonicalBlockFacts)> {
         let height = BlockHeight::new(height_num);
         let block_hash = hash_with_tag(height_num);
         let parent_hash = if height_num == 1 {
@@ -2184,7 +2270,7 @@ mod tests {
             },
         });
 
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block_hash),
             parent_hash,
             1_700_000_000 + height_num,
@@ -2199,7 +2285,7 @@ mod tests {
         Ok((compact, facts))
     }
 
-    fn build_facts_for_compact(compact: &CompactBlockArtifact) -> CanonicalBlockFacts {
+    fn build_facts_for_compact(compact: &CompactBlock) -> CanonicalBlockFacts {
         let tx_facts = compact
             .transactions()
             .iter()
@@ -2273,14 +2359,14 @@ mod tests {
             &cb1,
             &proto1,
             ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-            false,
+            CompactBlockSpliceSelection::DEFAULT_NULLIFIERS,
             true,
         )?;
         let range_nf_ignore_transparent = encode_live_compact_block(
             &cb1,
             &proto1,
             ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-            true,
+            CompactBlockSpliceSelection::range(true, false),
             true,
         )?;
         assert_single_grpc_frame(&range_nf)?;
@@ -2310,7 +2396,7 @@ mod tests {
 
     async fn seal_fixture_segment(
         blob_store: &std::sync::Arc<dyn zinder_segment_store::SegmentBlobStore>,
-        fixtures: Vec<(CompactBlockArtifact, CanonicalBlockFacts)>,
+        fixtures: Vec<(CompactBlock, CanonicalBlockFacts)>,
     ) -> TestOutcome<SettledSegmentDescriptor> {
         let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,
@@ -2487,6 +2573,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: usize::MAX,
             enforce_wire_fee_limit: true,

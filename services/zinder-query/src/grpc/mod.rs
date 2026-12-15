@@ -2,10 +2,13 @@
 
 mod adapter;
 mod chain_events;
+mod chain_view_freshness;
 mod compact_block_stream_limit;
 mod encode;
+mod follow_blocks;
 mod request_limits;
 mod shutdown_stream;
+mod writer_reads;
 
 use std::time::Duration;
 
@@ -19,7 +22,7 @@ use zinder_source::SourceError;
 
 use crate::QueryError;
 
-pub use adapter::WalletQueryGrpcAdapter;
+pub use adapter::{NativeIndexGrpcAdapter, NativeIndexServers};
 pub(crate) use compact_block_stream_limit::CompactBlockStreamSlot;
 pub use compact_block_stream_limit::DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS;
 pub(crate) use compact_block_stream_limit::describe_metrics as describe_compact_block_stream_metrics;
@@ -27,7 +30,8 @@ pub use encode::{
     WalletEndpointMetadata, address_lookup_to_lock_hash, compact_blocks_in_range_header,
     compact_blocks_in_range_item, parse_transparent_lock, parse_transparent_lookup,
 };
-pub use request_limits::WALLET_QUERY_FIELD_LIMITS;
+pub use request_limits::{CHAIN_INDEX_FIELD_LIMITS, WALLET_INDEX_FIELD_LIMITS};
+pub use writer_reads::PostgresLiveMempool;
 
 /// A served-view refusal sent nothing to the node and usually clears at the
 /// next verification, so it asks for a short fixed delay rather than the
@@ -38,7 +42,7 @@ const SERVED_VIEW_CHANGED_RETRY_PUSHBACK: Duration = Duration::from_millis(250);
 /// from the [error vocabulary](../../../docs/reference/error-vocabulary.md).
 ///
 /// This is the single source of truth for `QueryError` to gRPC translation.
-/// The native [`WalletQueryGrpcAdapter`] calls this function instead of
+/// The native [`NativeIndexGrpcAdapter`] calls this function instead of
 /// duplicating the mapping. The reason comes from [`QueryError::error_reason`] and the code
 /// from the shared reason policy; this function attaches the typed
 /// `BadRequest`/`PreconditionFailure`/`ResourceInfo` detail per variant.
@@ -97,12 +101,15 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         | QueryError::SubtreeRootRangeTooLarge { .. }
         | QueryError::ChainEventCursorInvalid { .. }
         | QueryError::TransparentHistoryCursorInvalid { .. }
+        | QueryError::FollowCheckpointInvalid { .. }
         | QueryError::InvalidAddress { .. }
         | QueryError::UnsupportedShieldedProtocol { .. }
         | QueryError::TransparentOutpointCountOutOfRange { .. }
         | QueryError::BroadcastTransactionTooLarge { .. } => bad_request_details(error),
         QueryError::EndpointCapabilityUnavailable { .. }
         | QueryError::ChainEventCursorExpired { .. }
+        | QueryError::ChainEventStoreReplaced { .. }
+        | QueryError::ResnapshotRequired { .. }
         | QueryError::ChainEpochPinUnavailable { .. }
         | QueryError::VisibleTipPinUnavailable { .. } => precondition_failure_details(error),
         QueryError::ArtifactUnavailable { family, key } => ErrorDetails::with_resource_info(
@@ -158,6 +165,9 @@ fn bad_request_details(error: &QueryError) -> ErrorDetails {
         | QueryError::TransparentHistoryCursorInvalid { reason } => {
             ErrorDetails::with_bad_request_violation("from_cursor", *reason)
         }
+        QueryError::FollowCheckpointInvalid { reason } => {
+            ErrorDetails::with_bad_request_violation("checkpoint", *reason)
+        }
         QueryError::InvalidAddress { reason } => {
             ErrorDetails::with_bad_request_violation("address", *reason)
         }
@@ -204,6 +214,16 @@ fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
             format!("chain_event:{event_sequence}"),
             format!("oldest retained chain event sequence is {oldest_retained_sequence}"),
         )]),
+        QueryError::ResnapshotRequired { reason } => {
+            ErrorDetails::with_precondition_failure_violation(
+                "RESNAPSHOT_REQUIRED",
+                "checkpoint",
+                *reason,
+            )
+        }
+        QueryError::ChainEventStoreReplaced { reason } => {
+            ErrorDetails::with_precondition_failure_violation("STORE_REPLACED", "cursor", *reason)
+        }
         QueryError::ChainEpochPinUnavailable { chain_epoch_id } => {
             ErrorDetails::with_precondition_failure_violation(
                 "CHAIN_EPOCH_PIN_UNAVAILABLE",

@@ -9,6 +9,7 @@ mod block_view;
 mod canonical_read;
 mod chain_epoch;
 mod chain_reorg_history;
+mod chain_view_stamp;
 mod commitment_root_search;
 mod conventional_fee_distribution;
 mod displaced_blocks;
@@ -41,6 +42,7 @@ mod wallet_capabilities;
 
 pub use adapter::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, describe_request_metrics};
 pub use canonical_read::{CanonicalCatchupFn, ExplorerCanonicalSource, SharedCanonicalReaderSlot};
+pub(crate) use chain_view_stamp::PostgresWriterFreshnessSlot;
 pub use request_limits::EXPLORER_QUERY_FIELD_LIMITS;
 
 /// Clamps a caller-requested page size to a default and a hard cap.

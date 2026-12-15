@@ -1,8 +1,12 @@
 use eyre::{Result, eyre};
 use tokio_stream::StreamExt as _;
 use tonic::transport::Channel;
-use zinder_core::wire::{
-    encode_internal_block_hash, encode_internal_transaction_id, parse_post_quantum_lookup,
+use zinder_core::{
+    TransactionVersion, TransparentInputFact,
+    wire::{
+        PostQuantumLookupError, encode_internal_block_hash, encode_internal_transaction_id,
+        encode_post_quantum_lookup, parse_post_quantum_lookup,
+    },
 };
 use zinder_query::WalletQueryApi as _;
 use zinder_testkit::{NU8_ACTIVATION_HEIGHT, Nu8AddressAnswer, Nu8ChainState, Nu8RegtestChain};
@@ -39,6 +43,14 @@ async fn wallet_preset_serves_captured_post_quantum_history_balances_and_outputs
             assert_balances_and_utxos(&mut client, &query, address, &capture.answers[address])
                 .await?;
         }
+        assert_non_canonical_single_receiver_accepted(
+            &mut client,
+            &chain,
+            &capture.answers[SPENT_ADDRESS],
+            &capture.answers[UNSPENT_ADDRESS],
+            capture.tip,
+        )
+        .await?;
         assert_companion_receiver_refused(&mut client).await?;
         assert_unadmitted_index_refused(&query).await?;
         let mut reorg_store = publish_replaced_tip(&chain).await?;
@@ -248,7 +260,7 @@ async fn assert_balances_and_utxos(
         assert_eq!(native.value_zat, fact.value_zat);
         assert_eq!(native.block_height, fact.block_height);
         assert_eq!(native.lock.lock_hash(), lock_hash);
-        assert_eq!(reply.address, address);
+        assert_eq!(reply.address, key.canonical());
         assert_eq!(
             reply.txid,
             encode_internal_transaction_id(fact.outpoint.transaction_id)
@@ -270,6 +282,82 @@ async fn assert_balances_and_utxos(
     Ok(())
 }
 
+async fn assert_non_canonical_single_receiver_accepted(
+    client: &mut CompactTxStreamerClient<Channel>,
+    chain: &Nu8RegtestChain,
+    spent_answer: &Nu8AddressAnswer,
+    unspent_answer: &Nu8AddressAnswer,
+    tip: zinder_core::BlockId,
+) -> Result<()> {
+    // Uppercase single-receiver spelling is accepted, deduplicated against its
+    // canonical lowercase form, and replies report the canonical address.
+    let uppercase_unspent = UNSPENT_ADDRESS.to_ascii_uppercase();
+    let balance = client
+        .get_taddress_balance(lightwalletd::AddressList {
+            addresses: vec![UNSPENT_ADDRESS.to_owned(), uppercase_unspent.clone()],
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        balance.value_zat,
+        i64::try_from(unspent_answer.balance_zat)?
+    );
+
+    let utxos = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![UNSPENT_ADDRESS.to_owned(), uppercase_unspent.clone()],
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .address_utxos;
+    assert_eq!(utxos.len(), unspent_answer.unspent_outputs.len());
+    for utxo in &utxos {
+        assert_eq!(utxo.address, UNSPENT_ADDRESS);
+    }
+
+    let streamed_utxos = client
+        .get_address_utxos_stream(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![uppercase_unspent],
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(streamed_utxos, utxos);
+
+    let uppercase_spent = SPENT_ADDRESS.to_ascii_uppercase();
+    assert_history(
+        client,
+        chain,
+        &uppercase_spent,
+        spent_answer,
+        &lightwalletd::BlockId {
+            height: u64::from(tip.height.value()),
+            hash: encode_internal_block_hash(tip.hash).to_vec(),
+        },
+    )
+    .await?;
+
+    // Single-receiver PQ address carrying Address Expiry metadata (`pq_expiry_height` regtest vector).
+    let with_expiry = concat!(
+        "turegtest1hk7793e4xk9k7vseukkrqc9d46n289gswm2nt3kem5tpy6hvtx3xgqvq9kx",
+        "prj9rj4asq99e4km3n2pevjsmqgv05gcs5g7ghr"
+    );
+    let parsed_expiry = parse_post_quantum_lookup(with_expiry, Network::ZcashRegtest)?;
+    let expiry_utxos = client
+        .get_address_utxos(lightwalletd::GetAddressUtxosArg {
+            addresses: vec![with_expiry.to_owned(), parsed_expiry.canonical().to_owned()],
+            ..Default::default()
+        })
+        .await?
+        .into_inner()
+        .address_utxos;
+    assert_eq!(expiry_utxos, [] as [lightwalletd::GetAddressUtxosReply; 0]);
+    Ok(())
+}
+
 // The Orchard + PQ Regtest vector from zakura-address 7.0.0-alpha.5.
 async fn assert_companion_receiver_refused(
     client: &mut CompactTxStreamerClient<Channel>,
@@ -279,9 +367,9 @@ async fn assert_companion_receiver_refused(
         "spz9pcksj0q0nccenc94e8r7h6g9mchg0e8xgnxcvajuartwhfmgadm8whhmhefnq4qsecgwtmw",
         "qekakawzvmwy2r6srv"
     );
-    assert_ne!(
-        parse_post_quantum_lookup(address, Network::ZcashRegtest)?.canonical(),
-        address,
+    assert_eq!(
+        parse_post_quantum_lookup(address, Network::ZcashRegtest),
+        Err(PostQuantumLookupError::NotPermittedBesidePostQuantum { typecode: 0x03 }),
     );
     let status = client
         .get_address_utxos(lightwalletd::GetAddressUtxosArg {
@@ -291,16 +379,8 @@ async fn assert_companion_receiver_refused(
         .await
         .err()
         .ok_or_else(|| eyre!("accepted a post-quantum address with an Orchard receiver"))?;
-    assert_eq!(status.code(), Code::Unimplemented);
+    assert_eq!(status.code(), Code::InvalidArgument);
     Ok(())
-}
-
-fn take_pair(store: &mut WalletServingStoreFixture) -> Result<Arc<WalletServingReadPair>> {
-    let (canonical, wallet) = store.take_readers()?;
-    Ok(Arc::new(WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?))
 }
 
 async fn assert_unadmitted_index_refused(query: &WalletServingQuery<()>) -> Result<()> {
@@ -320,6 +400,40 @@ async fn assert_unadmitted_index_refused(query: &WalletServingQuery<()>) -> Resu
         .err()
         .ok_or_else(|| eyre!("an adapter without an admitted index returned a balance"))?;
     assert_eq!(status.code(), Code::Unimplemented);
+
+    // Every address is validated before returning UNIMPLEMENTED for unsupported PQ,
+    // regardless of whether the invalid address comes before or after the PQ one.
+    for addresses in [
+        vec![UNSPENT_ADDRESS.to_owned(), "not-an-address".to_owned()],
+        vec!["not-an-address".to_owned(), UNSPENT_ADDRESS.to_owned()],
+    ] {
+        let invalid_utxo_status = no_index
+            .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg {
+                addresses: addresses.clone(),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("accepted an invalid address alongside a PQ address"))?;
+        assert_eq!(
+            invalid_utxo_status.code(),
+            Code::InvalidArgument,
+            "utxos {addresses:?}"
+        );
+
+        let invalid_balance_status = no_index
+            .get_taddress_balance(Request::new(lightwalletd::AddressList {
+                addresses: addresses.clone(),
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("accepted an invalid balance address alongside a PQ address"))?;
+        assert_eq!(
+            invalid_balance_status.code(),
+            Code::InvalidArgument,
+            "balance {addresses:?}"
+        );
+    }
     Ok(())
 }
 
@@ -364,4 +478,260 @@ async fn publish_replaced_tip(chain: &Nu8RegtestChain) -> Result<WalletServingSt
         activations,
     )?;
     WalletServingStoreFixture::from_published_canonical(temporary, &path, store, activations)
+}
+
+fn pq_history_completeness_fixture() -> Result<(ChainFixture, String, [TransactionId; 3])> {
+    let commitment = [0x5a; 32];
+    let address = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &commitment);
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(3);
+    let block_at = |height| {
+        chain
+            .block_at(BlockHeight::new(height))
+            .cloned()
+            .ok_or_else(|| eyre!("missing fixture block {height}"))
+    };
+    let (b1, b2, b3) = (block_at(1)?, block_at(2)?, block_at(3)?);
+    let (tx_a, tx_b, tx_c) = (
+        TransactionId::from_bytes([0x61; 32]),
+        TransactionId::from_bytes([0x62; 32]),
+        TransactionId::from_bytes([0x63; 32]),
+    );
+    let pq_out = |index, amount_zat| {
+        TransparentOutputFact::post_quantum(index, amount_zat, 0, 1, commitment)
+    };
+
+    let mut rows_a =
+        FixtureTransactionRows::from_raw_transaction(tx_a, b1.height, b1.hash, 0, vec![0xA1]);
+    rows_a.facts.public_facts.version = TransactionVersion::V7;
+    rows_a.facts.transparent_outputs = vec![pq_out(0, 5_000), pq_out(1, 7_000)];
+
+    let mut rows_b =
+        FixtureTransactionRows::from_raw_transaction(tx_b, b2.height, b2.hash, 1, vec![0xB2]);
+    rows_b.facts.public_facts.version = TransactionVersion::V7;
+    rows_b.post_quantum_inputs = vec![
+        TransparentInputFact::new(0, TransparentOutPoint::new(tx_a, 0)),
+        TransparentInputFact::new(1, TransparentOutPoint::new(tx_a, 1)),
+    ];
+    rows_b.facts.transparent_outputs = vec![pq_out(0, 9_000), pq_out(1, 2_000)];
+
+    let mut rows_c =
+        FixtureTransactionRows::from_raw_transaction(tx_c, b3.height, b3.hash, 1, vec![0xC3]);
+    rows_c.facts.public_facts.version = TransactionVersion::V7;
+    rows_c.post_quantum_inputs = vec![TransparentInputFact::new(
+        0,
+        TransparentOutPoint::new(tx_b, 0),
+    )];
+
+    let chain = chain
+        .with_transaction_rows(rows_a)
+        .with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes([0x72; 32]),
+            b2.height,
+            b2.hash,
+            vec![0x02],
+        ))
+        .with_transaction_rows(rows_b)
+        .with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes([0x73; 32]),
+            b3.height,
+            b3.hash,
+            vec![0x03],
+        ))
+        .with_transaction_rows(rows_c);
+    Ok((chain, address, [tx_a, tx_b, tx_c]))
+}
+
+#[tokio::test]
+async fn post_quantum_history_includes_prior_spends_and_deduplicates_multi_op_txs() -> Result<()> {
+    let (chain, address, _) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let slot = WalletServingPairSlot::new(take_pair(&mut store)?);
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
+        WalletServingQuery::from_serving_pair_slot(slot),
+    )?;
+    let full = [(vec![0xA1], 1), (vec![0xB2], 2), (vec![0xC3], 3)];
+    for (start, end, expected) in [(1, 3, &full[..]), (2, 3, &full[1..]), (3, 3, &full[2..])] {
+        let filter = transparent_history_filter(address.clone(), start, end);
+        let txs = adapter
+            .get_taddress_transactions(Request::new(filter.clone()))
+            .await?
+            .into_inner()
+            .collect::<Result<Vec<_>, _>>()
+            .await?;
+        let txids = adapter
+            .get_taddress_txids(Request::new(filter))
+            .await?
+            .into_inner()
+            .collect::<Result<Vec<_>, _>>()
+            .await?;
+        let expected_msgs: Vec<_> = expected
+            .iter()
+            .map(|(data, height)| lightwalletd::RawTransaction {
+                data: data.clone(),
+                height: *height,
+            })
+            .collect();
+        assert_eq!(txs, expected_msgs, "transactions {start}..={end}");
+        assert_eq!(txids, expected_msgs, "txids {start}..={end}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_quantum_history_stream_aborts_on_read_error() -> Result<()> {
+    let (chain, address, [_, tx_b, _]) = pq_history_completeness_fixture()?;
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let (canonical_reader, wallet_reader) = store.take_readers()?;
+    let canonical_reader = InstrumentedCanonicalReader {
+        missing_transaction_id: Some(tx_b),
+        ..InstrumentedCanonicalReader::new(canonical_reader)?
+    };
+    let adapter = build_wallet_serving_adapter_from_readers(
+        Arc::new(canonical_reader),
+        Arc::new(RocksDbWalletReader::new(wallet_reader)),
+    )?;
+    let filter = transparent_history_filter(address, 1, 3);
+    for mut stream in [
+        adapter
+            .get_taddress_transactions(Request::new(filter.clone()))
+            .await?
+            .into_inner(),
+        adapter
+            .get_taddress_txids(Request::new(filter))
+            .await?
+            .into_inner(),
+    ] {
+        let first = stream
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| eyre!("first PQ transaction must arrive before failure"))?;
+        assert_eq!(first.data, vec![0xA1]);
+        assert_eq!(first.height, 1);
+        assert_eq!(
+            first_stream_error(&mut stream).await?.code(),
+            Code::NotFound
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "PQ history stream must abort after an error instead of returning trailing items"
+        );
+    }
+    Ok(())
+}
+
+fn checkpointed_pq_history_fixture() -> Result<(ChainFixture, String)> {
+    let commitment = [0x5b; 32];
+    let address = encode_post_quantum_lookup(Network::ZcashRegtest, 1, &commitment);
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(3);
+    let (b2, b3) = (
+        chain
+            .block_at(BlockHeight::new(2))
+            .cloned()
+            .ok_or_else(|| eyre!("missing block 2"))?,
+        chain
+            .block_at(BlockHeight::new(3))
+            .cloned()
+            .ok_or_else(|| eyre!("missing block 3"))?,
+    );
+    let (tx_b, tx_c) = (
+        TransactionId::from_bytes([0x82; 32]),
+        TransactionId::from_bytes([0x83; 32]),
+    );
+    let mut rows_b =
+        FixtureTransactionRows::from_raw_transaction(tx_b, b2.height, b2.hash, 0, vec![0xB2]);
+    rows_b.facts.public_facts.version = TransactionVersion::V7;
+    rows_b.facts.transparent_outputs = vec![TransparentOutputFact::post_quantum(
+        0, 5_000, 0, 1, commitment,
+    )];
+    let mut rows_c =
+        FixtureTransactionRows::from_raw_transaction(tx_c, b3.height, b3.hash, 1, vec![0xC3]);
+    rows_c.facts.public_facts.version = TransactionVersion::V7;
+    rows_c.post_quantum_inputs = vec![TransparentInputFact::new(
+        0,
+        TransparentOutPoint::new(tx_b, 0),
+    )];
+    let chain = chain
+        .with_transaction_rows(rows_b)
+        .with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes([0x73; 32]),
+            b3.height,
+            b3.hash,
+            vec![0x03],
+        ))
+        .with_transaction_rows(rows_c);
+    Ok((chain, address))
+}
+
+#[tokio::test]
+async fn post_quantum_history_on_checkpointed_store_returns_failed_precondition_for_excluded_range()
+-> Result<()> {
+    let (chain, address) = checkpointed_pq_history_fixture()?;
+
+    let activations = Nu8RegtestChain::load()?.activations().clone();
+    let mut store = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_history_floor(BlockHeight::new(1)),
+        &activations,
+    )?
+    .into_serving_store_fixture()?;
+    let slot = WalletServingPairSlot::new(take_pair(&mut store)?);
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
+        WalletServingQuery::from_serving_pair_slot(slot),
+    )?;
+
+    let excluded_filter = transparent_history_filter(address.clone(), 1, 3);
+    let tx_status = adapter
+        .get_taddress_transactions(Request::new(excluded_filter.clone()))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected FAILED_PRECONDITION on checkpoint-excluded range"))?;
+    assert_eq!(tx_status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        tx_status
+            .get_error_details()
+            .error_info()
+            .map(|info| info.reason.as_str()),
+        Some("CANONICAL_HISTORY_UNAVAILABLE")
+    );
+
+    let txids_status = adapter
+        .get_taddress_txids(Request::new(excluded_filter))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected FAILED_PRECONDITION on checkpoint-excluded txids range"))?;
+    assert_eq!(txids_status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        txids_status
+            .get_error_details()
+            .error_info()
+            .map(|info| info.reason.as_str()),
+        Some("CANONICAL_HISTORY_UNAVAILABLE")
+    );
+
+    let retained = adapter
+        .get_taddress_transactions(Request::new(transparent_history_filter(address, 2, 3)))
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(
+        retained,
+        vec![
+            lightwalletd::RawTransaction {
+                data: vec![0xB2],
+                height: 2,
+            },
+            lightwalletd::RawTransaction {
+                data: vec![0xC3],
+                height: 3,
+            },
+        ]
+    );
+    Ok(())
 }

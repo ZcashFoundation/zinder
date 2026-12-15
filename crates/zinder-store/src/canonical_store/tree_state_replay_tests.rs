@@ -6,9 +6,8 @@
 
 use tempfile::TempDir;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CommitmentTreeCheckpoint, CompactBlockArtifact,
-    CompactChainMetadata, ConsensusBranchId, Network, NetworkUpgradeActivation,
-    NetworkUpgradeActivations,
+    BlockHash, BlockHeight, BlockId, CommitmentTreeCheckpoint, CompactBlock, CompactChainMetadata,
+    ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
 };
 
 use super::{
@@ -596,7 +595,7 @@ fn stored_compact_block(
     store: &RocksDbCanonicalStore,
     height: BlockHeight,
     damage: impl FnOnce(&mut CompactBlockParts),
-) -> Result<CompactBlockArtifact, Box<dyn std::error::Error>> {
+) -> Result<CompactBlock, Box<dyn std::error::Error>> {
     let stored = store
         .compact_block_at(height)?
         .ok_or("compact block is absent")?;
@@ -606,7 +605,7 @@ fn stored_compact_block(
         chain_metadata: stored.chain_metadata(),
     };
     damage(&mut parts);
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         parts.block_id,
         parts.previous_block_hash,
         stored.time(),
@@ -617,7 +616,7 @@ fn stored_compact_block(
 
 fn replace_compact_block(
     store: &RocksDbCanonicalStore,
-    compact_block: &CompactBlockArtifact,
+    compact_block: &CompactBlock,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (encoded, _) = LiveTailBlockRecord::encode_from_compact_block_v1(
         compact_block,

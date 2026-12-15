@@ -28,16 +28,17 @@ use async_trait::async_trait;
 use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
     TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
-    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint,
     CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
     DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
@@ -96,12 +97,24 @@ pub trait CanonicalReader: Send + Sync + 'static {
     }
 
     /// Reads the retained historical chain epoch matching `epoch_id`, or
-    /// `Ok(None)` when the epoch is older than retained history or absent.
+    /// `Ok(None)` when the epoch is older than retained history, absent, or
+    /// above [`Self::chain_epoch`]. A reader never answers an epoch its
+    /// writer committed after the reader's fence.
     async fn chain_epoch_at(
         &self,
         _epoch_id: ChainEpochId,
     ) -> Result<Option<ChainEpoch>, StorageReadError> {
         Ok(None)
+    }
+
+    /// Confirms that the snapshot this reader pins still serves its chain
+    /// epoch.
+    ///
+    /// A `PostgreSQL` snapshot pins a tip that a reorg can replace, after
+    /// which this fails with [`StorageReadError::ReaderInvalidated`]. A reader
+    /// whose snapshot cannot be displaced confirms it without a read.
+    async fn validate_snapshot(&self) -> Result<(), StorageReadError> {
+        Ok(())
     }
 
     /// Returns a fresh writer-published fee for the pinned tip, if available.
@@ -112,6 +125,12 @@ pub trait CanonicalReader: Send + Sync + 'static {
     /// Returns the raw-blob retention the store was built with.
     fn raw_blob_retention(&self) -> RawBlobRetention;
 
+    /// Returns the replacement depth the canonical writer admitted with this
+    /// fence, or `None` when the reader does not expose it.
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        None
+    }
+
     /// Returns the exact admitted canonical event fence.
     fn event_fence(&self) -> CanonicalEventFence;
 
@@ -121,10 +140,28 @@ pub trait CanonicalReader: Send + Sync + 'static {
     /// Returns the canonical history range the store retains.
     fn history_bounds(&self) -> CanonicalHistoryBounds;
 
+    /// Returns the last block of the highest settled segment the reader
+    /// admitted that ends at or below `height`, or `None` when none does.
+    ///
+    /// Sealed segments are immutable, so the answer holds for every epoch
+    /// whose settled tip is at or above `height`.
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId>;
+
+    /// Returns the oldest canonical event sequence the store retained when the
+    /// reader admitted it. Both chain-event families share this floor.
+    fn oldest_retained_event_sequence(&self) -> u64;
+
     /// Returns a 32-byte digest of the store's full admitted history predecessor
     /// checkpoint (block ID, timestamp, and every shielded seed frontier), or
     /// `None` when the reader does not expose one.
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Returns the authenticator of opaque tokens this store issues, so a
+    /// token verifies only on the store that issued it, or `None` when the
+    /// reader cannot issue tokens.
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
         None
     }
 
@@ -198,14 +235,14 @@ pub trait CanonicalReader: Send + Sync + 'static {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Option<CompactBlock>, StorageReadError>;
 
     /// Reads the compact block at `height`, or `None` above the visible tip
     /// or below retained history.
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Option<CompactBlock>, StorageReadError>;
 
     /// Reads one wire-encoded unary compact block at `height` directly from canonical
     /// `ZSHRNG02` + `ZSTSUP01` or `live_tail_block` when supported.
@@ -219,6 +256,12 @@ pub trait CanonicalReader: Send + Sync + 'static {
 
     /// Reads one wire-encoded unary compact block by `block_hash` when supported,
     /// resolving the best-chain height and splicing in one storage call.
+    ///
+    /// [`EncodedCompactBlockLookup::NotFound`] when no block of the visible
+    /// best chain has that hash. A best-chain block whose compact block the
+    /// store does not hold fails with [`StorageReadError::ArtifactUnavailable`]
+    /// for [`ArtifactFamily::CompactBlock`] at its height, as
+    /// [`Self::compact_block_by_hash`] does.
     async fn encoded_compact_block_by_hash(
         &self,
         _block_hash: BlockHash,
@@ -236,7 +279,7 @@ pub trait CanonicalReader: Send + Sync + 'static {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Vec<CompactBlock>, StorageReadError>;
 
     /// Reads compact blocks from the end of `range` that `order` visits
     /// first, until the next block would take their stored bytes past
@@ -252,7 +295,7 @@ pub trait CanonicalReader: Send + Sync + 'static {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError>;
+    ) -> Result<Vec<CompactBlock>, StorageReadError>;
 
     /// Reads encoded compact-block wire payloads or pre-batched frames directly from canonical
     /// `ZSHRNG02` settled segments and `live_tail_block` up to `request.max_bytes`, keeping at
@@ -293,6 +336,21 @@ pub trait CanonicalReader: Send + Sync + 'static {
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError>;
+
+    /// Reads the mined transaction `transaction_id` names, with the header
+    /// of its block but never its raw bytes.
+    ///
+    /// Answers as [`Self::mined_transaction`] does, including a proven
+    /// absence and an unprovable miss, except that `transaction_blob` is
+    /// always `None`. Readers without a body-free lookup refuse the request.
+    async fn mined_transaction_without_body(
+        &self,
+        _transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        Err(StorageReadError::AdmissionRefused {
+            reason: "this reader does not support body-free transaction lookups".to_owned(),
+        })
+    }
 
     /// Reads the mined transactions `transaction_ids` name, one entry per
     /// requested id in request order, with the header of each block and raw
@@ -419,6 +477,35 @@ pub trait CanonicalReader: Send + Sync + 'static {
         ))
     }
 
+    /// Reads the recorded spent outputs of the block at `height`, keeping
+    /// their scripts only while they fit `max_script_bytes`.
+    ///
+    /// Scripts count against the budget in record order, and the first one
+    /// that does not fit ends it, as [`BlockSpentOutputsWithinBudget`]
+    /// describes. The block reads as `None` when the engine holds no complete
+    /// record for it: the record has not reached it yet, the block lies
+    /// outside the retained visible chain, or it spends an output created
+    /// below the retained history.
+    async fn block_spent_outputs_within_budget(
+        &self,
+        _height: BlockHeight,
+        _max_script_bytes: u64,
+    ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads the values of the outputs recorded for each block at `heights`,
+    /// in request order, without their scripts.
+    ///
+    /// A block reads as `None` whenever
+    /// [`Self::block_spent_outputs_within_budget`] reads it as `None`.
+    async fn block_spent_output_values_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+        Ok(vec![None; heights.len()])
+    }
+
     /// Reads stored final note commitment roots across `range` under
     /// `activations`, or `Ok(None)` when the schedule or storage does not admit
     /// them.
@@ -509,6 +596,13 @@ pub trait CanonicalReader: Send + Sync + 'static {
         start: EventStreamStartPosition,
         requested_family: ChainEventStreamFamily,
     ) -> Result<ChainEventStreamResume, StorageReadError>;
+
+    /// Reads this reader's admitted epoch together with the cursor that
+    /// resumes `family`'s chain-event stream exactly after it.
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError>;
 }
 
 /// Wallet projection state read at one immutable READY source identity.
@@ -648,11 +742,21 @@ pub enum StorageReadError {
         reason: &'static str,
     },
 
+    /// A chain-event cursor was issued by a store this one replaced.
+    #[error("chain-event cursor was issued by a replaced store: {reason}")]
+    ChainEventStoreReplaced {
+        /// Why the cursor names another store.
+        reason: &'static str,
+    },
+
     /// The reader's view of storage was invalidated under it, so this reader
-    /// cannot answer, while a reader admitted afresh at the same fence can.
+    /// cannot answer, while a reader admitted afresh can.
     ///
     /// The `RocksDB` reader reports a table file that the writer's compaction
-    /// deleted under its secondary.
+    /// deleted under its secondary; a fresh reader answers at the same fence.
+    /// The `PostgreSQL` reader reports a reorg that replaced its pinned tip; a
+    /// fresh reader answers at the newer fence, so a read pinned to the old
+    /// epoch is refused.
     #[error(transparent)]
     ReaderInvalidated {
         /// Engine-specific failure.

@@ -1,14 +1,13 @@
-//! `WalletServerInfo` assembly from admitted query capabilities and node evidence.
+//! `IndexServerInfo` assembly from admitted query capabilities and node evidence.
 
 use zinder_proto::capabilities::{
-    WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_MEMPOOL_V3,
-    WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1, WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-    WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_FULL_BLOCK_AT_V1,
-    WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-    WALLET_READ_SERVER_INFO_V2, WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_TRANSACTION_BY_ID_V3,
-    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2,
-    WALLET_READ_TREE_STATE_AT_HEIGHT_V2, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V4,
+    CHAIN_BROADCAST_TRANSACTION_V1, CHAIN_EVENTS_MEMPOOL_V3,
+    CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1, CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+    CHAIN_READ_COMPACT_BLOCK_RANGE_V2, CHAIN_READ_FULL_BLOCK_AT_V1, CHAIN_READ_FULL_BLOCK_RANGE_V1,
+    CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_SERVER_INFO_V2,
+    CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_TRANSACTION_BY_ID_V3,
+    CHAIN_READ_TRANSACTION_BYTES_V1, CHAIN_READ_TRANSACTION_BYTES_V2,
+    CHAIN_READ_TREE_STATE_AT_HEIGHT_V2, CHAIN_READ_VISIBLE_TIP_BLOCK_V1, CHAIN_SNAPSHOT_MEMPOOL_V4,
 };
 use zinder_source::{NodeCapabilities, NodeCapability};
 use zinder_store::RawBlobRetention;
@@ -56,7 +55,7 @@ async fn build_wallet_server_info_populates_node_when_upstream_known()
     let Some(common) = descriptor.common else {
         unreachable!("common ops.ServerInfo field must always be set")
     };
-    assert_eq!(common.service_name, env!("CARGO_PKG_NAME"));
+    assert_eq!(common.service_name, crate::runtime::SERVICE.name);
     assert_eq!(common.build_git_commit, zinder_runtime::BUILD_GIT_COMMIT);
     assert_ne!(common.capabilities, [] as [std::string::String; 0]);
     ingest_fixture.shutdown().await?;
@@ -108,48 +107,48 @@ async fn wallet_serving_capabilities_come_from_composed_service_evidence()
         &admitted_ingest_control,
     );
     for always_supported in [
-        WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-        WALLET_READ_SETTLED_TIP_BLOCK_V1,
-        WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-        WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-        WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-        WALLET_READ_SERVER_INFO_V2,
-        WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-        WALLET_READ_TRANSACTION_BY_ID_V3,
-        WALLET_SNAPSHOT_MEMPOOL_V4,
-        WALLET_EVENTS_MEMPOOL_V3,
+        CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
+        CHAIN_READ_SETTLED_TIP_BLOCK_V1,
+        CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
+        CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
+        CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
+        CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
+        CHAIN_READ_SERVER_INFO_V2,
+        CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+        CHAIN_READ_TRANSACTION_BY_ID_V3,
+        CHAIN_SNAPSHOT_MEMPOOL_V4,
+        CHAIN_EVENTS_MEMPOOL_V3,
     ] {
         assert!(lean.contains(always_supported));
     }
     for structurally_absent in [
-        WALLET_READ_TRANSACTION_BYTES_V1,
-        WALLET_READ_TRANSACTION_BYTES_V2,
-        WALLET_READ_FULL_BLOCK_AT_V1,
-        WALLET_READ_FULL_BLOCK_RANGE_V1,
-        WALLET_BROADCAST_TRANSACTION_V1,
+        CHAIN_READ_TRANSACTION_BYTES_V1,
+        CHAIN_READ_TRANSACTION_BYTES_V2,
+        CHAIN_READ_FULL_BLOCK_AT_V1,
+        CHAIN_READ_FULL_BLOCK_RANGE_V1,
+        CHAIN_BROADCAST_TRANSACTION_V1,
     ] {
         assert!(!lean.contains(structurally_absent));
     }
     let archive_evidence = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let with_node_bytes =
         lean.with_forwarded_transaction_bytes(std::sync::Arc::clone(&archive_evidence));
-    assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
+    assert!(!with_node_bytes.contains(CHAIN_READ_TRANSACTION_BYTES_V2));
     archive_evidence.store(true, std::sync::atomic::Ordering::Release);
-    assert!(with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
+    assert!(with_node_bytes.contains(CHAIN_READ_TRANSACTION_BYTES_V2));
     // A node-backed promise can be withdrawn, so it is never `_v1`.
-    assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V1));
+    assert!(!with_node_bytes.contains(CHAIN_READ_TRANSACTION_BYTES_V1));
     assert!(
         with_node_bytes
             .iter()
-            .any(|capability| capability == WALLET_READ_TRANSACTION_BYTES_V2)
+            .any(|capability| capability == CHAIN_READ_TRANSACTION_BYTES_V2)
     );
-    assert!(!with_node_bytes.contains(WALLET_READ_FULL_BLOCK_AT_V1));
+    assert!(!with_node_bytes.contains(CHAIN_READ_FULL_BLOCK_AT_V1));
     archive_evidence.store(false, std::sync::atomic::Ordering::Release);
     assert!(
         !with_node_bytes
             .with_node_broadcast()
-            .contains(WALLET_READ_TRANSACTION_BYTES_V2)
+            .contains(CHAIN_READ_TRANSACTION_BYTES_V2)
     );
 
     let all = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
@@ -158,14 +157,14 @@ async fn wallet_serving_capabilities_come_from_composed_service_evidence()
     )
     .with_node_broadcast();
     for evidence_backed in [
-        WALLET_READ_FULL_BLOCK_AT_V1,
-        WALLET_READ_FULL_BLOCK_RANGE_V1,
-        WALLET_BROADCAST_TRANSACTION_V1,
-        WALLET_READ_TRANSACTION_BY_ID_V3,
-        WALLET_READ_TRANSACTION_BYTES_V1,
-        WALLET_READ_TRANSACTION_BYTES_V2,
-        WALLET_SNAPSHOT_MEMPOOL_V4,
-        WALLET_EVENTS_MEMPOOL_V3,
+        CHAIN_READ_FULL_BLOCK_AT_V1,
+        CHAIN_READ_FULL_BLOCK_RANGE_V1,
+        CHAIN_BROADCAST_TRANSACTION_V1,
+        CHAIN_READ_TRANSACTION_BY_ID_V3,
+        CHAIN_READ_TRANSACTION_BYTES_V1,
+        CHAIN_READ_TRANSACTION_BYTES_V2,
+        CHAIN_SNAPSHOT_MEMPOOL_V4,
+        CHAIN_EVENTS_MEMPOOL_V3,
     ] {
         assert!(all.contains(evidence_backed));
     }

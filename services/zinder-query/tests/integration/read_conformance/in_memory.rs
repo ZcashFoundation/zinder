@@ -15,26 +15,40 @@ use std::{
 
 use async_trait::async_trait;
 use eyre::{ensure, eyre};
+use tonic::{Code, transport::Server};
+use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlockArtifact, Network,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock, Network,
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,
     SubtreeRootArtifact, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
     TransactionLocation, UnixTimestampMillis,
 };
+use zinder_proto::v1::chain::{ChainEventStreamFamily as WireFamily, follow_blocks_request::Start};
 use zinder_query::{ArtifactKey, CanonicalReader, IndexedTransaction, StorageReadError};
+use zinder_query::{
+    NativeIndexGrpcAdapter, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
+};
+use zinder_store::StreamTokenAuthenticator;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CURRENT_ARTIFACT_SCHEMA_VERSION, CanonicalActivationSchedule,
     CanonicalEventFence, ChainEpochCommitted, ChainEvent, ChainEventEnvelope,
-    ChainEventStreamFamily, ChainEventStreamResume, ChainRangeReverted, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome,
+    ChainEventStreamFamily, ChainEventStreamResume, ChainEventsResumePoint, ChainRangeReverted,
+    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StoreLineageId,
+    StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
+    chain_event_family_tip,
 };
-use zinder_testkit::{CanonicalBaseline, ChainFixture};
+use zinder_testkit::{CanonicalBaseline, ChainFixture, sample_regtest_upgrade_activations};
 
-use super::{ReaderHarness, canonical_reader_conformance};
+use super::{
+    ReaderHarness, ReplacedFence,
+    follow_blocks::{
+        FollowEndpoint, IDLE, canonical_only_pair, next_batch, pin_retention, stream_failure,
+    },
+    shared_reader_conformance,
+};
 
 /// Bytes the engine counts for each stored compact block, plus one per
 /// transaction, when it bounds a range read by bytes.
@@ -43,6 +57,8 @@ const BLOCK_BYTES: usize = 64;
 const CURSOR_MAGIC: &[u8; 4] = b"imc1";
 /// Length of a cursor: its magic, its family, and its event sequence.
 const CURSOR_LEN: usize = 13;
+/// Key of the follow checkpoints this engine issues.
+const FOLLOW_CHECKPOINT_KEY: [u8; 32] = [0x17; 32];
 
 /// A writer that keeps every canonical fence in memory, and the reader of the
 /// fence that is current when one opens.
@@ -60,9 +76,11 @@ struct Snapshot {
     activations: NetworkUpgradeActivations,
     schedule: CanonicalActivationSchedule,
     raw_blob_retention: RawBlobRetention,
+    reorg_window_blocks: u32,
     history_bounds: CanonicalHistoryBounds,
     fence: CanonicalEventFence,
     chain_epoch: ChainEpoch,
+    epochs: BTreeMap<ChainEpochId, ChainEpoch>,
     blocks: BTreeMap<u32, StoredBlock>,
     displaced: HashSet<BlockHash>,
     transactions: HashMap<TransactionId, StoredTransaction>,
@@ -75,7 +93,7 @@ struct Snapshot {
 #[derive(Clone)]
 struct StoredBlock {
     header: BlockHeaderArtifact,
-    compact_block: CompactBlockArtifact,
+    compact_block: CompactBlock,
     blob: BlockBlobArtifact,
 }
 
@@ -95,6 +113,10 @@ struct RecordedEvent {
 
 impl ReaderHarness for InMemoryReaderHarness {
     type Canonical = InMemoryCanonicalReader;
+
+    // Each reader holds the snapshot it opened on, which a later fence never
+    // changes.
+    const REPLACED_FENCE: ReplacedFence = ReplacedFence::Kept;
 
     fn publish(
         baseline: &CanonicalBaseline<'_>,
@@ -148,9 +170,11 @@ impl ReaderHarness for InMemoryReaderHarness {
                 block_id(chain, tip)?,
             )?,
             raw_blob_retention: chain.raw_blob_retention(),
+            reorg_window_blocks: baseline.reorg_policy()?.reorg_window_blocks(),
             history_bounds,
             fence: fence_at(1, block_id(chain, tip)?, visible_block_count),
             chain_epoch: epoch_at(1, chain.network(), &blocks, block_id(chain, settled)?)?,
+            epochs: BTreeMap::new(),
             blocks,
             displaced: HashSet::new(),
             transactions: HashMap::new(),
@@ -347,6 +371,7 @@ impl Snapshot {
     }
 
     fn record(&mut self, event: ChainEvent, newly_settled: Option<BlockHeightRange>) {
+        self.epochs.insert(self.chain_epoch.id, self.chain_epoch);
         self.events.push(RecordedEvent {
             event_sequence: self.fence.chain_event_sequence(),
             chain_epoch: self.chain_epoch,
@@ -405,6 +430,14 @@ impl CanonicalReader for InMemoryCanonicalReader {
         self.snapshot.raw_blob_retention
     }
 
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.snapshot.reorg_window_blocks)
+    }
+
+    fn stream_token_authenticator(&self) -> Option<StreamTokenAuthenticator> {
+        Some(StreamTokenAuthenticator::new(FOLLOW_CHECKPOINT_KEY))
+    }
+
     fn event_fence(&self) -> CanonicalEventFence {
         self.snapshot.fence
     }
@@ -413,8 +446,23 @@ impl CanonicalReader for InMemoryCanonicalReader {
         self.snapshot.chain_epoch
     }
 
+    async fn chain_epoch_at(
+        &self,
+        epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, StorageReadError> {
+        Ok(self.snapshot.epochs.get(&epoch_id).copied())
+    }
+
     fn history_bounds(&self) -> CanonicalHistoryBounds {
         self.snapshot.history_bounds
+    }
+
+    fn sealed_tip_at_or_below(&self, _height: BlockHeight) -> Option<BlockId> {
+        None
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.snapshot.oldest_retained_sequence
     }
 
     async fn block_header_at(
@@ -457,7 +505,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn compact_block_by_hash(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         Ok(self
             .snapshot
             .block_by_hash(block_hash)
@@ -467,7 +515,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn compact_block_at(
         &self,
         height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Option<CompactBlock>, StorageReadError> {
         Ok(self
             .snapshot
             .blocks
@@ -478,7 +526,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
     async fn compact_blocks_in_range(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         (range.start.value()..=range.end.value())
             .map(|height| {
                 self.snapshot
@@ -498,7 +546,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
         range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+    ) -> Result<Vec<CompactBlock>, StorageReadError> {
         let mut blocks = self.compact_blocks_in_range(range).await?;
         if matches!(order, HeightOrder::Descending) {
             blocks.reverse();
@@ -513,7 +561,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
             kept_bytes = kept_bytes.saturating_add(block_bytes);
             kept.push(block);
         }
-        kept.sort_by_key(CompactBlockArtifact::height);
+        kept.sort_by_key(CompactBlock::height);
         Ok(kept)
     }
 
@@ -545,27 +593,14 @@ impl CanonicalReader for InMemoryCanonicalReader {
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError> {
-        let Some(transaction) = self.snapshot.transactions.get(&transaction_id) else {
-            if self
-                .snapshot
-                .history_bounds
-                .intentionally_excludes(BlockHeight::new(1))
-            {
-                return Err(StorageReadError::CanonicalHistoryUnavailable {
-                    first_available_height: self.snapshot.history_bounds.first_available_height(),
-                });
-            }
-            return Ok(None);
-        };
-        Ok(Some(IndexedTransaction {
-            location: transaction.location,
-            block_header: self
-                .snapshot
-                .blocks
-                .get(&transaction.location.block_height.value())
-                .map(|block| block.header.clone()),
-            transaction_blob: self.retained_blob(transaction),
-        }))
+        self.lookup_transaction(transaction_id, true)
+    }
+
+    async fn mined_transaction_without_body(
+        &self,
+        transaction_id: TransactionId,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        self.lookup_transaction(transaction_id, false)
     }
 
     async fn mined_transactions(
@@ -695,7 +730,7 @@ impl CanonicalReader for InMemoryCanonicalReader {
                 (cursor_family, event_sequence)
             }
         };
-        Ok(self
+        let mut envelopes: Vec<ChainEventEnvelope> = self
             .snapshot
             .events
             .iter()
@@ -719,7 +754,42 @@ impl CanonicalReader for InMemoryCanonicalReader {
                 })
             })
             .take(usize::try_from(max_events.get()).unwrap_or(usize::MAX))
-            .collect())
+            .collect();
+        // A page that delivered nothing still moves the cursor past the
+        // transitions it read.
+        if envelopes.is_empty()
+            && let Some(last_scanned) = self
+                .snapshot
+                .events
+                .iter()
+                .rfind(|recorded| recorded.event_sequence > after)
+        {
+            envelopes.push(ChainEventEnvelope {
+                cursor: encode_cursor(family, last_scanned.event_sequence),
+                event_sequence: last_scanned.event_sequence,
+                chain_epoch: last_scanned.chain_epoch,
+                settled_tip_height: last_scanned.chain_epoch.settled_tip_height,
+                event: ChainEvent::CursorAdvanced,
+            });
+        }
+        Ok(envelopes)
+    }
+
+    async fn wallet_chain_event_resume_point(
+        &self,
+        family: ChainEventStreamFamily,
+    ) -> Result<ChainEventsResumePoint, StorageReadError> {
+        let chain_epoch = self.snapshot.chain_epoch;
+        Ok(ChainEventsResumePoint {
+            chain_epoch,
+            through_block: chain_event_family_tip(chain_epoch, family),
+            resume_cursor: encode_cursor(family, self.snapshot.fence.chain_event_sequence()),
+            store_lineage_id: StoreLineageId::from_cursor_auth_key(FOLLOW_CHECKPOINT_KEY).map_err(
+                |_| StorageReadError::ChainEventCursorInvalid {
+                    reason: "store lineage could not be derived",
+                },
+            )?,
+        })
     }
 
     async fn resolve_wallet_chain_event_stream_start(
@@ -758,6 +828,38 @@ impl CanonicalReader for InMemoryCanonicalReader {
 }
 
 impl InMemoryCanonicalReader {
+    fn lookup_transaction(
+        &self,
+        transaction_id: TransactionId,
+        include_body: bool,
+    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+        let Some(transaction) = self.snapshot.transactions.get(&transaction_id) else {
+            if self
+                .snapshot
+                .history_bounds
+                .intentionally_excludes(BlockHeight::new(1))
+            {
+                return Err(StorageReadError::CanonicalHistoryUnavailable {
+                    first_available_height: self.snapshot.history_bounds.first_available_height(),
+                });
+            }
+            return Ok(None);
+        };
+        Ok(Some(IndexedTransaction {
+            location: transaction.location,
+            block_header: self
+                .snapshot
+                .blocks
+                .get(&transaction.location.block_height.value())
+                .map(|block| block.header.clone()),
+            transaction_blob: if include_body {
+                self.retained_blob(transaction)
+            } else {
+                None
+            },
+        }))
+    }
+
     fn retained_blob(&self, transaction: &StoredTransaction) -> Option<TransactionBlobArtifact> {
         self.snapshot
             .raw_blob_retention
@@ -809,7 +911,7 @@ fn replay_tree<'block>(
     seed: &CommitmentTreeCheckpoint,
     height: BlockHeight,
     activations: &NetworkUpgradeActivations,
-    block_at: impl Fn(BlockHeight) -> Option<&'block CompactBlockArtifact>,
+    block_at: impl Fn(BlockHeight) -> Option<&'block CompactBlock>,
 ) -> Result<CommitmentTreeCheckpoint, Box<dyn StdError + Send + Sync>> {
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         seed.block_id.height,
@@ -981,6 +1083,47 @@ fn decode_cursor(
     Ok((family, u64::from_be_bytes(sequence)))
 }
 
-mod canonical_cases {
-    super::canonical_reader_conformance!(super::InMemoryReaderHarness);
+/// A follow stream whose last block a reorg displaced ends asking for a
+/// fresh snapshot when the store keeps no displaced-block archive.
+///
+/// This engine keeps no archive, so the stream cannot find the common
+/// ancestor. It fails after the passes a lagging reader gets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_displaced_block_without_an_archive_requires_a_fresh_snapshot() -> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+    let winning = chain.fork_at(BlockHeight::new(3))?.extend_blocks(3);
+    let mut harness = InMemoryReaderHarness::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(canonical_only_pair(&mut harness)?, pin_retention());
+    let servers = NativeIndexGrpcAdapter::new(
+        WalletServingQuery::chain_index_only(slot),
+        WalletEndpointMetadata::default(),
+    )
+    .with_follow_idle_interval(IDLE)
+    .into_servers();
+    let mut endpoint =
+        FollowEndpoint::spawn(Server::builder().add_service(servers.chain), updater).await?;
+    let mut stream = endpoint
+        .follow(Start::FromHeight(1), WireFamily::Visible)
+        .await?;
+    ensure!(next_batch(&mut stream).await?.steps.len() == 5);
+
+    harness.replace_live_blocks(&winning, BlockHeight::new(3))?;
+    endpoint.publish(&mut harness)?;
+    let refusal = stream_failure(&mut stream).await?;
+    assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal:?}");
+    assert_eq!(
+        refusal
+            .get_details_error_info()
+            .map(|error_info| error_info.reason),
+        Some("RESNAPSHOT_REQUIRED".to_owned()),
+        "{refusal:?}"
+    );
+    drop(stream);
+    endpoint.shut_down().await
 }
+
+shared_reader_conformance!(InMemoryReaderHarness);

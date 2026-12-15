@@ -14,21 +14,22 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, service::interceptor::InterceptedService};
 use zinder_core::{
-    ChainEpoch, ChainValuePools, Network, TransactionId,
+    ChainEpoch, ChainValuePoolsAtTip, Network, TransactionId,
     wire::{decode_rpc_transaction_id_hex, encode_zinder_native_chain_name},
 };
 use zinder_proto::{
     capabilities::{CapabilitySurface, capabilities_for_surface},
     status_for_reason,
     v1::{
+        chain,
         ingest::{
             MempoolTransactionRequest, ServerInfoRequest, ServerInfoResponse, WriterPhase,
             WriterStatusRequest, WriterStatusResponse,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
-        ops, wallet,
+        ops,
     },
-    wire::TransactionAbsence,
+    wire::{TransactionAbsence, chain_freshness_message},
 };
 use zinder_runtime::{
     BearerToken, BearerTokenServerInterceptor, ChainTipVisibilityStage, ComposedReadiness,
@@ -37,18 +38,19 @@ use zinder_runtime::{
 };
 use zinder_source::{NodeCapability, NodeSource, SourceError};
 use zinder_store::{
-    CanonicalEventKind, block_tip_message, chain_epoch_message, chain_view_message,
-    event_stream_start_from_message,
+    CanonicalEventKind, block_tip_message, chain_epoch_message, chain_value_pools_at_tip_message,
+    chain_view_message, event_stream_start_from_message,
 };
 
 use crate::{
     CanonicalControlHandle, LiveMempoolOwner,
     writer::control::{CanonicalIngestEvent, CanonicalReadDeadline, CanonicalWriterSnapshot},
+    writer::freshness::{WriterAttestation, upstream_heights},
 };
 
 type IngestControlStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
-type VisibleChainEventsStream = IngestControlStream<wallet::ChainEventEnvelope>;
-type MempoolEventsStream = IngestControlStream<wallet::MempoolEventEnvelope>;
+type VisibleChainEventsStream = IngestControlStream<chain::ChainEventEnvelope>;
+type MempoolEventsStream = IngestControlStream<chain::MempoolEventEnvelope>;
 
 const DEFAULT_MEMPOOL_SNAPSHOT_PAGE_SIZE: u32 = 256;
 /// Hard response entry-count bound shared by the private writer control APIs.
@@ -60,6 +62,10 @@ pub const MAX_MEMPOOL_SNAPSHOT_PAGE_SIZE: u32 = 1_024;
 /// transaction with its compact and transparent overlays.
 pub const MAX_MEMPOOL_SNAPSHOT_RESPONSE_BYTES: usize = 3_584 * 1_024;
 const CANONICAL_EVENT_PAGE_SIZE: NonZeroU32 = NonZeroU32::MIN.saturating_add(63);
+/// Longest an idle chain-event stream waits before it reads the event log again.
+///
+/// A commit wakes it at once; this re-read is the fallback for a commit the
+/// head subscription missed, for example across a store reopen.
 const EVENT_STREAM_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Version-1 adapter for query and compatibility clients that consume the
@@ -135,6 +141,31 @@ impl CanonicalIngestControlGrpcAdapter {
     async fn current_chain_epoch(&self) -> Result<CanonicalWriterSnapshot, Status> {
         self.canonical.chain_epoch().await
     }
+
+    /// Reads the exact current epoch and whether the follower has confirmed
+    /// that its node still holds the epoch's visible tip.
+    async fn attested_chain_epoch(&self) -> Result<(ChainEpoch, bool), Status> {
+        let status = self.canonical.writer_status().await?;
+        let snapshot = self.current_chain_epoch().await?;
+        let tip_confirmed = confirms_epoch(&status, &snapshot.chain_epoch);
+        Ok((snapshot.chain_epoch, tip_confirmed))
+    }
+}
+
+/// Whether `status` confirms the visible tip of `chain_epoch`.
+///
+/// The status and the epoch are separate owner reads. A commit between them
+/// leaves the confirmation describing the earlier epoch, so it counts only
+/// when the status names `chain_epoch`.
+fn confirms_epoch(
+    status: &zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
+    chain_epoch: &ChainEpoch,
+) -> bool {
+    !status.tip_unconfirmed
+        && status
+            .fence
+            .as_ref()
+            .is_some_and(|fence| fence.chain_epoch_id == chain_epoch.id.value())
 }
 
 #[tonic::async_trait]
@@ -149,7 +180,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         Ok(Response::new(ServerInfoResponse {
             server_info: Some(ops::ServerInfo {
                 network: encode_zinder_native_chain_name(self.network).to_owned(),
-                service_name: env!("CARGO_PKG_NAME").to_owned(),
+                service_name: crate::runtime::SERVICE.name.to_owned(),
                 service_version: env!("CARGO_PKG_VERSION").to_owned(),
                 build_git_commit: zinder_runtime::BUILD_GIT_COMMIT.to_owned(),
                 capabilities: self.advertised_capabilities(),
@@ -169,6 +200,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             return Ok(Response::new(writer_status_response(
                 self.network,
                 None,
+                true,
                 &readiness_report,
                 &self.readiness,
             )));
@@ -176,24 +208,25 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
         // A parked writer reports its frozen fence while it still answers;
         // once its owner loop has stopped, readers still need the typed halt
         // rather than an unavailable control channel.
-        let chain_epoch = match CanonicalReadDeadline::from_request(&request)
-            .wait(self.current_chain_epoch())
+        let (chain_epoch, tip_confirmed) = match CanonicalReadDeadline::from_request(&request)
+            .wait(self.attested_chain_epoch())
             .await
         {
-            Ok(snapshot) => Some(snapshot.chain_epoch),
+            Ok((chain_epoch, tip_confirmed)) => (Some(chain_epoch), tip_confirmed),
             Err(_)
                 if matches!(
                     readiness_report.cause,
                     ReadinessCause::ReorgWindowExceeded { .. }
                 ) =>
             {
-                None
+                (None, true)
             }
             Err(status) => return Err(status),
         };
         Ok(Response::new(writer_status_response(
             self.network,
             chain_epoch,
+            tip_confirmed,
             &readiness_report,
             &self.readiness,
         )))
@@ -201,7 +234,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn visible_chain_events(
         &self,
-        request: Request<wallet::EventStreamStart>,
+        request: Request<chain::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
         let deadline = CanonicalReadDeadline::from_request(&request);
         let after_cursor = match request
@@ -209,9 +242,9 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             .position
             .ok_or_else(|| Status::invalid_argument("event stream start position is required"))?
         {
-            wallet::event_stream_start::Position::AfterCursor(cursor) => Some(cursor),
-            wallet::event_stream_start::Position::EarliestRetained(_) => None,
-            wallet::event_stream_start::Position::LiveTail(_) => {
+            chain::event_stream_start::Position::AfterCursor(cursor) => Some(cursor),
+            chain::event_stream_start::Position::EarliestRetained(_) => None,
+            chain::event_stream_start::Position::LiveTail(_) => {
                 let snapshot = deadline.wait(self.current_chain_epoch()).await?;
                 (snapshot.fence.chain_event_sequence() != 0)
                     .then(|| {
@@ -234,8 +267,8 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn mempool_snapshot(
         &self,
-        request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         let deadline = CanonicalReadDeadline::from_request(&request);
         let request = request.into_inner();
         // The owner captures the canonical fence before touching the mempool
@@ -248,7 +281,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
                 request.from_cursor,
             ))
             .await?;
-        let response = wallet::MempoolSnapshotResponse {
+        let response = chain::MempoolSnapshotResponse {
             chain_view: Some(chain_view_message(chain_epoch)),
             events_resume_cursor: page.events_resume_cursor,
             snapshot_age_millis: page.snapshot_age_millis,
@@ -274,7 +307,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
     async fn mempool_transaction(
         &self,
         request: Request<MempoolTransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         let deadline = CanonicalReadDeadline::from_request(&request);
         let transaction_id = transaction_id_from_rpc_hex(&request.into_inner().transaction_id)?;
         let (chain_epoch, entry) = deadline
@@ -287,10 +320,10 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             TransactionAbsence::at_epoch(chain_epoch, true)
                 .into_status("transaction is not visible in the live mempool index")
         })?;
-        Ok(Response::new(wallet::TransactionStatusResponse {
+        Ok(Response::new(chain::TransactionStatusResponse {
             chain_view: Some(chain_view_message(chain_epoch)),
-            location: Some(wallet::TransactionLocation {
-                location: Some(wallet::transaction_location::Location::InMempool(
+            location: Some(chain::TransactionLocation {
+                location: Some(chain::transaction_location::Location::InMempool(
                     zinder_proto::wire::mempool_entry_message(&entry),
                 )),
             }),
@@ -299,7 +332,7 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn mempool_events(
         &self,
-        request: Request<wallet::MempoolEventsRequest>,
+        request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         let deadline = CanonicalReadDeadline::for_mempool_events(&request);
         let request = request.into_inner();
@@ -317,8 +350,8 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
 
     async fn chain_value_pools_at_tip(
         &self,
-        request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         if !self
             .node_source
             .capabilities()
@@ -336,16 +369,29 @@ impl IngestControl for CanonicalIngestControlGrpcAdapter {
             .fetch_chain_value_pools_at_tip()
             .await
             .map_err(|error| status_from_source_error(&error))?;
-        Ok(Response::new(chain_value_pools_response(
-            snapshot.chain_epoch,
-            value_pools,
+        Ok(Response::new(chain_value_pools_at_tip_message(
+            ChainValuePoolsAtTip::from_source(snapshot.chain_epoch, value_pools),
         )))
     }
 }
 
 fn spawn_visible_chain_event_stream(
     canonical: CanonicalControlHandle,
+    after_cursor: Option<Vec<u8>>,
+) -> VisibleChainEventsStream {
+    spawn_visible_chain_event_stream_rereading_after(
+        canonical,
+        after_cursor,
+        EVENT_STREAM_IDLE_POLL_INTERVAL,
+    )
+}
+
+/// Streams retained chain events after `after_cursor`. While idle, the
+/// stream waits for the next commit, or `idle_reread` at most.
+fn spawn_visible_chain_event_stream_rereading_after(
+    canonical: CanonicalControlHandle,
     mut after_cursor: Option<Vec<u8>>,
+    idle_reread: Duration,
 ) -> VisibleChainEventsStream {
     let (event_sender, event_receiver) = mpsc::channel(16);
     let visibility = ChainTipVisibilityStage::EventSent.observe_from_now();
@@ -356,8 +402,20 @@ fn spawn_visible_chain_event_stream(
                 .await
             {
                 Ok(page) if page.events.is_empty() => {
+                    // The page's own fence, not the subscription's current
+                    // head: a commit made after the page was read but before
+                    // this task resumed must end the wait at once.
+                    let read_through = page.writer.fence.chain_event_sequence();
+                    let mut event_head = page.event_head;
                     tokio::select! {
-                        () = tokio::time::sleep(EVENT_STREAM_IDLE_POLL_INTERVAL) => {}
+                        () = tokio::time::sleep(idle_reread) => {}
+                        () = async {
+                            // A subscription whose store handle is gone waits
+                            // for the re-read instead of spinning.
+                            if event_head.wait_for_advance_past(read_through).await.is_none() {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
                         () = event_sender.closed() => return,
                     }
                 }
@@ -457,10 +515,10 @@ fn spawn_mempool_event_stream(
 
 fn canonical_event_message(
     event: CanonicalIngestEvent,
-) -> Result<wallet::ChainEventEnvelope, Status> {
+) -> Result<chain::ChainEventEnvelope, Status> {
     let event_body = match event.kind {
         CanonicalEventKind::Committed => {
-            wallet::chain_event_envelope::Event::ChainCommitted(wallet::ChainCommitted {
+            chain::chain_event_envelope::Event::ChainCommitted(chain::ChainCommitted {
                 committed: Some(chain_epoch_committed_message(
                     event.resulting_epoch,
                     event.committed_range,
@@ -474,8 +532,8 @@ fn canonical_event_message(
             let reverted_range = event.reverted_range.ok_or_else(|| {
                 Status::failed_precondition("retained reorg event has no reverted range")
             })?;
-            wallet::chain_event_envelope::Event::ChainReorged(wallet::ChainReorged {
-                reverted: Some(wallet::ChainRangeReverted {
+            chain::chain_event_envelope::Event::ChainReorged(chain::ChainReorged {
+                reverted: Some(chain::ChainRangeReverted {
                     chain_epoch: Some(chain_epoch_message(previous_epoch)),
                     start_height: reverted_range.start.value(),
                     end_height: reverted_range.end.value(),
@@ -487,7 +545,7 @@ fn canonical_event_message(
             })
         }
     };
-    Ok(wallet::ChainEventEnvelope {
+    Ok(chain::ChainEventEnvelope {
         cursor: event.cursor.as_bytes().to_vec(),
         event_sequence: event.cursor.event_sequence(),
         chain_view: Some(chain_view_message(event.resulting_epoch)),
@@ -498,8 +556,8 @@ fn canonical_event_message(
 fn chain_epoch_committed_message(
     chain_epoch: ChainEpoch,
     range: zinder_core::BlockHeightRange,
-) -> wallet::ChainEpochCommitted {
-    wallet::ChainEpochCommitted {
+) -> chain::ChainEpochCommitted {
+    chain::ChainEpochCommitted {
         chain_epoch: Some(chain_epoch_message(chain_epoch)),
         start_height: range.start.value(),
         end_height: range.end.value(),
@@ -530,27 +588,14 @@ impl FollowedNode {
 fn writer_status_response(
     network: Network,
     chain_epoch: Option<ChainEpoch>,
+    tip_confirmed: bool,
     readiness_report: &ReadinessReport,
     readiness: &ComposedReadiness,
 ) -> WriterStatusResponse {
-    let followed_node = FollowedNode::of(readiness);
     let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
-    let upstream_not_ready = if let ReadinessCause::UpstreamNotReady(detail) =
-        node_source_observation
-            .as_ref()
-            .unwrap_or(&readiness_report.cause)
-    {
-        Some(detail)
-    } else {
-        None
-    };
-    let upstream_tip = if followed_node.is_unavailable
-        || matches!(readiness_report.cause, ReadinessCause::NodeUnavailable(_))
-    {
-        None
-    } else {
-        upstream_tip_from_readiness(followed_node.target_height, upstream_not_ready)
-    };
+    let upstream_not_ready =
+        upstream_not_ready_detail(node_source_observation.as_ref(), readiness_report);
+    let upstream_tip = writer_upstream_tip(readiness, readiness_report);
     let gap_blocks = upstream_tip
         .as_ref()
         .and_then(|upstream_tip| upstream_tip.committed_height)
@@ -558,6 +603,15 @@ fn writer_status_response(
         .map(|(upstream_height, chain_epoch)| {
             upstream_height.saturating_sub(chain_epoch.visible_tip_height.value())
         });
+    let freshness = WriterAttestation::observe(
+        readiness,
+        chain_epoch,
+        upstream_tip.as_ref().map_or_default(|upstream_tip| {
+            upstream_heights(upstream_tip.committed_height, upstream_tip.estimated_height)
+        }),
+        tip_confirmed,
+    )
+    .map(|attestation| chain_freshness_message(&attestation.freshness()));
     let chain_view = chain_epoch.map(|chain_epoch| {
         let mut chain_view = chain_view_message(chain_epoch);
         chain_view.upstream_tip = upstream_tip;
@@ -573,6 +627,41 @@ fn writer_status_response(
         gap_blocks,
         upstream_not_ready: upstream_not_ready.map(ops::UpstreamNotReadyDetail::from),
         reorg_window_exceeded: readiness_report.cause.reorg_window_exceeded_detail(),
+        freshness,
+    }
+}
+
+/// Returns the node tip the writer reports: `None` while the writer cannot
+/// reach its node.
+pub(crate) fn writer_upstream_tip(
+    readiness: &ComposedReadiness,
+    readiness_report: &ReadinessReport,
+) -> Option<chain::UpstreamTip> {
+    let followed_node = FollowedNode::of(readiness);
+    if followed_node.is_unavailable
+        || matches!(readiness_report.cause, ReadinessCause::NodeUnavailable(_))
+    {
+        return None;
+    }
+    let node_source_observation = readiness.input_cause(ReadinessInput::NodeSource);
+    upstream_tip_from_readiness(
+        followed_node.target_height,
+        upstream_not_ready_detail(node_source_observation.as_ref(), readiness_report),
+    )
+}
+
+/// Returns the node-health probe's not-ready report, from its own input when
+/// it has one and otherwise from the composed cause.
+fn upstream_not_ready_detail<'cause>(
+    node_source_observation: Option<&'cause ReadinessCause>,
+    readiness_report: &'cause ReadinessReport,
+) -> Option<&'cause UpstreamNotReadyDetail> {
+    if let ReadinessCause::UpstreamNotReady(detail) =
+        node_source_observation.unwrap_or(&readiness_report.cause)
+    {
+        Some(detail)
+    } else {
+        None
     }
 }
 
@@ -585,37 +674,17 @@ fn writer_status_response(
 fn upstream_tip_from_readiness(
     followed_target: Option<u32>,
     upstream_not_ready: Option<&UpstreamNotReadyDetail>,
-) -> Option<wallet::UpstreamTip> {
+) -> Option<chain::UpstreamTip> {
     let committed_height = upstream_not_ready
         .and_then(|detail| detail.upstream_committed_height)
         .max(followed_target);
     let estimated_height = upstream_not_ready
         .and_then(|detail| detail.upstream_estimated_height)
         .map(|estimated| followed_target.map_or(estimated, |target| estimated.max(target)));
-    (committed_height.is_some() || estimated_height.is_some()).then_some(wallet::UpstreamTip {
+    (committed_height.is_some() || estimated_height.is_some()).then_some(chain::UpstreamTip {
         committed_height,
         estimated_height,
     })
-}
-
-fn chain_value_pools_response(
-    chain_epoch: ChainEpoch,
-    value_pools: ChainValuePools,
-) -> wallet::ChainValuePoolsAtTipResponse {
-    let source_tip = value_pools.source_tip;
-    wallet::ChainValuePoolsAtTipResponse {
-        chain_view: Some(chain_view_message(chain_epoch)),
-        pools: value_pools
-            .pools
-            .into_iter()
-            .map(|pool| wallet::ChainValuePool {
-                id: pool.id,
-                monitored: pool.monitored,
-                chain_value_zat: pool.chain_value_zat,
-            })
-            .collect(),
-        source_tip: Some(block_tip_message(source_tip.height, source_tip.hash)),
-    }
 }
 
 #[allow(
@@ -624,7 +693,9 @@ fn chain_value_pools_response(
 )]
 fn status_from_source_error(error: &SourceError) -> Status {
     match error {
-        SourceError::NodeUnavailable { reason } => Status::unavailable(reason.clone()),
+        SourceError::NodeUnavailable { reason } => {
+            status_for_reason(ops::ErrorReason::NodeUnavailable, reason.clone())
+        }
         SourceError::NodeRateLimited { .. } => RetryPushback::Backoff.apply(status_for_reason(
             ops::ErrorReason::NodeRateLimited,
             error.to_string(),
@@ -671,15 +742,15 @@ mod tests {
     use zinder_proto::{
         capabilities::INGEST_CONTROL_VISIBLE_CHAIN_EVENTS_V1,
         v1::{
+            chain::{
+                ChainEventEnvelope, MempoolEventEnvelope, MempoolEventsRequest,
+                MempoolSnapshotRequest, chain_event_envelope, mempool_event_envelope,
+                transaction_location,
+            },
             ingest::{
                 CanonicalWriterStatusRequest, MempoolTransactionRequest, ServerInfoRequest,
                 WriterPhase, WriterStatusRequest, canonical_control_client::CanonicalControlClient,
                 ingest_control_client::IngestControlClient, ingest_control_server::IngestControl,
-            },
-            wallet::{
-                ChainEventEnvelope, MempoolEventEnvelope, MempoolEventsRequest,
-                MempoolSnapshotRequest, chain_event_envelope, mempool_event_envelope,
-                transaction_location,
             },
         },
     };
@@ -706,8 +777,8 @@ mod tests {
     };
 
     use super::{
-        CanonicalIngestControlGrpcAdapter, canonical_event_message,
-        spawn_visible_chain_event_stream,
+        CanonicalIngestControlGrpcAdapter, canonical_event_message, confirms_epoch,
+        spawn_visible_chain_event_stream, spawn_visible_chain_event_stream_rereading_after,
     };
 
     fn assert_reorg_halt(status: &tonic::Status) {
@@ -929,6 +1000,132 @@ mod tests {
 
         drop(events);
         command_task.abort();
+        Ok(())
+    }
+
+    /// An idle chain-event stream sends a new commit's event at once, not on
+    /// its next re-read of the event log.
+    #[tokio::test]
+    async fn an_idle_chain_event_stream_sends_a_commit_without_waiting_for_its_reread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let published_sequence = writer
+            .canonical_primary()?
+            .event_fence()
+            .chain_event_sequence();
+        let (canonical, mut commands) = canonical_control_channel();
+        let (append, mut appends) = tokio::sync::mpsc::channel::<()>(1);
+        let owner = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    command = commands.recv() => {
+                        let Some(command) = command else {
+                            return Ok::<(), eyre::Report>(());
+                        };
+                        let store = writer.canonical_primary()?;
+                        let _read = crate::writer::control::answer_canonical_control_read(
+                            store,
+                            command,
+                            crate::writer::control::WriterStatusContext::CONFIRMED,
+                        );
+                    }
+                    Some(()) = appends.recv() => {
+                        writer.append_live_block(&chain)?;
+                    }
+                }
+            }
+        });
+        let after_cursor = CanonicalEventCursor::at(published_sequence)?
+            .as_bytes()
+            .to_vec();
+        let mut events = spawn_visible_chain_event_stream_rereading_after(
+            canonical,
+            Some(after_cursor),
+            Duration::from_hours(1),
+        );
+        // Let the stream read its empty page and start waiting.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.next())
+                .await
+                .is_err()
+        );
+
+        append.send(()).await?;
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .map_err(|_| "the idle stream waited for its re-read")?
+            .ok_or("the stream ended")??;
+        assert_eq!(event.event_sequence, published_sequence + 1);
+
+        drop(events);
+        owner.abort();
+        let _ = owner.await;
+        Ok(())
+    }
+
+    /// A commit made after the owner answered the stream's empty page, but
+    /// before the stream resumed, is sent at once too.
+    #[tokio::test]
+    async fn a_commit_between_an_empty_page_and_the_wait_is_sent_without_waiting_for_the_reread()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain =
+            zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let published_sequence = writer
+            .canonical_primary()?
+            .event_fence()
+            .chain_event_sequence();
+        let (canonical, mut commands) = canonical_control_channel();
+        let owner = tokio::spawn(async move {
+            let mut appended = false;
+            while let Some(command) = commands.recv().await {
+                let event_page = matches!(
+                    command,
+                    crate::writer::control::CanonicalControlCommand::IngestEventPage { .. }
+                );
+                let _read = crate::writer::control::answer_canonical_control_read(
+                    writer.canonical_primary()?,
+                    command,
+                    crate::writer::control::WriterStatusContext::CONFIRMED,
+                );
+                // On this single-threaded runtime the stream task cannot run
+                // before the append, so the commit lands between the reply
+                // and the stream's wait.
+                if event_page && !appended {
+                    writer.append_live_block(&chain)?;
+                    appended = true;
+                }
+            }
+            Ok::<(), eyre::Report>(())
+        });
+        let after_cursor = CanonicalEventCursor::at(published_sequence)?
+            .as_bytes()
+            .to_vec();
+        let mut events = spawn_visible_chain_event_stream_rereading_after(
+            canonical,
+            Some(after_cursor),
+            Duration::from_hours(1),
+        );
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .map_err(|_| "the stream waited for its re-read")?
+            .ok_or("the stream ended")??;
+        assert_eq!(event.event_sequence, published_sequence + 1);
+
+        drop(events);
+        owner.abort();
+        let _ = owner.await;
         Ok(())
     }
 
@@ -1348,7 +1545,7 @@ mod tests {
 
         let response = IngestControl::chain_value_pools_at_tip(
             &adapter,
-            Request::new(zinder_proto::v1::wallet::ChainValuePoolsAtTipRequest {}),
+            Request::new(zinder_proto::v1::chain::ChainValuePoolsAtTipRequest {}),
         )
         .await?
         .into_inner();
@@ -1391,7 +1588,7 @@ mod tests {
 
         let status = IngestControl::chain_value_pools_at_tip(
             &adapter,
-            Request::new(zinder_proto::v1::wallet::ChainValuePoolsAtTipRequest {}),
+            Request::new(zinder_proto::v1::chain::ChainValuePoolsAtTipRequest {}),
         )
         .await
         .err()
@@ -1410,6 +1607,41 @@ mod tests {
             .to_str()?
             .parse::<i32>()?;
         assert!((500..=1500).contains(&delay_ms));
+        fixture.shutdown().await
+    }
+
+    /// An unavailable node reaches the client as `UNAVAILABLE` with
+    /// `NODE_UNAVAILABLE`, so a query forwarding the read does not blame
+    /// ingest control.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unavailable_node_value_pool_read_carries_its_reason()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = shared_control_fixture().await?;
+        let source = MockNodeSource::empty()
+            .with_storage_mode(zinder_source::NodeStorageMode::Archive)
+            .with_capabilities(NodeCapabilities::new([NodeCapability::ChainValuePools])?);
+        source.set_fault(Some(MockNodeFault::unavailable("node is restarting")));
+        let adapter = CanonicalIngestControlGrpcAdapter::new(
+            zinder_core::Network::ZcashTestnet,
+            fixture.canonical.clone(),
+            fixture.mempool.clone(),
+            Arc::new(source),
+            ComposedReadiness::new(Readiness::default(), &[]),
+        );
+
+        let status = IngestControl::chain_value_pools_at_tip(
+            &adapter,
+            Request::new(zinder_proto::v1::chain::ChainValuePoolsAtTipRequest {}),
+        )
+        .await
+        .err()
+        .ok_or("an unavailable node must fail the value-pool read")?;
+
+        assert_eq!(status.code(), Code::Unavailable);
+        let error_info = tonic_types::StatusExt::get_details_error_info(&status)
+            .ok_or("the refusal omitted ErrorInfo")?;
+        assert_eq!(error_info.domain, zinder_proto::ZINDER_ERROR_DOMAIN);
+        assert_eq!(error_info.reason, "NODE_UNAVAILABLE");
         fixture.shutdown().await
     }
 
@@ -2072,7 +2304,7 @@ mod tests {
             .into_inner();
         assert!(matches!(
             writer_hit.location.and_then(|location| location.location),
-            Some(zinder_proto::v1::wallet::transaction_location::Location::InMempool(_))
+            Some(zinder_proto::v1::chain::transaction_location::Location::InMempool(_))
         ));
         fixture.shutdown().await
     }
@@ -2694,6 +2926,27 @@ mod tests {
             tip_metadata: ChainTipMetadata::empty(),
             created_at: UnixTimestampMillis::new(1_750_000_000_000),
         }
+    }
+
+    #[test]
+    fn a_tip_confirmation_counts_only_for_the_epoch_its_status_names() {
+        let chain_epoch = fixture_epoch(7, 10, 1);
+        let status = |chain_epoch_id, tip_unconfirmed| {
+            zinder_proto::v1::ingest::CanonicalWriterStatusResponse {
+                fence: Some(zinder_proto::v1::ingest::CanonicalWriterFence {
+                    chain_epoch_id,
+                    ..Default::default()
+                }),
+                tip_unconfirmed,
+                ..Default::default()
+            }
+        };
+        assert!(confirms_epoch(&status(7, false), &chain_epoch));
+        assert!(
+            !confirms_epoch(&status(6, false), &chain_epoch),
+            "a commit between the two reads voids the confirmation"
+        );
+        assert!(!confirms_epoch(&status(7, true), &chain_epoch));
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

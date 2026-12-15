@@ -27,6 +27,7 @@ Operators run the unified `zinder` binary (`services/zinder`):
 - `zinder snapshot` and `zinder backup`: export and restore edge snapshots and private backups ([Backups and edge snapshots](../runbooks/private-backups.md)).
 - `zinder config <print|validate>`: prints or validates the effective configuration across the active roles.
 - `zinder healthcheck`: probes the `/healthz` or `/readyz` endpoint for container health checks ([Container healthcheck](../reference/readiness.md#container-healthcheck)).
+- `zinder pir check` compares an [independent PIR service](../runbooks/private-wallet-lookup.md) with a lightwalletd endpoint. It reads public coverage metadata without starting a serving role.
 - `zinder dev darkside`: runs a scriptable in-memory test server for wallet SDKs ([Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci)).
 
 Inside those presets, Zinder separates storage writes from reads cleanly. A deployment keeps the RocksDB stores its runtimes need on one host filesystem. Each store has exactly one writer, and every other runtime opens it read-only as a RocksDB secondary.
@@ -36,10 +37,10 @@ Inside those presets, Zinder separates storage writes from reads cleanly. A depl
 | `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC, and optionally Indexer gRPC ([node source boundary](node-source-boundary.md)) | All |
 | `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store | Canonical store, ingest control | `wallet`, `explorer` |
 | `zinder-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` |
-| `zinder-query` | Serves the native `WalletQuery` gRPC protocol and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast | `wallet`, `explorer` |
+| `zinder-query` | Serves the native `ChainIndex` and `WalletIndex` gRPC services on one listener and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast (on `postgres`, the canonical store with the writer's mempool tables and the node, serving `ChainIndex` alone) | `wallet`, `explorer`, and `light-wallet` on `postgres` |
 | `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
-| `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `WalletQuery`, optional `[node]` for tip observation | `explorer` (or standalone) |
-| `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `WalletQuery` | `explorer` (or standalone) |
+| `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `ChainIndex`, optional `[node]` for tip observation | `explorer` (or standalone) |
+| `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `ChainIndex` | `explorer` (or standalone) |
 
 `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also serve gRPC-Web on the same listener, with CORS for configured [browser origins](../reference/configuration.md#browser-access).
 
@@ -52,7 +53,27 @@ The three stores hold different things:
   spent outputs, address history, and balances. It is derived entirely from the
   canonical store and can be rebuilt from it.
 - The **materialized-view store** holds optional explorer aggregates, built by
-  `zinder-materializer`. It is rebuildable and isolated from wallet storage, so it never blocks wallet data reads when run separately. Under `zinder serve --preset explorer`, Explorer and Cipherscan share the supervisor's `/readyz` and fail-fast exit boundary.
+  `zinder-materializer`. It is rebuildable and isolated from wallet storage, so it never blocks wallet data reads when run separately.
+
+### Core and bundled roles
+
+The roles form two tiers:
+
+- **Core roles** build and serve the wallet index: `zinder-ingest`, `zinder-projector`, and `zinder-query`.
+- **Bundled roles** adapt that index for other consumers: `zinder-compat-lightwalletd`, `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-materializer`, which builds the Explorer's views.
+
+Each role also has an exit policy. Under a unified supervisor (`zinder serve` or `zinder index`), the policy and the roles the preset launches decide what the role's exit takes down:
+
+- A core role's exit drains every role, and the supervisor exits non-zero, so the orchestrator restarts the deployment.
+- `zinder-explorer`, `zinder-compat-cipherscan`, and `zinder-compat-lightwalletd` fail alone when `zinder-query` runs beside them. The supervisor withdraws the role's capabilities from `/healthz`, keeps every other role running, and restarts the role.
+- Without `zinder-query`, one of these roles is the deployment's only reader, as `zinder-explorer` is under `zinder serve` on PostgreSQL and `zinder-compat-lightwalletd` is in the `light-wallet` preset. Its exit drains every role.
+- The materializer always fails alone, and the supervisor restarts it. The Explorer keeps serving its canonical methods without the views.
+
+The supervisor restarts a role that fails alone after 1 second, then doubles the delay for each further failure in a row: 2, 4, 8, and 16 seconds. After 5 restarts in a row, it stops restarting the role. A run that lasts 5 minutes ends the row, so the next failure restarts after 1 second again. A role that waits to restart reports `state: "restarting"` in the supervisor's `/readyz`, and a role that stopped restarting reports `state: "exited"` with the reason.
+
+The supervisor's `/readyz` waits for every role whose exit drains every role, and for `zinder-compat-lightwalletd` wherever it runs ([Supervisor endpoint](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index)). Deployments route the lightwalletd port behind `/readyz`, so the deployment leaves rotation while lightwalletd compatibility restarts. If it stops restarting, the supervisor drains every role and exits non-zero, so the orchestrator restarts the deployment instead of keeping it out of rotation for good. Any other role that fails alone never holds `/readyz`, so a fault in that role never takes the wallet listeners out of rotation. In the `explorer` preset, `/readyz` can therefore report ready before the Explorer and Cipherscan listen, and while they restart. Watch `zinder_supervisor_role_ready` and `zinder_supervisor_role_restarts_total` for each role whose port you route to.
+
+One table in `services/zinder/src/roles.rs` defines every role: its name, service name, tier, entry point, startup gate, exit policy, readiness rule, and configuration. The configuration columns name the role sections the role reads, the gRPC endpoints it serves to and calls on the roles beside it, how the supervisor validates its configuration, and the function in `services/zinder/src/config/role_wiring.rs` that cuts its configuration from the shared one. A new bundled role adds one row and that function, a `RoleSection` for its own configuration section, if it has one, and its place in the presets that launch it.
 
 ### Logical architecture & presets
 
@@ -64,7 +85,7 @@ flowchart LR
     Canonical -. explorer preset .-> Materializer["zinder-materializer"]
     Materializer --> Views[("Materialized Views RocksDB")]
     Projector --> Wallet[("Wallet RocksDB")]
-    Canonical --> Query["WalletQuery (:9102)"]
+    Canonical --> Query["ChainIndex + WalletIndex (:9102)"]
     Wallet --> Query
     Canonical --> Compat["CompactTxStreamer (:9067)"]
     Wallet -. wallet or explorer preset .-> Compat
@@ -184,7 +205,7 @@ Answer these questions in order. The first "yes" decides.
 5. **Is it an index that wallets need for correctness, such as a lookup by
    address?** Add it to the wallet projection (`zinder-wallet-projection` and
    `zinder-wallet-rocksdb`), with projector build and follow support, and
-   expose it through a `WalletQuery` method behind a capability.
+   expose it through a `WalletIndex` method behind a capability.
 6. **Is it an aggregate for explorers or analytics that can be rebuilt?** Add a
    `MaterializedViewConsumer` in `zinder-materialized-views`.
 7. **Is it another product's protocol shape?** Translate native facts in a
@@ -213,4 +234,26 @@ Answer these questions in order. The first "yes" decides.
   live in the `wire` modules of `zinder-core` and `zinder-proto`, and tests
   reject duplicates. See
   [wire conventions](public-interfaces.md#wire-conventions).
+- **Dependencies follow tiers.** Every workspace package is published, core,
+  a core service (ingest, projector, query), a bundled integration (lightwalletd,
+  Cipherscan, or Explorer with its views and materializer), the `zinder`
+  composition root, or a tool (`zinder-bench`, `zinder-proto-codegen`,
+  `zinder-testkit`). Across normal and build dependencies, optional and
+  target-specific ones included:
+  - published crates depend only on published crates;
+  - core code never depends on an integration;
+  - an integration depends only on published and core crates, on
+    `zinder-query`'s serving API, and on its own product's crates;
+  - only `zinder` composes roles, so no package other than a tool depends
+    on a core service or on `zinder`, apart from an integration's use of
+    `zinder-query`;
+  - a tool may depend on any package, and nothing depends on a tool outside
+    its tests.
+
+  `scripts/check-dependency-boundary.py` holds the tier table and enforces
+  these rules over the dependency graph. It does not read source code.
+  `scripts/check-crate-file-boundary.py` closes the edge the graph cannot
+  show: from the compiler's dep-info, it rejects any crate that compiles or
+  includes another crate's file, so shared test fixtures live in
+  `zinder-testkit`.
 - **Explorer state is never required for wallet serving.**

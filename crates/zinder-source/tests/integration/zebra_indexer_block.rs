@@ -162,9 +162,7 @@ async fn start_block_source_with_control_plane(
 }
 
 fn fixture_block() -> Result<(BlockAndHash, zinder_source::SourceBlock)> {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../services/zinder-ingest/tests/fixtures/z3-regtest-block-1.json"
-    ))?;
+    let fixture: Value = serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
     let raw_block_hex = fixture["raw_block_hex"]
         .as_str()
         .ok_or_else(|| eyre::eyre!("fixture raw block must be a string"))?;

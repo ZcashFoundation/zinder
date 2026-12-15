@@ -1,0 +1,7 @@
+kind: changed
+body: With the RocksDB storage engine, when the primary node's `indexer_grpc_addr` is set, the canonical writer subscribes to the node's chain-tip stream and observes a new block as soon as the node announces it, instead of on its next follow poll. The poll stays the fallback while the stream is down.
+time: 2026-12-13T07:27:17Z
+custom:
+    Bump: patch
+    PR: "1178"
+    Upgrade: compatible

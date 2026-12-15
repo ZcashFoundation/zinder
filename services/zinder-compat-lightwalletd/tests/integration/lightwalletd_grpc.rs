@@ -16,7 +16,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::net::TcpListener;
@@ -35,7 +35,7 @@ use zinder_compat_lightwalletd::{
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, BlockSelector, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastRejected, BroadcastRejectionReason, BroadcastUnknown,
-    ChainEpochId, CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata,
+    ChainEpochId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, Network, NetworkUpgradeActivations, RawTransactionBytes,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, StandardFee, SubtreeRootHash, SubtreeRootIndex,
@@ -53,9 +53,9 @@ use zinder_proto::compat::lightwalletd::{
 };
 
 use zinder_query::{
-    ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
-    DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock, FullBlockStream,
-    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
+    ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch,
+    CompactBlockRange, DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock,
+    FullBlockStream, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
     RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
     StorageReadError, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
     TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
@@ -433,12 +433,13 @@ async fn tip_calls_refuse_an_old_tip_while_the_node_reports_it_is_behind() -> ey
         zinder_proto::v1::ingest::WriterStatusResponse {
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
-            chain_view: Some(zinder_proto::v1::wallet::ChainView {
-                upstream_tip: Some(zinder_proto::v1::wallet::UpstreamTip {
+            chain_view: Some(zinder_proto::v1::chain::ChainView {
+                coverage: None,
+                upstream_tip: Some(zinder_proto::v1::chain::UpstreamTip {
                     committed_height: Some(tip),
                     estimated_height: None,
                 }),
-                ..zinder_proto::v1::wallet::ChainView::default()
+                ..zinder_proto::v1::chain::ChainView::default()
             }),
             upstream_not_ready: node_health_reason.map(|reason| {
                 // Zebra's `/ready` reports carry no heights; the writer
@@ -539,6 +540,7 @@ async fn lightd_info_and_latest_block_follow_the_identity_contract() -> eyre::Re
         upgrade_height: 2,
         lightwallet_protocol_version: lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
         pq_transparent_support: false,
+        pq_compact_support: false,
     };
     assert_eq!(lightd_info, expected);
     assert!(lightd_info.estimated_height >= lightd_info.block_height);
@@ -3086,28 +3088,96 @@ async fn get_block_range_rejects_malformed_requests_before_streaming() -> eyre::
     };
     assert_eq!(status.code(), Code::InvalidArgument);
 
-    let Err(status) = adapter
-        .get_block_range(Request::new(lightwalletd::BlockRange {
-            start: Some(lightwalletd::BlockId {
-                height: 1,
-                hash: Vec::new(),
-            }),
-            end: Some(lightwalletd::BlockId {
-                height: 1,
-                hash: Vec::new(),
-            }),
-            pool_types: vec![99, 0],
-        }))
-        .await
-    else {
-        return Err(eyre!("expected invalid-pool error, got a block stream"));
-    };
-    assert_eq!(status.code(), Code::Unknown);
-    assert_eq!(
-        status.message(),
-        "GetBlockRange: invalid pool type requested"
-    );
+    let pq = lightwalletd::PoolType::PqTransparent as i32;
+    for bad_pool_types in [
+        vec![99],
+        vec![pq, 99],
+        vec![99, pq],
+        vec![0],
+        vec![pq, 0],
+        vec![0, pq],
+        vec![99, 0],
+    ] {
+        assert_invalid_pool_types_rejected(&adapter, &bad_pool_types).await?;
+    }
 
+    Ok(())
+}
+
+#[allow(
+    deprecated,
+    reason = "Compatibility covers GetBlockRangeNullifiers alongside GetBlockRange and EncodedBlockRange."
+)]
+async fn assert_invalid_pool_types_rejected(
+    adapter: &LightwalletdGrpcAdapter<AcceptanceQuery>,
+    bad_pool_types: &[i32],
+) -> eyre::Result<()> {
+    let range = lightwalletd::BlockRange {
+        start: Some(lightwalletd::BlockId {
+            height: 1,
+            hash: Vec::new(),
+        }),
+        end: Some(lightwalletd::BlockId {
+            height: 1,
+            hash: Vec::new(),
+        }),
+        pool_types: bad_pool_types.to_vec(),
+    };
+    for status in [
+        adapter
+            .get_block_range(Request::new(range.clone()))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected get_block_range error for {bad_pool_types:?}"))?,
+        lightwalletd::EncodedBlockRange::get_encoded_block_range(
+            adapter,
+            Request::new(range.clone()),
+        )
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected get_encoded_block_range error for {bad_pool_types:?}"))?,
+        lightwalletd::EncodedBlockRange::get_encoded_block_range_frames(
+            adapter,
+            Request::new(range.clone()),
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            eyre!("expected get_encoded_block_range_frames error for {bad_pool_types:?}")
+        })?,
+        adapter
+            .get_block_range_nullifiers(Request::new(range.clone()))
+            .await
+            .err()
+            .ok_or_else(|| {
+                eyre!("expected get_block_range_nullifiers error for {bad_pool_types:?}")
+            })?,
+        lightwalletd::EncodedBlockRangeNullifiers::get_encoded_block_range_nullifiers(
+            adapter,
+            Request::new(range.clone()),
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            eyre!("expected get_encoded_block_range_nullifiers error for {bad_pool_types:?}")
+        })?,
+        lightwalletd::EncodedBlockRangeNullifiers::get_encoded_block_range_nullifier_frames(
+            adapter,
+            Request::new(range),
+        )
+        .await
+        .err()
+        .ok_or_else(|| {
+            eyre!("expected get_encoded_block_range_nullifier_frames error for {bad_pool_types:?}")
+        })?,
+    ] {
+        assert_eq!(status.code(), Code::InvalidArgument, "{bad_pool_types:?}");
+        assert_eq!(
+            status.message(),
+            "invalid pool type requested",
+            "{bad_pool_types:?}"
+        );
+    }
     Ok(())
 }
 
@@ -3143,7 +3213,7 @@ async fn get_block_nullifiers_retains_transparent_only_shells_unlike_range_nulli
             script_pub_key: vec![0x51],
         });
     shielded_tx.data.fee_zat = Some(10_000);
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         canonical_parent_hash(&block),
         block.block_time_seconds,
@@ -3267,7 +3337,7 @@ fn nullifier_parity_store() -> eyre::Result<AcceptanceStore> {
         return Err(eyre!("expected a mixed transaction and a Sapling deposit"));
     };
     deposit.data.fee_zat = Some(10_000);
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         canonical_parent_hash(&block),
         block.block_time_seconds,
@@ -3291,6 +3361,9 @@ async fn nullifier_range_pool_selection_matches_reference_transactions() -> eyre
 
     // Go lightwalletd v0.6.2 served the mixed transaction and Sapling output-only
     // deposit from nullifier_parity_store through its GetBlockRangeNullifiers handler.
+    // The four legacy unknown-pool cases ([99], [-1,99], [1,99], [99,4,4]) were removed
+    // from the parity fixture because Zinder aligns with lightwallet-protocol v0.7.0
+    // (zcash/zips#1530, lightwalletd#649) and rejects unknown pool values with INVALID_ARGUMENT.
     let cases: Vec<Case> = serde_json::from_str(include_str!(
         "fixtures/lightwalletd-v0.6.2-nullifier-pools.json"
     ))?;
@@ -3331,6 +3404,28 @@ async fn nullifier_range_pool_selection_matches_reference_transactions() -> eyre
                 .into_inner();
             assert_eq!(&single, block);
         }
+    }
+    let pq = lightwalletd::PoolType::PqTransparent as i32;
+    for rejected in [
+        vec![99],
+        vec![-1, 99],
+        vec![1, 99],
+        vec![99, 4, 4],
+        vec![pq, 99],
+        vec![99, pq],
+        vec![0],
+        vec![pq, 0],
+        vec![0, pq],
+    ] {
+        let status = adapter
+            .get_block_range_nullifiers(Request::new(lightwalletd::BlockRange {
+                pool_types: rejected.clone(),
+                ..block_range_request(1, 1)
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected INVALID_ARGUMENT for {rejected:?}"))?;
+        assert_eq!(status.code(), Code::InvalidArgument, "{rejected:?}");
     }
     Ok(())
 }
@@ -3485,7 +3580,16 @@ struct EpochPinRecorder<Inner> {
 struct GatedChunkRead {
     range: BlockHeightRange,
     max_bytes: usize,
+    cancel: Option<Arc<AtomicBool>>,
     release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl GatedChunkRead {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
 }
 
 /// A gate on one read that tells the test when the read has reached it.
@@ -3726,7 +3830,7 @@ impl SyntheticView {
         synthetic_block_hash(height, self.branch_at(height))
     }
 
-    fn compact_block_at(&self, height: BlockHeight) -> Result<CompactBlockArtifact, QueryError> {
+    fn compact_block_at(&self, height: BlockHeight) -> Result<CompactBlock, QueryError> {
         let parent_height = height.value().saturating_sub(1);
         let block_id = BlockId::new(height, self.block_hash_at(height.value()));
         let chain_metadata = CompactChainMetadata {
@@ -3735,7 +3839,7 @@ impl SyntheticView {
             ironwood_commitment_tree_size: 0,
         };
         if self.sapling_outputs_per_block == 0 {
-            return Ok(CompactBlockArtifact::empty(
+            return Ok(CompactBlock::empty(
                 block_id,
                 self.block_hash_at(parent_height),
                 0,
@@ -3758,7 +3862,7 @@ impl SyntheticView {
                 ..CompactTransactionData::default()
             },
         };
-        CompactBlockArtifact::new(
+        CompactBlock::new(
             block_id,
             self.block_hash_at(parent_height),
             0,
@@ -3784,7 +3888,7 @@ impl SyntheticView {
         block_range: BlockHeightRange,
         order: HeightOrder,
         max_bytes: usize,
-    ) -> Result<(BlockHeightRange, Vec<CompactBlockArtifact>), QueryError> {
+    ) -> Result<(BlockHeightRange, Vec<CompactBlock>), QueryError> {
         let requested = block_range.into_iter().len();
         let maximum = usize::try_from(DEFAULT_MAX_COMPACT_BLOCK_RANGE.get()).unwrap_or(usize::MAX);
         if requested > maximum {
@@ -3930,7 +4034,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
         height: BlockHeight,
         at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<CompactBlock, QueryError> {
+    ) -> Result<CompactBlockAtEpoch, QueryError> {
         self.record(at_epoch_id);
         self.inner.compact_block_at(height, at_epoch_id).await
     }
@@ -3964,6 +4068,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
                     .send(GatedChunkRead {
                         range: block_range,
                         max_bytes,
+                        cancel: None,
                         release,
                     })
                     .is_ok()
@@ -4034,18 +4139,20 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         &self,
         request: zinder_store::EncodedCompactBlockRangeRequest,
         at_epoch_id: Option<ChainEpochId>,
-        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<zinder_store::EncodedCompactBlockRange>, QueryError> {
         if !self.expose_encoded_range {
             return Ok(None);
         }
         if let Some(gates) = self.gated_chunk_reads.clone() {
+            let read_cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let (release, gate) = tokio::sync::oneshot::channel();
                 if gates
                     .send(GatedChunkRead {
                         range: request.range,
                         max_bytes: request.max_bytes,
+                        cancel: read_cancel,
                         release,
                     })
                     .is_ok()
@@ -5670,7 +5777,7 @@ async fn get_subtree_roots_serves_non_empty_orchard_and_ironwood() -> eyre::Resu
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(completing_height.value());
     let completing_block = fixture_block(&chain, completing_height)?;
     let chain = chain
-        .with_compact_block_artifact(CompactBlockArtifact::empty(
+        .with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(completing_block.height, completing_block.hash),
             completing_block.parent_hash,
             completing_block.block_time_seconds,
@@ -5773,7 +5880,7 @@ fn writer_with_sapling_tree_size(
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(completing_height.value());
     let completing_block = fixture_block(&chain, completing_height)?;
     let chain = chain
-        .with_compact_block_artifact(CompactBlockArtifact::empty(
+        .with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(completing_block.height, completing_block.hash),
             completing_block.parent_hash,
             completing_block.block_time_seconds,
@@ -6625,7 +6732,7 @@ pub(super) fn floor_with_completed_subtree_writer(
         .extend_blocks(2)
         .with_raw_blob_retention(retention);
     for block in chain.blocks().to_vec() {
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             canonical_parent_hash(&block),
             block.block_time_seconds,
@@ -6664,7 +6771,7 @@ fn first_block_above_floor_writer() -> eyre::Result<(CanonicalWriterFixture, Cha
         orchard_action_count: 1,
         ..TransactionComponentCounts::EMPTY
     };
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         BlockId::new(retained_block.height, retained_block.hash),
         retained_block.parent_hash,
         retained_block.block_time_seconds,
@@ -6855,7 +6962,8 @@ fn mixed_pool_transaction_rows(
         orchard_action_count: 1,
         ironwood_action_count: 1,
         sprout_joinsplit_count: 0,
-        transparent_input_size_bytes: 0,
+        transparent_legacy_input_size_bytes: 0,
+        transparent_pq_input_size_bytes: 0,
         transparent_output_size_bytes: 0,
     };
     rows
@@ -6905,7 +7013,7 @@ where
 
     let mut chain_fixture = base_fixture;
     if has_explicit_compact_transactions {
-        chain_fixture = chain_fixture.with_compact_block_artifact(CompactBlockArtifact::new(
+        chain_fixture = chain_fixture.with_compact_block_artifact(CompactBlock::new(
             BlockId::new(acceptance_block.height, acceptance_block.hash),
             Network::ZcashRegtest.genesis_hash(),
             acceptance_block.block_time_seconds,
@@ -6933,7 +7041,7 @@ where
 fn acceptance_compact_block_artifact_at(
     block: &zinder_testkit::FixtureBlock,
     rows: &[FixtureTransactionRows],
-) -> eyre::Result<CompactBlockArtifact> {
+) -> eyre::Result<CompactBlock> {
     let mut sapling_outputs = 0_u32;
     let mut orchard_actions = 0_u32;
     let mut ironwood_actions = 0_u32;
@@ -6985,10 +7093,11 @@ fn acceptance_compact_block_artifact_at(
                     .collect(),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: Vec::new(),
+                ..CompactTransactionData::default()
             },
         });
     }
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,

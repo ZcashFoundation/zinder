@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use eyre::{Result, ensure, eyre};
 use zinder_core::{
     BlockHeight, BlockId, ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactShieldedAction, CompactTransaction, CompactTransactionData, NetworkUpgradeActivations,
     ShieldedProtocol, TransactionId,
 };
@@ -97,7 +97,7 @@ pub fn with_note_commitments(
                 block.hash,
                 format!("note-commitment-coinbase-{}", block.height.value()).into_bytes(),
             ))
-            .with_compact_block_artifact(CompactBlockArtifact::new(
+            .with_compact_block_artifact(CompactBlock::new(
                 BlockId::new(block.height, block.hash),
                 previous_block_hash,
                 block.block_time_seconds,

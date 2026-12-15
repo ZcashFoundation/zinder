@@ -5,7 +5,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Server};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
-use zinder_core::{BlockHeight, CompactBlockArtifact, Network, NetworkUpgradeActivations};
+use zinder_core::{BlockHeight, CompactBlock, Network, NetworkUpgradeActivations};
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
@@ -95,7 +95,7 @@ pub(super) fn scanner_chain(
                 }
             }
         }
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
+        chain = chain.with_compact_block_artifact(CompactBlock::new(
             parts.block_id,
             parts.previous_block_hash,
             parts.time,

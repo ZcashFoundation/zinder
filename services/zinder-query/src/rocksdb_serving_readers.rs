@@ -21,16 +21,17 @@ use parking_lot::RwLock;
 use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
     TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
     CanonicalStoreError, ChainEventEnvelope, ChainEventHistoryRequest, ChainEventStreamFamily,
-    ChainEventStreamResume, CompactBlockSpliceSelection, DisplacedBlockCursor,
-    DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
+    ChainEventStreamResume, ChainEventsResumePoint, CompactBlockSpliceSelection,
+    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
     EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
     HeightOrder, RawBlobRetention, RocksDbCanonicalSecondary, ServedTreeState, StreamCursorTokenV1,
     TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
@@ -64,16 +65,20 @@ pub struct RocksDbCanonicalReader {
 }
 
 /// State one reader generation shares with its clones.
-#[derive(Default)]
 struct GenerationState {
+    /// Last block of each settled segment sealed at admission, in height
+    /// order.
+    sealed_segment_ends: Arc<[BlockId]>,
+    /// Oldest chain event retained at admission.
+    oldest_retained_event_sequence: u64,
     latest_tree_state_checkpoint: OnceCell<Arc<CachedTreeState>>,
     #[cfg(test)]
     storage_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl RocksDbCanonicalReader {
-    /// Admits `secondary` at its current fence, reading the chain epoch it
-    /// serves there on the calling thread.
+    /// Admits `secondary` at its current fence, reading the chain epoch and
+    /// event retention floor it serves there on the calling thread.
     ///
     /// The caller must not catch the secondary up while the reader holds it.
     /// Taking ownership of the handle, or of the only other `Arc` to it,
@@ -88,10 +93,19 @@ impl RocksDbCanonicalReader {
     ) -> Result<Self, StorageReadError> {
         let secondary = secondary.into();
         let chain_epoch = secondary.chain_epoch().map_err(canonical_read_error)?;
+        let oldest_retained_event_sequence = secondary
+            .canonical_event_retention_floor()
+            .map_err(canonical_read_error)?;
         Ok(Self {
+            generation: Arc::new(GenerationState {
+                sealed_segment_ends: secondary.sealed_segment_ends(),
+                oldest_retained_event_sequence,
+                latest_tree_state_checkpoint: OnceCell::new(),
+                #[cfg(test)]
+                storage_reads: std::sync::atomic::AtomicUsize::new(0),
+            }),
             secondary,
             chain_epoch,
-            generation: Arc::default(),
         })
     }
 
@@ -266,11 +280,15 @@ pub struct RocksDbLockedCanonicalReader {
     network: Network,
     activation_schedule: Option<CanonicalActivationSchedule>,
     raw_blob_retention: RawBlobRetention,
+    reorg_window_blocks: u32,
     event_fence: CanonicalEventFence,
     chain_epoch: ChainEpoch,
     epoch_guard: LockedEpochGuard,
     history_bounds: CanonicalHistoryBounds,
     history_predecessor_digest: [u8; 32],
+    sealed_segment_ends: Arc<[BlockId]>,
+    oldest_retained_event_sequence: u64,
+    stream_token_authenticator: zinder_store::StreamTokenAuthenticator,
 }
 
 impl RocksDbLockedCanonicalReader {
@@ -286,11 +304,17 @@ impl RocksDbLockedCanonicalReader {
             network: guard.network(),
             activation_schedule: guard.network_upgrade_schedule().cloned(),
             raw_blob_retention: guard.raw_blob_retention(),
+            reorg_window_blocks: guard.reorg_policy().reorg_window_blocks(),
             event_fence: guard.event_fence(),
             chain_epoch,
             epoch_guard: LockedEpochGuard::Exact(chain_epoch),
             history_bounds: guard.history_bounds(),
             history_predecessor_digest: guard.history_predecessor_digest(),
+            sealed_segment_ends: guard.sealed_segment_ends(),
+            oldest_retained_event_sequence: guard
+                .canonical_event_retention_floor()
+                .map_err(canonical_read_error)?,
+            stream_token_authenticator: guard.stream_token_authenticator(),
             secondary,
         })
     }
@@ -507,10 +531,18 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             &self,
             epoch_id: ChainEpochId,
         ) -> Result<Option<ChainEpoch>, StorageReadError> {
-            self.read(move |secondary| match secondary.chain_epoch_at(epoch_id) {
-                Ok(epoch) => Ok(Some(epoch)),
-                Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => Ok(None),
-                Err(error) => Err(error),
+            // A locked secondary can catch up past this reader's fence while
+            // a retained-prefix guard still admits the read.
+            let fence_epoch_id = self.chain_epoch.id;
+            self.read(move |secondary| {
+                if epoch_id > fence_epoch_id {
+                    return Ok(None);
+                }
+                match secondary.chain_epoch_at(epoch_id) {
+                    Ok(epoch) => Ok(Some(epoch)),
+                    Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => Ok(None),
+                    Err(error) => Err(error),
+                }
             })
             .await
         }
@@ -584,7 +616,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn compact_block_by_hash(
             &self,
             block_hash: BlockHash,
-        ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Option<CompactBlock>, StorageReadError> {
             self.read(
                 move |secondary| match secondary.block_hash_lookup(block_hash)? {
                     BlockHashLookup::Resolved(block_id) => secondary
@@ -603,7 +635,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn compact_block_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Option<CompactBlock>, StorageReadError> {
             self.read(move |secondary| secondary.compact_block_at(height))
                 .await
         }
@@ -649,7 +681,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn compact_blocks_in_range(
             &self,
             range: BlockHeightRange,
-        ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Vec<CompactBlock>, StorageReadError> {
             self.read(move |secondary| secondary.compact_blocks_in_range(range))
                 .await
         }
@@ -659,7 +691,7 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             range: BlockHeightRange,
             order: HeightOrder,
             max_bytes: usize,
-        ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+        ) -> Result<Vec<CompactBlock>, StorageReadError> {
             self.read(move |secondary| {
                 secondary.compact_blocks_in_range_up_to(range, order, max_bytes)
             })
@@ -707,6 +739,27 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
                     location,
                     block_header: secondary.block_header_at(location.block_height)?,
                     transaction_blob,
+                }))
+            })
+            .await
+        }
+
+        async fn mined_transaction_without_body(
+            &self,
+            transaction_id: TransactionId,
+        ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+            self.read(move |secondary| {
+                // A miss is a proven absence for the reason `mined_transaction`
+                // gives. The transaction blob family is never read.
+                let Some(location) =
+                    secondary.transaction_location_or_proven_absence(transaction_id)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(IndexedTransaction {
+                    location,
+                    block_header: secondary.block_header_at(location.block_height)?,
+                    transaction_blob: None,
                 }))
             })
             .await
@@ -826,6 +879,29 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             self.stream_replay_facts(heights)
         }
 
+        async fn block_spent_outputs_within_budget(
+            &self,
+            height: BlockHeight,
+            max_script_bytes: u64,
+        ) -> Result<Option<BlockSpentOutputsWithinBudget>, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.block_spent_outputs_within_budget(height, max_script_bytes)
+            })
+            .await
+        }
+
+        async fn block_spent_output_values_at_heights(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<BlockSpentOutputValues>>, StorageReadError> {
+            if heights.is_empty() {
+                return Ok(Vec::new());
+            }
+            let heights = heights.to_vec();
+            self.read(move |secondary| secondary.block_spent_output_values_at_heights(&heights))
+                .await
+        }
+
         async fn stored_final_note_commitment_roots_in_range(
             &self,
             range: BlockHeightRange,
@@ -914,6 +990,14 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
                 secondary.resolve_wallet_chain_event_stream_start(&start, requested_family)
             })
             .await
+        }
+
+        async fn wallet_chain_event_resume_point(
+            &self,
+            family: ChainEventStreamFamily,
+        ) -> Result<ChainEventsResumePoint, StorageReadError> {
+            self.read(move |secondary| secondary.wallet_chain_event_resume_point(family))
+                .await
         }
         }
     };
@@ -1016,6 +1100,10 @@ impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
         self.raw_blob_retention
     }
 
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.reorg_window_blocks)
+    }
+
     fn event_fence(&self) -> CanonicalEventFence {
         self.event_fence
     }
@@ -1031,6 +1119,18 @@ impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         Some(self.history_predecessor_digest)
     }
+
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        sealed_tip_at_or_below(&self.sealed_segment_ends, height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.oldest_retained_event_sequence
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        Some(self.stream_token_authenticator.clone())
+    }
 });
 
 impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
@@ -1044,6 +1144,10 @@ impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
 
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.secondary.raw_blob_retention()
+    }
+
+    fn reorg_window_blocks(&self) -> Option<u32> {
+        Some(self.secondary.reorg_policy().reorg_window_blocks())
     }
 
     fn event_fence(&self) -> CanonicalEventFence {
@@ -1061,7 +1165,29 @@ impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         Some(self.secondary.history_predecessor_digest())
     }
+
+    fn sealed_tip_at_or_below(&self, height: BlockHeight) -> Option<BlockId> {
+        sealed_tip_at_or_below(&self.generation.sealed_segment_ends, height)
+    }
+
+    fn oldest_retained_event_sequence(&self) -> u64 {
+        self.generation.oldest_retained_event_sequence
+    }
+
+    fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
+        Some(self.secondary.stream_token_authenticator())
+    }
 });
+
+/// Returns the highest of `sealed_segment_ends`, which are in height order,
+/// at or below `height`.
+fn sealed_tip_at_or_below(sealed_segment_ends: &[BlockId], height: BlockHeight) -> Option<BlockId> {
+    let ending_at_or_below = sealed_segment_ends.partition_point(|end| end.height <= height);
+    sealed_segment_ends
+        .get(..ending_at_or_below)?
+        .last()
+        .copied()
+}
 
 /// A [`WalletProjectionReader`] over one admitted `RocksDB` wallet secondary.
 ///
@@ -1283,6 +1409,9 @@ pub fn map_canonical_store_error(error: CanonicalStoreError) -> StorageReadError
         CanonicalStoreError::CanonicalEventCursorMalformed { reason } => {
             StorageReadError::ChainEventCursorInvalid { reason }
         }
+        CanonicalStoreError::CanonicalEventCursorStoreReplaced { reason } => {
+            StorageReadError::ChainEventStoreReplaced { reason }
+        }
         CanonicalStoreError::CanonicalEventCursorUnknownVersion { .. } => {
             StorageReadError::ChainEventCursorInvalid {
                 reason: "cursor version is unsupported",
@@ -1391,5 +1520,55 @@ mod tests {
             .into_inner();
         let secondary_reader = RocksDbCanonicalReader::new(owned_secondary)?;
         assert_stream_preserves_request_order(&secondary_reader, &chain, &requested_heights).await
+    }
+
+    #[tokio::test]
+    async fn a_locked_reader_answers_no_epoch_above_its_fence_after_catch_up() -> eyre::Result<()> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(4);
+        let activations = sample_regtest_upgrade_activations();
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let (canonical_secondary, _wallet) = writer.serving_store_fixture()?.take_readers()?;
+        let shared_secondary = Arc::new(RwLock::new(canonical_secondary));
+        let exact_reader = RocksDbLockedCanonicalReader::from_guard(
+            Arc::clone(&shared_secondary),
+            &shared_secondary.read(),
+        )?;
+        let fence = exact_reader.chain_epoch();
+        let prefix_reader = RocksDbLockedCanonicalReader::from_guard_for_epoch(
+            Arc::clone(&shared_secondary),
+            &shared_secondary.read(),
+            Some(fence.id),
+        )?;
+
+        writer.append_live_block(&chain)?;
+        let _ = shared_secondary.write().try_catch_up()?;
+        let appended_epoch_id = shared_secondary.read().chain_epoch()?.id;
+        eyre::ensure!(
+            appended_epoch_id > fence.id,
+            "the secondary caught up past the fence"
+        );
+
+        assert_eq!(prefix_reader.chain_epoch_at(fence.id).await?, Some(fence));
+        for absent in [0, appended_epoch_id.value(), u64::MAX] {
+            assert_eq!(
+                prefix_reader
+                    .chain_epoch_at(ChainEpochId::new(absent))
+                    .await?,
+                None,
+                "epoch {absent}"
+            );
+        }
+        let exact_answer = exact_reader.chain_epoch_at(appended_epoch_id).await;
+        assert!(
+            matches!(
+                exact_answer,
+                Err(StorageReadError::ReaderInvalidated { .. })
+            ),
+            "an exact reader refuses reads after catch-up, got {exact_answer:?}"
+        );
+        Ok(())
     }
 }

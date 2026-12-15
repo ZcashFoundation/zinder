@@ -5,7 +5,7 @@ use prost::{
     encoding::{WireType, decode_key, decode_varint, encode_key, encode_varint},
 };
 use zinder_core::{
-    BlockHeight, CompactBlockArtifact, CompactShieldedAction,
+    BlockHeight, CompactBlock, CompactShieldedAction,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::compat::lightwalletd;
@@ -33,6 +33,8 @@ const COMPACT_TX_TAG_ACTIONS: u32 = 6;
 const COMPACT_TX_TAG_VIN: u32 = 7;
 const COMPACT_TX_TAG_VOUT: u32 = 8;
 const COMPACT_TX_TAG_IRONWOOD_ACTIONS: u32 = 9;
+const COMPACT_TX_TAG_PQ_VIN: u32 = 10;
+const COMPACT_TX_TAG_PQ_VOUT: u32 = 11;
 
 const ACTION_TAG_NULLIFIER: u32 = 1;
 const ACTION_TAG_CMX: u32 = 2;
@@ -62,7 +64,7 @@ pub struct EncodedShieldedBlock {
     pub has_unrepresentable_wire_fee: bool,
 }
 
-/// Encodes one canonical [`CompactBlockArtifact`] into the `Slab 0`
+/// Encodes one canonical [`CompactBlock`] into the `Slab 0`
 /// `DEFAULT_RANGE` protobuf payload, tracking wide fees when supplement-backed.
 ///
 /// # Errors
@@ -72,7 +74,7 @@ pub struct EncodedShieldedBlock {
 /// [`SettledShieldedSegmentError::PayloadLimitExceeded`] if the encoded block
 /// exceeds [`SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`].
 pub fn encode_default_shielded_block_with_options(
-    block: &CompactBlockArtifact,
+    block: &CompactBlock,
     allow_wide_fee_in_supplement: bool,
 ) -> Result<EncodedShieldedBlock, SettledShieldedSegmentError> {
     let mut presence = PoolPresenceMask::EMPTY;
@@ -110,6 +112,8 @@ pub fn encode_default_shielded_block_with_options(
             ironwood_actions: encode_shielded_actions(&scan.ironwood_actions),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         });
     }
     let metadata = block.chain_metadata();
@@ -536,7 +540,10 @@ fn validate_compact_tx_wire(
                 };
                 presence = presence.union(pool);
             }
-            COMPACT_TX_TAG_VIN | COMPACT_TX_TAG_VOUT => {
+            COMPACT_TX_TAG_VIN
+            | COMPACT_TX_TAG_VOUT
+            | COMPACT_TX_TAG_PQ_VIN
+            | COMPACT_TX_TAG_PQ_VOUT => {
                 return Err(SettledShieldedSegmentError::PayloadIntegrity(
                     "unexpected transparent field inside shielded segment".to_owned(),
                 ));

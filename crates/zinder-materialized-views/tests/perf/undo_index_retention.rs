@@ -518,6 +518,9 @@ impl FixtureBlock {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: self.height,
                 block_hash: self.block_hash,
                 previous_block_hash,

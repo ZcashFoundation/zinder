@@ -100,13 +100,11 @@ pub(super) async fn drop_leftover_schemas(database_url: &str, schemas: &[&str]) 
     Ok(())
 }
 
-const REGTEST_BLOCK_1: &str =
-    include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
+const REGTEST_BLOCK_1: &str = zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1;
 /// Mainnet block whose transaction at index 3 is a fully shielded Sapling
 /// transfer: one spend, two outputs, and no transparent inputs.
-const SAPLING_TRANSFER_BLOCK: &str = include_str!(
-    "../../../zinder-ingest/tests/fixtures/zcash-mainnet-sapling-spend-block-419202.json"
-);
+const SAPLING_TRANSFER_BLOCK: &str =
+    zinder_testkit::block_fixtures::ZCASH_MAINNET_SAPLING_SPEND_BLOCK_419202;
 const SAPLING_TRANSFER_INDEX: usize = 3;
 /// Offset of the first spend's nullifier in that version 4 transaction.
 ///

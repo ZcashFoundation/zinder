@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-default_repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+default_repository_root="$(CDPATH='' cd -- "$script_dir/.." && pwd)"
 changie_bin="${CHANGIE_BIN:-changie}"
 
 fail() {
@@ -416,6 +417,56 @@ validate_upgrade_line() {
   format_upgrade_class_line "$derived_class"
 }
 
+# A stable hotfix can consume its own fragment in the final commit. Rebuild
+# the notes with the current tools, even when CI runs on a later date.
+validate_hotfix_release_pr() (
+  local base="$1" head="$2" repo="$3" parent extra archive version heading release_date
+  local scratch work added rev
+  read -r _ parent extra <<< "$(git -C "$repo" rev-list --parents -1 "$head")"
+  [[ -n "$parent" && -z "$extra" ]] || fail "hotfix preparation requires one parent"
+  git -C "$repo" merge-base --is-ancestor "$base" "$parent" \
+    || fail "rebase the hotfix on the current PR base and regenerate the notes"
+  git -C "$repo" diff --quiet "$base" "$parent" -- .changie.yaml CHANGELOG.md .changes ':!.changes/unreleased/*.yaml' \
+    || fail "the hotfix must leave release history and Changie configuration intact"
+  git -C "$repo" diff --quiet --no-renames --diff-filter=a "$base" "$parent" -- '.changes/unreleased/*.yaml' \
+    || fail "the hotfix must preserve pending fragments"
+  added="$(git -C "$repo" diff --no-renames --name-only --diff-filter=A "$base" "$parent" -- '.changes/unreleased/*.yaml')"
+  grep -Eq '^\.changes/unreleased/[^/]+\.yaml$' <<< "$added" \
+    || fail "commit a new fragment before preparing the hotfix"
+  git -C "$repo" diff --quiet "$parent" "$head" -- . ':!.changes' ':!CHANGELOG.md' \
+    || fail "the final commit must contain only generated release notes"
+  archive="$(git -C "$repo" diff --no-renames --name-only --diff-filter=A "$parent" "$head" -- '.changes/v*.md')"
+  [[ "$archive" =~ ^\.changes/v([0-9]+\.[0-9]+\.[0-9]+)\.md$ ]] \
+    || fail "the final commit must add one stable release archive"
+  version="${BASH_REMATCH[1]}"
+  heading="$(git -C "$repo" show "$head:$archive" | sed -n '1p')"
+  release_date="${heading##* }"
+  [[ "$heading" == "## [$version] - $release_date" && "$release_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
+    || fail "invalid release heading in $archive"
+  python3 -c 'import datetime, sys; datetime.date.fromisoformat(sys.argv[1])' "$release_date" \
+    || fail "invalid release heading in $archive"
+
+  for rev in "$parent" "$head"; do
+    [[ "$(git -C "$repo" ls-tree -r "$rev" -- .changes .changie.yaml CHANGELOG.md | cut -d' ' -f1 | sort -u)" == 100644 ]] \
+      || fail "release notes and configuration must be regular files"
+  done
+  scratch="$(mktemp -d)"
+  trap 'rm -rf "$scratch"' EXIT
+  work="$scratch/repo"
+  git init -q "$work"
+  git -C "$repo" archive "$parent" -- . ':!scripts' | tar -xf - -C "$work"
+  mkdir "$work/scripts"
+  cp "$script_dir"/{prepare-changelog-release,validate-changelog,validate-release-tag,check-sdk-package-policy,check-sdk-dependency-requirement}.sh "$work/scripts/"
+  sed '/^versionFormat:/s/{{\.Time\.Format "2006-01-02"}}/'"$release_date"'/' \
+    "$work/.changie.yaml" > "$scratch/changie.yaml"
+  CHANGIE_BIN="$changie_bin" CHANGIE_CONFIG_PATH="$scratch/changie.yaml" \
+    bash "$work/scripts/prepare-changelog-release.sh" "$version" >/dev/null
+  git -C "$work" add -f .changes CHANGELOG.md
+  [[ "$(git -C "$work" write-tree --prefix=.changes/)" == "$(git -C "$repo" rev-parse "$head:.changes")" \
+    && "$(git -C "$work" rev-parse :CHANGELOG.md)" == "$(git -C "$repo" rev-parse "$head:CHANGELOG.md")" ]] \
+    || fail "hotfix notes differ from scripts/prepare-changelog-release.sh $version"
+)
+
 validate_pr() {
   [[ $# -ge 3 && $# -le 4 ]] || usage
   local base_commit="$1"
@@ -446,11 +497,18 @@ validate_pr() {
       "${base_commit}...${head_commit}"
   )
 
-  if [[ "$changed_fragment" != true ]] \
-    && ! grep -Fqx -- '- [x] No release note required' "$pr_body_file"
+  if [[ "$changed_fragment" == true ]] \
+    || grep -Fqx -- '- [x] No release note required' "$pr_body_file"
   then
-    fail "PR must change a present .changes/unreleased/*.yaml file or contain the exact checked declaration '- [x] No release note required'"
+    return 0
   fi
+
+  if ! git -C "$repository_root" diff --quiet "$base_commit...$head_commit" -- CHANGELOG.md; then
+    validate_hotfix_release_pr "$base_commit" "$head_commit" "$repository_root"
+    return 0
+  fi
+
+  fail "PR must change a present .changes/unreleased/*.yaml file, prepare a stable hotfix release from a parent commit with its fragment, or contain the exact checked declaration '- [x] No release note required'"
 }
 
 validate_release() {

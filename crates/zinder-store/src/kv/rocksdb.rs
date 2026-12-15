@@ -10,12 +10,15 @@ use std::{
 use parking_lot::Mutex;
 use rust_rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DB, DBCompressionType,
-    DEFAULT_COLUMN_FAMILY_NAME, Options, WriteBufferManager,
+    DEFAULT_COLUMN_FAMILY_NAME, LruCacheOptions, Options, WriteBufferManager,
     statistics::{StatsLevel, Ticker},
 };
 
 use self::properties::{record_cache_entries, record_level_gauges};
-use crate::{RocksDbResourceBudget, RocksDbStatisticsLevel};
+use crate::{
+    RocksDbResourceBudget, RocksDbStatisticsLevel,
+    canonical_store::settled_segments::cache::SharedSettledSegmentReaders,
+};
 
 const DIRECT_IO_COMPACTION_READAHEAD_BYTES: usize = 2 * 1024 * 1024;
 const NON_PRIMARY_MAX_FILE_OPENING_THREADS: i32 = 1;
@@ -180,12 +183,16 @@ impl std::fmt::Debug for SharedBlockCache {
     }
 }
 
-/// The cache and cumulative statistics shared by secondary generations of one store.
+/// The caches and cumulative statistics shared by secondary generations of one store.
+///
+/// On Unix, canonical secondaries can reuse settled segment readers when
+/// the store, measured prefix, and memory budget still match.
 #[derive(Clone)]
 pub struct SharedSecondaryResources {
     budget: RocksDbResourceBudget,
     block_cache: SharedBlockCache,
     options: Arc<Options>,
+    settled_segment_readers: SharedSettledSegmentReaders,
 }
 
 impl SharedSecondaryResources {
@@ -198,6 +205,7 @@ impl SharedSecondaryResources {
             budget,
             block_cache,
             options: Arc::new(options),
+            settled_segment_readers: SharedSettledSegmentReaders::default(),
         }
     }
 
@@ -216,18 +224,28 @@ impl SharedSecondaryResources {
     }
 }
 
+#[derive(Clone, Debug)]
+enum BlockCacheSource {
+    Private,
+    SpentOutputRecording,
+    Shared(SharedBlockCache),
+}
+
 /// The bounded resources one `RocksDB` open applies.
 ///
 /// A [`RocksDbResourceBudget`] converts into resources whose open builds a
 /// block cache of its own. [`Self::with_shared_block_cache`] instead opens the
 /// instance on a cache that other instances of the same store read through.
+/// [`Self::for_spent_output_recording`] opens the spent-output recorder's
+/// secondary with a private block cache sized for settled header indexes.
 /// A serving publisher passes a reference to its [`SharedSecondaryResources`]
 /// to share both the cache and statistics across secondary opens.
 #[derive(Clone)]
 pub struct RocksDbOpenResources {
     budget: RocksDbResourceBudget,
-    shared_block_cache: Option<SharedBlockCache>,
+    block_cache: BlockCacheSource,
     secondary_options: Option<Arc<Options>>,
+    settled_segment_readers: Option<SharedSettledSegmentReaders>,
 }
 
 impl RocksDbOpenResources {
@@ -243,9 +261,18 @@ impl RocksDbOpenResources {
         block_cache: &SharedBlockCache,
     ) -> Self {
         Self {
-            budget,
-            shared_block_cache: Some(block_cache.clone()),
-            secondary_options: None,
+            block_cache: BlockCacheSource::Shared(block_cache.clone()),
+            ..Self::from(budget)
+        }
+    }
+
+    /// Opens the recorder's secondary with a private cache whose shards can
+    /// retain settled header indexes within the existing block cache budget.
+    #[must_use]
+    pub fn for_spent_output_recording(budget: RocksDbResourceBudget) -> Self {
+        Self {
+            block_cache: BlockCacheSource::SpentOutputRecording,
+            ..Self::from(budget)
         }
     }
 
@@ -255,11 +282,18 @@ impl RocksDbOpenResources {
         self.budget
     }
 
+    /// Returns the settled segment reader cache shared across secondary
+    /// generations, when these resources come from
+    /// [`SharedSecondaryResources`].
+    pub(crate) const fn settled_segment_readers(&self) -> Option<&SharedSettledSegmentReaders> {
+        self.settled_segment_readers.as_ref()
+    }
+
     /// Validates the budget and, for a shared block cache, that the budget
     /// names the cache's capacity.
     pub fn validate(&self) -> Result<(), &'static str> {
         self.budget.validate()?;
-        if let Some(block_cache) = &self.shared_block_cache
+        if let BlockCacheSource::Shared(block_cache) = &self.block_cache
             && !block_cache.has_capacity(self.budget.block_cache_bytes)
         {
             return Err(
@@ -275,7 +309,7 @@ impl std::fmt::Debug for RocksDbOpenResources {
         formatter
             .debug_struct("RocksDbOpenResources")
             .field("budget", &self.budget)
-            .field("shared_block_cache", &self.shared_block_cache)
+            .field("block_cache", &self.block_cache)
             .finish_non_exhaustive()
     }
 }
@@ -284,8 +318,9 @@ impl From<&SharedSecondaryResources> for RocksDbOpenResources {
     fn from(resources: &SharedSecondaryResources) -> Self {
         Self {
             budget: resources.budget,
-            shared_block_cache: Some(resources.block_cache.clone()),
+            block_cache: BlockCacheSource::Shared(resources.block_cache.clone()),
             secondary_options: Some(Arc::clone(&resources.options)),
+            settled_segment_readers: Some(resources.settled_segment_readers.clone()),
         }
     }
 }
@@ -294,8 +329,9 @@ impl From<RocksDbResourceBudget> for RocksDbOpenResources {
     fn from(budget: RocksDbResourceBudget) -> Self {
         Self {
             budget,
-            shared_block_cache: None,
+            block_cache: BlockCacheSource::Private,
             secondary_options: None,
+            settled_segment_readers: None,
         }
     }
 }
@@ -506,8 +542,9 @@ pub fn open_bounded_rocksdb(
 ) -> Result<BoundedRocksDbOpen, rust_rocksdb::Error> {
     let RocksDbOpenResources {
         budget: rocksdb_resource_budget,
-        shared_block_cache,
+        block_cache,
         secondary_options,
+        settled_segment_readers: _,
     } = resources.into();
     if matches!(
         role,
@@ -515,10 +552,12 @@ pub fn open_bounded_rocksdb(
     ) {
         DB::list_cf(&Options::default(), role.store_path())?;
     }
-    let block_cache = shared_block_cache.map_or_else(
-        || build_block_cache(role.effective_block_cache_bytes(rocksdb_resource_budget)),
-        |shared| shared.cache,
-    );
+    let capacity_bytes = role.effective_block_cache_bytes(rocksdb_resource_budget);
+    let block_cache = match block_cache {
+        BlockCacheSource::Private => build_block_cache(capacity_bytes),
+        BlockCacheSource::SpentOutputRecording => build_recording_block_cache(capacity_bytes),
+        BlockCacheSource::Shared(shared) => shared.cache,
+    };
     let write_buffer_manager =
         build_write_buffer_manager(rocksdb_resource_budget.memtable_budget_bytes);
     let open_attempt = BoundedRocksDbOpenAttempt {
@@ -1122,6 +1161,22 @@ fn build_secondary_db_options(
 #[must_use]
 fn build_block_cache(capacity_bytes: u64) -> Cache {
     Cache::new_lru_cache(block_cache_capacity(capacity_bytes))
+}
+
+// RocksDB evicts an entry larger than its shard on release. Mainnet header
+// indexes exceed the 1 MiB default shard in the recorder's 64 MiB cache.
+fn recording_cache_shard_bits(capacity_bytes: usize) -> i32 {
+    const MIN_SHARD_BYTES: usize = 4 * 1024 * 1024;
+    let shards = (capacity_bytes / MIN_SHARD_BYTES).clamp(1, 64);
+    i32::try_from(shards.ilog2()).unwrap_or_default()
+}
+
+fn build_recording_block_cache(capacity_bytes: u64) -> Cache {
+    let capacity = block_cache_capacity(capacity_bytes);
+    let mut options = LruCacheOptions::default();
+    options.set_capacity(capacity);
+    options.set_num_shard_bits(recording_cache_shard_bits(capacity));
+    Cache::new_lru_cache_opts(&options)
 }
 
 fn block_cache_capacity(capacity_bytes: u64) -> usize {
@@ -2487,6 +2542,60 @@ mod tests {
             io_mode: bounded_open.io_mode,
             resource_budget: budget,
         });
+        Ok(())
+    }
+
+    #[test]
+    fn recording_cache_fits_header_indexes_at_smaller_budgets() {
+        const MIB: usize = 1024 * 1024;
+        for (capacity, bits) in [(4, 0), (7, 0), (8, 1), (12, 1), (64, 4), (256, 6), (512, 6)] {
+            assert_eq!(recording_cache_shard_bits(capacity * MIB), bits);
+        }
+    }
+
+    #[test]
+    fn recording_secondary_retains_blocks_larger_than_one_default_shard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let primary_path = root.path().join("primary");
+        let primary = open_rows_primary(&primary_path)?;
+        let rows = primary.db.cf_handle("rows").ok_or("rows must open")?;
+        let payload = vec![5; 2 * 1024 * 1024];
+        primary.db.put_cf(&rows, b"key", &payload)?;
+        primary.db.flush_cf(&rows)?;
+
+        let mut budget = RocksDbResourceBudget::for_local_tests();
+        budget.block_cache_bytes = 64 * 1024 * 1024;
+        for (name, resources, expected_hits) in [
+            ("default", RocksDbOpenResources::from(budget), 0),
+            (
+                "recorder",
+                RocksDbOpenResources::for_spent_output_recording(budget),
+                1,
+            ),
+        ] {
+            let secondary = open_bounded_rocksdb(
+                RocksDbOpenRole::Secondary {
+                    primary_path: &primary_path,
+                    secondary_path: &root.path().join(name),
+                },
+                resources,
+                rows_family,
+            )?;
+            assert_eq!(
+                usize_to_u64(secondary.block_cache.get_capacity()),
+                budget.block_cache_bytes
+            );
+            let hits = || {
+                secondary
+                    .statistics
+                    .get_ticker_count(Ticker::BlockCacheDataHit)
+            };
+            assert_eq!(read_row(&secondary)??.as_ref(), Some(&payload));
+            let hits_before = hits();
+            assert_eq!(read_row(&secondary)??.as_ref(), Some(&payload));
+            assert_eq!(hits() - hits_before, expected_hits, "{name}");
+        }
         Ok(())
     }
 }

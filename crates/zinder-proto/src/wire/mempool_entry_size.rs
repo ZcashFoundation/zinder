@@ -40,6 +40,13 @@ pub fn mempool_entry_encoded_len(entry: &MempoolEntry) -> usize {
     len
 }
 
+/// Returns the bytes `entry` takes in the repeated `entries` field of a
+/// `MempoolSnapshotResponse`, including its field key and length prefix.
+#[must_use]
+pub fn mempool_snapshot_entry_encoded_len(entry: &MempoolEntry) -> usize {
+    delimited(4, mempool_entry_encoded_len(entry))
+}
+
 fn chain_epoch_len(epoch: ChainEpoch) -> usize {
     let tip_len =
         |height: BlockHeight| uint(1, height.value().into()) + delimited(2, RPC_HASH_HEX_BYTES);
@@ -90,6 +97,29 @@ fn compact_scan_len(scan: &CompactTransactionData) -> usize {
                 delimited(
                     7,
                     uint(1, output.value_zat) + bytes(2, output.script_pub_key.len()),
+                )
+            })
+            .sum::<usize>()
+        + scan
+            .post_quantum_inputs
+            .iter()
+            .map(|input| {
+                delimited(
+                    8,
+                    delimited(1, HASH_BYTES) + uint(2, input.previous_output_index.into()),
+                )
+            })
+            .sum::<usize>()
+        + scan
+            .post_quantum_outputs
+            .iter()
+            .map(|output| {
+                delimited(
+                    9,
+                    uint(1, output.value_zat)
+                        + uint(2, output.format.into())
+                        + uint(3, output.scheme.into())
+                        + bytes(4, output.commitment.len()),
                 )
             })
             .sum::<usize>()

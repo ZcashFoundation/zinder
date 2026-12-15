@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, path::Path};
 use eyre::Result;
 use tempfile::TempDir;
 use zinder_materialized_views::{
+    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BLOCK_SUMMARY_SCHEMA,
     MaterializedViewConsumerName, MaterializedViewConsumerSchema, MaterializedViewRead,
     MaterializedViewStore, MaterializedViewStoreError, MaterializedViewStoreOptions,
     MaterializedViewStoreTable,
@@ -83,6 +84,26 @@ fn column_family_set(path: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
         .into_iter()
         .collect()
+}
+
+#[test]
+fn block_summaries_without_fee_coverage_are_refused_at_open() -> Result<()> {
+    const PREVIOUS: MaterializedViewConsumerSchema = MaterializedViewConsumerSchema::new(
+        BLOCK_SUMMARY_CONSUMER_NAME,
+        2,
+        &[BLOCK_SUMMARY_COLUMN_FAMILY],
+    );
+    let tempdir = TempDir::new()?;
+    drop(open(tempdir.path(), &[PREVIOUS])?);
+    assert!(matches!(
+        MaterializedViewStore::open(tempdir.path(), options(&[BLOCK_SUMMARY_SCHEMA])),
+        Err(MaterializedViewStoreError::ConsumerSchemaMismatch {
+            consumer,
+            persisted: Some(2),
+            running: 4,
+        }) if consumer == BLOCK_SUMMARY_CONSUMER_NAME.as_str()
+    ));
+    Ok(())
 }
 
 #[test]

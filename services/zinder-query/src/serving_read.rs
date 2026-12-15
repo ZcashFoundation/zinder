@@ -135,7 +135,9 @@ impl Replacement {
 /// pair the publisher publishes in its place. That retry happens only when
 /// the replacement answers `chain_epoch_id`: otherwise the read fails with
 /// [`QueryError::ChainEpochPinUnavailable`], and with its original storage
-/// error when no replacement is published in time. A multi-step read passes
+/// error when no replacement is published in time. A read pinned to a
+/// `PostgreSQL` snapshot whose tip a reorg replaced fails with
+/// [`QueryError::ChainEpochPinUnavailable`] at once. A multi-step read passes
 /// its own epoch so it never continues at another one.
 pub(crate) async fn read_pair<Output, Read, Reading>(
     slot: &WalletServingPairSlot,
@@ -183,6 +185,18 @@ where
         Err(error) if error.invalidates_reader() => error,
         outcome => return outcome,
     };
+    // A reorg that replaced a `PostgreSQL` pin's tip leaves no snapshot that
+    // serves it, so a pinned read is refused without waiting for one. The
+    // report keeps the slot from answering a later pin from the pair's
+    // cached epoch.
+    if let Some(pinned) = chain_epoch_id
+        && error.postgres_pin_lost_to_reorg().is_some()
+    {
+        slot.report_missing_table_file(&pair, &error);
+        return Err(QueryError::ChainEpochPinUnavailable {
+            chain_epoch_id: pinned,
+        });
+    }
     let Some(replacement) = slot
         .replace_missing_table_file_pair(pair, &error, || mode.capture(slot))
         .await

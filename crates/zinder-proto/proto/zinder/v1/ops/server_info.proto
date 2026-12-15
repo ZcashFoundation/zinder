@@ -1,6 +1,6 @@
 // Cross-service ServerInfo message shared by every Zinder gRPC surface.
 //
-// Per-service descriptors (WalletQuery.WalletServerInfo,
+// Per-service descriptors (ChainIndex.IndexServerInfo,
 // ExplorerQuery.ExplorerServerInfo) layer service-specific fields on top;
 // the message defined here is the common contract that orchestrators,
 // SDK generators, and CLI tooling consume.
@@ -14,7 +14,7 @@ package zinder.v1.ops;
 //
 // Every Zinder gRPC service that wants to advertise its identity and
 // capability set returns this message from a `ServerInfo` rpc. Some
-// services wrap it inside a richer descriptor (WalletQuery layers
+// services wrap it inside a richer descriptor (ChainIndex layers
 // reorg-window depth on top).
 message ServerInfo {
   // Network identifier: `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`.

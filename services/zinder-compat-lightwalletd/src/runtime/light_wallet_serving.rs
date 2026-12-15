@@ -19,12 +19,11 @@ use zinder_query::{
     WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,
 };
 use zinder_runtime::{
-    BearerToken, CanonicalFenceConvergence, CanonicalFenceConvergenceError,
-    CanonicalFenceConvergencePolicy, CanonicalFenceProbe, CanonicalFenceRelation,
-    CanonicalWriterStatusClient, ChainTipVisibilityObserver, ChainTipVisibilityStage, Readiness,
-    ReadinessCause, ReadinessState, WriterAttestation, classify_canonical_writer_fence,
-    converge_on_canonical_writer_fence, expected_writer_fence, refresh_within_stale_deadline,
-    writer_attests_network_upgrade_schedule,
+    CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
+    CanonicalFenceProbe, CanonicalFenceRelation, CanonicalWriterStatusClient, ChainEventWake,
+    ChainTipVisibilityObserver, ChainTipVisibilityStage, Readiness, ReadinessCause, ReadinessState,
+    WriterAttestation, classify_canonical_writer_fence, converge_on_canonical_writer_fence,
+    expected_writer_fence, refresh_within_stale_deadline, writer_attests_network_upgrade_schedule,
 };
 use zinder_store::{
     CanonicalActivationSchedule, CanonicalReorgPolicy, CanonicalStoreError,
@@ -92,13 +91,90 @@ async fn close_unpublished_generation<T: Send + 'static>(generation: Option<T>) 
 #[derive(Debug, thiserror::Error)]
 enum ConvergenceFailure {
     #[error("writer status transport failed: {0}")]
-    WriterStatusTransport(String),
+    WriterStatusTransport(#[source] tonic::Status),
     #[error("writer is ahead of the candidate secondary")]
     WriterAhead,
     #[error("writer fence diverged from the candidate secondary")]
     WriterFenceDiverged,
     #[error("candidate storage failed: {0}")]
     Storage(LightWalletServingError),
+}
+
+impl ConvergenceFailure {
+    /// Returns whether the failure describes only the candidate or the
+    /// writer-status RPC, so bootstrap tries the first generation again.
+    ///
+    /// Lag, a writer-status outage, and a candidate that opened, caught up,
+    /// or admitted its reader while compaction deleted a table file it had
+    /// just listed qualify. A diverged fence and every store refusal other
+    /// than a missing table file stay final.
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::WriterStatusTransport(_) | Self::WriterAhead => true,
+            Self::Storage(LightWalletServingError::Storage(source)) => {
+                source.is_missing_table_file()
+            }
+            Self::Storage(LightWalletServingError::Admission(source)) => {
+                matches!(source, StorageReadError::ReaderInvalidated { .. })
+            }
+            Self::WriterFenceDiverged
+            | Self::Storage(
+                LightWalletServingError::WriterStatus(_)
+                | LightWalletServingError::Runtime(_)
+                | LightWalletServingError::Teardown(_),
+            ) => false,
+        }
+    }
+
+    /// Returns whether the store records a smaller reorg window than the
+    /// reader requires, which a reopening writer may still raise.
+    fn awaits_reorg_window_raise(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(LightWalletServingError::Storage(source))
+                if source.awaits_reorg_window_raise()
+        )
+    }
+
+    /// Readiness a waiting bootstrap round publishes.
+    fn bootstrap_readiness(&self, lag_threshold: u64) -> ReadinessState {
+        match self {
+            Self::WriterStatusTransport(_) => {
+                ReadinessState::not_ready(ReadinessCause::WriterStatusUnavailable)
+            }
+            Self::WriterAhead => {
+                ReadinessState::replica_lagging(lag_threshold.saturating_add(1), None)
+            }
+            Self::WriterFenceDiverged => ReadinessState::not_ready(ReadinessCause::SchemaMismatch),
+            Self::Storage(_) => ReadinessState::not_ready(ReadinessCause::StorageUnavailable),
+        }
+    }
+
+    /// Stable label naming the cause, logged as `error_class`.
+    const fn class(&self) -> &'static str {
+        match self {
+            Self::WriterStatusTransport(_) => "writer_status_rpc",
+            Self::WriterAhead => "replica_behind",
+            Self::WriterFenceDiverged => "writer_fence_diverged",
+            Self::Storage(LightWalletServingError::Storage(_)) => "canonical_secondary",
+            Self::Storage(LightWalletServingError::Admission(_)) => "reader_admission",
+            Self::Storage(
+                LightWalletServingError::WriterStatus(_)
+                | LightWalletServingError::Runtime(_)
+                | LightWalletServingError::Teardown(_),
+            ) => "runtime",
+        }
+    }
+
+    /// The error a bootstrap that ends on this failure returns.
+    fn into_bootstrap_error(self) -> LightWalletServingError {
+        match self {
+            Self::Storage(error) => error,
+            failure @ (Self::WriterStatusTransport(_)
+            | Self::WriterAhead
+            | Self::WriterFenceDiverged) => LightWalletServingError::Runtime(failure.to_string()),
+        }
+    }
 }
 
 /// Readiness inputs and reader admission policy for light-wallet canonical serving.
@@ -112,6 +188,18 @@ impl LightWalletServingReadiness {
         Self {
             inputs: zinder_query::WalletServingReadiness::new(runtime),
         }
+    }
+
+    /// Starts as [`Self::new`] does, with the node probe's first observation
+    /// already reported, for tests of the storage admission alone.
+    #[cfg(test)]
+    pub(crate) fn with_node_observed(runtime: Readiness) -> Self {
+        let readiness = Self::new(runtime);
+        readiness.inputs.canonical_admission().publish_input(
+            zinder_runtime::ReadinessInput::NodeSource,
+            ReadinessCause::Ready,
+        );
+        readiness
     }
 
     pub(crate) fn dependencies(&self) -> zinder_query::WalletServingReadiness {
@@ -215,51 +303,43 @@ pub(crate) struct LightWalletPublisher {
     writer_attestation: WriterAttestation,
     /// Records how long each commit took to reach a published generation.
     visibility: ChainTipVisibilityObserver,
+    /// Refreshes as soon as the writer announces a commit.
+    chain_event_wake: ChainEventWake,
     #[cfg(test)]
     metrics_recorder: Option<Arc<metrics_exporter_prometheus::PrometheusRecorder>>,
 }
 
 impl LightWalletPublisher {
+    /// Converges, admits, and publishes the first generation, or returns
+    /// `None` once `shutdown` is cancelled, after closing any candidate it
+    /// opened on a blocking thread.
     pub(crate) async fn bootstrap(
         config: LightWalletServingConfig,
         readiness: LightWalletServingReadiness,
-        writer_status_endpoint: &str,
-        bearer_token: Option<&BearerToken>,
-    ) -> Result<(Self, CanonicalReaderSlot), LightWalletServingError> {
+        writer_status: CanonicalWriterStatusClient,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<(Self, CanonicalReaderSlot)>, LightWalletServingError> {
         let mut writer_status =
-            CanonicalWriterStatusClient::connect(writer_status_endpoint, bearer_token)
-                .await
-                .map_err(|error| LightWalletServingError::WriterStatus(error.to_string()))?
-                .with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
+            writer_status.with_request_timeout(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT);
         let resources = SharedSecondaryResources::new(config.resource_budget);
         let mut writer_attestation =
             WriterAttestation::new(config.network, config.staleness_ceiling)
                 .publishing_upgrade_park_to(readiness.dependencies().canonical_admission().clone());
-        let (candidate, attesting_status) = converge_candidate(
+        let Some((reader, attesting_status)) = admit_first_generation(
             &mut writer_status,
             &config,
-            CandidateGeneration {
-                resources: &resources,
-                generation: 0,
-            },
-            ServedReader {
+            &resources,
+            FirstGenerationServing {
                 attestation: &mut writer_attestation,
                 readiness: &readiness,
-                active: None,
+                shutdown,
             },
-            &CancellationToken::new(),
         )
-        .await
-        .and_then(|candidate| candidate.ok_or_else(candidate_unavailable))
-        .map_err(|failure| match failure {
-            ConvergenceFailure::Storage(error) => error,
-            failure @ (ConvergenceFailure::WriterStatusTransport(_)
-            | ConvergenceFailure::WriterAhead
-            | ConvergenceFailure::WriterFenceDiverged) => {
-                LightWalletServingError::Runtime(failure.to_string())
-            }
-        })?;
-        let reader = Arc::new(admit_generation(candidate, None).await?);
+        .await?
+        else {
+            return Ok(None);
+        };
+        let reader = Arc::new(reader);
         let slot = CanonicalReaderSlot::new(Arc::clone(&reader));
         let visible_height = reader.event_fence().visible_tip().height.value();
         let refusal = writer_attestation.observe(&attesting_status, Some(visible_height));
@@ -283,17 +363,30 @@ impl LightWalletPublisher {
             instance_memory_throttle: ResourceGaugeThrottle::for_instance_memory(),
             writer_attestation,
             visibility: ChainTipVisibilityStage::ReaderPublished.observe_from_now(),
+            chain_event_wake: ChainEventWake::none(),
             #[cfg(test)]
             metrics_recorder: None,
         };
-        publisher.record_resource_gauges().await;
-        Ok((publisher, slot))
+        publisher.maintain_readers().await;
+        Ok(Some((publisher, slot)))
+    }
+
+    /// Refreshes the served generation as soon as `wake` reports that the
+    /// writer committed, as well as on every catch-up interval.
+    #[must_use]
+    pub(crate) fn with_chain_event_wake(mut self, wake: ChainEventWake) -> Self {
+        self.chain_event_wake = wake;
+        self
     }
 
     /// Refreshes the served generation until `cancel` is cancelled, then
     /// closes the publisher's secondaries on a blocking thread once
     /// `serving_drained` is cancelled. The task fails when that teardown
     /// fails.
+    ///
+    /// A refresh runs every catch-up interval, but at least every half
+    /// staleness ceiling, when the chain-event wake reports a commit, and
+    /// when the staleness ceiling passes.
     pub(crate) fn spawn(
         mut self,
         cancel: CancellationToken,
@@ -312,6 +405,7 @@ impl LightWalletPublisher {
                     biased;
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep(refresh_interval) => {}
+                    () = self.chain_event_wake.announced() => {}
                     () = self.writer_attestation.stale_deadline().passed() => {}
                 }
                 let deadline = self.writer_attestation.stale_deadline();
@@ -326,7 +420,7 @@ impl LightWalletPublisher {
                     break;
                 }
                 self.writer_attestation.end_lapsed_allowance();
-                self.record_resource_gauges().await;
+                self.maintain_readers().await;
             }
             serving_drained.cancelled().await;
             tear_down_on_blocking_thread(self).await
@@ -427,12 +521,14 @@ impl LightWalletPublisher {
                 );
             }
         }
+        // The retired generation holds the candidate's secondary path. Once no
+        // request or read in flight holds it, the candidate is that same open
+        // secondary, caught up in place, instead of a new one opened on every
+        // commit.
+        let mut recycled = None;
         if let Some(retired) = self.retired.take() {
-            // A request or a read in flight still holds the retired
-            // generation, whose secondary path the candidate reopens.
-            let retired = match Arc::try_unwrap(retired).map(RocksDbCanonicalReader::into_secondary)
-            {
-                Ok(Ok(secondary)) => secondary,
+            match Arc::try_unwrap(retired).map(RocksDbCanonicalReader::into_secondary) {
+                Ok(Ok(secondary)) => recycled = Some(Box::new(secondary)),
                 Ok(Err(reader)) => {
                     self.retired = Some(Arc::new(reader));
                     return;
@@ -441,14 +537,6 @@ impl LightWalletPublisher {
                     self.retired = Some(retired);
                     return;
                 }
-            };
-            if let Err(error) = tokio::task::spawn_blocking(move || drop(retired)).await {
-                tracing::error!(
-                    target: "zinder::compat_lightwalletd",
-                    event = "light_wallet_serving_retired_generation_teardown_failed",
-                    error = %error,
-                    "retired light-wallet serving generation teardown failed"
-                );
             }
         }
         let candidate_generation = (self.active_generation + 1) % GENERATION_COUNT;
@@ -458,6 +546,7 @@ impl LightWalletPublisher {
             CandidateGeneration {
                 resources: &self.resources,
                 generation: candidate_generation,
+                recycled,
             },
             ServedReader {
                 attestation: &mut self.writer_attestation,
@@ -563,14 +652,13 @@ impl LightWalletPublisher {
         );
     }
 
-    /// Publishes shared cache usage, cumulative tickers, and once per throttle
-    /// interval the cache composition, per-column-family properties of the
-    /// active generation, and the summed memory of the active generation and
-    /// of a replaced one that requests still hold.
+    /// Publishes shared resource gauges. The periodic sweep also picks up
+    /// verified segments when the writer's fence has not moved, and samples
+    /// the active generation and any retired one that requests still hold.
     ///
     /// The memory sample looks up every table file's reader, so it runs on
     /// the blocking pool instead of the publisher task.
-    async fn record_resource_gauges(&self) {
+    async fn maintain_readers(&self) {
         self.resources
             .record_resource_gauges(StoreRole::CanonicalSecondary);
         if !self.instance_memory_throttle.should_sample() {
@@ -581,6 +669,7 @@ impl LightWalletPublisher {
         #[cfg(test)]
         let metrics_recorder = self.metrics_recorder.clone();
         let sampled = tokio::task::spawn_blocking(move || {
+            active.secondary().refresh_segment_verification();
             let sample = || {
                 active.secondary().record_block_cache_entry_gauges();
                 active.secondary().record_column_family_property_gauges();
@@ -630,6 +719,138 @@ impl LightWalletPublisher {
     }
 }
 
+/// Converges and admits the first generation, waiting out a writer the
+/// reader started ahead of.
+///
+/// A reader can start while the canonical writer still reopens its store or
+/// while its secondary trails the writer. Lag, a writer-status outage, and a
+/// table file that compaction deleted under the candidate therefore retry
+/// after the catch-up interval instead of ending bootstrap, and readiness
+/// reports why the reader is not serving yet. A store whose reorg window is
+/// still smaller than the reader's retries only until the writer first
+/// answers writer status, because the writer raises the window before it
+/// answers. Every other failure, such as a different network, a schema
+/// mismatch, or a diverged fence, ends bootstrap at once.
+///
+/// Returns `None` once `shutdown` is cancelled, after closing any candidate
+/// or admitted reader on a blocking thread.
+async fn admit_first_generation(
+    writer_status: &mut CanonicalWriterStatusClient,
+    config: &LightWalletServingConfig,
+    resources: &SharedSecondaryResources,
+    serving: FirstGenerationServing<'_>,
+) -> Result<Option<(RocksDbCanonicalReader, CanonicalWriterStatusResponse)>, LightWalletServingError>
+{
+    let FirstGenerationServing {
+        attestation,
+        readiness,
+        shutdown,
+    } = serving;
+    let mut waiting_on = None;
+    loop {
+        let converged = converge_candidate(
+            writer_status,
+            config,
+            CandidateGeneration {
+                resources,
+                generation: 0,
+                recycled: None,
+            },
+            ServedReader {
+                attestation: &mut *attestation,
+                readiness,
+                active: None,
+            },
+            shutdown,
+        )
+        .await;
+        let failure = match converged {
+            Ok(None) => return Ok(None),
+            Ok(Some((candidate, attesting_status))) => {
+                let admitted = admit_generation(candidate, None).await;
+                if shutdown.is_cancelled() {
+                    close_unpublished_generation(admitted.ok()).await;
+                    return Ok(None);
+                }
+                match admitted {
+                    Ok(reader) => return Ok(Some((reader, attesting_status))),
+                    Err(error) => ConvergenceFailure::Storage(error),
+                }
+            }
+            Err(failure) => failure,
+        };
+        let waits_out = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(None),
+            waits_out = bootstrap_waits_out(writer_status, &failure) => waits_out,
+        };
+        if !waits_out {
+            return Err(failure.into_bootstrap_error());
+        }
+        // A writer last seen parked keeps its halt while bootstrap waits.
+        readiness.publish_storage(
+            attestation
+                .remembered_halt()
+                .unwrap_or_else(|| failure.bootstrap_readiness(config.lag_threshold)),
+        );
+        let error_class = failure.class();
+        if waiting_on == Some(error_class) {
+            tracing::debug!(
+                target: "zinder::compat_lightwalletd",
+                event = "light_wallet_serving_bootstrap_waiting",
+                error_class,
+                error = %failure,
+                "first light-wallet generation is still waiting"
+            );
+        } else {
+            tracing::info!(
+                target: "zinder::compat_lightwalletd",
+                event = "light_wallet_serving_bootstrap_waiting",
+                error_class,
+                error = %failure,
+                "first light-wallet generation is waiting for the canonical writer"
+            );
+            waiting_on = Some(error_class);
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(None),
+            () = tokio::time::sleep(config.catchup_interval) => {}
+        }
+    }
+}
+
+/// The readiness the first generation publishes to, and the signal that
+/// ends its wait.
+struct FirstGenerationServing<'a> {
+    attestation: &'a mut WriterAttestation,
+    readiness: &'a LightWalletServingReadiness,
+    shutdown: &'a CancellationToken,
+}
+
+/// Returns whether bootstrap retries after `failure` instead of failing.
+async fn bootstrap_waits_out(
+    writer_status: &mut CanonicalWriterStatusClient,
+    failure: &ConvergenceFailure,
+) -> bool {
+    if failure.awaits_reorg_window_raise() {
+        if writer_status.has_answered() {
+            return false;
+        }
+        // A writer that answers has finished revising store control, so the
+        // admission of the next open is final.
+        if let Err(status_error) = writer_status.fetch().await {
+            tracing::debug!(
+                target: "zinder::compat_lightwalletd",
+                event = "light_wallet_serving_bootstrap_waiting",
+                error = %status_error,
+                "canonical writer has not answered since the candidate admission refusal"
+            );
+        }
+        return true;
+    }
+    failure.is_transient()
+}
+
 fn transport_failure_cause(stale_allowance: Option<Duration>) -> ReadinessCause {
     stale_allowance.map_or(ReadinessCause::WriterStatusUnavailable, |staleness| {
         ReadinessCause::ServingPairStale {
@@ -646,6 +867,7 @@ async fn open_generation(
     let CandidateGeneration {
         resources,
         generation,
+        ..
     } = candidate;
     let primary = config.canonical_primary_path.clone();
     let secondary_root = config.canonical_secondary_root.clone();
@@ -709,16 +931,21 @@ async fn catch_up_generation(
 }
 
 /// The generation slot a candidate opens in, on the publisher's shared cache.
-#[derive(Clone, Copy)]
 struct CandidateGeneration<'a> {
     resources: &'a SharedSecondaryResources,
     generation: usize,
+    /// The slot's secondary, still open from its last publication and held by
+    /// nothing else, which convergence catches up in place; `None` opens a
+    /// new one.
+    recycled: Option<Box<RocksDbCanonicalSecondary>>,
 }
 
 struct CandidateFenceProbe<'a> {
     writer_status: &'a mut CanonicalWriterStatusClient,
     candidate: Option<RocksDbCanonicalSecondary>,
     served: ServedReader<'a>,
+    /// A busy writer, like an outstanding RPC, gives no evidence of replica lag.
+    awaiting_writer_status: bool,
 }
 
 /// The reader a converging candidate would replace, which every writer
@@ -744,10 +971,15 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
     }
 
     async fn writer_status(&mut self) -> Result<CanonicalWriterStatusResponse, ConvergenceFailure> {
-        self.writer_status
-            .fetch()
-            .await
-            .map_err(|error| ConvergenceFailure::WriterStatusTransport(error.message().to_owned()))
+        self.awaiting_writer_status = true;
+        let status = self.writer_status.fetch().await;
+        self.awaiting_writer_status = status.is_err();
+        status.map_err(ConvergenceFailure::WriterStatusTransport)
+    }
+
+    fn writer_busy(&self, error: &Self::Error) -> bool {
+        matches!(error, ConvergenceFailure::WriterStatusTransport(status)
+            if status.code() == tonic::Code::ResourceExhausted)
     }
 
     fn attests_writer_schedule(&self, status: &CanonicalWriterStatusResponse) -> bool {
@@ -774,6 +1006,16 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
     }
 }
 
+/// Counts a candidate by how it was prepared: `recycled` for the slot's own
+/// secondary caught up in place, `cold` for a newly opened one.
+fn record_candidate_prepared(kind: &'static str) {
+    metrics::counter!(
+        "zinder_compat_light_wallet_candidate_prepared_total",
+        "kind" => kind
+    )
+    .increment(1);
+}
+
 fn candidate_unavailable() -> ConvergenceFailure {
     ConvergenceFailure::Storage(LightWalletServingError::Runtime(
         "light-wallet candidate is unavailable".to_owned(),
@@ -792,9 +1034,26 @@ async fn converge_candidate<'a>(
 {
     let retry_delay = config.catchup_interval.min(CONVERGENCE_RETRY_DELAY_CAP);
     if shutdown.is_cancelled() {
+        // A recycled secondary is still open: close it on the blocking pool,
+        // never on the async worker.
+        close_unpublished_generation(generation.recycled.map(|secondary| *secondary)).await;
         return Ok(None);
     }
-    let opened = open_generation(config, generation).await;
+    let opened = if let Some(secondary) = generation.recycled {
+        record_candidate_prepared("recycled");
+        Ok(*secondary)
+    } else {
+        record_candidate_prepared("cold");
+        open_generation(
+            config,
+            CandidateGeneration {
+                resources: generation.resources,
+                generation: generation.generation,
+                recycled: None,
+            },
+        )
+        .await
+    };
     if shutdown.is_cancelled() {
         close_unpublished_generation(opened.ok()).await;
         return Ok(None);
@@ -804,6 +1063,7 @@ async fn converge_candidate<'a>(
         writer_status,
         candidate: Some(candidate),
         served,
+        awaiting_writer_status: false,
     };
     let outcome = converge_on_canonical_writer_fence(
         &mut probe,
@@ -823,6 +1083,11 @@ async fn converge_candidate<'a>(
             return Ok(Some((candidate, *attesting_status)));
         }
         Ok(CanonicalFenceConvergence::Cancelled) => Ok(None),
+        Err(CanonicalFenceConvergenceError::DidNotConverge) if probe.awaiting_writer_status => Err(
+            ConvergenceFailure::WriterStatusTransport(tonic::Status::deadline_exceeded(
+                "writer status unavailable within the convergence bounds",
+            )),
+        ),
         Ok(CanonicalFenceConvergence::Trailing(_))
         | Err(CanonicalFenceConvergenceError::DidNotConverge) => {
             Err(ConvergenceFailure::WriterAhead)

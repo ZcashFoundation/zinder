@@ -19,8 +19,8 @@ use zinder_client::{
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_proto::compat::lightwalletd;
 use zinder_query::{
-    AdmittedIngestControl, CanonicalReader, RocksDbCanonicalReader, RocksDbWalletReader,
-    WalletEndpointMetadata, WalletProjectionReader, WalletQueryGrpcAdapter, WalletServingPairSlot,
+    AdmittedIngestControl, CanonicalReader, NativeIndexGrpcAdapter, RocksDbCanonicalReader,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletProjectionReader, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_store::RawBlobRetention;
@@ -157,7 +157,7 @@ async fn open_remote_chain_index(chain_fixture: &ChainFixture) -> eyre::Result<R
         serving_pair_slot,
         admitted_ingest_control,
     );
-    let adapter = WalletQueryGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
+    let adapter = NativeIndexGrpcAdapter::new(wallet_query, WalletEndpointMetadata::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
@@ -165,7 +165,7 @@ async fn open_remote_chain_index(chain_fixture: &ChainFixture) -> eyre::Result<R
         let _store_fixture = store_fixture;
         let _ingest_control_fixture = ingest_control_fixture;
         let _server_result = Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .serve_with_incoming(incoming)
             .await;
     });

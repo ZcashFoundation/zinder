@@ -17,17 +17,18 @@
 
 use std::{
     num::NonZeroU32,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use prost::Message as _;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlockArtifact,
-    NetworkUpgradeActivations,
+    BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, CompactBlock, NetworkUpgradeActivations,
     wire::{
         WireDecodeError, decode_internal_block_hash, encode_bip70_chain_name, encode_branch_id_hex,
         encode_internal_block_hash,
@@ -75,14 +76,14 @@ pub(crate) struct ChunkRead<View> {
     /// The view the read answers at.
     pub(crate) view: ChunkView<View>,
     /// Cooperative cancellation signal triggered when the caller drops the response.
-    pub(crate) cancel: CancellationToken,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
-struct CancelOnDrop(CancellationToken);
+struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -231,7 +232,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
         &self,
         view: &Self::View,
         block: RequestedBlock,
-    ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send;
+    ) -> impl Future<Output = Result<CompactBlock, Status>> + Send;
 
     /// Reads one pre-encoded unary compact block directly from canonical
     /// `ZSHRNG02` + `ZSTSUP01` or `live_tail_block` when supported, or returns
@@ -273,7 +274,7 @@ pub(crate) trait CompactBlockReads: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
     where
         Output: Send + 'static,
-        Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static;
+        Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static;
 }
 
 /// The Unix time in seconds that tip calls judge a tip's age at.
@@ -576,8 +577,10 @@ impl BlockMethods {
     ) -> Result<BlockRangeResponse<Result<lightwalletd::CompactBlock, Status>>, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let slot = self.block_range_streams.open().await?;
+        let shape = select(&request.pool_types)?;
+        require_pq_compact_support(reads, shape).await?;
         let conversion = ChunkConversion {
-            shape: select(&request.pool_types)?,
+            shape,
             is_descending,
         };
         stream_range(reads, range, is_descending, slot, conversion).await
@@ -591,6 +594,7 @@ impl BlockMethods {
     ) -> Result<lightwalletd::EncodedBlockRangeStream, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let shape = select(&request.pool_types)?;
+        require_pq_compact_support(reads, shape).await?;
         let slot = self.block_range_streams.open().await?;
         let shape = resolve_shielded_shape(reads, shape, range.end).await;
         let source = EncodedRangeRead::new(shape, is_descending, self.block_range_streams.clone());
@@ -605,6 +609,7 @@ impl BlockMethods {
     ) -> Result<lightwalletd::EncodedBlockFrameStream, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let shape = select(&request.pool_types)?;
+        require_pq_compact_support(reads, shape).await?;
         let slot = self.block_range_streams.open().await?;
         let shape = resolve_shielded_shape(reads, shape, range.end).await;
         let source =
@@ -763,8 +768,8 @@ async fn stream_range<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
         .and_then(|chunk| conversion.encoded_range_read_limit(chunk, None));
     let (view, read_permit) = first_chunk_view(reads, block_range.end, encoded_limit).await?;
     let max_bytes = chunk_budget(encoded_limit, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES);
-    let first_cancel = CancellationToken::new();
-    let _cancel_on_drop = CancelOnDrop(first_cancel.clone());
+    let first_cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&first_cancel));
     let first_read = read_first_chunk(
         reads.clone(),
         view,
@@ -854,6 +859,13 @@ async fn compact_block<Reads: CompactBlockReads>(
     let view = reads.capture_view().await?;
     if let RequestedBlock::Height(height) = block {
         reject_future_block_height(height, Reads::view_chain_epoch(&view).visible_tip_height)?;
+    }
+    let mut shape = shape;
+    if shape.includes_pq_transparent() {
+        let activations = reads.view_activations(&view).await?;
+        if !schedules_post_quantum_transparent(&activations) {
+            shape = shape.without_pq_transparent();
+        }
     }
     let compact_block = if let Some(selection) = shape.unary_splice_selection()
         && let Some(encoded) = reads
@@ -956,6 +968,23 @@ pub(crate) fn schedules_post_quantum_transparent(activations: &NetworkUpgradeAct
     })
 }
 
+pub(crate) async fn require_pq_compact_support<Reads: CompactBlockReads>(
+    reads: &Reads,
+    shape: CompactBlockShape,
+) -> Result<(), Status> {
+    if !shape.includes_pq_transparent() {
+        return Ok(());
+    }
+    let view = reads.capture_ephemeral_view().await?;
+    let activations = reads.view_activations(&view).await?;
+    if !schedules_post_quantum_transparent(&activations) {
+        return Err(Status::unimplemented(
+            "post-quantum compact block projection is not supported",
+        ));
+    }
+    Ok(())
+}
+
 /// Builds `LightdInfo` for a served tip at `tip_height` while the network is
 /// estimated to be at `estimated_height`.
 fn lightd_info(
@@ -989,6 +1018,7 @@ fn lightd_info(
         taddr_support: transparent_address_support,
         pq_transparent_support: wallet_address_index
             && schedules_post_quantum_transparent(activations),
+        pq_compact_support: schedules_post_quantum_transparent(activations),
         chain_name: encode_bip70_chain_name(activations.network()).to_owned(),
         sapling_activation_height,
         consensus_branch_id,
@@ -1068,7 +1098,7 @@ pub(crate) trait RangeSource<Reads: CompactBlockReads>:
 type LaterChunks = Option<(BlockRangeChunks, BlockRangeContinuity)>;
 
 impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
-    type Chunk = Vec<CompactBlockArtifact>;
+    type Chunk = Vec<CompactBlock>;
     type Message = lightwalletd::CompactBlock;
 
     fn read<Output, Convert>(
@@ -1093,7 +1123,7 @@ impl<Reads: CompactBlockReads> RangeSource<Reads> for ChunkConversion {
     /// no message, so a stream never sends part of a chunk.
     fn messages(
         &self,
-        mut blocks: Vec<CompactBlockArtifact>,
+        mut blocks: Vec<CompactBlock>,
     ) -> Result<ChunkMessages<Self::Message>, Status> {
         if self.is_descending {
             blocks.reverse();
@@ -1152,7 +1182,7 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     reads: Reads,
     view: Reads::View,
     mut chunks: BlockRangeChunks,
-    (conversion, max_bytes, cancel): (Source, usize, CancellationToken),
+    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
 ) -> Result<(ChunkMessages<Source::Message>, LaterChunks), Status> {
     let Some(chunk) = chunks.next_chunk() else {
         return Ok((Vec::new(), None));
@@ -1246,7 +1276,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
             chunk,
             chunks,
             continuity,
-            (conversion.clone(), max_bytes, cancel.clone()),
+            (conversion.clone(), max_bytes, Arc::clone(&cancel)),
         )
         .await;
         if let Err(status) = &outcome
@@ -1259,7 +1289,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
                 checked,
                 only_checked,
                 continuity,
-                (conversion.clone(), max_bytes, cancel.clone()),
+                (conversion.clone(), max_bytes, Arc::clone(&cancel)),
             )
             .await;
         }
@@ -1291,7 +1321,7 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     chunk: BlockHeightRange,
     mut chunks: BlockRangeChunks,
     mut continuity: BlockRangeContinuity,
-    (conversion, max_bytes, cancel): (Source, usize, CancellationToken),
+    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
 ) -> Result<
     (
         BlockRangeChunks,
@@ -1386,7 +1416,7 @@ mod tests {
     use tonic::{Code, Status};
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
-        CompactBlockArtifact, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+        CompactBlock, Network, NetworkUpgradeActivations, UnixTimestampMillis,
         wire::encode_branch_id_hex,
     };
     use zinder_proto::compat::lightwalletd;
@@ -1470,7 +1500,7 @@ mod tests {
             &self,
             _view: &ChainEpoch,
             _block: RequestedBlock,
-        ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send {
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
             std::future::ready(Err(Status::unimplemented("the test serves no block")))
         }
 
@@ -1481,7 +1511,7 @@ mod tests {
         ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
         where
             Output: Send + 'static,
-            Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
         {
             std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
                 Status::unimplemented("the test serves no block range"),
@@ -1622,7 +1652,7 @@ mod tests {
             &self,
             _view: &Self::View,
             _block: RequestedBlock,
-        ) -> impl Future<Output = Result<CompactBlockArtifact, Status>> + Send {
+        ) -> impl Future<Output = Result<CompactBlock, Status>> + Send {
             std::future::ready(Err(Status::unimplemented("the test serves no block")))
         }
 
@@ -1633,7 +1663,7 @@ mod tests {
         ) -> impl Future<Output = ChunkReadOutcome<Output>> + Send
         where
             Output: Send + 'static,
-            Convert: FnOnce(ChainEpoch, Vec<CompactBlockArtifact>) -> Output + Send + 'static,
+            Convert: FnOnce(ChainEpoch, Vec<CompactBlock>) -> Output + Send + 'static,
         {
             std::future::ready(ChunkReadOutcome::unread(ChunkReadFailure::Failed(
                 Status::unimplemented("the test serves no block range"),

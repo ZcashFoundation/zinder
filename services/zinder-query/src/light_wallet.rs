@@ -3,10 +3,9 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, ChainEpoch, ChainEpochId, RawTransactionBytes,
-    SubtreeRootRange, TransactionBroadcastOutcome,
+    BlockHash, BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
+    TransactionBroadcastOutcome,
 };
-use zinder_postgres::{PostgresSnapshotInvalidation, PostgresStoreError};
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
 use zinder_store::{BlockHashLookup, ServedTreeState};
 
@@ -655,33 +654,11 @@ impl LightWalletNodeQuery {
 }
 
 fn tree_state_read_error(error: QueryError) -> QueryError {
-    let QueryError::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = &error else {
-        return error;
-    };
-    // Shared replays retain the original storage error in an Arc.
-    let source = if let Some(StorageReadError::ReaderInvalidated {
-        source: replay_source,
-    }) = source
-        .downcast_ref::<Arc<StorageReadError>>()
-        .map(Arc::as_ref)
-    {
-        replay_source
-    } else {
-        source
-    };
-    let Some(PostgresStoreError::SnapshotInvalidated {
-        epoch_id,
-        reason:
-            PostgresSnapshotInvalidation::TipReplaced { .. }
-            | PostgresSnapshotInvalidation::TipLowered { .. },
-    }) = source.downcast_ref()
-    else {
+    let Some(chain_epoch_id) = error.postgres_pin_lost_to_reorg() else {
         return error;
     };
     tracing::debug!(target: "zinder::query", %error, "tree-state read lost its pinned tip");
-    QueryError::ChainEpochPinUnavailable {
-        chain_epoch_id: ChainEpochId::new(*epoch_id),
-    }
+    QueryError::ChainEpochPinUnavailable { chain_epoch_id }
 }
 
 /// The newest tree-state checkpoint at or below a captured reader's tip.

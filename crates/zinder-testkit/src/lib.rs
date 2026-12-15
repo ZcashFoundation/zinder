@@ -22,6 +22,8 @@
 //! - [`TappedConnection`] wraps a client's byte stream and tallies the `PING`
 //!   acknowledgements and `GOAWAY` frames the server sends, so a test can show
 //!   what a server did with a client's keepalive pings.
+//! - [`NativeIndexClients`] holds `ChainIndex` and `WalletIndex` clients over
+//!   one channel to a native query listener.
 //! - [`PublicListenerProbe`] checks a public wallet listener's gRPC health
 //!   against its runtime's `/readyz` and lists the services reflection
 //!   describes.
@@ -32,6 +34,18 @@
 //! - [`MockTransactionBroadcaster`] implements
 //!   [`zinder_source::TransactionBroadcaster`] with configurable per-call
 //!   outcomes and a recording mode that captures calls for later inspection.
+//!
+//! # Features
+//!
+//! Fixtures that drive a service's production code sit behind a feature, so
+//! a consumer compiles only the services it asks for:
+//!
+//! - `construction-fixture` enables `construction_fixture`: captured and
+//!   synthetic Regtest blocks whose note commitments come from the ingest
+//!   artifact builder.
+//! - `nu8-serving-store` enables `nu8_serving_store`: the NU8 Regtest
+//!   canonical store built through production construction, and the bundled
+//!   views the tailer replays from it.
 //!
 //! # DX
 //!
@@ -56,6 +70,8 @@ pub mod canonical_writer_fixture;
 pub mod chain_fixture;
 pub mod client_address_privacy;
 pub mod commitment_tree_fixtures;
+#[cfg(feature = "construction-fixture")]
+pub mod construction_fixture;
 pub mod grpc_web;
 pub mod http2_frame_tap;
 pub mod ingest_control_fixture;
@@ -66,9 +82,12 @@ pub mod materialized_view_fixture;
 pub mod mock_mempool_source;
 pub mod mock_node_source;
 pub mod mock_transaction_broadcaster;
+pub mod native_index_clients;
 pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
 pub mod nu8_regtest_chain;
+#[cfg(feature = "nu8-serving-store")]
+pub mod nu8_serving_store;
 pub mod ops_healthcheck;
 pub mod orchard_test_key;
 pub mod postgres;
@@ -86,7 +105,10 @@ pub use block_fixtures::{BLOCK_FIXTURES, fixture_block_bytes};
 pub use block_merkle_root::{
     child_block_with_coinbase_height, recompute_block_merkle_root, regtest_genesis_block_bytes,
 };
-pub use canonical_writer_fixture::{CanonicalBaseline, CanonicalWriterFixture};
+pub use canonical_writer_fixture::{
+    CanonicalBaseline, CanonicalBaselineInputs, CanonicalLiveBlock, CanonicalWriterFixture,
+    canonical_live_blocks,
+};
 pub use chain_fixture::{
     ChainFixture, FixtureBlock, FixtureTransactionRows, build_fixture_transaction_rows,
     encode_fixture_block_replay, encode_fixture_block_replay_with_raw_block,
@@ -112,6 +134,7 @@ pub use mock_mempool_source::{
 };
 pub use mock_node_source::{MockNodeFault, MockNodeSource};
 pub use mock_transaction_broadcaster::MockTransactionBroadcaster;
+pub use native_index_clients::NativeIndexClients;
 pub use network_upgrade_fixtures::{
     local_network_from_activations, sample_regtest_upgrade_activations,
 };

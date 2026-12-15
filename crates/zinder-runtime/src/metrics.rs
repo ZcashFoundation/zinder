@@ -11,7 +11,6 @@ use thiserror::Error;
 
 use crate::{
     BUILD_GIT_COMMIT, OpsServer, public_grpc_server::RECEIVE_SLOTS_HELD_AT_ADMISSION_METRIC,
-    sections::RuntimeService,
 };
 
 static PROMETHEUS_HANDLE: OnceLock<MetricsHandle> = OnceLock::new();
@@ -41,8 +40,8 @@ const DURATION_SECONDS_BUCKETS: &[f64] = &[
     1e-6, 3e-6, 1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0,
 ];
 
-/// Histogram bucket boundaries (in seconds) for the startup-phase
-/// duration histogram.
+/// Histogram bucket boundaries (in seconds) for the startup-phase and
+/// canonical-admission-phase duration histograms.
 ///
 /// Startup phases span ~10 ms for config loading to several minutes for
 /// cold WAL replay, so the buckets cover 0.01 s to 600 s. The upper
@@ -141,18 +140,18 @@ pub fn install_metrics_recorder(server: &OpsServer) -> Result<MetricsHandle, Met
     )
 }
 
-/// Installs the global Prometheus recorder for a known runtime service and
-/// records its build identity.
+/// Installs the global Prometheus recorder for the service named
+/// `service_name` and records its build identity.
 ///
 /// Use this before startup work that emits metrics but precedes construction
 /// of an [`OpsServer`]. Later operational-endpoint startup reuses the same
 /// recorder through [`install_metrics_recorder`].
 pub fn install_metrics_recorder_for_service(
-    service: RuntimeService,
+    service_name: &'static str,
     service_version: &'static str,
     network_name: &'static str,
 ) -> Result<MetricsHandle, MetricsInstallError> {
-    install_metrics_recorder_with_identity(service.binary_name(), service_version, network_name)
+    install_metrics_recorder_with_identity(service_name, service_version, network_name)
 }
 
 fn install_metrics_recorder_with_identity(
@@ -234,6 +233,10 @@ fn prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
             STARTUP_PHASE_DURATION_SECONDS_BUCKETS,
         )?
         .set_buckets_for_metric(
+            Matcher::Full("zinder_store_canonical_admission_phase_duration_seconds".to_owned()),
+            STARTUP_PHASE_DURATION_SECONDS_BUCKETS,
+        )?
+        .set_buckets_for_metric(
             Matcher::Full("zinder_wallet_projection_build_stage_duration_seconds".to_owned()),
             WALLET_BUILD_STAGE_DURATION_SECONDS_BUCKETS,
         )?
@@ -247,6 +250,12 @@ fn prometheus_builder() -> Result<PrometheusBuilder, BuildError> {
             Matcher::Full(crate::public_grpc_server::RANGE_BLOCKS.to_owned()),
             &[
                 0.0, 1.0, 4.0, 16.0, 64.0, 100.0, 256.0, 1_000.0, 4_096.0, 10_000.0, 100_000.0,
+            ],
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("zinder_mempool_recovery_duration_seconds".to_owned()),
+            &[
+                0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
             ],
         )?
         .set_buckets_for_metric(
@@ -323,6 +332,31 @@ mod tests {
             assert!(text.lines().any(|line| line == format!(
                 "zinder_wallet_serving_pair_publisher_generation_wait_duration_seconds_bucket{{le=\"{le}\"}} {count}"
             )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mempool_recovery_buckets_distinguish_retries_beyond_ten_seconds()
+    -> Result<(), super::BuildError> {
+        let recorder = prometheus_builder()?.build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            let recovery = metrics::histogram!("zinder_mempool_recovery_duration_seconds");
+            recovery.record(2.1);
+            recovery.record(42.0);
+        });
+        let rendered = recorder.handle().render();
+        for (le, count) in [
+            ("2", 0),
+            ("3", 1),
+            ("5", 1),
+            ("30", 1),
+            ("60", 2),
+            ("600", 2),
+        ] {
+            let sample =
+                format!("zinder_mempool_recovery_duration_seconds_bucket{{le=\"{le}\"}} {count}");
+            assert!(rendered.lines().any(|line| line == sample), "{rendered}");
         }
         Ok(())
     }
@@ -432,6 +466,30 @@ mod tests {
             r#"zinder_wallet_rpc_block_range_blocks_bucket{le="256"} 0"#,
             r#"zinder_wallet_rpc_block_range_blocks_bucket{le="1000"} 1"#,
         ] {
+            assert!(
+                exposition.lines().any(|line| line == sample),
+                "{sample}\n{exposition}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_admission_phases_export_startup_scale_buckets() -> Result<(), super::BuildError> {
+        let recorder = prometheus_builder()?.build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!(
+                "zinder_store_canonical_admission_phase_duration_seconds",
+                "store_role" => "canonical_secondary",
+                "phase" => "settled_segments"
+            )
+            .record(42.0);
+        });
+        let exposition = recorder.handle().render();
+        for (le, count) in [("0.01", 0), ("30", 0), ("60", 1), ("600", 1)] {
+            let sample = format!(
+                "zinder_store_canonical_admission_phase_duration_seconds_bucket{{store_role=\"canonical_secondary\",phase=\"settled_segments\",le=\"{le}\"}} {count}"
+            );
             assert!(
                 exposition.lines().any(|line| line == sample),
                 "{sample}\n{exposition}"

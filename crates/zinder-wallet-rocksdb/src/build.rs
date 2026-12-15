@@ -48,6 +48,8 @@ const AUTOMATIC_ACCUMULATOR_HASHING_WORKERS_CEILING: u32 = 4;
 /// wallet state.
 pub const MAX_ACCUMULATOR_HASHING_WORKERS: u32 = 64;
 const BUILD_STAGE_DURATION_METRIC: &str = "zinder_wallet_projection_build_stage_duration_seconds";
+const BUILD_PEAK_TEMPORARY_FILE_BYTES_METRIC: &str =
+    "zinder_wallet_projection_build_peak_temporary_file_bytes";
 
 /// Read-only canonical source sufficient for one fixed-tip wallet projection build.
 ///
@@ -403,6 +405,35 @@ impl RocksDbWalletBuildReport {
             self.address_transaction_sort_durations.initial_run_spill,
         )
     }
+
+    /// Returns each external sorter's peak temporary-run bytes, keyed by the
+    /// `sorter` label of the peak temporary-file gauge.
+    #[must_use]
+    pub const fn sorter_peak_temporary_file_bytes(&self) -> [(&'static str, u64); 3] {
+        [
+            ("outpoint", self.outpoint_sort.peak_temporary_file_bytes),
+            (
+                "address_index",
+                self.address_index_sort.peak_temporary_file_bytes,
+            ),
+            (
+                "address_transaction",
+                self.address_transaction_sort.peak_temporary_file_bytes,
+            ),
+        ]
+    }
+
+    /// Returns the sum of the external sorters' peak temporary-run bytes.
+    ///
+    /// The sorters do not necessarily reach their peaks at the same moment, so
+    /// this bounds the temporary-run bytes the build held at any one time from
+    /// above. It excludes the SST files the build stages beside them.
+    #[must_use]
+    pub fn peak_temporary_file_bytes(&self) -> u64 {
+        self.sorter_peak_temporary_file_bytes()
+            .iter()
+            .fold(0, |total, (_, bytes)| total.saturating_add(*bytes))
+    }
 }
 
 /// Splits sorter run spills out of the phases they ran inside, so no interval
@@ -464,6 +495,22 @@ fn record_build_stage_durations(stages: &[WalletBuildStageDuration]) {
         metrics::histogram!(BUILD_STAGE_DURATION_METRIC, "stage" => stage.stage)
             .record(stage.duration.as_secs_f64());
     }
+}
+
+/// Records each external sorter's peak temporary-run bytes once per build.
+fn record_build_peak_temporary_file_bytes(report: &RocksDbWalletBuildReport) {
+    for (sorter, bytes) in report.sorter_peak_temporary_file_bytes() {
+        metrics::gauge!(BUILD_PEAK_TEMPORARY_FILE_BYTES_METRIC, "sorter" => sorter)
+            .set(u64_to_f64(bytes));
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Prometheus gauges use f64 samples; temporary-file byte counts are diagnostic magnitudes"
+)]
+fn u64_to_f64(sample: u64) -> f64 {
+    sample as f64
 }
 
 /// Ready store and its measured fresh-build evidence.
@@ -573,6 +620,7 @@ impl SettledBuild {
         report.phase_durations.ready_publication = started.elapsed();
         report.phase_durations.total = self.started.elapsed();
         record_build_stage_durations(&report.stage_durations());
+        record_build_peak_temporary_file_bytes(&report);
         Ok(RocksDbWalletBuildOutcome { store, report })
     }
 }

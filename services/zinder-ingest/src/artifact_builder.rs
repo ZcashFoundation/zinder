@@ -7,7 +7,7 @@ use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts,
-    ChainTipMetadata, CompactBlockArtifact, CompactChainMetadata, CompactTransaction,
+    ChainTipMetadata, CompactBlock, CompactChainMetadata, CompactTransaction,
     NetworkUpgradeActivations, SerializedBytesDigest, ShieldedProtocol, TransactionBlobArtifact,
     TransactionLocation, encode_canonical_block_replay,
     wire::{
@@ -160,7 +160,7 @@ pub enum CanonicalBlockConstructionError {
     CompactBlockInvalid {
         /// Underlying compact-block invariant error.
         #[from]
-        source: zinder_core::CompactBlockArtifactError,
+        source: zinder_core::CompactBlockError,
     },
 
     /// The canonical replay encoder refused the block's facts, such as a
@@ -300,7 +300,7 @@ pub struct PreparedCanonicalBlock {
     pub retained_raw_blobs: RetainedRawBlobs,
     /// Structured compact block whose zero metadata is replaced by the
     /// serial folder's final tree-size position.
-    pub partial_compact_block: CompactBlockArtifact,
+    pub partial_compact_block: CompactBlock,
     /// Commitment-tree-size delta this block contributes.
     pub tree_size_additions: CommitmentTreeSizes,
 }
@@ -327,7 +327,7 @@ pub struct PositionedCanonicalBlock {
     /// Retained raw blobs kept outside the replay envelope.
     pub retained_raw_blobs: RetainedRawBlobs,
     /// Native compact block with final chain metadata stamped.
-    pub compact_block: CompactBlockArtifact,
+    pub compact_block: CompactBlock,
     /// Running commitment-tree position after this block.
     pub tip_metadata: ChainTipMetadata,
 }
@@ -395,7 +395,7 @@ pub(crate) fn prepare_canonical_block_for_retention(
             None
         })
     })?;
-    let partial_compact_block = CompactBlockArtifact::new(
+    let partial_compact_block = CompactBlock::new(
         BlockId::new(source_block.height, source_block.hash),
         source_block.parent_hash,
         source_block.block_time_seconds,
@@ -456,7 +456,7 @@ pub fn position_canonical_block(
     let final_tree_sizes = running_tree_sizes.checked_add(tree_size_additions)?;
 
     let parts = partial_compact_block.into_parts();
-    let compact_block = CompactBlockArtifact::new(
+    let compact_block = CompactBlock::new(
         parts.block_id,
         parts.previous_block_hash,
         parts.time,
@@ -742,6 +742,8 @@ fn compact_transaction_has_payload(transaction: &CompactTransaction) -> bool {
         || !transaction.data.ironwood_actions.is_empty()
         || !transaction.data.transparent_inputs.is_empty()
         || !transaction.data.transparent_outputs.is_empty()
+        || !transaction.data.post_quantum_inputs.is_empty()
+        || !transaction.data.post_quantum_outputs.is_empty()
 }
 
 fn count_to_u32(count: usize, field: &'static str) -> Result<u32, CanonicalBlockConstructionError> {

@@ -47,16 +47,16 @@ use zinder_core::{
 use zinder_proto::{
     ZINDER_ERROR_DOMAIN,
     v1::{
+        chain,
         ingest::{MempoolTransactionRequest, ingest_control_client::IngestControlClient},
         ops::ErrorReason,
-        wallet,
     },
     wire::TransactionAbsence,
 };
 use zinder_query::{
     AdmittedIngestControl, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, wallet_ingest_control_request,
 };
-use zinder_runtime::{AuthenticatedChannel, ChainTipVisibilityStage};
+use zinder_runtime::{AuthenticatedChannel, ChainEventWake, ChainTipVisibilityStage};
 use zinder_store::{
     EventStreamStartPosition, StreamCursorTokenV1, event_stream_start_message,
     mempool_entry_from_message, mempool_event_envelope_from_message,
@@ -138,7 +138,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
                 let mut client = self.ingest_control_client();
                 client
                     .mempool_snapshot(wallet_ingest_control_request(
-                        wallet::MempoolSnapshotRequest {
+                        chain::MempoolSnapshotRequest {
                             max_entries,
                             from_cursor: from_cursor.unwrap_or_default(),
                         },
@@ -220,7 +220,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
                 let mut client = self.ingest_control_client();
                 client
                     .mempool_events(zinder_query::wallet_mempool_events_request(
-                        wallet::MempoolEventsRequest {
+                        chain::MempoolEventsRequest {
                             start: Some(event_stream_start_message(&start)),
                         },
                     ))
@@ -252,7 +252,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
             Ok(response) => response.into_inner(),
             Err(status) => return mempool_transaction_miss(&status),
         };
-        let Some(wallet::transaction_location::Location::InMempool(entry)) =
+        let Some(chain::transaction_location::Location::InMempool(entry)) =
             response.location.and_then(|location| location.location)
         else {
             return Err(MempoolSurfaceError::Unavailable {
@@ -274,7 +274,7 @@ impl MempoolSurface for IngestControlMempoolSurface {
 }
 
 struct IngestControlMempoolEventStream {
-    response_stream: Option<tonic::codec::Streaming<wallet::MempoolEventEnvelope>>,
+    response_stream: Option<tonic::codec::Streaming<chain::MempoolEventEnvelope>>,
 }
 
 impl Stream for IngestControlMempoolEventStream {
@@ -430,9 +430,39 @@ pub fn spawn_ingest_control_tip_change_publisher(
     ingest_control: &AdmittedIngestControl,
     cancel: CancellationToken,
 ) -> (Arc<dyn TipChangeWatcher>, tokio::task::JoinHandle<()>) {
+    let (watcher, _chain_event_wake, handle) =
+        spawn_ingest_control_tip_change_feed(ingest_control, cancel);
+    (watcher, handle)
+}
+
+/// Spawns the task of [`spawn_ingest_control_tip_change_publisher`].
+///
+/// It also returns a [`ChainEventWake`] over the event sequences the task
+/// receives, so the reader's publisher can refresh on the same subscription.
+pub(crate) fn spawn_ingest_control_tip_change_feed(
+    ingest_control: &AdmittedIngestControl,
+    cancel: CancellationToken,
+) -> (
+    Arc<dyn TipChangeWatcher>,
+    ChainEventWake,
+    tokio::task::JoinHandle<()>,
+) {
+    spawn_tip_change_feed_on(ingest_control.channel(), cancel)
+}
+
+fn spawn_tip_change_feed_on(
+    channel: AuthenticatedChannel,
+    cancel: CancellationToken,
+) -> (
+    Arc<dyn TipChangeWatcher>,
+    ChainEventWake,
+    tokio::task::JoinHandle<()>,
+) {
     let (tip_sender, tip_receiver) = watch::channel(0_u64);
+    // The wake exists before the task that feeds it starts, so it misses no
+    // sequence the task receives, however soon.
+    let chain_event_wake = ChainEventWake::from_event_sequences(tip_receiver.clone());
     let watcher = Arc::new(WatchTipChangeWatcher::new(tip_receiver));
-    let channel = ingest_control.channel();
     let handle = tokio::spawn(async move {
         while cancel
             .run_until_cancelled(async {
@@ -443,7 +473,7 @@ pub fn spawn_ingest_control_tip_change_publisher(
             .is_some()
         {}
     });
-    (watcher, handle)
+    (watcher, chain_event_wake, handle)
 }
 
 async fn run_ingest_control_tip_change_session(
@@ -506,7 +536,7 @@ async fn run_ingest_control_tip_change_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Instant;
 
     use tokio::net::TcpListener;
@@ -660,7 +690,7 @@ mod tests {
     }
 
     impl tokio_stream::Stream for DropSignalStream {
-        type Item = Result<wallet::MempoolEventEnvelope, tonic::Status>;
+        type Item = Result<chain::MempoolEventEnvelope, tonic::Status>;
 
         fn poll_next(
             self: std::pin::Pin<&mut Self>,
@@ -682,13 +712,13 @@ mod tests {
     impl zinder_proto::v1::ingest::ingest_control_server::IngestControl for IdleIngestControlServer {
         type VisibleChainEventsStream = std::pin::Pin<
             Box<
-                dyn tokio_stream::Stream<Item = Result<wallet::ChainEventEnvelope, tonic::Status>>
+                dyn tokio_stream::Stream<Item = Result<chain::ChainEventEnvelope, tonic::Status>>
                     + Send,
             >,
         >;
         type MempoolEventsStream = std::pin::Pin<
             Box<
-                dyn tokio_stream::Stream<Item = Result<wallet::MempoolEventEnvelope, tonic::Status>>
+                dyn tokio_stream::Stream<Item = Result<chain::MempoolEventEnvelope, tonic::Status>>
                     + Send,
             >,
         >;
@@ -711,21 +741,22 @@ mod tests {
 
         async fn visible_chain_events(
             &self,
-            _request: Request<wallet::EventStreamStart>,
+            _request: Request<chain::EventStreamStart>,
         ) -> Result<tonic::Response<Self::VisibleChainEventsStream>, tonic::Status> {
-            let envelope = wallet::ChainEventEnvelope {
+            let envelope = chain::ChainEventEnvelope {
                 event_sequence: 1,
-                chain_view: Some(wallet::ChainView {
-                    chain_epoch: Some(wallet::ChainEpoch {
+                chain_view: Some(chain::ChainView {
+                    coverage: None,
+                    chain_epoch: Some(chain::ChainEpoch {
                         chain_epoch_id: 1,
                         created_at_millis: UnixTimestampMillis::now()
                             .value()
                             .saturating_add(60_000),
-                        ..wallet::ChainEpoch::default()
+                        ..chain::ChainEpoch::default()
                     }),
-                    ..wallet::ChainView::default()
+                    ..chain::ChainView::default()
                 }),
-                ..wallet::ChainEventEnvelope::default()
+                ..chain::ChainEventEnvelope::default()
             };
             Ok(tonic::Response::new(Box::pin(
                 tokio_stream::StreamExt::chain(
@@ -737,21 +768,21 @@ mod tests {
 
         async fn mempool_snapshot(
             &self,
-            _request: Request<wallet::MempoolSnapshotRequest>,
-        ) -> Result<tonic::Response<wallet::MempoolSnapshotResponse>, tonic::Status> {
+            _request: Request<chain::MempoolSnapshotRequest>,
+        ) -> Result<tonic::Response<chain::MempoolSnapshotResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in unit test"))
         }
 
         async fn mempool_transaction(
             &self,
             _request: Request<MempoolTransactionRequest>,
-        ) -> Result<tonic::Response<wallet::TransactionStatusResponse>, tonic::Status> {
+        ) -> Result<tonic::Response<chain::TransactionStatusResponse>, tonic::Status> {
             std::future::pending().await
         }
 
         async fn mempool_events(
             &self,
-            _request: Request<wallet::MempoolEventsRequest>,
+            _request: Request<chain::MempoolEventsRequest>,
         ) -> Result<tonic::Response<Self::MempoolEventsStream>, tonic::Status> {
             let closed_sender = self.closed_sender.lock().take();
             Ok(tonic::Response::new(Box::pin(DropSignalStream {
@@ -761,8 +792,8 @@ mod tests {
 
         async fn chain_value_pools_at_tip(
             &self,
-            _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-        ) -> Result<tonic::Response<wallet::ChainValuePoolsAtTipResponse>, tonic::Status> {
+            _request: Request<chain::ChainValuePoolsAtTipRequest>,
+        ) -> Result<tonic::Response<chain::ChainValuePoolsAtTipResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused in unit test"))
         }
     }
@@ -798,6 +829,35 @@ mod tests {
         });
         assert_eq!(event_received, Some("1".to_owned()));
         control.shutdown().await;
+        Ok(())
+    }
+
+    pub(crate) async fn announced_chain_event_wake()
+    -> Result<ChainEventWake, Box<dyn std::error::Error>> {
+        let control = IdleIngestControl::spawn().await?;
+        let channel = connect_zinder_grpc(&control.endpoint, None).await?;
+        let cancel = CancellationToken::new();
+        let (watcher, wake, task) = spawn_tip_change_feed_on(channel, cancel.clone());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            watcher.await_tip_change_after(ChainEpochId::new(0)),
+        )
+        .await??;
+        cancel.cancel();
+        task.await?;
+        control.shutdown().await;
+        Ok(wake)
+    }
+
+    // Regression: the wake was built from the feed's receiver after the feed
+    // task started, and building it marked every sequence received so far as
+    // seen. A commit announced between the two was lost, so the publisher
+    // waited for its catch-up tick.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sequence_received_before_the_publisher_starts_still_wakes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut wake = announced_chain_event_wake().await?;
+        tokio::time::timeout(Duration::from_secs(5), wake.announced()).await?;
         Ok(())
     }
 

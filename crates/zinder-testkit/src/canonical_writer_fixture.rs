@@ -22,17 +22,16 @@ use std::{convert::Infallible, path::PathBuf, sync::Arc};
 use eyre::{Context as _, ensure, eyre};
 use tempfile::TempDir;
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockReplayEnvelope, ChainTipMetadata,
-    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-    CompactBlockArtifact, NetworkUpgradeActivations, UnixTimestampMillis,
-    decode_canonical_block_replay,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockReplayEnvelope, ChainTipMetadata,
+    CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
+    NetworkUpgradeActivations, UnixTimestampMillis, decode_canonical_block_replay,
 };
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
     CanonicalEventFence, CanonicalEventRetentionReport, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalStoreBuildPlan, RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
-    TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
+    SpentOutputResolver, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
 };
 
 use crate::{ChainFixture, FixtureBlock, FixtureTransactionRows, WalletServingStoreFixture};
@@ -160,12 +159,158 @@ impl<'chain> CanonicalBaseline<'chain> {
         self.settled_tip_height.or_else(|| self.tip_height())
     }
 
+    /// Returns the replacement depth the writer builds this baseline with:
+    /// the one set with [`Self::with_reorg_policy`], or the fixture default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture default window is refused.
+    pub fn reorg_policy(&self) -> eyre::Result<CanonicalReorgPolicy> {
+        match self.reorg_policy {
+            Some(reorg_policy) => Ok(reorg_policy),
+            None => Ok(CanonicalReorgPolicy::new(TEST_REORG_DEPTH)?),
+        }
+    }
+
     /// Returns the subtree roots loaded with [`Self::with_subtree_root`], in
     /// the order they were added.
     #[must_use]
     pub fn subtree_roots(&self) -> &[CanonicalBuildSubtreeRoot] {
         &self.subtree_roots
     }
+
+    /// Builds the inputs a canonical writer publishes this baseline from.
+    ///
+    /// [`CanonicalWriterFixture::publish`] commits them to `RocksDB`; another
+    /// engine's builder takes the same inputs, so both engines hold the same
+    /// chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the baseline shape is inconsistent with its
+    /// chain or with `network_upgrade_activations`, or a declared commitment
+    /// tree disagrees with its compact block.
+    pub fn writer_inputs(
+        &self,
+        network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<CanonicalBaselineInputs> {
+        ensure!(
+            self.chain.network() == network_upgrade_activations.network(),
+            "chain fixture and network-upgrade activations must use the same network"
+        );
+        let artifacts = FixtureChainArtifacts::new(self.chain)?;
+        let tip_height = self
+            .tip_height()
+            .ok_or_else(|| eyre!("a canonical baseline requires at least one block"))?;
+        let tip_block = artifacts.fixture_block(tip_height)?;
+        let mut trees = FixtureCommitmentTrees::after(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            network_upgrade_activations,
+        )?;
+        let (build_plan, first_retained_height) = baseline_build_plan(
+            &artifacts,
+            self,
+            BlockId::new(tip_height, tip_block.hash),
+            &mut trees,
+        )?;
+        let blocks = baseline_blocks(
+            &artifacts,
+            &mut trees,
+            BaselineRange {
+                first_height: first_retained_height,
+                tip_height,
+            },
+            self.tree_state_checkpoint_selection,
+        )?;
+        let tip_checkpoint = blocks
+            .last()
+            .and_then(|block| block.tree_state_checkpoint.clone())
+            .ok_or_else(|| eyre!("the baseline tip must carry a tree-state checkpoint"))?;
+        let settled_height = self.settled_tip_height.unwrap_or(tip_height);
+        let settled_tip = BlockId::new(
+            settled_height,
+            artifacts.fixture_block(settled_height)?.hash,
+        );
+        Ok(CanonicalBaselineInputs {
+            build_plan,
+            blocks,
+            subtree_roots: self.subtree_roots.clone(),
+            tip_checkpoint,
+            settled_tip,
+            created_at: fixture_created_at(tip_block),
+        })
+    }
+}
+
+/// The inputs a canonical writer publishes a [`CanonicalBaseline`] from.
+#[derive(Debug)]
+pub struct CanonicalBaselineInputs {
+    /// Plan that fixes the retained history, tip, retention, and reorg policy.
+    pub build_plan: CanonicalStoreBuildPlan,
+    /// Retained blocks in height order, each with its commitment-tree sizes.
+    pub blocks: Vec<CanonicalBuildBlock>,
+    /// Source-authenticated subtree roots the retained blocks complete.
+    pub subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    /// Tree-state checkpoint of the tip, as the source observes it.
+    pub tip_checkpoint: CommitmentTreeCheckpoint,
+    /// Block the baseline settles at.
+    pub settled_tip: BlockId,
+    /// Creation time of the baseline epoch.
+    pub created_at: UnixTimestampMillis,
+}
+
+/// One block of a [`ChainFixture`] as a canonical writer appends it or
+/// replaces a suffix with it.
+#[derive(Debug)]
+pub struct CanonicalLiveBlock {
+    /// The block, with the commitment trees its note commitments reach.
+    pub block: CanonicalBuildBlock,
+    /// Subtree roots completed since the block before the appended range.
+    pub subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    /// Creation time of the epoch that commits this block.
+    pub created_at: UnixTimestampMillis,
+}
+
+/// Builds the blocks of `chain` in `heights` as a canonical writer appends
+/// them, or replaces a suffix with them.
+///
+/// The commitment trees start from the chain's blocks below `heights`, as a
+/// store published from a [`CanonicalBaseline`] of the same chain holds
+/// them, and then advance through `heights` by every note commitment of each
+/// compact block, as the store re-derives them.
+///
+/// # Errors
+///
+/// Returns an error when `heights` starts at genesis or leaves the chain, or
+/// a block's note commitments do not reach its declared tree sizes.
+pub fn canonical_live_blocks(
+    chain: &ChainFixture,
+    heights: BlockHeightRange,
+    network_upgrade_activations: &NetworkUpgradeActivations,
+) -> eyre::Result<Vec<CanonicalLiveBlock>> {
+    let artifacts = FixtureChainArtifacts::new(chain)?;
+    let parent_height = heights
+        .start
+        .value()
+        .checked_sub(1)
+        .map(BlockHeight::new)
+        .ok_or_else(|| eyre!("live blocks cannot begin at height zero"))?;
+    let mut trees = FixtureCommitmentTrees::after(
+        BlockHeight::new(0),
+        &CommitmentTreeFrontiers::default(),
+        network_upgrade_activations,
+    )?;
+    for height in 1..=parent_height.value() {
+        let height = BlockHeight::new(height);
+        trees.apply_cold(&artifacts.chain, height, artifacts.compact_block(height)?)?;
+    }
+    let mut trees = FixtureCommitmentTrees::after(
+        parent_height,
+        &trees.frontiers()?,
+        network_upgrade_activations,
+    )?;
+    artifacts.live_blocks(heights, &mut trees)
 }
 
 /// A READY production canonical primary built from [`ChainFixture`] blocks.
@@ -194,30 +339,13 @@ impl CanonicalWriterFixture {
         baseline: &CanonicalBaseline<'_>,
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> eyre::Result<Self> {
-        ensure!(
-            baseline.chain.network() == network_upgrade_activations.network(),
-            "chain fixture and network-upgrade activations must use the same network"
-        );
-        let artifacts = FixtureChainArtifacts::new(baseline.chain)?;
-        let tip_height = baseline
-            .tip_height
-            .or_else(|| artifacts.chain.tip_height())
-            .ok_or_else(|| eyre!("a canonical baseline requires at least one block"))?;
-        let tip_block = artifacts.fixture_block(tip_height)?;
-        let tip = BlockId::new(tip_height, tip_block.hash);
-        let mut trees = FixtureCommitmentTrees::after(
-            BlockHeight::new(0),
-            &CommitmentTreeFrontiers::default(),
-            network_upgrade_activations,
-        )?;
-        let (build_plan, first_retained_height) =
-            baseline_build_plan(&artifacts, baseline, tip, &mut trees)?;
+        let inputs = baseline.writer_inputs(network_upgrade_activations)?;
         let temporary_directory =
             TempDir::new().wrap_err("create canonical writer fixture directory")?;
         let canonical_primary_path = temporary_directory.path().join("canonical-primary");
         let builder = RocksDbCanonicalBuilder::create_fresh(
             &canonical_primary_path,
-            build_plan,
+            inputs.build_plan,
             RocksDbResourceBudget::for_local_tests(),
         )?;
         let mut builder = if let Some(selection) = baseline.tree_state_checkpoint_selection {
@@ -225,31 +353,16 @@ impl CanonicalWriterFixture {
         } else {
             builder
         };
-        let blocks = baseline_blocks(
-            &artifacts,
-            &mut trees,
-            BaselineRange {
-                first_height: first_retained_height,
-                tip_height,
-            },
-            baseline.tree_state_checkpoint_selection,
-        )?;
-        let tip_checkpoint = blocks
-            .last()
-            .and_then(|block| block.tree_state_checkpoint.clone())
-            .ok_or_else(|| eyre!("the baseline tip must carry a tree-state checkpoint"))?;
         builder.bulk_load_blocks(
             network_upgrade_activations,
-            blocks.into_iter().map(Ok::<_, Infallible>),
+            inputs.blocks.into_iter().map(Ok::<_, Infallible>),
         )?;
-        builder.load_subtree_roots(baseline.subtree_roots.iter().copied())?;
-        builder.confirm_source_tip_checkpoint(&tip_checkpoint)?;
+        builder.load_subtree_roots(inputs.subtree_roots)?;
+        builder.confirm_source_tip_checkpoint(&inputs.tip_checkpoint)?;
         let validated = builder.prepare_cold_certified_publication()?;
-        let settled_height = baseline.settled_tip_height.unwrap_or(tip_height);
-        let settled_block = artifacts.fixture_block(settled_height)?;
         let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
-            BlockId::new(settled_height, settled_block.hash),
-            fixture_created_at(tip_block),
+            inputs.settled_tip,
+            inputs.created_at,
         ))?;
         let mut canonical_primary = validated.publish_baseline(publication)?;
         canonical_primary.admit_network_upgrade_schedule(network_upgrade_activations)?;
@@ -369,19 +482,14 @@ impl CanonicalWriterFixture {
             &anchor.tip_checkpoint().frontiers,
             &self.network_upgrade_activations,
         )?;
-        let block = artifacts.live_block(height, &mut trees)?;
-        let subtree_roots = trees
-            .accumulator
-            .completed_subtree_roots()
-            .iter()
-            .map(|root| CanonicalBuildSubtreeRoot {
-                protocol: root.protocol,
-                subtree_index: root.subtree_index,
-                root_hash: root.root_hash,
-                completing_block_height: root.completing_block_height,
-            })
-            .collect();
-        let created_at = fixture_created_at(artifacts.fixture_block(height)?);
+        let CanonicalLiveBlock {
+            block,
+            subtree_roots,
+            created_at,
+        } = artifacts
+            .live_blocks(BlockHeightRange::inclusive(height, height), &mut trees)?
+            .pop()
+            .ok_or_else(|| eyre!("the appended range must hold its block"))?;
         let (canonical_primary, fence) = canonical_primary.commit_live_append(
             CanonicalLiveAppend::new(
                 anchor.event_fence(),
@@ -435,29 +543,37 @@ impl CanonicalWriterFixture {
             .tip_height()
             .filter(|tip_height| *tip_height >= first_replaced_height)
             .ok_or_else(|| eyre!("the replacement chain has no block to replace with"))?;
-        let mut blocks = Vec::new();
-        for height in first_replaced_height.value()..=tip_height.value() {
-            let block = artifacts.live_block(BlockHeight::new(height), &mut trees)?;
-            let roots = trees
-                .accumulator
-                .completed_subtree_roots()
-                .iter()
-                .map(|root| CanonicalBuildSubtreeRoot {
-                    protocol: root.protocol,
-                    subtree_index: root.subtree_index,
-                    root_hash: root.root_hash,
-                    completing_block_height: root.completing_block_height,
-                })
-                .collect();
-            blocks.push(CanonicalReplacementBlock::new(block, roots));
-        }
+        let blocks = artifacts.live_blocks(
+            BlockHeightRange::inclusive(first_replaced_height, tip_height),
+            &mut trees,
+        )?;
         let created_at = fixture_created_at(artifacts.fixture_block(tip_height)?);
+        let blocks = blocks
+            .into_iter()
+            .map(|live| CanonicalReplacementBlock::new(live.block, live.subtree_roots))
+            .collect();
         let (canonical_primary, fence) = canonical_primary.commit_live_replacement(
             CanonicalLiveReplacement::new(expected_fence, blocks, created_at),
             &self.network_upgrade_activations,
         )?;
         self.canonical_primary = Some(canonical_primary);
         Ok(fence)
+    }
+
+    /// Records the outputs each visible block spends, through the visible tip,
+    /// as the ingest spent-output pass does once the writer follows the tip.
+    ///
+    /// Materialized-view replay hydrates only recorded blocks, so tests that
+    /// run a tailer call this after each canonical transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a block spends an output the store cannot
+    /// resolve, or the store refuses the record.
+    pub fn record_spent_outputs(&self) -> eyre::Result<Option<BlockHeight>> {
+        Ok(self
+            .canonical_primary()?
+            .record_spent_outputs_through_visible_tip(&mut SpentOutputResolver::default())?)
     }
 
     /// Prunes retained canonical events below `oldest_retained_sequence`.
@@ -541,10 +657,7 @@ fn baseline_build_plan(
     trees: &mut FixtureCommitmentTrees<'_>,
 ) -> eyre::Result<(CanonicalStoreBuildPlan, BlockHeight)> {
     let raw_blob_retention = artifacts.chain.raw_blob_retention();
-    let reorg_policy = match baseline.reorg_policy {
-        Some(reorg_policy) => reorg_policy,
-        None => CanonicalReorgPolicy::new(TEST_REORG_DEPTH)?,
-    };
+    let reorg_policy = baseline.reorg_policy()?;
     let Some(floor_height) = baseline.history_floor else {
         let first_block = artifacts.fixture_block(BlockHeight::new(1))?;
         let build_plan = CanonicalStoreBuildPlan::complete(
@@ -618,7 +731,7 @@ struct FixtureChainArtifacts {
     chain: ChainFixture,
     transaction_rows: Vec<FixtureTransactionRows>,
     replay_envelopes: Vec<CanonicalBlockReplayEnvelope>,
-    compact_blocks: Vec<CompactBlockArtifact>,
+    compact_blocks: Vec<CompactBlock>,
 }
 
 impl FixtureChainArtifacts {
@@ -648,22 +761,33 @@ impl FixtureChainArtifacts {
             .ok_or_else(|| eyre!("chain fixture has no block at height {}", height.value()))
     }
 
-    fn compact_block(&self, height: BlockHeight) -> eyre::Result<&CompactBlockArtifact> {
+    fn compact_block(&self, height: BlockHeight) -> eyre::Result<&CompactBlock> {
         let index = self.block_index(height)?;
         self.compact_blocks
             .get(index)
             .ok_or_else(|| eyre!("chain fixture has no compact block at {}", height.value()))
     }
 
-    /// Builds one live or replacement block with its exact transition checkpoint.
-    fn live_block(
+    /// Builds live or replacement blocks with their exact transition
+    /// checkpoints, advancing `trees` through `heights`.
+    fn live_blocks(
         &self,
-        height: BlockHeight,
+        heights: BlockHeightRange,
         trees: &mut FixtureCommitmentTrees<'_>,
-    ) -> eyre::Result<CanonicalBuildBlock> {
-        let tip_metadata = trees.apply_live(&self.chain, height, self.compact_block(height)?)?;
-        let frontiers = trees.frontiers()?;
-        self.build_block(height, tip_metadata, Some(frontiers))
+    ) -> eyre::Result<Vec<CanonicalLiveBlock>> {
+        (heights.start.value()..=heights.end.value())
+            .map(|height| {
+                let height = BlockHeight::new(height);
+                let tip_metadata =
+                    trees.apply_live(&self.chain, height, self.compact_block(height)?)?;
+                let frontiers = trees.frontiers()?;
+                Ok(CanonicalLiveBlock {
+                    block: self.build_block(height, tip_metadata, Some(frontiers))?,
+                    subtree_roots: trees.completed_subtree_roots(),
+                    created_at: fixture_created_at(self.fixture_block(height)?),
+                })
+            })
+            .collect()
     }
 
     fn build_block(
@@ -773,7 +897,7 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
         &mut self,
         chain: &ChainFixture,
         height: BlockHeight,
-        compact_block: &CompactBlockArtifact,
+        compact_block: &CompactBlock,
     ) -> eyre::Result<ChainTipMetadata> {
         let declared = declared_tip_metadata(compact_block);
         if let Some(frontiers) = chain.commitment_tree_frontiers_at(height) {
@@ -803,7 +927,7 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
         &mut self,
         chain: &ChainFixture,
         height: BlockHeight,
-        compact_block: &CompactBlockArtifact,
+        compact_block: &CompactBlock,
     ) -> eyre::Result<ChainTipMetadata> {
         ensure!(
             chain.commitment_tree_frontiers_at(height).is_none(),
@@ -840,6 +964,20 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
             })
     }
 
+    /// Returns every subtree root completed since the trees were seeded.
+    fn completed_subtree_roots(&self) -> Vec<CanonicalBuildSubtreeRoot> {
+        self.accumulator
+            .completed_subtree_roots()
+            .iter()
+            .map(|root| CanonicalBuildSubtreeRoot {
+                protocol: root.protocol,
+                subtree_index: root.subtree_index,
+                root_hash: root.root_hash,
+                completing_block_height: root.completing_block_height,
+            })
+            .collect()
+    }
+
     /// Returns the frontiers of every pool active at the current height,
     /// as the production loader requires of each checkpoint.
     fn frontiers(&mut self) -> eyre::Result<CommitmentTreeFrontiers> {
@@ -849,7 +987,7 @@ impl<'activations> FixtureCommitmentTrees<'activations> {
     }
 }
 
-fn declared_tip_metadata(compact_block: &CompactBlockArtifact) -> ChainTipMetadata {
+fn declared_tip_metadata(compact_block: &CompactBlock) -> ChainTipMetadata {
     let metadata = compact_block.chain_metadata();
     ChainTipMetadata::new(
         metadata.sapling_commitment_tree_size,
@@ -867,7 +1005,7 @@ struct CompactNoteCommitments {
 }
 
 impl CompactNoteCommitments {
-    fn of(compact_block: &CompactBlockArtifact) -> Self {
+    fn of(compact_block: &CompactBlock) -> Self {
         let mut commitments = Self::default();
         for transaction in compact_block.transactions() {
             for output in &transaction.data.sapling_outputs {

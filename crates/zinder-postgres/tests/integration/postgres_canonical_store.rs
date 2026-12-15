@@ -12,7 +12,7 @@ use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
-    CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
+    CompactBlock, CompactChainMetadata, CompactSaplingSpend, CompactTransaction,
     CompactTransactionData, ConsensusBranchId, LockTime, MempoolEntry, MempoolEvictionReason,
     MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape, RawTransactionBytes,
     SerializedBytesDigest, ShieldedProtocol, StandardFee, TransactionBlobArtifact,
@@ -24,27 +24,35 @@ use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
     PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
     PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
-    PostgresStoreError, PostgresWriterConfig, PostgresWriterUpgradePark, probe_ready_store,
+    PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
+    PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_proto::wire::decode_projected_block_nullifiers;
 use zinder_segment_store::{
     FsSegmentBlobStore, SegmentBlobError, SegmentBlobKey, SegmentBlobStore, SegmentBlobStoreUsage,
 };
 use zinder_store::{
-    CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
+    ArtifactFamily, CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
     EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
     EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
     SnapshotPageCursorAnchor, StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
+    encode_compact_block_artifact,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
+mod chain_event_retention;
 mod fee_commit_proxy;
 mod memory_seal_parity;
 mod mempool_membership;
+mod reorg_window_admission;
+mod replay_facts_batch;
 mod replica_admission;
+mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;
+mod writer_freshness;
+mod writer_recovery;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
@@ -115,6 +123,8 @@ impl PostgresTestEnv {
             expected_network: network,
             require_raw_blobs,
             min_reorg_window_blocks: 1,
+            required_history_from: None,
+            require_complete_subtree_root_prefix: false,
             index_cache_entries: 64,
         }
     }
@@ -144,6 +154,19 @@ impl PostgresTestEnv {
         drop(client);
         driver.abort();
         Ok(count)
+    }
+
+    async fn execute_sql(&self, sql_template: &str) -> Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let full_sql = sql_template.replace("{schema}", &self.schema_name);
+        client.batch_execute(&full_sql).await?;
+        drop(client);
+        driver.abort();
+        Ok(())
     }
 
     async fn cleanup(self) -> Result<()> {
@@ -224,7 +247,7 @@ fn build_synthetic_block(
         CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     let block_time = height_val.saturating_add(1_700_000_000);
-    let compact_block = CompactBlockArtifact::empty(
+    let compact_block = CompactBlock::empty(
         BlockId::new(height, block_hash),
         parent_hash,
         block_time,
@@ -321,7 +344,15 @@ async fn build_fee_test_writer(env: &PostgresTestEnv) -> Result<PostgresCanonica
 }
 
 async fn build_fee_test_writer_with_config(
+    config: PostgresWriterConfig,
+) -> Result<PostgresCanonicalWriter> {
+    build_test_writer(config, CanonicalReorgPolicy::new(10)?).await
+}
+
+/// Builds a two-block store that holds `reorg_policy`'s window.
+async fn build_test_writer(
     mut config: PostgresWriterConfig,
+    reorg_policy: CanonicalReorgPolicy,
 ) -> Result<PostgresCanonicalWriter> {
     let activations = sample_regtest_upgrade_activations();
     let blocks = build_synthetic_chain(activations.network(), 2, 1, false)?;
@@ -331,7 +362,7 @@ async fn build_fee_test_writer_with_config(
         0,
         tip,
         RawBlobRetention::None,
-        CanonicalReorgPolicy::new(10)?,
+        reorg_policy,
     )?;
     config.pool.max_connections = NonZeroU16::MIN;
     let mut builder =
@@ -347,7 +378,7 @@ async fn build_fee_test_writer_with_config(
     Ok(writer)
 }
 
-async fn wait_for_fee_test_blocker(lock: &Transaction<'_>, pid: i32) -> Result<()> {
+async fn wait_for_lock_waiter(lock: &Transaction<'_>, pid: i32) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool = lock.query_one(
@@ -394,7 +425,7 @@ async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_us
         tokio::pin!(publication);
         tokio::select! {
             outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
-            blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+            blocked = wait_for_lock_waiter(&lock, pid) => blocked?,
         }
     }
     tokio::time::timeout(Duration::from_secs(5), writer.renew_lease()).await??;
@@ -445,7 +476,7 @@ async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() 
     tokio::pin!(publication);
     tokio::select! {
         outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_lock_waiter(&lock, pid) => blocked?,
     }
 
     switch.send_replace(1);
@@ -486,7 +517,7 @@ async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() ->
     tokio::pin!(renewal);
     tokio::select! {
         outcome = &mut renewal => return Err(eyre!("lease renewal did not block: {outcome:?}")),
-        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        blocked = wait_for_lock_waiter(&lock, pid) => blocked?,
     }
 
     let observation_started_at = Instant::now()
@@ -530,12 +561,37 @@ fn make_mempool_entry(
             ironwood_actions: Vec::new(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            ..CompactTransactionData::default()
         },
         MempoolObservation {
             first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000 + u64::from(seed)),
             first_seen_chain_epoch: epoch,
         },
     )?)
+}
+
+/// A store probe whose connection opens and then gets no answer fails at
+/// the read deadline instead of holding startup.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_store_probe_that_gets_no_answer_fails_at_its_deadline() -> Result<()> {
+    const STATEMENT_TIMEOUT: Duration = Duration::from_secs(1);
+    let env = PostgresTestEnv::setup("probe_no_answer").await?;
+    let upstream = url::Url::parse(env.read_url.expose_secret())?;
+    let proxy = fee_commit_proxy::CommitProxy::start(&upstream).await?;
+    proxy.stop_answering_after_startup();
+    let mut pool = env.read_pool_config();
+    pool.database_url = proxy.proxied_url(upstream)?;
+    pool.ssl_mode = PostgresSslMode::Disable;
+    pool.statement_timeout = STATEMENT_TIMEOUT;
+
+    let probe = probe_ready_store(&pool, Network::ZcashRegtest);
+    let outcome = tokio::time::timeout(STATEMENT_TIMEOUT * 3, probe).await?;
+    assert!(
+        matches!(outcome, Err(PostgresStoreError::ReadDeadlineElapsed { .. })),
+        "{outcome:?}"
+    );
+    env.cleanup().await
 }
 
 #[tokio::test]
@@ -620,6 +676,17 @@ fn with_version_7_facts(mut block: CanonicalBuildBlock) -> Result<CanonicalBuild
         transaction.public_facts.version = TransactionVersion::V7;
         transaction.public_facts.unsupported_sections = Vec::new();
         transaction.public_facts.explicit_fee_zat = Some(21_200);
+        let counts = &mut transaction.public_facts.counts;
+        let existing_legacy_inputs = counts.transparent_input_count;
+        if existing_legacy_inputs > 0 {
+            counts.transparent_legacy_input_size_bytes = counts
+                .transparent_legacy_input_size_bytes
+                .max(existing_legacy_inputs.saturating_mul(43));
+        }
+        counts.transparent_input_count = existing_legacy_inputs.saturating_add(1);
+        counts.transparent_pq_input_size_bytes = 7_903;
+        counts.transparent_output_count = 1;
+        counts.transparent_output_size_bytes = 42;
         transaction.transparent_outputs = vec![zinder_core::TransparentOutputFact::post_quantum(
             0, 9_000, 1, 1, [0x5a; 32],
         )];
@@ -692,6 +759,85 @@ async fn version_7_facts_round_trip_through_settled_segments_and_the_live_tail()
     env.cleanup().await
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn body_free_mined_transaction_read_survives_an_unreadable_body() -> Result<()> {
+    let env = PostgresTestEnv::setup("body_free_mined_tx").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = build_synthetic_chain(network, 5, 1, true)?;
+    let build_tip = BlockId::new(
+        BlockHeight::new(5),
+        blocks
+            .last()
+            .ok_or_else(|| eyre!("missing tip"))?
+            .facts
+            .block_header
+            .block_hash,
+    );
+    let settled_tip = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder-body-free", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (_writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+
+    // Truncate the live-tail block so the body of its transaction cannot be
+    // sliced out of it.
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .batch_execute(&format!(
+            "UPDATE \"{}\".live_tail_block SET raw_block_bytes = '\\x00'::bytea \
+             WHERE height = 5",
+            env.schema_name
+        ))
+        .await?;
+    drop(client);
+    driver.abort();
+
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+    let live_id = make_tx_id(5, 1);
+    assert!(snapshot.mined_transactions(&[live_id]).await.is_err());
+
+    let located = snapshot
+        .mined_transactions_without_body(&[live_id, make_tx_id(9, 1)])
+        .await?;
+    let [Some(live), None] = located.as_slice() else {
+        return Err(eyre!(
+            "expected the live transaction and a miss, got {located:?}"
+        ));
+    };
+    assert_eq!(live.location.transaction_id, live_id);
+    assert_eq!(live.location.block_height, BlockHeight::new(5));
+    assert_eq!(
+        live.block_header.as_ref().map(|header| header.height),
+        Some(BlockHeight::new(5))
+    );
+    assert!(live.transaction_blob.is_none());
+    env.cleanup().await
+}
+
 async fn verify_ready_node_admission_summary(
     env: &PostgresTestEnv,
     activations: &NetworkUpgradeActivations,
@@ -718,6 +864,26 @@ async fn verify_ready_node_admission_summary(
         .await,
         Err(PostgresStoreError::AdmissionRefused { .. })
     ));
+    Ok(())
+}
+
+async fn verify_repeated_mined_transaction_ids(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> Result<()> {
+    let repeated = [make_tx_id(5, 1), make_tx_id(2, 1), make_tx_id(5, 1)];
+    for answered in [
+        snapshot.mined_transactions(&repeated).await?,
+        snapshot.mined_transactions_without_body(&repeated).await?,
+    ] {
+        let [Some(first), Some(_), Some(again)] = answered.as_slice() else {
+            return Err(eyre!(
+                "expected every repeated id to be answered, got {answered:?}"
+            ));
+        };
+        assert_eq!(again.location, first.location);
+        assert_eq!(again.block_header, first.block_header);
+        assert_eq!(again.transaction_blob, first.transaction_blob);
+    }
     Ok(())
 }
 
@@ -761,6 +927,19 @@ async fn verify_settled_and_live_reads(
             .and_then(|tx| tx.transaction_blob.as_ref())
             .is_some()
     );
+    let without_body = snapshot.mined_transactions_without_body(&tx_ids).await?;
+    assert_eq!(without_body.len(), 2);
+    for (full, bare) in located.iter().zip(&without_body) {
+        let full = full.as_ref().ok_or_else(|| eyre!("missing mined tx"))?;
+        let bare = bare
+            .as_ref()
+            .ok_or_else(|| eyre!("missing body-free mined tx"))?;
+        assert_eq!(bare.location, full.location);
+        assert_eq!(bare.block_header, full.block_header);
+        assert!(bare.transaction_blob.is_none());
+    }
+
+    verify_repeated_mined_transaction_ids(snapshot).await?;
 
     let replay_facts = snapshot
         .block_replay_facts_batch(&[
@@ -826,6 +1005,149 @@ async fn verify_compact_plan_by_hash(
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_resolved_hash_without_its_compact_block_reports_the_block_unavailable() -> Result<()> {
+    let env = PostgresTestEnv::setup("resolved_hash").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let _writer = build_two_segment_store(&env, &activations).await?;
+    let (_, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    remove_settled_and_live_compact_blocks(&env).await?;
+
+    for height in [2, 5] {
+        verify_missing_compact_block_by_hash(&snapshot, height).await?;
+    }
+    let unknown = synthetic_hash(7, 1);
+    assert!(snapshot.compact_block_by_hash(unknown).await?.is_none());
+    for selection in [
+        CompactBlockSpliceSelection::FULL_BLOCK,
+        CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+    ] {
+        assert!(
+            snapshot
+                .encoded_compact_block_by_hash(unknown, selection)
+                .await?
+                .is_none()
+        );
+        for height in [4, 6] {
+            let by_hash = snapshot
+                .encoded_compact_block_by_hash(synthetic_hash(height, 1), selection)
+                .await?;
+            assert!(by_hash.is_some(), "height {height} must serve by hash");
+            let by_height = snapshot
+                .encoded_compact_block_at(BlockHeight::new(height), selection)
+                .await?;
+            assert_eq!(by_hash, by_height);
+        }
+    }
+    env.cleanup().await
+}
+
+/// Builds heights 1 to 6 with two settled segments, 1 to 2 and 3 to 4, and a
+/// live tail of 5 and 6.
+async fn build_two_segment_store(
+    env: &PostgresTestEnv,
+    activations: &NetworkUpgradeActivations,
+) -> Result<PostgresCanonicalWriter> {
+    let blocks = build_synthetic_chain(activations.network(), 6, 1, true)?;
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        0,
+        BlockId::new(BlockHeight::new(6), synthetic_hash(6, 1)),
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder-resolved-hash", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            BlockId::new(BlockHeight::new(4), synthetic_hash(4, 1)),
+            UnixTimestampMillis::new(1_700_000_010_000),
+            activations,
+        )
+        .await?;
+    Ok(writer)
+}
+
+// Keep both block headers so their hashes still resolve.
+async fn remove_settled_and_live_compact_blocks(env: &PostgresTestEnv) -> Result<()> {
+    let removed_segment = env
+        .count_query(
+            "WITH removed AS (DELETE FROM {schema}.settled_segment_catalog
+                 WHERE start_height <= 2 AND end_height >= 2 RETURNING start_height)
+             SELECT COUNT(*) FROM removed",
+        )
+        .await?;
+    assert_eq!(removed_segment, 1);
+    let newest_segment = env
+        .count_query(
+            "SELECT COUNT(*) FROM {schema}.settled_segment_catalog
+             WHERE start_height > 2 AND end_height = 4",
+        )
+        .await?;
+    assert_eq!(
+        newest_segment, 1,
+        "height 2 must sit below the newest segment"
+    );
+    let removed_live = env
+        .count_query(
+            "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 5
+                 RETURNING height)
+             SELECT COUNT(*) FROM removed",
+        )
+        .await?;
+    assert_eq!(removed_live, 1);
+    Ok(())
+}
+
+async fn verify_missing_compact_block_by_hash(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    height: u32,
+) -> Result<()> {
+    let hash = synthetic_hash(height, 1);
+    let block_height = BlockHeight::new(height);
+    let is_missing_here = |error: &PostgresStoreError| {
+        matches!(
+            error,
+            PostgresStoreError::ArtifactUnavailable {
+                family: ArtifactFamily::CompactBlock,
+                height: missing,
+            } if *missing == block_height
+        )
+    };
+    let lossless = snapshot.compact_block_by_hash(hash).await;
+    assert!(
+        lossless.as_ref().is_err_and(is_missing_here),
+        "lossless read of height {height} by hash returned {lossless:?}"
+    );
+    for selection in [
+        CompactBlockSpliceSelection::FULL_BLOCK,
+        CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+    ] {
+        let encoded = snapshot
+            .encoded_compact_block_by_hash(hash, selection)
+            .await;
+        assert!(
+            encoded.as_ref().is_err_and(is_missing_here),
+            "encoded read of height {height} by hash returned {encoded:?}"
+        );
+        assert!(
+            snapshot
+                .encoded_compact_block_at(block_height, selection)
+                .await?
+                .is_none()
+        );
+    }
+    assert!(snapshot.compact_block_at(block_height).await?.is_none());
+    Ok(())
+}
+
 async fn verify_encoded_range_reads(
     snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
 ) -> Result<()> {
@@ -840,17 +1162,24 @@ async fn verify_encoded_range_reads(
         .await?;
     assert!(single.is_some());
 
+    let range_req = |order, selection, include_transparent| EncodedCompactBlockRangeRequest {
+        range,
+        order,
+        selection,
+        include_transparent,
+        include_pq_transparent: false,
+        output: EncodedCompactBlockOutput::Blocks,
+        max_bytes: usize::MAX,
+        enforce_wire_fee_limit: false,
+    };
+
     let asc = snapshot
         .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range,
-                order: HeightOrder::Ascending,
-                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                include_transparent: true,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: usize::MAX,
-                enforce_wire_fee_limit: false,
-            },
+            range_req(
+                HeightOrder::Ascending,
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                true,
+            ),
             None,
         )
         .await?
@@ -858,15 +1187,11 @@ async fn verify_encoded_range_reads(
     assert_eq!(asc.block_count, 5);
     let desc = snapshot
         .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range,
-                order: HeightOrder::Descending,
-                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                include_transparent: false,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: usize::MAX,
-                enforce_wire_fee_limit: false,
-            },
+            range_req(
+                HeightOrder::Descending,
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                false,
+            ),
             None,
         )
         .await?
@@ -887,15 +1212,11 @@ async fn verify_encoded_range_reads(
 
     let nullifier_range = snapshot
         .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range,
-                order: HeightOrder::Ascending,
-                selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-                include_transparent: false,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: usize::MAX,
-                enforce_wire_fee_limit: false,
-            },
+            range_req(
+                HeightOrder::Ascending,
+                ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+                false,
+            ),
             None,
         )
         .await?
@@ -1182,6 +1503,12 @@ async fn verify_mempool_waits_for_appended_tip(
         mp_reader.snapshot_page(None, NonZeroU32::MIN, 1_200).await,
         Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
+    // The appended tip was just published, so the writer is uncertified only
+    // since then, not since its last withdrawal.
+    assert!(matches!(
+        mp_reader.uncertified_for().await?,
+        Some(uncertified) if uncertified < Duration::from_secs(30)
+    ));
     let opening = mp_reader.snapshot_page_waiting_for_tip(NonZeroU32::MIN, 1_200);
     tokio::pin!(opening);
     tokio::select! {
@@ -1198,6 +1525,7 @@ async fn verify_mempool_waits_for_appended_tip(
     assert_eq!(certified.chain_epoch_id, epoch.id);
     assert_eq!(certified.entries.len(), 1);
     assert_eq!(certified.entries[0].transaction_id(), txid);
+    assert_eq!(mp_reader.uncertified_for().await?, None);
     Ok(txid)
 }
 
@@ -1240,6 +1568,19 @@ async fn assert_uncertified_reorg_hides_mempool(
     assert!(matches!(
         lookup,
         Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
+    assert_eq!(
+        env.count_query(
+            "WITH aged AS (UPDATE {schema}.mempool_writer_state
+             SET certification_lost_at = '2000-01-01 00:00:00+00' RETURNING id)
+             SELECT COUNT(*) FROM aged",
+        )
+        .await?,
+        1,
+    );
+    assert!(matches!(
+        reader.uncertified_for().await?,
+        Some(uncertified) if uncertified > Duration::from_secs(30)
     ));
     Ok(())
 }
@@ -1328,6 +1669,132 @@ async fn verify_reorg_displaced_archive_and_cursor(
         Some(ChainEvent::ChainReorged { .. })
     ));
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_pin_read_behind_its_epoch_is_retryable_while_a_reorg_refuses_it() -> Result<()> {
+    let env = PostgresTestEnv::setup("pin_behind").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let mut writer = build_fee_test_writer(&env).await?;
+    let baseline = writer.visible_epoch();
+    let settled = BlockId::new(baseline.visible_tip_height, baseline.visible_tip_hash);
+    let block = build_synthetic_block(3, 1, settled.hash, false)?;
+    append_live(&mut writer, &activations, block, settled).await?;
+    let config = PostgresReaderConfig {
+        pool: env.write_pool_config(),
+        ..env.reader_config(activations.network(), false)
+    };
+    let (_reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+    assert!(snapshot.chain_epoch().id > baseline.id);
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    check_older_pin_observations(&client, &env.schema_name, &snapshot, baseline.id.value()).await?;
+    driver.abort();
+    snapshot.validate_pin().await?;
+    snapshot.displaced_block_count().await?;
+
+    let fork = build_synthetic_block(3, 9, settled.hash, false)?;
+    writer
+        .commit_live_replacement(
+            BlockHeight::new(3),
+            vec![(fork, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_002_000),
+        )
+        .await?;
+    for error in pin_errors(&snapshot).await {
+        assert!(matches!(
+            error,
+            Some(PostgresStoreError::SnapshotInvalidated {
+                epoch_id,
+                reason: zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { pinned_height },
+            }) if epoch_id == snapshot.chain_epoch().id.value() && pinned_height == BlockHeight::new(3)
+        ));
+    }
+    env.cleanup().await
+}
+
+async fn check_older_pin_observations(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    earlier_epoch: u64,
+) -> Result<()> {
+    // Change only the columns the two pin checks observe. A standby can
+    // show the same hash, a displaced hash, or no block at the pinned height.
+    let pinned_epoch = snapshot.chain_epoch().id.value();
+    client
+        .batch_execute(&format!(
+        "CREATE TEMP TABLE saved_header AS SELECT * FROM {schema}.block_header WHERE height = 3;
+         CREATE TEMP TABLE saved_metadata AS SELECT canonical_identity FROM {schema}.store_metadata;"
+    ))
+        .await?;
+    for change in [
+        format!("UPDATE {schema}.store_metadata SET visible_epoch_id = {earlier_epoch}"),
+        format!(
+            "UPDATE {schema}.block_header SET block_hash = decode(repeat('00', 32), 'hex') WHERE height = 3"
+        ),
+        format!(
+            "DELETE FROM {schema}.block_header WHERE height = 3;
+                 UPDATE {schema}.store_metadata SET visible_tip_height = 2"
+        ),
+    ] {
+        client.batch_execute(&change).await?;
+        for error in pin_errors(snapshot).await {
+            assert!(
+                matches!(error, Some(PostgresStoreError::StoreNotReady { .. })),
+                "{change}: {error:?}"
+            );
+        }
+    }
+
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET canonical_identity = 'another-store'"
+        ))
+        .await?;
+    for error in pin_errors(snapshot).await {
+        assert!(matches!(
+            error,
+            Some(PostgresStoreError::SnapshotInvalidated {
+                reason: zinder_postgres::PostgresSnapshotInvalidation::StoreGenerationChanged,
+                ..
+            })
+        ));
+    }
+    client
+        .batch_execute(&format!(
+            "UPDATE {schema}.store_metadata SET visible_epoch_id = {pinned_epoch},
+         canonical_identity = (SELECT canonical_identity FROM saved_metadata)"
+        ))
+        .await?;
+    for error in pin_errors(snapshot).await {
+        assert!(matches!(
+            error,
+            Some(PostgresStoreError::SnapshotInvalidated {
+                reason: zinder_postgres::PostgresSnapshotInvalidation::TipLowered { .. },
+                ..
+            })
+        ));
+    }
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.block_header SELECT * FROM saved_header;
+         UPDATE {schema}.store_metadata SET visible_tip_height = 3"
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn pin_errors(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> [Option<PostgresStoreError>; 2] {
+    [
+        snapshot.validate_pin().await.err(),
+        snapshot.displaced_block_count().await.err(),
+    ]
 }
 
 #[tokio::test]
@@ -1760,6 +2227,115 @@ async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Re
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("missing_metadata").await?;
+    let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    let term = i64::try_from(writer.lease_term())?;
+    writer.release_lease().await?;
+    env.execute_sql("DELETE FROM {schema}.store_metadata WHERE id = 1")
+        .await?;
+
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
+            .await?,
+        4
+    );
+    assert_eq!(
+        env.count_query("SELECT lease_term FROM {schema}.canonical_writer_fence WHERE id = 1")
+            .await?,
+        term
+    );
+    assert!(matches!(
+        rebuild
+            .err()
+            .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+        Some(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_metadata_table_is_not_recreated_over_existing_rows() -> Result<()> {
+    let env = PostgresTestEnv::setup("missing_table").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "DROP TABLE {schema}.store_metadata;
+         INSERT INTO {schema}.block_spent_output_script VALUES (42, 0, '')",
+    )
+    .await?;
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert!(matches!(
+        rebuild
+            .err()
+            .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+        Some(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    assert_eq!(
+        env.count_query("SELECT COUNT(to_regclass('{schema}.store_metadata'))")
+            .await?,
+        0
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_spent_output_script")
+            .await?,
+        1
+    );
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn first_construction_retries_after_only_the_writer_fence_committed() -> Result<()> {
+    let env = PostgresTestEnv::setup("fence_only").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "INSERT INTO {schema}.canonical_writer_fence
+         (id, owner_id, lease_term, lease_expires_at) VALUES (1, 'interrupted', 1, '-infinity')",
+    )
+    .await?;
+    let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    assert_eq!(writer.lease_term(), 2);
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn construction_rechecks_for_rows_after_acquiring_the_fence() -> Result<()> {
+    let env = PostgresTestEnv::setup("reset_recheck").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "CREATE FUNCTION {schema}.populate() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO {schema}.block_spent_output VALUES (42, '');
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER populate AFTER INSERT ON {schema}.canonical_writer_fence
+         FOR EACH ROW EXECUTE FUNCTION {schema}.populate()",
+    )
+    .await?;
+    let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.block_spent_output WHERE height = 42")
+            .await?,
+        1
+    );
+    assert!(matches!(
+        rebuild
+            .err()
+            .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+        Some(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn incomplete_construction_reset_truncates_tables() -> Result<()> {
     let env = PostgresTestEnv::setup("truncate_reset").await?;
     let activations = sample_regtest_upgrade_activations();
@@ -1923,6 +2499,135 @@ async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Re
     env.cleanup().await
 }
 
+/// A node on a fork that shares the Testnet genesis but activates NU8 at or
+/// below the store's tip is refused when the writer opens the store, and the
+/// store keeps its tip and schedule.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn ready_admission_refuses_a_fork_that_activates_an_upgrade_by_the_tip() -> Result<()> {
+    let env = PostgresTestEnv::setup("fork_schedule").await?;
+    let public = NetworkUpgradeActivations::new(
+        Network::ZcashTestnet,
+        sample_regtest_upgrade_activations().activations().to_vec(),
+    )?;
+    let network = public.network();
+    let blocks = build_synthetic_chain(network, 2, 1, false)?;
+    let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
+    let reorg = CanonicalReorgPolicy::new(10)?;
+    let plan = CanonicalStoreBuildPlan::complete(&public, 0, tip, RawBlobRetention::None, reorg)?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("publisher", 2, Duration::from_secs(60)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(tip, UnixTimestampMillis::new(1), &public)
+        .await?;
+    let fence = writer.event_fence();
+    writer.release_lease().await?;
+
+    let fork_activating_at = |height: BlockHeight| {
+        let mut entries = public.activations().to_vec();
+        entries.push(zinder_core::NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0x42e1_3092),
+            activation_height: height,
+            name: "NU8".to_owned(),
+        });
+        NetworkUpgradeActivations::new(network, entries)
+    };
+    let fork = fork_activating_at(tip.height)?;
+    // A refused open must not persist the larger window it requested either.
+    let refused = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fork", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1_000)?,
+        &fork,
+    )
+    .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(PostgresStoreError::NetworkUpgradeScheduleConflict {
+                admitted_revision: 1,
+                canonical_tip_height,
+            }) if *canonical_tip_height == tip.height
+        ),
+        "{:?}",
+        refused.err()
+    );
+
+    let reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("public", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        reorg,
+        &public,
+    )
+    .await?;
+    assert_eq!(reopened.event_fence(), fence);
+    assert_eq!(reopened.reorg_policy(), reorg);
+    reopened.release_lease().await?;
+    let schedule = admitted_schedule(&env, network).await?;
+    assert_eq!(schedule.revision(), 1);
+    assert_eq!(schedule.activations(), &public);
+
+    let above_tip = fork_activating_at(BlockHeight::new(tip.height.value() + 1))?;
+    admit_an_above_tip_fork_with_a_raised_window(&env, &above_tip, reorg).await?;
+    env.cleanup().await
+}
+
+/// Above the tip, a fork's table cannot be told from a node release that
+/// announces an upgrade, so it is admitted as the next revision, and the
+/// larger window that open requests is persisted with it.
+async fn admit_an_above_tip_fork_with_a_raised_window(
+    env: &PostgresTestEnv,
+    above_tip: &NetworkUpgradeActivations,
+    reorg: CanonicalReorgPolicy,
+) -> Result<()> {
+    let network = above_tip.network();
+    let raised = CanonicalReorgPolicy::new(1_000)?;
+    let admitted = PostgresCanonicalWriter::open_ready(
+        env.writer_config("above-tip", 2, Duration::from_secs(60)),
+        network,
+        RawBlobRetention::None,
+        raised,
+        above_tip,
+    )
+    .await?;
+    assert_eq!(admitted.reorg_policy(), raised);
+    admitted.release_lease().await?;
+    assert!(matches!(
+        PostgresCanonicalWriter::open_ready(
+            env.writer_config("lowered", 2, Duration::from_secs(60)),
+            network,
+            RawBlobRetention::None,
+            reorg,
+            above_tip,
+        )
+        .await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    let schedule = admitted_schedule(env, network).await?;
+    assert_eq!(schedule.revision(), 2);
+    assert_eq!(schedule.activations(), above_tip);
+    Ok(())
+}
+
+/// Reads the schedule revision the writer admitted, as a reader serves it.
+async fn admitted_schedule(
+    env: &PostgresTestEnv,
+    network: Network,
+) -> Result<zinder_store::CanonicalActivationSchedule> {
+    let (_, snapshot, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    snapshot
+        .network_upgrade_schedule()
+        .cloned()
+        .ok_or_else(|| eyre!("the store must keep its admitted schedule"))
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()> {
@@ -1977,6 +2682,83 @@ async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()
         env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
             .await?,
         2
+    );
+    client
+        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await?;
+    driver.abort();
+    env.cleanup().await
+}
+
+/// A writer that owns an older store's tables adds its missing mempool columns.
+///
+/// The store predates `snapshot_certified_at`, `snapshot_certified_term`,
+/// and `snapshot_wire_bytes`. A writer that does not own its tables refuses,
+/// naming the statements its owner must run.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Result<()> {
+    let env = PostgresTestEnv::setup("certification_time").await?;
+    build_fee_test_writer(&env).await?.release_lease().await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let namespace = &env.schema_name;
+    let role = format!("{namespace}_writer");
+    client
+        .batch_execute(&format!(
+            "ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_at;
+         ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_term;
+         ALTER TABLE {namespace}.mempool_tx DROP COLUMN snapshot_wire_bytes;
+         CREATE ROLE {role};
+         GRANT USAGE ON SCHEMA {namespace} TO {role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace} TO {role};"
+        ))
+        .await?;
+    let activations = sample_regtest_upgrade_activations();
+    let reorg_policy = CanonicalReorgPolicy::new(10)?;
+    let open = |config| {
+        PostgresCanonicalWriter::open_ready(
+            config,
+            activations.network(),
+            RawBlobRetention::None,
+            reorg_policy,
+            &activations,
+        )
+    };
+
+    let mut restricted = env.writer_config(&role, 3, Duration::from_secs(60));
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    restricted.pool.database_url = SecretString::from(url.to_string());
+    let rejection = open(restricted)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a writer that does not own the tables cannot add the column"))?;
+    assert!(
+        matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
+            if reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_at")
+                && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_term")
+                && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_wire_bytes")),
+        "{rejection}"
+    );
+
+    open(env.writer_config("owner", 4, Duration::from_secs(60)))
+        .await?
+        .release_lease()
+        .await?;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM pg_attribute \
+             WHERE (attrelid = '{schema}.mempool_writer_state'::regclass \
+                    AND attname IN ('snapshot_certified_at', 'snapshot_certified_term') \
+                    OR attrelid = '{schema}.mempool_tx'::regclass \
+                    AND attname = 'snapshot_wire_bytes') \
+               AND NOT attisdropped"
+        )
+        .await?,
+        3
     );
     client
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
@@ -2109,7 +2891,7 @@ async fn verify_opaque_mempool_entry(
         )
         .await?;
 
-    let PostgresMempoolTransactionLookup::Pending(pending) = mp_reader
+    let PostgresMempoolTransactionLookup::Pending { entry: pending, .. } = mp_reader
         .transaction_lookup(opaque.transaction_id())
         .await?
     else {
@@ -2168,6 +2950,7 @@ async fn verify_opaque_entry_replacement(
             mp_reader
                 .events_after(None, NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN))
                 .await?
+                .events
                 .len(),
         )
     };
@@ -2196,7 +2979,7 @@ async fn verify_opaque_entry_replacement(
     };
     mp_writer.apply_delta(&replacement, 100).await?;
     assert_eq!(event_count().await?, before + 1);
-    let PostgresMempoolTransactionLookup::Pending(pending) = mp_reader
+    let PostgresMempoolTransactionLookup::Pending { entry: pending, .. } = mp_reader
         .transaction_lookup(decoded.transaction_id())
         .await?
     else {
@@ -2288,7 +3071,7 @@ async fn verify_mempool_lifecycle(
         mp_reader
             .transaction_lookup(entries[0].transaction_id())
             .await?,
-        PostgresMempoolTransactionLookup::Pending(_)
+        PostgresMempoolTransactionLookup::Pending { .. }
     ));
     assert_membership_history(mp_reader).await?;
     verify_mempool_recertification(mp_writer, mp_reader, tip, absent).await?;
@@ -2300,7 +3083,8 @@ async fn verify_mempool_lifecycle(
 async fn assert_membership_history(reader: &zinder_postgres::PostgresMempoolReader) -> Result<()> {
     let events = reader
         .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
-        .await?;
+        .await?
+        .events;
     // Seeds 1-3 join with the first snapshot and 0 and 4 with a delta. The
     // second snapshot drops 0 and 4, and the last delta drops 2 and adds 0.
     assert_eq!(
@@ -2398,7 +3182,8 @@ async fn verify_snapshot_walk_survives_inserts(
         .ok_or_else(|| eyre!("missing event anchor"))?;
     let events = reader
         .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
-        .await?;
+        .await?
+        .events;
     assert_eq!(
         events
             .iter()
@@ -2421,7 +3206,8 @@ async fn verify_snapshot_walk_survives_inserts(
         .await?;
     let repeated = reader
         .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
-        .await?;
+        .await?
+        .events;
     assert_eq!(repeated.len(), added_txids.len());
     let resumed = reader
         .snapshot_page(first.next_cursor.as_ref(), NonZeroU32::MIN, 1_200)
@@ -2716,7 +3502,7 @@ async fn assert_none_tx_digests_and_early_tree(
         .ok_or_else(|| eyre!("missing genesis predecessor tree state"))?;
     assert_eq!(zero_state.block_id().hash, genesis_hash);
     let lookup = snap
-        .tree_state_lookup(BlockHeight::new(3))
+        .tree_state_lookup(BlockHeight::new(3), None)
         .await?
         .ok_or_else(|| eyre!("missing tree_state_lookup(3)"))?;
     let TreeStateLookup::Replay(replay) = lookup else {
@@ -3329,6 +4115,7 @@ async fn assert_buffered_settled_state(
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: false,
@@ -3363,6 +4150,342 @@ async fn assert_buffered_settled_state(
             .eq((1..=expected_tip).rev())
     );
     Ok(())
+}
+
+/// A byte-bounded compact page reads only the segments holding the blocks
+/// it keeps, from the end its order names, and a page its kept blocks fill
+/// never opens the next segment.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()> {
+    let env = PostgresTestEnv::setup("bounded_compact_page").await?;
+    let (network, keys) = build_prefetch_baseline(&env).await?;
+    let store = Arc::new(SegmentReadRefusal {
+        inner: Arc::clone(&env.blob_store),
+        keys,
+        refused: AtomicUsize::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(6));
+    // Segments hold heights 1-2, 3-4, 5-6, and 7-8. Each one-block page
+    // refuses the segments it must not read.
+    for (order, refused_segments, kept_height) in [
+        (HeightOrder::Ascending, 0b0110, 1),
+        (HeightOrder::Descending, 0b0011, 6),
+    ] {
+        store.refused.store(refused_segments, Ordering::SeqCst);
+        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
+        assert_eq!(
+            page.iter()
+                .map(|block| block.height().value())
+                .collect::<Vec<_>>(),
+            [kept_height],
+            "{order:?}"
+        );
+    }
+    // A one-block section whose block fills the budget exactly, or exceeds
+    // it alone, closes the page before the next segment opens.
+    for (order, range, refused_segments, kept_height) in [
+        (HeightOrder::Ascending, heights(2, 6), 0b0110, 2),
+        (HeightOrder::Descending, heights(1, 5), 0b0011, 5),
+    ] {
+        store.refused.store(0, Ordering::SeqCst);
+        let kept = snap
+            .compact_blocks_in_range(heights(kept_height, kept_height))
+            .await?;
+        let exact_bytes = kept
+            .iter()
+            .map(|block| encode_compact_block_artifact(block).len())
+            .sum();
+        store.refused.store(refused_segments, Ordering::SeqCst);
+        for max_bytes in [1, exact_bytes] {
+            let page = snap
+                .compact_blocks_in_range_up_to(range, order, max_bytes)
+                .await?;
+            assert_eq!(
+                page.iter()
+                    .map(|block| block.height().value())
+                    .collect::<Vec<_>>(),
+                [kept_height],
+                "{order:?} within {max_bytes} bytes"
+            );
+        }
+    }
+    store.refused.store(0, Ordering::SeqCst);
+    let whole = snap
+        .compact_blocks_in_range_up_to(range, HeightOrder::Descending, usize::MAX)
+        .await?;
+    assert!(whole.iter().map(|block| block.height().value()).eq(1..=6));
+    Ok(())
+}
+
+/// A bounded compact page that reaches a height no settled segment holds
+/// fails as corrupt in either order rather than skip it, while a page that
+/// closes before the gap still answers.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_bounded_compact_page_refuses_a_missing_settled_segment() -> Result<()> {
+    let env = PostgresTestEnv::setup("bounded_compact_page_gap").await?;
+    let (network, _) = build_prefetch_baseline(&env).await?;
+    // Segments hold heights 1-2, 3-4, 5-6, and 7-8. The catalog loses 3-4.
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let deleted = client
+        .execute(
+            &format!(
+                "DELETE FROM {}.settled_segment_catalog WHERE start_height = 3",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?;
+    driver.abort();
+    assert_eq!(deleted, 1);
+    let (_reader, snap, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    let range = heights(1, 6);
+    for (order, missing, kept_height) in [
+        (HeightOrder::Ascending, 3, 1),
+        (HeightOrder::Descending, 4, 6),
+    ] {
+        let refusal = snap
+            .compact_blocks_in_range_up_to(range, order, usize::MAX)
+            .await;
+        assert!(
+            matches!(
+                &refusal,
+                Err(PostgresStoreError::ArtifactCorrupt {
+                    family: ArtifactFamily::CompactBlock,
+                    reason,
+                }) if reason.starts_with(&format!("settled compact block {missing} "))
+            ),
+            "{order:?}: {refusal:?}"
+        );
+        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
+        assert_eq!(
+            page.iter()
+                .map(|block| block.height().value())
+                .collect::<Vec<_>>(),
+            [kept_height],
+            "{order:?}"
+        );
+    }
+    env.cleanup().await
+}
+
+/// A page whose live rows the writer seals and prunes after planning reads
+/// them from the settled segment that now holds them rather than reporting
+/// damage.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> {
+    let env = PostgresTestEnv::setup("sealed_after_planning").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 9, 11, false)?;
+    let ids: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let header = &block.facts.block_header;
+            BlockId::new(header.height, header.block_hash)
+        })
+        .collect();
+    let initial: Vec<_> = blocks.drain(0..3).collect();
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, ids[2], ids[1]).await?;
+    let mut later = blocks.into_iter().zip(ids[2..].iter().copied());
+    // Segments hold heights 1-2 and 3-5, and the live tail still holds 3-6,
+    // so a page through 6 plans to read 3-5 there.
+    for (block, settled) in later.by_ref().take(3) {
+        append_live(&mut writer, &activations, block, settled).await?;
+    }
+    assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let digest: Vec<u8> = client
+        .query_one(
+            &format!(
+                "SELECT shielded_content_sha256 FROM {}.settled_segment_catalog \
+                 WHERE start_height = 1",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    driver.abort();
+    let store = Arc::new(HeldSegmentRead {
+        inner: Arc::clone(&env.blob_store),
+        held: SegmentBlobKey::from_sha256(digest.as_slice().try_into()?),
+        armed: AtomicBool::new(false),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+
+    store.armed.store(true, Ordering::SeqCst);
+    let (page, sealed) = tokio::join!(
+        snap.compact_blocks_in_range_up_to(heights(1, 6), HeightOrder::Ascending, usize::MAX),
+        async {
+            // The page has planned and waits on segment 1-2 while the writer
+            // seals 6-8 and prunes the live rows below it.
+            let sealed = async {
+                tokio::time::timeout(Duration::from_secs(5), store.started.notified()).await?;
+                for (block, settled) in later.by_ref() {
+                    append_live(&mut writer, &activations, block, settled).await?;
+                }
+                eyre::Ok(())
+            }
+            .await;
+            // Release the held read on failure too, or the page never returns.
+            store.release.add_permits(1);
+            sealed
+        }
+    );
+    sealed?;
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+            .await?,
+        0,
+        "the writer must prune the live rows the page planned to read"
+    );
+    assert_eq!(
+        page?
+            .iter()
+            .map(|block| block.height().value())
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5, 6]
+    );
+    env.cleanup().await
+}
+
+/// Appends `block` above the writer's tip with `settled` as its settled tip.
+async fn append_live(
+    writer: &mut PostgresCanonicalWriter,
+    activations: &NetworkUpgradeActivations,
+    block: CanonicalBuildBlock,
+    settled: BlockId,
+) -> Result<()> {
+    let created_at = 1_700_000_001_000 + u64::from(block.facts.block_header.height.value());
+    writer
+        .commit_live_append(
+            LiveAppendCommit {
+                block,
+                subtree_roots: Vec::new(),
+                settled_tip: settled,
+                created_at: UnixTimestampMillis::new(created_at),
+            },
+            activations,
+        )
+        .await?;
+    Ok(())
+}
+
+const fn heights(start: u32, end: u32) -> BlockHeightRange {
+    BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
+}
+
+/// Delegates to a real blob store but refuses reads of the segments whose
+/// bit is set in `refused`, numbered in `keys` order.
+#[derive(Debug)]
+struct SegmentReadRefusal {
+    inner: Arc<dyn SegmentBlobStore>,
+    keys: Vec<SegmentBlobKey>,
+    refused: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for SegmentReadRefusal {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        let refused = self.refused.load(Ordering::SeqCst);
+        if let Some(position) = self.keys.iter().position(|candidate| *candidate == key)
+            && refused & (1 << position) != 0
+        {
+            return Err(SegmentBlobError::Transport {
+                operation: "GET",
+                reason: format!("segment {position} must not be read"),
+                retryable: false,
+            });
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
+}
+
+/// Delegates to a real blob store, but holds the first read of `held` after
+/// `armed` is set until the test releases it.
+#[derive(Debug)]
+struct HeldSegmentRead {
+    inner: Arc<dyn SegmentBlobStore>,
+    held: SegmentBlobKey,
+    armed: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for HeldSegmentRead {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        if key == self.held && self.armed.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            let _permit = self.release.acquire().await;
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
 }
 
 #[derive(Debug)]
@@ -3430,7 +4553,7 @@ async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<
     for block in &mut blocks {
         let compact = &block.compact_block;
         let txid = make_tx_id(compact.height().value(), 21);
-        block.compact_block = CompactBlockArtifact::new(
+        block.compact_block = CompactBlock::new(
             BlockId::new(compact.height(), compact.block_hash()),
             compact.previous_block_hash(),
             compact.time(),
@@ -3497,6 +4620,7 @@ fn encoded_range_request(end: u32, order: HeightOrder) -> EncodedCompactBlockRan
         order,
         selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
         include_transparent: false,
+        include_pq_transparent: false,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: usize::MAX,
         enforce_wire_fee_limit: false,
@@ -3627,6 +4751,7 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
     driver.abort();
     if let Ok(standby_url) = std::env::var("ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL") {
         replica_admission::verify_lagging_replica(&env, &standby_url).await?;
+        replica_admission::verify_standby_reorg_window_raise(&env, &standby_url).await?;
     }
     env.cleanup().await
 }
@@ -3638,37 +4763,41 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    assert_eq!(
-        env.count_query(
-            "WITH older AS (UPDATE {schema}.store_metadata SET schema_version = 1 RETURNING id)
-             SELECT COUNT(*) FROM older",
-        )
-        .await?,
-        1,
-    );
-    assert!(matches!(
-        PostgresCanonicalReader::open(env.reader_config(network, false)).await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
-    ));
-    assert!(matches!(
-        PostgresCanonicalWriter::open_ready(
-            env.writer_config("version-check", 2, Duration::from_secs(30)),
-            network,
-            RawBlobRetention::None,
-            CanonicalReorgPolicy::new(1)?,
-            &activations,
-        )
-        .await,
-        Err(PostgresStoreError::AdmissionRefused { .. })
-    ));
-    assert_eq!(
-        env.count_query(
-            "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
-             WHERE owner_id = 'catalog-rebuild' AND lease_term = 1",
-        )
-        .await?,
-        1,
-    );
+    for version in [7, 6, 5] {
+        env.execute_sql(&format!(
+            "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
+        ))
+        .await?;
+        if version == 5 {
+            env.execute_sql("ALTER TABLE {schema}.canonical_writer_fence DROP COLUMN instance_id")
+                .await?;
+        }
+        let mismatch = format!("unsupported schema_version {version}");
+        assert!(matches!(
+            PostgresCanonicalReader::open(env.reader_config(network, false)).await,
+            Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason == format!("{mismatch} != {}", zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)
+        ));
+        assert!(matches!(
+            PostgresCanonicalWriter::open_ready(
+                env.writer_config("version-check", 2, Duration::from_secs(30)),
+                network,
+                RawBlobRetention::None,
+                CanonicalReorgPolicy::new(1)?,
+                &activations,
+            )
+            .await,
+            Err(PostgresStoreError::AdmissionRefused { reason }) if reason == mismatch
+        ));
+        assert_eq!(
+            env.count_query(
+                "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
+                 WHERE owner_id = 'catalog-rebuild' AND lease_term = 1",
+            )
+            .await?,
+            1,
+        );
+    }
     env.cleanup().await
 }
 
@@ -3786,7 +4915,7 @@ async fn verify_mempool_publication_gap(
         .await?;
     assert!(matches!(
         lookup.await?,
-        PostgresMempoolTransactionLookup::Pending(_)
+        PostgresMempoolTransactionLookup::Pending { .. }
     ));
     Ok(txid)
 }

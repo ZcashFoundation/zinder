@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tracing::Instrument as _;
 use zinder_core::{BlockHeight, ChainEpoch, TransparentLockHash, TransparentUnspentOutput};
+use zinder_proto::capabilities;
 use zinder_wallet_projection::{WalletAddressUnspentOutputKey, WalletUnspentOutput};
 
 use crate::{
@@ -290,6 +291,7 @@ fn unspent_output(output: WalletUnspentOutput) -> TransparentUnspentOutput {
         output.created_at.block.height,
         output.created_at.block.hash,
     )
+    .with_tx_index_in_block(output.created_at.tx_index_in_block)
 }
 
 /// One storage page of a stream. `last` marks the page that completes it.
@@ -416,7 +418,7 @@ async fn read_page(
     QueryError,
 > {
     let page = pair
-        .wallet()
+        .wallet_for(capabilities::WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2)?
         .address_unspent_outputs_page_from_height(lock_hash, start_height, after, page_size)
         .await
         .map_err(QueryError::wallet_read)?;
@@ -958,8 +960,8 @@ mod tests {
         Ok(())
     }
 
-    type NativeBatchStream = <crate::WalletQueryGrpcAdapter<WalletServingQuery<(), crate::AdmittedIngestControl>>
-        as zinder_proto::v1::wallet::wallet_query_server::WalletQuery>::TransparentAddressesUnspentOutputsStream;
+    type NativeBatchStream = <crate::NativeIndexGrpcAdapter<WalletServingQuery<(), crate::AdmittedIngestControl>>
+        as zinder_proto::v1::wallet::wallet_index_server::WalletIndex>::TransparentAddressesUnspentOutputsStream;
 
     async fn assert_batch_epoch(
         fixture: &CountedPair,
@@ -967,12 +969,14 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         use zinder_proto::v1::wallet::transparent_unspent_outputs_chunk::Body;
         let header = stream.next().await.ok_or("missing stream header")??;
-        assert_eq!(
-            header.body,
-            Some(Body::Header(zinder_store::chain_view_message(
-                fixture.pair.chain_epoch()
-            )))
+        let mut expected_view = crate::data_coverage::served_chain_view_for_test(
+            &fixture.pair,
+            fixture.pair.chain_epoch(),
         );
+        expected_view.freshness = Some(zinder_proto::wire::chain_freshness_message(
+            &zinder_core::ChainFreshness::unknown(),
+        ));
+        assert_eq!(header.body, Some(Body::Header(expected_view)));
         Ok(())
     }
 
@@ -1086,15 +1090,15 @@ mod tests {
             &self,
         ) -> Result<(NativeBatchStream, zinder_testkit::IngestControlFixture), Box<dyn Error>>
         {
-            use crate::{AdmittedIngestControl, WalletEndpointMetadata, WalletQueryGrpcAdapter};
-            use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery};
+            use crate::{AdmittedIngestControl, NativeIndexGrpcAdapter, WalletEndpointMetadata};
+            use zinder_proto::v1::wallet::{self, wallet_index_server::WalletIndex as _};
             let ingest = zinder_testkit::IngestControlFixture::spawn(Network::ZcashRegtest).await?;
             let admitted =
                 AdmittedIngestControl::connect(ingest.endpoint(), None, Network::ZcashRegtest)
                     .await?;
             let query =
                 WalletServingQuery::from_admitted_native_serving_pair(self.slot.clone(), admitted);
-            let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+            let adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
             let empty = TransparentLockHash::of_script_pub_key(OTHER_SCRIPT_PUB_KEY);
             let last = TransparentLockHash::of_script_pub_key(FINAL_SCRIPT_PUB_KEY);
             let addresses = [self.address, empty, self.address, last, last]

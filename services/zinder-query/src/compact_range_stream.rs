@@ -21,8 +21,8 @@ use std::{future::Future, num::NonZeroU32, sync::Arc};
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch, ChainEpochId,
-    CompactBlockArtifact, CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch, ChainEpochId, CompactBlock,
+    CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
@@ -156,7 +156,7 @@ pub(crate) trait RangeBlock {
     fn block_id(&self) -> BlockId;
 }
 
-impl RangeBlock for CompactBlockArtifact {
+impl RangeBlock for CompactBlock {
     fn block_id(&self) -> BlockId {
         BlockId::new(self.height(), self.block_hash())
     }
@@ -501,7 +501,7 @@ async fn send_page<Block>(
 pub(crate) async fn read_blocks(
     pair: Arc<WalletServingReadPair>,
     read: CompactRangeRead,
-) -> Result<CompactRangePage<CompactBlockArtifact>, QueryError> {
+) -> Result<CompactRangePage<CompactBlock>, QueryError> {
     let mut blocks = pair
         .canonical()
         .compact_blocks_in_range_up_to(read.range, read.order, read.max_bytes)
@@ -510,7 +510,7 @@ pub(crate) async fn read_blocks(
     if read.order == HeightOrder::Descending {
         blocks.reverse();
     }
-    let last_height = blocks.last().map(CompactBlockArtifact::height);
+    let last_height = blocks.last().map(CompactBlock::height);
     Ok(CompactRangePage {
         last_height,
         blocks,
@@ -545,6 +545,7 @@ pub(crate) async fn read_nullifiers(
                 max_bytes: read.max_bytes,
                 enforce_wire_fee_limit: false,
                 include_transparent: false,
+                include_pq_transparent: false,
             },
             None,
         )
@@ -610,7 +611,7 @@ fn decode_nullifier_page(
 }
 
 fn project_nullifiers(
-    block: CompactBlockArtifact,
+    block: CompactBlock,
     selection: ShieldedProjectionSelection,
 ) -> CompactBlockNullifiers {
     let block = block.into_parts();

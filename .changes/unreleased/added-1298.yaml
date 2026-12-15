@@ -1,0 +1,10 @@
+kind: added
+body: |-
+    `zinder-client` adds `ExplorerIndex`, a typed handle for the `ExplorerQuery` API. It refuses a read the endpoint does not advertise, pins several reads to one chain epoch through `snapshot_at`, follows cursors with `*_pages` streams, and returns each response with its chain epoch, the writer-attested `ChainFreshness`, and its `DataCoverage`. The generated `ExplorerQuery` client remains available as low-level access.
+
+    `ExplorerQuery` responses that name a chain epoch now carry `chain_view.freshness` and `chain_view.coverage`. On RocksDB the Explorer relays the writer's attestation from `ChainIndex`, and on PostgreSQL it reads the attestation the writer publishes. Either reads as `UNKNOWN` once older than 20 seconds. Coverage lists the canonical data classes for exactly the response's epoch, and is absent when neither the Explorer's canonical reader nor `ChainIndex` holds that epoch.
+time: 2026-12-14T05:13:49.165146045Z
+custom:
+    Bump: minor
+    PR: "1298"
+    Upgrade: compatible

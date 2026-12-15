@@ -24,7 +24,7 @@ use zinder_compat_lightwalletd::{
     BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES, CanonicalReaderSlot, LightwalletdGrpcAdapter,
 };
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
+    BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, Network,
     TransactionId, wire::encode_internal_block_hash,
@@ -139,7 +139,7 @@ fn wallet_chain(spend_count: usize) -> eyre::Result<ChainFixture> {
         b"canonical range wallet lookup",
     );
     rows.facts.public_facts.counts.sapling_spend_count = u32::try_from(spend_count)?;
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,
@@ -760,7 +760,7 @@ fn dense_history() -> eyre::Result<ChainFixture> {
             [number],
         );
         rows.facts.public_facts.counts.sapling_spend_count = 2048;
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(block.height, block.hash),
             block.parent_hash,
             block.block_time_seconds,
@@ -1155,7 +1155,7 @@ fn grpc_subset_blocks(mut chain: ChainFixture) -> eyre::Result<ChainFixture> {
         } else {
             blk.parent_hash
         };
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(blk.height, blk.hash),
             parent_hash,
             blk.block_time_seconds,
@@ -1256,7 +1256,6 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
     let irw = PoolType::Ironwood as i32;
     for pools in [
         Vec::new(),
-        vec![99],
         vec![sap],
         vec![orc],
         vec![irw],
@@ -1291,5 +1290,67 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
                 == BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(8))),
         "expected transparent + orchard range to stream via direct encoded wire splicing"
     );
+    assert_pool_type_5_range_behavior(&mut wallet).await?;
+    Ok(())
+}
+
+#[allow(
+    deprecated,
+    reason = "Compatibility covers GetBlockRangeNullifiers with PoolType 5."
+)]
+async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Result<()> {
+    let mut pq_range = block_range_request(1, 8);
+    pq_range.pool_types = vec![PoolType::PqTransparent as i32];
+    let range_status = wallet
+        .client
+        .get_block_range(pq_range.clone())
+        .await
+        .err()
+        .ok_or_else(|| eyre::eyre!("expected PoolType 5 GetBlockRange to return UNIMPLEMENTED"))?;
+    assert_eq!(range_status.code(), tonic::Code::Unimplemented);
+
+    for mixed in [
+        vec![99],
+        vec![PoolType::PqTransparent as i32, 99],
+        vec![99, PoolType::PqTransparent as i32],
+        vec![PoolType::Invalid as i32],
+        vec![PoolType::PqTransparent as i32, PoolType::Invalid as i32],
+        vec![PoolType::Invalid as i32, PoolType::PqTransparent as i32],
+    ] {
+        let mut req = block_range_request(1, 8);
+        req.pool_types = mixed.clone();
+        let range_err = wallet
+            .client
+            .get_block_range(req.clone())
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected INVALID_ARGUMENT for {mixed:?}"))?;
+        assert_eq!(range_err.code(), Code::InvalidArgument, "{mixed:?}");
+        let nf_err = wallet
+            .client
+            .get_block_range_nullifiers(req)
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("expected INVALID_ARGUMENT nullifiers for {mixed:?}"))?;
+        assert_eq!(nf_err.code(), Code::InvalidArgument, "{mixed:?}");
+    }
+
+    let default_nf = drain_slowly(
+        wallet
+            .client
+            .get_block_range_nullifiers(block_range_request(1, 8))
+            .await?
+            .into_inner(),
+    )
+    .await;
+    let pq_nf = drain_slowly(
+        wallet
+            .client
+            .get_block_range_nullifiers(pq_range)
+            .await?
+            .into_inner(),
+    )
+    .await;
+    assert_eq!(pq_nf.blocks, default_nf.blocks);
     Ok(())
 }

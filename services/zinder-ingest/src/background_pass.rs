@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::NetworkUpgradeActivations;
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, CanonicalStoreRequirements, RawBlobRetention,
-    RocksDbCanonicalSecondary, RocksDbResourceBudget, RocksDbTreeStateVerifier,
+    RocksDbCanonicalSecondary, RocksDbOpenResources, RocksDbResourceBudget,
+    RocksDbTreeStateVerifier,
 };
 
 use crate::runtime_config::{sleep_or_cancel, wait_for_work_or_cancelled};
@@ -39,14 +40,7 @@ pub(crate) trait BackgroundSecondaryHandle: Sized + Send + 'static {
 
 impl BackgroundSecondaryHandle for RocksDbCanonicalSecondary {
     fn open_ready(opening: &SecondaryOpening) -> Result<Self, CanonicalStoreError> {
-        Self::open_ready(
-            &opening.primary_path,
-            &opening.secondary_path,
-            &opening.activations,
-            CanonicalStoreRequirements::for_blob_retention(opening.raw_blob_retention),
-            opening.reorg_policy,
-            opening.resource_budget,
-        )
+        opening.open_canonical_secondary(RocksDbOpenResources::from)
     }
 }
 
@@ -72,6 +66,22 @@ pub(crate) struct SecondaryOpening {
     raw_blob_retention: RawBlobRetention,
     reorg_policy: CanonicalReorgPolicy,
     resource_budget: RocksDbResourceBudget,
+}
+
+impl SecondaryOpening {
+    pub(crate) fn open_canonical_secondary(
+        &self,
+        resources: fn(RocksDbResourceBudget) -> RocksDbOpenResources,
+    ) -> Result<RocksDbCanonicalSecondary, CanonicalStoreError> {
+        RocksDbCanonicalSecondary::open_ready(
+            &self.primary_path,
+            &self.secondary_path,
+            &self.activations,
+            CanonicalStoreRequirements::for_blob_retention(self.raw_blob_retention),
+            self.reorg_policy,
+            resources(self.resource_budget),
+        )
+    }
 }
 
 impl BackgroundSecondary<'_> {

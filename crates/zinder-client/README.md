@@ -7,10 +7,10 @@ behind `ChainIndex`, `ChainSnapshot`, `ServerInfo`, and `IndexerError`.
 The [quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
 builds a complete program with this crate: the `Cargo.toml` dependencies, a
 `main` function, the endpoint and network to pass, and the output to expect.
-The SDK speaks Zinder's native `WalletQuery` protocol, so it needs a
+The SDK speaks Zinder's native `ChainIndex` and `WalletIndex` protocol, so it needs a
 `zinder-query` endpoint, not a lightwalletd one.
 
-Connect to a native `WalletQuery` endpoint and pin related reads to one chain
+Connect to a native query endpoint and pin related reads to one chain
 epoch:
 
 ```no_run
@@ -61,38 +61,100 @@ async fn read_private_tip(ca_pem: Vec<u8>, spki_sha256: [u8; 32]) -> Result<(), 
 See the [remote client settings](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#remote-client-settings)
 for trust, proxy, retry, and WebAssembly behavior.
 
-Use [`RemoteChainIndex::sync_compact_blocks`](https://docs.rs/zinder-client/latest/zinder_client/struct.RemoteChainIndex.html#method.sync_compact_blocks)
-to download a wallet's compact-block range. Each `SyncedCompactBlock` carries
-the block to apply, the `CompactBlockSyncCheckpoint` to save with it, and the
-opening chain epoch. Pass `None` as the checkpoint on the first call. On later
-calls, keep the original start height and pass the checkpoint saved with the
-last applied block. The SDK does not store checkpoints, so your wallet saves
-them. Commit all checkpoint fields and their wallet changes in one
-transaction. If applying changes and saving the checkpoint happen separately,
-restore the durable checkpoint's wallet state before resuming. A reorg can
-give a redelivered height a different hash.
+Use [`RemoteChainIndex::follow_blocks`](https://docs.rs/zinder-client/latest/zinder_client/struct.RemoteChainIndex.html#method.follow_blocks)
+to keep a wallet's or plugin's state in step with the chain. The server
+resolves every fork, so a reorg arrives as a `FollowStep::Rewind` to the exact
+common ancestor, followed by the new branch as `FollowStep::Apply` steps.
+Apply each step and save its `FollowCheckpoint` in one transaction. The SDK
+stores nothing for you.
 
-The SDK refreshes expired pins and retryable interruptions. It verifies the last
-applied hash against the new epoch before continuing. If the block was displaced,
-roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The SDK can
-verify a saved parent, an applied settlement anchor, or the block immediately
-before the range. If the error carries no checkpoint, establish a trusted
-starting state before opening another range. The method's example rolls back
-and retries a verified rewind once before surfacing a repeated error.
+```no_run
+use tokio_stream::StreamExt as _;
+use zinder_client::{
+    BlockHeight, FollowCheckpoint, FollowFamily, FollowStart, FollowStep, IndexerError,
+    RemoteChainIndex,
+};
 
-On `CompactBlockSyncRangeInvalid`, discard the offending call's changes and
-restore the returned checkpoint. This applies even below settlement if the
-call broke the stream contract. If there is no checkpoint, restore the state
-from before the range. Surface the underlying cause and keep earlier completed
-calls. When retryable interruptions exhaust the SDK's attempts, follow the error's
-retry policy and resume from the saved checkpoint.
+async fn follow(index: &RemoteChainIndex, saved: Option<Vec<u8>>) -> Result<(), IndexerError> {
+    let start = match saved {
+        Some(token) => FollowStart::Checkpoint(FollowCheckpoint::from_bytes(token)?),
+        None => FollowStart::Height(BlockHeight::new(1)),
+    };
+    let mut steps = index.follow_blocks(start, FollowFamily::Visible).await?;
+    while let Some(step) = steps.next().await {
+        match step? {
+            FollowStep::Apply { block, checkpoint } => {
+                // In one transaction: apply `block` and save `checkpoint.as_bytes()`.
+                let _ = (block, checkpoint);
+            }
+            FollowStep::Rewind { fork_point, checkpoint } => {
+                // In one transaction: undo blocks above `fork_point.height`
+                // and save `checkpoint.as_bytes()`.
+                let _ = (fork_point, checkpoint);
+            }
+            FollowStep::Settle { settled_tip } => {
+                // Blocks at or below `settled_tip` will never be rewound.
+                let _ = settled_tip;
+            }
+            FollowStep::Idle { freshness } => {
+                // `freshness.state` tells a quiet chain from a stalled index.
+                let _ = freshness;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
 
-A reader can be behind the checkpoint, the target height, or the wallet's
-recorded settlement. `CompactBlockSyncTargetNotVisible` and
-`CompactBlockSyncSettlementPending` leave saved progress pending. Retry with
-backoff. `CompactBlockSyncBasisChanged` means the applied settlement block
-is missing from the reader's chain. Keep saved wallet state and surface the
-error to the operator.
+The checkpoint is an opaque, versioned token of at most
+`FollowCheckpoint::MAX_ENCODED_LEN` bytes, and only the store that issued it
+accepts it. A checkpoint from another store, another network, or the other
+family fails with the `FOLLOW_CHECKPOINT_INVALID` reason and changes nothing.
+
+The stream ends after its first error. Follow the error's retry policy: for
+`RetryPolicy::RetryWithBackoff`, open a new stream from the last saved
+checkpoint. `IndexerError::ResnapshotRequired`, whose policy is
+`RetryPolicy::Resnapshot`, means no trusted point reaches the saved state, as
+after a reorg deeper than the server's displaced-block archive. Discard the
+followed state and rebuild it from a fresh snapshot.
+
+`FollowFamily::Settled` delivers only blocks below the server's settled
+watermark and never rewinds.
+
+A plugin can check every capability it needs when it connects.
+`RemoteChainIndex::connect_and_preflight` fails with one
+`IndexerError::IncompatibleServer` that lists each missing capability and an
+unsupported contract revision, and checks each replacement channel the same
+way. Before it publishes output built through a tip, the plugin calls
+`confirm_current`. The tip is confirmed only while the server still serves it
+and its writer recently confirmed that chain against its node:
+
+```no_run
+use zinder_client::{
+    BlockId, Capability, IndexerError, RemoteChainIndex, RemoteOpenOptions, TipConfirmation,
+};
+
+async fn publish_through(options: RemoteOpenOptions, tip: BlockId) -> Result<(), IndexerError> {
+    let index = RemoteChainIndex::connect_and_preflight(
+        options,
+        &[Capability::BlockIdBySelector, Capability::VisibleTipPin],
+    )
+    .await?;
+    match index.confirm_current(tip).await? {
+        TipConfirmation::Current(confirmation) => {
+            // Publish before `confirmation.valid_until()`.
+            let _ = confirmation;
+        }
+        TipConfirmation::Withheld(reason) => {
+            // Keep the previous output. `reason` says why, such as a reorg
+            // that displaced `tip` or a writer that lost its node.
+            let _ = reason;
+        }
+    }
+    Ok(())
+}
+```
 
 Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
 must share exactly one epoch with the blocks. To inspect the endpoint's per-call
@@ -123,8 +185,8 @@ async fn scan_orchard_downward<T: ChainIndex>(index: &T) -> Result<(), IndexerEr
 ```
 
 A descending or pool-filtered block scan needs a server that advertises
-`wallet.read.compact_block_range_v3`, and a nullifier scan needs
-`wallet.read.compact_nullifier_range_v1`. Without the capability, the remote
+`chain.read.compact_block_range_v3`, and a nullifier scan needs
+`chain.read.compact_nullifier_range_v1`. Without the capability, the remote
 client fails the call with `IndexerError::FailedPrecondition` before it opens
 the scan.
 

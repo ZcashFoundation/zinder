@@ -8,6 +8,9 @@
 //! A row must also name the decoded block hash. A read that PostgreSQL refuses because a data page or index
 //! fails its checksum is damage at or above the page's first height.
 //!
+//! A read of stored final note-commitment roots checks each row it serves
+//! with the same row check before returning the row's roots.
+//!
 //! The pass that drives the verifier records where its cycle continues, and
 //! any damage it found, in the `tree_state_verification` table. Every reader
 //! reads that record with its writer status and refuses traffic while it
@@ -18,7 +21,10 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use tokio_postgres::{Row, Transaction, types::Type};
-use zinder_core::{BlockHash, BlockHeight, NetworkUpgradeActivations, ShieldedProtocol};
+use zinder_core::{
+    BlockFinalNoteCommitmentRoots, BlockHash, BlockHeight, BlockHeightRange,
+    NetworkUpgradeActivations, ShieldedProtocol,
+};
 use zinder_store::{
     ArtifactFamily, CanonicalCheckpointBlock, CanonicalStoreDamage, CanonicalStoreDamageSite,
     StoredTreeStateCheckpoint, TreeStateCheckpointMismatch, TreeStateCheckpointMismatchKind,
@@ -82,7 +88,7 @@ pub struct PostgresTreeStateVerifier {
 }
 
 /// One row a verification page read, with the canonical block at its height.
-struct CheckpointRow {
+pub(crate) struct CheckpointRow {
     height: BlockHeight,
     block_hash: Vec<u8>,
     block_time: i64,
@@ -340,6 +346,60 @@ fn checkpoint_rows_sql(schema: &str) -> String {
     )
 }
 
+/// Reads the checkpoint rows stored in `range`, in height order, each with
+/// the canonical block at its height, as the verification pass reads them.
+pub(crate) async fn read_checkpoint_rows_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    range: BlockHeightRange,
+) -> Result<Vec<CheckpointRow>, PostgresStoreError> {
+    const OPERATION: &str = "reading tree-state checkpoints for final roots";
+    let sql = format!(
+        "{} AND c.height BETWEEN $1 AND $2 ORDER BY c.height",
+        checkpoint_rows_sql(schema)
+    );
+    let start = i64::from(range.start.value());
+    let end = i64::from(range.end.value());
+    txn.query_typed(&sql, &[(&start, Type::INT8), (&end, Type::INT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?
+        .iter()
+        .map(CheckpointRow::decode)
+        .collect()
+}
+
+/// Checks `rows` as the verification pass checks them, on a blocking thread,
+/// and returns the final roots each row stores, in the same order.
+///
+/// A row that fails the check is store damage, reported as a corrupt
+/// tree-state artifact at its height.
+pub(crate) async fn verified_final_roots_blocking(
+    rows: Vec<CheckpointRow>,
+    network_upgrade_activations: NetworkUpgradeActivations,
+) -> Result<Vec<BlockFinalNoteCommitmentRoots>, PostgresStoreError> {
+    tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .map(|row| {
+                row.into_verified_roots(&network_upgrade_activations)
+                    .map_err(|mismatch| {
+                        PostgresStoreError::corrupt(
+                            ArtifactFamily::TreeState,
+                            format!(
+                                "tree-state checkpoint at height {} fails verification: {}",
+                                mismatch.height.value(),
+                                mismatch.reason
+                            ),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|error| PostgresStoreError::Config {
+        reason: format!("final-root verification task failed: {error}"),
+    })?
+}
+
 const fn max_rows_len(max_rows: NonZeroU32) -> usize {
     // Supported targets have at least 32-bit pointers.
     max_rows.get() as usize
@@ -368,6 +428,15 @@ impl CheckpointRow {
         self,
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Option<TreeStateCheckpointMismatch> {
+        self.into_verified_roots(network_upgrade_activations).err()
+    }
+
+    /// Checks the row as [`Self::verify`] does and returns the final roots it
+    /// stores, paired with the block the row names.
+    fn into_verified_roots(
+        self,
+        network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> Result<BlockFinalNoteCommitmentRoots, TreeStateCheckpointMismatch> {
         let height = self.height;
         let mismatch = |reason: String| TreeStateCheckpointMismatch {
             height,
@@ -375,18 +444,19 @@ impl CheckpointRow {
             pool: None,
             reason,
         };
-        let frontiers = match decode_stored_checkpoint_frontiers(&self.frontiers_bytes) {
-            Ok(frontiers) => frontiers,
-            Err(error) => return Some(mismatch(error.to_string())),
-        };
-        let Ok(block_time_seconds) = u32::try_from(self.block_time) else {
-            return Some(mismatch(format!(
+        let frontiers = decode_stored_checkpoint_frontiers(&self.frontiers_bytes)
+            .map_err(|error| mismatch(error.to_string()))?;
+        let [sapling, orchard, ironwood] = frontiers
+            .each_ref()
+            .map(|frontier| frontier.as_ref().map(|stored| stored.final_root));
+        let block_time_seconds = u32::try_from(self.block_time).map_err(|_| {
+            mismatch(format!(
                 "the checkpoint block time {} is outside the u32 range",
                 self.block_time
-            )));
-        };
+            ))
+        })?;
         let canonical_block = self.canonical_block();
-        verify_stored_tree_state_checkpoint(
+        if let Some(failure) = verify_stored_tree_state_checkpoint(
             StoredTreeStateCheckpoint {
                 height,
                 block_time_seconds,
@@ -396,6 +466,22 @@ impl CheckpointRow {
             || Ok::<_, std::convert::Infallible>(canonical_block),
         )
         .unwrap_or_else(|never| match never {})
+        {
+            return Err(failure);
+        }
+        let block_hash = slice_to_array32(
+            &self.block_hash,
+            ArtifactFamily::TreeState,
+            "tree_state_checkpoint.block_hash",
+        )
+        .map_err(|error| mismatch(error.to_string()))?;
+        Ok(BlockFinalNoteCommitmentRoots::new(
+            height,
+            BlockHash::from_bytes(block_hash),
+            sapling,
+            orchard,
+            ironwood,
+        ))
     }
 
     /// The canonical block the row must match: the history predecessor,

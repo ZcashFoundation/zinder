@@ -1,28 +1,44 @@
 //! The conformance suite run against the `RocksDB` serving readers.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use eyre::eyre;
 use tempfile::TempDir;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use tonic::transport::Server;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, Network, NetworkUpgradeActivations,
-    wire::encode_height_key_ascending,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainFreshness, Network,
+    NetworkUpgradeActivations, wire::encode_height_key_ascending,
 };
+use zinder_proto::wire::chain_freshness_message;
 use zinder_query::{
-    ArtifactKey, CanonicalReader, RocksDbCanonicalReader, RocksDbWalletReader, StorageReadError,
-    read_on_blocking_thread,
+    AdmittedIngestControl, ArtifactKey, CanonicalReader, NativeIndexGrpcAdapter,
+    RocksDbCanonicalReader, RocksDbWalletReader, StorageReadError, WalletEndpointMetadata,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadiness, read_on_blocking_thread,
+    spawn_wallet_ingest_control_readiness_probe,
 };
+use zinder_runtime::Readiness;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, RocksDbCanonicalSecondary, RocksDbResourceBudget,
 };
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture,
+    sample_regtest_upgrade_activations,
 };
 
 use super::{
-    ReaderHarness, WalletReaderHarness, canonical_reader_conformance,
-    stateless_serving_conformance, wallet_reader_conformance,
+    ReaderHarness, ReplacedFence, WalletReaderHarness,
+    follow_blocks::{
+        FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
+    },
+    follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
+    spent_outputs::SpentOutputHarness,
+    stateless_serving_conformance, store_lineage_conformance, wallet_reader_conformance,
 };
+
+/// Period of the query's ingest-control probe, which records each
+/// attestation the writer's `WriterStatus` carries.
+const INGEST_PROBE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// A production canonical primary, with readers opened as `RocksDB`
 /// secondaries beside it.
@@ -34,6 +50,10 @@ pub(crate) struct RocksDbReaderHarness {
 
 impl ReaderHarness for RocksDbReaderHarness {
     type Canonical = RocksDbCanonicalReader;
+
+    // Each reader is a secondary that never catches up, so it answers from
+    // the chain it opened on.
+    const REPLACED_FENCE: ReplacedFence = ReplacedFence::Kept;
 
     fn publish(
         baseline: &CanonicalBaseline<'_>,
@@ -74,6 +94,12 @@ impl ReaderHarness for RocksDbReaderHarness {
 
     fn canonical_reader(&mut self) -> eyre::Result<RocksDbCanonicalReader> {
         Ok(RocksDbCanonicalReader::new(self.canonical_secondary()?)?)
+    }
+}
+
+impl SpentOutputHarness for RocksDbReaderHarness {
+    fn record_spent_outputs(&mut self) -> eyre::Result<()> {
+        self.writer.record_spent_outputs().map(drop)
     }
 }
 
@@ -210,6 +236,59 @@ fn delete_compact_block_row(
     Ok(())
 }
 
+/// The writer's attestation as its ingest control carries it, read by the
+/// query's ingest-control probe.
+pub(crate) struct IngestControlAttestation {
+    ingest: IngestControlFixture,
+    _probe: DropGuard,
+}
+
+impl WriterAttestation for IngestControlAttestation {
+    fn attest(&self, freshness: &ChainFreshness) -> impl Future<Output = eyre::Result<()>> {
+        self.ingest
+            .set_freshness(Some(chain_freshness_message(freshness)));
+        std::future::ready(Ok(()))
+    }
+}
+
+impl FollowHarness for RocksDbReaderHarness {
+    type Writer = IngestControlAttestation;
+
+    async fn serve_follow(
+        &mut self,
+        idle_interval: Duration,
+    ) -> eyre::Result<(FollowEndpoint, IngestControlAttestation)> {
+        let ingest = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        let admitted =
+            AdmittedIngestControl::connect(ingest.endpoint(), None, Network::ZcashRegtest).await?;
+        let probe = CancellationToken::new();
+        // The probe stops when the attestation drops its guard.
+        drop(spawn_wallet_ingest_control_readiness_probe(
+            admitted.clone(),
+            WalletServingReadiness::new(Readiness::default()),
+            INGEST_PROBE_INTERVAL,
+            probe.clone(),
+        ));
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(canonical_only_pair(self)?, pin_retention());
+        let servers = NativeIndexGrpcAdapter::new(
+            WalletServingQuery::from_admitted_native_serving_pair(slot, admitted),
+            WalletEndpointMetadata::default(),
+        )
+        .with_follow_idle_interval(idle_interval)
+        .into_servers();
+        let endpoint =
+            FollowEndpoint::spawn(Server::builder().add_service(servers.chain), updater).await?;
+        Ok((
+            endpoint,
+            IngestControlAttestation {
+                ingest,
+                _probe: probe.drop_guard(),
+            },
+        ))
+    }
+}
+
 impl WalletReaderHarness for RocksDbReaderHarness {
     type Wallet = RocksDbWalletReader;
 
@@ -221,14 +300,32 @@ impl WalletReaderHarness for RocksDbReaderHarness {
     }
 }
 
-mod canonical_cases {
-    super::canonical_reader_conformance!(super::RocksDbReaderHarness);
+shared_reader_conformance!(RocksDbReaderHarness);
+
+// The store lineage, spent-output, and `FollowBlocks` cases need a persistent
+// store, which the in-memory reference lacks.
+mod store_lineage_cases {
+    super::store_lineage_conformance!(super::RocksDbReaderHarness);
 }
 
+mod spent_output_cases {
+    super::spent_output_conformance!(super::RocksDbReaderHarness);
+}
+
+mod follow_blocks_cases {
+    super::follow_blocks_conformance!(super::RocksDbReaderHarness);
+}
+
+// The wallet and stateless serving cases need a wallet projection, which only
+// `RocksDB` builds.
 mod wallet_cases {
     super::wallet_reader_conformance!(super::RocksDbReaderHarness);
 }
 
 mod stateless_serving_cases {
     super::stateless_serving_conformance!(super::RocksDbReaderHarness);
+}
+
+mod sealed_segment_cases {
+    crate::integration::read_conformance::sealed_segment_conformance!(super::RocksDbReaderHarness);
 }

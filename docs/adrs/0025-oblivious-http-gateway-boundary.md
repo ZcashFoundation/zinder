@@ -22,7 +22,8 @@ therefore sits behind a gateway that Zinder neither builds nor operates.
 This decision defines Zinder's side of that boundary for
 [#707](https://github.com/ZcashFoundation/zinder/issues/707): what a
 gateway-fronted Zinder serves, and what it leaves to the gateway.
-Qualification of Zinder behind a gateway is pending.
+The [compatibility reference](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
+records which configurations have been tested and which checks remain.
 
 ## Decision
 
@@ -64,9 +65,10 @@ Qualification of Zinder behind a gateway is pending.
    - **Block count.** The gateway refuses a range whose span exceeds its cap
      (10,000 blocks in `zodl-ohttp`) with `INVALID_ARGUMENT` before
      forwarding it, and ZODL clients halve the span and retry.
-   - **Bytes.** A response stays below the client's sealed-response limit
-     (256 MiB in `zodl-ohttp-client` 2.6.0), so wallets size their ranges to
-     fit it.
+   - **Bytes.** Qualify only sealed responses below 256 MiB. Size wallet
+     ranges to include the cost of sealing. The size check in
+     `zodl-ohttp-client` 2.6.0 allows up to 269,484,032 sealed bytes
+     (257 MiB) and at most 64 KiB of plaintext per chunk.
    - **Mempool.** `GetMempoolStream` crosses as a long poll that the gateway
      ends on its own silence bounds or on a new block.
 5. **Leave key publication and HPKE suites to the gateway.** Wallets obtain
@@ -78,13 +80,13 @@ Qualification of Zinder behind a gateway is pending.
 6. **Leave replay protection to the gateway.** The deployed gateway keeps the
    digest of every Encapsulated Request for its replay window (600 seconds in
    `zodl-ohttp`) in a store that survives gateway restarts, and it refuses
-   every request while that store is unavailable. It holds writes,
-   `SendTransaction` included, until the digest has replicated, can refuse
-   inner requests outside a freshness window, and never resends or hedges a
-   `SendTransaction` that may have reached Zinder. Zinder keeps no replay
-   state of its own and does not rely on the gateway for chain safety: every
-   compat read is free of side effects, and a repeated `SendTransaction`
-   returns the duplicate outcome.
+   every request while that store is unavailable. It can hold writes,
+   `SendTransaction` included, until the digest has replicated. That wait is
+   off by default. The gateway can refuse inner requests outside a freshness
+   window. It never resends or hedges a `SendTransaction` that may have
+   reached Zinder. Zinder keeps no replay state of its own. Every compat
+   read is free of side effects, and a repeated `SendTransaction` returns
+   the duplicate outcome.
 7. **Keep request parameters apart from client addresses in logs.** Public
    listeners (`zinder-query`, `zinder-compat-lightwalletd`, and
    `zinder-explorer`) never log or retain a client address together with
@@ -109,10 +111,9 @@ Qualification of Zinder behind a gateway is pending.
    gateway that Zinder ships, if one is ever built, interoperates with
    `zodl-ohttp-client` 2.6.0 through an independent relay. It uses the same
    chunked OHTTP media types, HPKE suite, and signed key envelope, and carries
-   lightwalletd gRPC as the inner protocol. It accepts the same sizes: sealed
-   requests up to 10 MiB, padded by the client to multiples of 4 KiB (16 or
-   32 KiB for `SendTransaction`), plaintext response chunks of at most
-   64 KiB, and sealed responses below the client's 256 MiB limit.
+   lightwalletd gRPC as the inner protocol. It accepts sealed requests up to
+   10 MiB, padded by the client to multiples of 4 KiB (16 or 32 KiB for
+   `SendTransaction`). It uses the response bounds in decision 4.
 
 ## Evidence
 
@@ -164,8 +165,11 @@ The `zodl-ohttp` citations are to
   encoding, applies `grpc-timeout` on every public listener, and sends a
   range response's headers within the tip wait plus the 10-second slot wait
   ([`GetBlockRange`](../reference/lightwalletd-compatibility.md#getblockrange-and-getblockrangenullifiers)).
-  Whether a dense 10,000-block Mainnet range finishes within 80 seconds is
-  unmeasured. Reopen the stream bounds if qualification shows one cannot.
+  The [Mainnet range results](../reference/lightwalletd-compatibility.md#mainnet-range-results)
+  show that some dense ranges exceed the sealed byte limit before a
+  deadline expires. The client stops reading, so the time to complete the
+  stream remains unknown. Reopen the deadlines if a response below the
+  sealed byte target misses either deadline.
 - Decision 3: Judgment over an external constraint. With connection pooling
   on, every wallet behind the gateway shares a few connections
   ([`gateway/src/lwd.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/lwd.rs#L37-L60)),
@@ -180,14 +184,25 @@ The `zodl-ohttp` citations are to
   [`gateway/src/mempool.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/mempool.rs#L17-L33))
   and refuses a span above its `max_block_range` setting with grpc-status 3
   ([`gateway/src/enforcement.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/enforcement.rs#L119-L169)).
-  The client refuses sealed responses above 256 MiB
-  ([`client/src/outer.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/src/outer.rs#L31-L35)).
-  A 10,000-block Mainnet range from the spam era exceeded that limit, so
+  The client adds 1 MiB for overhead to a 256 MiB body budget. Its size
+  check counts sealed bytes before decryption and refuses a response only
+  above 269,484,032 bytes
+  ([`client/src/outer.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/src/outer.rs#L32-L44),
+  [`L468-L473`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/src/outer.rs#L468-L473)).
+  It refuses a response chunk with more than 64 KiB of plaintext
+  ([`client/src/chunked.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/src/chunked.rs#L50-L57)).
+  A 10,000-block Mainnet range from the spam era exceeded 256 MiB, so
   Slipstream requests at most 2,000 blocks per range over OHTTP
   ([`core/src/connector.rs`](https://github.com/zodl-inc/slipstream/blob/245a2d2aa1f2bcd5d932d992eff759ad8efaf248/core/src/connector.rs#L502-L516)).
-  The gateway sets no byte cap of its own on the lightwalletd path. Reopen if
-  a range within the span cap exceeds the client's byte limit for a wallet
-  that does not split its ranges.
+  The gateway applies `max_upstream_response_bytes` (64 MiB by default)
+  to third-party proxy responses. It sets no such byte cap on the
+  lightwalletd stream
+  ([`gateway/CONFIG.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md?plain=1#L689),
+  [`gateway/src/proxy.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/proxy.rs#L1604),
+  [`L2223`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/proxy.rs#L2223),
+  [`gateway/src/main.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/main.rs#L3103-L3178)).
+  Reopen if a range within the span cap reaches the 256 MiB sealed target
+  for a wallet that does not split its ranges.
 - Decision 5: External constraint. The deployed suite, key path, and signed
   envelope are in
   [`gateway/src/hpke.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/hpke.rs#L17-L23),
@@ -199,6 +214,17 @@ The `zodl-ohttp` citations are to
   Zinder's reliance on it. The replay store, its fail-closed rule, write
   replication, and the freshness window are described in
   [`docs/architecture.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/docs/architecture.md?plain=1#L164-L183).
+  The write replica wait, `replay_write_wait_replicas` in the `[settings]`
+  table of the gateway's host file, is 0 by default, with a 100 ms
+  `replay_write_wait_ms` timeout
+  ([`gateway/CONFIG.md`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md?plain=1#L471-L472),
+  [`L736-L738`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/CONFIG.md?plain=1#L736-L738)).
+  With a replica count of 1 and no replay peers, the gateway waits for
+  one replica of its security Redis to acknowledge each write's digest.
+  If that wait expires, the gateway returns grpc-status 14 without sending
+  the write to the backend
+  ([`gateway/src/main.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/main.rs#L2758-L2852)).
+  `read_routes` decides only which requests count as writes.
   The freshness window is observed but not enforced by default, so an
   Encapsulated Request is executable at most once only within the digest
   window unless the operator enforces it. Zinder answers a repeated
@@ -291,6 +317,11 @@ The `zodl-ohttp` citations are to
 
 ## Revision history
 
+- 2026-12-14. The evidence for decision 2 distinguishes the client byte
+  limit from the upstream deadlines and links to the measured configurations.
+- 2026-12-13. Decisions 4 and 8 distinguish the 256 MiB qualification
+  target from the client's 257 MiB sealed limit. Decision 6 records when
+  the gateway waits for a replay replica to acknowledge a write.
 - 2026-12-02. Decision 7 names the listeners it covers, the three sources of
   a client address, and the request parameters that stay below `info` and
   out of metric labels. Its evidence cites ZIP 307, ZIP 318's broadcast

@@ -7,7 +7,7 @@
 use std::panic::catch_unwind;
 
 use clap::{Arg, CommandFactory, Parser, error::ErrorKind};
-use zinder::cli::{Cli, Command};
+use zinder::cli::{Cli, Command, PirCommand};
 use zinder_core::Network;
 use zinder_projector::runtime::recovery::RecoveryCommand;
 
@@ -206,6 +206,19 @@ fn snapshot_subcommands_read_network_whether_given_or_omitted() -> eyre::Result<
             Some("zcash-regtest")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn pir_check_defaults_to_local_services_and_mainnet() -> eyre::Result<()> {
+    let Command::Pir(PirCommand::Check(args)) = parse_unified_cli(&["pir", "check"])??.command
+    else {
+        eyre::bail!("expected the PIR coverage check");
+    };
+    assert_eq!(args.network, Network::ZcashMainnet);
+    assert_eq!(args.lightwalletd, "http://127.0.0.1:9067");
+    assert_eq!(args.server, "http://127.0.0.1:8090");
+    assert!(!args.json);
     Ok(())
 }
 

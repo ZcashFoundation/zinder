@@ -90,7 +90,8 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::TransparentBalanceAddressCountExceeded
         | ErrorReason::TransparentOutpointCountOutOfRange
         | ErrorReason::BroadcastTransactionTooLarge
-        | ErrorReason::SnapshotPageCursorInvalid => {
+        | ErrorReason::SnapshotPageCursorInvalid
+        | ErrorReason::FollowCheckpointInvalid => {
             ReasonPolicy::new(Code::InvalidArgument, NonRetryable)
         }
 
@@ -108,9 +109,9 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::DependencyNotConfigured
         | ErrorReason::NodeCapabilityMissing
         | ErrorReason::ExplorerPreconditionUnsatisfied
-        | ErrorReason::CanonicalHistoryUnavailable => {
-            ReasonPolicy::new(Code::FailedPrecondition, NonRetryable)
-        }
+        | ErrorReason::CanonicalHistoryUnavailable
+        | ErrorReason::ResnapshotRequired
+        | ErrorReason::StoreReplaced => ReasonPolicy::new(Code::FailedPrecondition, NonRetryable),
 
         ErrorReason::ArtifactUnavailable
         | ErrorReason::ChainEpochMissing

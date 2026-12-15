@@ -33,11 +33,11 @@ use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, Network, TransactionId,
 };
 use zinder_proto::compat::lightwalletd::{
-    BlockId as ProtoBlockId, BlockRange, CompactBlock,
+    BlockId as ProtoBlockId, BlockRange, CompactBlock as LwdCompactBlock,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_query::{
@@ -125,7 +125,7 @@ fn chain_of_large_blocks() -> Result<ChainFixture> {
             [seed],
         );
         rows.facts.public_facts.counts.sapling_spend_count = u32::try_from(SPENDS_PER_BLOCK)?;
-        let compact = CompactBlockArtifact::new(
+        let compact = CompactBlock::new(
             BlockId::new(height, block.hash),
             block.parent_hash,
             block.block_time_seconds,
@@ -209,7 +209,7 @@ async fn pinging_client(
 }
 
 async fn read_blocks(
-    stream: &mut Streaming<CompactBlock>,
+    stream: &mut Streaming<LwdCompactBlock>,
     count: usize,
     heights: &mut Vec<u64>,
 ) -> Result<()> {

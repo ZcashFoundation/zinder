@@ -35,6 +35,7 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
         &["backup", "--help"],
         &["config", "--help"],
         &["healthcheck", "--help"],
+        &["pir", "check", "--help"],
         &["dev", "darkside", "--help"],
         &["snapshot", "export", "--help"],
         &["snapshot", "import", "--help"],
@@ -47,6 +48,35 @@ fn subcommand_help_and_version_succeed() -> eyre::Result<()> {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn pir_check_reports_invalid_origins_without_echoing_them() -> eyre::Result<()> {
+    for (flag, url, expected) in [
+        (
+            "--server",
+            "https://example.invalid/?key=private-marker",
+            "invalid_server",
+        ),
+        (
+            "--server",
+            "http://private-marker.example",
+            "invalid_server",
+        ),
+        (
+            "--lightwalletd",
+            "https://user:private-marker@example.invalid",
+            "invalid_lightwalletd",
+        ),
+    ] {
+        let output = zinder_command(&["pir", "check", flag, url, "--json"]).output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["error"], expected);
+        assert!(!report.to_string().contains("private-marker"));
     }
     Ok(())
 }
@@ -732,7 +762,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
     let ingest_spec = plan
         .roles
         .iter()
-        .find(|spec| spec.role == zinder::cli::ServiceRole::Ingest)
+        .find(|spec| spec.role == zinder::roles::ServiceRole::Ingest)
         .ok_or_else(|| eyre::eyre!("missing ingest role"))?;
     let debug_text = format!("{ingest_spec:?}");
     for secret_needle in [
@@ -755,7 +785,7 @@ fn supervision_plan_splits_secrets_redacts_debug_and_rejects_printed_redacted() 
     let query_spec = plan
         .roles
         .iter()
-        .find(|spec| spec.role == zinder::cli::ServiceRole::Query)
+        .find(|spec| spec.role == zinder::roles::ServiceRole::Query)
         .ok_or_else(|| eyre::eyre!("missing query role"))?;
     assert!(!query_spec.non_secret_toml.contains("10.0.0.0/8"));
     assert_eq!(
@@ -847,8 +877,9 @@ fn assert_reader_strips_indexer_tls(reader: &zinder::config::RoleLaunchSpec) -> 
 fn reader_launch_specs_strip_primary_and_fallback_indexer_tls_and_endpoint() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        cli::{ConfigScopeArgs, Preset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
     };
 
     let sandbox = TempDir::new()?;
@@ -1282,11 +1313,12 @@ fn postgres_test_base_env() -> Vec<(String, String)> {
 }
 
 #[test]
-fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
+fn postgres_index_preset_keeps_the_write_url_secret() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
-        cli::{ConfigScopeArgs, Preset, ServiceRole},
+        cli::{ConfigScopeArgs, Preset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
     };
     use zinder_runtime::StorageEngine;
 
@@ -1314,6 +1346,18 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         Some("postgres://writer:write-secret@127.0.0.1:5432/zinder")
     );
     assert!(!index_plan.roles[0].non_secret_toml.contains("write-secret"));
+    Ok(())
+}
+
+#[test]
+fn postgres_serve_presets_scrub_writer_secrets() -> eyre::Result<()> {
+    use secrecy::ExposeSecret;
+    use zinder::{
+        cli::{ConfigScopeArgs, Preset},
+        config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
+    };
+    use zinder_runtime::StorageEngine;
 
     let mut reader_env = postgres_test_base_env();
     reader_env.push((
@@ -1324,9 +1368,12 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS".to_owned(),
         "8000".to_owned(),
     ));
-    for (preset, expected_role) in [
-        (Preset::LightWallet, ServiceRole::CompatLightwalletd),
-        (Preset::Explorer, ServiceRole::Explorer),
+    for (preset, expected_roles) in [
+        (
+            Preset::LightWallet,
+            &[ServiceRole::Query, ServiceRole::CompatLightwalletd][..],
+        ),
+        (Preset::Explorer, &[ServiceRole::Explorer][..]),
     ] {
         let serve_scope = ConfigScope::serve(ConfigScopeArgs {
             preset: Some(preset),
@@ -1337,25 +1384,79 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         });
         let serve_plan = prepare_supervision_plan_with_env(&serve_scope, reader_env.clone())?;
         assert_eq!(serve_plan.storage_engine, StorageEngine::Postgres);
-        assert_eq!(serve_plan.roles.len(), 1);
-        assert_eq!(serve_plan.roles[0].role, expected_role);
-        assert!(
-            serve_plan.roles[0]
-                .non_secret_toml
-                .contains("serving_pair_staleness_ceiling_ms = 8000")
-        );
-        assert!(
-            !serve_plan.roles[0]
-                .secret_env
-                .contains_key("ZINDER_STORAGE__POSTGRES__WRITE_URL")
-        );
-        assert_eq!(
-            serve_plan.roles[0]
-                .secret_env
-                .get("ZINDER_STORAGE__POSTGRES__READ_URL")
-                .map(ExposeSecret::expose_secret),
-            Some("postgres://reader:read-secret@127.0.0.1:6432/zinder")
-        );
+        let planned_roles: Vec<_> = serve_plan.roles.iter().map(|role| role.role).collect();
+        assert_eq!(planned_roles, expected_roles);
+        for role in &serve_plan.roles {
+            assert!(
+                role.non_secret_toml
+                    .contains("serving_pair_staleness_ceiling_ms = 8000"),
+                "{:?}",
+                role.role
+            );
+            assert!(
+                !role
+                    .secret_env
+                    .contains_key("ZINDER_STORAGE__POSTGRES__WRITE_URL"),
+                "{:?}",
+                role.role
+            );
+            assert_eq!(
+                role.secret_env
+                    .get("ZINDER_STORAGE__POSTGRES__READ_URL")
+                    .map(ExposeSecret::expose_secret),
+                Some("postgres://reader:read-secret@127.0.0.1:6432/zinder"),
+                "{:?}",
+                role.role
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A `light-wallet` query opens the store its lightwalletd reader opens, so
+/// it defaults to the reader's reorg window and keeps its own when set.
+#[test]
+fn postgres_light_wallet_query_shares_the_compat_reorg_window() -> eyre::Result<()> {
+    use zinder::{
+        cli::{ConfigScopeArgs, Preset},
+        config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
+    };
+
+    let mut reader_env = postgres_test_base_env();
+    reader_env.push((
+        "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+        "postgres://reader:read-secret@127.0.0.1:6432/zinder".to_owned(),
+    ));
+    reader_env.push((
+        "ZINDER_COMPAT__REORG_WINDOW_BLOCKS".to_owned(),
+        "100".to_owned(),
+    ));
+    let mut overridden_env = reader_env.clone();
+    overridden_env.push((
+        "ZINDER_QUERY__REORG_WINDOW_BLOCKS".to_owned(),
+        "200".to_owned(),
+    ));
+    for (env, expected_window) in [(reader_env, 100), (overridden_env, 200)] {
+        let serve_scope = ConfigScope::serve(ConfigScopeArgs {
+            preset: Some(Preset::LightWallet),
+            readers_only: true,
+            full_blocks: false,
+            data_dir: None,
+            config_path: None,
+        });
+        let plan = prepare_supervision_plan_with_env(&serve_scope, env)?;
+        let query = plan
+            .roles
+            .iter()
+            .find(|role| role.role == ServiceRole::Query)
+            .ok_or_else(|| eyre::eyre!("a PostgreSQL light-wallet plan runs the query"))?;
+        let config: toml::Table = toml::from_str(&query.non_secret_toml)?;
+        let window = config
+            .get("query")
+            .and_then(|query| query.get("reorg_window_blocks"))
+            .and_then(toml::Value::as_integer);
+        assert_eq!(window, Some(expected_window), "{}", query.non_secret_toml);
     }
     Ok(())
 }

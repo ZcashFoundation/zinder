@@ -4,7 +4,7 @@ use std::{error::Error, path::PathBuf, time::Instant};
 
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
     CompactTransactionData, Network, TransactionId,
 };
@@ -159,7 +159,7 @@ fn write_perf_segment(
             &tail_orchard_tx,
             &sapling_deposit_tx,
         );
-        let block = CompactBlockArtifact::new(
+        let block = CompactBlock::new(
             BlockId::new(BlockHeight::new(height_val), deterministic_hash(height_val)),
             deterministic_hash(height_val - 1),
             1_730_000_000 + abs,

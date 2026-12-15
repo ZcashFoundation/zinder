@@ -47,11 +47,11 @@ pub const CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILIES: &[&str] = &[
 pub const CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("conventional_fee_distribution");
 
-/// Initial consumer-local schema. Existing materialized-view consumers are unaffected.
+/// Consumer-local schema version 3: computes ZIP 317 Revision 3 from NU8 activation.
 pub const CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
-        2,
+        3,
         CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILIES,
     );
 
@@ -303,7 +303,7 @@ fn contribution_for_block(
         if facts.is_coinbase {
             continue;
         }
-        match zip317_conventional_fee_zat(facts, block.network, block.height) {
+        match zip317_conventional_fee_zat(facts, &block.activations, block.height) {
             Some(fee_zat) => contribution.record_fee(fee_zat)?,
             None => contribution.record_unavailable()?,
         }
@@ -589,6 +589,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashMainnet,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashMainnet,
+                )),
                 height,
                 block_hash: hash,
                 previous_block_hash: block_hash(hash_seed.wrapping_sub(1)),

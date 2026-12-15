@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use tokio::sync::Barrier;
-use zinder_core::{BlockHeight, BlockHeightRange, CompactBlockArtifact};
+use zinder_core::{BlockHeight, BlockHeightRange, CompactBlock};
 
 use crate::BenchError;
 use crate::compact_block_range_output::{
@@ -93,7 +93,7 @@ impl RangeStreamingPlan {
 #[derive(Clone, Debug)]
 pub struct RangeChunk {
     /// Compact blocks in ascending height order.
-    pub blocks: Vec<CompactBlockArtifact>,
+    pub blocks: Vec<CompactBlock>,
     /// Stored bytes the engine read to produce `blocks`, when it can tell.
     pub fetched_bytes: u64,
 }
@@ -363,16 +363,15 @@ mod tests {
     use std::num::NonZeroU32;
 
     use zinder_core::{
-        BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact,
-        CompactChainMetadata,
+        BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlock, CompactChainMetadata,
     };
 
     use super::{RangeChunk, RangeChunkReader, RangeStreamingPlan, run_range_streaming};
     use crate::BenchError;
 
-    fn block(height: u32, salt: u8) -> CompactBlockArtifact {
+    fn block(height: u32, salt: u8) -> CompactBlock {
         let hash_byte = u8::try_from(height % 251).unwrap_or(0).wrapping_add(salt);
-        CompactBlockArtifact::empty(
+        CompactBlock::empty(
             BlockId::new(
                 BlockHeight::new(height),
                 BlockHash::from_bytes([hash_byte; 32]),

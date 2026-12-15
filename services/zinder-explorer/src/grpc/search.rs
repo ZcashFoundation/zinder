@@ -9,7 +9,7 @@
 //! The handler enforces the privacy invariant from
 //! [ADR-0019](../../../docs/adrs/0019-explorer-plane.md):
 //! shielded receivers, viewing keys, and shielded receivers inside a
-//! unified address never reach a `WalletQuery` call. The wallet client
+//! unified address never reach a `ChainIndex` call. The wallet client
 //! is only consulted to disambiguate `HashCandidate` arms and confirm
 //! `Block { height }` candidates against the live tip.
 
@@ -28,16 +28,14 @@ use zinder_core::explorer_search::{
 };
 use zinder_core::wire::{encode_transparent_lock_hash, encode_zinder_native_chain_name};
 use zinder_proto::capabilities::EXPLORER_SEARCH_V2;
+use zinder_proto::v1::chain::{self, chain_index_client::ChainIndexClient};
+use zinder_proto::v1::chain::{BlockSelector, block_selector, transaction_location};
 use zinder_proto::v1::explorer::{
     BlockMatch, ExplorerFreshness, NotPubliclyIndexable, NotPubliclyIndexableReason,
     SearchCandidate, SearchRequest, SearchResponse, ShieldedAddressMatch, TexAddressMatch,
     TransactionMatch, TransparentAddressMatch, UnclassifiedMatch, UnifiedAddressMatch,
     UnifiedAddressReceiver, UnifiedAddressReceiverKind, ViewingKeyMatch, search_candidate,
     unified_address_receiver,
-};
-use zinder_proto::v1::wallet::{
-    self, BlockSelector, block_selector, transaction_location,
-    wallet_query_client::WalletQueryClient,
 };
 use zinder_proto::wire::{post_quantum_lock_message, upgrade_not_decodable_refusal};
 use zinder_runtime::AuthenticatedChannel;
@@ -54,7 +52,7 @@ const CONFIDENCE_AMBIGUOUS: f32 = 0.5;
 /// Executes one `ExplorerQuery.Search` request.
 pub(crate) async fn query_search(
     materialized_view_store: Option<&MaterializedViewStore>,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     network: Network,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<SearchRequest>,
@@ -63,11 +61,11 @@ pub(crate) async fn query_search(
     let classifications = classify_search_input(&inner.query, network);
     let mut candidates = Vec::with_capacity(classifications.len());
     for classification in classifications {
-        candidates.extend(project_classification(wallet_client, network, classification).await?);
+        candidates.extend(project_classification(chain_client, network, classification).await?);
     }
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_freshness(materialized_view_store, wallet_client).await?,
+        build_freshness(materialized_view_store, chain_client).await?,
     )
     .await;
     Ok(Response::new(SearchResponse {
@@ -77,16 +75,16 @@ pub(crate) async fn query_search(
 }
 
 async fn project_classification(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     network: Network,
     classification: SearchClassification,
 ) -> Result<Vec<SearchCandidate>, Status> {
     match classification {
-        SearchClassification::Block { height } => probe_block_height(wallet_client, height).await,
+        SearchClassification::Block { height } => probe_block_height(chain_client, height).await,
         SearchClassification::HashCandidate {
             rpc_hex,
             internal_bytes: _,
-        } => probe_hash_candidate(wallet_client, rpc_hex).await,
+        } => probe_hash_candidate(chain_client, rpc_hex).await,
         SearchClassification::TransparentAddress(classification) => Ok(vec![candidate_with_match(
             search_candidate::Match::TransparentAddress(transparent_match(&classification)),
             CONFIDENCE_HIGH,
@@ -156,11 +154,11 @@ async fn project_classification(
 }
 
 async fn probe_block_height(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     height: u32,
 ) -> Result<Vec<SearchCandidate>, Status> {
-    let response = wallet_client
-        .block_id_by_selector(Request::new(wallet::BlockSelectorRequest {
+    let response = chain_client
+        .block_id_by_selector(Request::new(chain::BlockSelectorRequest {
             selector: Some(BlockSelector {
                 selector: Some(block_selector::Selector::Height(height)),
             }),
@@ -185,11 +183,11 @@ async fn probe_block_height(
 }
 
 async fn probe_hash_candidate(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     rpc_hex: String,
 ) -> Result<Vec<SearchCandidate>, Status> {
     let mut candidates = Vec::new();
-    if let Some(block_id) = resolve_block_by_hash(wallet_client, &rpc_hex).await? {
+    if let Some(block_id) = resolve_block_by_hash(chain_client, &rpc_hex).await? {
         candidates.push(candidate_with_match(
             search_candidate::Match::Block(BlockMatch {
                 block_height: block_id.height,
@@ -198,8 +196,7 @@ async fn probe_hash_candidate(
             CONFIDENCE_AMBIGUOUS,
         ));
     }
-    let transaction_match = match resolve_transaction_by_hash(wallet_client, rpc_hex.clone()).await
-    {
+    let transaction_match = match resolve_transaction_by_hash(chain_client, rpc_hex.clone()).await {
         Ok(transaction_match) => transaction_match,
         // A hash that names a block names no transaction, so the refusal of
         // the mempool fallback while the canonical writer holds hides nothing.
@@ -225,11 +222,11 @@ async fn probe_hash_candidate(
 }
 
 async fn resolve_block_by_hash(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     rpc_hex: &str,
-) -> Result<Option<wallet::BlockId>, Status> {
-    match wallet_client
-        .block_id_by_selector(Request::new(wallet::BlockSelectorRequest {
+) -> Result<Option<chain::BlockId>, Status> {
+    match chain_client
+        .block_id_by_selector(Request::new(chain::BlockSelectorRequest {
             selector: Some(BlockSelector {
                 selector: Some(block_selector::Selector::Hash(rpc_hex.to_owned())),
             }),
@@ -245,14 +242,15 @@ async fn resolve_block_by_hash(
 }
 
 async fn resolve_transaction_by_hash(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
     rpc_hex: String,
 ) -> Result<Option<TransactionMatch>, Status> {
-    let response = wallet_client
-        .transaction(Request::new(wallet::TransactionRequest {
+    let response = chain_client
+        .transaction(Request::new(chain::TransactionRequest {
             transaction_id: rpc_hex.clone(),
             at_epoch_id: None,
             at_visible_tip: None,
+            status_only: false,
         }))
         .await;
     match response {
@@ -413,9 +411,9 @@ const fn shielded_address_human_reason(network: zinder_core::Network) -> &'stati
 
 async fn build_freshness(
     materialized_view_store: Option<&MaterializedViewStore>,
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_client: &mut ChainIndexClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(chain_client, None).await?;
     Ok(optional_view_freshness(
         materialized_view_store,
         EXPLORER_SEARCH_V2,

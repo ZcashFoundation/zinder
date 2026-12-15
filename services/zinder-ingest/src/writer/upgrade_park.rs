@@ -19,12 +19,13 @@
 //!
 //! A refused transaction format, version 7 bundle, or post-quantum output
 //! format and scheme under a branch this build decodes holds the writer too,
-//! when that branch admits the version. ZIP 248 has fixed neither the version
-//! 7 version group ID nor its bundle registry, and only one post-quantum
-//! scheme is defined, so a node can mine version 7 under NU8 in a draft this
-//! build does not decode. No upgrade table names such a hold, so the writer reads the
-//! refused block again on each recheck, and only a commit at or above it ends
-//! the hold.
+//! when that branch admits the version. ZIP 248 assigns version group ID
+//! `0x8787A320` and has an open bundle registry, NU8 is a draft, and only
+//! one post-quantum scheme is defined, so a node can mine version 7 under NU8
+//! using another version group ID, bundle, or post-quantum scheme that this
+//! build does not decode. No upgrade table names such a hold, so the writer
+//! reads the refused block again on each recheck, and only a commit at or
+//! above it ends the hold.
 
 use std::{sync::Arc, time::Duration};
 
@@ -93,6 +94,19 @@ pub(crate) struct UpgradeSchedules {
 struct NodeUpgradeTable {
     current: Option<Arc<NetworkUpgradeActivations>>,
     next_read: tokio::time::Instant,
+    /// Whether a read failed since the follower last took the failure.
+    failed_read_untaken: bool,
+}
+
+/// What a due read of the node's upgrade table found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NodeTableRead {
+    /// No read was due.
+    NotDue,
+    /// The node answered, with a table or without one.
+    Answered,
+    /// The read failed and the table read before is kept.
+    Failed,
 }
 
 impl UpgradeSchedules {
@@ -104,8 +118,18 @@ impl UpgradeSchedules {
             node: Mutex::new(NodeUpgradeTable {
                 current: None,
                 next_read: tokio::time::Instant::now(),
+                failed_read_untaken: false,
             }),
         }
+    }
+
+    /// Whether a read of the node's table failed since the last call.
+    ///
+    /// A failed read is only logged where it happens, and the iteration that
+    /// made it can be dropped before the follower sees it, so the failure is
+    /// kept here until the follower takes it.
+    pub(crate) fn take_failed_read(&self) -> bool {
+        std::mem::take(&mut self.node.lock().failed_read_untaken)
     }
 
     /// The lowest undecodable activation either table names.
@@ -139,27 +163,33 @@ impl UpgradeSchedules {
         interval: Duration,
         source: &Source,
         (request_timeout, cancel): (Duration, &CancellationToken),
-    ) where
+    ) -> NodeTableRead
+    where
         Source: NodeSource + ?Sized,
     {
         {
             let mut node = self.node.lock();
             let now = tokio::time::Instant::now();
             if now < node.next_read {
-                return;
+                return NodeTableRead::NotDue;
             }
             node.next_read = now + interval;
         }
-        if let Err(error) = self
+        match self
             .read_node_table(source, (request_timeout, cancel))
             .await
         {
-            tracing::debug!(
-                target: "zinder::ingest",
-                event = "node_upgrade_table_read_failed",
-                %error,
-                "kept the node's upgrade table read before"
-            );
+            Ok(_) => NodeTableRead::Answered,
+            Err(error) => {
+                tracing::debug!(
+                    target: "zinder::ingest",
+                    event = "node_upgrade_table_read_failed",
+                    %error,
+                    "kept the node's upgrade table read before"
+                );
+                self.node.lock().failed_read_untaken = true;
+                NodeTableRead::Failed
+            }
         }
     }
 
@@ -581,7 +611,7 @@ mod tests {
     const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
     const NU7_BRANCH: u32 = 0x7719_0AD9;
     const SAPLING_BRANCH: u32 = 0x76B8_09BB;
-    /// The draft NU8 branch, which this build decodes through Zakura's library.
+    /// The draft NU8 branch, which this build decodes.
     const NU8_BRANCH: u32 = 0x42E1_3092;
 
     fn activations(entries: &[(u32, u32)]) -> Result<NetworkUpgradeActivations, String> {
@@ -958,7 +988,7 @@ mod tests {
             first_undecodable_activation(&activations(&[(SAPLING_BRANCH, 1), (NU7_BRANCH, 5)])?),
             None
         );
-        // NU8 is decodable through Zakura's library, so it never holds, and
+        // NU8 is decodable by this build, so it never holds, and
         // an unknown branch above it still does.
         assert_eq!(
             first_undecodable_activation(&activations(&[
@@ -1001,6 +1031,42 @@ mod tests {
                 (UNKNOWN_BRANCH, 6),
             ])?),
             Some(activation(6, UNKNOWN_BRANCH))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_due_table_read_reports_and_keeps_its_failure() -> Result<(), String> {
+        use zinder_testkit::mock_node_source::{MockNodeFault, MockNodeSource};
+
+        let schedules = UpgradeSchedules::new(Arc::new(activations(&[(SAPLING_BRANCH, 1)])?));
+        let cancel = CancellationToken::new();
+        let node = MockNodeSource::empty();
+        let timeout = (Duration::from_secs(5), &cancel);
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(Duration::ZERO, &node, timeout)
+                .await,
+            NodeTableRead::Answered
+        );
+        assert!(!schedules.take_failed_read(), "an answer is no failure");
+        node.set_fault(Some(MockNodeFault::unavailable("connection refused")));
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
+                .await,
+            NodeTableRead::Failed
+        );
+        assert!(
+            schedules.take_failed_read(),
+            "the failure is kept until taken"
+        );
+        assert!(!schedules.take_failed_read(), "a failure is taken once");
+        assert_eq!(
+            schedules
+                .read_node_table_if_due(Duration::from_hours(1), &node, timeout)
+                .await,
+            NodeTableRead::NotDue
         );
         Ok(())
     }

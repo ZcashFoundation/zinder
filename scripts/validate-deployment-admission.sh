@@ -6,12 +6,13 @@ usage() {
 Usage:
   validate-deployment-admission.sh --deployment-class CLASS --target TARGET
   validate-deployment-admission.sh --release-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH] [--image-packager PATH]
-  validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH]
+  validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--runtime-smoke PATH] [--archive-workflow PATH]
   validate-deployment-admission.sh --edge-images-workflow PATH [--release-images-catalog PATH]
   validate-deployment-admission.sh --ci-pr-workflow PATH
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
+  validate-deployment-admission.sh --pir-compose-contract RESOLVED_COMPOSE_JSON
 
 CLASS is one of production, canary, or diagnostic.
 EOF
@@ -23,6 +24,8 @@ deployment_class=""
 target=""
 release_workflow=""
 build_images_workflow=""
+archive_workflow="$repository_root/.github/workflows/binary-archives.yml"
+runtime_smoke="$repository_root/scripts/test-runtime-images.sh"
 edge_images_workflow=""
 ci_pr_workflow=""
 release_images_catalog="$repository_root/deploy/release-images.json"
@@ -32,6 +35,7 @@ release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
 compose_contract=""
+pir_compose=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -48,6 +52,16 @@ while [[ $# -gt 0 ]]; do
     --release-workflow)
       [[ $# -ge 2 ]] || usage
       release_workflow="$2"
+      shift 2
+      ;;
+    --runtime-smoke)
+      [[ $# -ge 2 ]] || usage
+      runtime_smoke="$2"
+      shift 2
+      ;;
+    --archive-workflow)
+      [[ $# -ge 2 ]] || usage
+      archive_workflow="$2"
       shift 2
       ;;
     --build-images-workflow)
@@ -93,8 +107,9 @@ while [[ $# -gt 0 ]]; do
       kubernetes_manifest="$2"
       shift 2
       ;;
-    --compose-contract)
-      [[ $# -ge 2 ]] || usage
+    --compose-contract|--pir-compose-contract)
+      [[ $# -ge 2 && -z "$compose_contract" ]] || usage
+      if [[ "$1" == --pir-compose-contract ]]; then pir_compose=true; fi
       compose_contract="$2"
       shift 2
       ;;
@@ -131,20 +146,47 @@ validate_compose_open_file_limits() {
   jq -e '
     [
       "zinder-index",
-      "zinder-serve"
+      "zinder-serve",
+      "pir"
     ] as $store_services
     | .services as $services
     | all($store_services[] | . as $service | select($services | has($service));
         $services[.].ulimits.nofile
         | [.soft, .hard] | all(type == "number" and . >= 65536))
   ' "$contract_file" >/dev/null || {
-    echo "release admission rejected: every Zinder store-opening service in Compose requires soft and hard open-file limits of at least 65536" >&2
+    echo "release admission rejected: Zinder store services and PIR replicas require soft and hard open-file limits of at least 65536" >&2
     exit 1
   }
 }
 
 if [[ -n "$ci_pr_workflow" ]]; then
   [[ -r "$ci_pr_workflow" ]] || usage
+  ci_gate="$(sed -n '/^  ci-gate:$/,/^    runs-on:/p' "$ci_pr_workflow")"
+  for job in sdk-packages dependencies binary-archives live-tests parity-compat darkside-macos; do
+    if ! grep -Fxq "      - $job" <<< "$ci_gate"; then
+      echo "CI admission rejected: retain SDK, deployment, archive, and node checks in ci gate" >&2
+      exit 1
+    fi
+  done
+  if ! grep -Fxq '        run: scripts/verify-sdk-packages.sh' "$ci_pr_workflow" \
+    || ! grep -Fxq '        run: scripts/test-deployment-admission.sh' "$ci_pr_workflow" \
+    || ! grep -Fq 'scripts/ci-pr-scope.py' "$ci_pr_workflow" \
+    || ! grep -Fq 'uses: ./.github/workflows/binary-archives.yml' "$ci_pr_workflow" \
+    || ! grep -Fq 'uses: ./.github/workflows/live-tests.yml' "$ci_pr_workflow" \
+    || ! grep -Fq 'uses: ./.github/workflows/parity-compat.yml' "$ci_pr_workflow" \
+    || ! grep -Fq 'uses: ./.github/workflows/darkside-macos.yml' "$ci_pr_workflow"; then
+    echo "CI admission rejected: retain SDK and deployment validation and the scoped archive and node checks" >&2
+    exit 1
+  fi
+  if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \
+    || ! grep -Fxq '      - test' <<< "$ci_gate"; then
+    echo "CI admission rejected: retain both reader test lanes and the read conformance checks" >&2
+    exit 1
+  fi
+  for lane in ci ci-postgres; do
+    python3 -B "$repository_root/scripts/check-read-conformance-selection.py" \
+      lane-args "$ci_pr_workflow" "$lane" >/dev/null
+  done
   query_pin_step="$(awk '
     /^      - name: / { in_step = ($0 == "      - name: Test (PostgreSQL 18 query cache pin)") }
     in_step { print }
@@ -165,6 +207,32 @@ if [[ -n "$compose_contract" ]]; then
   }
 
   validate_compose_open_file_limits "$compose_contract"
+
+  if [[ "$pir_compose" == true ]]; then
+    jq -e '
+      (.services | keys == ["pir"])
+      and .volumes.data != null and .volumes.data.external != true
+      and .networks.default.external != true
+      and (.services.pir |
+        .network_mode == null and (.networks | keys == ["default"])
+        and (.ports | map([.host_ip, (.published | tostring), .target, .protocol]) == [["127.0.0.1", "8090", 8090, "tcp"]])
+        and .user == "10001:10001" and .read_only and .privileged != true
+        and .cap_drop == ["ALL"] and (.security_opt | index("no-new-privileges:true") != null)
+        and (.volumes | map([.type, .source, .target]) == [["volume", "data", "/srv/wallet-pir-query"]])
+        and .volumes[0].read_only != true and (.tmpfs | any(startswith("/tmp:")))
+        and .stop_grace_period == "-1s" and .restart == "unless-stopped"
+        and (.environment // {} | length == 0) and (.secrets // [] | length == 0)
+        and .platform == "linux/amd64" and (.cpus | tonumber) >= 16
+        and (.mem_limit | tonumber) >= 98784247808 and .memswap_limit == .mem_limit
+        and .healthcheck.disable != true
+        and .healthcheck.start_period == "30s"
+        and .healthcheck.test == ["CMD", "pir-replica", "alive"])
+    ' "$compose_contract" >/dev/null || {
+      echo "PIR admission rejected: isolate the replica, publish only the loopback wallet port, and retain resource and health checks" >&2
+      exit 1
+    }
+    exit 0
+  fi
 
   jq -e '
     .services as $services
@@ -324,30 +392,30 @@ if [[ -n "$build_images_workflow" ]]; then
   if [[ "$configured_build_platforms" != "$required_build_platforms" ]] \
     || ! grep -Fq 'runner: ubuntu-24.04-arm' "$build_images_workflow" \
     || ! grep -Fq 'needs: verify' "$build_images_workflow" \
-    || ! grep -Fq 'release_images: ${{ steps.images.outputs.release_images }}' "$build_images_workflow" \
-    || ! grep -Fq 'RELEASE_IMAGES_JSON: ${{ needs.verify.outputs.release_images }}' "$build_images_workflow" \
-    || ! grep -Fq "jq -c '.' deploy/release-images.json" "$build_images_workflow" \
-    || ! grep -Fq "jq -r '.[]' <<< \"\$RELEASE_IMAGES_JSON\"" "$build_images_workflow" \
-    || ! grep -Fq -- '--platform "$PLATFORM_REF"' "$build_images_workflow" \
-    || ! grep -Eq 'SMOKE_BUILD_GIT_COMMIT: [0-9a-f]{40}$' "$build_images_workflow" \
-    || ! grep -Fq -- '--build-arg "ZINDER_BUILD_GIT_COMMIT=${SMOKE_BUILD_GIT_COMMIT}"' \
-      "$build_images_workflow" \
-    || ! grep -Fq 'docker run --rm "${image_name}:${PR_TAG}" --help >/dev/null' \
-      "$build_images_workflow" \
-    || ! grep -Fq 'docker run --rm "${image_name}:${PR_TAG}" config validate --help >/dev/null' \
-      "$build_images_workflow" \
-    || ! grep -Fq 'docker run --rm "${image_name}:${PR_TAG}" dev darkside --help >/dev/null' \
-      "$build_images_workflow" \
-    || ! grep -Fq 'find deploy/profiles -mindepth 2 -maxdepth 2 -name zinder.env -type f | LC_ALL=C sort' \
-      "$build_images_workflow" \
-    || ! grep -Eq '^[[:space:]]*docker run --rm --env-file "\$profile_env" "\$\{image_name\}:\$\{PR_TAG\}" config validate$' \
-      "$build_images_workflow" \
-    || ! grep -Fq 'ZINDER_UNKNOWN__SMOKE_KEY=1' "$build_images_workflow" \
-    || ! grep -Fq '[[ "$unknown_key_status" -ne 1 ]]' "$build_images_workflow" \
-    || ! grep -Fq 'docker run --rm "${image_name}:${PR_TAG}" healthcheck --addr 127.0.0.1:1' \
-      "$build_images_workflow" \
-    || ! grep -Fq '10001:10001' "$build_images_workflow" \
-    || grep -Eq 'release-single-volume-images\.json|deploy/config/' "$build_images_workflow"; then
+    || ! grep -Fq 'run: bash scripts/test-deployment-admission.sh' "$build_images_workflow" \
+    || ! grep -Fxq '        run: scripts/test-runtime-images.sh "$PLATFORM_REF" "$IMAGE_TAG"' "$build_images_workflow" \
+    || ! grep -Fxq '        run: scripts/test-runtime-images.sh "$PLATFORM_REF" "$IMAGE_TAG" "$RUNNER_TEMP/binary-export"' "$archive_workflow" \
+    || ! grep -Fq 'mode: lookup' "$archive_workflow" \
+    || ! grep -Fq "steps.cache-lookup.outputs.cache-hit != 'true'" "$archive_workflow" \
+    || ! grep -Fq 'deploy/release-images.json' "$runtime_smoke" \
+    || ! grep -Fq -- '--platform "$platform"' "$runtime_smoke" \
+    || ! grep -Fq -- '--build-arg "ZINDER_BUILD_GIT_COMMIT=$commit"' "$runtime_smoke" \
+    || ! grep -Fq -- '--build-arg "ZINDER_BINARIES_SOURCE=zinder-archived-binaries"' "$runtime_smoke" \
+    || ! grep -Fq -- '--build-context "zinder-archived-binaries=' "$runtime_smoke" \
+    || ! grep -Fq -- '--output "type=local,dest=' "$runtime_smoke" \
+    || ! grep -Fq 'cmp -- "$binary" "$installed"' "$runtime_smoke" \
+    || ! grep -Fq 'docker run --rm "$image_ref" --help >/dev/null' "$runtime_smoke" \
+    || ! grep -Fq 'docker run --rm "$image_ref" config validate --help >/dev/null' "$runtime_smoke" \
+    || ! grep -Fq 'docker run --rm "$image_ref" dev darkside --help >/dev/null' "$runtime_smoke" \
+    || ! grep -Fq 'for profile_env in deploy/profiles/*/zinder.env' "$runtime_smoke" \
+    || ! grep -Fxq '  docker run --rm --env-file "$profile_env" "$image_ref" config validate' "$runtime_smoke" \
+    || ! grep -Fq 'ZINDER_UNKNOWN__SMOKE_KEY=1' "$runtime_smoke" \
+    || ! grep -Fq '[[ "$unknown_key_status" -ne 1 ]]' "$runtime_smoke" \
+    || ! grep -Fq 'healthcheck --addr 127.0.0.1:1' "$runtime_smoke" \
+    || ! grep -Fq '[[ "$healthcheck_status" -ne 1 ]]' "$runtime_smoke" \
+    || ! grep -Fq '10001:10001' "$runtime_smoke" \
+    || ! grep -Fq 'scripts/test-personal-compose.sh "$image_ref"' "$runtime_smoke" \
+    || grep -Eq 'release-single-volume-images\.json|deploy/config/' "$build_images_workflow" "$runtime_smoke"; then
     cat >&2 <<'EOF'
 release admission rejected: the pull-request image workflow must build and run
 non-root CLI and healthcheck smokes for the validated release image catalog on
@@ -594,13 +662,32 @@ EOF
     exit 1
   fi
 
+  if ! grep -Fxq '        run: bash scripts/validate-deployment-admission.sh --release-workflow .github/workflows/release.yml' \
+    <<< "$(release_job_body validate)"; then
+    echo "release admission rejected: validate must invoke release topology validation with bash" >&2
+    exit 1
+  fi
+
+  qualification_job="$(release_job_body qualification)"
+  # shellcheck disable=SC2016
+  if ! grep -Fqx qualification <<< "$(release_job_direct_needs publish-sdk-crates)" \
+    || ! grep -Fxq '      actions: read' <<< "$qualification_job" \
+    || ! grep -Fq 'ref: ${{ needs.validate.outputs.commit }}' <<< "$qualification_job" \
+    || ! grep -Fq 'RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}' <<< "$qualification_job" \
+    || ! grep -Fxq '        run: python3 -I scripts/check-release-qualification.py "$RELEASE_COMMIT"' <<< "$qualification_job" \
+    || grep -Eq '^[[:space:]]+(if:|continue-on-error:)' <<< "$qualification_job" \
+    || grep -Eq '^    if:' <<< "$(release_job_body publish-sdk-crates)"; then
+    echo "release admission rejected: approval must require successful CI and node checks on the validated commit" >&2
+    exit 1
+  fi
+
+  # shellcheck disable=SC2016
   sdk_package_job="$(release_job_body sdk-packages)"
   if [[ -z "$sdk_package_job" ]] \
     || ! grep -Fq 'needs: validate' <<< "$sdk_package_job" \
     || ! grep -Fq 'fetch-depth: 0' <<< "$sdk_package_job" \
     || ! grep -Fq 'persist-credentials: false' <<< "$sdk_package_job" \
     || ! grep -Fq 'toolchain: 1.100.0' <<< "$sdk_package_job" \
-    || ! grep -Fq 'scripts/verify-sdk-packages.sh' <<< "$sdk_package_job" \
     || ! grep -Fq 'uses: ZcashFoundation/cargo-release@f212e2569995d569baeb6cdeb7ed99b7602303a4 # v0.1.1' \
       <<< "$sdk_package_job" \
     || ! grep -Fq 'phase: check' <<< "$sdk_package_job" \
@@ -609,14 +696,14 @@ EOF
     || ! grep -Fq 'target-sha: ${{ needs.validate.outputs.commit }}' \
       <<< "$sdk_package_job" \
     || ! grep -Fq 'github-token: ${{ github.token }}' <<< "$sdk_package_job" \
-    || [[ "$(grep -Fc 'PROTOC: /does/not/exist' <<< "$sdk_package_job")" -ne 2 ]] \
+    || [[ "$(grep -Fc 'PROTOC: /does/not/exist' <<< "$sdk_package_job")" -ne 1 ]] \
     || grep -Fq 'id-token: write' <<< "$sdk_package_job" \
     || grep -Fq 'CARGO_REGISTRY_TOKEN' <<< "$sdk_package_job" \
     || grep -Fq 'crates-io-auth-action' <<< "$sdk_package_job" \
     || grep -Fq 'actions/upload-artifact' <<< "$sdk_package_job"; then
     cat >&2 <<'EOF'
 release admission rejected: the pre-auth SDK package job must use exact Rust
-1.100, verify the hermetic package catalog, run the complete Cargo Release
+1.100, run the complete Cargo Release
 readiness check, and receive no registry credential.
 EOF
     exit 1
@@ -990,13 +1077,6 @@ EOF
   merge_job="$(release_job_body merge)"
   verify_release_job="$(release_job_body verify-release)"
   promote_latest_job="$(release_job_body promote-latest)"
-  image_attestation_verification="$(
-    awk '
-      /scripts\/verify-release-image-attestations\.sh/ { in_call = 1 }
-      in_call { print }
-      in_call && /--commit / { exit }
-    ' <<< "$merge_job"
-  )"
   shell_invocation() {
     awk -v start="$1" '
       index($0, start) { in_call = 1 }
@@ -1004,6 +1084,8 @@ EOF
       in_call && !/\\$/ { exit }
     '
   }
+  image_verification_step="$(sed -n '/^      - name: Verify signed image manifests$/,/^      - name:/p' <<< "$assemble_release_job")"
+  image_attestation_verification="$(shell_invocation 'scripts/verify-release-image-attestations.sh' <<< "$image_verification_step")"
   image_push_invocation="$(shell_invocation 'scripts/package-release-images.sh push ' <<< "$image_job")"
   image_smoke_invocation="$(shell_invocation 'scripts/package-release-images.sh check ' <<< "$reproduction_job")"
   # These literals are workflow expressions and shell variables being inspected.
@@ -1077,6 +1159,25 @@ scripts/package-release-images.sh push, exact SBOMs must be generated and
 attested, and the archives must be assembled into the final draft GitHub
 Release assets.
 EOF
+    exit 1
+  fi
+
+  arm64_attestation="$(sed -n '/^      - name: Attest arm64 image SBOM$/,/^      - name:/p' <<< "$merge_job")"
+  if ! grep -Fxq "        if: matrix.variant.suffix == ''" <<< "$arm64_attestation"; then
+    echo "release admission rejected: only the default image may write the shared ARM64 SBOM attestation" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2016
+  if grep -Fq 'scripts/verify-release-image-attestations.sh' <<< "$merge_job" \
+    || ! grep -Fq 'name: signed-manifest-${{ matrix.image }}${{ matrix.variant.suffix }}' <<< "$merge_job" \
+    || ! grep -Fq 'path: dist/image-evidence/${{ matrix.image }}${{ matrix.variant.suffix }}.manifest.json' <<< "$merge_job" \
+    || ! grep -Fq 'packages: read' <<< "$assemble_release_job" \
+    || ! grep -Fq 'pattern: signed-manifest-*' <<< "$assemble_release_job" \
+    || grep -Eq '^        (if|continue-on-error):' <<< "$image_verification_step" \
+    || ! grep -Fq "for suffix in '' -portable; do" <<< "$image_verification_step" \
+    || ! grep -Fq 'name: verified-image-digests' <<< "$assemble_release_job" \
+    || ! grep -Fq 'name: verified-image-digests' <<< "$promote_latest_job"; then
+    echo "release admission rejected: assembly must verify both signed manifests after the image jobs finish and pass verified digests to promotion" >&2
     exit 1
   fi
 

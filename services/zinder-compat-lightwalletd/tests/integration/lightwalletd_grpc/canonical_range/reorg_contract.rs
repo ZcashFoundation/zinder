@@ -8,7 +8,7 @@ use tonic::{Code, transport::Server};
 use zinder_compat_lightwalletd::{LightwalletdGrpcAdapter, StaleTipLimit};
 use zinder_core::{
     BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactTransaction, CompactTransactionData, SUBTREE_LEAF_COUNT, ShieldedProtocol,
     SubtreeRootHash, SubtreeRootIndex, TransactionId,
     wire::{encode_internal_block_hash, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex},
@@ -433,7 +433,7 @@ fn subtree_block(
             },
         });
     }
-    let compact = CompactBlockArtifact::new(
+    let compact = CompactBlock::new(
         BlockId::new(block.height, block.hash),
         block.parent_hash,
         block.block_time_seconds,

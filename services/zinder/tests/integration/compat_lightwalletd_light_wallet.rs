@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, transport::Channel};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlockArtifact,
-    CompactChainMetadata, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
-    SUBTREE_LEAF_COUNT, ShieldedProtocol,
+    BlockHash, BlockHeight, BlockId, CommitmentTreeFrontiers, CompactBlock, CompactChainMetadata,
+    Network, NetworkUpgradeActivation, NetworkUpgradeActivations, SUBTREE_LEAF_COUNT,
+    ShieldedProtocol,
     wire::{encode_branch_id_hex, encode_rpc_block_hash_hex},
 };
 use zinder_proto::compat::lightwalletd::{
@@ -30,7 +30,9 @@ use zinder_testkit::{
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
-use crate::common::{regtest_donation_address, zinder_role_tokio_command};
+use crate::common::{
+    compat_serves_wallet_traffic, regtest_donation_address, zinder_role_tokio_command,
+};
 
 const ADDRESS: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
 const FLOOR_HEIGHT: BlockHeight = BlockHeight::new(1);
@@ -142,7 +144,7 @@ fn floor_with_completed_subtree_writer(
         .extend_blocks(2)
         .with_raw_blob_retention(retention);
     for block in chain.blocks().to_vec() {
-        chain = chain.with_compact_block_artifact(CompactBlockArtifact::empty(
+        chain = chain.with_compact_block_artifact(CompactBlock::empty(
             BlockId::new(block.height, block.hash),
             canonical_parent_hash(&block),
             block.block_time_seconds,
@@ -441,7 +443,9 @@ async fn wait_for_compat(
         .timeout(Duration::from_secs(5));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Ok(channel) = endpoint.connect().await {
+            if let Ok(channel) = endpoint.connect().await
+                && compat_serves_wallet_traffic(channel.clone()).await
+            {
                 break Ok(CompactTxStreamerClient::new(channel));
             }
             if let Some(status) = child.try_wait()? {
@@ -495,7 +499,7 @@ async fn spawn_binary_ingest_control(
     tokio::spawn(async move {
         while let Some(command) = commands.recv().await {
             if let CanonicalControlCommand::WriterStatus { reply } = command {
-                let _ = reply.send(Ok(status.clone()));
+                let _ = reply.seal().send(Ok(status.clone()));
             }
         }
     });

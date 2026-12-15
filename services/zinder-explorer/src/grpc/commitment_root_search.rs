@@ -757,6 +757,17 @@ mod tests {
             self.inner.history_bounds()
         }
 
+        fn sealed_tip_at_or_below(
+            &self,
+            height: zinder_core::BlockHeight,
+        ) -> Option<zinder_core::BlockId> {
+            self.inner.sealed_tip_at_or_below(height)
+        }
+
+        fn oldest_retained_event_sequence(&self) -> u64 {
+            self.inner.oldest_retained_event_sequence()
+        }
+
         fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
             self.inner.history_predecessor_digest()
         }
@@ -796,24 +807,21 @@ mod tests {
         async fn compact_block_by_hash(
             &self,
             block_hash: BlockHash,
-        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Option<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner.compact_block_by_hash(block_hash).await
         }
 
         async fn compact_block_at(
             &self,
             height: BlockHeight,
-        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Option<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner.compact_block_at(height).await
         }
 
         async fn compact_blocks_in_range(
             &self,
             height_range: zinder_core::BlockHeightRange,
-        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Vec<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner.compact_blocks_in_range(height_range).await
         }
 
@@ -822,8 +830,7 @@ mod tests {
             height_range: zinder_core::BlockHeightRange,
             order: zinder_store::HeightOrder,
             max_bytes: usize,
-        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
-        {
+        ) -> Result<Vec<zinder_core::CompactBlock>, zinder_query::StorageReadError> {
             self.inner
                 .compact_blocks_in_range_up_to(height_range, order, max_bytes)
                 .await
@@ -895,6 +902,14 @@ mod tests {
                 .await
         }
 
+        async fn wallet_chain_event_resume_point(
+            &self,
+
+            family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_store::ChainEventsResumePoint, zinder_query::StorageReadError> {
+            self.inner.wallet_chain_event_resume_point(family).await
+        }
+
         async fn resolve_wallet_chain_event_stream_start(
             &self,
             start: zinder_store::EventStreamStartPosition,
@@ -934,6 +949,9 @@ mod tests {
         zinder_materialized_views::BlockCommitContext::new(
             zinder_materialized_views::BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes(
@@ -1028,6 +1046,7 @@ mod tests {
             &zinder_testkit::CanonicalBaseline::new(&chain).through(b1.height),
             &activations,
         )?;
+        writer.record_spent_outputs()?;
         let work_dir = tempfile::TempDir::new()?;
         let tail_secondary = Arc::new(parking_lot::RwLock::new(open_mv_search_secondary(
             writer.canonical_primary_path(),
@@ -1050,7 +1069,6 @@ mod tests {
             reorg_window_blocks: 100,
             chain_event_retention_window: Some(std::time::Duration::from_hours(168)),
             cursor_at_risk_warning: std::time::Duration::from_hours(24),
-            prevout_caches: zinder_materializer::ReplayPrevoutCaches::default(),
             volume_space_guard: None,
         };
         tailer.catch_up()?;
@@ -1058,6 +1076,7 @@ mod tests {
             &chain,
             zinder_core::BlockId::new(b1.height, b1.hash),
         )?;
+        writer.record_spent_outputs()?;
         tail_secondary.write().try_catch_up()?;
         tailer.catch_up()?;
 
@@ -1074,6 +1093,7 @@ mod tests {
 
         let replacement = chain.fork_at(b2_old.height)?.extend_blocks(1);
         writer.replace_live_blocks(&replacement, b2_old.height)?;
+        writer.record_spent_outputs()?;
         tail_secondary.write().try_catch_up()?;
         let epoch2 = tail_secondary.read().chain_epoch()?;
 

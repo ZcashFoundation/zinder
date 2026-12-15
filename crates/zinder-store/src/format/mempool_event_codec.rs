@@ -11,6 +11,7 @@ use zinder_core::{
     CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolEvictionReason,
     MempoolTransactionData, Network, PostQuantumOutput, PostQuantumTransparentFacts,
     RawTransactionBytes, TransactionId, TransparentOutPoint, UnixTimestampMillis,
+    wire::encode_internal_transaction_id,
 };
 
 use crate::{
@@ -472,7 +473,10 @@ pub(super) fn compact_transaction_data_record(
             .transparent_inputs
             .iter()
             .map(|input| CompactTransparentInputRecord {
-                previous_transaction_id: input.previous_transaction_id.as_bytes().to_vec(),
+                previous_transaction_id: encode_internal_transaction_id(
+                    input.previous_transaction_id,
+                )
+                .to_vec(),
                 previous_output_index: input.previous_output_index,
             })
             .collect(),
@@ -482,6 +486,27 @@ pub(super) fn compact_transaction_data_record(
             .map(|output| CompactTransparentOutputRecord {
                 value_zat: output.value_zat,
                 script_pub_key: output.script_pub_key.clone(),
+            })
+            .collect(),
+        post_quantum_inputs: scan_data
+            .post_quantum_inputs
+            .iter()
+            .map(|input| CompactTransparentInputRecord {
+                previous_transaction_id: encode_internal_transaction_id(
+                    input.previous_transaction_id,
+                )
+                .to_vec(),
+                previous_output_index: input.previous_output_index,
+            })
+            .collect(),
+        post_quantum_outputs: scan_data
+            .post_quantum_outputs
+            .iter()
+            .map(|output| CompactPostQuantumOutputRecord {
+                value_zat: output.value_zat,
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
             })
             .collect(),
     }
@@ -494,6 +519,51 @@ fn compact_shielded_action_record(action: &CompactShieldedAction) -> CompactShie
         ephemeral_key: action.ephemeral_key.to_vec(),
         ciphertext: action.ciphertext.to_vec(),
     }
+}
+
+fn decode_compact_transparent_inputs(
+    family: ArtifactFamily,
+    key: &StoreKey,
+    inputs: Vec<CompactTransparentInputRecord>,
+    error_context: &'static str,
+) -> Result<Vec<CompactTransparentInput>, StoreError> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            Ok(CompactTransparentInput {
+                previous_transaction_id: TransactionId::from_bytes(decode_compact_fixed(
+                    family,
+                    key,
+                    input.previous_transaction_id,
+                    error_context,
+                )?),
+                previous_output_index: input.previous_output_index,
+            })
+        })
+        .collect()
+}
+
+fn decode_compact_pq_outputs(
+    family: ArtifactFamily,
+    key: &StoreKey,
+    outputs: Vec<CompactPostQuantumOutputRecord>,
+) -> Result<Vec<PostQuantumOutput>, StoreError> {
+    outputs
+        .into_iter()
+        .map(|output| {
+            Ok(PostQuantumOutput {
+                value_zat: output.value_zat,
+                format: decode_compact_byte(family, key, output.format, "format")?,
+                scheme: decode_compact_byte(family, key, output.scheme, "scheme")?,
+                commitment: decode_compact_fixed(
+                    family,
+                    key,
+                    output.commitment,
+                    "compact post-quantum commitment must be 32 bytes",
+                )?,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn decode_compact_transaction_data_record(
@@ -545,21 +615,12 @@ pub(super) fn decode_compact_transaction_data_record(
             .collect::<Result<Vec<_>, StoreError>>()?,
         orchard_actions: decode_compact_actions(family, key, record.orchard_actions)?,
         ironwood_actions: decode_compact_actions(family, key, record.ironwood_actions)?,
-        transparent_inputs: record
-            .transparent_inputs
-            .into_iter()
-            .map(|input| {
-                Ok(CompactTransparentInput {
-                    previous_transaction_id: TransactionId::from_bytes(decode_compact_fixed(
-                        family,
-                        key,
-                        input.previous_transaction_id,
-                        "compact transparent previous transaction id must be 32 bytes",
-                    )?),
-                    previous_output_index: input.previous_output_index,
-                })
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?,
+        transparent_inputs: decode_compact_transparent_inputs(
+            family,
+            key,
+            record.transparent_inputs,
+            "compact transparent previous transaction id must be 32 bytes",
+        )?,
         transparent_outputs: record
             .transparent_outputs
             .into_iter()
@@ -568,6 +629,29 @@ pub(super) fn decode_compact_transaction_data_record(
                 script_pub_key: output.script_pub_key,
             })
             .collect(),
+        post_quantum_inputs: decode_compact_transparent_inputs(
+            family,
+            key,
+            record.post_quantum_inputs,
+            "compact post-quantum previous transaction id must be 32 bytes",
+        )?,
+        post_quantum_outputs: decode_compact_pq_outputs(family, key, record.post_quantum_outputs)?,
+    })
+}
+
+fn decode_compact_byte(
+    family: ArtifactFamily,
+    key: &StoreKey,
+    number: u32,
+    field: &'static str,
+) -> Result<u8, StoreError> {
+    u8::try_from(number).map_err(|_| StoreError::ArtifactCorrupt {
+        family,
+        key: key.clone().into(),
+        reason: match field {
+            "format" => "compact post-quantum format does not fit u8",
+            _ => "compact post-quantum scheme does not fit u8",
+        },
     })
 }
 
@@ -735,6 +819,22 @@ pub(super) struct CompactTransactionDataRecord {
     transparent_inputs: Vec<CompactTransparentInputRecord>,
     #[prost(message, repeated, tag = "7")]
     transparent_outputs: Vec<CompactTransparentOutputRecord>,
+    #[prost(message, repeated, tag = "8")]
+    post_quantum_inputs: Vec<CompactTransparentInputRecord>,
+    #[prost(message, repeated, tag = "9")]
+    post_quantum_outputs: Vec<CompactPostQuantumOutputRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct CompactPostQuantumOutputRecord {
+    #[prost(uint64, tag = "1")]
+    value_zat: u64,
+    #[prost(uint32, tag = "2")]
+    format: u32,
+    #[prost(uint32, tag = "3")]
+    scheme: u32,
+    #[prost(bytes, tag = "4")]
+    commitment: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1145,6 +1245,7 @@ mod tests {
                     value_zat: 50_000,
                     script_pub_key: vec![0x76, 0xa9],
                 }],
+                ..CompactTransactionData::default()
             },
             zinder_core::MempoolObservation {
                 first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_500),

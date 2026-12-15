@@ -1,4 +1,4 @@
-//! Native `WalletQuery.MempoolSnapshot` paging over real local gRPC within tonic's 4 MiB decode limit.
+//! Native `ChainIndex.MempoolSnapshot` paging over real local gRPC within tonic's 4 MiB decode limit.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -18,13 +18,14 @@ use zinder_ingest::{
     LiveMempoolOwner, canonical_control_channel, follow_canonical_tip_with_control,
     mempool_ready_channel, run_live_mempool_owner,
 };
-use zinder_proto::v1::wallet::{
-    self, MempoolEventsRequest, MempoolSnapshotRequest, mempool_event_envelope,
-    wallet_query_client::WalletQueryClient,
+use zinder_proto::v1::chain;
+use zinder_proto::v1::chain::chain_index_client::ChainIndexClient;
+use zinder_proto::v1::chain::{
+    MempoolEventsRequest, MempoolSnapshotRequest, mempool_event_envelope,
 };
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{MempoolSourceEntry, decode::decode_transaction};
@@ -171,7 +172,7 @@ struct SnapshotWalkSummary {
 }
 
 async fn collect_all_snapshot_pages(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut ChainIndexClient<tonic::transport::Channel>,
     max_entries: u32,
 ) -> TestOutcome<SnapshotWalkSummary> {
     let mut from_cursor = Vec::new();
@@ -222,7 +223,7 @@ async fn collect_all_snapshot_pages(
 }
 
 async fn receive_added_after_cursor(
-    events: &mut tonic::Streaming<wallet::MempoolEventEnvelope>,
+    events: &mut tonic::Streaming<chain::MempoolEventEnvelope>,
     expected_id: TransactionId,
 ) -> TestOutcome<TransactionId> {
     loop {
@@ -241,7 +242,7 @@ async fn receive_added_after_cursor(
     }
 }
 
-fn synthetic_source_entry(
+pub(super) fn synthetic_source_entry(
     sequence: u32,
     unlock_script_len: usize,
     lock_script_len: usize,
@@ -304,7 +305,7 @@ async fn with_live_wallet_grpc<F, Fut>(
     run_scenario: F,
 ) -> TestOutcome<()>
 where
-    F: FnOnce(WalletQueryClient<tonic::transport::Channel>, MockMempoolSourceControl) -> Fut + Send,
+    F: FnOnce(ChainIndexClient<tonic::transport::Channel>, MockMempoolSourceControl) -> Fut + Send,
     Fut: Future<Output = TestOutcome<()>> + Send,
 {
     let (node_source, activations, store, temporary) = follower_fixture_at_its_node_tip()
@@ -355,7 +356,7 @@ async fn run_wallet_grpc_stack<F, Fut>(
     scenario: (BlockId, Vec<MempoolSourceEntry>, F),
 ) -> TestOutcome<()>
 where
-    F: FnOnce(WalletQueryClient<tonic::transport::Channel>, MockMempoolSourceControl) -> Fut + Send,
+    F: FnOnce(ChainIndexClient<tonic::transport::Channel>, MockMempoolSourceControl) -> Fut + Send,
     Fut: Future<Output = TestOutcome<()>> + Send,
 {
     let (tip, initial_entries, run_scenario) = scenario;
@@ -406,13 +407,13 @@ where
         }
         let admitted = AdmittedIngestControl::connect(&ingest_endpoint, None, network).await?;
         let query = WalletServingQuery::from_admitted_native_serving_pair(slot, admitted);
-        let wallet_adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
+        let wallet_adapter = NativeIndexGrpcAdapter::new(query, WalletEndpointMetadata::default());
         let wallet_server = tokio::spawn(
             Server::builder()
-                .add_service(wallet_adapter.into_server())
+                .add_routes(wallet_adapter.into_routes())
                 .serve_with_incoming(TcpListenerStream::new(wallet_listener)),
         );
-        let client = WalletQueryClient::connect(wallet_endpoint).await?;
+        let client = ChainIndexClient::connect(wallet_endpoint).await?;
         let outcome = Box::pin(run_scenario(client, feed)).await;
         wallet_server.abort();
         outcome

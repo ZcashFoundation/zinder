@@ -1,6 +1,6 @@
 //! Block-explorer parity assertions.
 //!
-//! Block explorers exercise typed `WalletQuery` and federated
+//! Block explorers exercise typed `ChainIndex` and federated
 //! `explorer.*` surfaces to display per-block, per-transaction, and
 //! per-address state. These compile-time assertions ensure the trait surface
 //! they depend on stays intact through future refactors.

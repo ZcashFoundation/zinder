@@ -35,7 +35,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, transport::Server};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{
-    BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
     CompactTransaction, CompactTransactionData, Network, TransactionComponentCounts, TransactionId,
 };
 use zinder_proto::compat::lightwalletd::{
@@ -201,13 +201,13 @@ fn lightwalletd_scan_store_fixture() -> eyre::Result<ScanStore> {
     })
 }
 
-fn lightwalletd_scan_compact_block(block: &FixtureBlock) -> eyre::Result<CompactBlockArtifact> {
+fn lightwalletd_scan_compact_block(block: &FixtureBlock) -> eyre::Result<CompactBlock> {
     let parent_hash = if block.height == BlockHeight::new(1) {
         Network::ZcashRegtest.genesis_hash()
     } else {
         block.parent_hash
     };
-    Ok(CompactBlockArtifact::new(
+    Ok(CompactBlock::new(
         BlockId::new(block.height, block.hash),
         parent_hash,
         block.block_time_seconds,

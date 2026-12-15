@@ -1,7 +1,7 @@
 //! Core Zinder domain values shared across storage and service boundaries.
 //!
 //! This crate intentionally owns chain vocabulary such as [`ChainEpoch`],
-//! [`BlockHeaderArtifact`], and [`CompactBlockArtifact`] without depending on a
+//! [`BlockHeaderArtifact`], and [`CompactBlock`] without depending on a
 //! storage engine, node client, or wallet protocol crate.
 
 #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
@@ -15,16 +15,19 @@ mod canonical_block_facts;
 mod canonical_block_replay;
 mod canonical_history;
 mod chain_epoch;
+mod chain_freshness;
 mod chain_value_pools;
 #[cfg(feature = "commitment-tree-codec")]
 mod commitment_tree_codec;
 mod compact_scan;
+mod data_coverage;
 mod displaced_block;
 pub mod explorer_reasons;
 pub mod explorer_search;
 mod lthash16;
 mod mempool;
 mod network_upgrade_activations;
+mod spent_output;
 mod subtree_root;
 mod transaction;
 mod transaction_fee;
@@ -44,8 +47,8 @@ pub use utxo_set_commitment::{
 };
 
 pub use block_artifact::{
-    BlockBlobArtifact, BlockHeaderArtifact, BlockTransactionIndexArtifact, CompactBlockArtifact,
-    CompactBlockArtifactError, CompactBlockArtifactParts, CompactChainMetadata, CompactTransaction,
+    BlockBlobArtifact, BlockHeaderArtifact, BlockTransactionIndexArtifact, CompactBlock,
+    CompactBlockError, CompactBlockParts, CompactChainMetadata, CompactTransaction,
 };
 pub use block_header::BlockHeader;
 pub use block_id::{BlockId, BlockSelector};
@@ -67,6 +70,9 @@ pub use chain_epoch::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockHeightRangeIter,
     ChainEpoch, ChainEpochId, ChainEpochPin, ChainTipMetadata, Network, UnixTimestampMillis,
 };
+pub use chain_freshness::{
+    ChainFreshness, ChainFreshnessState, DEFAULT_CHAIN_FRESHNESS_MAX_AGE, UpstreamHeights,
+};
 pub use chain_value_pools::{
     BlockValuePoolBalances, ChainValuePool, ChainValuePools, ChainValuePoolsAtTip, ValuePoolBalance,
 };
@@ -79,6 +85,7 @@ pub use commitment_tree_codec::{
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
 };
 pub use compact_scan::{CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers};
+pub use data_coverage::{ChainCoverage, ChainCoverageError, DataClass, HistoryRetention};
 pub use displaced_block::{
     DisplacedBlock, DisplacedBlockArchiveCoverage, DisplacedRootArchiveCoverage,
     DisplacedRootCandidate,
@@ -94,6 +101,11 @@ pub use network_upgrade_activations::{
     NetworkUpgradeActivationsFingerprintVersion,
     UnsupportedNetworkUpgradeActivationsFingerprintVersion,
 };
+pub use spent_output::{
+    BlockSpentOutputValues, BlockSpentOutputs, BlockSpentOutputsWithinBudget, HashedSpentOutput,
+    ResolvedBlockFacts, ResolvedTransactionFacts, SpentOutput, SpentOutputAlignmentError,
+    SpentOutputWithinBudget, block_spent_outpoints,
+};
 pub use subtree_root::{
     CompletedSubtreeRoot, MAX_SUBTREE_ROOTS_PER_REQUEST, SUBTREE_LEAF_COUNT, ShieldedProtocol,
     SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, SubtreeRootRangeIter,
@@ -107,14 +119,16 @@ pub use transaction::{
     TransactionLocation, TxStatus,
 };
 pub use transaction_fee::{
-    PendingTransactionFee, TransactionFeeBasis, TransactionFeeError, ZIP317_GRACE_ACTIONS,
+    ActionCountingError, CanonicalFeeFacts, PendingTransactionFee, TransactionFeeBasis,
+    TransactionFeeError, TransactionValuePool, ZIP317_GRACE_ACTIONS,
     ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT,
     transaction_fee_zat, zip317_conventional_fee_zat, zip317_fee_for_logical_actions_zat,
     zip317_marginal_fee_zat,
 };
 pub use transaction_public_facts::{
-    LockTime, PrivacyShape, TransactionComponentCounts, TransactionPublicFacts, TransactionVersion,
-    UnsupportedSection, Wtxid, classify_privacy_shape,
+    ActionCountingRule, LockTime, PrivacyShape, TransactionComponentCounts, TransactionPublicFacts,
+    TransactionVersion, UnsupportedSection, Wtxid, ZIP317_REVISION_3_UPGRADE_NAME,
+    classify_privacy_shape,
 };
 pub use transparent_address_balance::{
     MAX_TRANSPARENT_ADDRESSES_PER_BATCH, TransparentAddressBalance,

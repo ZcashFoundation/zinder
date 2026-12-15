@@ -1,0 +1,7 @@
+kind: changed
+body: 'Under `zinder serve` and `zinder index`, the supervisor restarts a bundled role that fails alone beside `zinder-query` (lightwalletd compatibility, the Explorer, Cipherscan, and the materializer) after 1 second, doubling the delay up to 16 seconds, and leaves it down after 5 restarts in a row. Lightwalletd compatibility no longer drains the deployment on its first exit: `/readyz` returns HTTP 503 while it restarts, and the supervisor drains every role only once it stops restarting. `/readyz` lists each role''s restarts and last exit, and `/metrics` adds `zinder_supervisor_role_restarts_total` and `zinder_supervisor_role_last_exit_code`. Upgrade or roll back by restarting with the desired binary. No migration is required.'
+time: 2026-12-13T18:17:26.50905144Z
+custom:
+    Bump: minor
+    PR: "1243"
+    Upgrade: compatible

@@ -1,12 +1,15 @@
 //! Authenticated ingest-control admission for the release wallet query.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use thiserror::Error;
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    ChainEpoch, Network,
+    ChainEpoch, ChainFreshness, Network,
     wire::{decode_rpc_block_hash_hex, encode_zinder_native_chain_name},
 };
 use zinder_proto::{
@@ -18,17 +21,18 @@ use zinder_proto::{
     },
     status_for_reason,
     v1::ingest::{
-        ServerInfoRequest, WriterStatusRequest, ingest_control_client::IngestControlClient,
+        ServerInfoRequest, WriterStatusRequest, WriterStatusResponse,
+        ingest_control_client::IngestControlClient,
     },
     v1::{
+        chain,
         ops::{ErrorReason, ReorgWindowExceededDetail, UpstreamNotReadyDetail},
-        wallet,
     },
-    wire::chain_epoch_from_message,
+    wire::{chain_epoch_from_message, decode_chain_freshness},
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerToken, BearerTokenConnectError, NodeUnavailableDetail,
-    ReadinessCause, RuntimeService, connect_zinder_grpc,
+    AuthenticatedChannel, BearerToken, BearerTokenConnectError, INGEST_SERVICE_NAME,
+    NodeUnavailableDetail, ReadinessCause, connect_zinder_grpc,
 };
 use zinder_source::SourceFailureClass;
 /// Bound applied to native wallet unary ingest-control calls and stream establishment.
@@ -47,6 +51,9 @@ pub struct AdmittedIngestControl {
     channel: AuthenticatedChannel,
     capabilities: Arc<[String]>,
     network_name: &'static str,
+    /// The writer's latest freshness attestation, as its last `WriterStatus`
+    /// carried it, shared by every clone.
+    writer_freshness: Arc<parking_lot::Mutex<Option<ChainFreshness>>>,
 }
 
 impl std::fmt::Debug for AdmittedIngestControl {
@@ -75,7 +82,7 @@ impl AdmittedIngestControl {
             .server_info
             .ok_or(IngestControlAdmissionError::ServerInfoMissing)?;
         let expected_network = encode_zinder_native_chain_name(expected_network);
-        let expected_service_name = RuntimeService::Ingest.binary_name();
+        let expected_service_name = INGEST_SERVICE_NAME;
         if server_info.service_name != expected_service_name {
             return Err(IngestControlAdmissionError::ServiceNameMismatch {
                 expected: expected_service_name,
@@ -111,7 +118,45 @@ impl AdmittedIngestControl {
             channel,
             capabilities: server_info.capabilities.into(),
             network_name: expected_network,
+            writer_freshness: Arc::default(),
         })
+    }
+
+    /// Returns the writer's latest freshness attestation with its age now,
+    /// measured by this reader's clock against the time the writer recorded.
+    ///
+    /// Before the first attestation arrives it returns
+    /// [`ChainFreshness::unknown`]. A writer clock ahead of this reader's
+    /// reads as an age of zero.
+    #[must_use]
+    pub fn writer_freshness(&self) -> ChainFreshness {
+        let Some(mut freshness) = *self.writer_freshness.lock() else {
+            return ChainFreshness::unknown();
+        };
+        freshness.age = freshness.observed_at.map(|observed_at| {
+            SystemTime::now()
+                .duration_since(observed_at)
+                .unwrap_or(Duration::ZERO)
+        });
+        freshness
+    }
+
+    /// Records the attestation a `WriterStatus` response carried. A response
+    /// without one, from a writer that has not observed its node yet, keeps
+    /// the last attestation, which ages on its own.
+    fn record_writer_freshness(&self, writer_status: &WriterStatusResponse) {
+        let Some(message) = writer_status.freshness.as_ref() else {
+            return;
+        };
+        match decode_chain_freshness(message) {
+            Ok(freshness) if freshness.observed_at.is_some() => {
+                *self.writer_freshness.lock() = Some(freshness);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(%error, "ignored a malformed writer freshness attestation");
+            }
+        }
     }
 
     pub(crate) fn client(&self) -> IngestControlClient<AuthenticatedChannel> {
@@ -138,11 +183,12 @@ impl AdmittedIngestControl {
             .await
             .map_err(IngestControlHealthError::WriterStatusRpc)?
             .into_inner();
+        self.record_writer_freshness(&writer_status);
         let writer_epoch = validate_writer_status(&writer_status, self.network_name)?;
         let snapshot = match self
             .client()
             .mempool_snapshot(wallet_ingest_control_request(
-                wallet::MempoolSnapshotRequest {
+                chain::MempoolSnapshotRequest {
                     max_entries: 1,
                     from_cursor: Vec::new(),
                 },
@@ -192,8 +238,8 @@ pub fn wallet_ingest_control_request<T>(message: T) -> Request<T> {
 /// headers and an unrestricted subscription lifetime.
 #[must_use]
 pub fn wallet_mempool_events_request(
-    message: wallet::MempoolEventsRequest,
-) -> Request<wallet::MempoolEventsRequest> {
+    message: chain::MempoolEventsRequest,
+) -> Request<chain::MempoolEventsRequest> {
     let mut request = Request::new(message);
     let millis =
         u64::try_from(WALLET_INGEST_CONTROL_REQUEST_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
@@ -207,7 +253,7 @@ pub fn wallet_mempool_events_request(
 #[cfg(test)]
 fn validate_health_observation(
     writer_status: &zinder_proto::v1::ingest::WriterStatusResponse,
-    snapshot: &wallet::MempoolSnapshotResponse,
+    snapshot: &chain::MempoolSnapshotResponse,
     expected_network: &str,
 ) -> Result<(), IngestControlHealthError> {
     let writer_epoch = validate_writer_status(writer_status, expected_network)?;
@@ -248,7 +294,7 @@ fn validate_writer_status(
 
 fn validate_snapshot_observation(
     writer_epoch: &ChainEpoch,
-    snapshot: &wallet::MempoolSnapshotResponse,
+    snapshot: &chain::MempoolSnapshotResponse,
     expected_network: &str,
 ) -> Result<(), IngestControlHealthError> {
     let snapshot_epoch_message = snapshot
@@ -451,9 +497,9 @@ mod tests {
     use tonic_types::{ErrorDetails, StatusExt as _};
     use zinder_core::Network;
     use zinder_proto::v1::{
+        chain,
         ingest::{WriterPhase, WriterStatusResponse},
         ops::UpstreamNotReadyDetail,
-        wallet,
     };
     use zinder_proto::{ZINDER_ERROR_DOMAIN, status_for_reason};
     use zinder_testkit::IngestControlFixture;
@@ -833,33 +879,35 @@ mod tests {
             gap_blocks: Some(0),
             upstream_not_ready: None,
             reorg_window_exceeded: None,
+            freshness: None,
         }
     }
 
-    fn snapshot(epoch_id: u64, height: u32, hash_byte: &str) -> wallet::MempoolSnapshotResponse {
-        wallet::MempoolSnapshotResponse {
+    fn snapshot(epoch_id: u64, height: u32, hash_byte: &str) -> chain::MempoolSnapshotResponse {
+        chain::MempoolSnapshotResponse {
             chain_view: Some(chain_view(epoch_id, height, hash_byte)),
             source_tip: Some(block_tip(height, hash_byte)),
-            ..wallet::MempoolSnapshotResponse::default()
+            ..chain::MempoolSnapshotResponse::default()
         }
     }
 
-    fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> wallet::ChainView {
-        wallet::ChainView {
-            chain_epoch: Some(wallet::ChainEpoch {
+    fn chain_view(epoch_id: u64, height: u32, hash_byte: &str) -> chain::ChainView {
+        chain::ChainView {
+            coverage: None,
+            chain_epoch: Some(chain::ChainEpoch {
                 chain_epoch_id: epoch_id,
                 network_name: NETWORK.to_owned(),
                 artifact_schema_version: 1,
                 visible_tip: Some(block_tip(height, hash_byte)),
                 settled_tip: Some(block_tip(height, hash_byte)),
-                ..wallet::ChainEpoch::default()
+                ..chain::ChainEpoch::default()
             }),
-            ..wallet::ChainView::default()
+            ..chain::ChainView::default()
         }
     }
 
-    fn block_tip(height: u32, hash_byte: &str) -> wallet::BlockTip {
-        wallet::BlockTip {
+    fn block_tip(height: u32, hash_byte: &str) -> chain::BlockTip {
+        chain::BlockTip {
             height,
             hash: hash_byte.repeat(32),
         }

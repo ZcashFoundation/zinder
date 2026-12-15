@@ -73,6 +73,7 @@ fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::latest_tree_state_checkpoint;
     let _ = T::subtree_roots_in_range;
     let _ = T::transaction_by_id;
+    let _ = T::transaction_status;
     let _ = T::transparent_address_unspent_outputs;
     let _ = T::transparent_address_tx_ids_in_range;
     let _ = T::transparent_outpoint_spend_status;
@@ -108,6 +109,7 @@ fn assert_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = ChainSnapshot::<&T>::latest_tree_state_checkpoint;
     let _ = ChainSnapshot::<&T>::subtree_roots_in_range;
     let _ = ChainSnapshot::<&T>::transaction_by_id;
+    let _ = ChainSnapshot::<&T>::transaction_status;
     let _ = ChainSnapshot::<&T>::transparent_address_unspent_outputs;
     let _ = ChainSnapshot::<&T>::transparent_address_tx_ids_in_range;
     let _ = ChainSnapshot::<&T>::transparent_outpoint_spend_status;
@@ -135,6 +137,7 @@ fn assert_owned_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = OwnedChainSnapshot::<T>::latest_tree_state_checkpoint;
     let _ = OwnedChainSnapshot::<T>::subtree_roots_in_range;
     let _ = OwnedChainSnapshot::<T>::transaction_by_id;
+    let _ = OwnedChainSnapshot::<T>::transaction_status;
     let _ = OwnedChainSnapshot::<T>::transparent_address_unspent_outputs;
     let _ = OwnedChainSnapshot::<T>::transparent_address_tx_ids_in_range;
     let _ = OwnedChainSnapshot::<T>::transparent_outpoint_spend_status;
@@ -155,7 +158,9 @@ fn typed_capability_variants_match_table_strings() {
         Capability::CompactNullifierRange,
         Capability::TransparentAddressBalances,
         Capability::TransparentAddressesUnspentOutputs,
+        Capability::TransparentUnspentOutputTxIndex,
         Capability::ChainEvents,
+        Capability::ChainEventsResumePoint,
         Capability::MempoolSnapshot,
         Capability::MempoolEvents,
         Capability::ChainValuePools,
@@ -165,6 +170,7 @@ fn typed_capability_variants_match_table_strings() {
         Capability::BlockIdBySelector,
         Capability::NetworkUpgradeActivations,
         Capability::TransparentOutpointSpendStatus,
+        Capability::TransactionStatus,
         Capability::TransactionBytes,
         Capability::TransactionBytesForProcessLifetime,
     ] {
@@ -190,7 +196,7 @@ fn capability_descriptor_supports_reads_typed_variant() {
     }
 
     let descriptor = StubDescriptor {
-        advertised: vec![WALLET_BROADCAST_TRANSACTION_V1],
+        advertised: vec![CHAIN_BROADCAST_TRANSACTION_V1],
     };
     assert!(descriptor.supports(Capability::Broadcast));
     assert!(!descriptor.supports(Capability::ChainValuePools));
@@ -207,20 +213,22 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
     assert_wallet_chain_index_methods_compile::<RemoteChainIndex>();
     assert_chain_snapshot_methods_compile::<RemoteChainIndex>();
     assert_owned_chain_snapshot_methods_compile::<RemoteChainIndex>();
+    let _ = RemoteChainIndex::follow_blocks;
 
     let coverage_rows = [
-        (WALLET_READ_STANDARD_FEE_V1, "ChainIndex::standard_fee"),
+        (CHAIN_READ_STANDARD_FEE_V1, "ChainIndex::standard_fee"),
         (
-            WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+            CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
             "ChainIndex::scan_compact_blocks",
         ),
         (
-            WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
+            CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             "ChainIndex::scan_compact_blocks",
         ),
-        (WALLET_READ_VISIBLE_TIP_PIN_V1, "ChainSnapshot"),
+        (CHAIN_READ_VISIBLE_TIP_PIN_V1, "ChainSnapshot"),
+        (CHAIN_READ_DATA_COVERAGE_V1, "ChainSnapshot::coverage"),
         (
-            WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
+            CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
             "ChainIndex::scan_compact_nullifiers",
         ),
         (
@@ -232,84 +240,101 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::transparent_addresses_unspent_outputs",
         ),
         (
-            WALLET_READ_VISIBLE_TIP_BLOCK_V1,
+            CHAIN_READ_VISIBLE_TIP_BLOCK_V1,
             "ChainIndex::visible_tip_block",
         ),
         (
-            WALLET_READ_SETTLED_TIP_BLOCK_V1,
+            CHAIN_READ_SETTLED_TIP_BLOCK_V1,
             "ChainIndex::settled_tip_block",
         ),
         (
-            WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
+            CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1,
             "ChainIndex::block_id_by_selector",
         ),
         (
-            WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
+            CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1,
             "ChainIndex::block_header_by_selector",
         ),
         (
-            WALLET_READ_COMPACT_BLOCK_AT_V2,
+            CHAIN_READ_COMPACT_BLOCK_AT_V2,
             "ChainIndex::compact_block_at",
         ),
         (
-            WALLET_READ_COMPACT_BLOCK_RANGE_V2,
+            CHAIN_READ_COMPACT_BLOCK_RANGE_V2,
             "ChainIndex::compact_blocks_in_range",
         ),
         (
-            WALLET_READ_COMPACT_BLOCK_IRONWOOD_V2,
+            CHAIN_READ_COMPACT_BLOCK_IRONWOOD_V2,
             "ChainIndex::compact_block_at",
         ),
-        (WALLET_READ_FULL_BLOCK_AT_V1, "ChainIndex::full_block_at"),
+        (CHAIN_READ_FULL_BLOCK_AT_V1, "ChainIndex::full_block_at"),
         (
-            WALLET_READ_FULL_BLOCK_RANGE_V1,
+            CHAIN_READ_FULL_BLOCK_RANGE_V1,
             "ChainIndex::full_blocks_in_range",
         ),
         (
-            WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
+            CHAIN_READ_TREE_STATE_AT_HEIGHT_V2,
             "ChainIndex::tree_state_at",
         ),
         (
-            WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
+            CHAIN_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
             "ChainIndex::latest_tree_state_checkpoint",
         ),
         (
-            WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
+            CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             "ChainIndex::subtree_roots_in_range",
         ),
         (
-            WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
+            CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
             "ChainIndex::subtree_roots_in_range",
         ),
         (
-            WALLET_READ_TRANSACTION_BY_ID_V3,
+            CHAIN_READ_TRANSACTION_BY_ID_V3,
             "ChainIndex::transaction_by_id",
         ),
         (
-            WALLET_READ_TRANSACTION_BYTES_V1,
+            CHAIN_READ_TRANSACTION_STATUS_V1,
+            "ChainIndex::transaction_status",
+        ),
+        (
+            CHAIN_READ_TRANSACTION_BYTES_V1,
             "ChainIndex::transaction_by_id",
         ),
         (
-            WALLET_READ_TRANSACTION_BYTES_V2,
+            CHAIN_READ_TRANSACTION_BYTES_V2,
             "ChainIndex::transaction_by_id",
         ),
-        (WALLET_READ_SERVER_INFO_V2, "ChainIndex::server_info"),
+        (CHAIN_READ_SERVER_INFO_V2, "ChainIndex::server_info"),
         (
-            WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
             "ChainIndex::network_upgrade_activations",
         ),
         (
-            WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
+            CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
             "ChainIndex::chain_value_pools_at_tip",
         ),
         (
-            WALLET_BROADCAST_TRANSACTION_V1,
+            CHAIN_BROADCAST_TRANSACTION_V1,
             "ChainIndex::broadcast_transaction",
         ),
-        (WALLET_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
-        (WALLET_SNAPSHOT_MEMPOOL_V4, "ChainIndex::mempool_snapshot"),
-        (WALLET_EVENTS_MEMPOOL_V3, "ChainIndex::mempool_events"),
+        (CHAIN_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
+        (
+            CHAIN_EVENTS_RESUME_POINT_V1,
+            "RemoteChainIndex::chain_events_resume_point",
+        ),
+        (CHAIN_FOLLOW_BLOCKS_V1, "RemoteChainIndex::follow_blocks"),
+        (
+            WALLET_EVENTS_TRANSPARENT_ADDRESS_CHAIN_V1,
+            "ChainIndex::chain_events_with_filter",
+        ),
+        (CHAIN_SNAPSHOT_MEMPOOL_V4, "ChainIndex::mempool_snapshot"),
+        (CHAIN_EVENTS_MEMPOOL_V3, "ChainIndex::mempool_events"),
         (
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V2,
+            "ChainIndex::transparent_address_unspent_outputs",
+        ),
+        (
+            WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUT_TX_INDEX_V1,
             "ChainIndex::transparent_address_unspent_outputs",
         ),
         (
@@ -329,7 +354,12 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
     );
     let advertised: BTreeSet<_> = CAPABILITIES
         .iter()
-        .filter(|spec| spec.surface == CapabilitySurface::Wallet)
+        .filter(|spec| {
+            matches!(
+                spec.surface,
+                CapabilitySurface::Chain | CapabilitySurface::Wallet
+            )
+        })
         .map(|spec| spec.string)
         .collect();
     let classified: BTreeSet<_> = covered.keys().copied().collect();

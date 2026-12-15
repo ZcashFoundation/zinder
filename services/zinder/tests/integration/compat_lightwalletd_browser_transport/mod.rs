@@ -556,9 +556,10 @@ async fn start_listener(config: &Path, log: &Path) -> Result<(SocketAddr, tokio:
                     })
             {
                 let addr: SocketAddr = field.parse()?;
-                if CompactTxStreamerClient::connect(format!("http://{addr}"))
+                if let Ok(channel) = Channel::from_shared(format!("http://{addr}"))?
+                    .connect()
                     .await
-                    .is_ok()
+                    && crate::common::compat_serves_wallet_traffic(channel).await
                 {
                     return Ok(addr);
                 }

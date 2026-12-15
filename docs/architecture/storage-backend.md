@@ -36,23 +36,23 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 4` versions its layout
-(`Canonical Schema v4`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 8` versions its layout
+(`Canonical Schema v8`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v4 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v8 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v4`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v8`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
-| `live_tail_block` | Versioned `ZSLVTL01` (`V1`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
+| `live_tail_block` | Versioned `ZSLVTL01` (`V3`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
 | `live_tail_raw_block` | Split versioned `ZSLVRB01` (`V1`) full block bytes and per-tx slice descriptors/SHA-256 digests for unsealed heights `> sealed_tip` when `storage.raw_blob_policy = "all"` (`0` rows when `none`) |
 | `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning module flags (`supplement`, `raw_bodies`), external `ZSHRNG02`/`ZSTSUP01`/`ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`), and cumulative `end_sequence_checkpoint` |
 | `tree_state_checkpoint` | Commitment tree frontier checkpoints (`V1`) stored at least every `100` blocks (`TREE_STATE_CHECKPOINT_STRIDE`) |
@@ -61,10 +61,14 @@ under `<store_root>/segments/`:
 | `chain_event` | Authenticated append and reorg history |
 | `mempool_event` | Retained mempool history. Decoded entries group compact and post-quantum facts in one payload. [Opaque entries](wallet-data-plane.md#opaque-mempool-entries) omit this payload. |
 | `displaced_block_facts` | Full `CanonicalBlockFacts` archived for blocks replaced by a reorg |
+| `block_spent_outputs` | The output each input of a block spends, without scripts, one row per block keyed by height BE (see [Spent outputs](#spent-outputs)) |
+| `block_spent_output_scripts` | The scripts of those outputs, in chunks keyed by height BE and chunk index BE |
 
 `ZSLVTL01` records in the header whether the supplement has a fee wider
-than the lightwalletd `u32` field. A shielded read verifies the whole row
-digest and skips parsing the supplement and facts when the flag permits.
+than the lightwalletd `u32` field (`1 << 4`) and whether Tag 1 carries
+post-quantum transparent inputs or outputs (`1 << 3`). A shielded read
+verifies the whole row digest and skips parsing the supplement and facts when
+the flag permits.
 
 A `ZSLVTL01` supplement holds the facts `ZSTSUP01` Tag `2` holds in its own
 fixed-field encoding. A version 7 transaction's public facts carry its explicit
@@ -78,36 +82,94 @@ families (`block_hash_index`, `block_header`, `live_tail_block`,
 `live_tail_raw_block`, `settled_segment_index`, `transaction_location`,
 `tree_state_checkpoint`), verifies `canonical-construction-manifest.v2.json`
 (`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 2`), and verifies zero
-initial rows across the four post-publication families (`chain_epoch`,
-`chain_event`, `mempool_event`, `displaced_block_facts`).
+initial rows across the six post-publication families (`chain_epoch`,
+`chain_event`, `mempool_event`, `displaced_block_facts`,
+`block_spent_outputs`, `block_spent_output_scripts`).
 
-Canonical Schema v4 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v8 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
-Replay format 3 carries each block's `CanonicalBlockFacts`, including the
-serialized sizes of transparent inputs and outputs used to
-[count logical actions](explorer-plane.md#fees). It carries a version 7
-transaction's explicit fee, optional ZIP 233 NSM removal amount, post-quantum
-inputs and outputs, and lockbox deposits. The encoder and decoder reject
-payloads that put version 7 facts on other transaction versions. Each
-transparent size is zero when the corresponding count is zero. Otherwise the
-minimum is 41 bytes per input and 9 bytes per output. Replay readers require
-format 3.
+Replay format 5 carries each block's `CanonicalBlockFacts`, including
+schedule-independent [canonical fee facts](#canonical-fee-facts) and the
+disjoint serialized sizes of legacy and post-quantum transparent inputs and
+transparent outputs used to [count logical actions](explorer-plane.md#fees). It
+carries a version 7 transaction's explicit fee, optional ZIP 233 NSM removal
+amount, post-quantum inputs and outputs, and lockbox deposits. The encoder and
+decoder reject payloads that put version 7 facts (including non-zero PQ input
+bytes) on other transaction versions. Each transparent size is zero when the
+corresponding count is zero. Otherwise, pre-v7 legacy inputs require at least 41
+bytes per counted input, version 7 legacy or PQ inputs require at least 43 bytes
+per counted input, and outputs require at least 9 bytes per counted output, with
+mixed legacy and PQ input bytes fitting within `transparent_input_count`. Replay
+readers require format 5.
 
-Facts digest version 3 hashes the transparent sizes and encodes each
-version 7 field, including any ZIP 233 NSM removal amount, under its own tag
-when present. For each output it hashes the value, index, and lock. A script
-lock contributes the script bytes directly. Readers reject other digest
-versions.
+Facts digest version 5 hashes the fee facts and disjoint transparent sizes. It
+encodes each version 7 field, including any ZIP 233 NSM removal amount, under
+its own tag when present. For each output it hashes the value, index, and lock.
+A script lock contributes the script bytes directly. Readers reject other
+digest versions.
+
+### Spent outputs
+
+A block's facts name each spent output only by its outpoint. The
+`block_spent_outputs` family records, for each block, the output every input
+spends: its value, its script length or post-quantum lock, and the height of
+the block that created it. The `block_spent_output_scripts` family holds the
+scripts. A reader gets a block's input values, scripts, lock hashes, and fees
+without reading the creating blocks, and a reader of values reads no script.
+
+The live commit stays block-local and writes no row. Ingest
+[records the rows afterwards](chain-ingestion.md#spent-output-recording), and
+the store accepts a run of rows only when it starts right above the highest
+recorded height, or at the first retained block when none is recorded, and
+each row names the block the store holds at its height. A reorg replacement
+deletes the rows of the heights it replaces in the same batch. The recorded
+heights are therefore always a gapless prefix of the visible chain, and a row
+and its scripts never outlive their block. Settled and live blocks read the
+same rows, so both return identical facts.
+
+Each row starts with format byte `1`, the spending block's 32-byte hash, a
+big-endian `u32` entry count, and a big-endian `u32` count of script chunks.
+Entries follow the block's transactions in order. A coinbase has none. Every
+other transaction lists its transparent inputs, then its post-quantum inputs,
+each in input order. A resolved entry is tag `0`, the value as a big-endian
+`u64`, the creating height as a big-endian `u32`, and the lock. A script lock
+is tag `0` and the script's big-endian `u32` length. A post-quantum lock is
+tag `1`, its format and scheme bytes, and its 32-byte commitment. A store
+whose history starts at a checkpoint cannot resolve an output created below
+its first retained block, so it records tag `1` for that entry.
+
+The block's scripts follow in entry order in `block_spent_output_scripts`,
+under keys of the height and a big-endian `u32` chunk index. A chunk ends
+after the script that brings it to 64 KiB, so the script lengths in the row
+locate every script, and a reader with a script budget reads only the chunks
+the budget reaches.
+
+`RocksDbCanonicalStore` and `RocksDbCanonicalSecondary` read the record with
+`resolved_block_facts_in_range` and `visit_resolved_block_facts_in_range`,
+which pair each block's facts with the value, lock hash, and creating height
+of every output it spends. They hash each script inside the chunk that holds
+it, so a block holds one chunk at a time and never its scripts, and read at
+most eight settled blocks ahead of the block they hand over. They check the
+row's block hash and entry count against the block, fail with
+`SpentOutputBelowRetainedFloor` on an entry below the retained history, and
+fail with `SpentOutputsNotRecorded` above the recorded heights. The
+`block_spent_outputs_at_heights`, `block_spent_outputs_within_budget`, and
+`block_spent_output_values_at_heights` reads check the row's block hash
+against the stored header instead, and read a block as `None` when it is
+outside the retained visible chain, not recorded yet, or spends an output
+below the retained history. The PostgreSQL engine stores the same rows and
+chunks and reads them by the same rules
+([PostgreSQL spent outputs](#postgresql-spent-outputs)).
 
 RocksDB applies these codecs per data column family:
 
 | Canonical column families | Upper levels | Bottommost level and bulk SSTs | Filter |
 | --- | --- | --- | --- |
-| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block` | LZ4 | Zstandard level 3 | None |
+| `tree_state_checkpoint`, `displaced_block_facts`, `live_tail_raw_block`, `block_spent_outputs`, `block_spent_output_scripts` | LZ4 | Zstandard level 3 | None |
 | `block_hash_index`, `transaction_location` | None | None | Partitioned hybrid Ribbon (`10` bits/key) + two-level index (top-level blocks pinned) |
 | `chain_epoch`, `chain_event` | LZ4 | LZ4 | Full-table Bloom (`10` bits/key) |
 | `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
@@ -171,8 +233,8 @@ presplit deterministically):
   full blocks.
 - **`ZSTSUP01` (`segments/supplement/<start:010>-<end:010>.zstsup01`, supplement module):**
   `16`-block `Zstd` level-3 (or uncompressed) compressed chunks of per-block
-  tagged sections: Tag `1` compact transparent supplement (`tx.index`, `txid`,
-  `fee_zat`, `vin`, `vout`) and Tag `2` extensible canonical block/tx metadata
+  tagged sections: Tag `1` (version 2) compact transparent supplement (`tx.index`, `txid`,
+  `fee_zat`, legacy `vin`/`vout`, and v7 post-quantum `pq_vin`/`pq_vout`, with `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08` tracked separately from script `ROW_FLAG_HAS_TRANSPARENT = 0x01`) and Tag `2` (version 2) extensible canonical block/tx metadata
   (ZIP 229/258/248/226/270/272 fields, transparent serialized sizes,
   explicit anchors, `paid_fee`, and `burn_zat`), with `O(index)`
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
@@ -200,9 +262,31 @@ presplit deterministically):
   of separate transaction and block blob copies.
 
 `SettledSegmentReaderCache` holds a thread-safe bounded-LRU lazy cache (default
-`1,024` entries) keyed by `(start_height, SettledSegmentKind)` with miss
+`1,024` segments per cache) keyed by `(start_height, SettledSegmentKind)` with miss
 singleflight deduplication. Opening `ZSHRNG02` never touches `ZSTSUP01` or
 `ZSBLKB01`, and opening `ZSTSUP01` never touches `ZSBLKB01`.
+
+Every `ZSHRNG02` read checks the frame length against the row index. The
+first read of a row also checks the `CompactBlock` height, block hash,
+previous block hash, time, and pool presence against the index. PostgreSQL
+readers and file readers without kernel `fs-verity` check the payload's
+SHA-256 digest on every read. With `fs-verity`, a reader checks each row's
+digest on first use unless the primary already verified the file in full.
+
+The primary tracks verified files in its reader cache. A secondary loads the
+primary's verification record at open and refreshes it on catch-up when the
+record changes or the corpus grows. The wallet and light-wallet publishers
+also call `RocksDbCanonicalSecondary::refresh_segment_verification` on the
+blocking pool during their periodic memory sweep. This picks up a completed
+scan even when the chain tip stays still, without advancing the reader's
+fence or adding a file lookup to each request.
+
+If a secondary cannot read the primary's database identity or verification
+record, it keeps first-read checks and retries on a later refresh. A new
+reader can skip these checks only if the pinned entry and the shielded
+file's inode, length, and modification time match. A secondary reader opened
+before verification keeps its first-read checks for its lifetime, even when
+later generations share it.
 
 Supplement readers reuse a Zstd decompressor on each reader thread. They share
 an LRU that retains up to 4 MiB of decompressed chunk payloads across the
@@ -211,18 +295,105 @@ caching it. Reads continue to authenticate row-index bytes and verify the
 requested row payload. Explicit full-payload verification reads the source
 directly.
 
-During cold store admission (`verify_pinned_segments_into_cache`), storage
-admission checks `kernel_verified()` on each pinned `ZSHRNG02`, `ZSTSUP01`, and
-`ZSBLKB01` segment reader. `O(index)` describes opening and index
-authentication for an individual segment reader rather than total cold store
-admission: when kernel `fs-verity` verification confirms a file digest,
-per-file `verify_full_payload` scans are skipped, whereas without kernel
-`fs-verity` admission falls back to full-payload verification across all three
-segment formats. Cold admission also verifies cross-stride and cross-module
-linkage across pinned segments (boundary block checks and, when both
-`ZSTSUP01` and `ZSBLKB01` are present, `verify_raw_against_supplement_range`,
-which reads and decodes every `ZSTSUP01` chunk to cross-check raw-block
-digests).
+#### Admission and background verification
+
+Opening one segment reader authenticates its index in `O(index)`. Store
+admission also checks boundary blocks and links between strides and modules.
+For an unrecorded stride with both `ZSTSUP01` and `ZSBLKB01`, admission
+decodes every supplement chunk and cross-checks the raw-block digests before
+it returns. Each supplement or raw-block file without kernel `fs-verity`
+also needs a full payload scan.
+
+The RocksDB primary stores the SHA-256 of each verified stride's pinned
+index entry and each file's inode, length, and modification time in
+`segments-verification-record.json` in the store root. The record omits the
+device ID and inode change time so block-level restores and ownership
+changes can reuse it. A changed pin or file stamp invalidates that stride.
+A missing, unreadable, foreign, older-format, or inconsistent record
+invalidates all entries.
+
+The primary decides when to scan the shielded payloads (`ZSHRNG02`) for
+each stride.
+
+- On every reopen it scans the oldest 1/32 of recorded strides, rounded up.
+  Other matching strides skip the payload scan and the raw-block cross-check.
+  Damage that preserves file stamps can escape detection for up to 32
+  successful admissions. Served reads still check the payload digest or
+  rely on the kernel to reject pages that differ from the pinned file.
+- Only the canonical writer can defer an unrecorded stride's shielded
+  payload scan, and only when Linux `fs-verity` authenticates every file in
+  the stride. This lets the writer start serving after an upgrade or restore
+  without first reading all shielded payloads. If any file lacks kernel
+  verification, the writer scans the stride before readiness.
+- `RocksDbCanonicalStore::open_ready` scans unrecorded strides synchronously
+  for the ingest probe, edge snapshot export, and bootstrap. Export signs a
+  fresh checkpoint without the source's record, so it scans every stride
+  before signing. Cold checkpoint admission and certification ignore the
+  record and always scan all strides.
+
+If admission cannot replace the record, it removes the stale file. Failure
+to remove it or sync the directory stops admission, since reusing old scan
+ages would defeat the rolling verification bound.
+
+After the writer accepts the store and checks retained history, one
+`zinder-vouch` thread scans deferred strides in height order. For each
+16 MiB of payloads, it pauses for at least three times the read and
+verification time and targets an average of at most 64 MiB/s. It saves new
+progress at most once every five seconds and flushes any remaining progress
+on exit. Only fully verified strides enter the record. The scan refreshes
+resident shielded readers without evicting other readers or changing their
+order in the cache.
+
+On shutdown the writer wakes the worker if it is waiting. The worker checks
+for shutdown after each shielded frame. An interrupted stride stays out of
+the record for a later start to retry. The writer joins the worker before
+releasing the RocksDB lock.
+
+Only recorded strides enter the 32-admission rotation. Repeated short runs
+can postpone the first full scan indefinitely. If the worker cannot start
+or open the segment directories, the writer logs
+`settled_segment_payload_verification_not_started` and continues serving.
+Unverified strides retain first-read digest checks and remain eligible for a
+later scan. The [deferred stride gauge](../reference/metrics.md#settled-segment-readers)
+counts them until verification succeeds or the writer closes.
+
+If a stride fails verification, the writer logs
+`settled_segment_payload_verification_failed`, leaves the stride out of the
+record, and keeps first-read checks in force. It creates an empty
+`segments-verification-failed` file in the store root. While the marker
+exists, admission scans every unrecorded stride synchronously and refuses
+the store if verification still fails. A successful admission clears the
+marker. If creation fails, the worker logs
+`settled_segment_payload_verification_failure_not_recorded` and retries
+after each later stride and at exit. Without a persisted marker, the next
+start can defer the stride again.
+
+### Canonical fee facts
+
+`CanonicalTransactionFacts::fee_facts()` exposes the same schedule-independent
+facts before and after sealing. The record carries the full paid fee, the
+ZIP 233 burn, the transparent value delta, and signed pool changes in zatoshis;
+ZIP 317 logical actions are derived on demand from `TransactionComponentCounts`,
+transaction version, and node-admitted `NetworkUpgradeActivations` so canonical
+facts stay schedule-independent.
+Each value has its own presence bit. A known zero burn includes transactions
+without a burn bundle. A missing value means unknown. The ordered pool entries
+use stable identifiers for transparent (1), Sprout (2), Sapling (3), Orchard
+(4), and Ironwood (5). Positive changes increase the pool balance. Script and
+post-quantum coins share the transparent pool.
+
+A spend needs previous-output values to establish the transparent change.
+The canonical record keeps that change unknown even after settlement. The
+[fee view](explorer-plane.md#fees) resolves those values when it needs them
+to calculate a paid fee. A version 7 transaction states the fee directly.
+The compact wallet field carries only known fees that fit in 32 bits.
+
+The transaction digest and replay payload both use field 8 for the same
+encoded record. Each block's digest commits these facts to the canonical
+sequence digest. The live tail and settled supplement Tag 2 store the record
+after the compact fee and raw burn fields, prefixed by a four-byte big-endian
+length. Canonical readers verify the record against the recovered transaction
+before returning its facts. A different value or presence bit fails the read.
 
 ### Canonical read path
 
@@ -247,7 +418,19 @@ unsealed heights `> sealed_tip`):
   admitted rows without another MultiGet. A changed READY generation starts
   with an empty cache. Before row sizes are known, encoded range reads
   request up to 16 rows in their first batch.
-- Settled `CompactBlockArtifact` reads combine `ZSHRNG02` and `ZSTSUP01`.
+- Settled `zinder_core::CompactBlock` reads combine `ZSHRNG02` and `ZSTSUP01`.
+  When a single-block read finds its shielded reader uncached and claims
+  the cache's open of its supplement reader, it opens the supplement reader
+  on a scoped thread while the calling thread opens the shielded reader.
+  Concurrent reads of the same stride wait on that claimed open, so they
+  start at most one thread between them, and every open still passes
+  through the cache's singleflight and identity checks. After a cold open,
+  a reader asks the kernel to read ahead the index slice, slab, row index,
+  and chunk the block needs, so those dependent reads are in flight before
+  the read reaches them; a block that needs no supplement chunk reads ahead
+  nothing from the supplement. A cold read still waits for one full reader
+  open: the header read, then the read and SHA-256 authentication of the
+  whole row index, about 320 KiB per file for a 4,096-block segment.
 - Settled canonical replay reconstructs `CanonicalBlockFacts` from
   `block_header` and `ZSTSUP01`. Range replay scans consecutive headers
   in batches of up to 256 blocks and checks each header's height, hash,
@@ -279,7 +462,9 @@ Three [settled-segment reader metrics](../reference/metrics.md#settled-segment-r
 show where a settled read spends its time. The reader-open histogram, with the
 cache hit and miss counters, gives the cost of a reader cache miss. The
 single-block phase histogram splits a settled `GetBlock` into getting its
-readers, reading its shielded slab, and splicing its supplement. The
+readers, reading its shielded slab, and splicing its supplement. When a read
+opens both readers, the two reader phases can overlap, so the phases can add
+up to more than the read took. The
 frame-check histogram splits per-block verification into payload hashing and
 wire validation, labelled by whether `fs-verity`, in-process page digests, or
 PostgreSQL resident pages authenticate the segment.
@@ -300,7 +485,8 @@ The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
 is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 5`) for its layout and
 `WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`4`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
-record holds one of two states. `BUILDING` names the canonical target of an
+record pins the RocksDB canonical schema through
+`REQUIRED_CANONICAL_STORE_SCHEMA_VERSION` and holds one of two states. `BUILDING` names the canonical target of an
 unpublished build. `READY` binds the store to one canonical source identity and
 records the chain event it has reached and a digest of its rows.
 
@@ -399,7 +585,15 @@ evidence.
 **Following.** The projector applies each canonical chain event as one atomic
 write batch that also advances the wallet's source position. A transition that
 would hold more than `projector.follow.max_transition_logical_bytes` is refused
-before it writes anything, and the wallet stays unchanged.
+before it writes anything, and the wallet stays unchanged. The batch is written
+without waiting for its write-ahead log to reach the disk, so wallet readers
+can see it at once; the projector syncs the log right after it records the
+transition, and every transition syncs an earlier one still pending before it
+plans, so at most one published transition is unsynced. A crash of the process
+keeps that transition. A crash of the host before the sync can lose it: the
+wallet then reopens at its last synced READY control, an earlier consistent
+state, and following replays the lost events from the canonical store, whose
+writes are synced, as for any wallet that trails the writer.
 
 **Reorgs.** `reorg_undo` rows cover exactly the unsettled blocks. Each row's
 starting digest equals the previous row's resulting digest. The projector
@@ -437,6 +631,17 @@ that the wallet was built from this canonical store, and that both have reached
 the same canonical chain event. Only then do new requests switch to the pair. A
 request keeps the pair it started on until it finishes.
 
+A reader tries to publish every `storage.secondary_catchup_interval_ms`.
+`zinder-compat-lightwalletd`, in both serving modes, also tries as soon as its
+`IngestControl.VisibleChainEvents` subscription receives a newer chain event,
+and the interval remains its fallback. The event only starts the catch-up; the
+same checks admit the new view
+([ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 4).
+A wallet-serving reader woken by the event usually finds the projector a few
+milliseconds behind it. It retries the pair after 2 ms, doubling the delay up
+to the catch-up interval and at most 100 ms, until both secondaries reach the
+same event or `pair_convergence_attempts` run out.
+
 The reader rotates through four generation slots. The current pair holds one.
 The others hold the next candidate, replaced pairs, or pairs still in use by
 in-flight requests. A slot is reused only once no pair and no storage read in
@@ -454,6 +659,21 @@ the publisher alternates between two canonical secondaries. See [Block range met
 All generations in one process share one block cache per store. The configured
 `block_cache_bytes` therefore bounds the process, not each generation. Each
 generation keeps its own table cache and memtables.
+
+On Unix, canonical generations opened with the same secondary resources can
+reuse the settled segment readers still in the cache. A read opens a reader
+only if the cache lacks one for that stride and module, for example after
+sealing, eviction, or the first request for a previously unread stride.
+Each cache holds up to 1,024 segments. Older caches stay alive until their
+generations close.
+
+Each generation checks that every admitted file is a regular file without
+following symlinks and samples the memory budget again. Sharing requires the
+same store key, path, directory device and inode, memory budget, and full
+identity of every previously measured stride, including evicted and unread
+strides. A replacement directory at the same path gets a new cache. Other
+platforms cannot verify directory identity and use a separate cache for each
+generation. Only a successful admission can update the shared cache.
 
 Each secondary replays the primary's write-ahead log into its own memtables.
 It can release those memtables after catch-up sees that the primary has flushed
@@ -484,6 +704,8 @@ one read where it needs several lookups:
 
 - `mined_transaction` returns a transaction's location, its block's header,
   and its bytes, or proves the transaction absent.
+  `mined_transaction_without_body` answers the same without reading the
+  bytes, so a status-only lookup never fails on a body read.
 - `block_header_by_hash` and `compact_block_by_hash` resolve a block hash
   through `block_hash_index` and read the block (`ZSHRNG02` + `ZSTSUP01` or
   `live_tail_block`) it names. A resolved hash whose compact block the store
@@ -530,20 +752,50 @@ metrics stays `canonical_store` or `wallet_store`:
 | `CanonicalHistoryUnavailable` | A lookup missed in a store whose history starts after a checkpoint, so absence is unproven | `CANONICAL_HISTORY_UNAVAILABLE` |
 | `ChainEventCursorExpired` | A chain-event cursor points before retained events | `CHAIN_EVENT_CURSOR_EXPIRED` |
 | `ChainEventCursorInvalid` | A chain-event cursor is malformed or names another stream family | `CHAIN_EVENT_CURSOR_INVALID` |
-| `ReaderInvalidated` | The reader's view of storage was invalidated under it; a reader admitted afresh can answer | `STORAGE_UNAVAILABLE` |
+| `ChainEventStoreReplaced` | A chain-event cursor carries another store's lineage, or its event committed a different block in this store's history | `STORE_REPLACED` |
+| `ReaderInvalidated` | The reader's view of storage was invalidated under it, by a `RocksDB` compaction that deleted a file it read or a PostgreSQL reorg that replaced its pinned tip; a reader admitted afresh can answer | `STORAGE_UNAVAILABLE`, or `CHAIN_EPOCH_PIN_UNAVAILABLE` for a request pinned to an epoch the fresh reader no longer serves |
 | `ReadTaskFailed` | The task running the read panicked or was shut down | `BLOCKING_TASK_FAILED` |
 | `Unavailable` | Storage failed to answer | `STORAGE_UNAVAILABLE` |
 
 A conformance suite in `services/zinder-query/tests/integration/read_conformance/`
 defines how every implementation answers, including bounded pages, range
-ends, proven absence, a reader that keeps its fence while the writer moves,
-and reorg replacement. It is written only against the interfaces and a
-harness that stores a chain the testkit describes. An engine runs it by
-implementing the harness and instantiating the canonical and wallet cases,
-which run separately. The `RocksDB` harness runs both in the default test
-tiers, and a canonical reader that holds its chain in memory runs the
-canonical cases, which shows the canonical interface can be implemented
-without `RocksDB`.
+ends, proven absence, a reader that keeps its fence while the writer appends,
+and reorg replacement. Its chain event cases fix how the visible and settled
+[chain event streams](chain-events.md) start, page, resume on another reader,
+hold or advance settlement across a reorg, hand off from a resume point
+exactly once, and refuse pruned cursors and cursors from a replaced store. It is
+written only against the interfaces and a harness that stores a chain the
+testkit describes. An engine runs it by implementing the harness and
+registering the shared canonical, chain event, coverage, and `ChainIndex`
+cases with one macro. Both persistent engines also run the segment sealing,
+store lineage, spent-output, and `FollowBlocks` cases. Only an engine with a wallet projection registers the wallet cases. The
+`ChainIndex` cases serve the engine's canonical reader through the
+`ChainIndex` gRPC service, as a deployment without a wallet projection does,
+and require the same wire answers from every engine. The `FollowBlocks` cases
+follow the chain through reorgs of 1, 2, and 50 blocks, an equal-height fork,
+and a shorter winning branch, both live and after a restart from a saved
+checkpoint, and require a `Rewind` to the exact common ancestor each time. They
+also require a quiet stream to relay the writer's freshness until it expires
+and the stream to refuse a checkpoint another store issued.
+
+A reader opened before a reorg never answers from the replacement chain. Each
+harness declares which of two outcomes its engine guarantees, and the reorg
+cases require that outcome for every read:
+
+| Engine | Reader opened before the reorg | Request pinned to the replaced epoch |
+| --- | --- | --- |
+| `RocksDB`, and the in-memory reader | Answers from the chain it opened on | Answers from that epoch's chain while the query retains the epoch |
+| PostgreSQL | Fails every read with `ReaderInvalidated` | Fails with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` |
+
+The `RocksDB` harness runs every case in the default test tiers. A canonical
+reader that holds its chain in memory runs the shared cases, which shows the
+canonical interface can be implemented without `RocksDB`. The PostgreSQL
+reader runs its cases in the
+[PostgreSQL gate](../runbooks/testing.md#postgresql-gate). The
+[nextest selector check](../runbooks/testing.md#default-validation-gate) fails
+when an engine lacks a shared case, when the persistent engines register
+different cases in a family only they run, or when an engine's CI job does not
+select one of its cases.
 
 ## Resource bounds
 
@@ -593,8 +845,8 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 4`);
-- the canonical replay format (`3`) and facts digest (`3`), which canonical
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 8`);
+- the canonical replay format (`5`) and facts digest (`5`), which canonical
   READY evidence records. The wallet store's control record binds them as
   `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
   `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
@@ -606,14 +858,15 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v4 requires all 12 data column families plus `default` listed
+Canonical Schema v8 requires all 13 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
 modules). The construction manifest must bind the same raw-blob retention and
 build plan as the control record and carry evidence for the full family
 inventory, including zero-row checks on post-publication families (`chain_epoch`,
-`chain_event`, `mempool_event`, `displaced_block_facts`) and on
+`chain_event`, `mempool_event`, `displaced_block_facts`, `block_spent_outputs`,
+`block_spent_output_scripts`) and on
 `live_tail_raw_block` when `raw_blob_policy = "none"`.
 
 The v2 manifest records the construction `tree_state_checkpoint_policy` as
@@ -655,7 +908,14 @@ The recorded reorg window can grow but never shrink; see
 Each format has its own version constant. Compare a version only with earlier
 values of the same constant.
 
-When a store fails admission, build a fresh store. A materialized-view store with the wrong format returns
+Both engines enforce ZIP 317 Revision 3 input-size splits and
+schedule-independent [canonical fee facts](#canonical-fee-facts) in live and
+settled history. RocksDB refuses schemas below 7 and PostgreSQL refuses schemas
+below 8 at open, before reading those records. Rebuild the canonical store, the
+wallet projection, and any Explorer materialized views on fresh storage. Capture
+new state bundles and edge snapshots after the rebuild.
+
+A materialized-view store with the wrong format returns
 `SchemaMismatch` and is left on disk unchanged.
 
 ## Checkpoints
@@ -671,7 +931,8 @@ With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
 canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
-database and the segment store.
+database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
+`CANONICAL_SCHEMA_FORMAT_VERSION` (9).
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 
@@ -684,13 +945,46 @@ The displaced-block summary stores coinbase outputs in a single ordered list
 of output indices, amounts, and tagged locks. Each lock carries the script
 bytes or the post-quantum format, scheme, and commitment.
 
+### PostgreSQL spent outputs
+
+The `block_spent_output` table holds the [spent-output](#spent-outputs) row of
+each block in `row_bytes`, keyed by `height`, and `block_spent_output_script`
+holds its script chunks in `chunk_bytes`, keyed by `height` and `chunk_index`.
+Row and chunk bytes are those of the RocksDB families, so both engines read a
+block's record through one decoder and return identical facts.
+
+Ingest resolves runs from a reader snapshot of its own and commits each run
+on its own connection. The commit checks the run against the retained floor,
+the recorded heights, the visible tip, and the stored block hashes, then
+inserts the rows without the writer fence, so block commits and lease
+renewals never wait for that work. It then locks the fence row `FOR SHARE`,
+as the live-tail prune does, confirms the lease, and checks the run again
+before `COMMIT`. The lock orders the commit with block commits and
+replacements: a replacement that committed while the rows were inserted
+deleted none of them, so the second check refuses the run. From the lock
+through `COMMIT`, PostgreSQL limits each statement, and each pause between
+statements, to an eighth of the lease renewal interval or of the lease time
+left, whichever is shorter. The commit therefore releases the lock within
+half of either, even when its client stops responding, and a renewal that
+waits for the lock still finds the lease held. A replacement deletes the rows and chunks of the heights it
+replaces in its own transaction. Readers
+check each row's block hash against the stored header in the same
+`REPEATABLE READ` view as the pinned branch. A values read selects no chunk,
+and a budgeted read selects only the chunks the budget reaches.
+
+On a least-privilege deployment, the schema owner grants the writer
+`SELECT`, `INSERT`, `DELETE`, and `TRUNCATE` on both tables and the reader
+`SELECT`.
+
 When a live append seals new segments, PostgreSQL commits the segment catalog
 with the new epoch. It keeps the newest sealed span in `live_tail_block` and
 prunes older rows in separate transactions of up to 256 rows. The writer skips
 locked rows and retries them on a later append. The five-second cleanup budget
 starts after the writer locks and verifies its fence. The lock wait is
 limited to four seconds. The prune holds the lock without renewing the
-lease. PostgreSQL rechecks the lease during each
+lease, and PostgreSQL ends its session after any pause between statements
+longer than the configured timeout, two seconds, or an eighth of the
+remaining lease, whichever is shortest. PostgreSQL rechecks the lease during each
 delete and limits the statement to the configured timeout, two seconds, or
 the remaining lease and cleanup budget, whichever is shortest. A delete
 timeout halves the batch and allows one smaller retry when at least 100 ms
@@ -714,6 +1008,14 @@ syncing while it waits for a building store to become ready. Lightwalletd
 and Explorer exit during admission if the configured schema has no
 `store_metadata` relation.
 
+A PostgreSQL reader meets the same [stored-data requirements](#schema-admission)
+as a `RocksDB` reader. The writer stores the subtree roots its retained
+history completes, so a store holds a complete subtree-root prefix only when
+its history starts before any shielded pool completes a subtree. The
+light-wallet `zinder-query` and lightwalletd readers also require history from
+height 1, so they refuse a store built from a checkpoint with an admission
+error before they serve it.
+
 Send fresh admissions to the primary or to a physical standby that has
 replayed the primary's latest rebuild. An endpoint that alternates between
 the rebuilt primary and a standby still serving the previous construction
@@ -728,9 +1030,14 @@ after failover or any timeline change, and route fresh admissions to endpoints
 that follow the same WAL history. See [PostgreSQL timelines](https://www.postgresql.org/docs/18/continuous-archiving.html#BACKUP-TIMELINES)
 and [WAL position functions](https://www.postgresql.org/docs/18/functions-admin.html#FUNCTIONS-ADMIN-BACKUP).
 
-SQL-backed and cached snapshot reads check readiness, the opening tip, and
-store generation in the same PostgreSQL view as any queried data. Retained
-mempool handles check readiness, generation, and cursor key before reading.
+SQL-backed and cached snapshot reads check readiness, store generation,
+epoch, and the opening tip in the same PostgreSQL view as any queried data.
+A replica in the same generation that has yet to replay the pinned epoch
+returns a retryable error. A reorg can return to the same tip hash under
+a later epoch, so even a matching hash cannot confirm that epoch. The
+original pin remains usable once the replica catches up.
+
+Retained mempool handles check readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the
 current canonical tip. Point lookups and initial snapshot pages can wait for
 [the certification window described under `GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction).
@@ -738,6 +1045,18 @@ Open lightwalletd streams close cleanly on a tip change. Construction
 revokes the previous writer's mempool certification before publishing a
 replacement store. Mempool lease acquisition checks the current canonical
 owner and lease term in the same transaction.
+
+A transaction batch lookup reads its distinct IDs in one read transaction,
+at most 1,000 IDs per statement, and checks the snapshot pin in that
+transaction. A batch that needs transaction bodies fetches each live block
+once, even when IDs in different statements refer to that block. The reader
+checks each transaction's offset and length against the shared block bytes.
+It reads settled transaction bytes after the transaction ends.
+Object-store reads therefore hold no pooled connection. A batch answers
+`None` for each ID that retained history does not mine, even on history that
+starts after a checkpoint. A single-ID lookup there fails with
+`CanonicalHistoryUnavailable` instead, because the transaction may be mined
+below the first retained height.
 
 The store generation is the UUID in `store_metadata`. Construction
 publishes a fresh UUID on every rebuild, including one with the same tip.
@@ -760,6 +1079,12 @@ cancelled while it waited on one, the builder refuses further batches and
 publication. Chunk boundaries, segment bytes, and catalog rows
 match staged sealing.
 
+If row 1 of `store_metadata` is missing, the writer refuses construction
+unless every required table except `canonical_writer_fence` is empty.
+It checks before claiming the lease and again in the reset transaction
+under the fence. The lease commits separately, so a fence alone can remain
+after an interrupted first construction.
+
 Construction truncates the canonical tables and resets
 the build metadata in one transaction, with a five-second lock timeout and a
 two-minute statement timeout for the reset. Under the writer fence, the
@@ -774,8 +1099,43 @@ The `zinder index` writer holds its lease for 30 seconds. While it waits for
 its node, it renews the lease every 10 seconds. This covers each node
 request, the wait at the tip, and the backoff after a failed request. A node
 request can therefore take longer than the lease. Each commit also renews the
-lease in its own transaction. If a renewal or a commit finds that the lease
-expired or that a newer term holds it, the writer stops.
+lease in its own transaction. A renewal or commit under an expired or
+superseded term fails and stops the writer.
+
+The fence identifies a writer slot by `owner_id`. By default each process
+chooses a random name. With `storage.postgres.writer_id` set, a replacement
+process can reclaim the same slot before the lease expires. A different slot
+must wait for release or expiry. Each takeover advances the lease term.
+The previous process cannot renew, write, or release the replacement's leases.
+
+Before its first claim, the writer generates its `instance_id` UUID and reads
+the slot's current term and UUID, or records that the slot is empty. The
+first claim and any retry can take the slot only if that observation still
+matches or the row already carries the writer's UUID. A disconnect before
+the write returns or after it commits cannot let a retry displace a
+replacement. After a confirmed claim, only the matching UUID permits
+recovery, even after expiry.
+
+If the database connection fails or a writer read exceeds its client deadline,
+ingest retries in process with a one-second delay. Ingest reopens the
+published tip under a new term and recertifies the mempool, so it can observe
+a commit whose acknowledgement was lost. If construction never published a
+ready store, ingest starts construction again.
+
+The mempool worker holds a separate mempool lease for the same 30 seconds
+and renews it every 10 seconds. Renewals continue while the worker waits for
+its node, between source generations, and while it writes a source event to
+PostgreSQL. Renewals use a connection of their own outside the
+`storage.postgres.max_connections` pool, so a write that holds every pooled
+connection does not block them. A mempool write checks the lease without
+locking it when it starts, and locks, checks, and renews it in its final
+statement, just before it commits, even when it changes no rows. A renewal
+therefore waits only for that final statement and the commit, not for the
+whole write. A write that waits on the database for longer than the lease
+therefore keeps the lease, and readers keep serving the certified mempool
+meanwhile. A renewal succeeds
+only while its term holds an unexpired lease. If a renewal or a write finds
+that the lease expired or that a newer term holds it, ingest stops.
 
 On orderly shutdown or when ingest reaches its target height, the writer stops
 the mempool worker and attempts to release both leases within three seconds,

@@ -22,6 +22,7 @@ use zinder_core::{
         encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex, encode_zinder_native_chain_name,
     },
 };
+use zinder_proto::v1::chain::chain_index_server::ChainIndex as ChainIndexService;
 use zinder_proto::{
     CONTRACT_REVISION,
     capabilities::{
@@ -30,32 +31,30 @@ use zinder_proto::{
         INGEST_CONTROL_WRITER_STATUS_V1,
     },
     v1::{
+        chain,
         ingest::{
             self,
             ingest_control_server::{IngestControl, IngestControlServer},
         },
         ops,
-        wallet::{
-            self, wallet_query_client::WalletQueryClient,
-            wallet_query_server::WalletQuery as WalletQueryService,
-        },
     },
     wire::{chain_epoch_message, mempool_entry_message},
 };
 use zinder_query::{
-    AdmittedIngestControl, CanonicalReader, QueryError, TransparentAddressTxIdsInRangeRequest,
-    WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, CanonicalReader, NativeIndexGrpcAdapter, QueryError,
+    TransparentAddressTxIdsInRangeRequest, WalletEndpointMetadata, WalletQueryApi,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
-    ComposedReadiness, Readiness, ReadinessState, RuntimeService, TrafficReadinessInterceptor,
-    WriterAttestation, refresh_within_stale_deadline,
+    ComposedReadiness, Readiness, ReadinessState, TrafficReadinessInterceptor, WriterAttestation,
+    refresh_within_stale_deadline,
 };
 use zinder_store::{
     ChainEvent, ChainEventStreamFamily, EventStreamStartPosition, MempoolEvent,
     MempoolEventEnvelope, MempoolEventPosition, SnapshotPageCursorAnchor, StreamCursorTokenV1,
     event_stream_start_from_message, event_stream_start_message, mempool_event_envelope_message,
 };
+use zinder_testkit::NativeIndexClients;
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, FixtureBlock, FixtureTransactionRows, IngestControlFixture,
     sample_regtest_upgrade_activations,
@@ -400,8 +399,8 @@ impl SharedKeyMempoolHandle {
 
     fn build_snapshot_response(
         &self,
-        req: wallet::MempoolSnapshotRequest,
-    ) -> Result<wallet::MempoolSnapshotResponse, Status> {
+        req: chain::MempoolSnapshotRequest,
+    ) -> Result<chain::MempoolSnapshotResponse, Status> {
         let guard = self.state.read();
         let (after_tx_id, events_resume_anchor) =
             self.resolve_snapshot_start(&guard, req.from_cursor)?;
@@ -434,10 +433,11 @@ impl SharedKeyMempoolHandle {
             .to_vec(),
             _ => Vec::new(),
         };
-        Ok(wallet::MempoolSnapshotResponse {
-            chain_view: Some(wallet::ChainView {
+        Ok(chain::MempoolSnapshotResponse {
+            chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain_epoch_message(self.chain_epoch)),
-                ..wallet::ChainView::default()
+                ..chain::ChainView::default()
             }),
             events_resume_cursor: resume_cursor_bytes,
             snapshot_age_millis: 1,
@@ -446,7 +446,7 @@ impl SharedKeyMempoolHandle {
                 .map(mempool_entry_message)
                 .collect(),
             next_cursor: trailing_cursor,
-            source_tip: Some(wallet::BlockTip {
+            source_tip: Some(chain::BlockTip {
                 height: self.chain_epoch.visible_tip_height.value(),
                 hash: encode_rpc_block_hash_hex(self.chain_epoch.visible_tip_hash),
             }),
@@ -457,9 +457,9 @@ impl SharedKeyMempoolHandle {
 #[tonic::async_trait]
 impl IngestControl for SharedKeyMempoolIngest {
     type VisibleChainEventsStream =
-        Pin<Box<dyn Stream<Item = Result<wallet::ChainEventEnvelope, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<chain::ChainEventEnvelope, Status>> + Send>>;
     type MempoolEventsStream =
-        Pin<Box<dyn Stream<Item = Result<wallet::MempoolEventEnvelope, Status>> + Send>>;
+        Pin<Box<dyn Stream<Item = Result<chain::MempoolEventEnvelope, Status>> + Send>>;
 
     async fn server_info(
         &self,
@@ -467,7 +467,7 @@ impl IngestControl for SharedKeyMempoolIngest {
     ) -> Result<Response<ingest::ServerInfoResponse>, Status> {
         let server_info = ops::ServerInfo {
             network: encode_zinder_native_chain_name(Network::ZcashRegtest).to_owned(),
-            service_name: RuntimeService::Ingest.binary_name().to_owned(),
+            service_name: zinder_runtime::INGEST_SERVICE_NAME.to_owned(),
             service_version: "test".to_owned(),
             build_git_commit: "test".to_owned(),
             contract_revision: CONTRACT_REVISION,
@@ -489,9 +489,10 @@ impl IngestControl for SharedKeyMempoolIngest {
         _request: Request<ingest::WriterStatusRequest>,
     ) -> Result<Response<ingest::WriterStatusResponse>, Status> {
         Ok(Response::new(ingest::WriterStatusResponse {
-            chain_view: Some(wallet::ChainView {
+            chain_view: Some(chain::ChainView {
+                coverage: None,
                 chain_epoch: Some(chain_epoch_message(self.handle.chain_epoch)),
-                ..wallet::ChainView::default()
+                ..chain::ChainView::default()
             }),
             network_name: encode_zinder_native_chain_name(Network::ZcashRegtest).to_owned(),
             ..ingest::WriterStatusResponse::default()
@@ -500,7 +501,7 @@ impl IngestControl for SharedKeyMempoolIngest {
 
     async fn visible_chain_events(
         &self,
-        _request: Request<wallet::EventStreamStart>,
+        _request: Request<chain::EventStreamStart>,
     ) -> Result<Response<Self::VisibleChainEventsStream>, Status> {
         Err(Status::unimplemented(
             "unused in stateless reader conformance",
@@ -509,8 +510,8 @@ impl IngestControl for SharedKeyMempoolIngest {
 
     async fn mempool_snapshot(
         &self,
-        request: Request<wallet::MempoolSnapshotRequest>,
-    ) -> Result<Response<wallet::MempoolSnapshotResponse>, Status> {
+        request: Request<chain::MempoolSnapshotRequest>,
+    ) -> Result<Response<chain::MempoolSnapshotResponse>, Status> {
         self.handle
             .build_snapshot_response(request.into_inner())
             .map(Response::new)
@@ -519,7 +520,7 @@ impl IngestControl for SharedKeyMempoolIngest {
     async fn mempool_transaction(
         &self,
         _request: Request<ingest::MempoolTransactionRequest>,
-    ) -> Result<Response<wallet::TransactionStatusResponse>, Status> {
+    ) -> Result<Response<chain::TransactionStatusResponse>, Status> {
         Err(Status::unimplemented(
             "unused in mempool cursor conformance",
         ))
@@ -527,7 +528,7 @@ impl IngestControl for SharedKeyMempoolIngest {
 
     async fn mempool_events(
         &self,
-        request: Request<wallet::MempoolEventsRequest>,
+        request: Request<chain::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
         let start = event_stream_start_from_message(request.into_inner().start)
             .ok_or_else(|| Status::invalid_argument("mempool events start required"))?;
@@ -559,8 +560,8 @@ impl IngestControl for SharedKeyMempoolIngest {
 
     async fn chain_value_pools_at_tip(
         &self,
-        _request: Request<wallet::ChainValuePoolsAtTipRequest>,
-    ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
+        _request: Request<chain::ChainValuePoolsAtTipRequest>,
+    ) -> Result<Response<chain::ChainValuePoolsAtTipResponse>, Status> {
         Err(Status::unimplemented(
             "unused in mempool cursor conformance",
         ))
@@ -598,7 +599,7 @@ async fn spawn_shared_key_ingest(
 async fn connect_adapter_replica<H: WalletReaderHarness>(
     harness: &mut H,
     ingest_endpoint: &str,
-) -> eyre::Result<WalletQueryGrpcAdapter<IngestConnectedWalletQuery>> {
+) -> eyre::Result<NativeIndexGrpcAdapter<IngestConnectedWalletQuery>> {
     let pair = Arc::new(WalletServingReadPair::new(
         Arc::new(harness.canonical_reader()?),
         Arc::new(harness.wallet_reader()?),
@@ -609,7 +610,7 @@ async fn connect_adapter_replica<H: WalletReaderHarness>(
         WalletServingPairSlot::new(pair),
         admitted,
     );
-    Ok(WalletQueryGrpcAdapter::new(
+    Ok(NativeIndexGrpcAdapter::new(
         query,
         WalletEndpointMetadata::default(),
     ))
@@ -646,8 +647,8 @@ pub(crate) async fn cross_instance_mempool_snapshot_and_events_continue_with_sha
 }
 
 async fn verify_cross_instance_mempool_paging(
-    adapter_a: &WalletQueryGrpcAdapter<IngestConnectedWalletQuery>,
-    adapter_b: &WalletQueryGrpcAdapter<IngestConnectedWalletQuery>,
+    adapter_a: &NativeIndexGrpcAdapter<IngestConnectedWalletQuery>,
+    adapter_b: &NativeIndexGrpcAdapter<IngestConnectedWalletQuery>,
     ingest_handle: &SharedKeyMempoolHandle,
 ) -> eyre::Result<()> {
     let injected_tx_id = synthetic_tx_id(0x10, 0);
@@ -660,9 +661,9 @@ async fn verify_cross_instance_mempool_paging(
     let mut resume_event_cursor = Vec::new();
     let adapters = [adapter_a, adapter_b];
     for step in 0..4_usize {
-        let page = WalletQueryService::mempool_snapshot(
+        let page = ChainIndexService::mempool_snapshot(
             adapters[step % adapters.len()],
-            Request::new(wallet::MempoolSnapshotRequest {
+            Request::new(chain::MempoolSnapshotRequest {
                 max_entries: 1,
                 from_cursor: page_cursor,
             }),
@@ -697,9 +698,9 @@ async fn verify_cross_instance_mempool_paging(
     );
 
     let start_token = StreamCursorTokenV1::from_bytes(resume_event_cursor);
-    let mut stream = WalletQueryService::mempool_events(
+    let mut stream = ChainIndexService::mempool_events(
         adapter_b,
-        Request::new(wallet::MempoolEventsRequest {
+        Request::new(chain::MempoolEventsRequest {
             start: Some(event_stream_start_message(
                 &EventStreamStartPosition::AfterCursor(start_token),
             )),
@@ -711,7 +712,7 @@ async fn verify_cross_instance_mempool_paging(
     while let Some(envelope_res) = stream.next().await {
         let envelope = envelope_res?;
         let txid = match envelope.event {
-            Some(wallet::mempool_event_envelope::Event::Added(added)) => {
+            Some(chain::mempool_event_envelope::Event::Added(added)) => {
                 added.entry.map_or_default(|entry| entry.transaction_id)
             }
             other => return Err(eyre!("expected Added mempool event, got {other:?}")),
@@ -727,8 +728,8 @@ async fn verify_cross_instance_mempool_paging(
 }
 
 async fn verify_forged_mempool_cursors_rejected(
-    adapter_a: &WalletQueryGrpcAdapter<IngestConnectedWalletQuery>,
-    adapter_b: &WalletQueryGrpcAdapter<IngestConnectedWalletQuery>,
+    adapter_a: &NativeIndexGrpcAdapter<IngestConnectedWalletQuery>,
+    adapter_b: &NativeIndexGrpcAdapter<IngestConnectedWalletQuery>,
 ) -> eyre::Result<()> {
     let forged_snapshot = StreamCursorTokenV1::snapshot_page(
         SnapshotPageCursorAnchor {
@@ -739,9 +740,9 @@ async fn verify_forged_mempool_cursors_rejected(
         FORGED_CURSOR_AUTH_KEY,
     )?;
     for adapter in [adapter_a, adapter_b] {
-        let snapshot_err = WalletQueryService::mempool_snapshot(
+        let snapshot_err = ChainIndexService::mempool_snapshot(
             adapter,
-            Request::new(wallet::MempoolSnapshotRequest {
+            Request::new(chain::MempoolSnapshotRequest {
                 max_entries: 1,
                 from_cursor: forged_snapshot.as_bytes().to_vec(),
             }),
@@ -762,9 +763,9 @@ async fn verify_forged_mempool_cursors_rejected(
         synthetic_tx_id(0x55, 1),
         FORGED_CURSOR_AUTH_KEY,
     )?;
-    let events_err = WalletQueryService::mempool_events(
+    let events_err = ChainIndexService::mempool_events(
         adapter_b,
-        Request::new(wallet::MempoolEventsRequest {
+        Request::new(chain::MempoolEventsRequest {
             start: Some(event_stream_start_message(
                 &EventStreamStartPosition::AfterCursor(forged_event),
             )),
@@ -955,18 +956,19 @@ async fn spawn_gated_replica<H: WalletReaderHarness>(
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
     let mut attestation = WriterAttestation::new(Network::ZcashRegtest, staleness_ceiling);
     attestation.attest();
-    let gated = InterceptedService::new(
-        adapter
-            .with_traffic_readiness(readiness.clone())
-            .into_server(),
-        TrafficReadinessInterceptor::new(readiness.clone()),
-    );
+    let servers = adapter
+        .with_traffic_readiness(readiness.clone())
+        .into_servers();
+    let gate = TrafficReadinessInterceptor::new(readiness.clone());
+    let gated_chain = InterceptedService::new(servers.chain, gate.clone());
+    let gated_wallet = InterceptedService::new(servers.wallet, gate);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let shutdown = cancel.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(gated)
+            .add_service(gated_chain)
+            .add_service(gated_wallet)
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),
@@ -1017,8 +1019,8 @@ pub(crate) async fn stale_writer_heartbeat_fails_mempool_immediately_then_closes
     )
     .await?;
 
-    let mut client_a = WalletQueryClient::connect(format!("http://{}", rep_a.addr)).await?;
-    let mut client_b = WalletQueryClient::connect(format!("http://{}", rep_b.addr)).await?;
+    let mut client_a = NativeIndexClients::connect(format!("http://{}", rep_a.addr)).await?;
+    let mut client_b = NativeIndexClients::connect(format!("http://{}", rep_b.addr)).await?;
 
     ingest_fixture.set_mempool_snapshot_error(Some(zinder_proto::status_for_reason(
         ops::ErrorReason::NodeUnavailable,
@@ -1057,10 +1059,11 @@ pub(crate) async fn stale_writer_heartbeat_fails_mempool_immediately_then_closes
 }
 
 async fn assert_mempool_rejected_canonical_ok(
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut NativeIndexClients<tonic::transport::Channel>,
 ) -> eyre::Result<()> {
     let mempool_err = client
-        .mempool_snapshot(wallet::MempoolSnapshotRequest {
+        .chain
+        .mempool_snapshot(chain::MempoolSnapshotRequest {
             max_entries: 1,
             from_cursor: Vec::new(),
         })
@@ -1073,7 +1076,8 @@ async fn assert_mempool_rejected_canonical_ok(
         mempool_err.code()
     );
     let canonical = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+        .chain
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await?
         .into_inner();
     ensure!(
@@ -1087,14 +1091,15 @@ async fn assert_mempool_rejected_canonical_ok(
 
 async fn assert_service_not_ready(
     replica: &ReadyReplicaHandle,
-    client: &mut WalletQueryClient<tonic::transport::Channel>,
+    client: &mut NativeIndexClients<tonic::transport::Channel>,
 ) -> eyre::Result<()> {
     ensure!(
         !replica.readiness.report().is_ready,
         "readiness gate must close once staleness ceiling lapses"
     );
     let gate_err = client
-        .visible_tip_block(wallet::VisibleTipBlockRequest::default())
+        .chain
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
         .await
         .err()
         .ok_or_else(|| eyre!("traffic gate must reject reads after staleness ceiling"))?;

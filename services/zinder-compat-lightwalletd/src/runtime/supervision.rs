@@ -74,7 +74,7 @@ mod tests {
     use parking_lot::Mutex;
     use zinder_query::WalletServingReadiness;
     use zinder_runtime::{
-        Readiness, ReadinessCause, RuntimeService, RuntimeSupervisionError, SupervisedRuntime,
+        Readiness, ReadinessCause, RuntimeSupervisionError, SupervisedRuntime,
         spawn_ops_endpoint_for,
     };
 
@@ -120,7 +120,7 @@ mod tests {
         publish_shutting_down: impl FnOnce(),
         make_tasks: impl FnOnce(&SupervisedRuntime) -> SupervisedTasks,
     ) {
-        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
         let tasks = make_tasks(&runtime);
         let readiness_at_drain = Arc::new(Mutex::new(None));
         let server = {
@@ -263,7 +263,7 @@ mod tests {
         let loopback: SocketAddr = "127.0.0.1:0".parse()?;
         let operations_endpoint = || {
             spawn_ops_endpoint_for(
-                RuntimeService::CompatLightwalletd,
+                crate::runtime::SERVICE.name,
                 Some(loopback),
                 "test",
                 "zcash-regtest",

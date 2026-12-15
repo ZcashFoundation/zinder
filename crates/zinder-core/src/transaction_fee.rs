@@ -6,9 +6,203 @@
 //! Every surface that reports either value goes through them.
 
 use crate::{
-    BlockHeight, Network, TransactionIntrinsicValueBalances, TransactionPublicFacts,
-    TransactionVersion, TransparentOutPoint, UnsupportedSection,
+    ActionCountingRule, BlockHeight, CanonicalTransactionFacts, Network, NetworkUpgradeActivations,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentOutPoint, UnsupportedSection,
 };
+
+/// A value pool with a transaction-local balance change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum TransactionValuePool {
+    /// Script and post-quantum transparent coins.
+    Transparent = 1,
+    /// Sprout.
+    Sprout = 2,
+    /// Sapling.
+    Sapling = 3,
+    /// Orchard.
+    Orchard = 4,
+    /// Ironwood.
+    Ironwood = 5,
+}
+
+impl TransactionIntrinsicValueBalances {
+    /// Signed amounts entering the transaction from each shielded pool.
+    pub fn shielded_balances(self) -> impl Iterator<Item = (TransactionValuePool, i64)> {
+        let Self {
+            sprout_zat,
+            sapling_zat,
+            orchard_zat,
+            ironwood_zat,
+        } = self;
+        [
+            (TransactionValuePool::Sprout, sprout_zat),
+            (TransactionValuePool::Sapling, sapling_zat),
+            (TransactionValuePool::Orchard, orchard_zat),
+            (TransactionValuePool::Ironwood, ironwood_zat),
+        ]
+        .into_iter()
+    }
+}
+
+/// Transaction-local fee facts. Each absent amount is unknown, distinct from zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CanonicalFeeFacts {
+    /// Paid fee in zatoshis, before any narrowing for a compact wallet response.
+    pub paid_fee_zat: Option<u64>,
+    /// ZIP 233 removal in zatoshis, zero for a known absence.
+    pub burned_zat: Option<u64>,
+    transparent_delta_zat: Option<i64>,
+    balances: TransactionIntrinsicValueBalances,
+    complete: bool,
+}
+
+impl CanonicalFeeFacts {
+    /// Returns each pool's post-transaction balance minus its prior balance in
+    /// zatoshis. A transparent spend needs its previous outputs to give a delta.
+    pub fn pool_deltas(self) -> impl Iterator<Item = (TransactionValuePool, Option<i64>)> {
+        std::iter::once((
+            TransactionValuePool::Transparent,
+            self.transparent_delta_zat,
+        ))
+        .chain(
+            self.balances
+                .shielded_balances()
+                .map(move |(pool, balance)| {
+                    (
+                        pool,
+                        self.complete.then_some(balance).and_then(i64::checked_neg),
+                    )
+                }),
+        )
+    }
+}
+
+impl CanonicalTransactionFacts {
+    /// Returns the facts committed by canonical storage, without resolving
+    /// previous outputs. Views complete a pending fee with [`transaction_fee_zat`].
+    #[must_use]
+    pub fn fee_facts(&self) -> CanonicalFeeFacts {
+        let public = &self.public_facts;
+        let complete = reads_value_flow(public);
+        let paid_fee_zat = match TransactionFeeBasis::new(
+            public,
+            Some(self.intrinsic_value_balances),
+            self.transparent_inputs
+                .iter()
+                .map(|input| input.spent_outpoint),
+            self.transparent_outputs
+                .iter()
+                .map(|output| output.value_zat),
+        ) {
+            Ok(TransactionFeeBasis::Known { fee_zat }) => Some(fee_zat),
+            Ok(TransactionFeeBasis::Unknown | TransactionFeeBasis::NeedsInputValues(_))
+            | Err(_) => None,
+        };
+        let transparent_delta_zat = if complete
+            && (public.is_coinbase
+                || (self.transparent_inputs.is_empty()
+                    && self.post_quantum_inputs.is_empty()
+                    && !public.counts.has_transparent_input()))
+            && usize::try_from(public.counts.transparent_output_count)
+                == Ok(self.transparent_outputs.len())
+        {
+            self.transparent_outputs
+                .iter()
+                .try_fold(0_i64, |sum, output| {
+                    sum.checked_add(i64::try_from(output.value_zat).ok()?)
+                })
+        } else {
+            None
+        };
+        CanonicalFeeFacts {
+            paid_fee_zat,
+            burned_zat: complete.then_some(public.zip233_amount_zat.unwrap_or(0)),
+            transparent_delta_zat,
+            balances: self.intrinsic_value_balances,
+            complete,
+        }
+    }
+}
+
+/// Failure to count ZIP 317 logical actions for a transaction at a block height.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ActionCountingError {
+    /// Version 7 transaction evaluated below NU8 activation (or without `"NU8"`
+    /// in the activation table).
+    #[error("version 7 transaction at height {height:?} precedes NU8 activation")]
+    Version7BeforeNu8 {
+        /// Evaluated block height (or next block height for a mempool entry).
+        height: BlockHeight,
+    },
+    /// Non-zero post-quantum transparent input bytes on a transaction earlier than version 7.
+    #[error("post-quantum transparent input bytes require a version 7 transaction")]
+    PostQuantumInputsBeforeVersion7,
+    /// Summed pool actions exceed `u32::MAX`.
+    #[error("ZIP 317 logical action count exceeds u32::MAX")]
+    ActionCountOverflow,
+}
+
+impl TransactionPublicFacts {
+    /// Counts the ZIP 317 logical actions under `activations` at `height`,
+    /// returning a typed error if the facts violate version or NU8 activation
+    /// invariants or overflow `u32`.
+    ///
+    /// Returns `Ok(None)` when Zinder does not read the transaction's whole
+    /// value flow, including for unsupported versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ActionCountingError::Version7BeforeNu8`] when a version 7
+    /// transaction is evaluated below `"NU8"` activation (or when `"NU8"` is
+    /// absent), [`ActionCountingError::PostQuantumInputsBeforeVersion7`] when
+    /// `transparent_pq_input_size_bytes > 0` on a pre-v7 version, and
+    /// [`ActionCountingError::ActionCountOverflow`] when summed pool
+    /// contributions exceed `u32::MAX`.
+    pub fn try_zip317_logical_actions(
+        &self,
+        activations: &NetworkUpgradeActivations,
+        height: BlockHeight,
+    ) -> Result<Option<u32>, ActionCountingError> {
+        if !reads_value_flow(self) {
+            return Ok(None);
+        }
+        let rule = ActionCountingRule::for_height(activations, height);
+        if self.version == TransactionVersion::V7 && rule != ActionCountingRule::Revision3 {
+            return Err(ActionCountingError::Version7BeforeNu8 { height });
+        }
+        if self.version != TransactionVersion::V7 && self.counts.transparent_pq_input_size_bytes > 0
+        {
+            return Err(ActionCountingError::PostQuantumInputsBeforeVersion7);
+        }
+        self.counts
+            .logical_actions(rule)
+            .map(Some)
+            .ok_or(ActionCountingError::ActionCountOverflow)
+    }
+
+    /// Returns the unpriced ZIP 317 action count under `activations` at
+    /// `height` when the transaction shape is known and valid, including the
+    /// shape of an unpriced coinbase.
+    ///
+    /// Returns `None` when Zinder does not read the transaction's value flow,
+    /// for a version 7 transaction below NU8 activation (or when `"NU8"` is
+    /// absent), for pre-v7 transactions carrying PQ input bytes, or on `u32`
+    /// overflow.
+    #[must_use]
+    pub fn zip317_logical_actions(
+        &self,
+        activations: &NetworkUpgradeActivations,
+        height: BlockHeight,
+    ) -> Option<u32> {
+        self.try_zip317_logical_actions(activations, height)
+            .ok()
+            .flatten()
+    }
+}
 
 /// ZIP 317 `grace_actions`: the fewest logical actions a conventional fee
 /// charges for.
@@ -45,7 +239,7 @@ pub enum TransactionFeeError {
 ///
 /// The fee is the value entering the transaction minus the value leaving it:
 /// the transparent input values, plus the Sprout, Sapling, Orchard, and
-/// Ironwood value balances, minus the transparent output values. Pass every
+/// Ironwood value balances, minus the transparent output values and the burned amount. Pass every
 /// transparent input in input order as its spent outpoint and the value of
 /// that previous output, `None` where the value is not known, and every
 /// transparent output value.
@@ -118,7 +312,7 @@ pub enum TransactionFeeBasis {
 /// A fee that the values of a transaction's previous outputs complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingTransactionFee {
-    /// Shielded value balances minus transparent output values.
+    /// Shielded value balances minus transparent output values and burns.
     value_without_inputs_zat: i128,
     /// Transparent inputs whose values complete the fee.
     transparent_input_count: u32,
@@ -175,12 +369,13 @@ impl TransactionFeeBasis {
             }
             transparent_input_count = transparent_input_count.saturating_add(1);
         }
-        let shielded_zat = i128::from(balances.sprout_zat)
-            + i128::from(balances.sapling_zat)
-            + i128::from(balances.orchard_zat)
-            + i128::from(balances.ironwood_zat);
+        let shielded_zat: i128 = balances
+            .shielded_balances()
+            .map(|(_, amount)| i128::from(amount))
+            .sum();
         let mut transparent_output_count = 0_u32;
-        let mut value_without_inputs_zat = shielded_zat;
+        let mut value_without_inputs_zat =
+            shielded_zat - i128::from(public_facts.zip233_amount_zat.unwrap_or(0));
         for output_zat in transparent_output_values_zat {
             transparent_output_count = transparent_output_count.saturating_add(1);
             value_without_inputs_zat = value_without_inputs_zat
@@ -336,31 +531,30 @@ pub fn zip317_fee_for_logical_actions_zat(
     zip317_marginal_fee_zat(network, height).saturating_mul(u64::from(billed_actions))
 }
 
-/// Returns the ZIP 317 conventional fee for a transaction mined at `height`
-/// on `network`, in zatoshis.
+/// Returns the ZIP 317 conventional fee for a transaction evaluated at `height`
+/// under `activations`, in zatoshis.
 ///
 /// This is the fee a wallet should attach to a transaction of this shape,
 /// not the fee it paid; [`transaction_fee_zat`] gives that. The logical
-/// actions come from [`TransactionComponentCounts::logical_actions`].
+/// actions come from [`TransactionPublicFacts::zip317_logical_actions`] using
+/// `activations` and `height`, while the marginal fee uses
+/// [`zip317_marginal_fee_zat`] for `(activations.network(), height)`.
 ///
-/// Returns `None` for a coinbase, which pays no fee, and for a transaction
-/// whose value flow Zinder does not read completely, as
-/// [`TransactionFeeBasis::new`] describes, whose logical actions Zinder
-/// cannot count.
-///
-/// [`TransactionComponentCounts::logical_actions`]: crate::TransactionComponentCounts::logical_actions
+/// Returns `None` for a coinbase, which pays no fee, for a transaction whose
+/// value flow Zinder does not read completely, and for an invalid version 7 or
+/// post-quantum shape at `height`.
 #[must_use]
 pub fn zip317_conventional_fee_zat(
     public_facts: &TransactionPublicFacts,
-    network: Network,
+    activations: &NetworkUpgradeActivations,
     height: BlockHeight,
 ) -> Option<u64> {
-    if public_facts.is_coinbase || !reads_value_flow(public_facts) {
+    if public_facts.is_coinbase {
         return None;
     }
     Some(zip317_fee_for_logical_actions_zat(
-        public_facts.counts.logical_actions(),
-        network,
+        public_facts.zip317_logical_actions(activations, height)?,
+        activations.network(),
         height,
     ))
 }
@@ -369,12 +563,24 @@ pub fn zip317_conventional_fee_zat(
 mod tests {
     use super::*;
     use crate::{
-        LockTime, TransactionComponentCounts, TransactionId, UnsupportedSection,
-        classify_privacy_shape,
+        ConsensusBranchId, LockTime, NetworkUpgradeActivation, TransactionComponentCounts,
+        TransactionId, UnsupportedSection, classify_privacy_shape,
     };
 
     const MAINNET_REDUCTION: u32 = 3_590_000;
     const TESTNET_REDUCTION: u32 = 4_465_026;
+
+    fn activations_with_nu8(network: Network, nu8_height: u32) -> NetworkUpgradeActivations {
+        NetworkUpgradeActivations::new(
+            network,
+            vec![NetworkUpgradeActivation {
+                branch_id: ConsensusBranchId::new(0x42e1_3092),
+                activation_height: BlockHeight::new(nu8_height),
+                name: "NU8".to_owned(),
+            }],
+        )
+        .unwrap_or_else(|_| NetworkUpgradeActivations::empty(network))
+    }
 
     fn facts(counts: TransactionComponentCounts, is_coinbase: bool) -> TransactionPublicFacts {
         TransactionPublicFacts {
@@ -414,7 +620,8 @@ mod tests {
             orchard_action_count: values[4],
             ironwood_action_count: values[5],
             sprout_joinsplit_count: values[6],
-            transparent_input_size_bytes: values[0] * P2PKH_INPUT_SIZE,
+            transparent_legacy_input_size_bytes: values[0] * P2PKH_INPUT_SIZE,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: values[1] * P2PKH_OUTPUT_SIZE,
         }
     }
@@ -458,6 +665,19 @@ mod tests {
         effective_version: 3,
         version_group_id: None,
     };
+
+    #[test]
+    fn a_derived_fee_deducts_burns_once_after_resolving_every_spend() {
+        let mut tx = facts(counts([2, 1, 0, 0, 0, 0, 0]), false);
+        tx.zip233_amount_zat = Some(7);
+        let shielded = Some(balances(0, 11, -3, 0));
+        for (second, expected) in [(Some(4), Some(15)), (None, None)] {
+            assert_eq!(
+                transaction_fee_zat(&tx, shielded, inputs([Some(30), second]), [20]),
+                Ok(expected)
+            );
+        }
+    }
 
     #[test]
     fn transparent_only_fee_is_inputs_minus_outputs() {
@@ -565,6 +785,7 @@ mod tests {
 
     #[test]
     fn every_version_with_read_value_flow_has_a_fee() {
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
         let height = BlockHeight::new(1);
         for version in [
             TransactionVersion::V1,
@@ -586,7 +807,7 @@ mod tests {
                 "{version:?}"
             );
             assert_eq!(
-                zip317_conventional_fee_zat(&transaction, Network::ZcashMainnet, height),
+                zip317_conventional_fee_zat(&transaction, &activations, height),
                 Some(10_000),
                 "{version:?}"
             );
@@ -595,6 +816,7 @@ mod tests {
 
     #[test]
     fn pre_overwinter_version_above_two_has_a_fee() {
+        let activations = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
         let height = BlockHeight::new(1);
         // The decoder reads this version in the version 2 layout and marks it
         // only with `FutureVersionHeader`.
@@ -608,7 +830,7 @@ mod tests {
             Ok(Some(5_000))
         );
         assert_eq!(
-            zip317_conventional_fee_zat(&transaction, Network::ZcashMainnet, height),
+            zip317_conventional_fee_zat(&transaction, &activations, height),
             Some(15_000)
         );
     }
@@ -833,6 +1055,8 @@ mod tests {
     #[test]
     fn version_7_fee_is_the_stated_fee_without_previous_outputs() -> Result<(), TransactionFeeError>
     {
+        let regtest_nu8 = activations_with_nu8(Network::ZcashRegtest, 1);
+        let regtest_empty = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
         let height = BlockHeight::new(1);
         let stated = TransactionPublicFacts {
             explicit_fee_zat: Some(21_200),
@@ -867,9 +1091,20 @@ mod tests {
             transaction_fee_zat(&zero_fee_with_nsm, None, inputs([None, Some(1)]), []),
             Ok(Some(0))
         );
+        // Under NU8 Revision 3, 2 * 148 legacy bytes take ceil(5 * 296 / 800) = 2
+        // input actions, while 3 * 34 output bytes take 3 output actions.
         assert_eq!(
-            zip317_conventional_fee_zat(&stated, Network::ZcashRegtest, height),
+            zip317_conventional_fee_zat(&stated, &regtest_nu8, height),
             Some(3_000)
+        );
+        // Version 7 without NU8 activation at the evaluated height is refused.
+        assert_eq!(
+            stated.try_zip317_logical_actions(&regtest_empty, height),
+            Err(ActionCountingError::Version7BeforeNu8 { height })
+        );
+        assert_eq!(
+            zip317_conventional_fee_zat(&stated, &regtest_empty, height),
+            None
         );
 
         let coinbase = TransactionPublicFacts {
@@ -928,6 +1163,8 @@ mod tests {
 
     #[test]
     fn conventional_fee_matches_zip_317_on_both_sides_of_the_reduction() {
+        let mainnet = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
+        let testnet = NetworkUpgradeActivations::empty(Network::ZcashTestnet);
         let before = BlockHeight::new(MAINNET_REDUCTION - 1);
         let from = BlockHeight::new(MAINNET_REDUCTION);
         // 1 transparent input and output: 1 logical action, billed as 2.
@@ -948,31 +1185,32 @@ mod tests {
             (&sprout, 3),
         ] {
             assert_eq!(
-                zip317_conventional_fee_zat(transaction, Network::ZcashMainnet, before),
+                zip317_conventional_fee_zat(transaction, &mainnet, before),
                 Some(5_000 * actions)
             );
             assert_eq!(
-                zip317_conventional_fee_zat(transaction, Network::ZcashMainnet, from),
+                zip317_conventional_fee_zat(transaction, &mainnet, from),
                 Some(1_000 * actions)
             );
         }
         let testnet_from = BlockHeight::new(TESTNET_REDUCTION);
         assert_eq!(
-            zip317_conventional_fee_zat(&p2pkh, Network::ZcashTestnet, testnet_from),
+            zip317_conventional_fee_zat(&p2pkh, &testnet, testnet_from),
             Some(2_000)
         );
         assert_eq!(
-            zip317_conventional_fee_zat(&p2pkh, Network::ZcashTestnet, from),
+            zip317_conventional_fee_zat(&p2pkh, &testnet, from),
             Some(10_000)
         );
     }
 
     #[test]
     fn conventional_fee_is_absent_where_logical_actions_are_unknown() {
+        let mainnet = NetworkUpgradeActivations::empty(Network::ZcashMainnet);
         let height = BlockHeight::new(1);
         let coinbase = facts(counts([1, 1, 0, 0, 0, 0, 0]), true);
         assert_eq!(
-            zip317_conventional_fee_zat(&coinbase, Network::ZcashMainnet, height),
+            zip317_conventional_fee_zat(&coinbase, &mainnet, height),
             None
         );
         let mut unmodelled = facts(counts([1, 1, 0, 0, 0, 0, 0]), false);
@@ -980,7 +1218,7 @@ mod tests {
             .unsupported_sections
             .push(UnsupportedSection::FutureVersionHeader);
         assert_eq!(
-            zip317_conventional_fee_zat(&unmodelled, Network::ZcashMainnet, height),
+            zip317_conventional_fee_zat(&unmodelled, &mainnet, height),
             None
         );
         let unknown_version_group = versioned(
@@ -992,7 +1230,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            zip317_conventional_fee_zat(&unknown_version_group, Network::ZcashMainnet, height),
+            zip317_conventional_fee_zat(&unknown_version_group, &mainnet, height),
             None
         );
     }

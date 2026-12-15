@@ -11,9 +11,9 @@ use zinder_runtime::{
     BearerToken, BearerTokenError, ClientAddressSource, ConfigError, ConfigLoader, CorsOrigins,
     DEFAULT_ALLOW_PUBLIC_BIND, ExplorerSection, NetworkSection, OpsSection, OpsServerError,
     PostgresStorageSection, PublicGrpcTls, RedactedUrl, ResolvedPostgresPoolSettings,
-    ResolvedSecondaryStorage, ResolvedSegmentStoreSettings, ResponseCompression, RuntimeService,
-    SecretInput, SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection,
-    StorageSection, Toggle, ZinderConfig, derive_canonical_path, derive_explorer_secondary_path,
+    ResolvedSecondaryStorage, ResolvedSegmentStoreSettings, ResponseCompression, SecretInput,
+    SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection, StorageSection,
+    Toggle, ZinderConfig, derive_canonical_path, derive_explorer_secondary_path,
     guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr,
     resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
     resolve_materialized_view_reader_rocksdb_budget, resolve_ops_listen_addr,
@@ -189,7 +189,7 @@ fn load_explorer_config_from_loader(
     overrides: ExplorerConfigOverrides,
 ) -> Result<ExplorerConfig, ExplorerConfigError> {
     let raw: ZinderConfig = loader
-        .with_ops_section(RuntimeService::Explorer)?
+        .with_ops_section(crate::runtime::SERVICE)?
         .with_security_section()?
         .with_override_if("network.name", overrides.network)?
         .with_override_path_if("storage.path", overrides.storage_path)?

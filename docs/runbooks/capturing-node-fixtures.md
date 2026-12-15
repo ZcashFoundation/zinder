@@ -4,7 +4,7 @@ Maintainers use this procedure to record the Zakura Regtest blocks that
 Zinder's integration tests decode, for example after the certified Zakura
 release changes. CI only reads the checked-in fixtures.
 
-The capture writes three fixtures to `services/zinder-ingest/tests/fixtures/`.
+The capture writes three fixtures to `crates/zinder-testkit/fixtures/`.
 Each block holds a shielding spend built with a real Halo2 proof:
 
 | Fixture | Consensus branch | Transactions besides the coinbase |
@@ -93,10 +93,10 @@ shielding spends use fresh randomness.
    transaction's Orchard and Ironwood actions in block order. Zakura orders a
    block's non-coinbase transactions itself, so check that order against the
    new fixture.
-4. If the Zakura version changed, point the `include_str!` paths in
-   `crates/zinder-source/tests/integration/nu7_activation_boundary.rs` and
-   `services/zinder-ingest/tests/integration/fixture_block.rs` at the new
-   files, delete the old ones, and update the tested versions in
+4. If the Zakura version changed, point the fixture constants in
+   `crates/zinder-testkit/src/block_fixtures.rs` at the new files, rename
+   them if their names carry the old version, delete the old files, and
+   update the tested versions in
    [Upgrading the node](upgrading-the-node.md).
 
 ## Refresh the NU8 draft fixture
@@ -108,7 +108,7 @@ same draft. The
 lists the version group and refusal rules.
 
 1. Regenerate
-   `services/zinder-ingest/tests/fixtures/zakura-nu8-regtest-chain.json`.
+   `crates/zinder-testkit/fixtures/zakura-nu8-regtest-chain.json`.
    Record the node revision, features, and activation heights in its
    provenance. Capture raw blocks and decoded node answers with script and
    post-quantum funding and spends, a mined ZIP 233 NSM transaction (bundle

@@ -43,9 +43,9 @@ use super::{
     materialized_view_write_guard, persisted_chain_event_cursor, replay_page,
 };
 use crate::{
-    CanonicalBlockContextReader, MaterializerError, PrevoutCache,
-    canonical_block_context::PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS,
-    replay_schedule::sleep_or_cancel, require_genesis_complete_history,
+    CanonicalBlockContextReader, MaterializerError,
+    canonical_block_context::spends_recorded_through, replay_schedule::sleep_or_cancel,
+    require_genesis_complete_history,
 };
 
 /// Longest one build step holds the canonical secondary before it yields, so
@@ -58,8 +58,7 @@ const RANKING_BUILD_PROGRESS_INTERVAL: u32 = 100_000;
 /// Longest a trailing ranking build may go without applying history before
 /// replay stops waiting for it.
 ///
-/// A healthy build applies a page or warms its cache further every few
-/// seconds, and a step never holds work for much longer than its 10-second
+/// A healthy build applies a page every few seconds, and a step never holds work for much longer than its 10-second
 /// budget plus one page, so a build this quiet has failed or stopped. Time
 /// the build spends paused with replay does not count. Replay then continues
 /// without it until the build applies history again.
@@ -67,8 +66,7 @@ const RANKING_BUILD_STALL_TIMEOUT: Duration = Duration::from_mins(5);
 
 /// Ranking build progress the build worker shares with the replay tailer.
 ///
-/// The build records every page it applies and every step that warms its
-/// cache further toward a height. Replay waits for a build that trails the
+/// The build records every page it applies. Replay waits for a build that trails the
 /// other views only while the build keeps recording progress, so a failing
 /// build cannot hold replay back.
 #[derive(Debug)]
@@ -76,12 +74,6 @@ pub(super) struct RankingBuildProgress {
     stall_timeout: Duration,
     last_advance: Mutex<Instant>,
     advances: AtomicU64,
-    /// The height the last counted warm-up walked toward and how far it got.
-    ///
-    /// A step whose page write fails leaves the cache past the stored build
-    /// height, so the next step warms the cache from the first height again.
-    /// Only a warm-up that passes this mark counts, so that loop stalls.
-    warm_up_mark: Mutex<Option<(BlockHeight, BlockHeight)>>,
     /// When the current pause began, while the build is paused with replay.
     paused_since: Mutex<Option<Instant>>,
     replay_waiting: AtomicBool,
@@ -128,7 +120,7 @@ impl RankingBuildProgress {
     /// Starts tracking a build worker that has not reported yet.
     ///
     /// The stall clock starts now, so replay gives a newly started worker
-    /// the full timeout to warm its cache and apply its first page.
+    /// the full timeout to apply its first page.
     pub(super) fn new() -> Self {
         Self::with_stall_timeout(RANKING_BUILD_STALL_TIMEOUT)
     }
@@ -139,7 +131,6 @@ impl RankingBuildProgress {
             stall_timeout,
             last_advance: Mutex::new(Instant::now()),
             advances: AtomicU64::new(0),
-            warm_up_mark: Mutex::new(None),
             paused_since: Mutex::new(None),
             replay_waiting: AtomicBool::new(false),
             stall_reported: AtomicBool::new(false),
@@ -153,30 +144,9 @@ impl RankingBuildProgress {
         self.stall_reported.store(false, Ordering::Relaxed);
     }
 
-    /// Records that a warm-up toward `target` left the build's cache at
-    /// `reached`, counting it only past the furthest earlier warm-up toward
-    /// the same height.
-    pub(super) fn record_warm_up(&self, target: BlockHeight, reached: BlockHeight) {
-        {
-            let mut mark = self.warm_up_mark.lock();
-            if let Some((marked_target, furthest)) = *mark
-                && marked_target == target
-                && reached <= furthest
-            {
-                return;
-            }
-            *mark = Some((target, reached));
-        }
-        self.record_advance();
-    }
-
     /// Stops the stall clock while the build pauses with replay.
-    ///
-    /// A pause empties the build's cache, so the warm-up after it counts
-    /// again.
     pub(super) fn hold(&self) {
         self.paused_since.lock().get_or_insert_with(Instant::now);
-        *self.warm_up_mark.lock() = None;
     }
 
     /// Restarts the stall clock after a pause, excluding the time paused, so
@@ -192,7 +162,7 @@ impl RankingBuildProgress {
         }
     }
 
-    /// Returns how many pages and warm-up steps the build has recorded.
+    /// Returns how many pages the build has recorded.
     pub(super) fn advances(&self) -> u64 {
         self.advances.load(Ordering::Relaxed)
     }
@@ -302,9 +272,8 @@ impl MaterializedViewTailer {
     /// Advances the ranking build on a view store that materialized heights
     /// without it, for at most one bounded step.
     ///
-    /// The step reads through the shared canonical secondary and resolves
-    /// spends through the ranking build's own prevout cache, so it can run on
-    /// its own thread while the replay tailer walks other heights. The
+    /// The step reads through the shared canonical secondary, so it can run
+    /// on its own thread while the replay tailer walks other heights. The
     /// materializer calls it from the ranking build worker; tests call it directly
     /// to place a build at a chosen replay position.
     pub fn advance_transparent_address_ranking_build(
@@ -397,7 +366,6 @@ impl MaterializedViewTailer {
         pass: &mut ReplayPass,
     ) -> Result<TransparentAddressRankingBuildStep, MaterializerError> {
         if !transparent_address_ranking_is_unpublished(&self.materialized_view_store)? {
-            self.prevout_caches.ranking_build.lock().clear();
             record_ranking_build_progress(None);
             return Ok(TransparentAddressRankingBuildStep::NotPending);
         }
@@ -410,8 +378,7 @@ impl MaterializedViewTailer {
         }
         require_genesis_complete_history(canonical)?;
         let chain_epoch = canonical.chain_epoch()?;
-        let mut prevouts = self.prevout_caches.ranking_build.lock();
-        RankingBuild::resume(self, canonical, &mut prevouts, chain_epoch)?.run(pass)
+        RankingBuild::resume(self, canonical, chain_epoch)?.run(pass)
     }
 }
 
@@ -442,7 +409,7 @@ pub(super) fn spawn_transparent_address_ranking_builder(
 ///
 /// Every step evaluates the same replay budget the tailer does, so the build
 /// pauses with replay under the canonical-phase gate, memory pressure, and the
-/// free-space floor, and empties its prevout cache while paused. A step that
+/// free-space floor. A step that
 /// applied history is followed by the next one at once; the worker sleeps
 /// after a step that failed or found nothing to apply.
 async fn run_transparent_address_ranking_builder(
@@ -465,7 +432,6 @@ async fn run_transparent_address_ranking_builder(
         let advances_before = progress.advances();
         let mut failed = false;
         if budget.evaluate_current().state.is_paused() {
-            tailer.prevout_caches.release_ranking_build();
             progress.hold();
         } else {
             progress.resume();
@@ -523,13 +489,9 @@ struct RankingBuild<'build> {
 impl<'build> RankingBuild<'build> {
     /// Resumes the inactive build under this fence's visible tip, or starts
     /// one from genesis.
-    ///
-    /// The build walks settled history in order across steps, so `prevouts`
-    /// carries the outputs earlier steps saw produced.
     fn resume(
         tailer: &'build MaterializedViewTailer,
         canonical: &'build RocksDbCanonicalSecondary,
-        prevouts: &'build mut PrevoutCache,
         chain_epoch: ChainEpoch,
     ) -> Result<Self, MaterializerError> {
         let store = &tailer.materialized_view_store;
@@ -566,10 +528,9 @@ impl<'build> RankingBuild<'build> {
         Ok(Self {
             tailer,
             canonical,
-            hydrator: CanonicalBlockContextReader::with_prevout_cache(
+            hydrator: CanonicalBlockContextReader::from_canonical_or_fallback(
                 canonical,
                 &tailer.activations,
-                prevouts,
             )
             .without_final_roots(),
             chain_epoch,
@@ -590,13 +551,14 @@ impl<'build> RankingBuild<'build> {
             .min(self.chain_epoch.visible_tip_height);
         let started_at = Instant::now();
         let mut through = self.resumed_through;
-        let mut cache_positioned = false;
         loop {
             let shared_height = self
                 .tailer
                 .materialized_height()?
                 .unwrap_or(BlockHeight::new(0));
-            let goal = settled_tip_height.min(shared_height);
+            let recorded_height =
+                spends_recorded_through(self.canonical)?.unwrap_or(BlockHeight::new(0));
+            let goal = settled_tip_height.min(shared_height).min(recorded_height);
             record_ranking_build_progress(Some((through, goal)));
             let limits = pass.evaluate();
             if limits.state.is_paused()
@@ -604,16 +566,6 @@ impl<'build> RankingBuild<'build> {
                 || started_at.elapsed() >= RANKING_BUILD_STEP_BUDGET
             {
                 return Ok(self.paused_at(through));
-            }
-            if !cache_positioned && through < goal {
-                cache_positioned = true;
-                if through > BlockHeight::new(0)
-                    && goal.value().saturating_sub(through.value())
-                        >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS
-                    && !self.warm_prevout_cache(through, started_at, pass)?
-                {
-                    return Ok(self.paused_at(through));
-                }
             }
             if through < goal {
                 let page = replay_page(next_height(through)?, goal, limits.batch_blocks)?;
@@ -636,7 +588,6 @@ impl<'build> RankingBuild<'build> {
             if through == shared_height
                 && let Some(metadata) = self.join_shared_replay(through)?
             {
-                self.hand_prevouts_to_replay(through);
                 return Ok(activated(
                     &metadata,
                     "transparent_address_ranking_joined_replay",
@@ -694,63 +645,6 @@ impl<'build> RankingBuild<'build> {
         }
     }
 
-    /// Warms the build's empty prevout cache through `through` within the
-    /// step budget, recording how far it got as build progress.
-    ///
-    /// A warm-up whose read fails records nothing, and one that only walks
-    /// history an earlier warm-up toward `through` already walked does not
-    /// count, so neither refreshes the stall clock.
-    fn warm_prevout_cache(
-        &mut self,
-        through: BlockHeight,
-        started_at: Instant,
-        pass: &mut ReplayPass,
-    ) -> Result<bool, MaterializerError> {
-        let before = self.cache_height();
-        let warmed = self.hydrator.warm_prevout_cache(through, &mut || {
-            (started_at.elapsed() < RANKING_BUILD_STEP_BUDGET)
-                .then(|| pass.warm_up_window())
-                .flatten()
-        })?;
-        let reached = self.cache_height();
-        if reached != before
-            && let Some(reached) = reached
-        {
-            pass.record_ranking_build_warm_up(through, reached);
-        }
-        Ok(warmed)
-    }
-
-    fn cache_height(&mut self) -> Option<BlockHeight> {
-        self.hydrator
-            .prevout_cache_mut()
-            .and_then(|cache| cache.applied_height())
-    }
-
-    /// Hands the cache this build walked to `joined` over to replay, which
-    /// resumes at the next height, so replay does not warm its own cache over
-    /// the same history again.
-    ///
-    /// Replay holds its cache only while it hydrates a transition, and a
-    /// replay that is hydrating keeps its own cache.
-    fn hand_prevouts_to_replay(&mut self, joined: BlockHeight) {
-        let Some(mut replay) = self.tailer.prevout_caches.replay.try_lock() else {
-            return;
-        };
-        let Some(build) = self.hydrator.prevout_cache_mut() else {
-            return;
-        };
-        if replay.take_over(build) {
-            tracing::info!(
-                target: "zinder::materializer",
-                event = "materialized_view_prevout_cache_handed_to_replay",
-                joined_height = joined.value(),
-                cached_outputs = replay.len(),
-                "Explorer view replay took over the prevout cache the transparent-address ranking build walked to the joined height"
-            );
-        }
-    }
-
     /// Activates the build at the shared replay cursor once the other views
     /// cover this fence's visible tip.
     ///
@@ -763,7 +657,9 @@ impl<'build> RankingBuild<'build> {
         pass: &mut ReplayPass,
     ) -> Result<Option<TransparentAddressRankingMetadata>, MaterializerError> {
         let cursor = fence_cursor(self.canonical)?;
-        if !self.views_cover_fence(cursor)? {
+        if !self.views_cover_fence(cursor)?
+            || spends_recorded_through(self.canonical)? < Some(self.chain_epoch.visible_tip_height)
+        {
             return Ok(None);
         }
         let unsettled_tail = self.read_unsettled_tail(through, pass)?;
@@ -961,28 +857,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_warm_up_past_the_furthest_earlier_one_counts_as_progress() {
-        let height = BlockHeight::new;
-        let progress = RankingBuildProgress::with_stall_timeout(Duration::from_hours(1));
-        progress.record_warm_up(height(500), height(100));
-        assert_eq!(progress.advances(), 1);
-        progress.record_warm_up(height(500), height(100));
-        progress.record_warm_up(height(500), height(80));
-        assert_eq!(
-            progress.advances(),
-            1,
-            "re-walking history already warmed toward the same height is not progress"
-        );
-        progress.record_warm_up(height(500), height(200));
-        progress.record_warm_up(height(600), height(50));
-        assert_eq!(progress.advances(), 3);
-    }
-
-    #[test]
     fn a_pause_stops_the_stall_clock_without_resetting_it() {
-        let height = BlockHeight::new;
         let progress = RankingBuildProgress::with_stall_timeout(Duration::from_hours(1));
-        progress.record_warm_up(height(500), height(100));
+        progress.record_advance();
         progress.hold();
         progress.backdate_pause(Duration::from_hours(2));
         progress.resume();
@@ -997,14 +874,6 @@ mod tests {
         assert!(
             !progress.replay_waits_for(TRAILING),
             "a pause does not grant a build that already stalled a fresh timeout"
-        );
-
-        progress.hold();
-        progress.record_warm_up(height(500), height(100));
-        assert_eq!(
-            progress.advances(),
-            2,
-            "the warm-up after a pause refills an emptied cache and counts again"
         );
     }
 

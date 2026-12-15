@@ -25,8 +25,8 @@ use zinder_core::{
 };
 use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
 use zinder_query::{
-    AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    AdmittedIngestControl, NativeIndexGrpcAdapter, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_source::{NodeSource, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
@@ -91,7 +91,7 @@ pub(crate) async fn serve_live_wallet_endpoint(env: &LiveTestEnv) -> Result<Live
         AdmittedIngestControl::connect(ingest_control.endpoint(), None, network).await?;
     let wallet_query =
         WalletServingQuery::from_admitted_native_serving_pair(slot, admitted_ingest_control);
-    let adapter = WalletQueryGrpcAdapter::new(
+    let adapter = NativeIndexGrpcAdapter::new(
         wallet_query,
         WalletEndpointMetadata {
             network: encode_zinder_native_chain_name(network).to_owned(),
@@ -102,7 +102,7 @@ pub(crate) async fn serve_live_wallet_endpoint(env: &LiveTestEnv) -> Result<Live
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(adapter.into_server())
+            .add_routes(adapter.into_routes())
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
