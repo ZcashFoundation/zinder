@@ -235,10 +235,10 @@ async fn record_spent_outputs<Source: RunSource>(
         "spent-output recording started"
     );
     let stop = Arc::new(AtomicBool::new(false));
-    let pass = Arc::new(Mutex::new(RecordingPass {
-        source,
-        resolver: SpentOutputResolver::new(cache_max_outputs).with_stop_signal(Arc::clone(&stop)),
-    }));
+    let resolver = source
+        .resolver(cache_max_outputs)
+        .with_stop_signal(Arc::clone(&stop));
+    let pass = Arc::new(Mutex::new(RecordingPass { source, resolver }));
     loop {
         if wait_until_historical_work_or_cancelled(gate, cancel).await {
             return;
@@ -299,6 +299,10 @@ impl<Source: RunSource> RecordingPass<Source> {
 
 /// A view of the canonical store the pass resolves runs from.
 trait RunSource: Send + 'static {
+    fn resolver(&self, cache_max_outputs: usize) -> SpentOutputResolver {
+        SpentOutputResolver::new(cache_max_outputs)
+    }
+
     /// Brings the view up to the store's visible chain and resolves the next
     /// run above the recorded heights, blocking the calling thread.
     fn resolve_next_run(
@@ -336,6 +340,11 @@ impl BackgroundSecondaryHandle for SecondaryRuns {
 }
 
 impl RunSource for SecondaryRuns {
+    #[cfg(target_os = "linux")]
+    fn resolver(&self, cache_max_outputs: usize) -> SpentOutputResolver {
+        SpentOutputResolver::new(cache_max_outputs).with_background_pacing()
+    }
+
     fn resolve_next_run(
         &mut self,
         resolver: &mut SpentOutputResolver,
