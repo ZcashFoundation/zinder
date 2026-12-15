@@ -244,6 +244,15 @@ macro_rules! impl_canonical_typed_reads {
                 super::light_client_proof_rows::read_history_proof(self, plan)
             }
 
+            /// Reads the ordered history leaves for one bounded witness page.
+            /// Returns no page for an unsupported or unretained range.
+            pub fn history_leaves(
+                &self,
+                range: BlockHeightRange,
+            ) -> Result<Option<Vec<Vec<u8>>>, CanonicalStoreError> {
+                super::light_client_proof_rows::read_history_leaves(self, range)
+            }
+
             /// Resolves a block hash through the canonical best-chain index.
             pub fn block_hash_lookup(
                 &self,

@@ -1,14 +1,36 @@
 use zinder_core::{
     BlockHeight, ConsensusBranchId,
     history::{
-        HistoryEpoch, HistoryEpochProof, HistoryError, HistoryPath, HistoryProof, HistoryVersion,
-        MAX_HISTORY_NODE_BYTES,
+        CompactBlockWitness, HistoryEpoch, HistoryEpochProof, HistoryError, HistoryPath,
+        HistoryProof, HistoryVersion, MAX_HISTORY_NODE_BYTES,
     },
 };
 
 use crate::{
     MAX_HISTORY_PROOF_HEADERS, MAX_HISTORY_PROOF_LEAVES, MAX_HISTORY_PROOF_NODES, v1::chain,
 };
+
+/// Moves the complementary bytes for a single height into the wire response.
+#[must_use]
+pub fn encode_compact_witness(block: CompactBlockWitness) -> chain::CompactBlockWitness {
+    chain::CompactBlockWitness {
+        height: block.height.value(),
+        bits: block.bits,
+        final_roots: block.final_roots,
+        transactions: block.transactions,
+    }
+}
+
+/// Decodes untrusted bytes. The scan verifier checks their length and contents.
+#[must_use]
+pub fn decode_compact_witness(block: chain::CompactBlockWitness) -> CompactBlockWitness {
+    CompactBlockWitness {
+        height: BlockHeight::new(block.height),
+        bits: block.bits,
+        final_roots: block.final_roots,
+        transactions: block.transactions,
+    }
+}
 
 /// Moves the proof's consensus bytes into its wire representation.
 #[must_use]

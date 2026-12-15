@@ -35,6 +35,8 @@ macro_rules! rocksdb_cases {
 }
 
 rocksdb_cases!(
+    authenticated_scans_follow_the_named_branch,
+    authenticated_scans_reject_changed_fields_and_missing_blocks,
     disabled_proofs_do_not_change_ordinary_reads,
     proof_wire_limits_and_pins_are_enforced,
     anchored_tree_states_verify_in_every_history_epoch,

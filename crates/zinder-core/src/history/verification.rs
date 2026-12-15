@@ -22,6 +22,10 @@ mod difficulty;
 mod header;
 mod node;
 mod reader;
+#[cfg(feature = "authenticated-scan")]
+mod scan;
+#[cfg(feature = "authenticated-scan")]
+pub use scan::{CompactScanPlan, verify_compact_scan};
 #[cfg(test)]
 mod tests;
 
@@ -119,6 +123,12 @@ pub enum HistoryVerificationError {
     #[error("the history path for height {} does not reach its peak", .height.value())]
     InvalidPath {
         /// Height of the leaf whose path failed.
+        height: BlockHeight,
+    },
+    /// The shielded scan or the transaction openings differ from the committed block.
+    #[error("the shielded scan at height {} does not match the committed block", .height.value())]
+    InvalidCompactBlock {
+        /// The block whose authentication failed.
         height: BlockHeight,
     },
     /// The consensus header at this height has the wrong size, version, or framing.

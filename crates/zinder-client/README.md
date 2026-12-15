@@ -252,6 +252,51 @@ For independent verification, `ChainSnapshot::history_proof` returns the
 unverified evidence. Regtest wallets supply their own trusted upgrade
 schedule with `HistoryAnchor::with_activations`.
 
+## Authenticate a shielded scan
+
+Use `authenticated_scan` to check the compact fields a wallet uses to find
+notes and spends. Enable `history-proofs` and choose an endpoint advertising
+`chain.read.compact_block_witnesses_v1`. The store must retain both full
+blocks and history proofs.
+
+```no_run
+# #[cfg(feature = "history-proofs")]
+# mod wallet {
+use zinder_client::{
+    AuthenticatedScan, BlockHeightRange, ChainIndex, HistoryAnchor, IndexerError,
+};
+
+async fn checked_range(
+    index: &dyn ChainIndex,
+    range: BlockHeightRange,
+    anchor: &HistoryAnchor,
+) -> Result<AuthenticatedScan, IndexerError> {
+    index.authenticated_scan(range, anchor, None).await
+}
+# }
+# fn main() {}
+```
+
+Supply an independently trusted anchor above the last requested block.
+The range is ascending and inclusive. Its predecessor must be at or after
+Heartwood. For a pinned scan, use `snapshot.authenticated_scan(range, anchor)`.
+An expired pin discards the entire response. An unpinned call can start
+over once under the same anchor.
+
+Use `scan.into_parts()` to get the prior state, blocks, and expected end
+state. Only scan after the call succeeds. The SDK checks the block identities,
+transaction positions and IDs, commitments, nullifiers, ephemeral keys, and
+ciphertext prefixes. It omits fees and transparent data. A wallet needs
+trusted starting tree sizes and should compare its own final roots and
+sizes before committing. The proof cannot establish the best chain.
+
+Request at most `MAX_AUTHENTICATED_SCAN_BLOCKS` (1,000). On
+`IndexerError::AuthenticatedScanTooLarge`, retry fewer blocks from the same
+start. The SDK enforces separate 64 MiB limits on decoded transaction
+fields and witness payloads. An unsupported transaction version, missing
+capability, or verification failure stops the scan without an unchecked
+fallback.
+
 ## Discover endpoint capabilities
 
 `ChainIndex` carries both canonical and wallet-projection reads and the calls

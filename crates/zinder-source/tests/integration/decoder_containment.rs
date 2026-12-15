@@ -1,9 +1,8 @@
 //! `zinder_source::decode` is the decoder of record.
 //!
-//! Production code outside that module never decodes consensus bytes through a
-//! parsing crate. It names no decode entry point or decode type from one, and
-//! every other item it names from one is listed below with the reason it is not
-//! decoding.
+//! Indexer admission stays in this module. The portable wallet verifier
+//! can read only a v4 transaction whose bytes already match a proven ID.
+//! All other references to parsing libraries must list their purpose.
 //!
 //! Production code is each workspace member's `src/` tree and `build.rs`, less
 //! the items compiled only under `cfg(test)`. Tests, examples, and benches may
@@ -16,7 +15,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, ensure, eyre};
 use toml::Table;
 
-/// The decode module, the only production code that may decode.
+/// The only module that decodes raw blocks and admits transactions.
 const DECODE_MODULE: &[&str] = &[
     "crates/zinder-source/src/decode.rs",
     "crates/zinder-source/src/decode/",
@@ -301,6 +300,12 @@ const ALLOWED_ITEMS: &[AllowedItems] = &[
     },
 ];
 
+/// A wallet checks the disclosed bytes of a v4 transaction after Merkle
+/// verification. The SDK cannot depend on the indexer's node adapter.
+const WALLET_PREIMAGE: &str = "crates/zinder-core/src/history/verification/scan/legacy.rs";
+const LEGACY_BYTES: &str = "transaction::bytes::TransactionBytes";
+const LEGACY_READ: &str = "transaction::bytes::TransactionBytes::read";
+
 /// Decode items a source outside the decode module may name, with why it is
 /// never part of a Zinder release.
 ///
@@ -384,8 +389,16 @@ fn production_code_decodes_only_through_the_decode_module() -> Result<()> {
     );
     offenders.extend(stale_entries(&named));
     ensure!(
+        named.contains(&(
+            WALLET_PREIMAGE.into(),
+            "zcash_primitives",
+            LEGACY_READ.into()
+        )),
+        "remove the stale wallet v4 preimage allowance"
+    );
+    ensure!(
         offenders.is_empty(),
-        "only `zinder_source::decode` may decode consensus bytes:\n  {}\n\
+        "unexpected consensus decoder outside `zinder_source::decode`:\n  {}\n\
          decode through `zinder_source::decode`, list a non-decoding item in \
          ALLOWED_ITEMS with its reason, or remove a stale entry.",
         offenders.join("\n  "),
@@ -530,9 +543,30 @@ fn the_source_scan_resolves_imports_and_skips_test_items() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn wallet_preimage_check_only_permits_the_byte_reader() {
+    let package = "zcash_primitives";
+    assert!(path_problem(WALLET_PREIMAGE, package, LEGACY_READ).is_none());
+    for name in [
+        "transaction::Transaction::read",
+        "transaction::bytes::TransactionBytes::write",
+        "block::BlockHeader::read",
+    ] {
+        assert!(path_problem(WALLET_PREIMAGE, package, name).is_some());
+    }
+    assert!(path_problem("crates/zinder-core/src/history.rs", package, LEGACY_READ).is_some());
+    assert!(path_problem(WALLET_PREIMAGE, "zebra-chain", LEGACY_READ).is_some());
+}
+
 /// Returns why `path`, named from `package` in `source`, breaks the
 /// containment, or `None` when it is allowed.
 fn path_problem(source: &str, package: &str, path: &str) -> Option<String> {
+    if source == WALLET_PREIMAGE
+        && package == "zcash_primitives"
+        && matches!(path, LEGACY_BYTES | LEGACY_READ)
+    {
+        return None;
+    }
     if path.ends_with('*') {
         return Some(format!("imports all of `{package}` `{path}`"));
     }

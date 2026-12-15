@@ -45,7 +45,7 @@ pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
 pub use follow::{FollowCheckpoint, FollowFamily, FollowStart, FollowStep, FollowStream};
 #[cfg(feature = "history-proofs")]
-pub use history::{HistoryAnchor, VerifiedTreeState};
+pub use history::{AuthenticatedScan, HistoryAnchor, VerifiedTreeState};
 #[cfg(feature = "remote")]
 pub use remote::{
     ChainEventsResumePoint, ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo,
@@ -56,6 +56,8 @@ pub use server_info::{NodeServerInfo, ServerInfo};
 #[cfg(feature = "remote")]
 pub use tip_confirmation::{CurrentTip, TipConfirmation, WithholdReason};
 pub use zinder_core::history::HistoryProof;
+#[cfg(feature = "history-proofs")]
+pub use zinder_core::history::MAX_AUTHENTICATED_SCAN_BLOCKS;
 #[cfg(feature = "history-proofs")]
 pub use zinder_core::history::{HistoryVerificationError, VerifiedHistoryBlock};
 pub use zinder_core::{

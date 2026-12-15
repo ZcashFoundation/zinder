@@ -125,6 +125,59 @@ impl PostgresCanonicalSnapshot {
         Ok(Some((header, bytes)))
     }
 
+    /// Reads the ordered history leaves for one bounded witness page.
+    /// Returns no page for an unsupported or unretained range.
+    pub async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, PostgresStoreError> {
+        self.shared.pool.check_admission()?;
+        if !self.light_client_proofs
+            || !zinder_proto::valid_compact_witness_range(range)
+            || !self.height_in_retained_window(range.start)
+            || !self.height_in_retained_window(range.end)
+        {
+            return Ok(None);
+        }
+        let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
+        self.shared
+            .pool
+            .with_read_transaction("reading history leaves", move |txn| {
+                Box::pin(async move {
+                    let sql = format!(
+                        "SELECT height, proof_row FROM {schema}.light_client_proof \
+                    WHERE height BETWEEN $1 AND $2 ORDER BY height"
+                    );
+                    let params: [(&(dyn tokio_postgres::types::ToSql + Sync), Type); 2] = [
+                        (&i64::from(range.start.value()), Type::INT8),
+                        (&i64::from(range.end.value()), Type::INT8),
+                    ];
+                    let ((), rows) = tokio::try_join!(
+                        biased;
+                        verify_pinned_branch_in_txn(&txn, &schema, &pin),
+                        async {txn.query_typed(&sql, &params).await
+                            .map_err(|err| PostgresStoreError::sql("reading history leaves", &err))}
+                    )?;
+                    let mut leaves = Vec::with_capacity(rows.len());
+                    let mut rows = rows.iter();
+                    for height in range {
+                        let row = rows
+                            .next()
+                            .filter(|row| row.get::<_, i64>(0) == i64::from(height.value()))
+                            .ok_or_else(|| {
+                                missing(ArtifactFamily::BlockHeader, height, "history leaf")
+                            })?;
+                        let leaf = zinder_store::light_client_proofs::history_leaf(row.get(1))
+                            .map_err(|source| history_corrupt(height, source))?;
+                        leaves.push(leaf.to_vec());
+                    }
+                    Ok((txn, Some(leaves)))
+                })
+            })
+            .await
+    }
+
     /// Reads the history proof that `plan` describes under its anchor.
     ///
     /// Returns `None` when the store does not keep light-client proofs or the

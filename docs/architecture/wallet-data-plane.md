@@ -170,6 +170,7 @@ The listener advertises a method's capability string only when this deployment c
 | `VisibleTipBlock`, `SettledTipBlock` | Block identity at the visible or settled tip | Always |
 | `BlockIdBySelector` | Height and hash for a height or hash selector | Always |
 | `BlockHeaderBySelector` | Typed header at a height or hash | Always. Consensus bytes require `chain.read.consensus_header_v1`. |
+| `CompactBlockWitnesses` | Pinned evidence for an ascending shielded compact range | `chain.read.compact_block_witnesses_v1` |
 | `HistoryProof` | History paths for one to eight blocks below a trusted anchor | `chain.read.history_proof_v1` |
 | `CompactBlock`, `CompactBlocksInRange` | Compact blocks | Always |
 | `CompactNullifiersInRange` | Shielded nullifiers per block | Always |
@@ -262,6 +263,100 @@ The `SETTLED` family sends only blocks at or below the settled tip and never rew
 An upgrade hold lets `FollowBlocks` continue on the last decodable chain. A reorg halt ends an open stream with `REORG_WINDOW_EXCEEDED`. After recovery, reopen the stream from the last saved checkpoint.
 
 A stream holds one of the process's compact-block stream places, described under [compact blocks](#compact-blocks), while it reads blocks and until the client has read every step it queued, including the failure that ends it. A caught-up stream holds none and reads again when its reader publishes a new chain epoch. A stream that opens while every place is taken fails with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`. A later pass waits for a place and keeps sending `Idle` steps while it waits. An open stream also counts against its client's block-range quota until it closes, and an excess stream fails with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`.
+
+## Authenticate a shielded scan
+
+A server can leave a note commitment unchanged while altering the ciphertext
+a wallet needs to recognize the payment. Checking the tree state alone
+would miss that change. With the `history-proofs` SDK feature, call
+`index.authenticated_scan(range, &anchor, pin)` to check the shielded scan
+fields before passing any compact block to the wallet.
+
+Choose a later height and hash independently of the server. Request 1 to
+1,000 ascending blocks, inclusive. The first block's parent must be at or
+after Heartwood and the last block must be below the anchor. Use a wallet
+checkpoint to establish the starting tree sizes. ZIP 221 commits to roots
+without separately committing to absolute tree sizes.
+
+`AuthenticatedScan` returns the verified prior state, shielded compact
+blocks, and verified end state. Each block carries its height, hash, parent,
+time, and running tree sizes. The SDK checks transaction positions and IDs,
+nullifiers, note commitments, ephemeral keys, and the first 52 bytes of each
+encrypted note. It checks the size increments from the starting frontiers
+through the final state. A wallet should compare its own final roots and
+sizes before committing scan progress.
+
+The result excludes transparent data, fees, memos, and transaction
+authorization. The caller still chooses the chain and the anchor. A valid
+scan gives no assurance that the anchor is current or on the most-work
+chain. Ordinary compact reads and lightwalletd keep their existing behavior.
+
+### How the range is checked
+
+1. Request one `HistoryProof` for the parent of the first block and the
+   final block. Pin both tree states, the shielded stream, and every witness
+   page to the same visible tip. Check both paths against the trusted anchor.
+2. Count the transactions that touch each shielded pool in each block. Use
+   those counts, block identity, time, target, and final roots to reconstruct
+   the history leaves. The boundary paths, peaks, and upgrade bridges cover
+   the range with complete subtrees. Fold the leaves and compare every
+   subtree with the authenticated node in the proof.
+3. For each block with activity, check the header against its proven hash
+   and rebuild every transaction ID in order, including transactions without
+   shielded fields. Compare the resulting Merkle root with the header.
+   Check the disclosed version 4 transactions against the compact fields
+   only after their IDs match the authenticated root.
+4. Bind both states to their proven leaves. Reject a gap, duplicate,
+   changed field, invalid witness, or inconsistent tree size before returning
+   any part of the range.
+
+### Compact witness encoding
+
+`CompactBlockWitnesses` requires `at_visible_tip` and 1 to 128 consecutive
+heights. It returns a nonempty prefix of the range, up to 3.5 MiB. Resume
+at the first omitted height with the same pin. One block's transaction
+evidence can occupy up to 3 MiB.
+
+Each witness carries the height and `bits`. `final_roots` concatenates the
+32-byte roots in history-node byte order for Sapling, Orchard, and Ironwood,
+in that order. On upgrade activation it includes all active pools. At other
+heights it includes only pools with at least one transaction. The wallet
+counts each pool's transactions from the compact fields and carries the
+previous root forward for every omitted pool. A block with no shielded
+transactions has empty `transactions`. Hiding an active pool would change
+the authenticated history leaf.
+
+For an active block, `transactions` starts with the consensus header, the
+CompactSize transaction count, and one opening per transaction in block
+order. Compact transaction indices identify which slots have scan fields.
+The wallet rejects unused bytes, duplicate IDs, and a 64-byte legacy
+preimage that could stand for a Merkle branch. All integers in the
+transaction format use consensus little-endian encoding.
+
+| Version | Opening |
+| --- | --- |
+| 4 | Byte `04`, CompactSize byte length, and the serialized transaction. |
+| 5 or 6 | First 20 header bytes of the transaction, 32-byte transparent digest, then the complementary fields of the nonempty shielded bundles in pool order. The header includes the version and branch ID. |
+
+A nonempty Sapling bundle adds its eight-byte balance, the 32-byte
+noncompact spend digest if it has spends, and the memo and noncompact
+output digests if it has outputs. Each action bundle adds its memo and
+noncompact digests, one flags byte, and its eight-byte balance. A version
+5 Orchard bundle also adds its 32-byte anchor. Version 6 permits Ironwood.
+A block requiring an unsupported transaction opening fails the scan.
+
+### Range limits and recovery
+
+The SDK buffers at most 64 MiB of decoded transaction fields and 64 MiB of
+witness payload per call. On `IndexerError::AuthenticatedScanTooLarge`,
+request a shorter range from the same start. If a caller pin expires, discard
+the range. Without a caller pin the SDK can repeat the entire attempt once.
+A displaced anchor requires a decision by the caller. No failure switches
+the wallet to an unchecked stream.
+
+The method needs `storage.full_blocks` and `storage.light_client_proofs`.
+See [canonical read costs](storage-backend.md#compact-witness-reads) and
+[shared proof admission](#reorgs-and-limits).
 
 ## Full blocks
 
@@ -429,14 +524,15 @@ encoded nodes including repeated siblings, and 256 KiB. The server combines
 lookups for the same height, so it reads at most 528 distinct proof rows.
 Reduce the batch on `HISTORY_PROOF_TOO_LARGE`.
 
-Proof and consensus-header reads share a limit across published views of
+Proof, compact witness, and consensus-header reads share a limit across published views of
 one reader. Each reader accepts up to six requests including waiters.
 At most two storage reads run at once. Cancelling a waiting request frees
 its place immediately. Once admitted, a read keeps its slot until the
 storage operation finishes, even if the client disconnects.
 
 A reader shares 16 credits across those requests and recovers one every 5 ms.
-A consensus header costs one credit. A proof costs one per 32 distinct
+A consensus header costs one credit. A witness page costs four credits.
+A proof costs one per 32 distinct
 rows, rounded up and capped at four. Nearby heights can share most of
 their rows. Under sustained load this allows up to 200 small reads or
 50 large proofs per second, subject to storage latency. The 150 ms

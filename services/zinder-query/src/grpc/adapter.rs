@@ -634,6 +634,42 @@ where
         }
     }
 
+    async fn compact_block_witnesses(
+        &self,
+        request: Request<chain::CompactBlockWitnessesRequest>,
+    ) -> Result<Response<chain::CompactBlockWitnessesResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1)?;
+        let request = request.into_inner();
+        let range = BlockHeightRange::inclusive(
+            BlockHeight::new(request.start_height),
+            BlockHeight::new(request.end_height),
+        );
+        if !zinder_proto::valid_compact_witness_range(range) {
+            return Err(query_status(QueryError::InvalidHistoryProofRequest));
+        }
+        let pin = self
+            .epoch_pin(None, request.at_visible_tip)?
+            .ok_or_else(|| query_status(QueryError::InvalidHistoryProofRequest))?;
+        let (epoch, page) = self
+            .query_api
+            .compact_block_witnesses(range, pin)
+            .await
+            .map_err(query_status)?;
+        let response = self
+            .stamped(chain::CompactBlockWitnessesResponse {
+                chain_view: Some(self.chain_view(epoch)),
+                witnesses: page
+                    .into_iter()
+                    .map(zinder_proto::wire::encode_compact_witness)
+                    .collect(),
+            })
+            .await;
+        if prost::Message::encoded_len(&response) > zinder_proto::MAX_COMPACT_WITNESS_PAGE_BYTES {
+            return Err(query_status(QueryError::HistoryProofTooLarge));
+        }
+        Ok(Response::new(response))
+    }
+
     async fn history_proof(
         &self,
         request: Request<chain::HistoryProofRequest>,

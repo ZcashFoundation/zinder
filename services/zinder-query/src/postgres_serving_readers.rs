@@ -228,6 +228,16 @@ impl CanonicalReader for PostgresCanonicalReader {
             .map_err(map_postgres_store_error)
     }
 
+    async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        self.snapshot
+            .history_leaves(range)
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
     async fn block_header_at(
         &self,
         height: BlockHeight,

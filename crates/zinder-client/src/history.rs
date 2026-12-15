@@ -1,5 +1,11 @@
 //! Wallet verification of a tree state under an independently trusted block.
 
+mod scan;
+
+pub use scan::AuthenticatedScan;
+#[cfg(feature = "remote")]
+pub(crate) use scan::{ScanInputs, scan_boundaries};
+
 use serde::Deserialize;
 #[cfg(test)]
 mod tests;
@@ -207,6 +213,7 @@ async fn run_verification<T: Send + 'static>(
 pub struct VerifiedTreeState {
     state: TreeStateArtifact,
     block: VerifiedHistoryBlock,
+    sizes: zinder_core::CompactChainMetadata,
 }
 
 impl VerifiedTreeState {
@@ -248,14 +255,25 @@ impl VerifiedTreeState {
         let roots = block.roots();
         let payload: Frontiers<'_> = serde_json::from_slice(&state.payload_bytes)
             .map_err(|error| invalid_state(error.to_string()))?;
-        check_pool(
+        let sapling_commitment_tree_size = check_pool(
             ShieldedProtocol::Sapling,
             roots.sapling,
             Some(payload.sapling),
         )?;
-        check_pool(ShieldedProtocol::Orchard, roots.orchard, payload.orchard)?;
-        check_pool(ShieldedProtocol::Ironwood, roots.ironwood, payload.ironwood)?;
-        Ok(Self { state, block })
+        let orchard_commitment_tree_size =
+            check_pool(ShieldedProtocol::Orchard, roots.orchard, payload.orchard)?;
+        let ironwood_commitment_tree_size =
+            check_pool(ShieldedProtocol::Ironwood, roots.ironwood, payload.ironwood)?;
+        let sizes = zinder_core::CompactChainMetadata {
+            sapling_commitment_tree_size,
+            orchard_commitment_tree_size,
+            ironwood_commitment_tree_size,
+        };
+        Ok(Self {
+            state,
+            block,
+            sizes,
+        })
     }
 }
 
@@ -293,9 +311,9 @@ fn check_pool(
     protocol: ShieldedProtocol,
     root: Option<FinalNoteCommitmentRoot>,
     pool: Option<Pool<'_>>,
-) -> Result<(), IndexerError> {
+) -> Result<u32, IndexerError> {
     let (root, encoded) = match (root, pool) {
-        (None, None) => return Ok(()),
+        (None, None) => return Ok(0),
         (Some(root), Some(pool)) => (root, pool.commitments.final_state),
         _ => {
             return Err(invalid_state(format!(
@@ -311,6 +329,6 @@ fn check_pool(
     let bytes = hex::decode(encoded)
         .map_err(|error| invalid_state(format!("{protocol:?} frontier: {error}")))?;
     CommitmentTreeFrontier::from_canonical_final_state(protocol, root, bytes)
-        .map_err(|error| invalid_state(format!("{protocol:?} frontier: {error}")))?;
-    Ok(())
+        .map(|frontier| frontier.tree_size())
+        .map_err(|error| invalid_state(format!("{protocol:?} frontier: {error}")))
 }

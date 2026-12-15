@@ -52,6 +52,8 @@ A name for a deployment shape must not become a second source of truth. Capabili
 
    A consensus header is 1,487 bytes on Mainnet and Testnet, which use Equihash (200, 9), and 177 bytes on Regtest, which uses Equihash (48, 5). The module requires complete history. Changing it requires a canonical rebuild on RocksDB and PostgreSQL. Readers advertise capabilities from the opened store. The native release boundary is in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 11.
 
+   A deployment retaining both full blocks and proofs also serves [authenticated shielded scans](0014-consumer-neutral-wallet-data-plane.md#decision). Both requirements come from the writer's stored retention settings. Deriving transaction openings at read time keeps the canonical format unchanged. A reader cannot add either input to a store built without it.
+
 10. **Qualify Schema v2 before depending on the settled format.** The canonical Schema v2 code cutover shipped in `v0.28.0`. Mainnet rebuild and consumer qualification remain tracked in [#384](https://github.com/ZcashFoundation/zinder/issues/384).
 
     - **G1 (format freeze).** From-empty Mainnet builds on Zebra and Zakura must reach `READY`, pass cold certification, and produce matching canonical sequence digests. G1 unblocks [#705](https://github.com/ZcashFoundation/zinder/issues/705) and format-dependent [#697](https://github.com/ZcashFoundation/zinder/issues/697) work.
@@ -95,6 +97,8 @@ A name for a deployment shape must not become a second source of truth. Capabili
 - **Store Equihash solutions twice on full-block deployments.** The raw block already contains the required consensus header.
 
 ## Revision history
+
+- 2026-12-15. Decision 9 specifies when a canonical store can serve compact block witnesses.
 
 - 2026-12-14. Decision 3 runs a native `ChainIndex` query on the PostgreSQL light-wallet readers, and its compatibility reads the mempool from the writer's tables there.
 - 2026-12-13. Decision 9 specifies the height key, rebuild boundary, and capability evidence for light-client proofs.

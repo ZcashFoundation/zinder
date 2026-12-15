@@ -48,6 +48,17 @@ impl<'a> Reader<'a> {
         Ok(size)
     }
 
+    #[cfg(feature = "authenticated-scan")]
+    pub(super) fn len_prefix(&mut self, maximum: usize) -> Result<usize, Malformed> {
+        let n = usize::try_from(self.compact_size()?).map_err(|_| Malformed)?;
+        (n <= maximum).then_some(n).ok_or(Malformed)
+    }
+
+    #[cfg(feature = "authenticated-scan")]
+    pub(super) const fn remaining(&self) -> &'a [u8] {
+        self.remaining
+    }
+
     pub(super) fn finish(self) -> Result<(), Malformed> {
         if self.remaining.is_empty() {
             Ok(())

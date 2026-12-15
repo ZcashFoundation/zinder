@@ -71,12 +71,12 @@ pub(super) struct HistoryNode {
     /// Block hash for a leaf, or the hash of both children for a parent.
     pub(super) commitment: [u8; 32],
     pub(super) first_time: u32,
-    last_time: u32,
+    pub(super) last_time: u32,
     pub(super) first_bits: u32,
-    last_bits: u32,
+    pub(super) last_bits: u32,
     /// Sapling transactions are counted in the V1 fields with its roots.
     pub(super) sapling: PoolSpan,
-    work: U256,
+    pub(super) work: U256,
     pub(super) first_height: u64,
     pub(super) last_height: u64,
     pub(super) orchard: Option<PoolSpan>,

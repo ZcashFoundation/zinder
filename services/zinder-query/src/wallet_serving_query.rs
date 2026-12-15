@@ -207,6 +207,8 @@ fn validate_transparent_history_cursor_key(
 #[cfg(test)]
 mod subtree_root_tests;
 
+mod compact_witnesses;
+
 #[cfg(test)]
 mod tests {
     use std::{error::Error, sync::Arc, time::Duration};
@@ -1766,6 +1768,40 @@ where
                     },
                     bytes,
                 ))
+            },
+        )
+        .await
+    }
+
+    async fn compact_block_witnesses(
+        &self,
+        range: BlockHeightRange,
+        at_epoch_id: ChainEpochId,
+    ) -> Result<(ChainEpoch, Vec<zinder_core::history::CompactBlockWitness>), QueryError> {
+        let at = Some(at_epoch_id);
+        serving_read::run(
+            "compact_block_witnesses",
+            self.pin(at),
+            move |pair| async move {
+                let capability = capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1;
+                let limit = self.serving_pair_slot.proof_reads(capability)?;
+                if !pair.raw_blob_retention().retains_block_blobs() {
+                    return Err(unavailable(capability));
+                }
+                let epoch = Self::chain_epoch(&pair, at)?;
+                if range.end > epoch.visible_tip_height {
+                    Self::confirm_cached_epoch(&pair, at).await?;
+                    return Err(QueryError::BlockNotInBestChain);
+                }
+                compact_witnesses::validate(&pair, range)?;
+                // Each page can read and hash multiple full blocks.
+                let page = limit
+                    .run_blocking(
+                        zinder_proto::MAX_COMPACT_WITNESS_PAGE_BLOCKS as usize,
+                        compact_witnesses::page(pair, range, Arc::clone(&limit.openings)),
+                    )
+                    .await?;
+                Ok((epoch, page))
             },
         )
         .await

@@ -296,6 +296,12 @@ pub enum IndexerError {
         key: String,
     },
 
+    /// The decoded scan or its witnesses exceeded the per-read byte budget.
+    ///
+    /// Request a shorter range under the same anchor and chain epoch.
+    #[error("authenticated scan exceeds the byte limit, request a shorter range")]
+    AuthenticatedScanTooLarge,
+
     /// Request failed local validation or remote argument validation.
     #[error("invalid request: {reason}")]
     InvalidRequest {
@@ -552,6 +558,7 @@ impl IndexerError {
             Self::NoVisibleChainEpoch
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
+            | Self::AuthenticatedScanTooLarge
             | Self::InvalidRequest { .. }
             | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }
@@ -612,9 +619,9 @@ impl IndexerError {
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
             Self::ResnapshotRequired { .. } | Self::StoreReplaced { .. } => RetryPolicy::Resnapshot,
-            Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
-                RetryPolicy::ClientError
-            }
+            Self::AuthenticatedScanTooLarge
+            | Self::InvalidRequest { .. }
+            | Self::MalformedResponse { .. } => RetryPolicy::ClientError,
         }
     }
 
@@ -687,6 +694,7 @@ impl IndexerError {
             | Self::TransactionAbsenceUnverified { .. }
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
+            | Self::AuthenticatedScanTooLarge
             | Self::InvalidRequest { .. }
             | Self::IncompatibleServer { .. }
             | Self::FailedPrecondition { .. }

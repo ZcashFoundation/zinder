@@ -241,6 +241,13 @@ impl ChainIndex for TestWalletQuery {
         self.inner.history_proof(request).await
     }
 
+    async fn compact_block_witnesses(
+        &self,
+        request: Request<chain::CompactBlockWitnessesRequest>,
+    ) -> std::result::Result<Response<chain::CompactBlockWitnessesResponse>, Status> {
+        self.inner.compact_block_witnesses(request).await
+    }
+
     async fn tree_state_at_height(
         &self,
         request: Request<chain::TreeStateAtHeightRequest>,

@@ -116,6 +116,7 @@ stores. Capture state bundles and recovery archives again after rebuilding.
 | `HistoryProof` | The unverified headers and history paths returned for one or more requested heights below an anchor. | `zinder-core`, `zinder-client` |
 | `VerifiedHistoryBlock` | The identity, time, and final note commitment roots of a block proven to be an ancestor of the caller's anchor. | `zinder-client` with `history-proofs` |
 | `VerifiedTreeState` | A [tree state](wallet-data-plane.md#verify-a-historical-tree-state) whose block, timestamp, and active pool roots match a verified history block. | `zinder-client` with `history-proofs` |
+| `AuthenticatedScan` | A [shielded scan](wallet-data-plane.md#authenticate-a-shielded-scan) with a verified prior state, contiguous compact blocks, and verified end state under one independent anchor. | `zinder-client` |
 | `ChainSnapshot` | A view whose canonical reads all use one captured `ChainEpoch`, generic over the handle it reads through. `ChainIndex::snapshot` returns the borrowed, `Copy` form `ChainSnapshot<&I>`. It has no mempool surface. | `zinder-client` |
 | `OwnedChainSnapshot` | The alias for `ChainSnapshot<Arc<I>>`, the cloneable form for callers that keep a `'static` view. | `zinder-client` |
 | `MempoolSnapshotView` | One page of the live pool with a resume cursor, the canonical epoch captured before the read, and a source tip equal to that epoch's visible tip. | `zinder-client` |
@@ -249,6 +250,10 @@ listener's address source.
   returns the entire batch in request order. The anchor establishes trust
   in the ancestry. The epoch pin keeps all the reads consistent. A displaced
   anchor requires a new decision by the caller.
+- `ChainIndex::authenticated_scan` checks the compact fields needed to find
+  shielded notes and spends as well as both boundary states. Its snapshot
+  form uses the captured pin. The SDK returns no blocks before all checks
+  pass. The wallet applies them and checks its ending roots and sizes.
 - A snapshot removes the epoch argument from every pinnable canonical read and
   always forwards its captured epoch id. Mempool state, event subscriptions,
   broadcast, and current address history stay on their own traits and are

@@ -262,3 +262,5 @@ fn the_next_testnet_header_commits_to_the_first_heartwood_and_canopy_leaves() ->
     }
     Ok(())
 }
+
+mod compact_scan;

@@ -260,6 +260,29 @@ unreferenced segment files, then resynchronizes `segments-manifest.json` from
 `settled_segment_index`. [Chain ingestion](chain-ingestion.md) describes
 construction and following.
 
+### Compact witness reads
+
+A reader with full blocks and light-client proofs can serve
+[authenticated shielded scans](wallet-data-plane.md#authenticate-a-shielded-scan).
+There is no additional persisted witness or writer setting. The existing
+canonical commit publishes the proof row and raw block together, including
+during a suffix replacement.
+
+For each page, RocksDB reads the proof rows in one sorted batch without
+filling the block cache. PostgreSQL reads them in height order and checks
+the pinned branch in the same repeatable-read transaction. The first
+history node at each height supplies the block identity and per-pool
+transaction counts. Blocks with no shielded activity require no raw read.
+
+The reader loads consecutive missing blocks in batches of up to eight,
+allowing at most 32 MiB of raw block payload per page. Hashing and
+decompression run off the asynchronous worker threads. A reader shares
+up to 16 MiB of transaction opening bytes across its published views,
+evicting the least recently used entries first. The cache starts empty.
+Each lookup takes the height and hash from a freshly pinned history leaf.
+A hit can skip reading the raw block. It cannot replace pin validation,
+provide the pool roots, or answer for a different block at that height.
+
 ### External settled segments and cache
 
 Pure sans-I/O segment codecs, `ByteRange` interval planners, page-level

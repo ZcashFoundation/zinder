@@ -22,6 +22,31 @@ pub use verification::{
 #[cfg(feature = "history-writer")]
 pub use writer::{HistoryAppend, HistoryTree};
 
+#[cfg(feature = "authenticated-scan")]
+pub use verification::{CompactScanPlan, verify_compact_scan};
+
+/// Longest contiguous authenticated wallet scan.
+pub const MAX_AUTHENTICATED_SCAN_BLOCKS: usize = 1_000;
+/// A V4 opening can include the entire transaction and its length prefix.
+pub const MAX_COMPACT_WITNESS_BYTES: usize = 3 * 1024 * 1024;
+
+/// Complement to the shielded scan fields of a single compact block.
+///
+/// This is untrusted until checked with the two boundary paths and the
+/// complete range of blocks under the caller's independent anchor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactBlockWitness {
+    /// Height in the contiguous scan.
+    pub height: BlockHeight,
+    /// Compact target used to reconstruct ZIP 221 work.
+    pub bits: u32,
+    /// Roots in ZIP 221 order for pools with transactions. At an upgrade
+    /// include every active pool, even when its count is zero.
+    pub final_roots: Vec<u8>,
+    /// Consensus header and transaction openings, empty on a quiet block.
+    pub transactions: Vec<u8>,
+}
+
 /// Largest serialized node supported by the history codec.
 pub const MAX_HISTORY_NODE_BYTES: usize = 317;
 #[cfg(feature = "history-writer")]

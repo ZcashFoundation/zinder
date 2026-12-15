@@ -43,6 +43,7 @@ chain_view_field!(
     chain::BlockIdResponse,
     chain::BlockHeaderResponse,
     chain::HistoryProofResponse,
+    chain::CompactBlockWitnessesResponse,
     chain::CompactBlockResponse,
     chain::FullBlockResponse,
     chain::FullBlocksInRangeChunk,

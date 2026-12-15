@@ -27,7 +27,11 @@ const REFILL_INTERVAL: Duration = Duration::from_millis(5);
 const ROWS_PER_CREDIT: u32 = 32;
 const MAX_CREDITS_PER_READ: u32 = 4;
 
+pub(crate) type OpeningCache =
+    Arc<parking_lot::Mutex<crate::byte_cache::ByteCache<zinder_core::BlockId>>>;
+
 pub(crate) struct HistoryReadLimit {
+    pub(crate) openings: OpeningCache,
     pub(crate) mode: HistoryReadMode,
     active: Arc<Semaphore>,
     capacity: Arc<Semaphore>,
@@ -38,6 +42,7 @@ impl HistoryReadLimit {
     pub(crate) fn new(mode: HistoryReadMode) -> Self {
         Self {
             mode,
+            openings: Arc::default(),
             active: Arc::new(Semaphore::new(ACTIVE)),
             capacity: Arc::new(Semaphore::new(ACTIVE + WAITERS)),
             next_start: Mutex::new(Instant::now()),
@@ -85,6 +90,24 @@ impl HistoryReadLimit {
         rows: usize,
         read: impl Future<Output = Result<T, QueryError>> + Send + 'static,
     ) -> Result<T, QueryError> {
+        self.run_on(self.mode, rows, read).await
+    }
+
+    /// Witness pages require a blocking worker even with an asynchronous reader.
+    pub(crate) async fn run_blocking<T: Send + 'static>(
+        &self,
+        rows: usize,
+        read: impl Future<Output = Result<T, QueryError>> + Send + 'static,
+    ) -> Result<T, QueryError> {
+        self.run_on(HistoryReadMode::Blocking, rows, read).await
+    }
+
+    async fn run_on<T: Send + 'static>(
+        &self,
+        mode: HistoryReadMode,
+        rows: usize,
+        read: impl Future<Output = Result<T, QueryError>> + Send + 'static,
+    ) -> Result<T, QueryError> {
         let permit = self.acquire(rows).await?;
         // Dropping a PostgreSQL future cannot confirm that its statement stopped.
         // The worker owns both permits even when the caller drops the join handle.
@@ -93,7 +116,7 @@ impl HistoryReadLimit {
             read.await
         }
         .in_current_span();
-        let task = match self.mode {
+        let task = match mode {
             HistoryReadMode::Async => tokio::spawn(worker),
             HistoryReadMode::Blocking => {
                 tokio::task::spawn_blocking(move || crate::read_on_blocking_thread(worker))

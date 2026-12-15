@@ -38,3 +38,35 @@ serializing the proof.
 
 These are single-leaf proofs. The Canopy case checks the new tree starting
 at activation. The Mainnet vectors exercise the links between trees.
+
+## Mainnet shielded scan at Canopy
+
+The two raw blocks come from the `zebra-test` 6.0.0 vectors
+`block-main-1-046-400.txt` (hex decoded) and `block-main-1-046-401.bin`.
+`mainnet-pre-canopy.json` contains the Sapling frontier at 1,046,399 from
+the same archived replay as `mainnet-canopy.bin`. The client checks that
+frontier against the predecessor leaf and verifies both original blocks
+under the pinned hash at height 1,046,416.
+
+Block 1,046,400 has no shielded transactions. It exercises the activation
+root without a transaction witness. The following block has 47 transactions.
+Its v4 openings use full preimages. The test checks the reconstructed Merkle
+root and rejects a changed preimage.
+
+## Mixed transactions after NU5
+
+The raw blocks at 1,687,106 and 1,687,107 come from the hex-encoded
+`block-main-1-687-106.txt` and `block-main-1-687-107.txt` in
+`zebra-test` 6.0.0. Block 1,687,105 has no shielded activity, so its
+proven starting frontier is identical to `mainnet-nu5-activation.json`.
+
+`mainnet-nu5-scan.bin` uses the NU5 section of `mainnet-nu5.bin` and
+the same anchor at 1,687,120. Its two paths prove blocks 1,687,105 and
+1,687,107. To reproduce the second path, split the two-leaf sibling
+of 1,687,105 using the raw headers, that sibling's first and last roots,
+and the individual Sapling and Orchard transaction counts of (4, 0)
+and (3, 1). The independent ZIP 221 encoder reproduced the exact archived
+parent. For 1,687,107 the first sibling is 1,687,106, the second is
+the combined 1,687,104 and 1,687,105 node, and the remaining siblings
+come from the path for 1,687,105. The SDK recomputes the counts and
+transaction IDs from both blocks.
