@@ -182,6 +182,9 @@ pub enum HistoryError {
     /// The consensus header is malformed or names a different block.
     #[error("invalid consensus header")]
     InvalidHeader,
+    /// The raw header hashes to the expected block but disagrees with its stored fields.
+    #[error("stored header fields disagree with the authenticated consensus header")]
+    HeaderFieldsMismatch,
     /// The target cannot yield valid block work.
     #[error("invalid block difficulty target")]
     InvalidTarget,

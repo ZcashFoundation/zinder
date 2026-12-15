@@ -3,10 +3,7 @@
 use std::{fs::File, ops::Deref, path::Path};
 
 use sha2::{Digest, Sha256};
-use zinder_core::{
-    BlockHash, BlockHeaderArtifact, BlockHeight, SerializedBytesDigest,
-    history::consensus_header_from_block,
-};
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, SerializedBytesDigest};
 use zinder_segments::raw_block::{
     format::{DecodedRowIndexEntry, STAGING_CHUNK},
     index::{decode_wire_hash, slice_and_verify_tx, verify_index_digest},
@@ -577,15 +574,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
             return Ok(consensus_header);
         }
         let frame = read_range_or_latch(&self.source, plan.slab_byte_range(), latch)?;
-        let raw_block = self
-            .index
-            .verify_and_decode_block(&plan, verified_rows, &frame)?;
-        consensus_header_from_block(header, &raw_block).map_err(|err| {
-            latch();
-            SettledRawBlockSegmentError::PayloadIntegrity(format!(
-                "raw block consensus header does not match its block: {err}"
-            ))
-        })
+        self.index
+            .verify_consensus_header_frame(&plan, verified_rows, &frame, header)
+            .map_err(Into::into)
     }
 
     /// Reads and verifies the containing block once, reads the transaction slice

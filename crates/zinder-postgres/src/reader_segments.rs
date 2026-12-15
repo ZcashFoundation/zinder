@@ -1825,7 +1825,15 @@ impl RawBlockFrame {
 }
 
 fn raw_block_corrupt(error: &zinder_segments::SettledRawBlockSegmentError) -> PostgresStoreError {
-    PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, error.to_string())
+    let family = if matches!(
+        error,
+        zinder_segments::SettledRawBlockSegmentError::ChainLinkage(_)
+    ) {
+        ArtifactFamily::BlockHeader
+    } else {
+        ArtifactFamily::BlockBlob
+    };
+    PostgresStoreError::corrupt(family, error.to_string())
 }
 
 /// A header hash authenticates only the header. Never admit a fetched prefix
@@ -1871,13 +1879,18 @@ pub(crate) async fn read_settled_consensus_header(
         let expected = header.clone();
         cache
             .decode(move || {
-                let block = frame.checked_block(&runs)?;
-                zinder_core::history::consensus_header_from_block(&expected, &block).map_err(
-                    |err| {
-                        frame.index.mark_row_invalid(frame.plan.row_idx());
-                        PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
-                    },
-                )
+                let bytes = runs.slice(frame.plan.slab_byte_range(), ArtifactFamily::BlockBlob)?;
+                let header = frame
+                    .index
+                    .verify_consensus_header_frame(
+                        &frame.plan,
+                        frame.verified_rows()?,
+                        bytes,
+                        &expected,
+                    )
+                    .map_err(|error| raw_block_corrupt(&error))?;
+                runs.admit_verified()?;
+                Ok(header)
             })
             .await?
     };
