@@ -136,5 +136,11 @@
   });
   for (const block of document.querySelectorAll('main pre code, main .table-wrapper')) {
     scrolling.observe(block);
+    // Keep native scrolling without triggering mdBook's chapter shortcuts.
+    block.addEventListener('keydown', event => {
+      if (event.target === block && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        event.stopPropagation();
+      }
+    });
   }
 })();
