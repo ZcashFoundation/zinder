@@ -280,6 +280,10 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 `CompactTx.vout` lists only a transaction's script outputs, and `CompactTx.vin` only its script inputs. When `LightdInfo.pqCompactSupport` is true, version 7 post-quantum inputs and outputs appear in `CompactTx.pqVin` and `CompactTx.pqVout`, with `CompactPqTxOut.index` continuing at `n + j` after the transaction's `n` script outputs even when `vout` is filtered out.
 
+### `CompactTx` field 10
+
+`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48). It decodes each post-quantum input as an issuance with an empty issuer key, and its scanner then [stops with an invalid issuer key error](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L336-L337), so that build cannot sync past a block whose compact data includes `pqVin`. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises only on networks where NU8 is active.
+
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
 `GetBlockRange` applies the requested `poolTypes` to every transaction and omits any transaction left with no spends, outputs, actions, script inputs/outputs, or post-quantum inputs/outputs, as `lightwallet-protocol` v0.7.0 specifies. With no `poolTypes`, it returns the shielded pools, so a transparent-only or post-quantum-only transaction is absent unless the request names the matching transparent pool. Each remaining transaction keeps its block position in `CompactTx.index`, so a gap marks an omitted transaction. A range with start above end is sent in descending order.
@@ -842,3 +846,17 @@ The vendored protocol and the images the parity suite runs are:
 - `docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
 A release needs the parity suite to pass with both node images. The test setup is in [Testing](../runbooks/testing.md).
+
+### Consumer protocol pins
+
+The following revisions identify the schemas consumers use. They do not establish wallet certification.
+
+| Consumer | Protocol source |
+| --- | --- |
+| [Slipstream `245a2d2`](https://github.com/zodl-inc/slipstream/blob/245a2d2aa1f2bcd5d932d992eff759ad8efaf248/Cargo.lock#L7903-L7905) | `zcash_client_backend` from librustzcash `9a3ffd33`, which vendors `lightwallet-protocol` `v0.5.0` |
+| [ZODL OHTTP gateway `ecf9134`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/proto/lightwalletd/README.md#L1-L12) | lightwalletd `v0.6.1` (`0bf0a408`). The gateway tests its hand-written decoders against these files. |
+| [ZODL iOS SDK `0571cb4e4`](https://github.com/zodl-inc/zodl-swift-wallet-sdk/blob/0571cb4e435fcb107541a59f71688268134e8a75/lightwallet-protocol/CHANGELOG.md#L8-L25) | `lightwallet-protocol` `v0.5.0` |
+| [librustzcash `84ce70bd`](https://github.com/zcash/librustzcash/blob/84ce70bda7502efb09d978f95c0da007d168efa6/zcash_client_backend/lightwallet-protocol/CHANGELOG.md#L8-L12) | `lightwallet-protocol` `v0.5.0` |
+| Zkool `4ec0b5c` | ZSA schema with [`CompactTx` field 10](#compacttx-field-10) |
+
+The `v0.5.0` schemas lack `GetStandardFee`. None of these copies includes the `v0.7.0` [post-quantum](#post-quantum-addresses) fields, such as `CompactTx.pqVin` and `CompactTx.pqVout`.
