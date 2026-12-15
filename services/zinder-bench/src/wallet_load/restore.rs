@@ -60,6 +60,35 @@ impl Mined {
     }
 }
 
+// History and mined replies stay live together until the blocking check finishes.
+const MAX_REPLY_SET_BYTES: usize = 8 * 1024 * 1024;
+
+struct TerminalRows {
+    rows: Vec<RawTransaction>,
+    limit: usize,
+    remaining_bytes: usize,
+}
+
+impl TerminalRows {
+    fn new(expected: usize) -> Self {
+        let limit = expected.min(MAX_REPLY_SET_BYTES / size_of::<RawTransaction>());
+        Self {
+            rows: Vec::with_capacity(limit),
+            limit,
+            remaining_bytes: MAX_REPLY_SET_BYTES - limit * size_of::<RawTransaction>(),
+        }
+    }
+
+    fn retain(&mut self, tx: RawTransaction) -> ControlFlow<()> {
+        if self.rows.len() == self.limit || tx.data.capacity() > self.remaining_bytes {
+            return ControlFlow::Break(());
+        }
+        self.remaining_bytes -= tx.data.capacity();
+        self.rows.push(tx);
+        ControlFlow::Continue(())
+    }
+}
+
 fn terminal_matches(expected: &[(u64, TransactionId)], blocks: &[RawTransaction]) -> bool {
     blocks.len() == expected.len()
         && blocks
@@ -70,10 +99,17 @@ fn terminal_matches(expected: &[(u64, TransactionId)], blocks: &[RawTransaction]
 
 /// Decodes and hashes the returned transactions off the async workers.
 async fn check_terminal(
-    expected: Vec<(u64, TransactionId)>,
+    expected: &[Mined],
     history: Vec<RawTransaction>,
     mined: Vec<RawTransaction>,
 ) -> Result<(bool, bool), CallFailure> {
+    if history.len() != expected.len() && mined.len() != expected.len() {
+        return Ok((false, false));
+    }
+    let expected = expected
+        .iter()
+        .map(|row| (row.height, row.txid))
+        .collect::<Vec<_>>();
     match tokio::task::spawn_blocking(move || {
         (
             terminal_matches(&expected, &history),
@@ -160,49 +196,36 @@ impl Fixture {
                 pool_types: Vec::new(),
             }),
         };
-        let history_limit = expected.history.len() + 1;
-        let mut history_blocks = Vec::with_capacity(history_limit);
+        let mut history = TerminalRows::new(expected.history.len());
         let history_count = calls::stream_each(
             recorder,
             "GetTaddressTransactions",
             &SETUP_LIMITS,
             client.get_taddress_transactions(filter),
-            |tx| {
-                history_blocks.push(tx);
-                if history_blocks.len() == history_limit {
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            },
+            |tx| history.retain(tx),
         )
         .await?;
-        let mut mined_blocks = Vec::with_capacity(expected.history.len());
+        let mut mined = TerminalRows::new(expected.history.len());
         for row in &expected.history {
-            mined_blocks.push(
-                calls::get_transaction(
-                    recorder,
-                    client.clone(),
-                    SETUP_LIMITS,
-                    encode_internal_transaction_id(row.txid).to_vec(),
-                )
-                .await?,
-            );
+            let tx = calls::get_transaction(
+                recorder,
+                client.clone(),
+                SETUP_LIMITS,
+                encode_internal_transaction_id(row.txid).to_vec(),
+            )
+            .await?;
+            if mined.retain(tx).is_break() {
+                break;
+            }
         }
-        let expected_history = expected
-            .history
-            .iter()
-            .map(|row| (row.height, row.txid))
-            .collect::<Vec<_>>();
-        // Decoding and hashing full transactions is CPU work. Keep it off the
-        // async workers so concurrent simulated wallets do not stall each
-        // other and inflate their measured latencies.
         let (history_matches, mined_transactions_match) =
-            check_terminal(expected_history, history_blocks, mined_blocks).await?;
+            check_terminal(&expected.history, history.rows, mined.rows).await?;
         Ok(TerminalState {
             balance_zat: balance.value_zat,
             balance_matches: u64::try_from(balance.value_zat) == Ok(expected.balance_zat),
             history_count,
-            history_matches,
+            // The stream counts an excess row even though we discard it.
+            history_matches: history_matches && history_count == expected.history.len() as u64,
             mined_transactions_match,
         })
     }
@@ -362,6 +385,7 @@ mod tests {
     }
 
     async fn restore_report(
+        history_len: usize,
         adjust: impl FnOnce(&mut MockStreamer),
     ) -> Result<(bool, Value), Box<dyn Error>> {
         let mut streamer = MockStreamer::new(RangeEnding::Clean);
@@ -372,7 +396,7 @@ mod tests {
             height: 249,
         };
         let txid = decode_transaction(&tx.data)?.transaction_id();
-        streamer.transparent_txs.push(tx.clone());
+        streamer.transparent_txs.resize(history_len, tx.clone());
         streamer
             .transactions
             .insert(encode_internal_transaction_id(txid).to_vec(), tx);
@@ -381,11 +405,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let fixture = dir.path().join("restore.json");
         let report = dir.path().join("report.json");
+        let row = json!({"height": 249, "txid": encode_rpc_transaction_id_hex(txid)});
         let expected = json!({
             "chain_name": "main", "from_height": 249, "tip_height": 250,
             "tip_hash_hex": "00000000000000fa".repeat(4),
             "wallets": [{"address": "fixture-address", "balance_zat": 42,
-                         "history": [{"height": 249, "txid": encode_rpc_transaction_id_hex(txid)}]}]
+                         "history": vec![row; history_len]}]
         });
         fs::write(&fixture, serde_json::to_vec(&expected)?)?;
         let cli = Cli::try_parse_from([
@@ -412,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn certified_report_serializes_terminal_state_and_method_samples()
     -> Result<(), Box<dyn Error>> {
-        let (success, report) = restore_report(|_| {}).await?;
+        let (success, report) = restore_report(1, |_| {}).await?;
         assert!(success, "{report}");
         assert_eq!(report["restore"]["certified"], true);
         assert_eq!(report["wallet_results"][0]["complete"], true);
@@ -442,7 +467,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_stops_at_the_first_excess_row() -> Result<(), Box<dyn Error>> {
-        let (success, report) = restore_report(|server| {
+        let (success, report) = restore_report(1, |server| {
             server.transparent_txs.resize(3, RawTransaction::default());
         })
         .await?;
@@ -453,18 +478,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_history_stops_before_the_next_row() -> Result<(), Box<dyn Error>> {
+        let (success, report) = restore_report(1, |server| {
+            server.transparent_txs[0]
+                .data
+                .resize(super::MAX_REPLY_SET_BYTES, 0);
+            server.transparent_txs.push(RawTransaction::default());
+        })
+        .await?;
+        assert!(!success);
+        assert_eq!(report["wallet_failures"]["history_mismatch"], 1);
+        let terminal = &report["wallet_results"][0]["terminal"];
+        assert_eq!(terminal["history_count"], 1);
+        assert_eq!(terminal["mined_transactions_match"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_mined_replies_stop_at_the_byte_budget() -> Result<(), Box<dyn Error>> {
+        let (success, report) = restore_report(6, |server| {
+            for tx in server.transactions.values_mut() {
+                tx.data.resize(super::MAX_REPLY_SET_BYTES / 5 + 1, 0);
+            }
+        })
+        .await?;
+        assert!(!success);
+        assert_eq!(report["wallet_failures"]["mined_transaction_mismatch"], 1);
+        assert_eq!(
+            report["wallet_results"][0]["terminal"]["history_matches"],
+            true
+        );
+        assert_eq!(report["rpcs"]["GetTransaction"]["requests"], 5);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_certification_preserves_the_report() -> Result<(), Box<dyn Error>> {
-        let (success, report) = restore_report(|server| server.transparent_balance = 43).await?;
+        let (success, report) = restore_report(1, |server| server.transparent_balance = 43).await?;
         assert!(!success);
         assert_eq!(report["wallets_completed"], 0);
         assert_eq!(report["wallet_failures"]["balance_mismatch"], 1);
-        let (success, report) = restore_report(|server| server.transparent_txs.clear()).await?;
+        let (success, report) = restore_report(1, |server| server.transparent_txs.clear()).await?;
         assert!(!success);
         assert_eq!(
             report["wallet_results"][0]["terminal"]["history_matches"],
             false
         );
-        let (success, report) = restore_report(|server| {
+        let (success, report) = restore_report(1, |server| {
             for tx in server.transactions.values_mut() {
                 tx.height = 0;
             }
@@ -473,7 +533,7 @@ mod tests {
         assert!(!success);
         assert_eq!(report["wallet_failures"]["mined_transaction_mismatch"], 1);
         let (success, report) =
-            restore_report(|server| server.subsequent_tip = Some(Ok(vec![3; 32]))).await?;
+            restore_report(1, |server| server.subsequent_tip = Some(Ok(vec![3; 32]))).await?;
         assert!(!success);
         assert_eq!(report["restore"]["fixed_tip"], false);
         Ok(())

@@ -986,6 +986,12 @@ in launch order. A failed wallet or a changed or unavailable closing tip
 sets `restore.certified` to false. The command writes the report and exits
 nonzero. Without the fixture, the report omits `restore`.
 
+Each wallet can retain up to 8 MiB of history replies and 8 MiB of mined
+transaction replies, including row storage. If a reply exceeds the remaining
+budget, the harness stops reading that set and reports `history_mismatch` or
+`mined_transaction_mismatch`, respectively. The history count includes the
+reply that stopped the stream.
+
 This checks the endpoint's transparent wallet answers. The harness does
 not scan shielded notes or reconstruct a wallet database. Matching tip
 probes cannot rule out a temporary fork between them.
