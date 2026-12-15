@@ -1390,98 +1390,161 @@ async fn settle_address_txs_from_live(
     append_settled_address_tx_chunks(txn, schema, &grouped).await
 }
 
+struct ExistingLastChunk {
+    first_h: i64,
+    first_tx: i64,
+    last_h: u32,
+    last_tx: u32,
+    entry_count: usize,
+    entries: Vec<u8>,
+}
+
+#[derive(Default)]
+struct SettledChunkUpdateBatch {
+    lock_hashes: Vec<[u8; 32]>,
+    first_heights: Vec<i64>,
+    first_tx_indices: Vec<i64>,
+    last_heights: Vec<i64>,
+    last_tx_indices: Vec<i64>,
+    entry_counts: Vec<i16>,
+    entries: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct SettledChunkInsertBatch {
+    lock_hashes: Vec<[u8; 32]>,
+    first_heights: Vec<i64>,
+    first_tx_indices: Vec<i64>,
+    last_heights: Vec<i64>,
+    last_tx_indices: Vec<i64>,
+    entry_counts: Vec<i16>,
+    entries: Vec<Vec<u8>>,
+}
+
 async fn append_settled_address_tx_chunks(
     txn: &Transaction<'_>,
     schema: &str,
     grouped: &BTreeMap<TransparentLockHash, Vec<(u32, u32, TransactionId)>>,
 ) -> Result<(), PostgresStoreError> {
+    let lock_hashes: Vec<[u8; 32]> = grouped
+        .iter()
+        .filter(|(_, entries)| !entries.is_empty())
+        .map(|(lock_hash, _)| lock_hash.as_bytes())
+        .collect();
+    if lock_hashes.is_empty() {
+        return Ok(());
+    }
+    let mut existing = lock_last_settled_chunks(txn, schema, &lock_hashes).await?;
+    let (updates, inserts) = build_settled_chunk_batches(grouped, &mut existing)?;
+    execute_settled_chunk_updates(txn, schema, &updates).await?;
+    execute_settled_chunk_inserts(txn, schema, &inserts).await
+}
+
+async fn lock_last_settled_chunks(
+    txn: &Transaction<'_>,
+    schema: &str,
+    lock_hashes: &[[u8; 32]],
+) -> Result<BTreeMap<TransparentLockHash, ExistingLastChunk>, PostgresStoreError> {
+    let lock_slices: Vec<&[u8]> = lock_hashes.iter().map(<[u8; 32]>::as_slice).collect();
+    let rows = txn
+        .query_typed(
+            &format!(
+                "SELECT req.lock_hash, c.first_height, c.first_tx_index,
+                        c.last_height, c.last_tx_index, c.entry_count, c.entries
+                 FROM unnest($1::bytea[]) WITH ORDINALITY AS req(lock_hash, ord)
+                 JOIN LATERAL (
+                     SELECT satc.first_height, satc.first_tx_index,
+                            satc.last_height, satc.last_tx_index, satc.entry_count, satc.entries
+                     FROM {schema}.settled_address_tx_chunk AS satc
+                     WHERE satc.lock_hash = req.lock_hash
+                     ORDER BY satc.first_height DESC, satc.first_tx_index DESC
+                     LIMIT 1
+                     FOR UPDATE
+                 ) AS c ON TRUE
+                 ORDER BY req.ord ASC"
+            ),
+            &[(&lock_slices, Type::BYTEA_ARRAY)],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("locking last settled_address_tx_chunk", &err))?;
+
+    let mut existing = BTreeMap::new();
+    for row in rows {
+        let lock_hash = TransparentLockHash::from_bytes(slice_to_32(row.get(0), "lock_hash")?);
+        let entry_count = usize::try_from(row.get::<_, i16>(5)).map_err(|_| {
+            PostgresStoreError::wallet_corrupt("negative settled_address_tx_chunk entry_count")
+        })?;
+        let chunk = ExistingLastChunk {
+            first_h: row.get(1),
+            first_tx: row.get(2),
+            last_h: i64_to_u32(row.get(3), "last_height")?,
+            last_tx: i64_to_u32(row.get(4), "last_tx_index")?,
+            entry_count,
+            entries: row.get(6),
+        };
+        if existing.insert(lock_hash, chunk).is_some() {
+            return Err(PostgresStoreError::wallet_corrupt(
+                "duplicate last settled_address_tx_chunk row",
+            ));
+        }
+    }
+    Ok(existing)
+}
+
+fn build_settled_chunk_batches(
+    grouped: &BTreeMap<TransparentLockHash, Vec<(u32, u32, TransactionId)>>,
+    existing: &mut BTreeMap<TransparentLockHash, ExistingLastChunk>,
+) -> Result<(SettledChunkUpdateBatch, SettledChunkInsertBatch), PostgresStoreError> {
+    let mut updates = SettledChunkUpdateBatch::default();
+    let mut inserts = SettledChunkInsertBatch::default();
     for (lock_hash, entries) in grouped {
         if entries.is_empty() {
             continue;
         }
         let lock_bytes = lock_hash.as_bytes();
-        let remaining = append_to_last_settled_chunk(txn, schema, &lock_bytes, entries).await?;
-        insert_new_settled_chunks(txn, schema, &lock_bytes, remaining).await?;
+        let remaining = if let Some(mut last_chunk) = existing.remove(lock_hash) {
+            if (entries[0].0, entries[0].1) <= (last_chunk.last_h, last_chunk.last_tx) {
+                return Err(PostgresStoreError::wallet_corrupt(
+                    "settling address transaction precedes existing settled chunk",
+                ));
+            }
+            if last_chunk.entry_count < WALLET_ADDRESS_TX_CHUNK_ENTRIES {
+                let take =
+                    (WALLET_ADDRESS_TX_CHUNK_ENTRIES - last_chunk.entry_count).min(entries.len());
+                let (head, tail) = entries.split_at(take);
+                last_chunk
+                    .entries
+                    .reserve(head.len() * WALLET_PACKED_ENTRY_BYTES);
+                for &(h, tx_idx, txid) in head {
+                    encode_packed_tx_entry(h, tx_idx, txid, &mut last_chunk.entries);
+                }
+                let new_count =
+                    i16::try_from(last_chunk.entry_count + head.len()).map_err(|_| {
+                        PostgresStoreError::wallet_corrupt("chunk entry_count overflow")
+                    })?;
+                let (new_last_h, new_last_tx, _) = head[head.len() - 1];
+                updates.lock_hashes.push(lock_bytes);
+                updates.first_heights.push(last_chunk.first_h);
+                updates.first_tx_indices.push(last_chunk.first_tx);
+                updates.last_heights.push(u32_to_i64(new_last_h));
+                updates.last_tx_indices.push(u32_to_i64(new_last_tx));
+                updates.entry_counts.push(new_count);
+                updates.entries.push(last_chunk.entries);
+                tail
+            } else {
+                entries.as_slice()
+            }
+        } else {
+            entries.as_slice()
+        };
+        push_new_settled_chunks(&mut inserts, lock_bytes, remaining)?;
     }
-    Ok(())
+    Ok((updates, inserts))
 }
 
-async fn append_to_last_settled_chunk<'a>(
-    txn: &Transaction<'_>,
-    schema: &str,
-    lock_bytes: &[u8; 32],
-    entries: &'a [(u32, u32, TransactionId)],
-) -> Result<&'a [(u32, u32, TransactionId)], PostgresStoreError> {
-    let existing = txn
-        .query_typed_opt(
-            &format!(
-                "SELECT first_height, first_tx_index, last_height, last_tx_index,
-                        entry_count, entries
-                 FROM {schema}.settled_address_tx_chunk
-                 WHERE lock_hash = $1
-                 ORDER BY first_height DESC, first_tx_index DESC
-                 LIMIT 1
-                 FOR UPDATE"
-            ),
-            &[(&lock_bytes.as_slice(), Type::BYTEA)],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("locking last settled_address_tx_chunk", &err))?;
-
-    let Some(last_chunk) = existing else {
-        return Ok(entries);
-    };
-    let first_h: i64 = last_chunk.get(0);
-    let first_tx: i64 = last_chunk.get(1);
-    let last_h = i64_to_u32(last_chunk.get(2), "last_height")?;
-    let last_tx = i64_to_u32(last_chunk.get(3), "last_tx_index")?;
-    let entry_count = usize::try_from(last_chunk.get::<_, i16>(4)).map_err(|_| {
-        PostgresStoreError::wallet_corrupt("negative settled_address_tx_chunk entry_count")
-    })?;
-    if (entries[0].0, entries[0].1) <= (last_h, last_tx) {
-        return Err(PostgresStoreError::wallet_corrupt(
-            "settling address transaction precedes existing settled chunk",
-        ));
-    }
-    if entry_count >= WALLET_ADDRESS_TX_CHUNK_ENTRIES {
-        return Ok(entries);
-    }
-    let take = (WALLET_ADDRESS_TX_CHUNK_ENTRIES - entry_count).min(entries.len());
-    let (head, tail) = entries.split_at(take);
-    let mut buf: Vec<u8> = last_chunk.get(5);
-    buf.reserve(head.len() * WALLET_PACKED_ENTRY_BYTES);
-    for &(h, tx_idx, txid) in head {
-        encode_packed_tx_entry(h, tx_idx, txid, &mut buf);
-    }
-    let new_count = i16::try_from(entry_count + head.len())
-        .map_err(|_| PostgresStoreError::wallet_corrupt("chunk entry_count overflow"))?;
-    let (new_last_h, new_last_tx, _) = head[head.len() - 1];
-    txn.execute_typed(
-        &format!(
-            "UPDATE {schema}.settled_address_tx_chunk
-             SET last_height = $4, last_tx_index = $5,
-                 entry_count = $6, entries = $7
-             WHERE lock_hash = $1 AND first_height = $2 AND first_tx_index = $3"
-        ),
-        &[
-            (&lock_bytes.as_slice(), Type::BYTEA),
-            (&first_h, Type::INT8),
-            (&first_tx, Type::INT8),
-            (&u32_to_i64(new_last_h), Type::INT8),
-            (&u32_to_i64(new_last_tx), Type::INT8),
-            (&new_count, Type::INT2),
-            (&buf.as_slice(), Type::BYTEA),
-        ],
-    )
-    .await
-    .map_err(|err| PostgresStoreError::sql("updating settled_address_tx_chunk", &err))?;
-    Ok(tail)
-}
-
-async fn insert_new_settled_chunks(
-    txn: &Transaction<'_>,
-    schema: &str,
-    lock_bytes: &[u8; 32],
+fn push_new_settled_chunks(
+    inserts: &mut SettledChunkInsertBatch,
+    lock_bytes: [u8; 32],
     remaining: &[(u32, u32, TransactionId)],
 ) -> Result<(), PostgresStoreError> {
     for chunk in remaining.chunks(WALLET_ADDRESS_TX_CHUNK_ENTRIES) {
@@ -1493,26 +1556,107 @@ async fn insert_new_settled_chunks(
         let last = chunk[chunk.len() - 1];
         let count_i16 = i16::try_from(chunk.len())
             .map_err(|_| PostgresStoreError::wallet_corrupt("chunk entry_count overflow"))?;
-        txn.execute_typed(
+        inserts.lock_hashes.push(lock_bytes);
+        inserts.first_heights.push(u32_to_i64(first.0));
+        inserts.first_tx_indices.push(u32_to_i64(first.1));
+        inserts.last_heights.push(u32_to_i64(last.0));
+        inserts.last_tx_indices.push(u32_to_i64(last.1));
+        inserts.entry_counts.push(count_i16);
+        inserts.entries.push(buf);
+    }
+    Ok(())
+}
+
+async fn execute_settled_chunk_updates(
+    txn: &Transaction<'_>,
+    schema: &str,
+    updates: &SettledChunkUpdateBatch,
+) -> Result<(), PostgresStoreError> {
+    if updates.lock_hashes.is_empty() {
+        return Ok(());
+    }
+    let lock_slices: Vec<&[u8]> = updates
+        .lock_hashes
+        .iter()
+        .map(<[u8; 32]>::as_slice)
+        .collect();
+    let entry_slices: Vec<&[u8]> = updates.entries.iter().map(Vec::as_slice).collect();
+    let updated_rows = txn
+        .execute_typed(
             &format!(
-                "INSERT INTO {schema}.settled_address_tx_chunk (
-                     lock_hash, first_height, first_tx_index, last_height, last_tx_index,
-                     entry_count, entries
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+                "UPDATE {schema}.settled_address_tx_chunk AS satc
+                 SET last_height = u.last_height,
+                     last_tx_index = u.last_tx_index,
+                     entry_count = u.entry_count,
+                     entries = u.entries
+                 FROM unnest(
+                     $1::bytea[], $2::int8[], $3::int8[],
+                     $4::int8[], $5::int8[], $6::int2[], $7::bytea[]
+                 ) AS u(
+                     lock_hash, first_height, first_tx_index,
+                     last_height, last_tx_index, entry_count, entries
+                 )
+                 WHERE satc.lock_hash = u.lock_hash
+                   AND satc.first_height = u.first_height
+                   AND satc.first_tx_index = u.first_tx_index"
             ),
             &[
-                (&lock_bytes.as_slice(), Type::BYTEA),
-                (&u32_to_i64(first.0), Type::INT8),
-                (&u32_to_i64(first.1), Type::INT8),
-                (&u32_to_i64(last.0), Type::INT8),
-                (&u32_to_i64(last.1), Type::INT8),
-                (&count_i16, Type::INT2),
-                (&buf.as_slice(), Type::BYTEA),
+                (&lock_slices, Type::BYTEA_ARRAY),
+                (&updates.first_heights, Type::INT8_ARRAY),
+                (&updates.first_tx_indices, Type::INT8_ARRAY),
+                (&updates.last_heights, Type::INT8_ARRAY),
+                (&updates.last_tx_indices, Type::INT8_ARRAY),
+                (&updates.entry_counts, Type::INT2_ARRAY),
+                (&entry_slices, Type::BYTEA_ARRAY),
             ],
         )
         .await
-        .map_err(|err| PostgresStoreError::sql("inserting settled_address_tx_chunk", &err))?;
+        .map_err(|err| PostgresStoreError::sql("updating settled_address_tx_chunk", &err))?;
+    if updated_rows != u64::try_from(updates.lock_hashes.len()).unwrap_or(u64::MAX) {
+        return Err(PostgresStoreError::wallet_corrupt(
+            "settled_address_tx_chunk batch update affected unexpected row count",
+        ));
     }
+    Ok(())
+}
+
+async fn execute_settled_chunk_inserts(
+    txn: &Transaction<'_>,
+    schema: &str,
+    inserts: &SettledChunkInsertBatch,
+) -> Result<(), PostgresStoreError> {
+    if inserts.lock_hashes.is_empty() {
+        return Ok(());
+    }
+    let lock_slices: Vec<&[u8]> = inserts
+        .lock_hashes
+        .iter()
+        .map(<[u8; 32]>::as_slice)
+        .collect();
+    let entry_slices: Vec<&[u8]> = inserts.entries.iter().map(Vec::as_slice).collect();
+    txn.execute_typed(
+        &format!(
+            "INSERT INTO {schema}.settled_address_tx_chunk (
+                 lock_hash, first_height, first_tx_index,
+                 last_height, last_tx_index, entry_count, entries
+             )
+             SELECT * FROM unnest(
+                 $1::bytea[], $2::int8[], $3::int8[],
+                 $4::int8[], $5::int8[], $6::int2[], $7::bytea[]
+             )"
+        ),
+        &[
+            (&lock_slices, Type::BYTEA_ARRAY),
+            (&inserts.first_heights, Type::INT8_ARRAY),
+            (&inserts.first_tx_indices, Type::INT8_ARRAY),
+            (&inserts.last_heights, Type::INT8_ARRAY),
+            (&inserts.last_tx_indices, Type::INT8_ARRAY),
+            (&inserts.entry_counts, Type::INT2_ARRAY),
+            (&entry_slices, Type::BYTEA_ARRAY),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting settled_address_tx_chunk", &err))?;
     Ok(())
 }
 

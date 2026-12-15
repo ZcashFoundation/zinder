@@ -1700,3 +1700,1080 @@ pub(crate) async fn read_control_in_txn(
     }
     Ok(admitted_control.clone())
 }
+
+fn deduplicate_preserving_order<K: Ord + Copy>(keys: &[K]) -> (Vec<K>, Vec<usize>) {
+    let mut unique = Vec::with_capacity(keys.len());
+    let mut index_map = BTreeMap::new();
+    let mut order = Vec::with_capacity(keys.len());
+    for &key in keys {
+        let idx = *index_map.entry(key).or_insert_with(|| {
+            let next = unique.len();
+            unique.push(key);
+            next
+        });
+        order.push(idx);
+    }
+    (unique, order)
+}
+
+fn expand_ordered<T: Clone>(
+    unique_outcomes: &[T],
+    order: &[usize],
+    operation: &'static str,
+) -> Result<Vec<T>, PostgresStoreError> {
+    let mut out = Vec::with_capacity(order.len());
+    for &idx in order {
+        let entry = unique_outcomes.get(idx).cloned().ok_or_else(|| {
+            PostgresStoreError::wallet_corrupt(format!("{operation} missing deduplicated index"))
+        })?;
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn validate_ordinality_batch(
+    ctx: ReadTxnContext<'_>,
+    rows: &[Row],
+    expected_len: usize,
+    operation: &'static str,
+) -> Result<BlockHeight, PostgresStoreError> {
+    let first = rows.first().ok_or_else(|| {
+        PostgresStoreError::wallet_corrupt(format!("{operation} returned zero rows"))
+    })?;
+    let settled_height = ctx.validate_row(first)?;
+    if rows.len() != expected_len {
+        return Err(PostgresStoreError::wallet_corrupt(format!(
+            "{operation} returned {} rows for {expected_len} unique keys along pinned fork",
+            rows.len()
+        )));
+    }
+    for (idx, row) in rows.iter().enumerate() {
+        let expected_ord = i64::try_from(idx + 1).map_err(|_| {
+            PostgresStoreError::wallet_corrupt(format!("{operation} ordinality overflow"))
+        })?;
+        let observed_ord: Option<i64> = row.get("ord");
+        if observed_ord != Some(expected_ord) {
+            return Err(PostgresStoreError::wallet_corrupt(format!(
+                "{operation} ordinality mismatch: expected {expected_ord}, got {observed_ord:?}"
+            )));
+        }
+    }
+    Ok(settled_height)
+}
+
+pub(crate) async fn read_unspent_outputs_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: ForkQuery<'_>,
+    keys: &[WalletOutpointKey],
+) -> Result<Vec<Option<StoredWalletUnspentOutput>>, PostgresStoreError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(keys);
+    let sql = batched_unspent_outputs_sql(ctx.schema, fork, ctx.expected_build_state);
+    let txids: Vec<[u8; 32]> = unique
+        .iter()
+        .map(|k| k.outpoint().transaction_id.as_bytes())
+        .collect();
+    let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
+    let idxs: Vec<i64> = unique
+        .iter()
+        .map(|k| u32_to_i64(k.outpoint().output_index))
+        .collect();
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork,
+    };
+    let mut params = Vec::with_capacity(7);
+    prefix.push_to(&mut params);
+    params.push((&txid_slices, Type::BYTEA_ARRAY));
+    params.push((&idxs, Type::INT8_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading wallet unspent outputs", &sql, &params)
+        .await?;
+    let _ = validate_ordinality_batch(ctx, &rows, unique.len(), "reading wallet unspent outputs")?;
+    let mut decoded = Vec::with_capacity(unique.len());
+    for ((txid, &output_index), row) in txids.iter().zip(&idxs).zip(&rows) {
+        decoded.push(decode_batched_unspent_row(row, txid, output_index)?);
+    }
+    expand_ordered(&decoded, &order, "reading wallet unspent outputs")
+}
+
+fn batched_unspent_outputs_sql(
+    schema: &str,
+    fork: ForkQuery<'_>,
+    expected: ExpectedBuildState,
+) -> String {
+    let p_txids = fork.next_param();
+    let p_idxs = p_txids + 1;
+    let spent_pred = fork.live_block_hash_pred("lso");
+    let created_pred = fork.live_block_hash_pred("lco");
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             EXISTS (
+                 SELECT 1
+                 FROM {schema}.live_spent_output AS lso
+                 WHERE fv.is_valid AND {spent_pred}
+                   AND lso.creating_txid = req.creating_txid
+                   AND lso.output_index = req.output_index
+             ) AS is_spent,
+             suo.encoded_lock AS s_lock, suo.creating_height AS s_height,
+             suo.creating_tx_index AS s_tx_index, suo.value_zat AS s_value,
+             lco.encoded_lock AS l_lock, lco.creating_height AS l_height,
+             lco.creating_tx_index AS l_tx_index, lco.value_zat AS l_value
+         FROM fork_valid AS fv
+         LEFT JOIN unnest(${p_txids}::bytea[], ${p_idxs}::int8[]) WITH ORDINALITY
+             AS req(creating_txid, output_index, ord) ON fv.is_valid
+         LEFT JOIN {schema}.settled_unspent_output AS suo
+             ON fv.is_valid AND suo.creating_txid = req.creating_txid AND suo.output_index = req.output_index
+         LEFT JOIN {schema}.live_created_output AS lco
+             ON fv.is_valid AND {created_pred}
+            AND lco.creating_txid = req.creating_txid AND lco.output_index = req.output_index
+         ORDER BY req.ord ASC NULLS LAST",
+        fork.cte_sql(schema, expected),
+    )
+}
+
+fn decode_batched_unspent_row(
+    row: &Row,
+    txid: &[u8; 32],
+    output_index: i64,
+) -> Result<Option<StoredWalletUnspentOutput>, PostgresStoreError> {
+    let is_spent: bool = row.get("is_spent");
+    if is_spent {
+        return Ok(None);
+    }
+    let settled_lock: Option<&[u8]> = row.get("s_lock");
+    let live_lock: Option<&[u8]> = row.get("l_lock");
+    match (settled_lock, live_lock) {
+        (Some(_), Some(_)) => Err(PostgresStoreError::wallet_corrupt(
+            "outpoint exists in both settled_unspent_output and pinned live_created_output",
+        )),
+        (Some(lock), None) => Ok(Some(decode_physical_unspent_row(PhysicalUnspentRow {
+            txid_bytes: txid,
+            output_index_raw: output_index,
+            encoded_lock: lock,
+            creating_height_raw: row
+                .get::<_, Option<i64>>("s_height")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_height"))?,
+            creating_tx_index_raw: row
+                .get::<_, Option<i64>>("s_tx_index")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_tx_index"))?,
+            value_zat_raw: row
+                .get::<_, Option<i64>>("s_value")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_value"))?,
+        })?)),
+        (None, Some(lock)) => Ok(Some(decode_physical_unspent_row(PhysicalUnspentRow {
+            txid_bytes: txid,
+            output_index_raw: output_index,
+            encoded_lock: lock,
+            creating_height_raw: row
+                .get::<_, Option<i64>>("l_height")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_height"))?,
+            creating_tx_index_raw: row
+                .get::<_, Option<i64>>("l_tx_index")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_tx_index"))?,
+            value_zat_raw: row
+                .get::<_, Option<i64>>("l_value")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_value"))?,
+        })?)),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) async fn read_unspent_outputs_by_address_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: ForkQuery<'_>,
+    keys: &[WalletAddressUnspentOutputKey],
+) -> Result<Vec<bool>, PostgresStoreError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(keys);
+    let sql = batched_unspent_by_address_sql(ctx.schema, fork, ctx.expected_build_state);
+    let txids: Vec<[u8; 32]> = unique
+        .iter()
+        .map(|k| k.outpoint().transaction_id.as_bytes())
+        .collect();
+    let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
+    let idxs: Vec<i64> = unique
+        .iter()
+        .map(|k| u32_to_i64(k.outpoint().output_index))
+        .collect();
+    let locks: Vec<[u8; 32]> = unique.iter().map(|k| k.lock_hash().as_bytes()).collect();
+    let lock_slices: Vec<&[u8]> = locks.iter().map(<[u8; 32]>::as_slice).collect();
+    let heights: Vec<i64> = unique
+        .iter()
+        .map(|k| u32_to_i64(k.creation_height().value()))
+        .collect();
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork,
+    };
+    let mut params = Vec::with_capacity(9);
+    prefix.push_to(&mut params);
+    params.push((&txid_slices, Type::BYTEA_ARRAY));
+    params.push((&idxs, Type::INT8_ARRAY));
+    params.push((&lock_slices, Type::BYTEA_ARRAY));
+    params.push((&heights, Type::INT8_ARRAY));
+
+    let rows = ctx
+        .query_typed(
+            "reading wallet address unspent output indexes",
+            &sql,
+            &params,
+        )
+        .await?;
+    let _ = validate_ordinality_batch(
+        ctx,
+        &rows,
+        unique.len(),
+        "reading wallet address unspent output indexes",
+    )?;
+    let mut decoded = Vec::with_capacity(unique.len());
+    for row in &rows {
+        let is_spent: bool = row.get("is_spent");
+        let has_settled: bool = row.get("has_settled");
+        let has_live: bool = row.get("has_live");
+        if has_settled && has_live {
+            return Err(PostgresStoreError::wallet_corrupt(
+                "address unspent outpoint exists in both settled and live tables",
+            ));
+        }
+        decoded.push(!is_spent && (has_settled || has_live));
+    }
+    expand_ordered(
+        &decoded,
+        &order,
+        "reading wallet address unspent output indexes",
+    )
+}
+
+fn batched_unspent_by_address_sql(
+    schema: &str,
+    fork: ForkQuery<'_>,
+    expected: ExpectedBuildState,
+) -> String {
+    let p_txids = fork.next_param();
+    let p_idxs = p_txids + 1;
+    let p_locks = p_txids + 2;
+    let p_heights = p_txids + 3;
+    let spent_pred = fork.live_block_hash_pred("lso");
+    let created_pred = fork.live_block_hash_pred("lco");
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             EXISTS (
+                 SELECT 1
+                 FROM {schema}.live_spent_output AS lso
+                 WHERE fv.is_valid AND {spent_pred}
+                   AND lso.creating_txid = req.creating_txid
+                   AND lso.output_index = req.output_index
+             ) AS is_spent,
+             EXISTS (
+                 SELECT 1
+                 FROM {schema}.settled_unspent_output AS suo
+                 WHERE fv.is_valid
+                   AND suo.creating_txid = req.creating_txid
+                   AND suo.output_index = req.output_index
+                   AND suo.lock_hash = req.lock_hash
+                   AND suo.creating_height = req.creating_height
+             ) AS has_settled,
+             EXISTS (
+                 SELECT 1
+                 FROM {schema}.live_created_output AS lco
+                 WHERE fv.is_valid AND {created_pred}
+                   AND lco.creating_txid = req.creating_txid
+                   AND lco.output_index = req.output_index
+                   AND lco.lock_hash = req.lock_hash
+                   AND lco.creating_height = req.creating_height
+             ) AS has_live
+         FROM fork_valid AS fv
+         LEFT JOIN unnest(
+             ${p_txids}::bytea[], ${p_idxs}::int8[], ${p_locks}::bytea[], ${p_heights}::int8[]
+         ) WITH ORDINALITY AS req(creating_txid, output_index, lock_hash, creating_height, ord)
+             ON fv.is_valid
+         ORDER BY req.ord ASC NULLS LAST",
+        fork.cte_sql(schema, expected),
+    )
+}
+
+pub(crate) async fn read_spent_outputs_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: ForkQuery<'_>,
+    keys: &[WalletOutpointKey],
+) -> Result<Vec<Option<StoredWalletSpentOutput>>, PostgresStoreError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(keys);
+    let sql = batched_spent_outputs_sql(ctx.schema, fork, ctx.expected_build_state);
+    let txids: Vec<[u8; 32]> = unique
+        .iter()
+        .map(|k| k.outpoint().transaction_id.as_bytes())
+        .collect();
+    let txid_slices: Vec<&[u8]> = txids.iter().map(<[u8; 32]>::as_slice).collect();
+    let idxs: Vec<i64> = unique
+        .iter()
+        .map(|k| u32_to_i64(k.outpoint().output_index))
+        .collect();
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork,
+    };
+    let mut params = Vec::with_capacity(7);
+    prefix.push_to(&mut params);
+    params.push((&txid_slices, Type::BYTEA_ARRAY));
+    params.push((&idxs, Type::INT8_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading wallet spent outputs", &sql, &params)
+        .await?;
+    let _ = validate_ordinality_batch(ctx, &rows, unique.len(), "reading wallet spent outputs")?;
+    let mut decoded = Vec::with_capacity(unique.len());
+    for row in &rows {
+        decoded.push(decode_batched_spent_row(row)?);
+    }
+    expand_ordered(&decoded, &order, "reading wallet spent outputs")
+}
+
+fn batched_spent_outputs_sql(
+    schema: &str,
+    fork: ForkQuery<'_>,
+    expected: ExpectedBuildState,
+) -> String {
+    let p_txids = fork.next_param();
+    let p_idxs = p_txids + 1;
+    let spent_pred = fork.live_block_hash_pred("lso");
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             sso.spending_txid AS s_txid, sso.spending_height AS s_height,
+             sso.spending_tx_index AS s_tx_index, sso.input_index AS s_input_index,
+             sso.input_kind AS s_input_kind,
+             lso.spending_txid AS l_txid, lso.spending_height AS l_height,
+             lso.spending_tx_index AS l_tx_index, lso.input_index AS l_input_index,
+             lso.input_kind AS l_input_kind
+         FROM fork_valid AS fv
+         LEFT JOIN unnest(${p_txids}::bytea[], ${p_idxs}::int8[]) WITH ORDINALITY
+             AS req(creating_txid, output_index, ord) ON fv.is_valid
+         LEFT JOIN {schema}.settled_spent_output AS sso
+             ON fv.is_valid AND sso.creating_txid = req.creating_txid AND sso.output_index = req.output_index
+         LEFT JOIN {schema}.live_spent_output AS lso
+             ON fv.is_valid AND {spent_pred}
+            AND lso.creating_txid = req.creating_txid AND lso.output_index = req.output_index
+         ORDER BY req.ord ASC NULLS LAST",
+        fork.cte_sql(schema, expected),
+    )
+}
+
+fn decode_batched_spent_row(
+    row: &Row,
+) -> Result<Option<StoredWalletSpentOutput>, PostgresStoreError> {
+    let settled_txid: Option<&[u8]> = row.get("s_txid");
+    let live_txid: Option<&[u8]> = row.get("l_txid");
+    match (settled_txid, live_txid) {
+        (Some(_), Some(_)) => Err(PostgresStoreError::wallet_corrupt(
+            "outpoint exists in both settled_spent_output and pinned live_spent_output",
+        )),
+        (Some(txid_bytes), None) => Ok(Some(decode_physical_spent_row(
+            txid_bytes,
+            row.get::<_, Option<i64>>("s_height")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_height"))?,
+            row.get::<_, Option<i64>>("s_tx_index")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_tx_index"))?,
+            row.get::<_, Option<i64>>("s_input_index")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_input_index"))?,
+            row.get::<_, Option<i16>>("s_input_kind")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing s_input_kind"))?,
+        )?)),
+        (None, Some(txid_bytes)) => Ok(Some(decode_physical_spent_row(
+            txid_bytes,
+            row.get::<_, Option<i64>>("l_height")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_height"))?,
+            row.get::<_, Option<i64>>("l_tx_index")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_tx_index"))?,
+            row.get::<_, Option<i64>>("l_input_index")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_input_index"))?,
+            row.get::<_, Option<i16>>("l_input_kind")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing l_input_kind"))?,
+        )?)),
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) async fn read_address_transactions_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: ForkQuery<'_>,
+    keys: &[WalletAddressTransactionKey],
+) -> Result<Vec<Option<TransactionId>>, PostgresStoreError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(keys);
+    let sql = batched_address_transactions_sql(ctx.schema, fork, ctx.expected_build_state);
+    let locks: Vec<[u8; 32]> = unique.iter().map(|k| k.lock_hash().as_bytes()).collect();
+    let lock_slices: Vec<&[u8]> = locks.iter().map(<[u8; 32]>::as_slice).collect();
+    let heights: Vec<i64> = unique
+        .iter()
+        .map(|k| u32_to_i64(k.block_height().value()))
+        .collect();
+    let tx_idxs: Vec<i64> = unique
+        .iter()
+        .map(|k| u32_to_i64(k.tx_index_in_block()))
+        .collect();
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork,
+    };
+    let mut params = Vec::with_capacity(8);
+    prefix.push_to(&mut params);
+    params.push((&lock_slices, Type::BYTEA_ARRAY));
+    params.push((&heights, Type::INT8_ARRAY));
+    params.push((&tx_idxs, Type::INT8_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading wallet address transactions", &sql, &params)
+        .await?;
+    let settled_height = validate_ordinality_batch(
+        ctx,
+        &rows,
+        unique.len(),
+        "reading wallet address transactions",
+    )?;
+    let mut decoded = Vec::with_capacity(unique.len());
+    for (&key, row) in unique.iter().zip(&rows) {
+        decoded.push(decode_batched_addr_tx_row(
+            row,
+            key,
+            settled_height,
+            ctx.pinned_tip.height,
+        )?);
+    }
+    expand_ordered(&decoded, &order, "reading wallet address transactions")
+}
+
+fn batched_address_transactions_sql(
+    schema: &str,
+    fork: ForkQuery<'_>,
+    expected: ExpectedBuildState,
+) -> String {
+    let p_locks = fork.next_param();
+    let p_heights = p_locks + 1;
+    let p_tx_idxs = p_locks + 2;
+    let lat_pred = fork.live_block_hash_pred("lat");
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             satc.entries, satc.entry_count,
+             lat.transaction_id
+         FROM fork_valid AS fv
+         LEFT JOIN unnest(${p_locks}::bytea[], ${p_heights}::int8[], ${p_tx_idxs}::int8[])
+             WITH ORDINALITY AS req(lock_hash, block_height, tx_index_in_block, ord)
+             ON fv.is_valid
+         LEFT JOIN LATERAL (
+             SELECT satc.entries, satc.entry_count, satc.last_height, satc.last_tx_index
+             FROM {schema}.settled_address_tx_chunk AS satc
+             WHERE fv.is_valid
+               AND req.block_height <= fv.settled_tip_height
+               AND satc.lock_hash = req.lock_hash
+               AND (satc.first_height, satc.first_tx_index) <= (req.block_height, req.tx_index_in_block)
+             ORDER BY satc.first_height DESC, satc.first_tx_index DESC
+             LIMIT 1
+         ) AS satc ON (satc.last_height, satc.last_tx_index) >= (req.block_height, req.tx_index_in_block)
+         LEFT JOIN {schema}.live_address_transaction AS lat
+             ON fv.is_valid
+            AND req.block_height > fv.settled_tip_height
+            AND req.block_height <= $1
+            AND {lat_pred}
+            AND lat.lock_hash = req.lock_hash
+            AND lat.block_height = req.block_height
+            AND lat.tx_index_in_block = req.tx_index_in_block
+         ORDER BY req.ord ASC NULLS LAST",
+        fork.cte_sql(schema, expected),
+    )
+}
+
+fn decode_batched_addr_tx_row(
+    row: &Row,
+    key: WalletAddressTransactionKey,
+    settled_height: BlockHeight,
+    pinned_height: BlockHeight,
+) -> Result<Option<TransactionId>, PostgresStoreError> {
+    if key.block_height() <= settled_height {
+        let Some(entries): Option<&[u8]> = row.get("entries") else {
+            return Ok(None);
+        };
+        let entry_count: i16 = row
+            .get::<_, Option<i16>>("entry_count")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing chunk entry_count"))?;
+        return find_txid_in_chunk(
+            entries,
+            entry_count,
+            key.block_height().value(),
+            key.tx_index_in_block(),
+        );
+    }
+    if key.block_height() <= pinned_height {
+        let maybe_txid: Option<&[u8]> = row.get("transaction_id");
+        return maybe_txid
+            .map(|bytes| {
+                Ok(TransactionId::from_bytes(slice_to_32(
+                    bytes,
+                    "transaction_id",
+                )?))
+            })
+            .transpose();
+    }
+    Ok(None)
+}
+
+pub(crate) async fn read_address_balances_vec_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: ForkQuery<'_>,
+    addresses: &[TransparentLockHash],
+) -> Result<Vec<Option<WalletAddressBalance>>, PostgresStoreError> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(addresses);
+    let sql = batched_address_balances_sql(ctx.schema, fork, ctx.expected_build_state);
+    let locks: Vec<[u8; 32]> = unique.iter().map(|a| a.as_bytes()).collect();
+    let lock_slices: Vec<&[u8]> = locks.iter().map(<[u8; 32]>::as_slice).collect();
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork,
+    };
+    let mut params = Vec::with_capacity(6);
+    prefix.push_to(&mut params);
+    params.push((&lock_slices, Type::BYTEA_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading wallet address balances", &sql, &params)
+        .await?;
+    let _ = validate_ordinality_batch(ctx, &rows, unique.len(), "reading wallet address balances")?;
+    let mut decoded = Vec::with_capacity(unique.len());
+    for (&lock_hash, row) in unique.iter().zip(&rows) {
+        let net_balance: i64 = row
+            .get::<_, Option<i64>>("net_balance")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing net_balance"))?;
+        decoded.push(decode_address_balance(lock_hash, net_balance)?);
+    }
+    expand_ordered(&decoded, &order, "reading wallet address balances")
+}
+
+fn batched_address_balances_sql(
+    schema: &str,
+    fork: ForkQuery<'_>,
+    expected: ExpectedBuildState,
+) -> String {
+    let p_locks = fork.next_param();
+    let delta_pred = fork.live_block_hash_pred("d");
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             (
+                 COALESCE(sab.balance_zat, 0)::INT8
+                 + COALESCE(deltas.delta_sum, 0)::INT8
+             ) AS net_balance
+         FROM fork_valid AS fv
+         LEFT JOIN unnest(${p_locks}::bytea[]) WITH ORDINALITY AS req(lock_hash, ord) ON fv.is_valid
+         LEFT JOIN {schema}.settled_address_balance AS sab
+             ON sab.lock_hash = req.lock_hash
+         LEFT JOIN (
+             SELECT d.lock_hash, SUM(d.balance_delta)::INT8 AS delta_sum
+             FROM {schema}.live_address_balance_delta AS d
+             WHERE {delta_pred}
+               AND d.lock_hash = ANY(${p_locks}::bytea[])
+             GROUP BY d.lock_hash
+         ) AS deltas ON deltas.lock_hash = req.lock_hash
+         ORDER BY req.ord ASC NULLS LAST",
+        fork.cte_sql(schema, expected),
+    )
+}
+
+pub(crate) async fn read_block_hashes_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: ForkQuery<'_>,
+    heights: &[BlockHeight],
+) -> Result<Vec<Option<WalletBlockHash>>, PostgresStoreError> {
+    if heights.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(heights);
+    let sql = batched_block_hashes_sql(ctx.schema, fork, ctx.expected_build_state);
+    let query_heights: Vec<i64> = unique.iter().map(|h| u32_to_i64(h.value())).collect();
+    let cand_hashes: Vec<Option<&[u8]>> = match fork {
+        ForkQuery::Recursive => Vec::new(),
+        ForkQuery::Cached(cached) => unique.iter().map(|&h| cached.hash_at(h)).collect(),
+    };
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork,
+    };
+    let mut params = Vec::with_capacity(7);
+    prefix.push_to(&mut params);
+    params.push((&query_heights, Type::INT8_ARRAY));
+    if matches!(fork, ForkQuery::Cached(_)) {
+        params.push((&cand_hashes, Type::BYTEA_ARRAY));
+    }
+
+    let rows = ctx
+        .query_typed("reading wallet block hashes", &sql, &params)
+        .await?;
+    let _ = validate_ordinality_batch(ctx, &rows, unique.len(), "reading wallet block hashes")?;
+    let mut decoded = Vec::with_capacity(unique.len());
+    for (&height, row) in unique.iter().zip(&rows) {
+        let s_hash: Option<&[u8]> = row.get("s_hash");
+        let l_hash: Option<&[u8]> = row.get("l_hash");
+        let maybe_hash = match (s_hash, l_hash) {
+            (Some(_), Some(_)) => {
+                return Err(PostgresStoreError::wallet_corrupt(
+                    "block height exists in both settled_block_hash and pinned_fork",
+                ));
+            }
+            (Some(hash), None) | (None, Some(hash)) => Some(hash),
+            (None, None) => None,
+        };
+        let block_hash_entry = maybe_hash
+            .map(|bytes| {
+                let block_hash = BlockHash::from_bytes(slice_to_32(bytes, "block_hash")?);
+                Ok::<_, PostgresStoreError>(WalletBlockHash::new(BlockId::new(height, block_hash)))
+            })
+            .transpose()?;
+        decoded.push(block_hash_entry);
+    }
+    expand_ordered(&decoded, &order, "reading wallet block hashes")
+}
+
+fn batched_block_hashes_sql(
+    schema: &str,
+    fork: ForkQuery<'_>,
+    expected: ExpectedBuildState,
+) -> String {
+    let p_heights = fork.next_param();
+    let p_cand = p_heights + 1;
+    let (unnest_clause, live_join) = match fork {
+        ForkQuery::Recursive => (
+            format!(
+                "LEFT JOIN unnest(${p_heights}::int8[]) WITH ORDINALITY AS req(height, ord) ON fv.is_valid"
+            ),
+            "LEFT JOIN pinned_fork AS pf
+                 ON fv.is_valid AND req.height > fv.settled_tip_height AND pf.height = req.height"
+                .to_owned(),
+        ),
+        ForkQuery::Cached(_) => (
+            format!(
+                "LEFT JOIN unnest(${p_heights}::int8[], ${p_cand}::bytea[]) WITH ORDINALITY AS req(height, cand_hash, ord) ON fv.is_valid"
+            ),
+            format!(
+                "LEFT JOIN {schema}.live_block AS pf
+                 ON fv.is_valid
+                AND req.height > fv.settled_tip_height
+                AND req.cand_hash IS NOT NULL
+                AND pf.block_hash = req.cand_hash
+                AND pf.height = req.height"
+            ),
+        ),
+    };
+    format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             sbh.block_hash AS s_hash,
+             pf.block_hash AS l_hash
+         FROM fork_valid AS fv
+         {unnest_clause}
+         LEFT JOIN {schema}.settled_block_hash AS sbh
+             ON fv.is_valid AND req.height <= fv.settled_tip_height AND sbh.height = req.height
+         {live_join}
+         ORDER BY req.ord ASC NULLS LAST",
+        fork.cte_sql(schema, expected),
+    )
+}
+
+pub(crate) async fn read_reorg_undos_in_txn(
+    ctx: ReadTxnContext<'_>,
+    cached_fork: Option<&CachedPinnedFork>,
+    heights: &[BlockHeight],
+) -> Result<Vec<Option<WalletReorgUndo>>, PostgresStoreError> {
+    if heights.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (unique, order) = deduplicate_preserving_order(heights);
+    let owned_fork;
+    let fork = if let Some(fork) = cached_fork {
+        fork
+    } else {
+        owned_fork = collect_pinned_fork_in_txn(ctx).await?;
+        &owned_fork
+    };
+
+    let headers = read_undo_block_headers_batch(ctx, fork, &unique).await?;
+    let mut block_hashes = Vec::new();
+    let mut undo_heights = Vec::new();
+    let mut same_block_sets = BTreeMap::new();
+    for (&height, maybe_header) in unique.iter().zip(&headers) {
+        if let Some(header) = maybe_header {
+            block_hashes.push(header.block_hash);
+            undo_heights.push(height);
+            let same_set: BTreeSet<WalletOutpointKey> =
+                header.same_block_created.iter().copied().collect();
+            same_block_sets.insert(header.block_hash, same_set);
+        }
+    }
+    if block_hashes.is_empty() {
+        return Ok(vec![None; heights.len()]);
+    }
+
+    let mut created_map = read_undo_created_outpoints_batch(ctx, fork, &block_hashes).await?;
+    let mut displaced_map = read_undo_displaced_outputs_batch(
+        ctx,
+        fork,
+        &block_hashes,
+        &undo_heights,
+        &same_block_sets,
+    )
+    .await?;
+    let mut addr_tx_map = read_undo_addr_tx_keys_batch(ctx, fork, &block_hashes).await?;
+
+    let mut decoded = Vec::with_capacity(unique.len());
+    for (&height, maybe_header) in unique.iter().zip(headers) {
+        let Some(header) = maybe_header else {
+            decoded.push(None);
+            continue;
+        };
+        let mut created_outpoints = created_map.remove(&header.block_hash).unwrap_or_default();
+        created_outpoints.extend(header.same_block_created);
+        created_outpoints.sort_unstable();
+        created_outpoints.dedup();
+        let displaced_outputs = displaced_map.remove(&header.block_hash).unwrap_or_default();
+        let address_transaction_keys = addr_tx_map.remove(&header.block_hash).unwrap_or_default();
+        decoded.push(Some(WalletReorgUndo {
+            block: BlockId::new(height, BlockHash::from_bytes(header.block_hash)),
+            parent_hash: header.parent_hash,
+            source_sequence_digest_before: header.digest_before,
+            source_sequence_digest_after: header.digest_after,
+            created_outpoints,
+            displaced_outputs,
+            address_transaction_keys,
+        }));
+    }
+    expand_ordered(&decoded, &order, "reading wallet reorg undos")
+}
+
+async fn read_undo_block_headers_batch(
+    ctx: ReadTxnContext<'_>,
+    fork: &CachedPinnedFork,
+    heights: &[BlockHeight],
+) -> Result<Vec<Option<UndoBlockHeader>>, PostgresStoreError> {
+    let sql = format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             req.ord,
+             lb.block_hash, lb.parent_hash,
+             lb.source_sequence_digest_before, lb.source_sequence_digest_after,
+             lb.same_block_created_outpoints
+         FROM fork_valid AS fv
+         LEFT JOIN unnest($6::int8[], $7::bytea[]) WITH ORDINALITY AS req(height, cand_hash, ord)
+             ON fv.is_valid
+         LEFT JOIN {schema}.live_block AS lb
+             ON fv.is_valid
+            AND req.cand_hash IS NOT NULL
+            AND lb.block_hash = req.cand_hash
+            AND lb.height = req.height
+            AND req.height > fv.settled_tip_height
+         ORDER BY req.ord ASC NULLS LAST",
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
+        schema = ctx.schema,
+    );
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let query_heights: Vec<i64> = heights.iter().map(|h| u32_to_i64(h.value())).collect();
+    let cand_hashes: Vec<Option<&[u8]>> = heights.iter().map(|&h| fork.hash_at(h)).collect();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork: ForkQuery::Cached(fork),
+    };
+    let mut params = Vec::with_capacity(7);
+    prefix.push_to(&mut params);
+    params.push((&query_heights, Type::INT8_ARRAY));
+    params.push((&cand_hashes, Type::BYTEA_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading wallet reorg_undo live_blocks", &sql, &params)
+        .await?;
+    let _ = validate_ordinality_batch(
+        ctx,
+        &rows,
+        heights.len(),
+        "reading wallet reorg_undo live_blocks",
+    )?;
+    let mut headers = Vec::with_capacity(heights.len());
+    for row in &rows {
+        headers.push(decode_undo_block_header_row(row)?);
+    }
+    Ok(headers)
+}
+
+fn decode_undo_block_header_row(row: &Row) -> Result<Option<UndoBlockHeader>, PostgresStoreError> {
+    let Some(block_hash_bytes): Option<&[u8]> = row.get("block_hash") else {
+        return Ok(None);
+    };
+    let block_hash = slice_to_32(block_hash_bytes, "live_block.block_hash")?;
+    let parent_hash = BlockHash::from_bytes(slice_to_32(
+        row.get::<_, Option<&[u8]>>("parent_hash")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing live_block.parent_hash"))?,
+        "live_block.parent_hash",
+    )?);
+    let digest_before = decode_sequence_digest_42(
+        row.get::<_, Option<&[u8]>>("source_sequence_digest_before")
+            .ok_or_else(|| {
+                PostgresStoreError::wallet_corrupt(
+                    "missing live_block.source_sequence_digest_before",
+                )
+            })?,
+        "source_sequence_digest_before",
+    )?;
+    let digest_after = decode_sequence_digest_42(
+        row.get::<_, Option<&[u8]>>("source_sequence_digest_after")
+            .ok_or_else(|| {
+                PostgresStoreError::wallet_corrupt(
+                    "missing live_block.source_sequence_digest_after",
+                )
+            })?,
+        "source_sequence_digest_after",
+    )?;
+    let same_block_created = decode_outpoint_keys(row.get("same_block_created_outpoints"))?;
+    Ok(Some(UndoBlockHeader {
+        block_hash,
+        parent_hash,
+        digest_before,
+        digest_after,
+        same_block_created,
+    }))
+}
+
+async fn read_undo_created_outpoints_batch(
+    ctx: ReadTxnContext<'_>,
+    fork: &CachedPinnedFork,
+    block_hashes: &[[u8; 32]],
+) -> Result<BTreeMap<[u8; 32], Vec<WalletOutpointKey>>, PostgresStoreError> {
+    let sql = format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             lco.block_hash, lco.creating_txid, lco.output_index
+         FROM fork_valid AS fv
+         LEFT JOIN {schema}.live_created_output AS lco
+             ON fv.is_valid AND lco.block_hash = ANY($6::bytea[])",
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
+        schema = ctx.schema,
+    );
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let block_slices: Vec<&[u8]> = block_hashes.iter().map(<[u8; 32]>::as_slice).collect();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork: ForkQuery::Cached(fork),
+    };
+    let mut params = Vec::with_capacity(6);
+    prefix.push_to(&mut params);
+    params.push((&block_slices, Type::BYTEA_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading batch undo created outpoints", &sql, &params)
+        .await?;
+    let first = rows.first().ok_or_else(|| {
+        PostgresStoreError::wallet_corrupt("batch undo created outpoints returned zero rows")
+    })?;
+    let _ = ctx.validate_row(first)?;
+
+    let mut grouped: BTreeMap<[u8; 32], Vec<WalletOutpointKey>> = BTreeMap::new();
+    for row in &rows {
+        let Some(txid_bytes): Option<&[u8]> = row.get("creating_txid") else {
+            continue;
+        };
+        let bhash = slice_to_32(
+            row.get::<_, Option<&[u8]>>("block_hash")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing lco.block_hash"))?,
+            "lco.block_hash",
+        )?;
+        let out_idx_raw: i64 = row
+            .get::<_, Option<i64>>("output_index")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing output_index"))?;
+        let txid = TransactionId::from_bytes(slice_to_32(txid_bytes, "creating_txid")?);
+        let out_idx = i64_to_u32(out_idx_raw, "output_index")?;
+        grouped
+            .entry(bhash)
+            .or_default()
+            .push(WalletOutpointKey::new(TransparentOutPoint::new(
+                txid, out_idx,
+            )));
+    }
+    Ok(grouped)
+}
+
+async fn read_undo_displaced_outputs_batch(
+    ctx: ReadTxnContext<'_>,
+    fork: &CachedPinnedFork,
+    block_hashes: &[[u8; 32]],
+    undo_heights: &[BlockHeight],
+    same_block_sets: &BTreeMap<[u8; 32], BTreeSet<WalletOutpointKey>>,
+) -> Result<BTreeMap<[u8; 32], Vec<StoredWalletUnspentOutput>>, PostgresStoreError> {
+    let sql = format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             lso.block_hash AS spent_block_hash,
+             lso.creating_txid, lso.output_index,
+             suo.encoded_lock AS s_lock, suo.creating_height AS s_height,
+             suo.creating_tx_index AS s_tx_index, suo.value_zat AS s_value,
+             lco.encoded_lock AS l_lock, lco.creating_height AS l_height,
+             lco.creating_tx_index AS l_tx_index, lco.value_zat AS l_value
+         FROM fork_valid AS fv
+         LEFT JOIN unnest($6::bytea[], $7::int8[]) AS req(block_hash, undo_height)
+             ON fv.is_valid
+         LEFT JOIN {schema}.live_spent_output AS lso
+             ON fv.is_valid AND lso.block_hash = req.block_hash
+         LEFT JOIN {schema}.settled_unspent_output AS suo
+             ON fv.is_valid AND suo.creating_txid = lso.creating_txid
+            AND suo.output_index = lso.output_index
+         LEFT JOIN {schema}.live_created_output AS lco
+             ON fv.is_valid
+            AND lco.block_hash = ANY($3)
+            AND lco.creating_height < req.undo_height
+            AND lco.creating_txid = lso.creating_txid
+            AND lco.output_index = lso.output_index",
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
+        schema = ctx.schema,
+    );
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let block_slices: Vec<&[u8]> = block_hashes.iter().map(<[u8; 32]>::as_slice).collect();
+    let height_vals: Vec<i64> = undo_heights.iter().map(|h| u32_to_i64(h.value())).collect();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork: ForkQuery::Cached(fork),
+    };
+    let mut params = Vec::with_capacity(7);
+    prefix.push_to(&mut params);
+    params.push((&block_slices, Type::BYTEA_ARRAY));
+    params.push((&height_vals, Type::INT8_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading batch undo displaced outputs", &sql, &params)
+        .await?;
+    let first = rows.first().ok_or_else(|| {
+        PostgresStoreError::wallet_corrupt("batch undo displaced outputs returned zero rows")
+    })?;
+    let _ = ctx.validate_row(first)?;
+
+    let mut grouped: BTreeMap<[u8; 32], Vec<StoredWalletUnspentOutput>> = BTreeMap::new();
+    for row in &rows {
+        let Some(spent_block_bytes): Option<&[u8]> = row.get("spent_block_hash") else {
+            continue;
+        };
+        let bhash = slice_to_32(spent_block_bytes, "lso.block_hash")?;
+        let empty_set = BTreeSet::new();
+        let same_set = same_block_sets.get(&bhash).unwrap_or(&empty_set);
+        if let Some(output) = decode_displaced_output_row(row, same_set)? {
+            grouped.entry(bhash).or_default().push(output);
+        }
+    }
+    for displaced in grouped.values_mut() {
+        displaced.sort_unstable_by_key(|output| WalletOutpointKey::new(output.outpoint));
+    }
+    Ok(grouped)
+}
+
+async fn read_undo_addr_tx_keys_batch(
+    ctx: ReadTxnContext<'_>,
+    fork: &CachedPinnedFork,
+    block_hashes: &[[u8; 32]],
+) -> Result<BTreeMap<[u8; 32], Vec<WalletAddressTransactionKey>>, PostgresStoreError> {
+    let sql = format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid,
+             lat.block_hash, lat.lock_hash, lat.block_height, lat.tx_index_in_block
+         FROM fork_valid AS fv
+         LEFT JOIN {schema}.live_address_transaction AS lat
+             ON fv.is_valid AND lat.block_hash = ANY($6::bytea[])",
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
+        schema = ctx.schema,
+    );
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let block_slices: Vec<&[u8]> = block_hashes.iter().map(<[u8; 32]>::as_slice).collect();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork: ForkQuery::Cached(fork),
+    };
+    let mut params = Vec::with_capacity(6);
+    prefix.push_to(&mut params);
+    params.push((&block_slices, Type::BYTEA_ARRAY));
+
+    let rows = ctx
+        .query_typed("reading batch undo address transaction keys", &sql, &params)
+        .await?;
+    let first = rows.first().ok_or_else(|| {
+        PostgresStoreError::wallet_corrupt("batch undo address transaction keys returned zero rows")
+    })?;
+    let _ = ctx.validate_row(first)?;
+
+    let mut grouped: BTreeMap<[u8; 32], Vec<WalletAddressTransactionKey>> = BTreeMap::new();
+    for row in &rows {
+        let Some(lock_bytes): Option<&[u8]> = row.get("lock_hash") else {
+            continue;
+        };
+        let bhash = slice_to_32(
+            row.get::<_, Option<&[u8]>>("block_hash")
+                .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing lat.block_hash"))?,
+            "lat.block_hash",
+        )?;
+        let height_raw: i64 = row
+            .get::<_, Option<i64>>("block_height")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing block_height"))?;
+        let tx_idx_raw: i64 = row
+            .get::<_, Option<i64>>("tx_index_in_block")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing tx_index_in_block"))?;
+        let lock_hash = TransparentLockHash::from_bytes(slice_to_32(lock_bytes, "lock_hash")?);
+        let height = BlockHeight::new(i64_to_u32(height_raw, "block_height")?);
+        let tx_idx = i64_to_u32(tx_idx_raw, "tx_index_in_block")?;
+        grouped
+            .entry(bhash)
+            .or_default()
+            .push(WalletAddressTransactionKey::new(lock_hash, height, tx_idx));
+    }
+    for keys in grouped.values_mut() {
+        keys.sort_unstable();
+    }
+    Ok(grouped)
+}

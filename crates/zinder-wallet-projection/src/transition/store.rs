@@ -281,10 +281,14 @@ pub struct WalletTransitionPublication {
 ///
 /// # Read & Concurrency Contract
 ///
-/// - **Synchronous row-at-a-time reads:** The planner issues synchronous point
-///   reads one row/key at a time. Adapters whose underlying store has per-query
-///   round-trip latency (such as a networked SQL database) must batch or
-///   prefetch internally within the adapter or session.
+/// - **Synchronous point and batched reads:** The planner issues synchronous
+///   single-key reads alongside batched key lookups (`read_unspent_outputs`,
+///   `read_unspent_outputs_by_address`, `read_spent_outputs`,
+///   `read_address_transactions`, `read_address_balances`, `read_reorg_undos`,
+///   `inspect_reorg_undos`, and `read_block_hashes`). Default batched
+///   implementations loop over the corresponding single-key read; adapters whose
+///   underlying store has per-query round-trip latency (such as a networked SQL
+///   database) override the batched methods with set-based queries.
 /// - **Single-snapshot isolation:** All reads performed through this trait
 ///   during planning and the corresponding atomic commit through
 ///   [`WalletTransitionStore::apply_transition_batch`] (or an engine-specific
@@ -295,11 +299,32 @@ pub trait WalletTransitionRead {
     /// Storage backend error type.
     type Error;
 
+    /// Reports whether the backend prefers batched reads over single-key
+    /// reads.
+    ///
+    /// The planner prefetches keys through the batched methods only when this
+    /// holds and its durable-read memo is enabled. A backend with cheap local
+    /// point reads keeps the single-key path and its raw encoded reads.
+    fn prefers_batched_reads(&self) -> bool {
+        false
+    }
+
     /// Reads one currently unspent output by outpoint key.
     fn read_unspent_output(
         &self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error>;
+
+    /// Reads multiple currently unspent outputs by outpoint key, preserving
+    /// request order and duplicates.
+    fn read_unspent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletUnspentOutput>>, Self::Error> {
+        keys.iter()
+            .map(|&key| self.read_unspent_output(key))
+            .collect()
+    }
 
     /// Reports whether the address secondary-index row exists for `key`.
     fn read_unspent_output_by_address(
@@ -307,11 +332,33 @@ pub trait WalletTransitionRead {
         key: WalletAddressUnspentOutputKey,
     ) -> Result<bool, Self::Error>;
 
+    /// Reports whether each address secondary-index row in `keys` exists,
+    /// preserving request order and duplicates.
+    fn read_unspent_outputs_by_address(
+        &self,
+        keys: &[WalletAddressUnspentOutputKey],
+    ) -> Result<Vec<bool>, Self::Error> {
+        keys.iter()
+            .map(|&key| self.read_unspent_output_by_address(key))
+            .collect()
+    }
+
     /// Reads one spent output by outpoint key.
     fn read_spent_output(
         &self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletSpentOutput>, Self::Error>;
+
+    /// Reads multiple spent outputs by outpoint key, preserving request order
+    /// and duplicates.
+    fn read_spent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletSpentOutput>>, Self::Error> {
+        keys.iter()
+            .map(|&key| self.read_spent_output(key))
+            .collect()
+    }
 
     /// Reads one address-transaction entry by key.
     fn read_address_transaction(
@@ -319,15 +366,50 @@ pub trait WalletTransitionRead {
         key: WalletAddressTransactionKey,
     ) -> Result<Option<TransactionId>, Self::Error>;
 
+    /// Reads multiple address-transaction entries by key, preserving request
+    /// order and duplicates.
+    fn read_address_transactions(
+        &self,
+        keys: &[WalletAddressTransactionKey],
+    ) -> Result<Vec<Option<TransactionId>>, Self::Error> {
+        keys.iter()
+            .map(|&key| self.read_address_transaction(key))
+            .collect()
+    }
+
     /// Reads one non-zero address balance by transparent lock hash.
     fn read_address_balance(
         &self,
         address: TransparentLockHash,
     ) -> Result<Option<WalletAddressBalance>, Self::Error>;
 
+    /// Reads multiple non-zero address balances by transparent lock hash,
+    /// preserving request order and duplicates.
+    fn read_address_balances(
+        &self,
+        addresses: &[TransparentLockHash],
+    ) -> Result<Vec<Option<WalletAddressBalance>>, Self::Error> {
+        addresses
+            .iter()
+            .map(|&address| self.read_address_balance(address))
+            .collect()
+    }
+
     /// Reads one retained `reorg_undo` row by block height for a plan that may
     /// remove it.
     fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error>;
+
+    /// Reads multiple retained `reorg_undo` rows by block height, preserving
+    /// request order and duplicates.
+    fn read_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        heights
+            .iter()
+            .map(|&height| self.read_reorg_undo(height))
+            .collect()
+    }
 
     /// Inspects one retained `reorg_undo` row in place for suffix verification.
     ///
@@ -339,6 +421,18 @@ pub trait WalletTransitionRead {
         height: BlockHeight,
     ) -> Result<Option<WalletReorgUndo>, Self::Error> {
         self.read_reorg_undo(height)
+    }
+
+    /// Inspects multiple retained `reorg_undo` rows in place, preserving
+    /// request order and duplicates.
+    fn inspect_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        heights
+            .iter()
+            .map(|&height| self.inspect_reorg_undo(height))
+            .collect()
     }
 
     /// Reads the raw durable value bytes for `(family, key)`, if present.
@@ -361,6 +455,18 @@ pub trait WalletTransitionRead {
 
     /// Reads one canonical block hash by height.
     fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error>;
+
+    /// Reads multiple canonical block hashes by height, preserving request
+    /// order and duplicates.
+    fn read_block_hashes(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletBlockHash>>, Self::Error> {
+        heights
+            .iter()
+            .map(|&height| self.read_block_hash(height))
+            .collect()
+    }
 
     /// Reads the singleton wallet control record.
     fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error>;

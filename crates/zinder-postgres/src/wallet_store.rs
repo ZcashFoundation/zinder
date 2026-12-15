@@ -319,6 +319,9 @@ impl PostgresWalletSnapshot {
 }
 
 impl WalletTransitionRead for PostgresWalletSnapshot {
+    fn prefers_batched_reads(&self) -> bool {
+        true
+    }
     type Error = PostgresStoreError;
 
     fn read_unspent_output(
@@ -331,6 +334,18 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
                 read::ForkQuery::Recursive,
                 key,
             ))
+        })
+    }
+
+    fn read_unspent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletUnspentOutput>>, Self::Error> {
+        let keys_vec = keys.to_vec();
+        self.run_read("reading wallet unspent outputs", move |ctx| {
+            Box::pin(async move {
+                read::read_unspent_outputs_in_txn(ctx, read::ForkQuery::Recursive, &keys_vec).await
+            })
         })
     }
 
@@ -347,6 +362,26 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
         })
     }
 
+    fn read_unspent_outputs_by_address(
+        &self,
+        keys: &[WalletAddressUnspentOutputKey],
+    ) -> Result<Vec<bool>, Self::Error> {
+        let keys_vec = keys.to_vec();
+        self.run_read(
+            "reading wallet address unspent output indexes",
+            move |ctx| {
+                Box::pin(async move {
+                    read::read_unspent_outputs_by_address_in_txn(
+                        ctx,
+                        read::ForkQuery::Recursive,
+                        &keys_vec,
+                    )
+                    .await
+                })
+            },
+        )
+    }
+
     fn read_spent_output(
         &self,
         key: WalletOutpointKey,
@@ -357,6 +392,18 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
                 read::ForkQuery::Recursive,
                 key,
             ))
+        })
+    }
+
+    fn read_spent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletSpentOutput>>, Self::Error> {
+        let keys_vec = keys.to_vec();
+        self.run_read("reading wallet spent outputs", move |ctx| {
+            Box::pin(async move {
+                read::read_spent_outputs_in_txn(ctx, read::ForkQuery::Recursive, &keys_vec).await
+            })
         })
     }
 
@@ -373,6 +420,19 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
         })
     }
 
+    fn read_address_transactions(
+        &self,
+        keys: &[WalletAddressTransactionKey],
+    ) -> Result<Vec<Option<TransactionId>>, Self::Error> {
+        let keys_vec = keys.to_vec();
+        self.run_read("reading wallet address transactions", move |ctx| {
+            Box::pin(async move {
+                read::read_address_transactions_in_txn(ctx, read::ForkQuery::Recursive, &keys_vec)
+                    .await
+            })
+        })
+    }
+
     fn read_address_balance(
         &self,
         address: TransparentLockHash,
@@ -386,10 +446,40 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
         })
     }
 
+    fn read_address_balances(
+        &self,
+        addresses: &[TransparentLockHash],
+    ) -> Result<Vec<Option<WalletAddressBalance>>, Self::Error> {
+        let addr_vec = addresses.to_vec();
+        self.run_read("reading wallet address balances", move |ctx| {
+            Box::pin(async move {
+                read::read_address_balances_vec_in_txn(ctx, read::ForkQuery::Recursive, &addr_vec)
+                    .await
+            })
+        })
+    }
+
     fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
         self.run_read("reading wallet reorg undo", move |ctx| {
             Box::pin(read::read_reorg_undo_in_txn(ctx, None, height))
         })
+    }
+
+    fn read_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        let heights_vec = heights.to_vec();
+        self.run_read("reading wallet reorg undos", move |ctx| {
+            Box::pin(async move { read::read_reorg_undos_in_txn(ctx, None, &heights_vec).await })
+        })
+    }
+
+    fn inspect_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        self.read_reorg_undos(heights)
     }
 
     fn read_encoded(
@@ -413,6 +503,18 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
                 read::ForkQuery::Recursive,
                 height,
             ))
+        })
+    }
+
+    fn read_block_hashes(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletBlockHash>>, Self::Error> {
+        let heights_vec = heights.to_vec();
+        self.run_read("reading wallet block hashes", move |ctx| {
+            Box::pin(async move {
+                read::read_block_hashes_in_txn(ctx, read::ForkQuery::Recursive, &heights_vec).await
+            })
         })
     }
 
@@ -444,25 +546,49 @@ enum TxnReadCommand {
         WalletOutpointKey,
         std_mpsc::SyncSender<Result<Option<StoredWalletUnspentOutput>, PostgresStoreError>>,
     ),
+    UnspentOutputs(
+        Vec<WalletOutpointKey>,
+        std_mpsc::SyncSender<Result<Vec<Option<StoredWalletUnspentOutput>>, PostgresStoreError>>,
+    ),
     UnspentOutputByAddress(
         WalletAddressUnspentOutputKey,
         std_mpsc::SyncSender<Result<bool, PostgresStoreError>>,
+    ),
+    UnspentOutputsByAddress(
+        Vec<WalletAddressUnspentOutputKey>,
+        std_mpsc::SyncSender<Result<Vec<bool>, PostgresStoreError>>,
     ),
     SpentOutput(
         WalletOutpointKey,
         std_mpsc::SyncSender<Result<Option<StoredWalletSpentOutput>, PostgresStoreError>>,
     ),
+    SpentOutputs(
+        Vec<WalletOutpointKey>,
+        std_mpsc::SyncSender<Result<Vec<Option<StoredWalletSpentOutput>>, PostgresStoreError>>,
+    ),
     AddressTransaction(
         WalletAddressTransactionKey,
         std_mpsc::SyncSender<Result<Option<TransactionId>, PostgresStoreError>>,
+    ),
+    AddressTransactions(
+        Vec<WalletAddressTransactionKey>,
+        std_mpsc::SyncSender<Result<Vec<Option<TransactionId>>, PostgresStoreError>>,
     ),
     AddressBalance(
         TransparentLockHash,
         std_mpsc::SyncSender<Result<Option<WalletAddressBalance>, PostgresStoreError>>,
     ),
+    AddressBalanceBatch(
+        Vec<TransparentLockHash>,
+        std_mpsc::SyncSender<Result<Vec<Option<WalletAddressBalance>>, PostgresStoreError>>,
+    ),
     ReorgUndo(
         BlockHeight,
         std_mpsc::SyncSender<Result<Option<WalletReorgUndo>, PostgresStoreError>>,
+    ),
+    ReorgUndos(
+        Vec<BlockHeight>,
+        std_mpsc::SyncSender<Result<Vec<Option<WalletReorgUndo>>, PostgresStoreError>>,
     ),
     Encoded(
         WalletProjectionRowFamily,
@@ -473,6 +599,10 @@ enum TxnReadCommand {
     BlockHash(
         BlockHeight,
         std_mpsc::SyncSender<Result<Option<WalletBlockHash>, PostgresStoreError>>,
+    ),
+    BlockHashes(
+        Vec<BlockHeight>,
+        std_mpsc::SyncSender<Result<Vec<Option<WalletBlockHash>>, PostgresStoreError>>,
     ),
     Control(std_mpsc::SyncSender<Result<WalletStoreControlRecord, PostgresStoreError>>),
     ValidatePin {
@@ -575,25 +705,46 @@ async fn dispatch_txn_command(state: &mut BridgedTxnState<'_>, cmd: TxnReadComma
         (Err(err), TxnReadCommand::UnspentOutput(_, reply)) => {
             let _ = reply.send(Err(err));
         }
+        (Err(err), TxnReadCommand::UnspentOutputs(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
         (Err(err), TxnReadCommand::UnspentOutputByAddress(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::UnspentOutputsByAddress(_, reply)) => {
             let _ = reply.send(Err(err));
         }
         (Err(err), TxnReadCommand::SpentOutput(_, reply)) => {
             let _ = reply.send(Err(err));
         }
+        (Err(err), TxnReadCommand::SpentOutputs(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
         (Err(err), TxnReadCommand::AddressTransaction(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::AddressTransactions(_, reply)) => {
             let _ = reply.send(Err(err));
         }
         (Err(err), TxnReadCommand::AddressBalance(_, reply)) => {
             let _ = reply.send(Err(err));
         }
+        (Err(err), TxnReadCommand::AddressBalanceBatch(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
         (Err(err), TxnReadCommand::ReorgUndo(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::ReorgUndos(_, reply)) => {
             let _ = reply.send(Err(err));
         }
         (Err(err), TxnReadCommand::ReorgUndoLogicalBytes(reply)) => {
             let _ = reply.send(Err(err));
         }
         (Err(err), TxnReadCommand::BlockHash(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::BlockHashes(_, reply)) => {
             let _ = reply.send(Err(err));
         }
         (Err(err), TxnReadCommand::Control(reply)) => {
@@ -630,26 +781,47 @@ async fn dispatch_fork_validated_command(
         TxnReadCommand::UnspentOutput(key, reply) => {
             let _ = reply.send(read::read_unspent_output_in_txn(ctx, fq, key).await);
         }
+        TxnReadCommand::UnspentOutputs(keys, reply) => {
+            let _ = reply.send(read::read_unspent_outputs_in_txn(ctx, fq, &keys).await);
+        }
         TxnReadCommand::UnspentOutputByAddress(key, reply) => {
             let _ = reply.send(read::read_unspent_output_by_address_in_txn(ctx, fq, key).await);
+        }
+        TxnReadCommand::UnspentOutputsByAddress(keys, reply) => {
+            let _ = reply.send(read::read_unspent_outputs_by_address_in_txn(ctx, fq, &keys).await);
         }
         TxnReadCommand::SpentOutput(key, reply) => {
             let _ = reply.send(read::read_spent_output_in_txn(ctx, fq, key).await);
         }
+        TxnReadCommand::SpentOutputs(keys, reply) => {
+            let _ = reply.send(read::read_spent_outputs_in_txn(ctx, fq, &keys).await);
+        }
         TxnReadCommand::AddressTransaction(key, reply) => {
             let _ = reply.send(read::read_address_transaction_in_txn(ctx, fq, key).await);
+        }
+        TxnReadCommand::AddressTransactions(keys, reply) => {
+            let _ = reply.send(read::read_address_transactions_in_txn(ctx, fq, &keys).await);
         }
         TxnReadCommand::AddressBalance(address, reply) => {
             let _ = reply.send(read::read_address_balance_in_txn(ctx, fq, address).await);
         }
+        TxnReadCommand::AddressBalanceBatch(addresses, reply) => {
+            let _ = reply.send(read::read_address_balances_vec_in_txn(ctx, fq, &addresses).await);
+        }
         TxnReadCommand::ReorgUndo(height, reply) => {
             let _ = reply.send(read::read_reorg_undo_in_txn(ctx, Some(fork), height).await);
+        }
+        TxnReadCommand::ReorgUndos(heights, reply) => {
+            let _ = reply.send(read::read_reorg_undos_in_txn(ctx, Some(fork), &heights).await);
         }
         TxnReadCommand::ReorgUndoLogicalBytes(reply) => {
             let _ = reply.send(read::reorg_undo_logical_bytes_in_txn(ctx, Some(fork)).await);
         }
         TxnReadCommand::BlockHash(height, reply) => {
             let _ = reply.send(read::read_block_hash_in_txn(ctx, fq, height).await);
+        }
+        TxnReadCommand::BlockHashes(heights, reply) => {
+            let _ = reply.send(read::read_block_hashes_in_txn(ctx, fq, &heights).await);
         }
         TxnReadCommand::Control(reply) => {
             let _ = reply.send(read::read_control_in_txn(ctx, fq, control).await);
@@ -727,14 +899,21 @@ async fn dispatch_serving_read_command(
             );
         }
         TxnReadCommand::UnspentOutput(..)
+        | TxnReadCommand::UnspentOutputs(..)
         | TxnReadCommand::UnspentOutputByAddress(..)
+        | TxnReadCommand::UnspentOutputsByAddress(..)
         | TxnReadCommand::SpentOutput(..)
+        | TxnReadCommand::SpentOutputs(..)
         | TxnReadCommand::AddressTransaction(..)
+        | TxnReadCommand::AddressTransactions(..)
         | TxnReadCommand::AddressBalance(..)
+        | TxnReadCommand::AddressBalanceBatch(..)
         | TxnReadCommand::ReorgUndo(..)
+        | TxnReadCommand::ReorgUndos(..)
         | TxnReadCommand::Encoded(..)
         | TxnReadCommand::ReorgUndoLogicalBytes(_)
         | TxnReadCommand::BlockHash(..)
+        | TxnReadCommand::BlockHashes(..)
         | TxnReadCommand::Control(_) => {}
     }
 }
@@ -894,6 +1073,9 @@ impl PostgresWalletReadTxn<'_> {
 }
 
 impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
+    fn prefers_batched_reads(&self) -> bool {
+        true
+    }
     type Error = PostgresStoreError;
 
     fn read_unspent_output(
@@ -903,6 +1085,23 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
         send_txn_query(
             &self.cmd_tx,
             |reply| TxnReadCommand::UnspentOutput(key, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_unspent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletUnspentOutput>>, Self::Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys_vec = keys.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::UnspentOutputs(keys_vec, reply),
             |msg| PostgresStoreError::Config {
                 reason: msg.to_owned(),
             },
@@ -922,6 +1121,23 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
         )
     }
 
+    fn read_unspent_outputs_by_address(
+        &self,
+        keys: &[WalletAddressUnspentOutputKey],
+    ) -> Result<Vec<bool>, Self::Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys_vec = keys.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::UnspentOutputsByAddress(keys_vec, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
     fn read_spent_output(
         &self,
         key: WalletOutpointKey,
@@ -929,6 +1145,23 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
         send_txn_query(
             &self.cmd_tx,
             |reply| TxnReadCommand::SpentOutput(key, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_spent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletSpentOutput>>, Self::Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys_vec = keys.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::SpentOutputs(keys_vec, reply),
             |msg| PostgresStoreError::Config {
                 reason: msg.to_owned(),
             },
@@ -948,6 +1181,23 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
         )
     }
 
+    fn read_address_transactions(
+        &self,
+        keys: &[WalletAddressTransactionKey],
+    ) -> Result<Vec<Option<TransactionId>>, Self::Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys_vec = keys.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::AddressTransactions(keys_vec, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
     fn read_address_balance(
         &self,
         address: TransparentLockHash,
@@ -955,6 +1205,23 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
         send_txn_query(
             &self.cmd_tx,
             |reply| TxnReadCommand::AddressBalance(address, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_address_balances(
+        &self,
+        addresses: &[TransparentLockHash],
+    ) -> Result<Vec<Option<WalletAddressBalance>>, Self::Error> {
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let addr_vec = addresses.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::AddressBalanceBatch(addr_vec, reply),
             |msg| PostgresStoreError::Config {
                 reason: msg.to_owned(),
             },
@@ -969,6 +1236,30 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
                 reason: msg.to_owned(),
             },
         )
+    }
+
+    fn read_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        let heights_vec = heights.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::ReorgUndos(heights_vec, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn inspect_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        self.read_reorg_undos(heights)
     }
 
     fn read_encoded(
@@ -1000,6 +1291,23 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
         send_txn_query(
             &self.cmd_tx,
             |reply| TxnReadCommand::BlockHash(height, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_block_hashes(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletBlockHash>>, Self::Error> {
+        if heights.is_empty() {
+            return Ok(Vec::new());
+        }
+        let heights_vec = heights.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::BlockHashes(heights_vec, reply),
             |msg| PostgresStoreError::Config {
                 reason: msg.to_owned(),
             },
@@ -1413,6 +1721,9 @@ impl PostgresWalletStore {
 }
 
 impl WalletTransitionRead for PostgresWalletStore {
+    fn prefers_batched_reads(&self) -> bool {
+        true
+    }
     type Error = PostgresStoreError;
 
     fn read_unspent_output(
@@ -1422,11 +1733,25 @@ impl WalletTransitionRead for PostgresWalletStore {
         self.snapshot.read_unspent_output(key)
     }
 
+    fn read_unspent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletUnspentOutput>>, Self::Error> {
+        self.snapshot.read_unspent_outputs(keys)
+    }
+
     fn read_unspent_output_by_address(
         &self,
         key: WalletAddressUnspentOutputKey,
     ) -> Result<bool, Self::Error> {
         self.snapshot.read_unspent_output_by_address(key)
+    }
+
+    fn read_unspent_outputs_by_address(
+        &self,
+        keys: &[WalletAddressUnspentOutputKey],
+    ) -> Result<Vec<bool>, Self::Error> {
+        self.snapshot.read_unspent_outputs_by_address(keys)
     }
 
     fn read_spent_output(
@@ -1436,11 +1761,25 @@ impl WalletTransitionRead for PostgresWalletStore {
         self.snapshot.read_spent_output(key)
     }
 
+    fn read_spent_outputs(
+        &self,
+        keys: &[WalletOutpointKey],
+    ) -> Result<Vec<Option<StoredWalletSpentOutput>>, Self::Error> {
+        self.snapshot.read_spent_outputs(keys)
+    }
+
     fn read_address_transaction(
         &self,
         key: WalletAddressTransactionKey,
     ) -> Result<Option<TransactionId>, Self::Error> {
         self.snapshot.read_address_transaction(key)
+    }
+
+    fn read_address_transactions(
+        &self,
+        keys: &[WalletAddressTransactionKey],
+    ) -> Result<Vec<Option<TransactionId>>, Self::Error> {
+        self.snapshot.read_address_transactions(keys)
     }
 
     fn read_address_balance(
@@ -1450,8 +1789,29 @@ impl WalletTransitionRead for PostgresWalletStore {
         self.snapshot.read_address_balance(address)
     }
 
+    fn read_address_balances(
+        &self,
+        addresses: &[TransparentLockHash],
+    ) -> Result<Vec<Option<WalletAddressBalance>>, Self::Error> {
+        self.snapshot.read_address_balances(addresses)
+    }
+
     fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
         self.snapshot.read_reorg_undo(height)
+    }
+
+    fn read_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        self.snapshot.read_reorg_undos(heights)
+    }
+
+    fn inspect_reorg_undos(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+        self.snapshot.inspect_reorg_undos(heights)
     }
 
     fn read_encoded(
@@ -1468,6 +1828,13 @@ impl WalletTransitionRead for PostgresWalletStore {
 
     fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error> {
         self.snapshot.read_block_hash(height)
+    }
+
+    fn read_block_hashes(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<WalletBlockHash>>, Self::Error> {
+        self.snapshot.read_block_hashes(heights)
     }
 
     fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {

@@ -1249,4 +1249,184 @@ mod tests {
         ));
         Ok(())
     }
+
+    fn setup_batched_read_sample_store()
+    -> Result<(InMemoryWalletTransitionStore, WalletTransitionBatch), Box<dyn std::error::Error>>
+    {
+        let checkpoint_tip = BlockId::new(BlockHeight::new(100), BlockHash::from_bytes([0xa0; 32]));
+        let seq = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            1,
+            [0x11; 32],
+        );
+        let mut store = InMemoryWalletTransitionStore::new_checkpointed(
+            ChainEpochId::new(1),
+            checkpoint_tip,
+            seq,
+            2,
+        )?;
+        let batch = sample_round_trip_batch()?;
+        let next_control = WalletStoreControlRecord {
+            writer_generation: 2,
+            ..store.control.clone()
+        };
+        store.apply_transition_batch(WalletTransitionPublication {
+            expected_previous_writer_generation: 1,
+            rows: batch.clone(),
+            control: next_control,
+        })?;
+        Ok((store, batch))
+    }
+
+    fn assert_batched_empty_slices(
+        store: &InMemoryWalletTransitionStore,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(store.read_unspent_outputs(&[])?, vec![]);
+        assert_eq!(
+            store.read_unspent_outputs_by_address(&[])?,
+            Vec::<bool>::new()
+        );
+        assert_eq!(store.read_spent_outputs(&[])?, vec![]);
+        assert_eq!(store.read_address_transactions(&[])?, vec![]);
+        assert_eq!(store.read_address_balances(&[])?, vec![]);
+        assert_eq!(store.read_reorg_undos(&[])?, vec![]);
+        assert_eq!(store.inspect_reorg_undos(&[])?, vec![]);
+        assert_eq!(store.read_block_hashes(&[])?, vec![]);
+        Ok(())
+    }
+
+    fn assert_batched_output_and_address_reads(
+        store: &InMemoryWalletTransitionStore,
+        batch: &WalletTransitionBatch,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let present_unspent = batch
+            .unspent_outputs
+            .iter()
+            .find_map(|(key, value)| value.as_ref().map(|_| *key))
+            .ok_or("missing sample unspent key")?;
+        let absent_outpoint = WalletOutpointKey::new(TransparentOutPoint::new(
+            TransactionId::from_bytes([0xee; 32]),
+            9,
+        ));
+        assert_eq!(
+            store.read_unspent_outputs(&[present_unspent, absent_outpoint, present_unspent])?,
+            vec![
+                store.read_unspent_output(present_unspent)?,
+                None,
+                store.read_unspent_output(present_unspent)?,
+            ]
+        );
+        let present_addr_idx = batch
+            .unspent_outputs_by_address
+            .iter()
+            .find_map(|(key, present)| (*present).then_some(*key))
+            .ok_or("missing sample addr index key")?;
+        let absent_addr_idx = WalletAddressUnspentOutputKey::from_parts(
+            TransparentLockHash::from_bytes([0xee; 32]),
+            BlockHeight::new(100),
+            absent_outpoint.outpoint(),
+        );
+        assert_eq!(
+            store.read_unspent_outputs_by_address(&[
+                absent_addr_idx,
+                present_addr_idx,
+                absent_addr_idx
+            ])?,
+            vec![false, true, false]
+        );
+        let present_spent = batch
+            .spent_outputs
+            .iter()
+            .find_map(|(key, value)| value.as_ref().map(|_| *key))
+            .ok_or("missing sample spent key")?;
+        assert_eq!(
+            store.read_spent_outputs(&[present_spent, absent_outpoint, present_spent])?,
+            vec![
+                store.read_spent_output(present_spent)?,
+                None,
+                store.read_spent_output(present_spent)?,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batched_reads_preserve_order_duplicates_and_empty_slices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (store, batch) = setup_batched_read_sample_store()?;
+        assert_batched_empty_slices(&store)?;
+        assert_batched_output_and_address_reads(&store, &batch)?;
+
+        let present_addr_tx = batch
+            .address_transactions
+            .iter()
+            .find_map(|(key, value)| value.as_ref().map(|_| *key))
+            .ok_or("missing sample addr tx key")?;
+        let absent_addr_tx = WalletAddressTransactionKey::new(
+            TransparentLockHash::from_bytes([0xee; 32]),
+            BlockHeight::new(100),
+            0,
+        );
+        assert_eq!(
+            store.read_address_transactions(&[present_addr_tx, absent_addr_tx, present_addr_tx])?,
+            vec![
+                store.read_address_transaction(present_addr_tx)?,
+                None,
+                store.read_address_transaction(present_addr_tx)?,
+            ]
+        );
+
+        let present_bal = batch
+            .address_balances
+            .iter()
+            .find_map(|(key, value)| value.as_ref().map(|_| *key))
+            .ok_or("missing sample balance key")?;
+        let absent_bal = TransparentLockHash::from_bytes([0xee; 32]);
+        assert_eq!(
+            store.read_address_balances(&[absent_bal, present_bal, present_bal])?,
+            vec![
+                None,
+                store.read_address_balance(present_bal)?,
+                store.read_address_balance(present_bal)?,
+            ]
+        );
+
+        let present_undo = *batch
+            .reorg_undo
+            .keys()
+            .next()
+            .ok_or("missing sample undo height")?;
+        let absent_height = BlockHeight::new(999);
+        assert_eq!(
+            store.read_reorg_undos(&[present_undo, absent_height, present_undo])?,
+            vec![
+                store.read_reorg_undo(present_undo)?,
+                None,
+                store.read_reorg_undo(present_undo)?,
+            ]
+        );
+        assert_eq!(
+            store.inspect_reorg_undos(&[present_undo, absent_height, present_undo])?,
+            vec![
+                store.inspect_reorg_undo(present_undo)?,
+                None,
+                store.inspect_reorg_undo(present_undo)?,
+            ]
+        );
+
+        let present_bh = *batch
+            .block_hashes
+            .keys()
+            .next()
+            .ok_or("missing sample block hash height")?;
+        assert_eq!(
+            store.read_block_hashes(&[absent_height, present_bh, present_bh])?,
+            vec![
+                None,
+                store.read_block_hash(present_bh)?,
+                store.read_block_hash(present_bh)?,
+            ]
+        );
+        Ok(())
+    }
 }

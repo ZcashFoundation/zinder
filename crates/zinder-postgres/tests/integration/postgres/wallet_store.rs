@@ -2335,3 +2335,749 @@ async fn assert_live_block_and_deltas_gone(
     }
     Ok(())
 }
+
+fn build_many_distinct_keys_block(
+    height: u32,
+    parent_hash: [u8; 32],
+    block_hash: [u8; 32],
+    spent_outpoints: &[TransparentOutPoint],
+    output_count: u32,
+) -> ValidatedCanonicalBlockReplay {
+    let inputs: Vec<TransparentInputFact> = spent_outpoints
+        .iter()
+        .enumerate()
+        .map(|(idx, outpoint)| {
+            TransparentInputFact::new(u32::try_from(idx).unwrap_or(u32::MAX), *outpoint)
+        })
+        .collect();
+    let outputs: Vec<TransparentOutputFact> = (0_u32..output_count)
+        .map(|idx| {
+            let mut pkh = [0_u8; 20];
+            pkh[..4].copy_from_slice(&height.to_be_bytes());
+            pkh[4..8].copy_from_slice(&idx.to_be_bytes());
+            let mut script = Vec::with_capacity(25);
+            script.extend_from_slice(&[0x76, 0xa9, 0x14]);
+            script.extend_from_slice(&pkh);
+            script.extend_from_slice(&[0x88, 0xac]);
+            TransparentOutputFact::script(idx, 1_000 + u64::from(idx), script)
+        })
+        .collect();
+    let mut txid_bytes = [0x89_u8; 32];
+    txid_bytes[..4].copy_from_slice(&height.to_be_bytes());
+    let tx = test_tx(
+        TransactionId::from_bytes(txid_bytes),
+        false,
+        inputs,
+        Vec::new(),
+        outputs,
+    );
+    test_replay_block(height, parent_hash, block_hash, vec![tx])
+}
+
+fn measure_single_key_baseline_statements(
+    txn_view: &zinder_postgres::PostgresWalletReadTxn<'_>,
+    candidate_block: &ValidatedCanonicalBlockReplay,
+    spent_outpoints: &[TransparentOutPoint],
+) -> std::result::Result<u64, PostgresStoreError> {
+    let before = txn_view.statement_count();
+    let facts = candidate_block.facts();
+    let height = facts.block_header.height;
+    let _ = txn_view.read_block_hash(height)?;
+    let _ = txn_view.read_reorg_undo(height)?;
+    let mut touched = BTreeSet::new();
+    for &outpoint in spent_outpoints {
+        let key = WalletOutpointKey::new(outpoint);
+        if let Some(unspent) = txn_view.read_unspent_output(key)? {
+            let lock_hash = unspent.lock_hash();
+            let addr_key = WalletAddressUnspentOutputKey::from_parts(
+                lock_hash,
+                unspent.created_at.block_height,
+                outpoint,
+            );
+            let _ = txn_view.read_unspent_output_by_address(addr_key)?;
+            let _ = txn_view.read_address_balance(lock_hash)?;
+            touched.insert(lock_hash);
+        }
+        let _ = txn_view.read_spent_output(key)?;
+    }
+    for tx in &facts.transactions {
+        let txid = tx.public_facts.transaction_id;
+        for out in &tx.transparent_outputs {
+            let outpoint = TransparentOutPoint::new(txid, out.output_index);
+            let key = WalletOutpointKey::new(outpoint);
+            let _ = txn_view.read_unspent_output(key)?;
+            let _ = txn_view.read_spent_output(key)?;
+            let lock_hash = out.lock.lock_hash();
+            let _ = txn_view.read_unspent_output_by_address(
+                WalletAddressUnspentOutputKey::from_parts(lock_hash, height, outpoint),
+            )?;
+            let _ = txn_view.read_address_balance(lock_hash)?;
+            touched.insert(lock_hash);
+        }
+    }
+    for lock_hash in touched {
+        let _ = txn_view
+            .read_address_transaction(WalletAddressTransactionKey::new(lock_hash, height, 0))?;
+    }
+    Ok(txn_view.statement_count() - before)
+}
+
+struct PlanProbeInput {
+    control: WalletStoreControlRecord,
+    candidate_block: ValidatedCanonicalBlockReplay,
+    seq_digest: CanonicalBlockFactsSequenceDigest,
+    spent_outpoints: Vec<TransparentOutPoint>,
+    undo_check: zinder_wallet_projection::WalletUndoSuffixCheck,
+}
+
+async fn plan_candidate_and_measure_statements(
+    snap: PostgresWalletSnapshot,
+    probe: PlanProbeInput,
+) -> Result<(u64, u64)> {
+    let PlanProbeInput {
+        control,
+        candidate_block,
+        seq_digest,
+        spent_outpoints,
+        undo_check,
+    } = probe;
+    let candidate_tip = replay_block_id(&candidate_block);
+    let candidate_height = candidate_block.facts().block_header.height;
+    let limits = transition_limits()?.with_max_undo_bytes(64 * 1024 * 1024);
+    tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
+        let counts = snap.read_transaction(move |txn_view| {
+            let WalletProjectionBuildState::Ready(ready) = &control.build_state else {
+                return Err(PostgresStoreError::StoreNotReady {
+                    schema: String::new(),
+                });
+            };
+            let planned = plan_wallet_transition(
+                txn_view,
+                &control,
+                ready,
+                WalletTransitionRequest {
+                    rollback_range: None,
+                    replay_range: BlockHeightRange::inclusive(candidate_height, candidate_height),
+                    replay_rows: [Ok(candidate_block.clone())],
+                    expected_tip: candidate_tip,
+                    expected_sequence_digest: seq_digest,
+                    resulting_settled_tip: ready.settled_tip,
+                    resulting_source_position: WalletProjectionSourcePosition::new(
+                        ChainEpochId::new(1),
+                        candidate_tip,
+                        control.writer_generation + 1,
+                    ),
+                    undo_suffix_check: undo_check,
+                    limits,
+                },
+            )
+            .map_err(|err| PostgresStoreError::Config {
+                reason: err.to_string(),
+            })?;
+            let after_batched = txn_view.statement_count();
+            let before_single_key = measure_single_key_baseline_statements(
+                txn_view,
+                &candidate_block,
+                &spent_outpoints,
+            )?;
+            assert!(planned.durable_point_reads > 0);
+            Ok((before_single_key, after_batched))
+        })?;
+        Ok(counts)
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn planning_pass_statement_count_is_bounded_by_families_not_keys() -> Result<()> {
+    let harness = PgStoreHarness::setup("batched_stmt_bound").await?;
+    let checkpoint = test_replay_block(100, [0x99; 32], [0xa0; 32], Vec::new());
+    let hash_101 = window_block_hash(101);
+    let (block_101, seed_outpoints) = build_seed_512_block(101, [0xa0; 32], hash_101);
+    let pg_store = setup_512_seed_store(&harness, &checkpoint, &block_101).await?;
+
+    let small_spends = seed_outpoints[..32].to_vec();
+    let small_block =
+        build_many_distinct_keys_block(102, hash_101, window_block_hash(9_101), &small_spends, 32);
+    let seq_small = sequence_digest_of(&[&checkpoint, &block_101, &small_block])?;
+    let (before_small, after_small) = plan_candidate_and_measure_statements(
+        pg_store.snapshot().clone(),
+        PlanProbeInput {
+            control: pg_store.snapshot().control().clone(),
+            candidate_block: small_block,
+            seq_digest: seq_small,
+            spent_outpoints: small_spends,
+            undo_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+        },
+    )
+    .await?;
+
+    let large_block = build_many_distinct_keys_block(
+        102,
+        hash_101,
+        window_block_hash(9_102),
+        &seed_outpoints,
+        512,
+    );
+    let seq_large = sequence_digest_of(&[&checkpoint, &block_101, &large_block])?;
+    let (before_large, after_large_incr) = plan_candidate_and_measure_statements(
+        pg_store.snapshot().clone(),
+        PlanProbeInput {
+            control: pg_store.snapshot().control().clone(),
+            candidate_block: large_block.clone(),
+            seq_digest: seq_large,
+            spent_outpoints: seed_outpoints.clone(),
+            undo_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+        },
+    )
+    .await?;
+    let (_, after_large_full) = plan_candidate_and_measure_statements(
+        pg_store.snapshot().clone(),
+        PlanProbeInput {
+            control: pg_store.snapshot().control().clone(),
+            candidate_block: large_block,
+            seq_digest: seq_large,
+            spent_outpoints: seed_outpoints,
+            undo_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+        },
+    )
+    .await?;
+
+    assert_eq!(
+        after_small, after_large_incr,
+        "batched statement count must stay constant across 64 vs 1024 outpoints"
+    );
+    assert!(
+        after_large_incr <= 12 && after_large_full <= 16,
+        "expected family-bounded statement counts (incr={after_large_incr}, full={after_large_full}, baseline={before_large})"
+    );
+    assert!(
+        before_large > 2_500 && before_small > 150,
+        "expected unbatched baseline to scale with keys: small={before_small}, large={before_large}"
+    );
+    harness.cleanup().await
+}
+
+async fn setup_512_seed_store(
+    harness: &PgStoreHarness,
+    checkpoint: &ValidatedCanonicalBlockReplay,
+    block_101: &ValidatedCanonicalBlockReplay,
+) -> Result<PostgresWalletStore> {
+    let epoch_id = ChainEpochId::new(1);
+    let limits = transition_limits()?.with_max_undo_bytes(64 * 1024 * 1024);
+    let checkpoint_tip = replay_block_id(checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[checkpoint])?;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 64)?;
+    let pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
+    run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(101)),
+            blocks: vec![block_101.clone()],
+            prefix_for_digest: &[checkpoint, block_101],
+            settled_tip: checkpoint_tip,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn batched_wallet_reads_preserve_order_duplicates_and_corruption_errors() -> Result<()> {
+    let harness = PgStoreHarness::setup("batched_reads").await?;
+    let epoch_id = ChainEpochId::new(1);
+    let limits = transition_limits()?;
+    let chain = build_fixture_chain();
+    let checkpoint_tip = replay_block_id(&chain.checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&chain.checkpoint])?;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 16)?;
+    let mut pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(102)),
+            blocks: vec![chain.block_101.clone(), chain.block_102_b.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_b],
+            settled_tip: replay_block_id(&chain.block_101),
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await?;
+
+    verify_batched_reads_match_reference(&pg_store, &ref_store, &chain).await?;
+    verify_batched_reads_detect_corruption(&harness, &pg_store).await?;
+    harness.cleanup().await
+}
+
+#[derive(Clone)]
+struct BatchedReadRequests {
+    outpoints: Vec<WalletOutpointKey>,
+    addr_outpoints: Vec<WalletAddressUnspentOutputKey>,
+    addr_txs: Vec<WalletAddressTransactionKey>,
+    locks: Vec<TransparentLockHash>,
+    heights: Vec<BlockHeight>,
+}
+
+#[derive(Clone)]
+struct BatchedReadExpectations {
+    unspent: Vec<Option<StoredWalletUnspentOutput>>,
+    addr_out: Vec<bool>,
+    spent: Vec<Option<StoredWalletSpentOutput>>,
+    addr_tx: Vec<Option<TransactionId>>,
+    bal: Vec<Option<WalletAddressBalance>>,
+    undo: Vec<Option<WalletReorgUndo>>,
+    bh: Vec<Option<WalletBlockHash>>,
+}
+
+fn assert_batched_reader_matches(
+    reader: &impl WalletTransitionRead<Error = PostgresStoreError>,
+    req: &BatchedReadRequests,
+    expected: &BatchedReadExpectations,
+) -> std::result::Result<(), PostgresStoreError> {
+    assert_eq!(reader.read_unspent_outputs(&[])?, vec![]);
+    assert_eq!(
+        reader.read_unspent_outputs(&req.outpoints)?,
+        expected.unspent
+    );
+    assert_eq!(
+        reader.read_unspent_outputs_by_address(&req.addr_outpoints)?,
+        expected.addr_out
+    );
+    assert_eq!(reader.read_spent_outputs(&req.outpoints)?, expected.spent);
+    assert_eq!(
+        reader.read_address_transactions(&req.addr_txs)?,
+        expected.addr_tx
+    );
+    assert_eq!(reader.read_address_balances(&req.locks)?, expected.bal);
+    assert_eq!(reader.read_reorg_undos(&req.heights)?, expected.undo);
+    assert_eq!(reader.inspect_reorg_undos(&req.heights)?, expected.undo);
+    assert_eq!(reader.read_block_hashes(&req.heights)?, expected.bh);
+    Ok(())
+}
+
+async fn verify_batched_reads_match_reference(
+    pg_store: &PostgresWalletStore,
+    ref_store: &ReferenceWalletStore,
+    chain: &FixtureChain,
+) -> Result<()> {
+    let absent_out = WalletOutpointKey::new(TransparentOutPoint::new(
+        TransactionId::from_bytes([0xfe; 32]),
+        99,
+    ));
+    let req = BatchedReadRequests {
+        outpoints: vec![
+            chain.all_outpoints[0],
+            absent_out,
+            chain.all_outpoints[1],
+            chain.all_outpoints[0],
+        ],
+        addr_outpoints: vec![
+            chain.all_addr_outpoints[0],
+            WalletAddressUnspentOutputKey::from_parts(
+                TransparentLockHash::from_bytes([0xfe; 32]),
+                BlockHeight::new(100),
+                absent_out.outpoint(),
+            ),
+            chain.all_addr_outpoints[0],
+        ],
+        addr_txs: vec![
+            chain.all_addr_txs[0],
+            WalletAddressTransactionKey::new(
+                TransparentLockHash::from_bytes([0xfe; 32]),
+                BlockHeight::new(101),
+                0,
+            ),
+            chain.all_addr_txs[0],
+        ],
+        locks: vec![
+            chain.all_locks[0],
+            TransparentLockHash::from_bytes([0xfe; 32]),
+            chain.all_locks[0],
+        ],
+        heights: vec![
+            BlockHeight::new(101),
+            BlockHeight::new(999),
+            BlockHeight::new(102),
+            BlockHeight::new(101),
+        ],
+    };
+    let expected = BatchedReadExpectations {
+        unspent: ref_store.read_unspent_outputs(&req.outpoints)?,
+        addr_out: ref_store.read_unspent_outputs_by_address(&req.addr_outpoints)?,
+        spent: ref_store.read_spent_outputs(&req.outpoints)?,
+        addr_tx: ref_store.read_address_transactions(&req.addr_txs)?,
+        bal: ref_store.read_address_balances(&req.locks)?,
+        undo: ref_store.read_reorg_undos(&req.heights)?,
+        bh: ref_store.read_block_hashes(&req.heights)?,
+    };
+    let snap = pg_store.snapshot().clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        assert_batched_reader_matches(&snap, &req, &expected)?;
+        snap.read_transaction(move |txn| {
+            let before = txn.statement_count();
+            assert_eq!(txn.read_unspent_outputs(&[])?, vec![]);
+            assert_eq!(txn.statement_count(), before);
+            assert_batched_reader_matches(txn, &req, &expected)
+        })?;
+        Ok(())
+    })
+    .await?
+}
+
+async fn verify_batched_reads_detect_corruption(
+    harness: &PgStoreHarness,
+    pg_store: &PostgresWalletStore,
+) -> Result<()> {
+    let dup_outpoint = TransparentOutPoint::new(TransactionId::from_bytes([0x21; 32]), 0);
+    let txid_bytes = dup_outpoint.transaction_id.as_bytes();
+    let idx_i64 = i64::from(dup_outpoint.output_index);
+    let lock_hash_bytes = [0x44_u8; 32];
+    let mut encoded_lock = vec![0_u8, 0x51];
+    encoded_lock.shrink_to_fit();
+    harness
+        .client
+        .execute_typed(
+            &format!(
+                "INSERT INTO {}.settled_unspent_output (
+                     creating_txid, output_index, lock_hash, encoded_lock,
+                     creating_height, creating_tx_index, value_zat
+                 ) VALUES ($1, $2, $3, $4, 101, 0, 100)",
+                harness.wallet_schema
+            ),
+            &[
+                (&txid_bytes.as_slice(), Type::BYTEA),
+                (&idx_i64, Type::INT8),
+                (&lock_hash_bytes.as_slice(), Type::BYTEA),
+                (&encoded_lock.as_slice(), Type::BYTEA),
+            ],
+        )
+        .await?;
+
+    let snap = pg_store.snapshot().clone();
+    let dup_key = WalletOutpointKey::new(dup_outpoint);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let single_err = snap.read_unspent_output(dup_key);
+        let batch_err = snap.read_unspent_outputs(&[dup_key]);
+        assert!(matches!(
+            single_err,
+            Err(PostgresStoreError::WalletProjectionCorrupt { .. })
+        ));
+        assert!(matches!(
+            batch_err,
+            Err(PostgresStoreError::WalletProjectionCorrupt { .. })
+        ));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn set_based_settled_address_tx_chunk_append_handles_partial_overflow_and_ordering()
+-> Result<()> {
+    let harness = PgStoreHarness::setup("settled_chunks").await?;
+    let epoch_id = ChainEpochId::new(1);
+    let limits = transition_limits()?;
+    let checkpoint = test_replay_block(100, [0x99; 32], [0xa0; 32], Vec::new());
+    let checkpoint_tip = replay_block_id(&checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&checkpoint])?;
+
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 64)?;
+    let mut pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
+
+    let first_script = p2pkh_script(0x51);
+    let second_script = p2pkh_script(0x52);
+    let third_script = p2pkh_script(0x53);
+
+    let block_101 = build_multi_tx_address_block(
+        101,
+        [0xa0; 32],
+        window_block_hash(101),
+        &[(first_script.clone(), 100), (second_script.clone(), 128)],
+    );
+    pg_store = run_settled_block_step(
+        pg_store,
+        &mut ref_store,
+        (epoch_id, 2, limits),
+        &block_101,
+        &[&checkpoint, &block_101],
+    )
+    .await?;
+
+    let block_102 = build_multi_tx_address_block(
+        102,
+        window_block_hash(101),
+        window_block_hash(102),
+        &[
+            (first_script.clone(), 50),
+            (second_script.clone(), 10),
+            (third_script.clone(), 260),
+        ],
+    );
+    pg_store = run_settled_block_step(
+        pg_store,
+        &mut ref_store,
+        (epoch_id, 3, limits),
+        &block_102,
+        &[&checkpoint, &block_101, &block_102],
+    )
+    .await?;
+
+    verify_settled_chunk_counts_and_parity(
+        &harness,
+        pg_store.snapshot().clone(),
+        ref_store,
+        (&first_script, &second_script, &third_script),
+    )
+    .await?;
+    verify_out_of_order_settled_chunk_rejected(
+        &harness,
+        pg_store,
+        (&checkpoint, &block_101, &block_102),
+        (
+            TransparentLockHash::of_script_pub_key(&first_script),
+            first_script,
+            epoch_id,
+            limits,
+        ),
+    )
+    .await?;
+    harness.cleanup().await
+}
+
+async fn run_settled_block_step(
+    pg_store: PostgresWalletStore,
+    ref_store: &mut ReferenceWalletStore,
+    meta: (ChainEpochId, u64, WalletTransitionPlanLimits),
+    block: &ValidatedCanonicalBlockReplay,
+    prefix: &[&ValidatedCanonicalBlockReplay],
+) -> Result<PostgresWalletStore> {
+    let (epoch_id, source_gen, limits) = meta;
+    let height = block.facts().block_header.height;
+    run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(height, height),
+            blocks: vec![block.clone()],
+            prefix_for_digest: prefix,
+            settled_tip: replay_block_id(block),
+            source_gen,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await
+}
+
+async fn verify_settled_chunk_counts_and_parity(
+    harness: &PgStoreHarness,
+    snap: PostgresWalletSnapshot,
+    ref_store: ReferenceWalletStore,
+    scripts: (&[u8], &[u8], &[u8]),
+) -> Result<()> {
+    let first_lock = TransparentLockHash::of_script_pub_key(scripts.0);
+    let second_lock = TransparentLockHash::of_script_pub_key(scripts.1);
+    let third_lock = TransparentLockHash::of_script_pub_key(scripts.2);
+    assert_chunk_counts(
+        &harness.client,
+        &harness.wallet_schema,
+        first_lock,
+        &[128, 22],
+    )
+    .await?;
+    assert_chunk_counts(
+        &harness.client,
+        &harness.wallet_schema,
+        second_lock,
+        &[128, 10],
+    )
+    .await?;
+    assert_chunk_counts(
+        &harness.client,
+        &harness.wallet_schema,
+        third_lock,
+        &[128, 128, 4],
+    )
+    .await?;
+
+    let mut probe_keys: BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    let addr_tx_set = probe_keys
+        .entry(WalletProjectionRowFamily::TransparentAddressTransaction)
+        .or_default();
+    addr_tx_set.insert(
+        WalletAddressTransactionKey::new(first_lock, BlockHeight::new(101), 0)
+            .as_bytes()
+            .to_vec(),
+    );
+    addr_tx_set.insert(
+        WalletAddressTransactionKey::new(first_lock, BlockHeight::new(102), 49)
+            .as_bytes()
+            .to_vec(),
+    );
+    addr_tx_set.insert(
+        WalletAddressTransactionKey::new(third_lock, BlockHeight::new(102), 259)
+            .as_bytes()
+            .to_vec(),
+    );
+    tokio::task::spawn_blocking(move || {
+        assert_stores_match_all_families(&snap, &ref_store, &probe_keys)
+    })
+    .await??;
+    Ok(())
+}
+
+async fn verify_out_of_order_settled_chunk_rejected(
+    harness: &PgStoreHarness,
+    mut pg_store: PostgresWalletStore,
+    prefix: (
+        &ValidatedCanonicalBlockReplay,
+        &ValidatedCanonicalBlockReplay,
+        &ValidatedCanonicalBlockReplay,
+    ),
+    meta: (
+        TransparentLockHash,
+        Vec<u8>,
+        ChainEpochId,
+        WalletTransitionPlanLimits,
+    ),
+) -> Result<()> {
+    let (checkpoint, block_101, block_102) = prefix;
+    let (first_lock, first_script, epoch_id, limits) = meta;
+    let block_103_dup_order = build_multi_tx_address_block(
+        103,
+        window_block_hash(102),
+        window_block_hash(103),
+        &[(first_script, 1)],
+    );
+    harness
+        .client
+        .execute_typed(
+            &format!(
+                "UPDATE {}.settled_address_tx_chunk
+                 SET last_height = 200
+                 WHERE lock_hash = $1 AND first_height = 102",
+                harness.wallet_schema
+            ),
+            &[(&first_lock.as_bytes().as_slice(), Type::BYTEA)],
+        )
+        .await?;
+    let seq_103 = sequence_digest_of(&[checkpoint, block_101, block_102, &block_103_dup_order])?;
+    let settled_103 = replay_block_id(&block_103_dup_order);
+    let err = tokio::task::spawn_blocking(move || {
+        apply_wallet_transition(
+            &mut pg_store,
+            WalletTransitionRequest {
+                rollback_range: None,
+                replay_range: BlockHeightRange::inclusive(
+                    BlockHeight::new(103),
+                    BlockHeight::new(103),
+                ),
+                replay_rows: [Ok(block_103_dup_order)],
+                expected_tip: settled_103,
+                expected_sequence_digest: seq_103,
+                resulting_settled_tip: settled_103,
+                resulting_source_position: WalletProjectionSourcePosition::new(
+                    epoch_id,
+                    settled_103,
+                    4,
+                ),
+                undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+                limits,
+            },
+        )
+    })
+    .await?;
+    assert!(matches!(
+        err,
+        Err(WalletTransitionError::Store(
+            PostgresStoreError::WalletProjectionCorrupt { .. }
+        ))
+    ));
+    Ok(())
+}
+
+fn build_multi_tx_address_block(
+    height: u32,
+    parent_hash: [u8; 32],
+    block_hash: [u8; 32],
+    batches: &[(Vec<u8>, u32)],
+) -> ValidatedCanonicalBlockReplay {
+    let mut txs = Vec::new();
+    let mut tx_seq = 0_u32;
+    for (script, count) in batches {
+        for _ in 0..*count {
+            let mut txid_bytes = [0_u8; 32];
+            txid_bytes[..4].copy_from_slice(&height.to_be_bytes());
+            txid_bytes[4..8].copy_from_slice(&tx_seq.to_be_bytes());
+            txs.push(test_tx(
+                TransactionId::from_bytes(txid_bytes),
+                tx_seq == 0,
+                Vec::new(),
+                Vec::new(),
+                vec![TransparentOutputFact::script(0, 100, script.clone())],
+            ));
+            tx_seq += 1;
+        }
+    }
+    test_replay_block(height, parent_hash, block_hash, txs)
+}
+
+async fn assert_chunk_counts(
+    client: &Client,
+    schema: &str,
+    lock_hash: TransparentLockHash,
+    expected_counts: &[i16],
+) -> Result<()> {
+    let counts: Vec<i16> = client
+        .query_typed(
+            &format!(
+                "SELECT entry_count
+                 FROM {schema}.settled_address_tx_chunk
+                 WHERE lock_hash = $1
+                 ORDER BY first_height ASC, first_tx_index ASC"
+            ),
+            &[(&lock_hash.as_bytes().as_slice(), Type::BYTEA)],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(counts, expected_counts);
+    Ok(())
+}
