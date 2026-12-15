@@ -42,17 +42,17 @@ keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v6 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v7 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v6`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v7`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
-| `live_tail_block` | Versioned `ZSLVTL01` (`V1`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
+| `live_tail_block` | Versioned `ZSLVTL01` (`V2`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
 | `live_tail_raw_block` | Split versioned `ZSLVRB01` (`V1`) full block bytes and per-tx slice descriptors/SHA-256 digests for unsealed heights `> sealed_tip` when `storage.raw_blob_policy = "all"` (`0` rows when `none`) |
 | `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning module flags (`supplement`, `raw_bodies`), external `ZSHRNG02`/`ZSTSUP01`/`ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`), and cumulative `end_sequence_checkpoint` |
 | `tree_state_checkpoint` | Commitment tree frontier checkpoints (`V1`) stored at least every `100` blocks (`TREE_STATE_CHECKPOINT_STRIDE`) |
@@ -84,28 +84,31 @@ initial rows across the six post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`,
 `block_spent_outputs`, `block_spent_output_scripts`).
 
-Canonical Schema v6 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v7 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
 even when `storage.raw_blob_policy = "none"`.
 
-Replay format 4 carries each block's `CanonicalBlockFacts`, including
-[canonical fee facts](#canonical-fee-facts) and the
-serialized sizes of transparent inputs and outputs used to
-[count logical actions](explorer-plane.md#fees). It carries a version 7
-transaction's explicit fee, optional ZIP 233 NSM removal amount, post-quantum
-inputs and outputs, and lockbox deposits. The encoder and decoder reject
-payloads that put version 7 facts on other transaction versions. Each
-transparent size is zero when the corresponding count is zero. Otherwise the
-minimum is 41 bytes per input and 9 bytes per output. Replay readers require
-format 4.
+Replay format 5 carries each block's `CanonicalBlockFacts`, including
+schedule-independent [canonical fee facts](#canonical-fee-facts) and the
+disjoint serialized sizes of legacy and post-quantum transparent inputs and
+transparent outputs used to [count logical actions](explorer-plane.md#fees). It
+carries a version 7 transaction's explicit fee, optional ZIP 233 NSM removal
+amount, post-quantum inputs and outputs, and lockbox deposits. The encoder and
+decoder reject payloads that put version 7 facts (including non-zero PQ input
+bytes) on other transaction versions. Each transparent size is zero when the
+corresponding count is zero. Otherwise, pre-v7 legacy inputs require at least 41
+bytes per counted input, version 7 legacy or PQ inputs require at least 43 bytes
+per counted input, and outputs require at least 9 bytes per counted output, with
+mixed legacy and PQ input bytes fitting within `transparent_input_count`. Replay
+readers require format 5.
 
-Facts digest version 4 hashes the fee facts and transparent sizes. It encodes each
-version 7 field, including any ZIP 233 NSM removal amount, under its own tag
-when present. For each output it hashes the value, index, and lock. A script
-lock contributes the script bytes directly. Readers reject other digest
-versions.
+Facts digest version 5 hashes the fee facts and disjoint transparent sizes. It
+encodes each version 7 field, including any ZIP 233 NSM removal amount, under
+its own tag when present. For each output it hashes the value, index, and lock.
+A script lock contributes the script bytes directly. Readers reject other
+digest versions.
 
 ### Spent outputs
 
@@ -365,9 +368,12 @@ start can defer the stride again.
 
 ### Canonical fee facts
 
-`CanonicalTransactionFacts::fee_facts()` exposes the same facts before and
-after sealing. The record carries the unpriced ZIP 317 logical action count,
-the full paid fee, the ZIP 233 burn, and signed pool changes in zatoshis.
+`CanonicalTransactionFacts::fee_facts()` exposes the same schedule-independent
+facts before and after sealing. The record carries the full paid fee, the
+ZIP 233 burn, the transparent value delta, and signed pool changes in zatoshis;
+ZIP 317 logical actions are derived on demand from `TransactionComponentCounts`,
+transaction version, and node-admitted `NetworkUpgradeActivations` so canonical
+facts stay schedule-independent.
 Each value has its own presence bit. A known zero burn includes transactions
 without a burn bundle. A missing value means unknown. The ordered pool entries
 use stable identifiers for transparent (1), Sprout (2), Sapling (3), Orchard
@@ -900,11 +906,12 @@ The recorded reorg window can grow but never shrink; see
 Each format has its own version constant. Compare a version only with earlier
 values of the same constant.
 
-Both engines require [canonical fee facts](#canonical-fee-facts) in live and
-settled history. RocksDB refuses schema 5 and PostgreSQL refuses schema 6 at
-open, before reading those records. Rebuild the canonical store, the wallet
-projection, and any Explorer materialized views on fresh storage. Capture new
-state bundles and edge snapshots after the rebuild.
+Both engines enforce ZIP 317 Revision 3 input-size splits and
+schedule-independent [canonical fee facts](#canonical-fee-facts) in live and
+settled history. RocksDB refuses schemas below 7 and PostgreSQL refuses schemas
+below 8 at open, before reading those records. Rebuild the canonical store, the
+wallet projection, and any Explorer materialized views on fresh storage. Capture
+new state bundles and edge snapshots after the rebuild.
 
 A materialized-view store with the wrong format returns
 `SchemaMismatch` and is left on disk unchanged.
@@ -922,8 +929,8 @@ With `storage.engine = "postgres"`, the `zinder-postgres` crate stores
 canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
-database and the segment store. Readers and writers require
-`store_metadata.schema_version` to equal `CANONICAL_SCHEMA_FORMAT_VERSION` (7).
+database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
+`CANONICAL_SCHEMA_FORMAT_VERSION` (8).
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 

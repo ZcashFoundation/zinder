@@ -62,7 +62,7 @@ use super::materialized_view_replay::{
     clear_transparent_address_ranking, transparent_address_ranking, view_rows, view_store,
 };
 use zinder_testkit::construction_fixture::{
-    chained_source_block, pool_commitments, shielded_transactions,
+    chained_source_block, pool_commitments_with_activations, shielded_transactions,
 };
 
 mod nu8_chain;
@@ -408,7 +408,12 @@ async fn transaction_fee_rows_match_after_sealing_and_rebuilding() -> Result<(),
         transaction.public_facts.transaction_id,
     )?
     .ok_or("missing live fee row")?;
-    assert_eq!(Some(row.logical_actions), fee.logical_actions);
+    assert_eq!(
+        Some(row.logical_actions),
+        transaction
+            .public_facts
+            .zip317_logical_actions(&activations, height)
+    );
     assert_eq!(row.paid_fee_zat, Some(expected_fee));
 
     for next in height.value() + 1..=height.value() + REORG_WINDOW_BLOCKS {
@@ -1714,7 +1719,7 @@ fn chain_checkpoints(
     )?;
     let mut checkpoints = BTreeMap::new();
     for (height, block) in blocks {
-        append_source_block(&mut accumulator, block)?;
+        append_source_block(&mut accumulator, block, activations)?;
         checkpoints.insert(
             *height,
             CommitmentTreeCheckpoint::new(
@@ -1738,7 +1743,7 @@ fn independent_final_roots(
     )?;
     let mut roots = BTreeMap::new();
     for (height, block) in blocks {
-        append_source_block(&mut accumulator, block)?;
+        append_source_block(&mut accumulator, block, activations)?;
         roots.insert(*height, accumulator.final_note_commitment_roots(block.hash));
     }
     Ok(roots)
@@ -1747,8 +1752,9 @@ fn independent_final_roots(
 fn append_source_block(
     accumulator: &mut CommitmentTreeAccumulator,
     source_block: &SourceBlock,
+    activations: &NetworkUpgradeActivations,
 ) -> Result<(), Box<dyn Error>> {
-    let commitments = pool_commitments(source_block)?;
+    let commitments = pool_commitments_with_activations(source_block, activations)?;
     accumulator.append_block_commitments(
         source_block.height,
         &commitments.sapling,

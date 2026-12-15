@@ -46,7 +46,7 @@ use crate::{
 
 use super::super::CanonicalSequenceCheckpoint;
 use super::super::live_tail::{
-    LIVE_TAIL_RAW_BLOCK_VERSION_V1, LIVE_TAIL_RECORD_VERSION_V1, LiveTailBlockRecord,
+    LIVE_TAIL_RAW_BLOCK_VERSION_V1, LIVE_TAIL_RECORD_VERSION, LiveTailBlockRecord,
     LiveTailRawBlock, LiveTailRawTxSlice, encode_default_shielded_payload,
     encode_default_shielded_payload_with_options,
 };
@@ -356,7 +356,7 @@ fn assert_manifest_rejections(
 
 #[test]
 fn live_tail_v1_round_trip_and_tamper_fail_closed() -> TestResult {
-    assert_eq!(LIVE_TAIL_RECORD_VERSION_V1, 1);
+    assert_eq!(LIVE_TAIL_RECORD_VERSION, 2);
     let fixture = build_block_fixture(9);
     let (expected_payload, expected_mask) =
         encode_default_shielded_payload(&fixture.compact_block)?;
@@ -435,10 +435,12 @@ fn assert_live_tail_rejections(
 }
 
 fn assert_live_tail_header_field_rejections(encoded: &[u8]) {
-    let mut bad_ver = encoded.to_vec();
-    bad_ver[8..10].copy_from_slice(&2_u16.to_be_bytes());
-    recompute_live_tail_trailer(&mut bad_ver);
-    assert!(LiveTailBlockRecord::decode_v1(&bad_ver).is_err());
+    for bad_version in [1_u16, 3_u16] {
+        let mut bad_ver = encoded.to_vec();
+        bad_ver[8..10].copy_from_slice(&bad_version.to_be_bytes());
+        recompute_live_tail_trailer(&mut bad_ver);
+        assert!(LiveTailBlockRecord::decode_v1(&bad_ver).is_err());
+    }
 
     let mut bad_flags = encoded.to_vec();
     bad_flags[10] |= 0x80;
@@ -1942,7 +1944,8 @@ fn build_tx_facts(
             orchard_action_count: 1,
             ironwood_action_count: 1,
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 148,
+            transparent_legacy_input_size_bytes: 148,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: 11,
         }
     } else {
@@ -1954,7 +1957,8 @@ fn build_tx_facts(
             orchard_action_count: 0,
             ironwood_action_count: 0,
             sprout_joinsplit_count: 0,
-            transparent_input_size_bytes: 0,
+            transparent_legacy_input_size_bytes: 0,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: 11,
         }
     };

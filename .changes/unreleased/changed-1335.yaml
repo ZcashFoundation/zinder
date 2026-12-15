@@ -1,0 +1,7 @@
+kind: changed
+body: Implement ZIP 317 Revision 3 logical-action counting (`ceil((5 * T + P) / 800)` from node-admitted NU8 activation), include version 7 `sighashInfo` on legacy transparent inputs, keep canonical fee facts schedule-independent, and bump canonical store schemas (RocksDB schema 7, PostgreSQL schema 8, replay/digest v5, live tail v2, supplement Tag 2 v2) and five Explorer materialized views. Rebuild canonical stores, wallet projections, and Explorer views on upgrade.
+time: 2026-12-14T23:40:00Z
+custom:
+    Bump: minor
+    Upgrade: canonical-rebuild
+    PR: 1335

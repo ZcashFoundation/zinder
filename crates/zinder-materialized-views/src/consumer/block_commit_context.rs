@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use zinder_core::{
-    BlockFinalNoteCommitmentRoots, BlockHash, BlockHeight, Network, TransactionFactsArtifact,
-    TransactionId, TransactionIntrinsicValueBalances, TransparentOutPoint, TransparentSpendFact,
-    ValuePoolBalance,
+    BlockFinalNoteCommitmentRoots, BlockHash, BlockHeight, Network, NetworkUpgradeActivations,
+    TransactionFactsArtifact, TransactionId, TransactionIntrinsicValueBalances,
+    TransparentOutPoint, TransparentSpendFact, ValuePoolBalance,
 };
 
 /// Hydrated transparent spend facts available to materialized-view consumers.
@@ -119,6 +119,8 @@ impl std::fmt::Debug for TransparentSpendFacts {
 pub struct BlockCommitContext {
     /// Network the block belongs to.
     pub network: Network,
+    /// Node-admitted consensus-upgrade activations for this network.
+    pub activations: Arc<NetworkUpgradeActivations>,
     /// Height the context describes.
     pub height: BlockHeight,
     /// Canonical block hash.
@@ -142,6 +144,8 @@ pub struct BlockCommitContext {
 pub struct BlockCommitInput {
     /// Network the block belongs to.
     pub network: Network,
+    /// Node-admitted consensus-upgrade activations for this network.
+    pub activations: Arc<NetworkUpgradeActivations>,
     /// Height of the block.
     pub height: BlockHeight,
     /// Canonical block hash.
@@ -164,6 +168,7 @@ impl BlockCommitContext {
     pub fn new(input: BlockCommitInput, transparent_spends: TransparentSpendFacts) -> Self {
         Self {
             network: input.network,
+            activations: input.activations,
             height: input.height,
             block_hash: input.block_hash,
             previous_block_hash: input.previous_block_hash,

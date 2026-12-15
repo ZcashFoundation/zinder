@@ -528,8 +528,11 @@ impl<'build> RankingBuild<'build> {
         Ok(Self {
             tailer,
             canonical,
-            hydrator: CanonicalBlockContextReader::new(canonical, &tailer.activations)
-                .without_final_roots(),
+            hydrator: CanonicalBlockContextReader::from_canonical_or_fallback(
+                canonical,
+                &tailer.activations,
+            )
+            .without_final_roots(),
             chain_epoch,
             generation,
             resumed_through,

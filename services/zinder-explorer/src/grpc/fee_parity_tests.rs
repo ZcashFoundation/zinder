@@ -557,6 +557,9 @@ fn block_commit_context(
     BlockCommitContext::new(
         BlockCommitInput {
             network: Network::ZcashMainnet,
+            activations: Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                Network::ZcashMainnet,
+            )),
             height: BLOCK_HEIGHT,
             block_hash,
             previous_block_hash: BlockHash::from_bytes([0xB4; 32]),
@@ -623,7 +626,8 @@ fn counts(values: [u32; 7]) -> TransactionComponentCounts {
         orchard_action_count: values[4],
         ironwood_action_count: values[5],
         sprout_joinsplit_count: values[6],
-        transparent_input_size_bytes: 0,
+        transparent_legacy_input_size_bytes: 0,
+        transparent_pq_input_size_bytes: 0,
         transparent_output_size_bytes: 0,
     })
 }

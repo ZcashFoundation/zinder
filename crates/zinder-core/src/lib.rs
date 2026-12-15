@@ -119,14 +119,16 @@ pub use transaction::{
     TransactionLocation, TxStatus,
 };
 pub use transaction_fee::{
-    CanonicalFeeFacts, PendingTransactionFee, TransactionFeeBasis, TransactionFeeError,
-    TransactionValuePool, ZIP317_GRACE_ACTIONS, ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT,
-    ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT, transaction_fee_zat, zip317_conventional_fee_zat,
-    zip317_fee_for_logical_actions_zat, zip317_marginal_fee_zat,
+    ActionCountingError, CanonicalFeeFacts, PendingTransactionFee, TransactionFeeBasis,
+    TransactionFeeError, TransactionValuePool, ZIP317_GRACE_ACTIONS,
+    ZIP317_MARGINAL_FEE_BEFORE_REDUCTION_ZAT, ZIP317_MARGINAL_FEE_FROM_REDUCTION_ZAT,
+    transaction_fee_zat, zip317_conventional_fee_zat, zip317_fee_for_logical_actions_zat,
+    zip317_marginal_fee_zat,
 };
 pub use transaction_public_facts::{
-    LockTime, PrivacyShape, TransactionComponentCounts, TransactionPublicFacts, TransactionVersion,
-    UnsupportedSection, Wtxid, classify_privacy_shape,
+    ActionCountingRule, LockTime, PrivacyShape, TransactionComponentCounts, TransactionPublicFacts,
+    TransactionVersion, UnsupportedSection, Wtxid, ZIP317_REVISION_3_UPGRADE_NAME,
+    classify_privacy_shape,
 };
 pub use transparent_address_balance::{
     MAX_TRANSPARENT_ADDRESSES_PER_BATCH, TransparentAddressBalance,

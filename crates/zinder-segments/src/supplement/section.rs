@@ -31,7 +31,8 @@ const BLOCK_ENVELOPE_HEADER_LEN: usize = 74;
 const SECTION_TAG_TRANSPARENT_SUPPLEMENT: u16 = 1;
 const SECTION_TAG_CANONICAL_METADATA: u16 = 2;
 const SECTION_TAG_OPTIONAL_MASK: u16 = 0x8000;
-const SECTION_VERSION_V1: u16 = 1;
+const TAG1_SECTION_VERSION_V1: u16 = 1;
+const TAG2_SECTION_VERSION_V2: u16 = 2;
 
 const EXT_TAG_OPTIONAL_MASK: u16 = 0x8000;
 const EXT_TAG_EXPLICIT_TRANSPARENT_FACTS: u16 = 0x0001;
@@ -660,14 +661,24 @@ pub fn encode_block_record(
     encoded.extend_from_slice(&identity.block_time.to_be_bytes());
 
     let tag1 = encode_tag1_section(&record.transparent_transactions)?;
-    append_section(&mut encoded, SECTION_TAG_TRANSPARENT_SUPPLEMENT, &tag1)?;
+    append_section(
+        &mut encoded,
+        SECTION_TAG_TRANSPARENT_SUPPLEMENT,
+        TAG1_SECTION_VERSION_V1,
+        &tag1,
+    )?;
     let mut row_flags = 0_u8;
     if !record.transparent_transactions.is_empty() {
         row_flags |= ROW_FLAG_HAS_TRANSPARENT;
     }
     if let Some(canonical) = &record.canonical_metadata {
         let tag2 = encode_tag2_section(canonical)?;
-        append_section(&mut encoded, SECTION_TAG_CANONICAL_METADATA, &tag2)?;
+        append_section(
+            &mut encoded,
+            SECTION_TAG_CANONICAL_METADATA,
+            TAG2_SECTION_VERSION_V2,
+            &tag2,
+        )?;
         row_flags |= ROW_FLAG_HAS_CANONICAL_METADATA;
     }
     if record_has_wide_fee(
@@ -687,13 +698,14 @@ pub fn encode_block_record(
 fn append_section(
     out: &mut Vec<u8>,
     tag: u16,
+    section_version: u16,
     payload: &[u8],
 ) -> Result<(), SettledSupplementSegmentError> {
     let len_u32 = u32::try_from(payload.len()).map_err(|_| {
         SettledSupplementSegmentError::InvalidFormat("supplement section exceeds u32".to_owned())
     })?;
     out.extend_from_slice(&tag.to_be_bytes());
-    out.extend_from_slice(&SECTION_VERSION_V1.to_be_bytes());
+    out.extend_from_slice(&section_version.to_be_bytes());
     out.push(0);
     out.extend_from_slice(&len_u32.to_be_bytes());
     out.extend_from_slice(payload);
@@ -811,7 +823,7 @@ fn dispatch_section(
                     "duplicate Tag 1 section in block record".to_owned(),
                 ));
             }
-            if section_version != SECTION_VERSION_V1 {
+            if section_version != TAG1_SECTION_VERSION_V1 {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
                     "unsupported Tag 1 section version {section_version}"
                 )));
@@ -824,7 +836,7 @@ fn dispatch_section(
                     "duplicate Tag 2 section in block record".to_owned(),
                 ));
             }
-            if section_version != SECTION_VERSION_V1 {
+            if section_version != TAG2_SECTION_VERSION_V2 {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
                     "unsupported Tag 2 section version {section_version}"
                 )));
@@ -1449,7 +1461,8 @@ fn encode_counts(out: &mut Vec<u8>, counts: TransactionComponentCounts) {
     out.extend_from_slice(&counts.orchard_action_count.to_be_bytes());
     out.extend_from_slice(&counts.ironwood_action_count.to_be_bytes());
     out.extend_from_slice(&counts.sprout_joinsplit_count.to_be_bytes());
-    out.extend_from_slice(&counts.transparent_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_legacy_input_size_bytes.to_be_bytes());
+    out.extend_from_slice(&counts.transparent_pq_input_size_bytes.to_be_bytes());
     out.extend_from_slice(&counts.transparent_output_size_bytes.to_be_bytes());
 }
 
@@ -1875,7 +1888,7 @@ fn decode_public_facts(
     let lock_time = decode_lock_time(cursor)?;
     let expiry_height = read_optional_u32(cursor, "Tag 2 expiry_height")?.map(BlockHeight::new);
     let size_bytes = read_u32(cursor, "Tag 2 size_bytes")?;
-    let counts = decode_counts(cursor)?;
+    let counts = decode_counts(cursor, version)?;
     let orchard_value_balance_zat = read_optional_i64(cursor, "Tag 2 orchard_value_balance_zat")?;
     let ironwood_value_balance_zat = read_optional_i64(cursor, "Tag 2 ironwood_value_balance_zat")?;
     let privacy_shape = decode_privacy_shape(read_u8(cursor, "Tag 2 privacy_shape")?)?;
@@ -1938,6 +1951,7 @@ fn decode_lock_time(cursor: &mut &[u8]) -> Result<LockTime, SettledSupplementSeg
 
 fn decode_counts(
     cursor: &mut &[u8],
+    version: TransactionVersion,
 ) -> Result<TransactionComponentCounts, SettledSupplementSegmentError> {
     let counts = TransactionComponentCounts {
         transparent_input_count: read_u32(cursor, "Tag 2 transparent_input_count")?,
@@ -1947,10 +1961,14 @@ fn decode_counts(
         orchard_action_count: read_u32(cursor, "Tag 2 orchard_action_count")?,
         ironwood_action_count: read_u32(cursor, "Tag 2 ironwood_action_count")?,
         sprout_joinsplit_count: read_u32(cursor, "Tag 2 sprout_joinsplit_count")?,
-        transparent_input_size_bytes: read_u32(cursor, "Tag 2 transparent_input_size_bytes")?,
+        transparent_legacy_input_size_bytes: read_u32(
+            cursor,
+            "Tag 2 transparent_legacy_input_size_bytes",
+        )?,
+        transparent_pq_input_size_bytes: read_u32(cursor, "Tag 2 transparent_pq_input_size_bytes")?,
         transparent_output_size_bytes: read_u32(cursor, "Tag 2 transparent_output_size_bytes")?,
     };
-    if !counts.transparent_sizes_fit_counts() {
+    if !counts.transparent_sizes_fit_counts(version) {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(
             "Tag 2 transparent sizes cannot hold the counted inputs and outputs".to_owned(),
         ));

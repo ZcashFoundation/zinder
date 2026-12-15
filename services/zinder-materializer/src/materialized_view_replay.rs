@@ -600,9 +600,13 @@ impl BackfillCursorSeed<'_> {
         if !(cursor_is_missing || tail_boundary_changed || tail_needs_seed) {
             return Ok(());
         }
+        let activations = crate::canonical_block_context::resolve_batch_activations(
+            self.canonical,
+            Some(self.activations),
+        )?;
         seed_visible_tail::<V>(
             self.canonical,
-            self.activations,
+            &activations,
             self.materialized_view_store,
             self.authoritative_height,
             BACKFILL_TAIL_SEED_BATCH_BLOCKS,
@@ -1160,7 +1164,8 @@ impl MaterializedViewTailer {
         if !resume.revert_pending && pass.waits_for_ranking_build(self, canonical) {
             return Ok(TransitionOutcome::Yielded);
         }
-        let mut hydrator = CanonicalBlockContextReader::new(canonical, &self.activations);
+        let mut hydrator =
+            CanonicalBlockContextReader::from_canonical_or_fallback(canonical, &self.activations);
         let mut next_height = resume.start;
         let mut first_page = true;
         while next_height <= committed.end {

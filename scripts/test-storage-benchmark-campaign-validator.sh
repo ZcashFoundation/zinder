@@ -606,7 +606,7 @@ cat >"$postgres_valid_report" <<'JSON'
     "contract_identity": "canonical-fixture",
     "fixture_format_version": 1,
     "canonical_block_facts_digest_evidence": {
-      "block_digest_version": 4,
+      "block_digest_version": 5,
       "sequence_digest_version": 1,
       "block_count": 10,
       "sequence_digest_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
@@ -909,6 +909,7 @@ expect_postgres_rejected missing-persisted-digest 'del(.validation.persisted_seq
 expect_postgres_rejected missing-fixture-digest 'del(.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)'
 expect_postgres_rejected retired-v2-block-digest '.fixture.canonical_block_facts_digest_evidence.block_digest_version = 2'
 expect_postgres_rejected retired-v3-block-digest '.fixture.canonical_block_facts_digest_evidence.block_digest_version = 3'
+expect_postgres_rejected retired-v4-block-digest '.fixture.canonical_block_facts_digest_evidence.block_digest_version = 4'
 expect_postgres_rejected missing-block-digest-version 'del(.fixture.canonical_block_facts_digest_evidence.block_digest_version)'
 expect_postgres_rejected unsupported-sequence-digest-version '.fixture.canonical_block_facts_digest_evidence.sequence_digest_version = 2'
 expect_postgres_rejected mismatched-digest-block-count '.fixture.canonical_block_facts_digest_evidence.block_count = 9'

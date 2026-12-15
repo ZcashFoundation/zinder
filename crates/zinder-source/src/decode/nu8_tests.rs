@@ -93,7 +93,15 @@ fn fixture_transaction(
 }
 
 fn regtest_activations() -> NetworkUpgradeActivations {
-    NetworkUpgradeActivations::empty(Network::ZcashRegtest)
+    NetworkUpgradeActivations::new(
+        Network::ZcashRegtest,
+        vec![zinder_core::NetworkUpgradeActivation {
+            branch_id: zinder_core::ConsensusBranchId::new(0x42E1_3092),
+            activation_height: NU8_ACTIVATION_HEIGHT,
+            name: zinder_core::ZIP317_REVISION_3_UPGRADE_NAME.to_owned(),
+        }],
+    )
+    .unwrap_or_else(|_| NetworkUpgradeActivations::empty(Network::ZcashRegtest))
 }
 
 /// E2: every transaction of every block keeps the node's identifiers.
@@ -264,77 +272,195 @@ fn post_quantum_transparent_facts_match_the_fact_set() -> Result<(), Box<dyn Err
 /// The transparent sizes of every version 7 fixture transaction reconcile
 /// with the bytes of its transparent bundle and the node's output scripts.
 ///
-/// ZIP 317 sizes a legacy input as a version 5 transaction encodes it,
-/// without the 2-byte `sighashInfo` that version 7 authorizing data adds, and
-/// a post-quantum input with it. The bundle's other bytes are its four
-/// `compactSize` list counts and, with any input, its 4-byte lock time.
+/// ZIP 317 Revision 3 counts the 2-byte `sighashInfo` on every version 7
+/// transparent input (both legacy `vin()` inputs and post-quantum inputs). The
+/// bundle's other bytes are its four `compactSize` list counts and, with any
+/// input, its 4-byte lock time.
 #[test]
 fn version_7_transparent_sizes_reconcile_with_the_transparent_bundle_bytes()
 -> Result<(), Box<dyn Error>> {
     let mut sized = (0, 0, 0);
     for transaction in decoded_fixture_chain()? {
-        let oracle = &transaction.oracle;
-        if oracle.version != 7 {
+        if transaction.oracle.version != 7 {
             continue;
         }
-        let counts = transaction.decoded.component_counts();
-        let mut output_size = 42 * oracle.post_quantum_outputs.len();
-        for script in &oracle.script_pub_keys {
-            output_size += 8 + compact_size(script.len())?.len() + script.len();
-        }
-        assert_eq!(
-            usize::try_from(counts.transparent_output_size_bytes)?,
-            output_size
-        );
-
-        let parsed = TransactionBytes::read(Cursor::new(&transaction.raw_transaction))?;
-        let body = parsed
-            .body()
-            .as_v7()
-            .ok_or("version 7 fixture has no v7 body")?;
-        let mut effect_bytes = Vec::new();
-        if let Some(transparent) = body.transparent() {
-            transparent.write(&mut effect_bytes)?;
-        }
-        let mut auth_bytes = Vec::new();
-        if let Some(transparent_auth) = body.transparent_auth() {
-            transparent_auth.write(&mut auth_bytes)?;
-        }
-        let transparent_bytes = effect_bytes.len() + auth_bytes.len();
-        let legacy_inputs = oracle.script_inputs.len();
-        let post_quantum_inputs = oracle.post_quantum_inputs.len();
-        let mut framing = if legacy_inputs + post_quantum_inputs > 0 {
-            4
-        } else {
-            0
-        };
-        for list_count in [
-            legacy_inputs,
-            oracle.script_outputs.len(),
-            post_quantum_inputs,
-            oracle.post_quantum_outputs.len(),
-        ] {
-            framing += compact_size(list_count)?.len();
-        }
-        let expected_size = if transparent_bytes == 0 {
-            0
-        } else {
-            transparent_bytes - framing - 2 * legacy_inputs
-        };
-        assert_eq!(
-            usize::try_from(counts.transparent_input_size_bytes)?
-                + usize::try_from(counts.transparent_output_size_bytes)?,
-            expected_size,
-            "transparent sizes of {}",
-            encode_rpc_transaction_id_hex(oracle.transaction_id)
-        );
+        let (legacy_inputs, post_quantum_inputs, post_quantum_outputs) =
+            assert_v7_transparent_sizes(&transaction)?;
         sized.0 += legacy_inputs;
         sized.1 += post_quantum_inputs;
-        sized.2 += oracle.post_quantum_outputs.len();
+        sized.2 += post_quantum_outputs;
     }
     assert!(
         sized.0 > 0 && sized.1 > 0 && sized.2 > 0,
         "version 7 fixtures lack a legacy input, a post-quantum input, or a post-quantum output: {sized:?}"
+    );
+    Ok(())
+}
+
+fn assert_v7_transparent_sizes(
+    transaction: &DecodedFixtureTransaction,
+) -> Result<(usize, usize, usize), Box<dyn Error>> {
+    let oracle = &transaction.oracle;
+    let counts = transaction.decoded.component_counts();
+    let mut output_size = 42 * oracle.post_quantum_outputs.len();
+    for script in &oracle.script_pub_keys {
+        output_size += 8 + compact_size(script.len())?.len() + script.len();
+    }
+    assert_eq!(
+        usize::try_from(counts.transparent_output_size_bytes)?,
+        output_size
+    );
+
+    let parsed = TransactionBytes::read(Cursor::new(&transaction.raw_transaction))?;
+    let body = parsed
+        .body()
+        .as_v7()
+        .ok_or("version 7 fixture has no v7 body")?;
+    let mut effect_bytes = Vec::new();
+    if let Some(transparent) = body.transparent() {
+        transparent.write(&mut effect_bytes)?;
+    }
+    let mut auth_bytes = Vec::new();
+    if let Some(transparent_auth) = body.transparent_auth() {
+        transparent_auth.write(&mut auth_bytes)?;
+    }
+    let transparent_bytes = effect_bytes.len() + auth_bytes.len();
+    let legacy_inputs = oracle.script_inputs.len();
+    let post_quantum_inputs = oracle.post_quantum_inputs.len();
+    let mut framing = if legacy_inputs + post_quantum_inputs > 0 {
+        4
+    } else {
+        0
+    };
+    for list_count in [
+        legacy_inputs,
+        oracle.script_outputs.len(),
+        post_quantum_inputs,
+        oracle.post_quantum_outputs.len(),
+    ] {
+        framing += compact_size(list_count)?.len();
+    }
+    let expected_size = if transparent_bytes == 0 {
+        0
+    } else {
+        transparent_bytes - framing
+    };
+    assert_eq!(
+        usize::try_from(counts.transparent_input_size_bytes())?
+            + usize::try_from(counts.transparent_output_size_bytes)?,
+        expected_size,
+        "transparent sizes of {}",
+        encode_rpc_transaction_id_hex(oracle.transaction_id)
+    );
+    let (expected_legacy_input_bytes, expected_pq_input_bytes) =
+        v7_input_sizes_from_transparent_auth(&auth_bytes, legacy_inputs, post_quantum_inputs)?;
+    assert_eq!(
+        usize::try_from(counts.transparent_legacy_input_size_bytes)?,
+        expected_legacy_input_bytes,
+        "legacy input bytes of {}",
+        encode_rpc_transaction_id_hex(oracle.transaction_id)
+    );
+    assert_eq!(
+        usize::try_from(counts.transparent_pq_input_size_bytes)?,
+        expected_pq_input_bytes,
+        "post-quantum input bytes of {}",
+        encode_rpc_transaction_id_hex(oracle.transaction_id)
+    );
+    Ok((
+        legacy_inputs,
+        post_quantum_inputs,
+        oracle.post_quantum_outputs.len(),
+    ))
+}
+
+fn read_compact_size_field_len(cursor: &mut &[u8]) -> Result<usize, Box<dyn Error>> {
+    let first = *cursor.first().ok_or("unexpected EOF reading compactSize")?;
+    let (prefix_len, payload_len) = match first {
+        0..=0xFC => (1, usize::from(first)),
+        0xFD => {
+            let bytes: [u8; 2] = cursor
+                .get(1..3)
+                .ok_or("unexpected EOF reading u16 compactSize")?
+                .try_into()?;
+            (3, usize::from(u16::from_le_bytes(bytes)))
+        }
+        0xFE => {
+            let bytes: [u8; 4] = cursor
+                .get(1..5)
+                .ok_or("unexpected EOF reading u32 compactSize")?
+                .try_into()?;
+            (5, usize::try_from(u32::from_le_bytes(bytes))?)
+        }
+        0xFF => {
+            let bytes: [u8; 8] = cursor
+                .get(1..9)
+                .ok_or("unexpected EOF reading u64 compactSize")?
+                .try_into()?;
+            (9, usize::try_from(u64::from_le_bytes(bytes))?)
+        }
+    };
+    let field_len = prefix_len + payload_len;
+    *cursor = cursor
+        .get(field_len..)
+        .ok_or("unexpected EOF reading compactSize payload")?;
+    Ok(field_len)
+}
+
+fn v7_input_sizes_from_transparent_auth(
+    auth_bytes: &[u8],
+    legacy_inputs: usize,
+    post_quantum_inputs: usize,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    const OUTPOINT_AND_SEQUENCE_BYTES: usize = 36 + 4;
+    let mut cursor = auth_bytes;
+    let mut legacy_total = 0_usize;
+    for _ in 0..legacy_inputs {
+        let sighash_info_len = read_compact_size_field_len(&mut cursor)?;
+        let script_sig_len = read_compact_size_field_len(&mut cursor)?;
+        legacy_total += OUTPOINT_AND_SEQUENCE_BYTES + sighash_info_len + script_sig_len;
+    }
+    let mut pq_total = 0_usize;
+    for _ in 0..post_quantum_inputs {
+        let sighash_info_len = read_compact_size_field_len(&mut cursor)?;
+        let script_sig_len = read_compact_size_field_len(&mut cursor)?;
+        pq_total += OUTPOINT_AND_SEQUENCE_BYTES + sighash_info_len + script_sig_len;
+    }
+    if !cursor.is_empty() {
+        return Err(format!(
+            "unparsed trailing bytes in v7 transparent_auth: {}",
+            cursor.len()
+        )
+        .into());
+    }
+    Ok((legacy_total, pq_total))
+}
+
+/// A version 7 transaction decoded with a mined height below NU8 activation
+/// is rejected as malformed rather than counted under pre-NU8 rules.
+#[test]
+fn version_7_transaction_mined_before_nu8_is_refused() -> Result<(), Box<dyn Error>> {
+    let activations = regtest_activations();
+    let chain = decoded_fixture_chain()?;
+    let v7_tx = chain
+        .iter()
+        .find(|transaction| transaction.oracle.version == 7)
+        .ok_or("fixture chain has no v7 transaction")?;
+    let before_nu8 = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() - 1);
+    assert!(matches!(
+        v7_tx.decoded.public_facts(Some(before_nu8), &activations),
+        Err(DecodeError::Malformed { .. })
+    ));
+    assert!(matches!(
+        v7_tx
+            .decoded
+            .public_fact_set(Some(before_nu8), &activations),
+        Err(DecodeError::Malformed { .. })
+    ));
+    assert!(
+        v7_tx
+            .decoded
+            .public_facts(Some(NU8_ACTIVATION_HEIGHT), &activations)
+            .is_ok()
     );
     Ok(())
 }

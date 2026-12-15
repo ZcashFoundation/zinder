@@ -69,14 +69,14 @@ directories under the writer's control while processes may be running. See
 ## Rebuild a refused wallet store
 
 Zinder opens schema 5 wallet stores and backups built against RocksDB
-canonical schema 6 with facts digest version 4. A refusal leaves the existing
+canonical schema 7 with facts digest version 5. A refusal leaves the existing
 store on disk. If the canonical store also fails [schema admission](../architecture/storage-backend.md#schema-admission),
 rebuild it before rebuilding the wallet.
 
 | Opened by | Message |
 | --- | --- |
 | Projector or reader opening a `wallet.path` written under another schema, such as schema 4 | `wallet store uses projection schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store` |
-| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 4; rebuild the wallet store from the canonical store` |
+| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5; rebuild the wallet store from the canonical store` |
 | `zinder backup verify` or `restore` of a backup written under another schema, such as schema 4 | `wallet checkpoint uses wallet schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store and capture a new state bundle` |
 
 To rebuild:

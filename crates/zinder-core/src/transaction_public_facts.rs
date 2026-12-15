@@ -13,7 +13,7 @@
 //! The full design contract lives in
 //! [ADR-0018](../../../docs/adrs/0018-transaction-facts-status-and-broadcast.md).
 
-use crate::{AuthDigest, BlockHeight, ConsensusBranchId, TransactionId};
+use crate::{AuthDigest, BlockHeight, ConsensusBranchId, NetworkUpgradeActivations, TransactionId};
 
 /// Wallet-transaction identifier carrying the witness-data commitment.
 ///
@@ -178,23 +178,71 @@ pub struct TransactionComponentCounts {
     pub ironwood_action_count: u32,
     /// Sprout `JoinSplit` count.
     pub sprout_joinsplit_count: u32,
-    /// Serialized size of the transparent inputs in bytes, ZIP 317's
-    /// `tx_in_total_size`. A post-quantum input counts as its 36-byte
-    /// outpoint, 4-byte sequence number, 2-byte `sighashInfo`, and
-    /// length-prefixed script.
-    pub transparent_input_size_bytes: u32,
+    /// Serialized size of the legacy transparent inputs in bytes (`T` in ZIP 317).
+    /// Counts each input's 36-byte outpoint, 4-byte sequence number,
+    /// length-prefixed script, and for version 7 transactions its `sighashInfo`.
+    pub transparent_legacy_input_size_bytes: u32,
+    /// Serialized size of the post-quantum transparent inputs of a version 7
+    /// transaction in bytes (`P` in ZIP 317). Zero for earlier versions.
+    pub transparent_pq_input_size_bytes: u32,
     /// Serialized size of the transparent outputs in bytes, ZIP 317's
     /// `tx_out_total_size`. A post-quantum output counts as 42 bytes.
     pub transparent_output_size_bytes: u32,
 }
 
-/// ZIP 317 `p2pkh_standard_input_size`, in bytes.
-const ZIP317_P2PKH_STANDARD_INPUT_SIZE: u32 = 150;
+/// Network upgrade name whose activation selects ZIP 317 Revision 3.
+pub const ZIP317_REVISION_3_UPGRADE_NAME: &str = "NU8";
+
+/// ZIP 317 action-counting rule selected by NU8 activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActionCountingRule {
+    /// Pre-NU8 ZIP 317 rule: `ceil((T + P) / 150)`.
+    PreNu8,
+    /// ZIP 317 Revision 3 from NU8 activation: `ceil((5 * T + P) / 800)`.
+    Revision3,
+}
+
+impl ActionCountingRule {
+    /// Selects the ZIP 317 action-counting rule active at `height` under `activations`.
+    ///
+    /// Returns [`Self::Revision3`] when `activations` advertises `"NU8"`
+    /// (case-insensitive) at or below `height`, and [`Self::PreNu8`] otherwise.
+    #[must_use]
+    pub fn for_height(activations: &NetworkUpgradeActivations, height: BlockHeight) -> Self {
+        match activations.activation_height_by_name(ZIP317_REVISION_3_UPGRADE_NAME) {
+            Some(nu8_height) if height >= nu8_height => Self::Revision3,
+            Some(_) | None => Self::PreNu8,
+        }
+    }
+
+    /// Computes the transparent-input action term for `counts` under this rule.
+    #[must_use]
+    pub const fn transparent_input_actions(self, counts: TransactionComponentCounts) -> u64 {
+        let legacy = counts.transparent_legacy_input_size_bytes as u64;
+        let pq = counts.transparent_pq_input_size_bytes as u64;
+        match self {
+            Self::PreNu8 => (legacy + pq).div_ceil(ZIP317_PRE_NU8_STANDARD_INPUT_SIZE),
+            Self::Revision3 => (ZIP317_REVISION_3_LEGACY_WEIGHT * legacy + pq)
+                .div_ceil(ZIP317_REVISION_3_DENOMINATOR),
+        }
+    }
+}
+
+/// Pre-NU8 ZIP 317 `p2pkh_standard_input_size`, in bytes.
+const ZIP317_PRE_NU8_STANDARD_INPUT_SIZE: u64 = 150;
+/// ZIP 317 Revision 3 legacy transparent input weight.
+const ZIP317_REVISION_3_LEGACY_WEIGHT: u64 = 5;
+/// ZIP 317 Revision 3 weighted transparent input denominator, in bytes.
+const ZIP317_REVISION_3_DENOMINATOR: u64 = 800;
 /// ZIP 317 `p2pkh_standard_output_size`, in bytes.
-const ZIP317_P2PKH_STANDARD_OUTPUT_SIZE: u32 = 34;
-/// Smallest serialized transparent input: an outpoint, an empty
-/// length-prefixed script, and a sequence number.
-const MIN_TRANSPARENT_INPUT_SIZE: u64 = 36 + 1 + 4;
+const ZIP317_P2PKH_STANDARD_OUTPUT_SIZE: u64 = 34;
+/// Smallest serialized pre-v7 transparent input: a 36-byte outpoint, an
+/// empty 1-byte length-prefixed script, and a 4-byte sequence number.
+const MIN_PRE_V7_TRANSPARENT_INPUT_SIZE: u64 = 36 + 1 + 4;
+/// Smallest serialized version 7 transparent input (legacy or PQ): a 36-byte
+/// outpoint, a 4-byte sequence number, a 2-byte `sighashInfo`, and an empty
+/// 1-byte length-prefixed script.
+const MIN_V7_TRANSPARENT_INPUT_SIZE: u64 = 36 + 4 + 2 + 1;
 /// Smallest serialized transparent output: a value and an empty
 /// length-prefixed script.
 const MIN_TRANSPARENT_OUTPUT_SIZE: u64 = 8 + 1;
@@ -209,33 +257,66 @@ impl TransactionComponentCounts {
         orchard_action_count: 0,
         ironwood_action_count: 0,
         sprout_joinsplit_count: 0,
-        transparent_input_size_bytes: 0,
+        transparent_legacy_input_size_bytes: 0,
+        transparent_pq_input_size_bytes: 0,
         transparent_output_size_bytes: 0,
     };
 
-    /// Returns `true` when the transparent sizes can hold the counted
-    /// inputs and outputs: zero without any, and at least the smallest
-    /// serialized input or output for each one.
-    ///
-    /// Stored counts that fail this check were written without their sizes.
+    /// Returns the combined transparent input size (`T + P`) in bytes.
     #[must_use]
-    pub fn transparent_sizes_fit_counts(self) -> bool {
-        fn fits(count: u32, size_bytes: u32, min_size: u64) -> bool {
-            if count == 0 {
-                size_bytes == 0
-            } else {
-                u64::from(size_bytes) >= u64::from(count) * min_size
-            }
+    pub const fn transparent_input_size_bytes(self) -> u64 {
+        (self.transparent_legacy_input_size_bytes as u64)
+            + (self.transparent_pq_input_size_bytes as u64)
+    }
+
+    /// Returns `true` when the transparent sizes can hold the counted
+    /// inputs and outputs under `version`:
+    ///
+    /// - zero bytes when the corresponding count is zero;
+    /// - non-zero `transparent_pq_input_size_bytes` only for [`TransactionVersion::V7`];
+    /// - non-zero legacy and PQ byte totals each hold at least one input at
+    ///   their minimum per-input byte floor (`41` bytes for pre-v7 legacy inputs,
+    ///   `43` bytes for v7 legacy and PQ inputs) and `9` bytes per output; and
+    /// - the sum of the per-kind maximum input capacities
+    ///   (`legacy_bytes / min_legacy + pq_bytes / 43`) is at least
+    ///   `transparent_input_count`, while `transparent_input_count` is at least
+    ///   the count of non-zero input parts.
+    ///
+    /// Stored counts that fail this check are invalid or were written without sizes.
+    #[must_use]
+    pub fn transparent_sizes_fit_counts(self, version: TransactionVersion) -> bool {
+        let is_v7 = version == TransactionVersion::V7;
+        if self.transparent_pq_input_size_bytes > 0 && !is_v7 {
+            return false;
         }
-        fits(
-            self.transparent_input_count,
-            self.transparent_input_size_bytes,
-            MIN_TRANSPARENT_INPUT_SIZE,
-        ) && fits(
-            self.transparent_output_count,
-            self.transparent_output_size_bytes,
-            MIN_TRANSPARENT_OUTPUT_SIZE,
-        )
+        let min_input_size = if is_v7 {
+            MIN_V7_TRANSPARENT_INPUT_SIZE
+        } else {
+            MIN_PRE_V7_TRANSPARENT_INPUT_SIZE
+        };
+        let inputs_fit = if self.transparent_input_count == 0 {
+            self.transparent_legacy_input_size_bytes == 0
+                && self.transparent_pq_input_size_bytes == 0
+        } else {
+            let min_legacy_count = u64::from(self.transparent_legacy_input_size_bytes > 0);
+            let min_pq_count = u64::from(self.transparent_pq_input_size_bytes > 0);
+            let max_legacy_count =
+                u64::from(self.transparent_legacy_input_size_bytes) / min_input_size;
+            let max_pq_count =
+                u64::from(self.transparent_pq_input_size_bytes) / MIN_V7_TRANSPARENT_INPUT_SIZE;
+            let total_count = u64::from(self.transparent_input_count);
+            min_legacy_count <= max_legacy_count
+                && min_pq_count <= max_pq_count
+                && min_legacy_count + min_pq_count <= total_count
+                && total_count <= max_legacy_count + max_pq_count
+        };
+        let outputs_fit = if self.transparent_output_count == 0 {
+            self.transparent_output_size_bytes == 0
+        } else {
+            u64::from(self.transparent_output_size_bytes)
+                >= u64::from(self.transparent_output_count) * MIN_TRANSPARENT_OUTPUT_SIZE
+        };
+        inputs_fit && outputs_fit
     }
 
     /// Returns `true` when the transaction has any transparent inputs.
@@ -262,46 +343,42 @@ impl TransactionComponentCounts {
     }
 
     /// Returns the [ZIP-317](https://zips.z.cash/zip-0317) logical-action
-    /// count for this component shape.
+    /// count for this component shape under `rule`, using `u64` intermediates
+    /// and checked accumulation into `u32`.
     ///
-    /// The count is the sum of each pool's contribution:
-    ///
-    /// ```text
-    /// max(ceil(transparent_input_size_bytes / 150),
-    ///     ceil(transparent_output_size_bytes / 34))
-    ///   + 2 * sprout_joinsplit_count
-    ///   + max(sapling_spend_count, sapling_output_count)
-    ///   + orchard_action_count
-    ///   + ironwood_action_count
-    /// ```
-    ///
-    /// The grace-actions floor is **not** applied here; this is the raw
-    /// shape-derived count consumers surface on per-transaction views.
+    /// The grace-actions floor is **not** applied here;
     /// [`zip317_conventional_fee_zat`](crate::zip317_conventional_fee_zat)
-    /// applies it.
+    /// applies it. Returns `None` if the summed pool contributions overflow `u32`.
     #[must_use]
-    pub const fn logical_actions(self) -> u32 {
-        let input_actions = self
-            .transparent_input_size_bytes
-            .div_ceil(ZIP317_P2PKH_STANDARD_INPUT_SIZE);
-        let output_actions = self
-            .transparent_output_size_bytes
-            .div_ceil(ZIP317_P2PKH_STANDARD_OUTPUT_SIZE);
+    pub fn logical_actions(self, rule: ActionCountingRule) -> Option<u32> {
+        u32::try_from(self.logical_actions_u64(rule)).ok()
+    }
+
+    /// Returns the [ZIP-317](https://zips.z.cash/zip-0317) logical-action
+    /// count for this component shape under `rule` as a `u64`, before `u32`
+    /// range validation.
+    ///
+    /// `u64` arithmetic cannot overflow for any `u32` component counts.
+    #[must_use]
+    pub const fn logical_actions_u64(self, rule: ActionCountingRule) -> u64 {
+        let input_actions = rule.transparent_input_actions(self);
+        let output_actions =
+            (self.transparent_output_size_bytes as u64).div_ceil(ZIP317_P2PKH_STANDARD_OUTPUT_SIZE);
         let transparent_logical = if input_actions > output_actions {
             input_actions
         } else {
             output_actions
         };
         let sapling_logical = if self.sapling_spend_count > self.sapling_output_count {
-            self.sapling_spend_count
+            self.sapling_spend_count as u64
         } else {
-            self.sapling_output_count
+            self.sapling_output_count as u64
         };
         transparent_logical
-            .saturating_add(self.sprout_joinsplit_count.saturating_mul(2))
-            .saturating_add(sapling_logical)
-            .saturating_add(self.orchard_action_count)
-            .saturating_add(self.ironwood_action_count)
+            + (self.sprout_joinsplit_count as u64) * 2
+            + sapling_logical
+            + (self.orchard_action_count as u64)
+            + (self.ironwood_action_count as u64)
     }
 
     /// Returns `true` when the transaction has any shielded outputs
@@ -491,7 +568,8 @@ mod tests {
             orchard_action_count: values[4],
             ironwood_action_count: values[5],
             sprout_joinsplit_count: values[6],
-            transparent_input_size_bytes: values[0] * P2PKH_INPUT_SIZE,
+            transparent_legacy_input_size_bytes: values[0] * P2PKH_INPUT_SIZE,
+            transparent_pq_input_size_bytes: 0,
             transparent_output_size_bytes: values[1] * P2PKH_OUTPUT_SIZE,
         }
     }
@@ -572,10 +650,19 @@ mod tests {
     #[test]
     fn logical_actions_sum_pool_contributions() {
         // max(1, 2) transparent + max(1, 0) Sapling + 3 Orchard = 6.
-        assert_eq!(counts([1, 2, 1, 0, 3, 0, 0]).logical_actions(), 6);
+        assert_eq!(
+            counts([1, 2, 1, 0, 3, 0, 0]).logical_actions(ActionCountingRule::PreNu8),
+            Some(6)
+        );
         // max(4, 7) Sapling = 7.
-        assert_eq!(counts([0, 0, 4, 7, 0, 0, 0]).logical_actions(), 7);
-        assert_eq!(TransactionComponentCounts::EMPTY.logical_actions(), 0);
+        assert_eq!(
+            counts([0, 0, 4, 7, 0, 0, 0]).logical_actions(ActionCountingRule::PreNu8),
+            Some(7)
+        );
+        assert_eq!(
+            TransactionComponentCounts::EMPTY.logical_actions(ActionCountingRule::PreNu8),
+            Some(0)
+        );
     }
 
     #[test]
@@ -583,64 +670,122 @@ mod tests {
         // 2 transparent_in, 2 orchard_action across two pools: the summed
         // contributions give 2 + 2 = 4, not max(2, 2) = 2.
         let payload = counts([2, 0, 0, 0, 2, 0, 0]);
-        assert_eq!(payload.logical_actions(), 4);
+        assert_eq!(payload.logical_actions(ActionCountingRule::PreNu8), Some(4));
     }
 
     #[test]
     fn logical_actions_add_ironwood_actions_marginally() {
-        assert_eq!(counts([0, 0, 0, 0, 0, 5, 0]).logical_actions(), 5);
-        assert_eq!(counts([0, 0, 0, 0, 3, 2, 0]).logical_actions(), 5);
+        assert_eq!(
+            counts([0, 0, 0, 0, 0, 5, 0]).logical_actions(ActionCountingRule::PreNu8),
+            Some(5)
+        );
+        assert_eq!(
+            counts([0, 0, 0, 0, 3, 2, 0]).logical_actions(ActionCountingRule::PreNu8),
+            Some(5)
+        );
     }
 
     #[test]
     fn logical_actions_count_two_per_sprout_joinsplit() {
         // ZIP 317 contribution_Sprout = 2 * nJoinSplit.
-        assert_eq!(counts([0, 0, 0, 0, 0, 0, 3]).logical_actions(), 6);
-        assert_eq!(counts([1, 1, 0, 0, 0, 0, 1]).logical_actions(), 3);
+        assert_eq!(
+            counts([0, 0, 0, 0, 0, 0, 3]).logical_actions(ActionCountingRule::PreNu8),
+            Some(6)
+        );
+        assert_eq!(
+            counts([1, 1, 0, 0, 0, 0, 1]).logical_actions(ActionCountingRule::PreNu8),
+            Some(3)
+        );
     }
 
     #[test]
     fn logical_actions_count_transparent_bytes_rather_than_parts() {
-        // 75 P2PKH inputs fill 11,100 bytes, exactly 74 standard inputs.
-        assert_eq!(counts([75, 0, 0, 0, 0, 0, 0]).logical_actions(), 74);
+        // 75 P2PKH inputs fill 11,100 bytes, exactly 74 standard inputs pre-NU8.
+        assert_eq!(
+            counts([75, 0, 0, 0, 0, 0, 0]).logical_actions(ActionCountingRule::PreNu8),
+            Some(74)
+        );
+        // Under Revision 3, 11,100 legacy bytes take ceil(11,100 / 160) = 70 actions.
+        assert_eq!(
+            counts([75, 0, 0, 0, 0, 0, 0]).logical_actions(ActionCountingRule::Revision3),
+            Some(70)
+        );
         // 17 P2SH outputs of 32 bytes fill 544 bytes, exactly 16 standard outputs.
         let p2sh_outputs = TransactionComponentCounts {
             transparent_output_size_bytes: 17 * 32,
             ..counts([0, 17, 0, 0, 0, 0, 0])
         };
-        assert_eq!(p2sh_outputs.logical_actions(), 16);
+        assert_eq!(
+            p2sh_outputs.logical_actions(ActionCountingRule::PreNu8),
+            Some(16)
+        );
         // A 2-of-3 multisig input with a 253-byte script spans two standard inputs.
         let multisig_input = TransactionComponentCounts {
-            transparent_input_size_bytes: 36 + 3 + 253 + 4,
+            transparent_legacy_input_size_bytes: 36 + 3 + 253 + 4,
             ..counts([1, 1, 0, 0, 0, 0, 0])
         };
-        assert_eq!(multisig_input.logical_actions(), 2);
+        assert_eq!(
+            multisig_input.logical_actions(ActionCountingRule::PreNu8),
+            Some(2)
+        );
         // One byte over the standard output size rounds up to a second action.
         let long_output = TransactionComponentCounts {
             transparent_output_size_bytes: P2PKH_OUTPUT_SIZE + 1,
             ..counts([0, 1, 0, 0, 0, 0, 0])
         };
-        assert_eq!(long_output.logical_actions(), 2);
+        assert_eq!(
+            long_output.logical_actions(ActionCountingRule::PreNu8),
+            Some(2)
+        );
     }
 
     #[test]
     fn transparent_sizes_fit_counts_requires_the_smallest_serialized_parts() {
-        let sized =
-            |input_count, input_size, output_count, output_size| TransactionComponentCounts {
+        let sized = |input_count, legacy_size, pq_size, output_count, output_size| {
+            TransactionComponentCounts {
                 transparent_input_count: input_count,
-                transparent_input_size_bytes: input_size,
+                transparent_legacy_input_size_bytes: legacy_size,
+                transparent_pq_input_size_bytes: pq_size,
                 transparent_output_count: output_count,
                 transparent_output_size_bytes: output_size,
                 ..TransactionComponentCounts::EMPTY
-            };
-        assert!(sized(0, 0, 0, 0).transparent_sizes_fit_counts());
-        assert!(sized(2, 82, 2, 18).transparent_sizes_fit_counts());
-        assert!(!sized(2, 81, 2, 18).transparent_sizes_fit_counts());
-        assert!(!sized(2, 82, 2, 17).transparent_sizes_fit_counts());
-        assert!(!sized(0, 41, 0, 0).transparent_sizes_fit_counts());
-        assert!(!sized(0, 0, 0, 9).transparent_sizes_fit_counts());
-        assert!(!sized(1, 0, 0, 0).transparent_sizes_fit_counts());
-        assert!(!sized(u32::MAX, u32::MAX, 0, 0).transparent_sizes_fit_counts());
+            }
+        };
+        assert!(sized(0, 0, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(sized(2, 82, 0, 2, 18).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(2, 81, 0, 2, 18).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(2, 82, 0, 2, 17).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(0, 41, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(0, 0, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(0, 0, 0, 0, 9).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(1, 0, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(
+            !sized(u32::MAX, u32::MAX, 0, 0, 0)
+                .transparent_sizes_fit_counts(TransactionVersion::V5)
+        );
+        // Version 7 invariants: 43-byte floor per legacy/PQ input, PQ only on V7.
+        assert!(!sized(1, 41, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(1, 43, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(1, 0, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(1, 0, 42, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(1, 0, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V6));
+        assert!(sized(2, 43, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(1, 43, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(2, 42, 100, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        // Per-kind capacity: 3 inputs cannot fit when 64B legacy + 65B PQ each hold at most 1 input.
+        assert!(!sized(3, 64, 65, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 85, 44, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 44, 85, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 128, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 0, 128, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        // Valid 3-input minimum-size combinations across legacy and PQ splits.
+        assert!(sized(3, 129, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 86, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 43, 86, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 0, 129, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 123, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(3, 122, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(3, 82, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V6));
     }
 
     #[test]

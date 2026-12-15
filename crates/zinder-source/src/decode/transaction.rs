@@ -16,13 +16,13 @@ use zebra_chain::{
     transparent::Input as ZebraTransparentInput,
 };
 use zinder_core::{
-    AuthDigest, BlockHeight, CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction,
-    CompactTransactionData, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, LockboxDeposit, NetworkUpgradeActivations, PostQuantumOutput,
-    PostQuantumTransparentFacts, TransactionComponentCounts, TransactionId,
-    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
-    classify_privacy_shape,
+    ActionCountingRule, AuthDigest, BlockHeight, CompactSaplingOutput, CompactSaplingSpend,
+    CompactShieldedAction, CompactTransactionData, CompactTransparentInput,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit,
+    NetworkUpgradeActivations, PostQuantumOutput, PostQuantumTransparentFacts,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
+    TransparentOutputFact, UnsupportedSection, Wtxid, classify_privacy_shape,
 };
 
 use super::{
@@ -358,12 +358,14 @@ impl DecodedTransaction {
     /// Returns [`DecodeError::UnknownConsensusBranch`] or
     /// [`DecodeError::Malformed`] when a version 5 or later transaction's
     /// branch ID and authorizing digest are inconsistent, and
-    /// [`DecodeError::Malformed`] when a version 7 fee bundle adds value.
+    /// [`DecodeError::Malformed`] when a version 7 fee bundle adds value or
+    /// a version 7 transaction is mined below NU8 activation.
     pub fn public_facts(
         &self,
         mined_height: Option<BlockHeight>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<TransactionPublicFacts, DecodeError> {
+        validate_mined_height_for_version(&self.transaction, mined_height, activations)?;
         let consensus_branch_id =
             resolve_consensus_branch_id(&self.transaction, mined_height, activations);
         self.public_facts_for_branch(consensus_branch_id)
@@ -446,6 +448,7 @@ impl DecodedTransaction {
         mined_height: Option<BlockHeight>,
         activations: &NetworkUpgradeActivations,
     ) -> Result<TransactionPublicFactSet, DecodeError> {
+        validate_mined_height_for_version(&self.transaction, mined_height, activations)?;
         let consensus_branch_id =
             resolve_consensus_branch_id(&self.transaction, mined_height, activations);
         self.public_fact_set_for_branch(consensus_branch_id)
@@ -681,7 +684,27 @@ fn classify_transaction_version(transaction: &ZebraTransaction) -> TransactionVe
     }
 }
 
+fn validate_mined_height_for_version(
+    transaction: &ZebraTransaction,
+    mined_height: Option<BlockHeight>,
+    activations: &NetworkUpgradeActivations,
+) -> Result<(), DecodeError> {
+    if let Some(height) = mined_height
+        && classify_transaction_version(transaction) == TransactionVersion::V7
+        && ActionCountingRule::for_height(activations, height) == ActionCountingRule::PreNu8
+    {
+        return Err(DecodeError::Malformed {
+            reason: format!(
+                "version 7 transaction at height {} precedes NU8 activation",
+                height.value()
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn transaction_component_counts(transaction: &ZebraTransaction) -> TransactionComponentCounts {
+    let version = classify_transaction_version(transaction);
     let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
     let bundle = transaction.transparent_bundle();
     let (transparent_input_count, transparent_output_count) = bundle.map_or((0, 0), |bundle| {
@@ -693,8 +716,11 @@ fn transaction_component_counts(transaction: &ZebraTransaction) -> TransactionCo
                 .saturating_add(bundle.pq_outputs().len()),
         )
     });
-    let (transparent_input_size_bytes, transparent_output_size_bytes) =
-        bundle.map_or((0, 0), transparent_sizes);
+    let (
+        transparent_legacy_input_size_bytes,
+        transparent_pq_input_size_bytes,
+        transparent_output_size_bytes,
+    ) = bundle.map_or((0, 0, 0), |bundle| transparent_sizes(version, bundle));
     TransactionComponentCounts {
         transparent_input_count: count(transparent_input_count),
         transparent_output_count: count(transparent_output_count),
@@ -703,24 +729,37 @@ fn transaction_component_counts(transaction: &ZebraTransaction) -> TransactionCo
         orchard_action_count: count(transaction.orchard_actions().count()),
         ironwood_action_count: count(transaction.ironwood_actions().count()),
         sprout_joinsplit_count: count(transaction.joinsplit_count()),
-        transparent_input_size_bytes,
+        transparent_legacy_input_size_bytes,
+        transparent_pq_input_size_bytes,
         transparent_output_size_bytes,
     }
 }
 
-/// The ZIP 317 sizes of a transaction's transparent inputs and outputs, in
-/// bytes, saturating at `u32::MAX`.
+/// The ZIP 317 sizes of a transaction's legacy inputs (`T`), post-quantum
+/// inputs (`P`), and transparent outputs (`tx_out_total_size`), in bytes,
+/// saturating at `u32::MAX`.
 ///
 /// A legacy input counts its previous output, `compactSize`-prefixed
-/// `scriptSig`, and sequence number, and a legacy output its value and
-/// `compactSize`-prefixed `scriptPubKey`. A post-quantum input also counts
-/// the 2-byte `sighashInfo` of its authorizing data, and a post-quantum
-/// output is a fixed 42 bytes, matching `zcash_primitives`'s ZIP 317 fee rule.
-fn transparent_sizes(bundle: &TransparentBundle) -> (u32, u32) {
+/// `scriptSig`, sequence number, and for version 7 transactions the 2-byte
+/// `sighashInfo` of its authorizing data. A post-quantum input counts its
+/// previous output, sequence number, 2-byte `sighashInfo`, and
+/// `compactSize`-prefixed `scriptSig`. A legacy output counts its value and
+/// `compactSize`-prefixed `scriptPubKey`, and a post-quantum output is a
+/// fixed 42 bytes, matching `zcash_primitives`'s ZIP 317 fee rule.
+fn transparent_sizes(version: TransactionVersion, bundle: &TransparentBundle) -> (u32, u32, u32) {
+    let legacy_sighash_info_size = if version == TransactionVersion::V7 {
+        SIGHASH_INFO_V0_SIZE
+    } else {
+        0
+    };
     let legacy_inputs: usize = bundle
         .vin()
         .iter()
-        .map(|input| OUTPOINT_AND_SEQUENCE_SIZE + script_serialized_size(input.script_sig()))
+        .map(|input| {
+            OUTPOINT_AND_SEQUENCE_SIZE
+                + legacy_sighash_info_size
+                + script_serialized_size(input.script_sig())
+        })
         .sum();
     let post_quantum_inputs: usize = bundle
         .pq_inputs()
@@ -737,13 +776,11 @@ fn transparent_sizes(bundle: &TransparentBundle) -> (u32, u32) {
         .map(|output| OUTPUT_VALUE_SIZE + script_serialized_size(output.script_pubkey()))
         .sum();
     let post_quantum_outputs = bundle.pq_outputs().len().saturating_mul(pq::OUTPUT_BYTES);
-    let size = |legacy: usize, post_quantum: usize| {
-        u32::try_from(legacy.saturating_add(post_quantum)).unwrap_or(u32::MAX)
-    };
-    (
-        size(legacy_inputs, post_quantum_inputs),
-        size(legacy_outputs, post_quantum_outputs),
-    )
+    let legacy_input_bytes = u32::try_from(legacy_inputs).unwrap_or(u32::MAX);
+    let pq_input_bytes = u32::try_from(post_quantum_inputs).unwrap_or(u32::MAX);
+    let output_bytes =
+        u32::try_from(legacy_outputs.saturating_add(post_quantum_outputs)).unwrap_or(u32::MAX);
+    (legacy_input_bytes, pq_input_bytes, output_bytes)
 }
 
 fn transaction_identifiers(

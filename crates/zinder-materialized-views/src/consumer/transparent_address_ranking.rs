@@ -2838,6 +2838,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes(
@@ -2867,6 +2870,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: block_height,
                 block_hash,
                 previous_block_hash: BlockHash::from_bytes([0; 32]),
@@ -3539,6 +3545,9 @@ mod tests {
         let replacement = BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: target.height,
                 block_hash: BlockHash::from_bytes([0xee; 32]),
                 previous_block_hash: target.previous_block_hash,
@@ -3647,6 +3656,9 @@ mod tests {
         let replacement = BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: template.height,
                 block_hash: template.block_hash,
                 previous_block_hash: BlockHash::from_bytes([0xd2; 32]),
@@ -3738,6 +3750,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: zinder_core::Network::ZcashRegtest,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    zinder_core::Network::ZcashRegtest,
+                )),
                 height: BlockHeight::new(height),
                 block_hash: BlockHash::from_bytes([height.to_le_bytes()[0]; 32]),
                 previous_block_hash: BlockHash::from_bytes(

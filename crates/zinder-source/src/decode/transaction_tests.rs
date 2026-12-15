@@ -705,11 +705,12 @@ fn fixture_transparent_sizes_match_the_librustzcash_encoding() -> Result<(), Box
 
             assert_eq!(
                 (
-                    counts.transparent_input_size_bytes,
+                    counts.transparent_legacy_input_size_bytes,
                     counts.transparent_output_size_bytes
                 ),
                 librustzcash_transparent_sizes(&reference)?
             );
+            assert_eq!(counts.transparent_pq_input_size_bytes, 0);
             sized_inputs += usize::try_from(counts.transparent_input_count)?;
         }
     }
@@ -760,11 +761,12 @@ fn transparent_sizes_count_each_script_and_its_length_prefix() -> Result<(), Box
         let counts = decode_transaction(&bytes)?.component_counts();
         assert_eq!(
             (
-                counts.transparent_input_size_bytes,
+                counts.transparent_legacy_input_size_bytes,
                 counts.transparent_output_size_bytes
             ),
             expected
         );
+        assert_eq!(counts.transparent_pq_input_size_bytes, 0);
         assert_eq!(librustzcash_transparent_sizes(&transaction)?, expected);
     }
     Ok(())

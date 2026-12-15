@@ -142,7 +142,9 @@ pub struct LockTimeUnlocked {}
 ///
 /// The counts carry no serialized sizes, and ZIP 317 counts transparent inputs
 /// and outputs by size, so a transaction's logical actions cannot be derived
-/// from them. Read the `logical_actions` field beside them instead.
+/// from them. Read the `logical_actions` field beside them instead (which
+/// reports `0` when Zinder does not read the transaction's value flow, or when
+/// no valid fee-height / NU8 activation context applies).
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionComponentCounts {
@@ -350,11 +352,17 @@ pub struct TransactionDetailRequest {
 /// `zip317_conventional_fee_zat` is the ZIP 317 conventional fee for the
 /// transaction's shape: the marginal fee at the mined block height, or at the
 /// next block height for a mempool transaction, times its logical actions,
-/// with the ZIP 317 grace floor. Transparent inputs and outputs count by
-/// serialized size: one action per started 150 bytes of inputs or 34 bytes of
-/// outputs, whichever is larger. It is absent for a coinbase and for a
-/// transaction whose version or sections Zinder does not model. It is the fee
-/// a wallet should attach, not the fee the transaction paid.
+/// with the ZIP 317 grace floor. Transparent inputs count by serialized size
+/// under the active rule at that height: `ceil((T + P) / 150)` before NU8
+/// activation, or `ceil((5 * T + P) / 800)` from NU8 activation (ZIP 317
+/// Revision 3), where `T` counts legacy inputs (including 2-byte `sighashInfo`
+/// on v7 inputs) and `P` counts post-quantum inputs; transparent outputs count
+/// as `ceil(tx_out_total_size / 34)` with 42 bytes per post-quantum output.
+/// The larger of the transparent input and output terms contributes. It is
+/// absent for a coinbase, for a transaction whose value flow Zinder does not
+/// read (such as unmodeled versions or unsupported sections), and for a
+/// version 7 transaction before NU8 activation. It is the fee a wallet should
+/// attach, not the fee the transaction paid.
 ///
 /// `transparent_inputs` and `transparent_outputs` are ordered public facts for
 /// mined and mempool transactions. Mined inputs may carry retained parent values
@@ -1412,7 +1420,9 @@ pub struct MempoolActivityEntry {
     /// ZIP-317 logical-action count for this entry, the fee floor formula's
     /// input. Transparent inputs and outputs count by serialized size, which
     /// `component_counts` does not carry, so consumers cannot derive this count
-    /// from them.
+    /// from them. Reports `0` when Zinder does not read the entry's value flow
+    /// (for example, unmodeled versions or unsupported sections), when the
+    /// snapshot carries no tip height, or for a version 7 entry below NU8.
     #[prost(uint32, tag = "8")]
     pub logical_actions: u32,
     /// Parsed transaction component counts. These are derived from the live
@@ -2793,8 +2803,9 @@ pub struct TransactionFeesRecord {
     #[prost(message, repeated, tag = "3")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<TransparentInputValueRecord>,
     /// ZIP-317 logical-action count, computed from the parsed component counts
-    /// and transparent serialized sizes so the mempool path can populate
-    /// `MempoolActivityEntry.logical_actions` without re-parsing.
+    /// and transparent serialized sizes under the active NU8 rule so callers can
+    /// surface `logical_actions` without re-parsing (`0` when Zinder does not read
+    /// the transaction's value flow or for version 7 before NU8).
     #[prost(uint32, tag = "4")]
     pub logical_actions: u32,
     /// Per-input post-quantum prevout values of a version 7 transaction,
@@ -2863,7 +2874,9 @@ pub struct RecentTransactionEntry {
     pub paid_fee_zat: ::core::option::Option<u64>,
     /// ZIP-317 logical-action count before applying the fee layer's grace
     /// floor. Transparent inputs and outputs count by serialized size, so the
-    /// count cannot be derived from `component_counts`.
+    /// count cannot be derived from `component_counts`. Reports `0` when Zinder
+    /// does not read the transaction's value flow (for example, unsupported
+    /// sections) or when a version 7 transaction precedes NU8.
     #[prost(uint32, tag = "11")]
     pub logical_actions: u32,
 }
@@ -3026,9 +3039,11 @@ pub struct TransactionHistoryEntry {
     #[prost(uint64, optional, tag = "10")]
     pub paid_fee_zat: ::core::option::Option<u64>,
     /// ZIP-317 logical-action count for the transaction before the fee
-    /// layer's grace floor. Always set, including for a coinbase. Transparent
-    /// inputs and outputs count by serialized size, so the count cannot be
-    /// derived from `component_counts`.
+    /// layer's grace floor. Set for transactions whose value flow Zinder reads,
+    /// including coinbase transactions; reports `0` when Zinder does not read
+    /// the transaction's value flow (for example, unsupported sections) or when a
+    /// version 7 transaction precedes NU8. Transparent inputs and outputs count by
+    /// serialized size, so the count cannot be derived from `component_counts`.
     #[prost(uint32, tag = "11")]
     pub logical_actions: u32,
     /// Canonical zero-based position inside the block.

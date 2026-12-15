@@ -23,6 +23,7 @@ use zinder_store::RocksDbCanonicalSecondary;
 
 use crate::{
     CanonicalBlockContextReader, MaterializerError,
+    canonical_block_context::resolve_batch_activations,
     materialized_view_replay::materialized_view_write_guard,
     replay_schedule::{
         ViewBackfillGate, nonzero_u32, sleep_or_cancel, wait_until_backfill_admitted_or_cancelled,
@@ -474,9 +475,10 @@ fn read_next_backfill_batch<V: SettledBackfillView>(
             .saturating_add(config.batch_blocks.get().saturating_sub(1))
             .min(target_height.value()),
     );
+    let activations = resolve_batch_activations(&canonical, Some(&context.activations))?;
     let contexts = read_canonical_context_batch(
         &canonical,
-        &context.activations,
+        &activations,
         BlockHeightRange::inclusive(from_height, through_height),
     )?;
     drop(canonical);

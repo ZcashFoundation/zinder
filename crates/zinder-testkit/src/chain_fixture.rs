@@ -248,9 +248,10 @@ impl FixtureTransactionRows {
         let counts = &mut self.facts.public_facts.counts;
         counts.transparent_input_count =
             u32::try_from(self.facts.transparent_inputs.len()).unwrap_or(u32::MAX);
-        counts.transparent_input_size_bytes = counts
+        counts.transparent_legacy_input_size_bytes = counts
             .transparent_input_count
             .saturating_mul(FIXTURE_TRANSPARENT_INPUT_SIZE);
+        counts.transparent_pq_input_size_bytes = 0;
     }
 
     fn attach_transparent_output(&mut self, output: TransparentOutputFact) {
@@ -311,8 +312,10 @@ const FIXTURE_TRANSPARENT_OUTPUT_SIZE: u32 = 34;
 pub const fn with_fixture_transparent_sizes(
     mut counts: TransactionComponentCounts,
 ) -> TransactionComponentCounts {
-    if counts.transparent_input_size_bytes == 0 {
-        counts.transparent_input_size_bytes = counts
+    if counts.transparent_legacy_input_size_bytes == 0
+        && counts.transparent_pq_input_size_bytes == 0
+    {
+        counts.transparent_legacy_input_size_bytes = counts
             .transparent_input_count
             .saturating_mul(FIXTURE_TRANSPARENT_INPUT_SIZE);
     }

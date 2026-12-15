@@ -856,9 +856,9 @@ mod tests {
                 "0005",
                 "0004",
                 "00000003",
-                "0006",
-                "00000004",
-                "0004",
+                "0007",
+                "00000005",
+                "0005",
                 "0001",
                 "00000064",
                 "0102030405060708",
@@ -1038,7 +1038,7 @@ mod tests {
                 Err(WalletProjectionContractError::CanonicalContractMismatch {
                     contract: "replay format",
                     recorded: u64::from(recorded),
-                    canonical: 4,
+                    canonical: 5,
                 })
             );
         }
@@ -1052,7 +1052,7 @@ mod tests {
                 Err(WalletProjectionContractError::CanonicalContractMismatch {
                     contract: "facts digest",
                     recorded: u64::from(recorded),
-                    canonical: 4,
+                    canonical: 5,
                 })
             );
         }

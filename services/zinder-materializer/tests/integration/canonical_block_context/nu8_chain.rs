@@ -8,16 +8,18 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use zinder_materialized_views::{
     MaterializedViewConsumerSchema, MaterializedViewStore, MaterializedViewStoreOptions,
-    TRANSACTION_FEES_SCHEMA, TRANSPARENT_ADDRESS_RANKING_SCHEMA, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
-    TransactionFeesConsumer, TransparentAddressRankingConsumer, TransparentOutpointSpendConsumer,
+    TRANSACTION_FEES_SCHEMA, TRANSACTION_HISTORY_SCHEMA, TRANSPARENT_ADDRESS_RANKING_SCHEMA,
+    TRANSPARENT_OUTPOINT_SPEND_SCHEMA, TransactionFeesConsumer, TransactionHistoryConsumer,
+    TransparentAddressRankingConsumer, TransparentOutpointSpendConsumer,
 };
 use zinder_proto::v1::explorer::PrevoutResolutionStatus;
 use zinder_source::parse_transparent_receiver;
 use zinder_store::{CanonicalStoreError, RocksDbResourceBudget};
 
 use zinder_core::{
-    BlockHeight, BlockHeightRange, Network, TransactionId, TransparentOutPoint,
-    TransparentSpendFact,
+    ActionCountingRule, BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations, TransactionId, TransparentOutPoint, TransparentSpendFact,
+    ZIP317_REVISION_3_UPGRADE_NAME, zip317_conventional_fee_zat,
 };
 use zinder_materializer::{CanonicalBlockContextReader, MaterializerError};
 use zinder_source::decode::decode_block;
@@ -373,6 +375,147 @@ fn assert_post_quantum_spenders_are_recorded(
                 .ok_or_else(|| format!("{outpoint:?} has no recorded spender"))?;
             assert_eq!(spend.spending_transaction_id, oracle.transaction_id);
             assert_eq!(usize::try_from(spend.input_index)?, input_index);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tailer_and_reader_adopt_newly_admitted_nu8_schedule_after_startup()
+-> Result<(), Box<dyn Error>> {
+    let chain = Nu8RegtestChain::load()?;
+    let without_nu8_entries = chain
+        .activations()
+        .activations()
+        .iter()
+        .filter(|entry| {
+            !entry
+                .name
+                .eq_ignore_ascii_case(ZIP317_REVISION_3_UPGRADE_NAME)
+        })
+        .cloned()
+        .collect();
+    let without_nu8 = NetworkUpgradeActivations::new(Network::ZcashRegtest, without_nu8_entries)?;
+    assert_adopting_nu8_schedule_after_startup(&chain, without_nu8).await
+}
+
+#[tokio::test]
+async fn tailer_and_reader_adopt_moved_nu8_schedule_after_startup() -> Result<(), Box<dyn Error>> {
+    let chain = Nu8RegtestChain::load()?;
+    let moved_nu8_entries = chain
+        .activations()
+        .activations()
+        .iter()
+        .cloned()
+        .map(|mut entry| {
+            if entry
+                .name
+                .eq_ignore_ascii_case(ZIP317_REVISION_3_UPGRADE_NAME)
+            {
+                entry.activation_height = BlockHeight::new(NU8_ACTIVATION_HEIGHT.value() + 50);
+            }
+            entry
+        })
+        .collect::<Vec<NetworkUpgradeActivation>>();
+    let moved_nu8 = NetworkUpgradeActivations::new(Network::ZcashRegtest, moved_nu8_entries)?;
+    assert_adopting_nu8_schedule_after_startup(&chain, moved_nu8).await
+}
+
+async fn assert_adopting_nu8_schedule_after_startup(
+    chain: &Nu8RegtestChain,
+    stale_activations: NetworkUpgradeActivations,
+) -> Result<(), Box<dyn Error>> {
+    let pre_nu8_tip = NU8_ACTIVATION_HEIGHT.value() - 2;
+    let initial_blocks = chain
+        .source_blocks()
+        .iter()
+        .filter(|(height, _)| height.value() <= pre_nu8_tip)
+        .map(|(height, block)| (*height, block.clone()))
+        .collect();
+    let mut harness = CanonicalHarness::publish_chain(initial_blocks, &stale_activations).await?;
+    harness
+        .store
+        .as_mut()
+        .ok_or("store must be open")?
+        .admit_network_upgrade_schedule(&stale_activations)?;
+
+    let view_dir = TempDir::new()?;
+    let view = MaterializedViewStore::open(
+        view_dir.path(),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: &[
+                TRANSACTION_FEES_SCHEMA,
+                TRANSACTION_HISTORY_SCHEMA,
+                TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
+            ],
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?;
+    let mut tailer = harness.tailer(&view, "adopting-nu8-secondary")?;
+    tailer.activations = Arc::new(stale_activations.clone());
+    tailer.catch_up()?;
+
+    harness
+        .store
+        .as_mut()
+        .ok_or("store must be open")?
+        .admit_network_upgrade_schedule(chain.activations())?;
+    let post_nu8_blocks = chain
+        .source_blocks()
+        .iter()
+        .filter(|(height, _)| height.value() <= POST_QUANTUM_SPEND_HEIGHT.value())
+        .map(|(height, block)| (*height, block.clone()))
+        .collect();
+    harness
+        .follow_to(post_nu8_blocks, chain.activations())
+        .await?;
+    tailer.catch_up()?;
+
+    let reader_contexts = CanonicalBlockContextReader::from_admitted_schedule(harness.secondary())
+        .read_block_commit_contexts(BlockHeightRange::inclusive(
+            FUNDING_HEIGHT,
+            POST_QUANTUM_SPEND_HEIGHT,
+        ))?;
+
+    assert_nu8_schedule_applied(chain, &view, &reader_contexts)
+}
+
+fn assert_nu8_schedule_applied(
+    chain: &Nu8RegtestChain,
+    view: &MaterializedViewStore,
+    reader_contexts: &HashMap<BlockHeight, Arc<zinder_materialized_views::BlockCommitContext>>,
+) -> Result<(), Box<dyn Error>> {
+    for height in [FUNDING_HEIGHT, POST_QUANTUM_SPEND_HEIGHT] {
+        let context = reader_contexts
+            .get(&height)
+            .ok_or("hydrated NU8 context missing")?;
+        assert_eq!(
+            ActionCountingRule::for_height(&context.activations, height),
+            ActionCountingRule::Revision3
+        );
+        let history = TransactionHistoryConsumer::entries_at_height(view, height)?;
+        assert_eq!(history.len(), context.transactions.len());
+        for (entry, tx) in history.iter().zip(&context.transactions) {
+            let expected_actions = tx
+                .public_facts
+                .zip317_logical_actions(chain.activations(), height)
+                .ok_or("expected Revision 3 logical action count")?;
+            assert_ne!(expected_actions, 0);
+            assert_eq!(entry.logical_actions, expected_actions);
+            assert_eq!(
+                entry.zip317_conventional_fee_zat,
+                zip317_conventional_fee_zat(&tx.public_facts, chain.activations(), height)
+            );
+            if !tx.public_facts.is_coinbase {
+                let fee_record = TransactionFeesConsumer::read_fees_record(
+                    view,
+                    tx.public_facts.transaction_id,
+                )?
+                .ok_or("missing TransactionFeesRecord")?;
+                assert_eq!(fee_record.logical_actions, expected_actions);
+            }
         }
     }
     Ok(())

@@ -13,8 +13,8 @@ use zinder_core::wire::{
     encode_rpc_transaction_id_hex,
 };
 use zinder_core::{
-    BlockHash, BlockHeight, Network, TransactionFactsArtifact, TransactionPublicFacts,
-    TransparentOutputFact, zip317_conventional_fee_zat,
+    BlockHash, BlockHeight, NetworkUpgradeActivations, TransactionFactsArtifact,
+    TransactionPublicFacts, TransparentOutputFact, zip317_conventional_fee_zat,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_DETAIL_V1, EXPLORER_BLOCK_SUMMARY_V1,
@@ -48,7 +48,7 @@ pub const BLOCK_SUMMARY_CAPABILITIES: &[&str] = &[
 pub const BLOCK_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
     MaterializedViewConsumerSchema::new(
         BLOCK_SUMMARY_CONSUMER_NAME,
-        3,
+        4,
         &[BLOCK_SUMMARY_COLUMN_FAMILY],
     );
 
@@ -117,7 +117,7 @@ fn project_block_summary_record_from_commit_context(
     let aggregates = aggregate_committed_transaction_facts(
         &block.transactions,
         FeeSchedule {
-            network: block.network,
+            activations: &block.activations,
             height: block.height,
         },
     );
@@ -190,16 +190,16 @@ struct BlockFactsAggregate {
     max_zip317_conventional_fee_zat: Option<u64>,
 }
 
-/// Network and block height that select the ZIP 317 marginal fee.
-#[derive(Clone, Copy, Debug)]
-struct FeeSchedule {
-    network: Network,
+/// Node-admitted upgrade activations and block height that select the ZIP 317 rule and marginal fee.
+#[derive(Clone, Copy)]
+struct FeeSchedule<'a> {
+    activations: &'a NetworkUpgradeActivations,
     height: BlockHeight,
 }
 
 fn aggregate_committed_transaction_facts(
     transactions: &[TransactionFactsArtifact],
-    schedule: FeeSchedule,
+    schedule: FeeSchedule<'_>,
 ) -> BlockFactsAggregate {
     let mut aggregate = BlockFactsAggregate::default();
     for transaction in transactions {
@@ -217,7 +217,7 @@ fn accumulate_transaction_facts(
     aggregate: &mut BlockFactsAggregate,
     public_facts: &TransactionPublicFacts,
     transparent_outputs: &[TransparentOutputFact],
-    schedule: FeeSchedule,
+    schedule: FeeSchedule<'_>,
 ) {
     let counts = public_facts.counts;
     aggregate.sapling_output_count = aggregate
@@ -238,7 +238,7 @@ fn accumulate_transaction_facts(
         return;
     }
     let Some(conventional_fee_zat) =
-        zip317_conventional_fee_zat(public_facts, schedule.network, schedule.height)
+        zip317_conventional_fee_zat(public_facts, schedule.activations, schedule.height)
     else {
         aggregate.unknown_fee_count = aggregate.unknown_fee_count.saturating_add(1);
         return;
@@ -483,7 +483,8 @@ mod tests {
                         orchard_action_count: 0,
                         ironwood_action_count: 0,
                         sprout_joinsplit_count: 0,
-                        transparent_input_size_bytes: 148,
+                        transparent_legacy_input_size_bytes: 148,
+                        transparent_pq_input_size_bytes: 0,
                         transparent_output_size_bytes: 20,
                     },
                     &[500_000_000, 125_000_000],
@@ -499,7 +500,8 @@ mod tests {
                         orchard_action_count: 0,
                         ironwood_action_count: 0,
                         sprout_joinsplit_count: 0,
-                        transparent_input_size_bytes: 148,
+                        transparent_legacy_input_size_bytes: 148,
+                        transparent_pq_input_size_bytes: 0,
                         transparent_output_size_bytes: 10,
                     },
                     &[75_000],
@@ -515,7 +517,8 @@ mod tests {
                         orchard_action_count: 2,
                         ironwood_action_count: 1,
                         sprout_joinsplit_count: 0,
-                        transparent_input_size_bytes: 444,
+                        transparent_legacy_input_size_bytes: 444,
+                        transparent_pq_input_size_bytes: 0,
                         transparent_output_size_bytes: 10,
                     },
                     &[50_000],
@@ -604,6 +607,9 @@ mod tests {
         BlockCommitContext::new(
             BlockCommitInput {
                 network: NETWORK,
+                activations: std::sync::Arc::new(zinder_core::NetworkUpgradeActivations::empty(
+                    NETWORK,
+                )),
                 height: facts.block_header.height,
                 block_hash: facts.block_header.block_hash,
                 previous_block_hash: facts.block_header.parent_hash,
