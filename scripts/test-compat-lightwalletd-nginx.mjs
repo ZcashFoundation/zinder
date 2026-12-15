@@ -19,8 +19,10 @@ const probes = [];
 const calls = [];
 const heldResponses = [];
 let ready = false;
-const ops = http.createServer((request, response) => {
+let slowProbes = false;
+const ops = http.createServer(async (request, response) => {
   probes.push([request.method, request.url]);
+  if (slowProbes && request.url === "/readyz") await delay(100);
   response.writeHead(request.url === "/status" || ready ? 200 : 503);
   response.end();
 });
@@ -100,17 +102,16 @@ try {
   calls.length = 0;
   probes.length = 0;
   const held = [];
+  slowProbes = true;
   for (let index = 0; index < 32; index++) {
     const request = client.request({ ":authority": "localhost", ":method": "POST", ":path": rpc,
       "content-type": "application/grpc", "x-zinder-client-address": "192.0.2.1:1234", "x-hold": "1" });
     request.end(Buffer.alloc(5));
     held.push(request);
-    // The ops upstream admits 16 connections; start the next call only after
-    // this one has passed readiness, so auth requests do not pile up.
-    for (let waited = 0; calls.length < index + 1; waited++) {
-      assert(waited < 250, `the reader did not receive held call ${index + 1}`);
-      await delay(20);
-    }
+  }
+  for (let waited = 0; calls.length < 32; waited++) {
+    assert(waited < 250, "the reader did not receive the 32 held calls");
+    await delay(20);
   }
   await check("POST", rpc, 503);
   for (const response of heldResponses.splice(0)) {
@@ -118,6 +119,7 @@ try {
     response.end(Buffer.alloc(5));
   }
   for (const request of held) for await (const _chunk of request) { /* drain */ }
+  slowProbes = false;
   await check("POST", rpc, 200);
 
   // Rate limit: two waves exceed the burst, then the bucket refills.

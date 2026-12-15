@@ -2,6 +2,7 @@
 """Prepare a loopback-only NGINX route; never start or trust it globally."""
 import argparse
 from pathlib import Path
+import re
 import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -17,7 +18,7 @@ output = args.output.resolve()
 subprocess.run([str(root / 'scripts/generate-live-indexer-tls.sh'), str(output)], check=True)
 # Keep the production route and readiness behavior; isolate only its listeners.
 config = (root / 'deploy/compat-lightwalletd.nginx.conf').read_text()
-for original, replacement in {
+replacements = {
     'worker_processes 1;': 'worker_processes 1;\npid nginx.pid;\nerror_log stderr;',
     'http {': '''http {
     client_body_temp_path client_temp;
@@ -31,9 +32,15 @@ for original, replacement in {
     '/etc/nginx/certs/tls.key': 'server-key.pem',
     '127.0.0.1:9067': f'127.0.0.1:{args.grpc_port}',
     '127.0.0.1:9108': f'127.0.0.1:{args.ops_port}',
-}.items():
+}
+for original in replacements:
     if config.count(original) != 1:
         raise RuntimeError(f'unexpected deployment template for {original}')
-    config = config.replace(original, replacement)
+# Replace in one pass: a replacement value (for example 9108) could otherwise
+# become the search target of a later substitution.
+pattern = re.compile('|'.join(
+    re.escape(original) for original in sorted(replacements, key=len, reverse=True)
+))
+config = pattern.sub(lambda match: replacements[match.group(0)], config)
 (output / 'nginx.conf').write_text(config)
 print(output / 'nginx.conf')
