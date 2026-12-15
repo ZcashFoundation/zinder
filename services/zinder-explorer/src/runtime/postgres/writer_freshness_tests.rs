@@ -1,16 +1,16 @@
 use std::time::SystemTime;
 
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::Server;
+use tonic::{service::interceptor::InterceptedService, transport::Server};
 use zinder_client::{
-    ExplorerIndex, ExplorerResponse, RemoteOpenOptions,
+    ExplorerIndex, ExplorerResponse, IndexerError, RemoteOpenOptions,
     explorer_messages::{DisplacedBlockHistoryRequest, DisplacedBlockHistoryResponse},
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, ChainFreshness, ChainFreshnessState, DataClass,
     Network, UpstreamHeights,
 };
-use zinder_postgres::{PostgresCanonicalWriter, PostgresPoolConfig};
+use zinder_postgres::{PostgresCanonicalWriter, PostgresPoolConfig, PostgresWriterReorgHalt};
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::postgres::drop_test_schema;
 
@@ -85,17 +85,17 @@ async fn read_before_and_after_publication(
     blobs: Arc<dyn SegmentBlobStore>,
 ) -> eyre::Result<(PublicationReads, BlockId)> {
     let (writer, network, tip) = one_block_store(pool.clone(), Arc::clone(&blobs)).await?;
-    let (explorer, server) = serve_postgres_explorer_for(pool, blobs, network).await?;
-    let history = || explorer.displaced_block_history(DisplacedBlockHistoryRequest::default());
+    let explorer = serve_postgres_explorer_for(pool, blobs, network).await?;
     let read = async {
-        let unpublished = history().await?;
+        let unpublished = explorer.history().await?;
         publish_current(&writer, tip, Duration::ZERO).await?;
         // A response reuses an attestation for up to 500 ms.
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let published = history().await?;
+        let published = explorer.history().await?;
         publish_current(&writer, tip, STALE_ATTESTATION_AGE).await?;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let expired = history().await?;
+        let expired = explorer.history().await?;
+        explorer.check_halt_recovery(&writer, &expired).await?;
         eyre::Ok(PublicationReads {
             unpublished,
             published,
@@ -103,7 +103,7 @@ async fn read_before_and_after_publication(
         })
     }
     .await;
-    server.cancel();
+    explorer.stopping.cancel();
     let reads = read?;
     writer.release_lease().await?;
     Ok((reads, tip))
@@ -134,13 +134,56 @@ async fn publish_current(
     Ok(())
 }
 
+struct ServingExplorer {
+    client: ExplorerIndex,
+    stopping: CancellationToken,
+    slot: SharedCanonicalReaderSlot,
+    state: Arc<Mutex<PostgresSlotState>>,
+    readiness: ComposedReadiness,
+}
+
+impl ServingExplorer {
+    async fn history(&self) -> Result<HistoryResponse, IndexerError> {
+        self.client
+            .displaced_block_history(DisplacedBlockHistoryRequest::default())
+            .await
+    }
+
+    async fn check_halt_recovery(
+        &self,
+        writer: &PostgresCanonicalWriter,
+        before: &HistoryResponse,
+    ) -> eyre::Result<()> {
+        writer
+            .record_reorg_halt(PostgresWriterReorgHalt {
+                required_depth: 1,
+                configured_window_blocks: 1,
+                covered_depth_blocks: 0,
+            })
+            .await?;
+        refresh_slot_once(&self.slot, &self.state, &self.readiness).await?;
+        assert!(matches!(
+            self.history().await,
+            Err(IndexerError::ReorgWindowExceeded {
+                replacement_depth_blocks: Some(1),
+                reorg_window_blocks: Some(1),
+                covered_depth_blocks: Some(0),
+            })
+        ));
+        assert!(writer.clear_reorg_halt().await?);
+        refresh_slot_once(&self.slot, &self.state, &self.readiness).await?;
+        assert_eq!(self.history().await?.chain_epoch(), before.chain_epoch());
+        Ok(())
+    }
+}
+
 /// Serves the `PostgreSQL` Explorer's canonical reads over the store and
 /// connects a client to it.
 async fn serve_postgres_explorer_for(
     pool: PostgresPoolConfig,
     blobs: Arc<dyn SegmentBlobStore>,
     network: Network,
-) -> eyre::Result<(ExplorerIndex, CancellationToken)> {
+) -> eyre::Result<ServingExplorer> {
     let writer_freshness: PostgresWriterFreshnessSlot = Arc::new(ArcSwapOption::empty());
     let state = Arc::new(Mutex::new(PostgresSlotState {
         config: PostgresReaderConfig::new(pool, blobs, network),
@@ -151,16 +194,21 @@ async fn serve_postgres_explorer_for(
         staleness_ceiling: Duration::from_secs(30),
     }));
     let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
-    let readiness = Readiness::default();
-    let composed = ComposedReadiness::new(readiness, &[ReadinessInput::CanonicalCatchup]);
+    let composed =
+        ComposedReadiness::new(Readiness::default(), &[ReadinessInput::CanonicalCatchup]);
     refresh_slot_once(&slot, &state, &composed).await?;
     eyre::ensure!(
         slot.load().is_some(),
         "the explorer did not admit the store"
     );
 
+    composed.publish_admission(ReadinessState::ready(None));
+    let gate = zinder_runtime::TrafficReadinessInterceptor::new(composed.runtime_readiness());
     let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings { network })
-        .with_canonical_source(ExplorerCanonicalSource::from_reader_slot(slot, None))
+        .with_canonical_source(ExplorerCanonicalSource::from_reader_slot(
+            Arc::clone(&slot),
+            None,
+        ))
         .with_postgres_writer_freshness(writer_freshness);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -168,7 +216,7 @@ async fn serve_postgres_explorer_for(
     let shutdown = stopping.clone();
     tokio::spawn(async move {
         Server::builder()
-            .add_service(adapter.into_server())
+            .add_service(InterceptedService::new(adapter.into_server(), gate))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),
@@ -179,5 +227,11 @@ async fn serve_postgres_explorer_for(
         endpoint: format!("http://{addr}"),
         network,
     })?;
-    Ok((explorer, stopping))
+    Ok(ServingExplorer {
+        client: explorer,
+        stopping,
+        slot,
+        state,
+        readiness: composed,
+    })
 }

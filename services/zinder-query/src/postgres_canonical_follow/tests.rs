@@ -9,7 +9,7 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
     UnixTimestampMillis,
 };
-use zinder_postgres::PostgresWriterFenceStatus;
+use zinder_postgres::{PostgresWriterFenceStatus, PostgresWriterReorgHalt};
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessInput, ReadinessState};
 use zinder_store::CanonicalEventFence;
 
@@ -98,6 +98,18 @@ async fn postgres_catchup_sleep_and_stalled_refresh_degrade_at_attestation_deadl
             dependency.input == ReadinessInput::IngestControl
                 && dependency.cause == ReadinessCause::WriterStatusUnavailable
         }));
+
+        canonical.publish_input(ReadinessInput::IngestControl, halted());
+        params.last_active_lease_at = Some(Instant::now());
+        let refreshed = params
+            .within_attestation(&readiness, std::future::pending::<()>())
+            .await;
+        assert_eq!(refreshed, None);
+        assert_eq!(
+            canonical.input_cause(ReadinessInput::IngestControl),
+            Some(halted())
+        );
+        assert_eq!(readiness.runtime_readiness().report().cause, halted());
     }
 }
 
@@ -451,4 +463,199 @@ async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
         readiness.canonical_admission().writer_upgrade_park(),
         Some(park.readiness_detail())
     );
+}
+
+const HALT: PostgresWriterReorgHalt = PostgresWriterReorgHalt {
+    required_depth: 1_001,
+    configured_window_blocks: 1_000,
+    covered_depth_blocks: 1_000,
+};
+
+fn halted() -> ReadinessCause {
+    ReadinessCause::from(HALT.readiness_detail())
+}
+
+/// A fence of the store at `epoch` whose writer holds a live lease and
+/// records nothing.
+fn leased_fence(epoch: ChainEpoch) -> PostgresWriterFenceStatus {
+    PostgresWriterFenceStatus {
+        epoch,
+        fence: CanonicalEventFence::new(
+            epoch.id,
+            20,
+            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                CanonicalBlockFactsSequenceDigestVersion::V1,
+                100,
+                [0; 32],
+            ),
+        ),
+        owner_id: Some("writer".to_owned()),
+        lease_term: Some(1),
+        lease_active: true,
+        lease_expires_in_ms: 10_000,
+        metadata_updated_age_ms: 0,
+        activation_schedule: None,
+        canonical_store_damaged: None,
+        reorg_window_exceeded: None,
+        upgrade_not_decodable: None,
+    }
+}
+
+/// A stored halt outlasts lease loss, refresh errors, and a stalled heartbeat probe.
+#[tokio::test(start_paused = true)]
+async fn a_recorded_reorg_halt_refuses_traffic_until_a_refresh_reads_the_clear() {
+    let readiness = node_observed_readiness();
+    let ceiling = Duration::from_secs(300);
+    let mut fence = leased_fence(epoch(20, 100));
+    publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+    assert!(readiness.runtime_readiness().report().is_ready);
+
+    fence.reorg_window_exceeded = Some(HALT);
+    let stalled = tokio::time::timeout(
+        Duration::from_secs(1),
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::pending()),
+    )
+    .await;
+    assert!(
+        stalled.is_ok(),
+        "a halt must not wait for the heartbeat probe"
+    );
+    for (owner_id, lease_active, lease_expires_in_ms) in [
+        (Some("writer"), true, 10_000),
+        (Some("writer"), false, -1_000),
+        (Some("writer"), false, -300_000),
+        (None, false, 0),
+    ] {
+        fence.owner_id = owner_id.map(str::to_owned);
+        fence.lease_active = lease_active;
+        fence.lease_expires_in_ms = lease_expires_in_ms;
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+        let report = readiness.runtime_readiness().report();
+        assert!(
+            !report.is_ready,
+            "lease_expires_in_ms={lease_expires_in_ms}"
+        );
+        assert_eq!(report.cause, halted());
+        assert_eq!(report.current_height, Some(100));
+    }
+
+    publish_storage(
+        &readiness,
+        ReadinessState::not_ready(ReadinessCause::StorageUnavailable),
+    );
+    assert_eq!(readiness.runtime_readiness().report().cause, halted());
+
+    fence.reorg_window_exceeded = None;
+    fence.owner_id = Some("writer".to_owned());
+    fence.lease_active = true;
+    fence.lease_expires_in_ms = 10_000;
+    publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+    let cleared = readiness.runtime_readiness().report();
+    assert!(cleared.is_ready);
+    assert_eq!(cleared.cause, ReadinessCause::Ready);
+    assert_eq!(cleared.degraded, []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleared_halt_reopens_traffic_even_if_the_heartbeat_probe_stalls() {
+    let readiness = node_observed_readiness();
+    let ceiling = Duration::from_secs(10);
+    let mut fence = leased_fence(epoch(20, 100));
+    fence.reorg_window_exceeded = Some(HALT);
+    publish_pg_readiness(&readiness, &fence, ceiling, std::future::pending()).await;
+    assert_eq!(readiness.runtime_readiness().report().cause, halted());
+
+    fence.reorg_window_exceeded = None;
+    let stalled = tokio::time::timeout(
+        ceiling,
+        publish_pg_readiness(&readiness, &fence, ceiling, std::future::pending()),
+    )
+    .await;
+    assert!(stalled.is_err());
+    let report = readiness.runtime_readiness().report();
+    assert!(report.is_ready);
+    assert_eq!(report.cause, ReadinessCause::Ready);
+    assert!(report.degraded.iter().any(|entry| {
+        entry.input == ReadinessInput::IngestControl
+            && entry.cause == ReadinessCause::IngestControlUnavailable
+    }));
+
+    publish_pg_readiness(&readiness, &fence, ceiling, std::future::ready(true)).await;
+    assert_eq!(readiness.runtime_readiness().report().degraded, []);
+}
+
+#[tokio::test]
+async fn a_lagging_epoch_can_raise_a_halt_but_cannot_clear_it() -> eyre::Result<()> {
+    let readiness = node_observed_readiness();
+    let ceiling = Duration::from_secs(10);
+    let published = epoch(20, 100);
+    let mut floor = EpochFloor(published);
+    let current = leased_fence(published);
+    publish_pg_readiness(&readiness, &current, ceiling, std::future::ready(true)).await;
+    assert!(readiness.runtime_readiness().report().is_ready);
+
+    let mut older = leased_fence(epoch(18, 98));
+    for halt in [Some(HALT), None] {
+        older.reorg_window_exceeded = halt;
+        super::publish_observed_halt(&readiness, &older);
+        let refusal = floor
+            .advance(older.epoch)
+            .err()
+            .ok_or_else(|| eyre::eyre!("a lagging snapshot was admitted"))?;
+        assert_eq!(
+            refusal.cause,
+            ReadinessCause::ReplicaLagging {
+                lag_chain_epochs: 2
+            }
+        );
+        publish_storage(&readiness, refusal);
+        assert_eq!(floor.0, published);
+        let report = readiness.runtime_readiness().report();
+        assert_eq!(report.cause, halted());
+        assert_eq!(report.current_height, Some(100));
+        assert!(
+            readiness
+                .runtime_readiness()
+                .reorg_window_exceeded()
+                .is_some()
+        );
+    }
+
+    assert!(matches!(floor.advance(current.epoch), Ok(false)));
+    publish_pg_readiness(&readiness, &current, ceiling, std::future::ready(true)).await;
+    assert!(readiness.runtime_readiness().report().is_ready);
+    Ok(())
+}
+
+/// A halt outranks recorded damage and an upgrade hold with an unconfirmed
+/// tip, as a `RocksDB` reader ranks them, and the hold stays recorded.
+#[tokio::test]
+async fn a_recorded_reorg_halt_outranks_damage_and_an_upgrade_hold() {
+    let readiness = node_observed_readiness();
+    let park = zinder_postgres::PostgresWriterUpgradePark {
+        height: BlockHeight::new(101),
+        consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
+        transaction_version: None,
+        tip_unconfirmed: true,
+    };
+    let fence = PostgresWriterFenceStatus {
+        canonical_store_damaged: Some(zinder_store::CanonicalStoreDamage::UNKNOWN),
+        reorg_window_exceeded: Some(HALT),
+        upgrade_not_decodable: Some(park),
+        ..leased_fence(epoch(20, 100))
+    };
+
+    publish_pg_readiness(
+        &readiness,
+        &fence,
+        Duration::from_secs(300),
+        std::future::ready(true),
+    )
+    .await;
+
+    let report = readiness.runtime_readiness().report();
+    assert!(!report.is_ready);
+    assert_eq!(report.cause, halted());
+    assert_eq!(report.upgrade_hold, Some(park.readiness_detail()));
 }
