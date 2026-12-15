@@ -1,0 +1,7 @@
+kind: fixed
+body: Ascending encoded compact-block ranges now refuse a sealed height with no settled segment instead of serving an unpruned live-tail row. A chunk whose read sees a lowered tip now ends OUT_OF_RANGE at the epoch actually read, not NOT_FOUND.
+time: 2026-12-15T21:08:18Z
+custom:
+    Bump: patch
+    PR: "1359"
+    Upgrade: compatible
