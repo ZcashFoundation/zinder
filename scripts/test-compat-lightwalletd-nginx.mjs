@@ -17,6 +17,7 @@ const methods = [...proto.matchAll(/^\s*rpc (\w+)\(/gm)].map(match => match[1]).
 assert(methods.includes("GetLightdInfo"));
 const probes = [];
 const calls = [];
+const heldResponses = [];
 let ready = false;
 const ops = http.createServer((request, response) => {
   probes.push([request.method, request.url]);
@@ -25,6 +26,10 @@ const ops = http.createServer((request, response) => {
 });
 const reader = http2.createServer((request, response) => {
   calls.push([request.method, request.url, request.headers["x-zinder-client-address"]]);
+  if (request.headers["x-hold"] === "1") {
+    heldResponses.push(response);
+    return;
+  }
   response.writeHead(200, { "content-type": "application/grpc", "grpc-status": "0" });
   response.end(Buffer.alloc(5));
 });
@@ -90,7 +95,46 @@ try {
   const peer = "127.0.0.1:" + client.socket.localPort;
   assert.deepEqual(calls, [...methods.map(name => ["POST", service + name, peer]), ["OPTIONS", rpc, peer]]);
   assert.deepEqual(probes, [["HEAD", "/readyz"], ["GET", "/status"], ...calls.map(() => ["HEAD", "/readyz"])]);
-  console.log(`NGINX routed ${methods.length} wallet methods and enforced readiness and client identity.`);
+
+  // Protective limits: hold 32 RPCs open, refuse the next one, then recover.
+  calls.length = 0;
+  probes.length = 0;
+  const held = [];
+  for (let index = 0; index < 32; index++) {
+    const request = client.request({ ":authority": "localhost", ":method": "POST", ":path": rpc,
+      "content-type": "application/grpc", "x-zinder-client-address": "192.0.2.1:1234", "x-hold": "1" });
+    request.end(Buffer.alloc(5));
+    held.push(request);
+    // The ops upstream admits 16 connections; start the next call only after
+    // this one has passed readiness, so auth requests do not pile up.
+    for (let waited = 0; calls.length < index + 1; waited++) {
+      assert(waited < 250, `the reader did not receive held call ${index + 1}`);
+      await delay(20);
+    }
+  }
+  await check("POST", rpc, 503);
+  for (const response of heldResponses.splice(0)) {
+    response.writeHead(200, { "content-type": "application/grpc", "grpc-status": "0" });
+    response.end(Buffer.alloc(5));
+  }
+  for (const request of held) for await (const _chunk of request) { /* drain */ }
+  await check("POST", rpc, 200);
+
+  // Rate limit: two waves exceed the burst, then the bucket refills.
+  const call = async () => {
+    const request = client.request({ ":authority": "localhost", ":method": "POST", ":path": rpc,
+      "content-type": "application/grpc", "x-zinder-client-address": "192.0.2.1:1234" });
+    request.end(Buffer.alloc(5));
+    const [headers] = await once(request, "response");
+    for await (const _chunk of request) { /* drain */ }
+    return headers[":status"];
+  };
+  const burst = [...await Promise.all(Array.from({ length: 100 }, call)),
+    ...await Promise.all(Array.from({ length: 100 }, call))];
+  assert(burst.includes(503), "the call rate limit must refuse excess calls");
+  await delay(2000);
+  await check("POST", rpc, 200);
+  console.log("NGINX enforced the stream and call limits and recovered.");
 } catch (error) {
   if (id) execFileSync("docker", ["logs", id], { stdio: "inherit" });
   throw error;
