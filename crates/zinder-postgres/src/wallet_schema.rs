@@ -84,23 +84,24 @@ pub const WALLET_ADDRESS_TX_CHUNK_ENTRIES: usize = 128;
 /// `settled_address_tx_chunk`: `[height: u32 BE][tx_index: u32 BE][txid: 32]`.
 pub const WALLET_PACKED_ENTRY_BYTES: usize = 40;
 
-const WALLET_STORE_IDENTITY_STR: &str = "wallet";
-const WALLET_VALUE_ENCODING_VERSION: u16 = WALLET_PROJECTION_VALUE_ENCODING_VERSION;
-const WALLET_ACCUMULATOR_VERSION: u16 = WALLET_PROJECTION_ACCUMULATOR_VERSION;
-const WALLET_ACCUMULATOR_LEN: usize = WALLET_PROJECTION_ACCUMULATOR_LEN;
-const WALLET_UTXO_COMMITMENT_SCHEME_ID: u32 = UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id();
-const WALLET_EVENT_CURSOR_VERSION: u8 = 1;
-const WALLET_EVENT_CURSOR_LEN: usize = 9;
-const BUILD_STATE_BUILDING: i16 = 1;
-const BUILD_STATE_READY: i16 = 2;
+pub(crate) const WALLET_STORE_IDENTITY_STR: &str = "wallet";
+pub(crate) const WALLET_VALUE_ENCODING_VERSION: u16 = WALLET_PROJECTION_VALUE_ENCODING_VERSION;
+pub(crate) const WALLET_ACCUMULATOR_VERSION: u16 = WALLET_PROJECTION_ACCUMULATOR_VERSION;
+pub(crate) const WALLET_ACCUMULATOR_LEN: usize = WALLET_PROJECTION_ACCUMULATOR_LEN;
+pub(crate) const WALLET_UTXO_COMMITMENT_SCHEME_ID: u32 =
+    UtxoSetCommitmentScheme::LtHash16ChaCha12Locks.id();
+pub(crate) const WALLET_EVENT_CURSOR_VERSION: u8 = 1;
+pub(crate) const WALLET_EVENT_CURSOR_LEN: usize = 9;
+pub(crate) const BUILD_STATE_BUILDING: i16 = 1;
+pub(crate) const BUILD_STATE_READY: i16 = 2;
 const SCRIPT_KIND_RAW: u8 = 0;
 const SCRIPT_KIND_P2PKH: u8 = 1;
 const SCRIPT_KIND_P2SH: u8 = 2;
 const LOCK_KIND_POST_QUANTUM: u8 = 3;
 const ENCODED_LOCK_SCRIPT_HASH_LEN: usize = 21;
 const ENCODED_LOCK_POST_QUANTUM_LEN: usize = 35;
-const INPUT_KIND_SCRIPT: i16 = 0;
-const INPUT_KIND_POST_QUANTUM: i16 = 1;
+pub(crate) const INPUT_KIND_SCRIPT: i16 = 0;
+pub(crate) const INPUT_KIND_POST_QUANTUM: i16 = 1;
 
 const fn const_bytes_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -764,8 +765,15 @@ fn render_live_block_and_output_deltas_ddl(wallet: &str) -> String {
     parent_hash BYTEA NOT NULL CHECK (octet_length(parent_hash) = 32),
     displaced BOOLEAN NOT NULL DEFAULT FALSE,
     displaced_at TIMESTAMPTZ NULL,
+    source_sequence_digest_before BYTEA NULL CHECK (octet_length(source_sequence_digest_before) = 42),
+    source_sequence_digest_after BYTEA NULL CHECK (octet_length(source_sequence_digest_after) = 42),
+    same_block_created_outpoints BYTEA NULL CHECK (octet_length(same_block_created_outpoints) % 36 = 0),
     CHECK (block_hash <> parent_hash),
-    CHECK ((displaced = FALSE AND displaced_at IS NULL) OR (displaced = TRUE AND displaced_at IS NOT NULL))
+    CHECK ((displaced = FALSE AND displaced_at IS NULL) OR (displaced = TRUE AND displaced_at IS NOT NULL)),
+    CHECK (
+        (source_sequence_digest_before IS NULL AND source_sequence_digest_after IS NULL)
+        OR (source_sequence_digest_before IS NOT NULL AND source_sequence_digest_after IS NOT NULL)
+    )
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_live_block_active_height

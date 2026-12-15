@@ -1,0 +1,973 @@
+//! PostgreSQL wallet projection store adapter for the shared transition seam.
+//!
+//! [`PostgresWalletSnapshot`] opens at a pinned tip `(V, hash_V)` and validates
+//! in every SQL statement that `hash_V` exists in the wallet schema and links
+//! back to `wallet_control.settled_tip` (`S <= V`), reconstructing all seven
+//! logical wallet families from `settled_*` tables plus the active/retained
+//! `live_*` deltas along the pinned fork.
+//!
+//! [`PostgresWalletStore`] wraps an admitted [`PostgresWalletSnapshot`] and
+//! optional [`PostgresWalletWriterFence`], implementing both
+//! [`WalletTransitionRead`] (running each read inside a `REPEATABLE READ READ
+//! ONLY` transaction or via [`PostgresWalletStore::read_transaction`]) and
+//! [`WalletTransitionStore`] (applying deltas, advancing settlement, updating
+//! `wallet_control`, and bumping `writer_generation` atomically in one fenced,
+//! compare-and-swap read-write transaction).
+//!
+//! All queries and writes are stateless and transaction-scoped (no session-level
+//! `SET`, temporary tables, advisory locks, or named prepared statements),
+//! compatible with `PgBouncer` `pool_mode = transaction` and Cloudflare
+//! Hyperdrive.
+
+mod codec;
+mod read;
+mod write;
+
+use std::marker::PhantomData;
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+
+use tokio::runtime::Handle;
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio_postgres::Transaction;
+use zinder_core::{BlockHeight, BlockId, Network, TransactionId, TransparentLockHash};
+use zinder_wallet_projection::{
+    StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
+    WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletBlockHash, WalletOutpointKey,
+    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletProjectionRowFamily,
+    WalletReorgUndo, WalletStoreControlRecord, WalletTransitionError, WalletTransitionPublication,
+    WalletTransitionRead, WalletTransitionStore,
+};
+
+use crate::PostgresStoreError;
+use crate::connection::{PostgresClientPool, PostgresPoolConfig};
+use crate::wallet_schema::validate_postgres_identifier;
+use crate::wallet_store::codec::{decode_height_key, decode_lock_hash_key};
+
+/// Fenced writer lease identity for [`PostgresWalletStore`] mutations against
+/// `wallet.wallet_writer_fence`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PostgresWalletWriterFence {
+    /// Owner identifier recorded in `wallet_writer_fence.owner_id`.
+    pub owner_id: String,
+    /// Monotonic lease term recorded in `wallet_writer_fence.lease_term`.
+    pub lease_term: u64,
+}
+
+impl PostgresWalletWriterFence {
+    /// Constructs a wallet writer fence token for `owner_id` and `lease_term`.
+    #[must_use]
+    pub fn new(owner_id: impl Into<String>, lease_term: u64) -> Self {
+        Self {
+            owner_id: owner_id.into(),
+            lease_term,
+        }
+    }
+}
+
+/// Admitted, fork-pinned read-only snapshot over the PostgreSQL wallet schema.
+///
+/// Every read runs inside a `REPEATABLE READ READ ONLY` transaction (or through
+/// [`Self::read_transaction`] to share one snapshot across a planning pass)
+/// and validates that `pinned_tip` (`(V, hash_V)`) exists and links back to the
+/// persisted settled tip `S <= V`.
+#[derive(Clone)]
+pub struct PostgresWalletSnapshot {
+    pool: PostgresClientPool,
+    runtime: Handle,
+    admitted_control: WalletStoreControlRecord,
+    pinned_tip: BlockId,
+}
+
+impl PostgresWalletSnapshot {
+    /// Opens an admitted wallet snapshot pinned at the store's current READY
+    /// `source_tip` `(V, hash_V)`.
+    pub async fn open(
+        pool_config: PostgresPoolConfig,
+        expected_network: Network,
+    ) -> Result<Self, PostgresStoreError> {
+        Self::open_inner(pool_config, expected_network, None).await
+    }
+
+    /// Opens an admitted wallet snapshot pinned at an explicit historical or
+    /// retained displaced tip `(V, hash_V)`.
+    pub async fn open_at_tip(
+        pool_config: PostgresPoolConfig,
+        expected_network: Network,
+        pinned_tip: BlockId,
+    ) -> Result<Self, PostgresStoreError> {
+        Self::open_inner(pool_config, expected_network, Some(pinned_tip)).await
+    }
+
+    async fn open_inner(
+        pool_config: PostgresPoolConfig,
+        expected_network: Network,
+        requested_tip: Option<BlockId>,
+    ) -> Result<Self, PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config).await?;
+        let runtime = Handle::current();
+        let (admitted_control, pinned_tip) =
+            read::admit_wallet_snapshot(&pool, expected_network, requested_tip).await?;
+        Ok(Self {
+            pool,
+            runtime,
+            admitted_control,
+            pinned_tip,
+        })
+    }
+
+    /// Returns the pinned tip `(V, hash_V)` observed by this snapshot.
+    #[must_use]
+    pub const fn pinned_tip(&self) -> BlockId {
+        self.pinned_tip
+    }
+
+    /// Returns the blockchain network admitted by this snapshot.
+    #[must_use]
+    pub const fn network(&self) -> Network {
+        self.admitted_control.network
+    }
+
+    /// Returns the control record captured when this snapshot was admitted.
+    #[must_use]
+    pub const fn control(&self) -> &WalletStoreControlRecord {
+        &self.admitted_control
+    }
+
+    /// Returns the READY evidence captured when this snapshot was admitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PostgresStoreError::StoreNotReady`] if the admitted control
+    /// record is not in the READY state.
+    pub fn ready_evidence(&self) -> Result<&WalletProjectionReadyEvidence, PostgresStoreError> {
+        match &self.admitted_control.build_state {
+            WalletProjectionBuildState::Ready(evidence) => Ok(evidence),
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "WalletProjectionBuildState is #[non_exhaustive]"
+            )]
+            WalletProjectionBuildState::Building(_) | _ => Err(PostgresStoreError::StoreNotReady {
+                schema: self.pool.schema_name().to_owned(),
+            }),
+        }
+    }
+
+    /// Refreshes the snapshot to the latest READY tip `(V, hash_V)`.
+    pub async fn refresh(&self) -> Result<Self, PostgresStoreError> {
+        let (admitted_control, pinned_tip) =
+            read::admit_wallet_snapshot(&self.pool, self.admitted_control.network, None).await?;
+        Ok(Self {
+            pool: self.pool.clone(),
+            runtime: self.runtime.clone(),
+            admitted_control,
+            pinned_tip,
+        })
+    }
+
+    /// Executes `body` inside one `REPEATABLE READ READ ONLY` transaction,
+    /// exposing a [`PostgresWalletReadTxn`] pinned at `self.pinned_tip()`.
+    ///
+    /// Call from a blocking thread (`tokio::task::spawn_blocking`) when inside
+    /// an async Tokio context.
+    pub fn read_transaction<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        let schema = self.pool.schema_name().to_owned();
+        let runtime = self.runtime.clone();
+        let control = self.admitted_control.clone();
+        let pinned_tip = self.pinned_tip;
+        self.runtime.block_on(self.pool.with_read_transaction(
+            "executing wallet read transaction",
+            move |txn| {
+                let body = body.clone();
+                let target = ForkTarget {
+                    schema: schema.clone(),
+                    expected_network: control.network,
+                    pinned_tip,
+                };
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    let outcome =
+                        run_bridged_read_txn(&txn, &target, &runtime, &control, body).await?;
+                    Ok((txn, outcome))
+                })
+            },
+        ))
+    }
+
+    /// Asynchronous equivalent of [`WalletTransitionRead::read_encoded`].
+    pub async fn read_encoded_async(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<PostgresStoreError>> {
+        let key_vec = key.to_vec();
+        let target = ForkTarget {
+            schema: self.pool.schema_name().to_owned(),
+            expected_network: self.admitted_control.network,
+            pinned_tip: self.pinned_tip,
+        };
+        self.pool
+            .with_read_transaction("reading logical encoded wallet row", move |txn| {
+                let key_vec = key_vec.clone();
+                let target = target.clone();
+                Box::pin(async move {
+                    let encoded = read_encoded_in_txn(&txn, &target, family, &key_vec)
+                        .await
+                        .map_err(|err| match err {
+                            WalletTransitionError::Store(store_err) => store_err,
+                            WalletTransitionError::Contract(contract_err) => {
+                                PostgresStoreError::WalletContract {
+                                    source: contract_err,
+                                }
+                            }
+                            WalletTransitionError::InvalidLogicalByteLimit { .. }
+                            | WalletTransitionError::LogicalByteLimitExceeded { .. }
+                            | WalletTransitionError::LogicalByteAccountingOverflow
+                            | WalletTransitionError::AccountedReorgUndoMemoryLimit { .. }
+                            | WalletTransitionError::RebuildRequired { .. }
+                            | WalletTransitionError::Rejected { .. }
+                            | WalletTransitionError::TransitionGenerationOverflow => {
+                                PostgresStoreError::wallet_transition_rejected(err.to_string())
+                            }
+                        })?;
+                    Ok((txn, encoded))
+                })
+            })
+            .await
+            .map_err(map_postgres_or_contract_error)
+    }
+
+    fn run_read<T: Send + 'static>(
+        &self,
+        operation: &'static str,
+        body: impl for<'a> FnOnce(
+            &'a Transaction<'a>,
+            &'a str,
+            Network,
+            BlockId,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<T, PostgresStoreError>> + Send + 'a>,
+        > + Clone
+        + Send
+        + 'static,
+    ) -> Result<T, PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let expected_network = self.admitted_control.network;
+        let pinned_tip = self.pinned_tip;
+        self.runtime
+            .block_on(self.pool.with_read_transaction(operation, move |txn| {
+                let schema = schema.clone();
+                let body = body.clone();
+                Box::pin(async move {
+                    let outcome = body(&txn, &schema, expected_network, pinned_tip).await?;
+                    Ok((txn, outcome))
+                })
+            }))
+    }
+}
+
+impl WalletTransitionRead for PostgresWalletSnapshot {
+    type Error = PostgresStoreError;
+
+    fn read_unspent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error> {
+        self.run_read(
+            "reading wallet unspent output",
+            move |txn, schema, net, pin| {
+                Box::pin(read::read_unspent_output_in_txn(txn, schema, net, pin, key))
+            },
+        )
+    }
+
+    fn read_unspent_output_by_address(
+        &self,
+        key: WalletAddressUnspentOutputKey,
+    ) -> Result<bool, Self::Error> {
+        self.run_read(
+            "reading wallet address unspent output",
+            move |txn, schema, net, pin| {
+                Box::pin(read::read_unspent_output_by_address_in_txn(
+                    txn, schema, net, pin, key,
+                ))
+            },
+        )
+    }
+
+    fn read_spent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> Result<Option<StoredWalletSpentOutput>, Self::Error> {
+        self.run_read(
+            "reading wallet spent output",
+            move |txn, schema, net, pin| {
+                Box::pin(read::read_spent_output_in_txn(txn, schema, net, pin, key))
+            },
+        )
+    }
+
+    fn read_address_transaction(
+        &self,
+        key: WalletAddressTransactionKey,
+    ) -> Result<Option<TransactionId>, Self::Error> {
+        self.run_read(
+            "reading wallet address transaction",
+            move |txn, schema, net, pin| {
+                Box::pin(read::read_address_transaction_in_txn(
+                    txn, schema, net, pin, key,
+                ))
+            },
+        )
+    }
+
+    fn read_address_balance(
+        &self,
+        address: TransparentLockHash,
+    ) -> Result<Option<WalletAddressBalance>, Self::Error> {
+        self.run_read(
+            "reading wallet address balance",
+            move |txn, schema, net, pin| {
+                Box::pin(read::read_address_balance_in_txn(
+                    txn, schema, net, pin, address,
+                ))
+            },
+        )
+    }
+
+    fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
+        self.run_read("reading wallet reorg undo", move |txn, schema, net, pin| {
+            Box::pin(read::read_reorg_undo_in_txn(txn, schema, net, pin, height))
+        })
+    }
+
+    fn read_encoded(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        self.runtime.block_on(self.read_encoded_async(family, key))
+    }
+
+    fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
+        self.run_read(
+            "computing wallet reorg undo bytes",
+            move |txn, schema, net, pin| {
+                Box::pin(read::reorg_undo_logical_bytes_in_txn(txn, schema, net, pin))
+            },
+        )
+    }
+
+    fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error> {
+        self.run_read("reading wallet block hash", move |txn, schema, net, pin| {
+            Box::pin(read::read_block_hash_in_txn(txn, schema, net, pin, height))
+        })
+    }
+
+    fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {
+        let admitted = self.admitted_control.clone();
+        self.run_read("reading wallet control", move |txn, schema, net, pin| {
+            Box::pin(
+                async move { read::read_control_in_txn(txn, schema, net, pin, &admitted).await },
+            )
+        })
+    }
+}
+
+/// Single-transaction [`WalletTransitionRead`] view bound to one active
+/// `REPEATABLE READ READ ONLY` [`Transaction`].
+pub struct PostgresWalletReadTxn<'txn> {
+    cmd_tx: tokio_mpsc::UnboundedSender<TxnReadCommand>,
+    pinned_tip: BlockId,
+    _lifetime: PhantomData<fn(&'txn ()) -> &'txn ()>,
+}
+
+enum TxnReadCommand {
+    UnspentOutput(
+        WalletOutpointKey,
+        std_mpsc::SyncSender<Result<Option<StoredWalletUnspentOutput>, PostgresStoreError>>,
+    ),
+    UnspentOutputByAddress(
+        WalletAddressUnspentOutputKey,
+        std_mpsc::SyncSender<Result<bool, PostgresStoreError>>,
+    ),
+    SpentOutput(
+        WalletOutpointKey,
+        std_mpsc::SyncSender<Result<Option<StoredWalletSpentOutput>, PostgresStoreError>>,
+    ),
+    AddressTransaction(
+        WalletAddressTransactionKey,
+        std_mpsc::SyncSender<Result<Option<TransactionId>, PostgresStoreError>>,
+    ),
+    AddressBalance(
+        TransparentLockHash,
+        std_mpsc::SyncSender<Result<Option<WalletAddressBalance>, PostgresStoreError>>,
+    ),
+    ReorgUndo(
+        BlockHeight,
+        std_mpsc::SyncSender<Result<Option<WalletReorgUndo>, PostgresStoreError>>,
+    ),
+    Encoded(
+        WalletProjectionRowFamily,
+        Vec<u8>,
+        std_mpsc::SyncSender<Result<Option<Vec<u8>>, WalletTransitionError<PostgresStoreError>>>,
+    ),
+    ReorgUndoLogicalBytes(std_mpsc::SyncSender<Result<u64, PostgresStoreError>>),
+    BlockHash(
+        BlockHeight,
+        std_mpsc::SyncSender<Result<Option<WalletBlockHash>, PostgresStoreError>>,
+    ),
+    Control(std_mpsc::SyncSender<Result<WalletStoreControlRecord, PostgresStoreError>>),
+}
+
+async fn run_bridged_read_txn<T, F>(
+    txn: &Transaction<'_>,
+    target: &ForkTarget,
+    runtime: &Handle,
+    control: &WalletStoreControlRecord,
+    body: F,
+) -> Result<T, PostgresStoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError> + Send + 'static,
+{
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+    let pinned_tip = target.pinned_tip;
+    let body_task = runtime.spawn_blocking(move || {
+        let view = PostgresWalletReadTxn {
+            cmd_tx,
+            pinned_tip,
+            _lifetime: PhantomData,
+        };
+        body(&view)
+    });
+    while let Some(cmd) = cmd_rx.recv().await {
+        dispatch_txn_command(txn, target, control, cmd).await;
+    }
+    body_task
+        .await
+        .map_err(|join_err| PostgresStoreError::Config {
+            reason: format!("wallet read transaction worker failed: {join_err}"),
+        })?
+}
+
+async fn dispatch_txn_command(
+    txn: &Transaction<'_>,
+    target: &ForkTarget,
+    control: &WalletStoreControlRecord,
+    cmd: TxnReadCommand,
+) {
+    let schema = &target.schema;
+    let network = target.expected_network;
+    let pinned_tip = target.pinned_tip;
+    match cmd {
+        TxnReadCommand::UnspentOutput(key, reply) => {
+            let _ = reply.send(
+                read::read_unspent_output_in_txn(txn, schema, network, pinned_tip, key).await,
+            );
+        }
+        TxnReadCommand::UnspentOutputByAddress(key, reply) => {
+            let _ = reply.send(
+                read::read_unspent_output_by_address_in_txn(txn, schema, network, pinned_tip, key)
+                    .await,
+            );
+        }
+        TxnReadCommand::SpentOutput(key, reply) => {
+            let _ = reply
+                .send(read::read_spent_output_in_txn(txn, schema, network, pinned_tip, key).await);
+        }
+        TxnReadCommand::AddressTransaction(key, reply) => {
+            let _ = reply.send(
+                read::read_address_transaction_in_txn(txn, schema, network, pinned_tip, key).await,
+            );
+        }
+        TxnReadCommand::AddressBalance(address, reply) => {
+            let _ = reply.send(
+                read::read_address_balance_in_txn(txn, schema, network, pinned_tip, address).await,
+            );
+        }
+        TxnReadCommand::ReorgUndo(height, reply) => {
+            let _ = reply
+                .send(read::read_reorg_undo_in_txn(txn, schema, network, pinned_tip, height).await);
+        }
+        TxnReadCommand::Encoded(family, key, reply) => {
+            let _ = reply.send(read_encoded_in_txn(txn, target, family, &key).await);
+        }
+        TxnReadCommand::ReorgUndoLogicalBytes(reply) => {
+            let _ = reply.send(
+                read::reorg_undo_logical_bytes_in_txn(txn, schema, network, pinned_tip).await,
+            );
+        }
+        TxnReadCommand::BlockHash(height, reply) => {
+            let _ = reply
+                .send(read::read_block_hash_in_txn(txn, schema, network, pinned_tip, height).await);
+        }
+        TxnReadCommand::Control(reply) => {
+            let _ = reply
+                .send(read::read_control_in_txn(txn, schema, network, pinned_tip, control).await);
+        }
+    }
+}
+
+fn send_txn_query<T, E>(
+    tx: &tokio_mpsc::UnboundedSender<TxnReadCommand>,
+    make_cmd: impl FnOnce(std_mpsc::SyncSender<Result<T, E>>) -> TxnReadCommand,
+    map_closed: impl FnOnce(&'static str) -> E,
+) -> Result<T, E> {
+    let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+    if tx.send(make_cmd(reply_tx)).is_err() {
+        return Err(map_closed("wallet read transaction command channel closed"));
+    }
+    reply_rx
+        .recv()
+        .unwrap_or_else(|_| Err(map_closed("wallet read transaction reply dropped")))
+}
+
+impl PostgresWalletReadTxn<'_> {
+    /// Returns the pinned tip `(V, hash_V)` validated on every query.
+    #[must_use]
+    pub const fn pinned_tip(&self) -> BlockId {
+        self.pinned_tip
+    }
+}
+
+impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
+    type Error = PostgresStoreError;
+
+    fn read_unspent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::UnspentOutput(key, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_unspent_output_by_address(
+        &self,
+        key: WalletAddressUnspentOutputKey,
+    ) -> Result<bool, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::UnspentOutputByAddress(key, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_spent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> Result<Option<StoredWalletSpentOutput>, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::SpentOutput(key, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_address_transaction(
+        &self,
+        key: WalletAddressTransactionKey,
+    ) -> Result<Option<TransactionId>, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::AddressTransaction(key, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_address_balance(
+        &self,
+        address: TransparentLockHash,
+    ) -> Result<Option<WalletAddressBalance>, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::AddressBalance(address, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::ReorgUndo(height, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_encoded(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        let key_vec = key.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::Encoded(family, key_vec, reply),
+            |msg| {
+                WalletTransitionError::Store(PostgresStoreError::Config {
+                    reason: msg.to_owned(),
+                })
+            },
+        )
+    }
+
+    fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
+        send_txn_query(&self.cmd_tx, TxnReadCommand::ReorgUndoLogicalBytes, |msg| {
+            PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            }
+        })
+    }
+
+    fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::BlockHash(height, reply),
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {
+        send_txn_query(&self.cmd_tx, TxnReadCommand::Control, |msg| {
+            PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            }
+        })
+    }
+}
+
+/// Fenced PostgreSQL wallet store implementing [`WalletTransitionRead`] and
+/// [`WalletTransitionStore`].
+///
+/// Opens through an admitted [`PostgresWalletSnapshot`] pinned at `(V, hash_V)`.
+/// Synchronous trait calls run on the Tokio [`Handle`] captured when opened and
+/// must be called from a blocking thread (`tokio::task::spawn_blocking`) when
+/// invoked from inside an async runtime.
+pub struct PostgresWalletStore {
+    snapshot: PostgresWalletSnapshot,
+    fence: Option<PostgresWalletWriterFence>,
+}
+
+impl PostgresWalletStore {
+    /// Claims or reclaims `wallet.wallet_writer_fence` for `owner_id` with
+    /// `lease_ttl`.
+    pub async fn claim_writer_fence(
+        pool_config: &PostgresPoolConfig,
+        owner_id: &str,
+        lease_ttl: Duration,
+    ) -> Result<PostgresWalletWriterFence, PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        write::claim_wallet_writer_fence(&pool, owner_id, lease_ttl).await
+    }
+
+    /// Initializes an empty wallet schema from a checkpointed `control` record
+    /// (writing `wallet_control` and `settled_block_hash` at `settled_tip`) and
+    /// opens [`Self`] through an admitted [`PostgresWalletSnapshot`].
+    pub async fn initialize_checkpointed(
+        pool_config: PostgresPoolConfig,
+        control: WalletStoreControlRecord,
+        fence: Option<PostgresWalletWriterFence>,
+    ) -> Result<Self, PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        write::initialize_checkpointed_wallet_store(&pool, &control, fence.as_ref()).await?;
+        Self::open(pool_config, control.network, fence).await
+    }
+
+    /// Opens [`Self`] through an admitted [`PostgresWalletSnapshot`] pinned at
+    /// the current READY `source_tip`.
+    pub async fn open(
+        pool_config: PostgresPoolConfig,
+        expected_network: Network,
+        fence: Option<PostgresWalletWriterFence>,
+    ) -> Result<Self, PostgresStoreError> {
+        let snapshot = PostgresWalletSnapshot::open(pool_config, expected_network).await?;
+        Ok(Self { snapshot, fence })
+    }
+
+    /// Opens [`Self`] through an admitted [`PostgresWalletSnapshot`] pinned at
+    /// `pinned_tip`.
+    pub async fn open_at_tip(
+        pool_config: PostgresPoolConfig,
+        expected_network: Network,
+        pinned_tip: BlockId,
+        fence: Option<PostgresWalletWriterFence>,
+    ) -> Result<Self, PostgresStoreError> {
+        let snapshot =
+            PostgresWalletSnapshot::open_at_tip(pool_config, expected_network, pinned_tip).await?;
+        Ok(Self { snapshot, fence })
+    }
+
+    /// Wraps an already-admitted [`PostgresWalletSnapshot`] with an optional
+    /// writer fence.
+    #[must_use]
+    pub const fn from_snapshot(
+        snapshot: PostgresWalletSnapshot,
+        fence: Option<PostgresWalletWriterFence>,
+    ) -> Self {
+        Self { snapshot, fence }
+    }
+
+    /// Returns the underlying admitted [`PostgresWalletSnapshot`].
+    #[must_use]
+    pub const fn snapshot(&self) -> &PostgresWalletSnapshot {
+        &self.snapshot
+    }
+
+    /// Returns the currently pinned tip `(V, hash_V)`.
+    #[must_use]
+    pub const fn pinned_tip(&self) -> BlockId {
+        self.snapshot.pinned_tip()
+    }
+
+    /// Returns the configured writer fence token, if any.
+    #[must_use]
+    pub const fn writer_fence(&self) -> Option<&PostgresWalletWriterFence> {
+        self.fence.as_ref()
+    }
+
+    /// Replaces the writer fence token held by this store handle.
+    pub fn set_writer_fence(&mut self, fence: Option<PostgresWalletWriterFence>) {
+        self.fence = fence;
+    }
+
+    /// Executes `body` inside one `REPEATABLE READ READ ONLY` transaction on
+    /// the underlying snapshot.
+    pub fn read_transaction<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        self.snapshot.read_transaction(body)
+    }
+
+    /// Asynchronous equivalent of [`WalletTransitionStore::apply_transition_batch`].
+    pub async fn apply_transition_batch_async(
+        &mut self,
+        publication: WalletTransitionPublication,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.snapshot.pool.schema_name().to_owned();
+        let expected_network = self.snapshot.admitted_control.network;
+        let supported_reorg_depth = self.snapshot.admitted_control.supported_reorg_depth;
+        let fence = self.fence.clone();
+        let pub_clone = publication.clone();
+
+        self.snapshot
+            .pool
+            .with_write_transaction("applying wallet transition batch", move |txn| {
+                let schema = schema.clone();
+                let fence = fence.clone();
+                let pub_clone = pub_clone.clone();
+                Box::pin(async move {
+                    let ctx = write::WriteContext {
+                        schema: &schema,
+                        expected_network,
+                        supported_reorg_depth,
+                        fence: fence.as_ref(),
+                    };
+                    write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await?;
+
+        if let WalletProjectionBuildState::Ready(ready) = &publication.control.build_state {
+            self.snapshot.pinned_tip = ready.source_position.tip;
+        }
+        self.snapshot.admitted_control = publication.control;
+        Ok(())
+    }
+}
+
+impl WalletTransitionRead for PostgresWalletStore {
+    type Error = PostgresStoreError;
+
+    fn read_unspent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error> {
+        self.snapshot.read_unspent_output(key)
+    }
+
+    fn read_unspent_output_by_address(
+        &self,
+        key: WalletAddressUnspentOutputKey,
+    ) -> Result<bool, Self::Error> {
+        self.snapshot.read_unspent_output_by_address(key)
+    }
+
+    fn read_spent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> Result<Option<StoredWalletSpentOutput>, Self::Error> {
+        self.snapshot.read_spent_output(key)
+    }
+
+    fn read_address_transaction(
+        &self,
+        key: WalletAddressTransactionKey,
+    ) -> Result<Option<TransactionId>, Self::Error> {
+        self.snapshot.read_address_transaction(key)
+    }
+
+    fn read_address_balance(
+        &self,
+        address: TransparentLockHash,
+    ) -> Result<Option<WalletAddressBalance>, Self::Error> {
+        self.snapshot.read_address_balance(address)
+    }
+
+    fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
+        self.snapshot.read_reorg_undo(height)
+    }
+
+    fn read_encoded(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        self.snapshot.read_encoded(family, key)
+    }
+
+    fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
+        self.snapshot.reorg_undo_logical_bytes()
+    }
+
+    fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error> {
+        self.snapshot.read_block_hash(height)
+    }
+
+    fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {
+        self.snapshot.read_control()
+    }
+}
+
+impl WalletTransitionStore for PostgresWalletStore {
+    fn apply_transition_batch(
+        &mut self,
+        publication: WalletTransitionPublication,
+    ) -> Result<(), Self::Error> {
+        let runtime = self.snapshot.runtime.clone();
+        runtime.block_on(self.apply_transition_batch_async(publication))
+    }
+}
+
+#[derive(Clone)]
+struct ForkTarget {
+    schema: String,
+    expected_network: Network,
+    pinned_tip: BlockId,
+}
+
+async fn read_encoded_in_txn(
+    txn: &Transaction<'_>,
+    target: &ForkTarget,
+    family: WalletProjectionRowFamily,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, WalletTransitionError<PostgresStoreError>> {
+    let schema = &target.schema;
+    let net = target.expected_network;
+    let tip = target.pinned_tip;
+    match family {
+        WalletProjectionRowFamily::TransparentUnspentOutput => {
+            let outpoint_key = WalletOutpointKey::decode(key)?;
+            read::read_unspent_output_in_txn(txn, schema, net, tip, outpoint_key)
+                .await
+                .map_err(WalletTransitionError::Store)?
+                .map(|row| row.encode_value().map_err(Into::into))
+                .transpose()
+        }
+        WalletProjectionRowFamily::TransparentUnspentOutputByAddress => {
+            let address_key = WalletAddressUnspentOutputKey::decode(key)?;
+            Ok(
+                read::read_unspent_output_by_address_in_txn(txn, schema, net, tip, address_key)
+                    .await
+                    .map_err(WalletTransitionError::Store)?
+                    .then(Vec::new),
+            )
+        }
+        WalletProjectionRowFamily::TransparentSpentOutput => {
+            let outpoint_key = WalletOutpointKey::decode(key)?;
+            Ok(
+                read::read_spent_output_in_txn(txn, schema, net, tip, outpoint_key)
+                    .await
+                    .map_err(WalletTransitionError::Store)?
+                    .map(|row| row.encode_value()),
+            )
+        }
+        WalletProjectionRowFamily::TransparentAddressTransaction => {
+            let tx_key = WalletAddressTransactionKey::decode(key)?;
+            Ok(
+                read::read_address_transaction_in_txn(txn, schema, net, tip, tx_key)
+                    .await
+                    .map_err(WalletTransitionError::Store)?
+                    .map(|txid| txid.as_bytes().to_vec()),
+            )
+        }
+        WalletProjectionRowFamily::TransparentAddressBalance => {
+            let lock_hash = decode_lock_hash_key(key).map_err(map_postgres_or_contract_error)?;
+            Ok(
+                read::read_address_balance_in_txn(txn, schema, net, tip, lock_hash)
+                    .await
+                    .map_err(WalletTransitionError::Store)?
+                    .map(|balance| balance.encode_value().to_vec()),
+            )
+        }
+        WalletProjectionRowFamily::ReorgUndo => {
+            let height =
+                decode_height_key(key, "reorg_undo key").map_err(map_postgres_or_contract_error)?;
+            read::read_reorg_undo_in_txn(txn, schema, net, tip, height)
+                .await
+                .map_err(WalletTransitionError::Store)?
+                .map(|undo| undo.encode_value().map_err(Into::into))
+                .transpose()
+        }
+        WalletProjectionRowFamily::BlockHashByHeight => {
+            let height = decode_height_key(key, "block_hash_by_height key")
+                .map_err(map_postgres_or_contract_error)?;
+            Ok(read::read_block_hash_in_txn(txn, schema, net, tip, height)
+                .await
+                .map_err(WalletTransitionError::Store)?
+                .map(|block_hash| block_hash.encode_value().to_vec()))
+        }
+    }
+}
+
+fn map_postgres_or_contract_error(
+    err: PostgresStoreError,
+) -> WalletTransitionError<PostgresStoreError> {
+    if let PostgresStoreError::WalletContract { source } = err {
+        WalletTransitionError::Contract(source)
+    } else {
+        WalletTransitionError::Store(err)
+    }
+}

@@ -1,0 +1,1566 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+use std::time::Duration;
+
+use eyre::{Result, eyre};
+use secrecy::SecretString;
+use tokio::task::JoinHandle;
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, NoTls};
+use zinder_core::{
+    BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+    CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, ChainEpochId, LockTime, Network,
+    PrivacyShape, SerializedBytesDigest, TransactionComponentCounts, TransactionId,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentLock, TransparentLockHash, TransparentOutPoint,
+    TransparentOutputFact, TransparentUtxoSetCommitment, ValidatedCanonicalBlockReplay,
+};
+use zinder_postgres::{
+    PostgresPoolConfig, PostgresStoreError, PostgresWalletSnapshot, PostgresWalletStore,
+    PostgresWalletWriterFence, WALLET_ADDRESS_TX_CHUNK_ENTRIES, WalletSchemaRoles,
+    prune_displaced_live_blocks_sql, render_schema_ddl, render_wallet_role_grants_ddl,
+    render_wallet_schema_ddl,
+};
+use zinder_wallet_projection::{
+    StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_STORE_CONTROL_KEY,
+    WalletAddressBalance, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
+    WalletBlockHash, WalletOutpointKey, WalletProjectionBuildState, WalletProjectionContractError,
+    WalletProjectionDigestBuilder, WalletProjectionReadyEvidence, WalletProjectionRowFamily,
+    WalletProjectionSourcePosition, WalletReorgUndo, WalletStoreControlRecord,
+    WalletTransitionError, WalletTransitionPlanLimits, WalletTransitionPublication,
+    WalletTransitionRead, WalletTransitionRequest, WalletTransitionStore, WalletUtxoSetSummary,
+    apply_wallet_transition, logical_entry_bytes, plan_wallet_transition,
+};
+
+struct PgStoreHarness {
+    url: String,
+    client: Client,
+    driver: JoinHandle<()>,
+    wallet_schema: String,
+    canonical_schema: String,
+    roles: Vec<String>,
+}
+
+impl PgStoreHarness {
+    async fn setup(slug: &str) -> Result<Self> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL").map_err(|_| {
+            eyre!("ZINDER_TEST_POSTGRES_DATABASE_URL must be set to run ignored postgres tests")
+        })?;
+        let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let pid = std::process::id();
+        let wallet_schema = format!("zpg_ws_{slug}_{pid}");
+        let canonical_schema = format!("zpg_cs_{slug}_{pid}");
+        zinder_testkit::postgres::drop_test_schema(&client, &wallet_schema).await?;
+        zinder_testkit::postgres::drop_test_schema(&client, &canonical_schema).await?;
+        let ddl = render_wallet_schema_ddl(&wallet_schema, &canonical_schema)?;
+        client.batch_execute(&ddl).await?;
+        Ok(Self {
+            url,
+            client,
+            driver,
+            wallet_schema,
+            canonical_schema,
+            roles: Vec::new(),
+        })
+    }
+
+    fn pool_config(&self) -> PostgresPoolConfig {
+        PostgresPoolConfig::new(SecretString::from(self.url.clone()), &self.wallet_schema)
+    }
+
+    async fn create_disposable_roles(&mut self, slug: &str) -> Result<(String, String, String)> {
+        let pid = std::process::id();
+        let owner = format!("zpg_wso_{slug}_{pid}");
+        let writer = format!("zpg_wsw_{slug}_{pid}");
+        let reader = format!("zpg_wsr_{slug}_{pid}");
+        for role in [&owner, &writer, &reader] {
+            self.roles.push(role.clone());
+            self.client
+                .batch_execute(&format!(
+                    "DO $$ BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+                            CREATE ROLE {role} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT LOGIN PASSWORD 'test_pw';
+                        END IF;
+                    END $$;"
+                ))
+                .await?;
+        }
+        Ok((owner, writer, reader))
+    }
+
+    async fn cleanup(self) -> Result<()> {
+        zinder_testkit::postgres::drop_test_schema(&self.client, &self.wallet_schema).await?;
+        zinder_testkit::postgres::drop_test_schema(&self.client, &self.canonical_schema).await?;
+        for role in &self.roles {
+            let sql = format!(
+                "DO $$ BEGIN
+                    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+                        DROP OWNED BY {role} CASCADE;
+                        DROP ROLE {role};
+                    END IF;
+                END $$;"
+            );
+            self.client.batch_execute(&sql).await?;
+        }
+        drop(self.client);
+        self.driver.abort();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReferenceWalletStore {
+    unspent_outputs: BTreeMap<WalletOutpointKey, StoredWalletUnspentOutput>,
+    unspent_outputs_by_address: BTreeSet<WalletAddressUnspentOutputKey>,
+    spent_outputs: BTreeMap<WalletOutpointKey, StoredWalletSpentOutput>,
+    address_transactions: BTreeMap<WalletAddressTransactionKey, TransactionId>,
+    address_balances: BTreeMap<TransparentLockHash, WalletAddressBalance>,
+    reorg_undo: BTreeMap<BlockHeight, WalletReorgUndo>,
+    block_hashes: BTreeMap<BlockHeight, WalletBlockHash>,
+    control: WalletStoreControlRecord,
+}
+
+impl ReferenceWalletStore {
+    fn new_checkpointed(
+        epoch_id: ChainEpochId,
+        checkpoint_tip: BlockId,
+        sequence_digest: CanonicalBlockFactsSequenceDigest,
+        supported_reorg_depth: u32,
+    ) -> Result<Self> {
+        let block_hash_row = WalletBlockHash::new(checkpoint_tip);
+        let mut block_hashes = BTreeMap::new();
+        block_hashes.insert(checkpoint_tip.height, block_hash_row);
+
+        let mut builder = WalletProjectionDigestBuilder::new();
+        builder.append_row(
+            WalletProjectionRowFamily::BlockHashByHeight,
+            &block_hash_row.encode_key(),
+            &block_hash_row.encode_value(),
+        )?;
+        let row_counts = builder.row_counts();
+        let (projection_accumulator, projection_digest) = builder.finish_with_accumulator();
+
+        let ready = WalletProjectionReadyEvidence {
+            source_position: WalletProjectionSourcePosition::new(epoch_id, checkpoint_tip, 1),
+            source_sequence_digest: sequence_digest,
+            settled_tip: checkpoint_tip,
+            projection_digest,
+            projection_accumulator,
+            row_counts,
+            utxo_summary: WalletUtxoSetSummary {
+                utxo_count: 0,
+                total_value_zat: 0,
+                commitment: TransparentUtxoSetCommitment::empty(),
+            },
+        };
+        let control = WalletStoreControlRecord {
+            network: Network::ZcashRegtest,
+            supported_reorg_depth,
+            writer_generation: 1,
+            build_state: WalletProjectionBuildState::Ready(ready),
+        };
+        Ok(Self {
+            unspent_outputs: BTreeMap::new(),
+            unspent_outputs_by_address: BTreeSet::new(),
+            spent_outputs: BTreeMap::new(),
+            address_transactions: BTreeMap::new(),
+            address_balances: BTreeMap::new(),
+            reorg_undo: BTreeMap::new(),
+            block_hashes,
+            control,
+        })
+    }
+
+    fn ready_evidence(&self) -> Result<&WalletProjectionReadyEvidence> {
+        if let WalletProjectionBuildState::Ready(ready) = &self.control.build_state {
+            Ok(ready)
+        } else {
+            Err(eyre!("expected READY control state"))
+        }
+    }
+
+    fn collect_probe_keys(
+        &self,
+        chain: &FixtureChain,
+        height_range: std::ops::RangeInclusive<u32>,
+    ) -> BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>> {
+        let mut keys: BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for key in self.unspent_outputs.keys().chain(&chain.all_outpoints) {
+            keys.entry(WalletProjectionRowFamily::TransparentUnspentOutput)
+                .or_default()
+                .insert(key.as_bytes().to_vec());
+            keys.entry(WalletProjectionRowFamily::TransparentSpentOutput)
+                .or_default()
+                .insert(key.as_bytes().to_vec());
+        }
+        for key in self.spent_outputs.keys() {
+            keys.entry(WalletProjectionRowFamily::TransparentUnspentOutput)
+                .or_default()
+                .insert(key.as_bytes().to_vec());
+            keys.entry(WalletProjectionRowFamily::TransparentSpentOutput)
+                .or_default()
+                .insert(key.as_bytes().to_vec());
+        }
+        for key in self
+            .unspent_outputs_by_address
+            .iter()
+            .chain(&chain.all_addr_outpoints)
+        {
+            keys.entry(WalletProjectionRowFamily::TransparentUnspentOutputByAddress)
+                .or_default()
+                .insert(key.as_bytes().to_vec());
+        }
+        for key in self.address_transactions.keys().chain(&chain.all_addr_txs) {
+            keys.entry(WalletProjectionRowFamily::TransparentAddressTransaction)
+                .or_default()
+                .insert(key.as_bytes().to_vec());
+        }
+        for lock_hash in self.address_balances.keys().chain(&chain.all_locks) {
+            keys.entry(WalletProjectionRowFamily::TransparentAddressBalance)
+                .or_default()
+                .insert(lock_hash.as_bytes().to_vec());
+        }
+        for h in height_range {
+            let h_bytes = h.to_be_bytes().to_vec();
+            keys.entry(WalletProjectionRowFamily::ReorgUndo)
+                .or_default()
+                .insert(h_bytes.clone());
+            keys.entry(WalletProjectionRowFamily::BlockHashByHeight)
+                .or_default()
+                .insert(h_bytes);
+        }
+        keys
+    }
+}
+
+impl WalletTransitionRead for ReferenceWalletStore {
+    type Error = PostgresStoreError;
+
+    fn read_unspent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> std::result::Result<Option<StoredWalletUnspentOutput>, Self::Error> {
+        Ok(self.unspent_outputs.get(&key).cloned())
+    }
+
+    fn read_unspent_output_by_address(
+        &self,
+        key: WalletAddressUnspentOutputKey,
+    ) -> std::result::Result<bool, Self::Error> {
+        Ok(self.unspent_outputs_by_address.contains(&key))
+    }
+
+    fn read_spent_output(
+        &self,
+        key: WalletOutpointKey,
+    ) -> std::result::Result<Option<StoredWalletSpentOutput>, Self::Error> {
+        Ok(self.spent_outputs.get(&key).copied())
+    }
+
+    fn read_address_transaction(
+        &self,
+        key: WalletAddressTransactionKey,
+    ) -> std::result::Result<Option<TransactionId>, Self::Error> {
+        Ok(self.address_transactions.get(&key).copied())
+    }
+
+    fn read_address_balance(
+        &self,
+        address: TransparentLockHash,
+    ) -> std::result::Result<Option<WalletAddressBalance>, Self::Error> {
+        Ok(self.address_balances.get(&address).copied())
+    }
+
+    fn read_reorg_undo(
+        &self,
+        height: BlockHeight,
+    ) -> std::result::Result<Option<WalletReorgUndo>, Self::Error> {
+        Ok(self.reorg_undo.get(&height).cloned())
+    }
+
+    fn reorg_undo_logical_bytes(&self) -> std::result::Result<u64, Self::Error> {
+        let mut total = 0_u64;
+        for (height, undo) in &self.reorg_undo {
+            let encoded = undo.encode_value()?;
+            let entry_bytes = logical_entry_bytes::<PostgresStoreError>(
+                &height.value().to_be_bytes(),
+                Some(&encoded),
+            )
+            .map_err(|err| PostgresStoreError::Config {
+                reason: err.to_string(),
+            })?;
+            total = total
+                .checked_add(entry_bytes)
+                .ok_or_else(|| PostgresStoreError::Config {
+                    reason: "undo bytes overflow".to_owned(),
+                })?;
+        }
+        Ok(total)
+    }
+
+    fn read_block_hash(
+        &self,
+        height: BlockHeight,
+    ) -> std::result::Result<Option<WalletBlockHash>, Self::Error> {
+        Ok(self.block_hashes.get(&height).copied())
+    }
+
+    fn read_control(&self) -> std::result::Result<WalletStoreControlRecord, Self::Error> {
+        Ok(self.control.clone())
+    }
+}
+
+impl WalletTransitionStore for ReferenceWalletStore {
+    fn apply_transition_batch(
+        &mut self,
+        publication: WalletTransitionPublication,
+    ) -> std::result::Result<(), Self::Error> {
+        if self.control.writer_generation != publication.expected_previous_writer_generation {
+            return Err(PostgresStoreError::WalletWriterGenerationMismatch {
+                expected: publication.expected_previous_writer_generation,
+                observed: self.control.writer_generation,
+            });
+        }
+        if Some(publication.control.writer_generation)
+            != publication
+                .expected_previous_writer_generation
+                .checked_add(1)
+        {
+            return Err(PostgresStoreError::Config {
+                reason: "invalid next generation".to_owned(),
+            });
+        }
+        let batch = publication.rows;
+        apply_opt_map(&mut self.unspent_outputs, batch.unspent_outputs);
+        for (key, present) in batch.unspent_outputs_by_address {
+            if present {
+                self.unspent_outputs_by_address.insert(key);
+            } else {
+                self.unspent_outputs_by_address.remove(&key);
+            }
+        }
+        apply_opt_map(&mut self.spent_outputs, batch.spent_outputs);
+        apply_opt_map(&mut self.address_transactions, batch.address_transactions);
+        apply_opt_map(&mut self.address_balances, batch.address_balances);
+        apply_opt_map(&mut self.reorg_undo, batch.reorg_undo);
+        apply_opt_map(&mut self.block_hashes, batch.block_hashes);
+        self.control = publication.control;
+        Ok(())
+    }
+}
+
+fn apply_opt_map<K: Ord, V>(target: &mut BTreeMap<K, V>, delta: BTreeMap<K, Option<V>>) {
+    for (key, maybe_val) in delta {
+        match maybe_val {
+            Some(entry) => {
+                target.insert(key, entry);
+            }
+            None => {
+                target.remove(&key);
+            }
+        }
+    }
+}
+
+fn p2pkh_script(fill: u8) -> Vec<u8> {
+    let mut script = vec![0x76, 0xa9, 0x14];
+    script.extend_from_slice(&[fill; 20]);
+    script.extend_from_slice(&[0x88, 0xac]);
+    script
+}
+
+fn p2sh_script(fill: u8) -> Vec<u8> {
+    let mut script = vec![0xa9, 0x14];
+    script.extend_from_slice(&[fill; 20]);
+    script.push(0x87);
+    script
+}
+
+fn test_tx(
+    txid: TransactionId,
+    is_coinbase: bool,
+    inputs: Vec<TransparentInputFact>,
+    pq_inputs: Vec<TransparentInputFact>,
+    outputs: Vec<TransparentOutputFact>,
+) -> CanonicalTransactionFacts {
+    CanonicalTransactionFacts {
+        public_facts: TransactionPublicFacts {
+            transaction_id: txid,
+            auth_digest: None,
+            wtxid: None,
+            version: TransactionVersion::V4,
+            consensus_branch_id: None,
+            lock_time: LockTime::Unlocked,
+            expiry_height: None,
+            size_bytes: 120,
+            counts: TransactionComponentCounts {
+                transparent_input_count: u32::try_from(inputs.len()).unwrap_or(u32::MAX),
+                transparent_output_count: u32::try_from(outputs.len()).unwrap_or(u32::MAX),
+                ..TransactionComponentCounts::EMPTY
+            },
+            orchard_value_balance_zat: None,
+            orchard_anchor: None,
+            ironwood_value_balance_zat: None,
+            privacy_shape: PrivacyShape::Unclassified,
+            is_coinbase,
+            unsupported_sections: Vec::new(),
+            explicit_fee_zat: None,
+            zip233_amount_zat: None,
+        },
+        serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[0x55]),
+        intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+        transparent_inputs: inputs,
+        transparent_outputs: outputs,
+        post_quantum_inputs: pq_inputs,
+        lockbox_deposits: Vec::new(),
+    }
+}
+
+fn test_replay_block(
+    height: u32,
+    parent_hash: [u8; 32],
+    block_hash: [u8; 32],
+    transactions: Vec<CanonicalTransactionFacts>,
+) -> ValidatedCanonicalBlockReplay {
+    let block_id_hash = BlockHash::from_bytes(block_hash);
+    let facts = CanonicalBlockFacts {
+        block_header: BlockHeaderArtifact::new(
+            BlockHeight::new(height),
+            block_id_hash,
+            BlockHash::from_bytes(parent_hash),
+            [0; 32],
+            [0; 32],
+            i64::from(height),
+            0,
+            [0; 32],
+            0,
+            0,
+        ),
+        serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(
+            &block_id_hash.as_bytes(),
+        ),
+        transactions,
+    };
+    ValidatedCanonicalBlockReplay::from_authenticated_facts(
+        facts,
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )
+}
+
+fn replay_block_id(replay: &ValidatedCanonicalBlockReplay) -> BlockId {
+    let header = &replay.facts().block_header;
+    BlockId::new(header.height, header.block_hash)
+}
+
+fn sequence_digest_of(
+    blocks: &[&ValidatedCanonicalBlockReplay],
+) -> Result<CanonicalBlockFactsSequenceDigest> {
+    let mut builder = CanonicalBlockFactsSequenceDigestBuilder::new(
+        CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+    );
+    for replay in blocks {
+        builder.try_append(replay.reference_digest())?;
+    }
+    Ok(builder.finish())
+}
+
+fn transition_limits() -> Result<WalletTransitionPlanLimits> {
+    let bytes = NonZeroU64::new(64 * 1024 * 1024).ok_or_else(|| eyre!("nonzero limit"))?;
+    Ok(WalletTransitionPlanLimits::new(bytes))
+}
+
+fn assert_stores_match_all_families(
+    pg: &impl WalletTransitionRead<Error = PostgresStoreError>,
+    reference: &ReferenceWalletStore,
+    probe_keys: &BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>>,
+) -> Result<()> {
+    let pg_ctrl = pg.read_control()?;
+    let ref_ctrl = reference.read_control()?;
+    assert_eq!(pg_ctrl, ref_ctrl);
+    assert_eq!(
+        pg.reorg_undo_logical_bytes()?,
+        reference.reorg_undo_logical_bytes()?
+    );
+
+    for (&family, keys) in probe_keys {
+        for key in keys {
+            let pg_bytes = pg.read_encoded(family, key)?;
+            let ref_bytes = reference.read_encoded(family, key)?;
+            assert_eq!(
+                pg_bytes,
+                ref_bytes,
+                "mismatch in family {family:?} for key {}",
+                hex::encode(key)
+            );
+        }
+    }
+    Ok(())
+}
+
+struct FixtureChain {
+    checkpoint: ValidatedCanonicalBlockReplay,
+    block_101: ValidatedCanonicalBlockReplay,
+    block_102_a: ValidatedCanonicalBlockReplay,
+    block_102_b: ValidatedCanonicalBlockReplay,
+    block_103: ValidatedCanonicalBlockReplay,
+    block_104: ValidatedCanonicalBlockReplay,
+    all_outpoints: Vec<WalletOutpointKey>,
+    all_addr_outpoints: Vec<WalletAddressUnspentOutputKey>,
+    all_addr_txs: Vec<WalletAddressTransactionKey>,
+    all_locks: Vec<TransparentLockHash>,
+    displaced_first_outpoint: TransparentOutPoint,
+    pq_outpoint: TransparentOutPoint,
+    a_only_outpoint: TransparentOutPoint,
+}
+
+struct Block101Seed {
+    checkpoint: ValidatedCanonicalBlockReplay,
+    block_101: ValidatedCanonicalBlockReplay,
+    tx_101_cb: TransactionId,
+    tx_101_same_block: TransactionId,
+    same_block_outpoint: TransparentOutPoint,
+    same_block_out: TransparentOutputFact,
+    out_p2pkh: TransparentOutputFact,
+    out_p2sh: TransparentOutputFact,
+    out_pq: TransparentOutputFact,
+    out_empty_raw: TransparentOutputFact,
+}
+
+fn build_fixture_chain() -> FixtureChain {
+    let checkpoint = test_replay_block(100, [0x99; 32], [0xa0; 32], Vec::new());
+    let out_p2pkh = TransparentOutputFact::script(0, 500, p2pkh_script(0x11));
+    let out_p2sh = TransparentOutputFact::script(1, 700, p2sh_script(0x22));
+    let out_pq = TransparentOutputFact {
+        output_index: 2,
+        value_zat: 900,
+        lock: TransparentLock::PostQuantum {
+            format: 1,
+            scheme: 2,
+            commitment: [0x33; 32],
+        },
+    };
+    let out_empty_raw = TransparentOutputFact::script(3, 150, Vec::new());
+    let tx_101_cb = TransactionId::from_bytes([0x10; 32]);
+    let tx_101_same_block = TransactionId::from_bytes([0x11; 32]);
+    let same_block_out = TransparentOutputFact::script(0, 400, [0x51]);
+    let same_block_outpoint = TransparentOutPoint::new(tx_101_cb, 3);
+    let block_101 = test_replay_block(
+        101,
+        [0xa0; 32],
+        [0xa1; 32],
+        vec![
+            test_tx(
+                tx_101_cb,
+                true,
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::COINBASE_SENTINEL,
+                )],
+                Vec::new(),
+                vec![
+                    out_p2pkh.clone(),
+                    out_p2sh.clone(),
+                    out_pq.clone(),
+                    out_empty_raw.clone(),
+                ],
+            ),
+            test_tx(
+                tx_101_same_block,
+                false,
+                vec![TransparentInputFact::new(0, same_block_outpoint)],
+                Vec::new(),
+                vec![same_block_out.clone()],
+            ),
+        ],
+    );
+    build_fixture_branches(Block101Seed {
+        checkpoint,
+        block_101,
+        tx_101_cb,
+        tx_101_same_block,
+        same_block_outpoint,
+        same_block_out,
+        out_p2pkh,
+        out_p2sh,
+        out_pq,
+        out_empty_raw,
+    })
+}
+
+fn build_fixture_branches(seed: Block101Seed) -> FixtureChain {
+    let first_outpoint = TransparentOutPoint::new(seed.tx_101_cb, 0);
+    let second_outpoint = TransparentOutPoint::new(seed.tx_101_cb, 1);
+    let pq_outpoint = TransparentOutPoint::new(seed.tx_101_cb, 2);
+    let tx_102_a_id = TransactionId::from_bytes([0x20; 32]);
+    let out_102_a = TransparentOutputFact::script(0, 300, p2sh_script(0x22));
+    let a_only_outpoint = TransparentOutPoint::new(tx_102_a_id, 0);
+    let block_102_a = test_replay_block(
+        102,
+        [0xa1; 32],
+        [0xa2; 32],
+        vec![test_tx(
+            tx_102_a_id,
+            false,
+            vec![TransparentInputFact::new(0, first_outpoint)],
+            Vec::new(),
+            vec![out_102_a.clone()],
+        )],
+    );
+    let tx_102_b_id = TransactionId::from_bytes([0x21; 32]);
+    let out_102_b = TransparentOutputFact::script(0, 400, p2pkh_script(0x11));
+    let block_102_b = test_replay_block(
+        102,
+        [0xa1; 32],
+        [0xb2; 32],
+        vec![test_tx(
+            tx_102_b_id,
+            false,
+            vec![TransparentInputFact::new(0, second_outpoint)],
+            vec![TransparentInputFact::new(0, pq_outpoint)],
+            vec![out_102_b.clone()],
+        )],
+    );
+    let tx_103_id = TransactionId::from_bytes([0x30; 32]);
+    let out_103 = TransparentOutputFact::script(0, 250, p2sh_script(0x22));
+    let block_103 = test_replay_block(
+        103,
+        [0xb2; 32],
+        [0xb3; 32],
+        vec![test_tx(
+            tx_103_id,
+            true,
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::COINBASE_SENTINEL,
+            )],
+            Vec::new(),
+            vec![out_103],
+        )],
+    );
+    let block_104 = test_replay_block(104, [0xb3; 32], [0xb4; 32], Vec::new());
+    assemble_fixture_chain(
+        seed,
+        [block_102_a, block_102_b, block_103, block_104],
+        &[
+            first_outpoint,
+            second_outpoint,
+            pq_outpoint,
+            a_only_outpoint,
+        ],
+        &[tx_102_b_id, tx_103_id],
+        &[out_102_a.lock_hash(), out_102_b.lock_hash()],
+    )
+}
+
+fn assemble_fixture_chain(
+    seed: Block101Seed,
+    later_blocks: [ValidatedCanonicalBlockReplay; 4],
+    outpoints: &[TransparentOutPoint; 4],
+    tx_ids: &[TransactionId; 2],
+    branch_locks: &[TransparentLockHash; 2],
+) -> FixtureChain {
+    let [block_102_a, block_102_b, block_103, block_104] = later_blocks;
+    let [first_op, second_op, pq_op, a_only_op] = *outpoints;
+    let [tx_102_b_id, tx_103_id] = *tx_ids;
+    let [lock_102_a, lock_102_b] = *branch_locks;
+    let p2pkh_lock = seed.out_p2pkh.lock_hash();
+    let p2sh_lock = seed.out_p2sh.lock_hash();
+    let pq_lock = seed.out_pq.lock_hash();
+    let empty_lock = seed.out_empty_raw.lock_hash();
+
+    FixtureChain {
+        checkpoint: seed.checkpoint,
+        block_101: seed.block_101,
+        block_102_a,
+        block_102_b,
+        block_103,
+        block_104,
+        all_outpoints: vec![
+            WalletOutpointKey::new(first_op),
+            WalletOutpointKey::new(second_op),
+            WalletOutpointKey::new(pq_op),
+            WalletOutpointKey::new(seed.same_block_outpoint),
+            WalletOutpointKey::new(TransparentOutPoint::new(seed.tx_101_same_block, 0)),
+            WalletOutpointKey::new(a_only_op),
+            WalletOutpointKey::new(TransparentOutPoint::new(tx_102_b_id, 0)),
+            WalletOutpointKey::new(TransparentOutPoint::new(tx_103_id, 0)),
+        ],
+        all_addr_outpoints: vec![
+            WalletAddressUnspentOutputKey::from_parts(p2pkh_lock, BlockHeight::new(101), first_op),
+            WalletAddressUnspentOutputKey::from_parts(p2sh_lock, BlockHeight::new(101), second_op),
+            WalletAddressUnspentOutputKey::from_parts(pq_lock, BlockHeight::new(101), pq_op),
+            WalletAddressUnspentOutputKey::from_parts(lock_102_a, BlockHeight::new(102), a_only_op),
+            WalletAddressUnspentOutputKey::from_parts(
+                lock_102_b,
+                BlockHeight::new(102),
+                TransparentOutPoint::new(tx_102_b_id, 0),
+            ),
+        ],
+        all_addr_txs: vec![
+            WalletAddressTransactionKey::new(p2pkh_lock, BlockHeight::new(101), 0),
+            WalletAddressTransactionKey::new(p2pkh_lock, BlockHeight::new(102), 0),
+            WalletAddressTransactionKey::new(p2sh_lock, BlockHeight::new(101), 0),
+            WalletAddressTransactionKey::new(p2sh_lock, BlockHeight::new(102), 0),
+            WalletAddressTransactionKey::new(pq_lock, BlockHeight::new(101), 0),
+            WalletAddressTransactionKey::new(pq_lock, BlockHeight::new(102), 0),
+            WalletAddressTransactionKey::new(empty_lock, BlockHeight::new(101), 0),
+            WalletAddressTransactionKey::new(empty_lock, BlockHeight::new(101), 1),
+        ],
+        all_locks: vec![
+            p2pkh_lock,
+            p2sh_lock,
+            pq_lock,
+            empty_lock,
+            seed.same_block_out.lock_hash(),
+        ],
+        displaced_first_outpoint: first_op,
+        pq_outpoint: pq_op,
+        a_only_outpoint: a_only_op,
+    }
+}
+
+async fn apply_both<I>(
+    pg_store: &mut PostgresWalletStore,
+    ref_store: &mut ReferenceWalletStore,
+    make_request: impl Fn() -> Result<WalletTransitionRequest<I>>,
+) -> Result<(PostgresWalletStore,)>
+where
+    I: IntoIterator<Item = std::result::Result<ValidatedCanonicalBlockReplay, PostgresStoreError>>
+        + Send
+        + 'static,
+    I::IntoIter: Send,
+{
+    apply_wallet_transition(ref_store, make_request()?)?;
+    let req_pg = make_request()?;
+    let mut owned_pg = std::mem::replace(
+        pg_store,
+        PostgresWalletStore::from_snapshot(
+            pg_store.snapshot().clone(),
+            pg_store.writer_fence().cloned(),
+        ),
+    );
+    let returned = tokio::task::spawn_blocking(move || {
+        apply_wallet_transition(&mut owned_pg, req_pg)?;
+        Ok::<_, eyre::Report>(owned_pg)
+    })
+    .await??;
+    Ok((returned,))
+}
+
+struct TransitionStep<'a> {
+    epoch_id: ChainEpochId,
+    rollback_range: Option<BlockHeightRange>,
+    replay_range: BlockHeightRange,
+    blocks: Vec<ValidatedCanonicalBlockReplay>,
+    prefix_for_digest: &'a [&'a ValidatedCanonicalBlockReplay],
+    settled_tip: BlockId,
+    source_gen: u64,
+    undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck,
+    limits: WalletTransitionPlanLimits,
+}
+
+async fn run_transition_step(
+    pg_store: PostgresWalletStore,
+    ref_store: &mut ReferenceWalletStore,
+    step: TransitionStep<'_>,
+) -> Result<PostgresWalletStore> {
+    let tip = step
+        .prefix_for_digest
+        .last()
+        .map(|b| replay_block_id(b))
+        .ok_or_else(|| eyre!("empty digest prefix"))?;
+    let seq = sequence_digest_of(step.prefix_for_digest)?;
+    let mut pg_mut = pg_store;
+    let (updated,) = apply_both(&mut pg_mut, ref_store, || {
+        let rows: Vec<std::result::Result<ValidatedCanonicalBlockReplay, PostgresStoreError>> =
+            step.blocks.iter().cloned().map(Ok).collect();
+        Ok(WalletTransitionRequest {
+            rollback_range: step.rollback_range,
+            replay_range: step.replay_range,
+            replay_rows: rows,
+            expected_tip: tip,
+            expected_sequence_digest: seq,
+            resulting_settled_tip: step.settled_tip,
+            resulting_source_position: WalletProjectionSourcePosition::new(
+                step.epoch_id,
+                tip,
+                step.source_gen,
+            ),
+            undo_suffix_check: step.undo_suffix_check,
+            limits: step.limits,
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn append_reorg_and_settlement_match_reference_store_across_all_seven_families() -> Result<()>
+{
+    let harness = PgStoreHarness::setup("full_cycle").await?;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+
+    let chain = build_fixture_chain();
+    let epoch_id = ChainEpochId::new(1);
+    let checkpoint_tip = replay_block_id(&chain.checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&chain.checkpoint])?;
+    let limits = transition_limits()?;
+
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 3)?;
+    let mut pg_store = PostgresWalletStore::initialize_checkpointed(
+        pool_cfg.clone(),
+        ref_store.read_control()?,
+        Some(fence.clone()),
+    )
+    .await?;
+    let probe_keys = ref_store.collect_probe_keys(&chain, 100..=105);
+
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(102)),
+            blocks: vec![chain.block_101.clone(), chain.block_102_a.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_a],
+            settled_tip: checkpoint_tip,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+
+    let (pg_snap_101, pg_snap_102_a) = open_append_snapshots(&pool_cfg, &chain).await?;
+    verify_initial_append_state(&pg_store, &ref_store, &probe_keys).await?;
+
+    pg_store = run_reorg_sequence(
+        pg_store,
+        &mut ref_store,
+        &chain,
+        &probe_keys,
+        &pg_snap_102_a,
+        epoch_id,
+        checkpoint_tip,
+        limits,
+    )
+    .await?;
+
+    pg_store = apply_settlement_blocks(pg_store, &mut ref_store, &chain, epoch_id, limits).await?;
+
+    verify_settled_state_and_rebuild(
+        &pg_store,
+        &ref_store,
+        &chain,
+        &probe_keys,
+        pg_snap_101,
+        checkpoint_tip,
+        checkpoint_seq,
+        epoch_id,
+        limits,
+    )
+    .await?;
+    verify_pruned_snapshot_and_contract_errors(&harness, &fence, &pg_store, &chain, pg_snap_102_a)
+        .await?;
+    harness.cleanup().await
+}
+
+async fn open_append_snapshots(
+    pool_cfg: &PostgresPoolConfig,
+    chain: &FixtureChain,
+) -> Result<(PostgresWalletSnapshot, PostgresWalletSnapshot)> {
+    let pg_snap_102_a =
+        PostgresWalletSnapshot::open(pool_cfg.clone(), Network::ZcashRegtest).await?;
+    let pg_snap_101 = PostgresWalletSnapshot::open_at_tip(
+        pool_cfg.clone(),
+        Network::ZcashRegtest,
+        replay_block_id(&chain.block_101),
+    )
+    .await?;
+    Ok((pg_snap_101, pg_snap_102_a))
+}
+
+async fn apply_settlement_blocks(
+    pg_store: PostgresWalletStore,
+    ref_store: &mut ReferenceWalletStore,
+    chain: &FixtureChain,
+    epoch_id: ChainEpochId,
+    limits: WalletTransitionPlanLimits,
+) -> Result<PostgresWalletStore> {
+    let tip_102_b = replay_block_id(&chain.block_102_b);
+    run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(103), BlockHeight::new(104)),
+            blocks: vec![chain.block_103.clone(), chain.block_104.clone()],
+            prefix_for_digest: &[
+                &chain.checkpoint,
+                &chain.block_101,
+                &chain.block_102_b,
+                &chain.block_103,
+                &chain.block_104,
+            ],
+            settled_tip: tip_102_b,
+            source_gen: 6,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, reason = "test sequence helper")]
+async fn run_reorg_sequence(
+    mut pg_store: PostgresWalletStore,
+    ref_store: &mut ReferenceWalletStore,
+    chain: &FixtureChain,
+    probe_keys: &BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>>,
+    pg_snap_102_a: &PostgresWalletSnapshot,
+    epoch_id: ChainEpochId,
+    checkpoint_tip: BlockId,
+    limits: WalletTransitionPlanLimits,
+) -> Result<PostgresWalletStore> {
+    let range_102 = BlockHeightRange::inclusive(BlockHeight::new(102), BlockHeight::new(102));
+    pg_store = run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: Some(range_102),
+            replay_range: range_102,
+            blocks: vec![chain.block_102_b.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_b],
+            settled_tip: checkpoint_tip,
+            source_gen: 3,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await?;
+    verify_reorg_and_old_branch_pin(&pg_store, ref_store, probe_keys, chain, pg_snap_102_a).await?;
+
+    pg_store = run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: Some(range_102),
+            replay_range: range_102,
+            blocks: vec![chain.block_102_a.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_a],
+            settled_tip: checkpoint_tip,
+            source_gen: 4,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await?;
+    run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: Some(range_102),
+            replay_range: range_102,
+            blocks: vec![chain.block_102_b.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_b],
+            settled_tip: checkpoint_tip,
+            source_gen: 5,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await
+}
+
+async fn verify_initial_append_state(
+    pg_store: &PostgresWalletStore,
+    ref_store: &ReferenceWalletStore,
+    probe_keys: &BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>>,
+) -> Result<()> {
+    let pg_check = pg_store.snapshot().clone();
+    let ref_check = ref_store.clone();
+    let keys_clone = probe_keys.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_stores_match_all_families(&pg_check, &ref_check, &keys_clone)
+    })
+    .await?
+}
+
+async fn verify_reorg_and_old_branch_pin(
+    pg_store: &PostgresWalletStore,
+    ref_store: &ReferenceWalletStore,
+    probe_keys: &BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>>,
+    chain: &FixtureChain,
+    pg_snap_102_a: &PostgresWalletSnapshot,
+) -> Result<()> {
+    let pg_check = pg_store.snapshot().clone();
+    let ref_check = ref_store.clone();
+    let keys_clone = probe_keys.clone();
+    let displaced_op = WalletOutpointKey::new(chain.displaced_first_outpoint);
+    let pq_op = WalletOutpointKey::new(chain.pq_outpoint);
+    let a_op = WalletOutpointKey::new(chain.a_only_outpoint);
+    let snap_102_a_clone = pg_snap_102_a.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        assert_stores_match_all_families(&pg_check, &ref_check, &keys_clone)?;
+        assert!(pg_check.read_unspent_output(displaced_op)?.is_some());
+        assert!(pg_check.read_spent_output(displaced_op)?.is_none());
+        assert!(pg_check.read_spent_output(pq_op)?.is_some());
+        assert!(pg_check.read_unspent_output(a_op)?.is_none());
+        assert!(snap_102_a_clone.read_spent_output(displaced_op)?.is_some());
+        assert!(snap_102_a_clone.read_unspent_output(a_op)?.is_some());
+        Ok(())
+    })
+    .await?
+}
+
+#[allow(clippy::too_many_arguments, reason = "test verification helper")]
+async fn verify_settled_state_and_rebuild(
+    pg_store: &PostgresWalletStore,
+    ref_store: &ReferenceWalletStore,
+    chain: &FixtureChain,
+    probe_keys: &BTreeMap<WalletProjectionRowFamily, BTreeSet<Vec<u8>>>,
+    pg_snap_101: PostgresWalletSnapshot,
+    checkpoint_tip: BlockId,
+    checkpoint_seq: CanonicalBlockFactsSequenceDigest,
+    epoch_id: ChainEpochId,
+    limits: WalletTransitionPlanLimits,
+) -> Result<()> {
+    let tip_102_b = replay_block_id(&chain.block_102_b);
+    let tip_104 = replay_block_id(&chain.block_104);
+    let seq_104 = sequence_digest_of(&[
+        &chain.checkpoint,
+        &chain.block_101,
+        &chain.block_102_b,
+        &chain.block_103,
+        &chain.block_104,
+    ])?;
+    let mut rebuilt =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 3)?;
+    apply_wallet_transition(
+        &mut rebuilt,
+        WalletTransitionRequest {
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(104)),
+            replay_rows: [
+                Ok(chain.block_101.clone()),
+                Ok(chain.block_102_b.clone()),
+                Ok(chain.block_103.clone()),
+                Ok(chain.block_104.clone()),
+            ],
+            expected_tip: tip_104,
+            expected_sequence_digest: seq_104,
+            resulting_settled_tip: tip_102_b,
+            resulting_source_position: WalletProjectionSourcePosition::new(epoch_id, tip_104, 6),
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )?;
+
+    let pg_check = pg_store.snapshot().clone();
+    let keys_clone = probe_keys.clone();
+    let ref_clone = ref_store.clone();
+    let probe_lock = chain.all_locks[0];
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        assert_stores_match_all_families(&pg_check, &ref_clone, &keys_clone)?;
+        assert_eq!(pg_check.ready_evidence()?, rebuilt.ready_evidence()?);
+        assert!(pg_check.read_reorg_undo(BlockHeight::new(101))?.is_none());
+        assert!(pg_check.read_reorg_undo(BlockHeight::new(102))?.is_none());
+        assert!(pg_check.read_reorg_undo(BlockHeight::new(103))?.is_some());
+        assert!(pg_check.read_reorg_undo(BlockHeight::new(104))?.is_some());
+        let invalidated = pg_snap_101.read_address_balance(probe_lock);
+        assert!(matches!(
+            invalidated,
+            Err(PostgresStoreError::WalletSnapshotInvalidated { .. })
+        ));
+        Ok(())
+    })
+    .await?
+}
+
+async fn verify_pruned_snapshot_and_contract_errors(
+    harness: &PgStoreHarness,
+    fence: &PostgresWalletWriterFence,
+    pg_store: &PostgresWalletStore,
+    chain: &FixtureChain,
+    pg_snap_102_a: PostgresWalletSnapshot,
+) -> Result<()> {
+    let future_cutoff: std::time::SystemTime = harness
+        .client
+        .query_typed_one("SELECT clock_timestamp() + interval '60 seconds'", &[])
+        .await?
+        .get(0);
+    let prune_sql = prune_displaced_live_blocks_sql(&harness.wallet_schema)?;
+    let pruned = harness
+        .client
+        .query_typed(
+            &prune_sql,
+            &[
+                (&fence.owner_id, Type::TEXT),
+                (&i64::try_from(fence.lease_term)?, Type::INT8),
+                (&future_cutoff, Type::TIMESTAMPTZ),
+            ],
+        )
+        .await?;
+    assert_eq!(pruned.len(), 1);
+
+    let a_only = WalletOutpointKey::new(chain.a_only_outpoint);
+    let invalidated_102_a =
+        tokio::task::spawn_blocking(move || pg_snap_102_a.read_unspent_output(a_only)).await?;
+    assert!(matches!(
+        invalidated_102_a,
+        Err(PostgresStoreError::WalletSnapshotInvalidated { .. })
+    ));
+
+    let bad_key = pg_store
+        .snapshot()
+        .read_encoded_async(WalletProjectionRowFamily::BlockHashByHeight, &[1, 2])
+        .await;
+    assert!(matches!(
+        bad_key,
+        Err(WalletTransitionError::Contract(
+            WalletProjectionContractError::DurableFieldLengthMismatch { .. }
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn stale_expected_generation_and_fence_failures_leave_no_partial_rows() -> Result<()> {
+    let harness = PgStoreHarness::setup("cas_fence").await?;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+
+    let chain = build_fixture_chain();
+    let epoch_id = ChainEpochId::new(1);
+    let checkpoint_tip = replay_block_id(&chain.checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&chain.checkpoint])?;
+    let limits = transition_limits()?;
+
+    let ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 3)?;
+    let mut pg_store = PostgresWalletStore::initialize_checkpointed(
+        pool_cfg.clone(),
+        ref_store.read_control()?,
+        Some(fence.clone()),
+    )
+    .await?;
+
+    let tip_101 = replay_block_id(&chain.block_101);
+    let seq_101 = sequence_digest_of(&[&chain.checkpoint, &chain.block_101])?;
+    let b101 = chain.block_101.clone();
+    pg_store = tokio::task::spawn_blocking(move || -> Result<PostgresWalletStore> {
+        apply_wallet_transition(
+            &mut pg_store,
+            WalletTransitionRequest {
+                rollback_range: None,
+                replay_range: BlockHeightRange::inclusive(
+                    BlockHeight::new(101),
+                    BlockHeight::new(101),
+                ),
+                replay_rows: [Ok(b101)],
+                expected_tip: tip_101,
+                expected_sequence_digest: seq_101,
+                resulting_settled_tip: checkpoint_tip,
+                resulting_source_position: WalletProjectionSourcePosition::new(
+                    epoch_id, tip_101, 2,
+                ),
+                undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+                limits,
+            },
+        )?;
+        Ok(pg_store)
+    })
+    .await??;
+
+    // Plan block 102_a without committing to produce a realistic non-empty WalletTransitionPublication.
+    let ctrl_gen2 = pg_store.snapshot().control().clone();
+    let snap_clone = pg_store.snapshot().clone();
+    let b102a = chain.block_102_a.clone();
+    let tip_102_a = replay_block_id(&chain.block_102_a);
+    let seq_102_a = sequence_digest_of(&[&chain.checkpoint, &chain.block_101, &chain.block_102_a])?;
+    let plan = tokio::task::spawn_blocking(move || -> Result<_> {
+        let WalletProjectionBuildState::Ready(ready) = &ctrl_gen2.build_state else {
+            return Err(eyre!("expected READY"));
+        };
+        let planned = plan_wallet_transition(
+            &snap_clone,
+            &ctrl_gen2,
+            ready,
+            WalletTransitionRequest {
+                rollback_range: None,
+                replay_range: BlockHeightRange::inclusive(
+                    BlockHeight::new(102),
+                    BlockHeight::new(102),
+                ),
+                replay_rows: [Ok(b102a)],
+                expected_tip: tip_102_a,
+                expected_sequence_digest: seq_102_a,
+                resulting_settled_tip: checkpoint_tip,
+                resulting_source_position: WalletProjectionSourcePosition::new(
+                    epoch_id, tip_102_a, 3,
+                ),
+                undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+                limits,
+            },
+        )?;
+        Ok(planned)
+    })
+    .await??;
+
+    assert_cas_and_fence_rejections(&harness, &mut pg_store, &fence, &plan).await?;
+    harness.cleanup().await
+}
+
+async fn assert_cas_and_fence_rejections(
+    harness: &PgStoreHarness,
+    pg_store: &mut PostgresWalletStore,
+    fence: &PostgresWalletWriterFence,
+    plan: &zinder_wallet_projection::PlannedWalletTransition,
+) -> Result<()> {
+    let next_control = WalletStoreControlRecord {
+        writer_generation: 3,
+        build_state: WalletProjectionBuildState::Ready(plan.ready_evidence.clone()),
+        ..pg_store.snapshot().control().clone()
+    };
+    let stale_pub = plan.to_publication(1, next_control.clone())?;
+    let stale_outcome = pg_store.apply_transition_batch_async(stale_pub).await;
+    assert!(matches!(
+        stale_outcome,
+        Err(PostgresStoreError::WalletWriterGenerationMismatch {
+            expected: 1,
+            observed: 2,
+        })
+    ));
+
+    let valid_pub = plan.to_publication(2, next_control)?;
+    pg_store.set_writer_fence(Some(PostgresWalletWriterFence::new(
+        "other-writer",
+        fence.lease_term,
+    )));
+    assert!(matches!(
+        pg_store
+            .apply_transition_batch_async(valid_pub.clone())
+            .await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    pg_store.set_writer_fence(Some(PostgresWalletWriterFence::new(
+        fence.owner_id.clone(),
+        fence.lease_term + 1,
+    )));
+    assert!(matches!(
+        pg_store
+            .apply_transition_batch_async(valid_pub.clone())
+            .await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+
+    harness
+        .client
+        .batch_execute(&format!(
+            "UPDATE {}.wallet_writer_fence
+             SET lease_expires_at = clock_timestamp() - interval '10 seconds'
+             WHERE id = 1",
+            harness.wallet_schema
+        ))
+        .await?;
+    pg_store.set_writer_fence(Some(fence.clone()));
+    assert!(matches!(
+        pg_store.apply_transition_batch_async(valid_pub).await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+
+    let persisted_gen: i64 = harness
+        .client
+        .query_typed_one(
+            &format!(
+                "SELECT writer_generation FROM {}.wallet_control WHERE id = 1",
+                harness.wallet_schema
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(persisted_gen, 2);
+
+    let live_heights: Vec<i64> = harness
+        .client
+        .query_typed(
+            &format!(
+                "SELECT height FROM {}.live_block ORDER BY height ASC",
+                harness.wallet_schema
+            ),
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(live_heights, vec![101]);
+    Ok(())
+}
+
+fn build_tx_burst_blocks(
+    target_script: &[u8],
+) -> (ValidatedCanonicalBlockReplay, ValidatedCanonicalBlockReplay) {
+    let mut txs_101 = Vec::new();
+    for idx in 0_u32..130 {
+        let mut txid_bytes = [0x10_u8; 32];
+        txid_bytes[..4].copy_from_slice(&idx.to_be_bytes());
+        let inputs = if idx == 0 {
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::COINBASE_SENTINEL,
+            )]
+        } else {
+            Vec::new()
+        };
+        txs_101.push(test_tx(
+            TransactionId::from_bytes(txid_bytes),
+            idx == 0,
+            inputs,
+            Vec::new(),
+            vec![TransparentOutputFact::script(0, 10, target_script.to_vec())],
+        ));
+    }
+    let block_101 = test_replay_block(101, [0xa0; 32], [0xa1; 32], txs_101);
+
+    let mut txs_102 = Vec::new();
+    for idx in 0_u32..5 {
+        let mut txid_bytes = [0x20_u8; 32];
+        txid_bytes[..4].copy_from_slice(&idx.to_be_bytes());
+        txs_102.push(test_tx(
+            TransactionId::from_bytes(txid_bytes),
+            false,
+            Vec::new(),
+            Vec::new(),
+            vec![TransparentOutputFact::script(0, 10, target_script.to_vec())],
+        ));
+    }
+    let block_102 = test_replay_block(102, [0xa1; 32], [0xa2; 32], txs_102);
+    (block_101, block_102)
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn single_repeatable_read_transaction_and_settled_chunk_packing() -> Result<()> {
+    let mut harness = PgStoreHarness::setup("txn_chunks").await?;
+    let (owner, writer, reader) = harness.create_disposable_roles("txn_chunks").await?;
+    harness
+        .client
+        .batch_execute(&render_schema_ddl(&harness.canonical_schema))
+        .await?;
+    let roles = WalletSchemaRoles::new(&owner, &writer, &reader)?;
+    let grants =
+        render_wallet_role_grants_ddl(&harness.wallet_schema, &harness.canonical_schema, &roles)?;
+    harness.client.batch_execute(&grants).await?;
+
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+
+    let epoch_id = ChainEpochId::new(1);
+    let checkpoint = test_replay_block(100, [0x99; 32], [0xa0; 32], Vec::new());
+    let checkpoint_tip = replay_block_id(&checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&checkpoint])?;
+    let limits = transition_limits()?;
+
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 8)?;
+    let mut pg_store = PostgresWalletStore::initialize_checkpointed(
+        pool_cfg,
+        ref_store.read_control()?,
+        Some(fence),
+    )
+    .await?;
+
+    let target_script = p2pkh_script(0x77);
+    let target_lock_hash = TransparentLockHash::of_script_pub_key(&target_script);
+    let (block_101, block_102) = build_tx_burst_blocks(&target_script);
+    let planned_digest =
+        plan_101_inside_read_txn(&pg_store, &checkpoint, &block_101, epoch_id, limits).await?;
+
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(101)),
+            blocks: vec![block_101.clone()],
+            prefix_for_digest: &[&checkpoint, &block_101],
+            settled_tip: replay_block_id(&block_101),
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+    assert_eq!(
+        planned_digest,
+        pg_store.snapshot().ready_evidence()?.projection_digest
+    );
+
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(102), BlockHeight::new(102)),
+            blocks: vec![block_102.clone()],
+            prefix_for_digest: &[&checkpoint, &block_101, &block_102],
+            settled_tip: replay_block_id(&block_102),
+            source_gen: 3,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+    let _ = pg_store;
+
+    verify_settled_chunks_as_reader(&harness, &ref_store, target_lock_hash, &reader).await?;
+    harness.cleanup().await
+}
+
+async fn plan_101_inside_read_txn(
+    pg_store: &PostgresWalletStore,
+    checkpoint: &ValidatedCanonicalBlockReplay,
+    block_101: &ValidatedCanonicalBlockReplay,
+    epoch_id: ChainEpochId,
+    limits: WalletTransitionPlanLimits,
+) -> Result<zinder_wallet_projection::WalletProjectionDigest> {
+    let tip_101 = replay_block_id(block_101);
+    let seq_101 = sequence_digest_of(&[checkpoint, block_101])?;
+    let b101_c = block_101.clone();
+    let ctrl_100 = pg_store.snapshot().control().clone();
+    let snap = pg_store.snapshot().clone();
+    let planned = tokio::task::spawn_blocking(move || -> Result<_> {
+        let planned = snap.read_transaction(move |txn_view| {
+            let WalletProjectionBuildState::Ready(ready) = &ctrl_100.build_state else {
+                return Err(PostgresStoreError::StoreNotReady {
+                    schema: String::new(),
+                });
+            };
+            plan_wallet_transition(
+                txn_view,
+                &ctrl_100,
+                ready,
+                WalletTransitionRequest {
+                    rollback_range: None,
+                    replay_range: BlockHeightRange::inclusive(
+                        BlockHeight::new(101),
+                        BlockHeight::new(101),
+                    ),
+                    replay_rows: [Ok(b101_c)],
+                    expected_tip: tip_101,
+                    expected_sequence_digest: seq_101,
+                    resulting_settled_tip: tip_101,
+                    resulting_source_position: WalletProjectionSourcePosition::new(
+                        epoch_id, tip_101, 2,
+                    ),
+                    undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+                    limits,
+                },
+            )
+            .map_err(|err| PostgresStoreError::Config {
+                reason: err.to_string(),
+            })
+        })?;
+        Ok(planned)
+    })
+    .await??;
+    Ok(planned.ready_evidence.projection_digest)
+}
+
+async fn verify_settled_chunks_as_reader(
+    harness: &PgStoreHarness,
+    ref_store: &ReferenceWalletStore,
+    target_lock_hash: TransparentLockHash,
+    reader: &str,
+) -> Result<()> {
+    let chunk_counts: Vec<i16> = harness
+        .client
+        .query_typed(
+            &format!(
+                "SELECT entry_count FROM {}.settled_address_tx_chunk
+                 WHERE lock_hash = $1 ORDER BY first_height ASC, first_tx_index ASC",
+                harness.wallet_schema
+            ),
+            &[(&target_lock_hash.as_bytes().as_slice(), Type::BYTEA)],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        chunk_counts,
+        vec![i16::try_from(WALLET_ADDRESS_TX_CHUNK_ENTRIES)?, 7]
+    );
+
+    let mut parsed_url = url::Url::parse(&harness.url)?;
+    parsed_url
+        .set_username(reader)
+        .map_err(|()| eyre!("set username"))?;
+    parsed_url
+        .set_password(Some("test_pw"))
+        .map_err(|()| eyre!("set password"))?;
+    let reader_cfg = PostgresPoolConfig::new(
+        SecretString::from(String::from(parsed_url)),
+        &harness.wallet_schema,
+    );
+    let reader_snap = PostgresWalletSnapshot::open(reader_cfg, Network::ZcashRegtest).await?;
+    let ref_clone = ref_store.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        reader_snap.read_transaction(move |txn_view| {
+            for (height_val, count) in [(101_u32, 130_u32), (102_u32, 5_u32)] {
+                for idx in 0..count {
+                    let key = WalletAddressTransactionKey::new(
+                        target_lock_hash,
+                        BlockHeight::new(height_val),
+                        idx,
+                    );
+                    let expected = ref_clone
+                        .read_address_transaction(key)?
+                        .map(|tx| tx.as_bytes().to_vec());
+                    let actual = txn_view
+                        .read_encoded(
+                            WalletProjectionRowFamily::TransparentAddressTransaction,
+                            key.as_bytes(),
+                        )
+                        .map_err(|err| PostgresStoreError::Config {
+                            reason: err.to_string(),
+                        })?;
+                    assert_eq!(actual, expected);
+                }
+            }
+            let bal_pg = txn_view.read_address_balance(target_lock_hash)?;
+            let bal_ref = ref_clone.read_address_balance(target_lock_hash)?;
+            assert_eq!(bal_pg, bal_ref);
+            assert_eq!(bal_pg.map(|bal| bal.balance_zat), Some(1_350));
+            let _ = WALLET_STORE_CONTROL_KEY;
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await?
+}

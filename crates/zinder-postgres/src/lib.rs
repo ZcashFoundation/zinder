@@ -19,6 +19,7 @@ mod spent_outputs;
 mod tls;
 mod tree_state_verification;
 mod wallet_schema;
+mod wallet_store;
 mod writer;
 mod writer_freshness;
 mod writer_mempool;
@@ -63,6 +64,9 @@ pub use wallet_schema::{
     require_empty_wallet_store, settled_outpoint_spend_status_sql,
     settled_unspent_outputs_by_address_sql, validate_postgres_identifier,
     wallet_required_index_names,
+};
+pub use wallet_store::{
+    PostgresWalletReadTxn, PostgresWalletSnapshot, PostgresWalletStore, PostgresWalletWriterFence,
 };
 pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,

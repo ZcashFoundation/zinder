@@ -6,6 +6,7 @@ use url::Url;
 use zinder_core::{BlockHeight, ShieldedProtocol};
 use zinder_segment_store::SegmentBlobError;
 use zinder_store::ArtifactFamily;
+use zinder_wallet_projection::WalletProjectionContractError;
 
 /// Redacts credentials, passwords, and query strings from a PostgreSQL DSN before logging.
 #[must_use]
@@ -322,6 +323,49 @@ pub enum PostgresStoreError {
         #[source]
         source: zinder_store::CanonicalStoreError,
     },
+
+    /// A wallet projection contract or encoding rule was violated.
+    #[error("wallet projection contract failed: {source}")]
+    WalletContract {
+        /// Underlying wallet projection contract error.
+        #[from]
+        source: WalletProjectionContractError,
+    },
+
+    /// A pinned wallet snapshot can no longer serve consistent reads at `(V, hash_V)`.
+    #[error(
+        "wallet snapshot at height {} invalidated: {reason}",
+        .pinned_height.value()
+    )]
+    WalletSnapshotInvalidated {
+        /// Pinned visible tip height `V`.
+        pinned_height: BlockHeight,
+        /// Exact reason the snapshot's pinned fork is no longer valid.
+        reason: String,
+    },
+
+    /// Wallet transition compare-and-swap failed on `wallet_control.writer_generation`.
+    #[error("wallet writer generation mismatch: expected {expected}, observed {observed}")]
+    WalletWriterGenerationMismatch {
+        /// Generation expected by the transition publication.
+        expected: u64,
+        /// Persisted generation observed in `wallet_control`.
+        observed: u64,
+    },
+
+    /// A wallet transition publication was rejected for violating store invariants.
+    #[error("wallet transition rejected: {reason}")]
+    WalletTransitionRejected {
+        /// Rejection reason.
+        reason: String,
+    },
+
+    /// Stored wallet projection rows failed integrity validation.
+    #[error("corrupt wallet projection state: {reason}")]
+    WalletProjectionCorrupt {
+        /// Integrity failure detail.
+        reason: String,
+    },
 }
 
 impl From<zinder_store::CanonicalStoreError> for PostgresStoreError {
@@ -358,6 +402,28 @@ impl PostgresStoreError {
 
     pub(crate) fn tree_state_unavailable(reason: impl Into<String>) -> Self {
         Self::TreeStateUnavailable {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn wallet_corrupt(reason: impl Into<String>) -> Self {
+        Self::WalletProjectionCorrupt {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn wallet_snapshot_invalidated(
+        pinned_height: BlockHeight,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::WalletSnapshotInvalidated {
+            pinned_height,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn wallet_transition_rejected(reason: impl Into<String>) -> Self {
+        Self::WalletTransitionRejected {
             reason: reason.into(),
         }
     }
@@ -440,6 +506,7 @@ impl PostgresStoreError {
                 | Self::AdmissionRefused { .. }
                 | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::ArtifactCorrupt { .. }
+                | Self::WalletProjectionCorrupt { .. }
         )
     }
 
@@ -454,6 +521,7 @@ impl PostgresStoreError {
                 | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
+                | Self::WalletProjectionCorrupt { .. }
         )
     }
 }
