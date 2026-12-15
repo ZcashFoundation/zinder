@@ -6828,6 +6828,7 @@ dependencies = [
  "zinder-segments",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-projection",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ mod segment_sealer;
 mod spent_outputs;
 mod tls;
 mod tree_state_verification;
+mod wallet_schema;
 mod writer;
 mod writer_freshness;
 mod writer_mempool;
@@ -50,6 +51,16 @@ pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};
 pub use tls::PostgresSslMode;
 pub use tree_state_verification::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};
+pub use wallet_schema::{
+    WALLET_ADDRESS_TX_CHUNK_ENTRIES, WALLET_PACKED_ENTRY_BYTES,
+    WALLET_READER_CANONICAL_READ_TABLES, WALLET_REQUIRED_INDEX_SUFFIXES, WALLET_REQUIRED_TABLES,
+    WALLET_ROLE_INVENTORY, WALLET_SCHEMA_FORMAT_VERSION, WALLET_SCHEMA_FORMAT_VERSION_U16,
+    WALLET_WRITER_CANONICAL_READ_TABLES, WalletRolePrivilegeSpec, WalletSchemaRole,
+    WalletSchemaRoles, admit_live_block_sql, displace_live_blocks_sql,
+    prune_displaced_live_blocks_sql, render_wallet_role_grants_ddl, render_wallet_schema_ddl,
+    settled_outpoint_spend_status_sql, settled_unspent_outputs_by_address_sql,
+    validate_postgres_identifier, wallet_required_index_names,
+};
 pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
     PostgresStandardFeePublisher, PostgresWriterConfig,

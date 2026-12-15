@@ -38,6 +38,7 @@ zinder-proto.workspace = true
 zinder-segment-store.workspace = true
 zinder-segments.workspace = true
 zinder-store.workspace = true
+zinder-wallet-projection.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
