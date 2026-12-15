@@ -207,9 +207,8 @@ enum TreeStateSource {
 /// Finds the checkpoint row stored at `height`, or reads and revalidates the
 /// seed a reconstruction of `height` starts from.
 ///
-/// One seek reads the newest row at or below `height`, and only a row below
-/// `height` is decoded here, so the caller decodes a stored row as its use
-/// requires. Returns `Ok(None)` for a height above the visible tip or below
+/// Only a row below `height` is decoded here, so the caller decodes an exact
+/// match as its use requires. Returns `Ok(None)` above the visible tip or below
 /// the history predecessor. A seed below [`required_seed_height`] is store
 /// damage.
 fn find_tree_state(

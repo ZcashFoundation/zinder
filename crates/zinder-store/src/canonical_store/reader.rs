@@ -1515,6 +1515,13 @@ pub(super) fn read_tree_state_checkpoint_row_at_or_before(
     store: &impl CanonicalServingRead,
     height: BlockHeight,
 ) -> Result<Option<TreeStateCheckpointRow>, CanonicalStoreError> {
+    if let Some(encoded) = read_tree_state_row_at(store, height)? {
+        return Ok(Some(TreeStateCheckpointRow {
+            height,
+            encoded: encoded.into_boxed_slice(),
+        }));
+    }
+
     let family = column_family(
         &store.serving_open().db,
         TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
@@ -1939,13 +1946,84 @@ fn read_array<const LENGTH: usize>(
 
 #[cfg(test)]
 mod tests {
+    use rust_rocksdb::statistics::Ticker;
     use tempfile::TempDir;
-    use zinder_core::BlockHeight;
+    use zinder_core::{BlockHeight, Network};
 
-    use super::{BOUNDED_COMPACT_BLOCK_BATCH_SIZE, bounded_batch_len};
-    use crate::{
-        CURRENT_ARTIFACT_SCHEMA_VERSION, canonical_store::live_replacement_tests::published_store,
+    use super::{
+        BOUNDED_COMPACT_BLOCK_BATCH_SIZE, TREE_STATE_CHECKPOINT_COLUMN_FAMILY, bounded_batch_len,
+        column_family, encode_block_position, read_tree_state_checkpoint_row_at_or_before,
+        read_tree_state_row_at,
     };
+    use crate::{
+        CURRENT_ARTIFACT_SCHEMA_VERSION, CanonicalStoreError,
+        canonical_store::{
+            live_replacement_tests::{published_note_commitment_store, published_store},
+            test_network_upgrade_activations,
+        },
+    };
+
+    #[test]
+    fn tree_state_checkpoint_seeks_only_when_the_exact_row_is_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let tip = BlockHeight::new(102);
+        let store = published_store(&temporary.path().join("canonical"), 2, tip, tip)?;
+        let height = BlockHeight::new(100);
+        let expected = read_tree_state_row_at(&store, height)?.ok_or("missing checkpoint")?;
+        let reads = || store.rocksdb_ticker_count(Ticker::NumberKeysRead);
+        let seeks = || store.rocksdb_ticker_count(Ticker::NumberDbSeek);
+        let initial_reads = reads();
+        let initial_seeks = seeks();
+
+        let exact = read_tree_state_checkpoint_row_at_or_before(&store, height)?
+            .ok_or("missing exact row")?;
+        assert_eq!(exact.height, height);
+        assert_eq!(exact.encoded.as_ref(), expected.as_slice());
+        assert_eq!(reads(), initial_reads + 1);
+        assert_eq!(seeks(), initial_seeks);
+
+        let gap = BlockHeight::new(101);
+        let predecessor = read_tree_state_checkpoint_row_at_or_before(&store, gap)?
+            .ok_or("missing predecessor")?;
+        assert_eq!(predecessor.height, height);
+        assert_eq!(predecessor.encoded, exact.encoded);
+        assert_eq!(reads(), initial_reads + 2);
+        assert_eq!(seeks(), initial_seeks + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tree_state_lookup_ignores_rows_below_history_and_refuses_corrupt_exact_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let tip = BlockHeight::new(4);
+        let store = published_note_commitment_store(
+            &temporary.path().join("canonical"),
+            2,
+            tip,
+            tip,
+            Some(BlockHeight::new(2)),
+        )?;
+        let activations = test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let below = BlockHeight::new(1);
+        let db = &store.bounded_open.db;
+        let family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?;
+        for height in [below, tip] {
+            db.put_cf(&family, encode_block_position(height), b"damaged")?;
+        }
+
+        let reads = store.rocksdb_ticker_count(Ticker::NumberKeysRead);
+        let seeks = store.rocksdb_ticker_count(Ticker::NumberDbSeek);
+        assert_eq!(store.tree_state_lookup(below, &activations)?, None);
+        assert_eq!(store.rocksdb_ticker_count(Ticker::NumberKeysRead), reads);
+        assert!(matches!(
+            store.tree_state_lookup(tip, &activations),
+            Err(CanonicalStoreError::PublicationRefused { .. })
+        ));
+        assert_eq!(store.rocksdb_ticker_count(Ticker::NumberDbSeek), seeks);
+        Ok(())
+    }
 
     /// A canonical epoch names the artifact schema its artifacts use, the
     /// version `ServerInfo` reports, not the store's own layout version.
