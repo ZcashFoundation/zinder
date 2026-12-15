@@ -168,11 +168,13 @@ Probe `/readyz` on the private ops port for backend readiness, or send a valid P
 
 NGINX sends an internal `HEAD /readyz` before forwarding each RPC or
 preflight. Only a 2xx response admits the call. A failed readiness probe
-returns HTTP 503 to the client (gRPC `UNAVAILABLE`). The single worker
-shares up to 16 active ops connections with `/status` and keeps idle
-connections for five seconds. An admitted stream can continue through
-a readiness change. The compatibility service also checks readiness when
-the handler starts. See [During a node outage](../reference/readiness.md#during-a-node-outage).
+returns HTTP 503 to the client (gRPC `UNAVAILABLE`). The ops upstream keeps
+up to 16 idle connections for five seconds and reuses them; that is an idle
+cache, not an active-connection ceiling, so concurrent probes can open more
+than 16 connections, bounded by `worker_connections` and the ops listener's
+own admission. An admitted stream can continue through a readiness change.
+The compatibility service also checks readiness when the handler starts. See
+[During a node outage](../reference/readiness.md#during-a-node-outage).
 
 ## Add access control and rate limits
 
