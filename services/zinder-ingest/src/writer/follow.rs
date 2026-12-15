@@ -1621,7 +1621,7 @@ where
     }
     let settled_tip = next_append_settled_tip(store, &anchor, next_height)?;
     let (source_block, tip_checkpoint) =
-        fetch_next_block_and_tip_checkpoint(follower, observed_tip, next_height).await?;
+        fetch_next_block_and_tip_checkpoint(follower, observed_tip, local_tip, next_height).await?;
     if source_block.parent_hash != local_tip.hash {
         metrics::counter!("zinder_ingest_canonical_fork_trigger_block_reads_total").increment(1);
         status.withdraw_tip();
@@ -1644,8 +1644,7 @@ where
     // The node's block at the next height extends the visible tip, so a
     // refusal of that block holds with the tip confirmed.
     *tip_evidence = TipConfirmation::Confirmed;
-    let source_checkpoint = match tip_checkpoint.filter(|_| source_block.hash == observed_tip.hash)
-    {
+    let source_checkpoint = match tip_checkpoint {
         Some(checkpoint) => checkpoint,
         None => {
             source_request(
@@ -2497,14 +2496,16 @@ fn live_subtree_root_ranges(
 /// tip, the tip's checkpoint beside it.
 ///
 /// The node answers the checkpoint read for the observed tip's hash, so it is
-/// the checkpoint of the block read only when that block has the hash; the
-/// caller uses it only then. A failed checkpoint read is dropped here, and the
-/// caller then reads the checkpoint of the block it read, as it does for any
-/// height below the tip. A failed block read returns at once, without waiting
-/// for the checkpoint read.
+/// the checkpoint of the block read only when that block has the hash and
+/// extends the local tip. Once the block shows otherwise, the checkpoint read
+/// is dropped instead of awaited. A checkpoint failure for the block actually
+/// read is returned to the caller, so the read is attempted once, as any other
+/// node call is. A failed block read returns at once, without waiting for the
+/// checkpoint read.
 async fn fetch_next_block_and_tip_checkpoint<Source>(
     follower: &CanonicalFollower<'_, Source>,
     observed_tip: BlockId,
+    local_tip: BlockId,
     next_height: BlockHeight,
 ) -> Result<(SourceBlock, Option<CommitmentTreeCheckpoint>), CanonicalFollowError>
 where
@@ -2519,23 +2520,41 @@ where
     if next_height != observed_tip.height {
         return Ok((block.await?, None));
     }
-    let checkpoint = async {
-        Ok::<_, CanonicalFollowError>(
-            source_request(
-                config.request_timeout,
-                cancel,
-                source.fetch_chain_checkpoint_for_block(
-                    observed_tip,
-                    follower.network_upgrade_activations.as_ref(),
-                ),
-            )
-            .await
-            .ok(),
-        )
-    };
-    // A failed block read ends both reads at once: the checkpoint is of no
-    // use without the block.
-    tokio::try_join!(block, checkpoint)
+    let checkpoint = source_request(
+        config.request_timeout,
+        cancel,
+        source.fetch_chain_checkpoint_for_block(
+            observed_tip,
+            follower.network_upgrade_activations.as_ref(),
+        ),
+    );
+    tokio::pin!(block);
+    tokio::pin!(checkpoint);
+    // Poll both reads together, but stop waiting for the checkpoint as soon as
+    // the block proves it cannot describe it.
+    tokio::select! {
+        biased;
+        block = &mut block => {
+            let block = block?;
+            if !describes_tip(&block, local_tip, observed_tip) {
+                return Ok((block, None));
+            }
+            Ok((block, Some(checkpoint.await?)))
+        }
+        checkpoint = &mut checkpoint => {
+            let block = block.await?;
+            if !describes_tip(&block, local_tip, observed_tip) {
+                return Ok((block, None));
+            }
+            Ok((block, Some(checkpoint?)))
+        }
+    }
+}
+
+fn describes_tip(block: &SourceBlock, local_tip: BlockId, observed_tip: BlockId) -> bool {
+    let extends_local_tip = block.parent_hash == local_tip.hash;
+    let is_observed_tip = block.hash == observed_tip.hash;
+    extends_local_tip && is_observed_tip
 }
 
 pub(crate) async fn source_request<T>(

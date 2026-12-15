@@ -529,6 +529,8 @@ struct CheckpointBesideBlockSource {
     block_read_waited_alone: Arc<Mutex<bool>>,
     moved_tip_once: Arc<Mutex<Option<BlockId>>>,
     failing_block_and_stalled_checkpoint: Arc<Mutex<bool>>,
+    refused_checkpoint_once: Arc<Mutex<bool>>,
+    stalled_checkpoint_once: Arc<Mutex<bool>>,
     tip_checkpoint_once: Arc<Mutex<Option<CommitmentTreeCheckpoint>>>,
 }
 
@@ -540,6 +542,8 @@ impl CheckpointBesideBlockSource {
             block_read_waited_alone: Arc::new(Mutex::new(false)),
             moved_tip_once: Arc::new(Mutex::new(None)),
             failing_block_and_stalled_checkpoint: Arc::new(Mutex::new(false)),
+            refused_checkpoint_once: Arc::new(Mutex::new(false)),
+            stalled_checkpoint_once: Arc::new(Mutex::new(false)),
             tip_checkpoint_once: Arc::new(Mutex::new(None)),
         }
     }
@@ -597,6 +601,14 @@ impl NodeSource for CheckpointBesideBlockSource {
         self.checkpoint_started.notify_one();
         if *self.failing_block_and_stalled_checkpoint.lock() {
             std::future::pending::<()>().await;
+        }
+        if std::mem::take(&mut *self.stalled_checkpoint_once.lock()) {
+            std::future::pending::<()>().await;
+        }
+        if std::mem::take(&mut *self.refused_checkpoint_once.lock()) {
+            return Err(SourceError::NodeUnavailable {
+                reason: "the checkpoint read was refused".to_owned(),
+            });
         }
         let served = self
             .tip_checkpoint_once
@@ -783,6 +795,81 @@ async fn a_failed_tip_block_read_does_not_wait_for_its_checkpoint_read()
         outage.is_ok(),
         "the block error must not wait for the stalled checkpoint read"
     );
+    Ok(())
+}
+
+/// A failed tip checkpoint read is the iteration's answer: it is not retried
+/// for the same block.
+#[tokio::test]
+async fn a_refused_tip_checkpoint_is_not_retried() -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let (activations, _blocks, inner, store) =
+        store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
+    let source = CheckpointBesideBlockSource::new(inner.clone());
+    *source.refused_checkpoint_once.lock() = true;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to_target(
+        &source,
+        &activations,
+        BlockHeight::new(3),
+        &readiness,
+        &cancel,
+    );
+    let follow = follow_canonical_tip(store, follower);
+    tokio::pin!(follow);
+    let _ = tokio::time::timeout(Duration::from_secs(5), &mut follow).await;
+    cancel.cancel();
+
+    let calls = inner.calls();
+    let mut run = 0;
+    let mut longest = 0;
+    for call in &calls {
+        if matches!(call, SourceCall::Checkpoint(height) if *height == BlockHeight::new(3)) {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    assert_eq!(
+        longest, 1,
+        "a failed tip checkpoint must not be retried: {calls:?}"
+    );
+    Ok(())
+}
+
+/// A block that does not have the observed tip's hash drops the stalled
+/// checkpoint read instead of waiting for it.
+#[tokio::test]
+async fn a_sibling_block_drops_a_stalled_tip_checkpoint() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temporary = tempdir()?;
+    let (activations, blocks, inner, store) =
+        store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
+    let source = CheckpointBesideBlockSource::new(inner);
+    *source.moved_tip_once.lock() = Some(BlockId::new(
+        BlockHeight::new(3),
+        zinder_core::BlockHash::from_bytes([0x5a; 32]),
+    ));
+    *source.stalled_checkpoint_once.lock() = true;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to_target(
+        &source,
+        &activations,
+        BlockHeight::new(3),
+        &readiness,
+        &cancel,
+    );
+    let store = tokio::time::timeout(
+        Duration::from_secs(2),
+        follow_canonical_tip(store, follower),
+    )
+    .await
+    .map_err(|_| "the stalled checkpoint delayed the sibling block")??;
+
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 3)?);
     Ok(())
 }
 
@@ -2934,15 +3021,14 @@ async fn append_sibling_after_one_recovery<Source: NodeSource>(
         "{}",
         outage.last_reason
     );
-    // The tip's checkpoint, read beside its block, answers for the branch the
-    // node switched to and is dropped; the block's own checkpoint read then
-    // finds the changed view.
+    // The tip's checkpoint, read beside its block, is dropped once the block
+    // shows the branch switched; the block's own checkpoint read then finds
+    // the changed view.
     assert_eq!(
         source.calls(),
         vec![
             SourceCall::Tip,
             SourceCall::Block(BlockHeight::new(3)),
-            SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Tip,
             SourceCall::Block(BlockHeight::new(3)),
@@ -3026,12 +3112,11 @@ async fn best_chain_switch_during_replacement_reobserves_and_replaces_with_the_n
         "{}",
         outage.last_reason
     );
-    // The tip's checkpoint is read beside the tip block, before the block
-    // shows that the local chain must be replaced.
+    // The tip's checkpoint is dropped once the tip block shows the local chain
+    // must be replaced; the checkpoint at height 3 follows the two block reads.
     let discovery_through_first_tree_state = [
         SourceCall::Tip,
         SourceCall::Block(BlockHeight::new(4)),
-        SourceCall::Checkpoint(BlockHeight::new(4)),
         SourceCall::Block(BlockHeight::new(3)),
         SourceCall::Block(BlockHeight::new(2)),
         SourceCall::Checkpoint(BlockHeight::new(3)),
@@ -3346,7 +3431,6 @@ async fn best_chain_switch_before_a_replacement_subtree_root_read_replaces_with_
     let attempt = [
         SourceCall::Tip,
         SourceCall::Block(fork_tip),
-        SourceCall::Checkpoint(fork_tip),
         SourceCall::Block(SUBTREE_COMPLETION_HEIGHT),
         SourceCall::Checkpoint(SUBTREE_COMPLETION_HEIGHT),
         SourceCall::Subtree(orchard_subtree_zero()),
