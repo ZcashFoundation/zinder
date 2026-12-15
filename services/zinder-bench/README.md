@@ -962,7 +962,7 @@ inclusive range, or use `"history": []` for an address with no such activity.
 
 ```json
 {
-  "chain_name": "regtest",
+  "chain_name": "test",
   "from_height": 37,
   "tip_height": 250,
   "tip_hash_hex": "<tip hash>",

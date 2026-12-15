@@ -54,10 +54,39 @@ fn decode_txid<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Transaction
 }
 
 impl Mined {
-    fn matches(&self, tx: &RawTransaction) -> bool {
-        self.height == tx.height
-            && decode_transaction(&tx.data)
-                .is_ok_and(|decoded| decoded.transaction_id() == self.txid)
+    fn matches(height: u64, txid: TransactionId, tx: &RawTransaction) -> bool {
+        height == tx.height
+            && decode_transaction(&tx.data).is_ok_and(|decoded| decoded.transaction_id() == txid)
+    }
+}
+
+fn terminal_matches(expected: &[(u64, TransactionId)], blocks: &[RawTransaction]) -> bool {
+    blocks.len() == expected.len()
+        && blocks
+            .iter()
+            .zip(expected)
+            .all(|(tx, &(height, txid))| Mined::matches(height, txid, tx))
+}
+
+/// Decodes and hashes the returned transactions off the async workers.
+async fn check_terminal(
+    expected: Vec<(u64, TransactionId)>,
+    history: Vec<RawTransaction>,
+    mined: Vec<RawTransaction>,
+) -> Result<(bool, bool), CallFailure> {
+    match tokio::task::spawn_blocking(move || {
+        (
+            terminal_matches(&expected, &history),
+            terminal_matches(&expected, &mined),
+        )
+    })
+    .await
+    {
+        Ok(checked) => Ok(checked),
+        Err(error) => Err(CallFailure {
+            label: "client_error",
+            detail: format!("wallet terminal-state check did not finish: {error}"),
+        }),
     }
 }
 
@@ -131,35 +160,45 @@ impl Fixture {
                 pool_types: Vec::new(),
             }),
         };
-        let mut history = expected.history.iter();
-        let mut history_matches = true;
+        let mut history_blocks = Vec::with_capacity(expected.history.len());
         let history_count = calls::stream_each(
             recorder,
             "GetTaddressTransactions",
             &SETUP_LIMITS,
             client.get_taddress_transactions(filter),
             |tx| {
-                history_matches &= history.next().is_some_and(|row| row.matches(&tx));
+                history_blocks.push(tx);
                 ControlFlow::Continue(())
             },
         )
         .await?;
-        let mut mined_transactions_match = true;
+        let mut mined_blocks = Vec::with_capacity(expected.history.len());
         for row in &expected.history {
-            let tx = calls::get_transaction(
-                recorder,
-                client.clone(),
-                SETUP_LIMITS,
-                encode_internal_transaction_id(row.txid).to_vec(),
-            )
-            .await?;
-            mined_transactions_match &= row.matches(&tx);
+            mined_blocks.push(
+                calls::get_transaction(
+                    recorder,
+                    client.clone(),
+                    SETUP_LIMITS,
+                    encode_internal_transaction_id(row.txid).to_vec(),
+                )
+                .await?,
+            );
         }
+        let expected_history = expected
+            .history
+            .iter()
+            .map(|row| (row.height, row.txid))
+            .collect::<Vec<_>>();
+        // Decoding and hashing full transactions is CPU work. Keep it off the
+        // async workers so concurrent simulated wallets do not stall each
+        // other and inflate their measured latencies.
+        let (history_matches, mined_transactions_match) =
+            check_terminal(expected_history, history_blocks, mined_blocks).await?;
         Ok(TerminalState {
             balance_zat: balance.value_zat,
             balance_matches: u64::try_from(balance.value_zat) == Ok(expected.balance_zat),
             history_count,
-            history_matches: history_matches && history.next().is_none(),
+            history_matches,
             mined_transactions_match,
         })
     }

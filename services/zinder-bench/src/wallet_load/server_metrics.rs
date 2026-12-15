@@ -226,16 +226,17 @@ impl<'a> StageObservation<'a> {
         gateway_url: Option<&'a str>,
         node_url: Option<&'a str>,
     ) -> Result<Self, String> {
-        let (reader, gateway, node) = tokio::join!(
-            async {
-                match reader_url {
-                    Some(url) => RunObservation::start(url).await.map(Some),
-                    None => Ok(None),
-                }
-            },
+        // Start the held-slot sampler only after every opening scrape has
+        // finished. A slow gateway or node endpoint would otherwise add idle
+        // time to the sampler's timeline and dilute mean_slots_held.
+        let (gateway, node) = tokio::join!(
             CpuObservation::start(gateway_url),
             CpuObservation::start(node_url),
         );
+        let reader = match reader_url {
+            Some(url) => RunObservation::start(url).await.map(Some),
+            None => Ok(None),
+        };
         Ok(Self {
             reader: reader?,
             gateway,
