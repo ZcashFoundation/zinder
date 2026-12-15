@@ -1230,6 +1230,10 @@ async fn stale_expected_generation_and_fence_failures_leave_no_partial_rows() ->
     harness.cleanup().await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture walks the CAS, fence takeover and expired-lease refusals in order"
+)]
 async fn assert_cas_and_fence_rejections(
     harness: &PgStoreHarness,
     pg_store: &mut PostgresWalletStore,
@@ -1242,7 +1246,9 @@ async fn assert_cas_and_fence_rejections(
         ..pg_store.snapshot().control().clone()
     };
     let stale_pub = plan.to_publication(1, next_control.clone())?;
-    let stale_outcome = pg_store.apply_transition_batch_async(stale_pub).await;
+    let stale_outcome = pg_store
+        .apply_transition_batch_async(std::sync::Arc::new(stale_pub))
+        .await;
     assert!(matches!(
         stale_outcome,
         Err(PostgresStoreError::WalletWriterGenerationMismatch {
@@ -1251,14 +1257,14 @@ async fn assert_cas_and_fence_rejections(
         })
     ));
 
-    let valid_pub = plan.to_publication(2, next_control)?;
+    let valid_pub = std::sync::Arc::new(plan.to_publication(2, next_control)?);
     pg_store.set_writer_fence(Some(PostgresWalletWriterFence::new(
         "other-writer",
         fence.lease_term,
     )));
     assert!(matches!(
         pg_store
-            .apply_transition_batch_async(valid_pub.clone())
+            .apply_transition_batch_async(std::sync::Arc::clone(&valid_pub))
             .await,
         Err(PostgresStoreError::WriterFenceLost { .. })
     ));
@@ -1268,7 +1274,7 @@ async fn assert_cas_and_fence_rejections(
     )));
     assert!(matches!(
         pg_store
-            .apply_transition_batch_async(valid_pub.clone())
+            .apply_transition_batch_async(std::sync::Arc::clone(&valid_pub))
             .await,
         Err(PostgresStoreError::WriterFenceLost { .. })
     ));
@@ -1284,7 +1290,9 @@ async fn assert_cas_and_fence_rejections(
         .await?;
     pg_store.set_writer_fence(Some(fence.clone()));
     assert!(matches!(
-        pg_store.apply_transition_batch_async(valid_pub).await,
+        pg_store
+            .apply_transition_batch_async(std::sync::Arc::clone(&valid_pub))
+            .await,
         Err(PostgresStoreError::WriterFenceLost { .. })
     ));
 

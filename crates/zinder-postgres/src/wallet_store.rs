@@ -1410,13 +1410,12 @@ impl PostgresWalletBuildSession {
         let expected_network = self.control.network;
         let supported_reorg_depth = self.control.supported_reorg_depth;
         let fence = self.fence.clone();
-        let pub_clone = publication.clone();
+        let control = publication.control.clone();
 
         self.pool
             .with_write_transaction("applying wallet cold-build batch", move |txn| {
                 let schema = schema.clone();
                 let fence = fence.clone();
-                let pub_clone = pub_clone.clone();
                 Box::pin(async move {
                     let ctx = write::WriteContext {
                         schema: &schema,
@@ -1427,14 +1426,14 @@ impl PostgresWalletBuildSession {
                             next_tip_height: next_tip.height,
                         },
                     };
-                    write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
+                    write::apply_transition_batch_in_txn(&txn, &ctx, &publication).await?;
                     Ok((txn, ()))
                 })
             })
             .await?;
 
         self.pinned_tip = next_tip;
-        self.control = publication.control;
+        self.control = control;
         Ok(())
     }
 
@@ -1449,13 +1448,11 @@ impl PostgresWalletBuildSession {
         let expected_network = self.control.network;
         let supported_reorg_depth = self.control.supported_reorg_depth;
         let fence = self.fence.clone();
-        let pub_clone = publication.clone();
 
         self.pool
             .with_write_transaction("publishing READY wallet cold build", move |txn| {
                 let schema = schema.clone();
                 let fence = fence.clone();
-                let pub_clone = pub_clone.clone();
                 Box::pin(async move {
                     let ctx = write::WriteContext {
                         schema: &schema,
@@ -1464,7 +1461,7 @@ impl PostgresWalletBuildSession {
                         fence: Some(&fence),
                         lifecycle: write::TransitionLifecycle::BuildingToReady,
                     };
-                    write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
+                    write::apply_transition_batch_in_txn(&txn, &ctx, &publication).await?;
                     Ok((txn, ()))
                 })
             })
@@ -1684,20 +1681,20 @@ impl PostgresWalletStore {
     /// Asynchronous equivalent of [`WalletTransitionStore::apply_transition_batch`].
     pub async fn apply_transition_batch_async(
         &mut self,
-        publication: WalletTransitionPublication,
+        publication: Arc<WalletTransitionPublication>,
     ) -> Result<(), PostgresStoreError> {
         let schema = self.snapshot.pool.schema_name().to_owned();
         let expected_network = self.snapshot.admitted_control.network;
         let supported_reorg_depth = self.snapshot.admitted_control.supported_reorg_depth;
         let fence = self.fence.clone();
-        let pub_clone = publication.clone();
+        let control = publication.control.clone();
 
         self.snapshot
             .pool
             .with_write_transaction("applying wallet transition batch", move |txn| {
                 let schema = schema.clone();
                 let fence = fence.clone();
-                let pub_clone = pub_clone.clone();
+                let publication = Arc::clone(&publication);
                 Box::pin(async move {
                     let ctx = write::WriteContext {
                         schema: &schema,
@@ -1706,16 +1703,16 @@ impl PostgresWalletStore {
                         fence: fence.as_ref(),
                         lifecycle: write::TransitionLifecycle::ReadyToReady,
                     };
-                    write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
+                    write::apply_transition_batch_in_txn(&txn, &ctx, &publication).await?;
                     Ok((txn, ()))
                 })
             })
             .await?;
 
-        if let WalletProjectionBuildState::Ready(ready) = &publication.control.build_state {
+        if let WalletProjectionBuildState::Ready(ready) = &control.build_state {
             self.snapshot.pinned_tip = ready.source_position.tip;
         }
-        self.snapshot.admitted_control = publication.control;
+        self.snapshot.admitted_control = control;
         Ok(())
     }
 }
@@ -1848,7 +1845,7 @@ impl WalletTransitionStore for PostgresWalletStore {
         publication: WalletTransitionPublication,
     ) -> Result<(), Self::Error> {
         let runtime = self.snapshot.runtime.clone();
-        runtime.block_on(self.apply_transition_batch_async(publication))
+        runtime.block_on(self.apply_transition_batch_async(Arc::new(publication)))
     }
 }
 

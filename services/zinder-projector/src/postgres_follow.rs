@@ -1078,11 +1078,12 @@ impl PostgresWalletFollowSession {
         expected_ready: &WalletProjectionReadyEvidence,
         previous_generation: u64,
     ) -> Result<(), PostgresWalletFollowError> {
+        let publication = std::sync::Arc::new(publication);
         let mut retried = false;
         loop {
             match self
                 .wallet_store
-                .apply_transition_batch_async(publication.clone())
+                .apply_transition_batch_async(std::sync::Arc::clone(&publication))
                 .await
             {
                 Ok(()) => return Ok(()),
