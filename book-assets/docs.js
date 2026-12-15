@@ -34,10 +34,13 @@
   links.setAttribute('role', 'contentinfo');
   content.append(links);
 
-  // mdBook owns the checkbox and its label. Expose the same action to keyboards.
   function syncMenu() {
     const open = label.getAttribute('aria-expanded') === 'true';
+    // mdBook's swipe and resize handlers update ARIA without toggling the checkbox.
+    label.control.checked = open;
+    if (open && sidebar.style.display === 'none') sidebar.style.removeProperty('display');
     menu.setAttribute('aria-expanded', String(open));
+    if (compact.matches && !open && sidebar.contains(document.activeElement)) menu.focus();
     sidebar.inert = !open;
     content.inert = compact.matches && open;
   }
