@@ -595,11 +595,9 @@ start_postgres_composition() {
 
 # Writes the node's blocks FROM to TO (default: genesis to the tip) to FILE,
 # one JSON line per block, with every byte field Zinder serves converted to
-# base64. `compact` counts the parts a mined compact transaction carries:
-# script inputs and outputs, Sapling spends and outputs, and Orchard and
-# Ironwood actions. `mempool_compact` counts the parts
-# CompactTxStreamer.GetMempoolTx serves, which leaves out script inputs as the
-# reference lightwalletd does.
+# base64. `compact` counts the parts a compact transaction carries in both mined
+# blocks and `CompactTxStreamer.GetMempoolTx`: script inputs and outputs,
+# Sapling spends and outputs, and Orchard and Ironwood actions.
 snapshot_node_chain() {
   local out=$1 from=${2:-0} to=${3:-} height hash block="$1.block"
   [[ -n "$to" ]] || to=$(rpc getblockcount) || return 1
@@ -636,8 +634,7 @@ snapshot_node_chain() {
         ironwood: ((.ironwood.actions // []) | length),
         shielded: (((.vShieldedSpend // []) | length) + ((.vShieldedOutput // []) | length)
           + ((.orchard.actions // []) | length))}
-        | .mempool_compact = ((.vout | length) + .shielded + .ironwood)
-        | .compact = (.mempool_compact + (.vin | length))]}' >"$block.json" \
+        | .compact = ((.vin | length) + (.vout | length) + .shielded + .ironwood)]}' >"$block.json" \
       || return 1
     { jq -r '"raw \(.)"' "$block.raw"; jq -r '"rev \(.hash)", (.txs[] | "rev \(.txid)", "raw \(.hex)",
         (.vin[] | "rev \(.txid)"), (.vout[] | "raw \(.script)"), (.pqvout[] | "raw \(.commitment)"))' \
@@ -1489,7 +1486,7 @@ wait_for_mempool() {
         $m[0] as $m
         | if $want == "present" then all(.[]; .txid as $t | $m.snapshot | index($t))
             and all(.[] | select(.version == 7); .txid as $t | .txid_b64 as $b
-              | ($m.activity | index($t)) != null and (.mempool_compact == 0 or ($m.lightwalletd | index($b)) != null))
+              | ($m.activity | index($t)) != null and (.compact == 0 or ($m.lightwalletd | index($b)) != null))
           else all(.[]; .txid as $t | .txid_b64 as $b | ($m.snapshot | index($t)) == null
             and ($m.activity | index($t)) == null and ($m.lightwalletd | index($b)) == null) end' \
         "$file" >/dev/null; then
@@ -1558,7 +1555,7 @@ check_mempool_surfaces() {
       (if ($r[.txid].detail.location.inMempool // null) == null then
          "\(.txid): ExplorerQuery.TransactionDetail does not report it in the mempool"
        else empty end),
-      (if $l[.txid_b64] == null and .mempool_compact > 0 then
+      (if $l[.txid_b64] == null and .compact > 0 then
          "\(.txid): CompactTxStreamer.GetMempoolTx does not list it" else empty end)')
   tally E8 $((total * 5)) "$lines"
   # E7: the pending fee equals the fee `getrawmempool true` reports, which
@@ -1589,17 +1586,21 @@ check_mempool_surfaces() {
          "\(.txid): CompactTxStreamer.GetMempoolTx fee \($z), node mempool fee \($fee)" else empty end end)')
   tally E7 $((total * 5 + listed)) "$lines"
   note E7 "pending version 7 transactions: $total at five surfaces, $listed of them also listed by GetMempoolTx; every pending fee surface serves the stated fee"
-  # E11: only transactions with compact parts are listed, and the pending
-  # CompactTx excludes script inputs.
+  # E11: only transactions with compact parts are listed, and each pending
+  # CompactTx matches the node's script inputs (prevoutTxid, prevoutIndex) and
+  # script outputs.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
-  lines=$(compared "pending CompactTx outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
+  lines=$(compared "pending CompactTx inputs and outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
     | if $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
-      elif .mempool_compact == 0 then "\(.txid): CompactTxStreamer.GetMempoolTx lists it without mempool compact parts"
-      elif ($l[.txid_b64].vin // [] | length) != 0 then "\(.txid): pending CompactTx.vin must be empty"
-      else ([$l[.txid_b64].vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
-      | if $vout != [.vout[] | {value, script_b64}] then
-          "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout | length) and pqvout \(.pqvout | length)"
-        else empty end end')
+      elif .compact == 0 then "\(.txid): CompactTxStreamer.GetMempoolTx lists it without compact parts"
+      else ([($l[.txid_b64].vin // [])[] | {txid_b64: .prevoutTxid, vout: (.prevoutIndex // 0)}]) as $vin
+      | ([($l[.txid_b64].vout // [])[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
+      | (if $vin != [(.vin // [])[] | {txid_b64, vout}] then
+           "\(.txid): pending CompactTx.vin has \($vin | length) inputs, node vin \(.vin // [] | length) and pqvin \(.pqvin // [] | length)"
+         else empty end),
+        (if $vout != [(.vout // [])[] | {value, script_b64}] then
+           "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout // [] | length) and pqvout \(.pqvout // [] | length)"
+         else empty end) end')
   tally E11 "$listed" "$lines"
 }
 
@@ -1614,7 +1615,7 @@ e8_replacement_height() {
   chain=$(snapshot_node_chain "$work/e8-candidates.jsonl" "$activation" "$tip" \
     && cat "$work/e8-candidates.jsonl") || return 1
   newest=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7)) | .height] | max // empty' <<<"$chain")
-  compact=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7 and .mempool_compact > 0)) | .height] | max // empty' <<<"$chain")
+  compact=$(jq -s '[.[] | select(any(.txs[1:][]; .version == 7 and .compact > 0)) | .height] | max // empty' <<<"$chain")
   [[ -n "$newest" ]] || return 0
   if [[ -n "$compact" ]] && (( compact < newest )) && jq -se --argjson f "$compact" '
       [.[] | select(.height >= $f) | .txs[1:][]] as $txs | [$txs[].txid] as $ids

@@ -306,7 +306,7 @@ if (
 fi
 
 # A transfer from a script input into a post-quantum output carries its
-# script input in a mined compact block, but GetMempoolTx serves no part of it.
+# script input in both mined compact blocks and GetMempoolTx.
 transfer_parts() (
   local mode=$1
   work="$fixture_root/transfer-parts-$mode"
@@ -341,11 +341,11 @@ transfer_parts() (
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
   snapshot_node_chain "$work/chain.jsonl" 5 5 \
-    && jq -c '.txs[] | {compact, mempool_compact, script_input_count, fee_delta, nsm_delta}' "$work/chain.jsonl"
+    && jq -c '.txs[] | {compact, script_input_count, fee_delta, nsm_delta}' "$work/chain.jsonl"
 )
 parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID, fee, and NSM delta"
-[[ "$parts" == '{"compact":1,"mempool_compact":0,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000}
-{"compact":0,"mempool_compact":0,"script_input_count":1,"fee_delta":null,"nsm_delta":null}' ]] \
+[[ "$parts" == '{"compact":1,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000}
+{"compact":0,"script_input_count":1,"fee_delta":null,"nsm_delta":null}' ]] \
   || fail "the verifier misread the transfer's parts, ZIP 248 fee, or ZIP 233 NSM delta: $parts"
 if transfer_parts old-group >"$fixture_root/old-group.log" 2>&1; then
   fail "the verifier accepted the former version 7 group ID"
@@ -365,15 +365,15 @@ fi
 grep -Fq 'positive ZIP 233 NSM delta' "$fixture_root/positive-nsm.log" || fail "missing positive NSM refusal"
 
 # E8 replaces blocks down to the newest one holding a version 7 transaction
-# that GetMempoolTx serves, which a transfer from only script inputs into
-# post-quantum outputs is not.
+# that GetMempoolTx serves, which includes a script-input-only transfer (6),
+# while skipping a post-quantum-only transfer (height 6 with compact 0).
 e8_height=$(
   work="$fixture_root/e8-mempool-compact"
   mkdir -p "$work"
   activation=1
   printf '%s\n' \
-    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2,"mempool_compact":1}]}' \
-    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[{"txid":"y","vout":0}],"pqvin":[],"compact":1,"mempool_compact":0}]}' \
+    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2}]}' \
+    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[],"pqvin":[{"txid":"y","vout":0}],"compact":0}]}' \
     >"$work/chain.jsonl"
   snapshot_node_chain() { cp "$work/chain.jsonl" "$1"; }
   eval "$(extract_function e8_replacement_height)"
@@ -381,6 +381,20 @@ e8_height=$(
 )
 [[ "$e8_height" == 5 ]] \
   || fail "E8 did not replace down to a version 7 transaction that GetMempoolTx serves: $e8_height"
+e8_script_input_only_height=$(
+  work="$fixture_root/e8-script-input-only"
+  mkdir -p "$work"
+  activation=1
+  printf '%s\n' \
+    '{"height":5,"txs":[{"txid":"c5"},{"txid":"a","version":7,"vin":[{"txid":"x","vout":0}],"pqvin":[],"compact":2}]}' \
+    '{"height":6,"txs":[{"txid":"c6"},{"txid":"u","version":7,"vin":[{"txid":"y","vout":0}],"vout":[],"pqvin":[],"compact":1}]}' \
+    >"$work/chain.jsonl"
+  snapshot_node_chain() { cp "$work/chain.jsonl" "$1"; }
+  eval "$(extract_function e8_replacement_height)"
+  e8_replacement_height 6
+)
+[[ "$e8_script_input_only_height" == 6 ]] \
+  || fail "E8 did not recognize a script-input-only transaction as served by GetMempoolTx: $e8_script_input_only_height"
 
 # The mempool surfaces count as empty only when every listing answers; a
 # CompactTxStreamer.GetMempoolTx that fails without output is not an empty
@@ -425,26 +439,25 @@ mempool_present_reads=$(
   eval "$(extract_function read_mempool_surfaces)"
   eval "$(extract_function mempool_listing)"
   eval "$(extract_function wait_for_mempool)"
-  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1, "mempool_compact": 1}' \
-    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1, "mempool_compact": 1}' >"$work/pending.jsonl"
+  printf '%s\n' '{"txid": "t", "txid_b64": "dA==", "version": 7, "compact": 1}' \
+    '{"txid": "s", "txid_b64": "cw==", "version": 4, "compact": 1}' >"$work/pending.jsonl"
   wait_for_mempool present "$work/pending.jsonl" 2>/dev/null || echo "wait failed"
   wc -l <"$work/activity-reads"
 )
 [[ "$mempool_present_reads" == 3 ]] \
   || fail "wait_for_mempool present did not wait for every compared mempool surface: $mempool_present_reads"
 
-# A pending version 7 transfer from a script input into post-quantum outputs
-# has compact parts in a mined block, its script input, but none that
-# CompactTxStreamer.GetMempoolTx serves, so neither the wait nor E8 expects
-# GetMempoolTx to list it.
-pending_input_only=$(
+# A pending post-quantum-only version 7 transfer has no compact parts in
+# GetMempoolTx (pre-v0.7.0), while a script-input-only transfer is listed with
+# its vin and verified by E11.
+pending_pq_only=$(
   timeout_secs=2
-  work="$fixture_root/pending-input-only"
+  work="$fixture_root/pending-pq-only"
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
   sleep() { :; }
-  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,"vin":[{"txid":"p","vout":0}],
-    "vout":[],"pqvin":[],"pqvout":[{"n":0}],"fee_delta":-1000,"compact":1,"mempool_compact":0}' \
+  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,"vin":[],
+    "vout":[],"pqvin":[{"txid":"p","vout":0}],"pqvout":[{"n":0}],"fee_delta":-1000,"compact":0}' \
     | jq -c . >"$work/resubmitted.jsonl"
   echo '{"u": {"fee": 0.00001}}' >"$work/node-mempool.json"
   wallet() { echo '{"entries": [{"transactionId": "u", "rawTransactionBytes": "aGV4", "compactTransactionData": {"feeZat": "1000"}}]}'; }
@@ -468,8 +481,46 @@ pending_input_only=$(
   wait_for_mempool present "$work/resubmitted.jsonl" 2>/dev/null || echo "wait failed"
   check_mempool_surfaces "$work/node-mempool.json"
 )
-[[ "$pending_input_only" == "E8 5" ]] \
-  || fail "a pending transfer with only script inputs was expected from GetMempoolTx: $pending_input_only"
+[[ "$pending_pq_only" == "E8 5" ]] \
+  || fail "a pending post-quantum-only transfer was expected from GetMempoolTx: $pending_pq_only"
+
+pending_input_only=$(
+  timeout_secs=2
+  work="$fixture_root/pending-input-only"
+  mkdir -p "$work"
+  all_pools='["TRANSPARENT"]'
+  sleep() { :; }
+  echo '{"txid":"u","txid_b64":"dQ==","hex_b64":"aGV4","version":7,"index":1,
+    "vin":[{"txid":"p","txid_b64":"cA==","vout":0}],
+    "vout":[],"pqvin":[],"pqvout":[{"n":0}],"fee_delta":-1000,"compact":1}' \
+    | jq -c . >"$work/resubmitted.jsonl"
+  echo '{"u": {"fee": 0.00001}}' >"$work/node-mempool.json"
+  wallet() { echo '{"entries": [{"transactionId": "u", "rawTransactionBytes": "aGV4", "compactTransactionData": {"feeZat": "1000"}}]}'; }
+  explorer() {
+    echo '{"entries": [{"transactionId": "u", "version": {"kind": "TRANSACTION_VERSION_KIND_V7"}, "paidFeeZat": "1000"}]}'
+  }
+  lightwalletd() {
+    echo '{"txid":"dQ==","fee":"1000","vin":[{"prevoutTxid":"cA==","prevoutIndex":0}],"vout":[]}'
+  }
+  read_transactions() {
+    cat >/dev/null
+    echo '{"u": {"native": {"location": {"inMempool": {"compactTransactionData": {"feeZat": "1000"}}}},
+      "detail": {"location": {"inMempool": {}}, "paidFeeZat": "1000"}}}' >"$1"
+  }
+  tally() { [[ "$1" != E8 && "$1" != E11 ]] || printf '%s %s\n%s' "$1" "$2" "$3"; }
+  note() { :; }
+  eval "$jq_definitions"
+  eval "$(extract_function pages)"
+  eval "$(extract_function read_mempool_surfaces)"
+  eval "$(extract_function mempool_listing)"
+  eval "$(extract_function wait_for_mempool)"
+  eval "$(extract_function check_mempool_surfaces)"
+  wait_for_mempool present "$work/resubmitted.jsonl" 2>/dev/null || echo "wait failed"
+  check_mempool_surfaces "$work/node-mempool.json"
+)
+[[ "$pending_input_only" == "E8 5
+E11 1" ]] \
+  || fail "a pending transfer with only script inputs failed GetMempoolTx verification: $pending_input_only"
 
 # A chain longer than the 1,000 blocks one ChainIndex range request may cover
 # is read in bounded requests, so every block is compared.
@@ -1486,8 +1537,9 @@ pending_surfaces() {
   mkdir -p "$work"
   all_pools='["TRANSPARENT"]'
   jq -nc --arg mode "$mode" '{txid: "a1", txid_b64: "oQ==", version: 7, hex_b64: "AA==", height: 2,
-    vout: [{n: 0, value: 10, script_b64: "dqk="}], pqvout: [{n: 1, value: 5}], mempool_compact: 1,
-    fee_delta: -1000} | if $mode == "no-parts" then .vout = [] | .mempool_compact = 0 else . end' \
+    vin: [{txid: "p0", txid_b64: "cDA=", vout: 0}],
+    vout: [{n: 0, value: 10, script_b64: "dqk="}], pqvout: [{n: 1, value: 5}], compact: 2,
+    fee_delta: -1000} | if $mode == "no-parts" then .vin = [] | .vout = [] | .compact = 0 else . end' \
     >"$work/resubmitted.jsonl"
   echo '{"a1": {"fee": 0.00001}}' >"$work/node-mempool.json"
   # Prints ENTRY, after a copy with a fee it cannot have when MODE is
@@ -1513,10 +1565,11 @@ pending_surfaces() {
   }
   lightwalletd() {
     [[ "$1" == GetMempoolTx ]] || return 1
-    local entry='{"txid": "oQ==", "fee": 1000, "vout": [{"value": "10", "scriptPubKey": "dqk="}]}'
+    local entry='{"txid": "oQ==", "fee": 1000, "vin": [{"prevoutTxid": "cDA=", "prevoutIndex": 0}], "vout": [{"value": "10", "scriptPubKey": "dqk="}]}'
     case "$mode" in
-      no-parts) entry=$(jq -c '.vout = []' <<<"$entry") ;;
-      unexpected-vin) entry=$(jq -c '.vin = [{prevoutTxid: "eg==", prevoutIndex: 0}]' <<<"$entry") ;;
+      no-parts) entry=$(jq -c '.vin = [] | .vout = []' <<<"$entry") ;;
+      missing-vin) entry=$(jq -c '.vin = []' <<<"$entry") ;;
+      wrong-vin) entry=$(jq -c '.vin = [{prevoutTxid: "eg==", prevoutIndex: 1}]' <<<"$entry") ;;
     esac
     listed "$entry" eg==
   }
@@ -1554,12 +1607,15 @@ for line in "ChainIndex.MempoolSnapshot lists z9" "ExplorerQuery.MempoolActivity
     || fail "E8 accepted a pending transaction the node does not hold: $pending_extra"
 done
 
-grep -qx 'a1: CompactTxStreamer.GetMempoolTx lists it without mempool compact parts' \
+grep -qx 'a1: CompactTxStreamer.GetMempoolTx lists it without compact parts' \
   <<<"$(pending_surfaces no-parts | tallied E11)" \
-  || fail "E11 accepted a listed transaction with no mempool compact parts"
-grep -qx 'a1: pending CompactTx.vin must be empty' \
-  <<<"$(pending_surfaces unexpected-vin | tallied E11)" \
-  || fail "E11 accepted a pending compact transaction with transparent inputs"
+  || fail "E11 accepted a listed transaction with no compact parts"
+grep -qx 'a1: pending CompactTx.vin has 0 inputs, node vin 1 and pqvin 0' \
+  <<<"$(pending_surfaces missing-vin | tallied E11)" \
+  || fail "E11 accepted a pending compact transaction missing transparent inputs"
+grep -qx 'a1: pending CompactTx.vin has 1 inputs, node vin 1 and pqvin 0' \
+  <<<"$(pending_surfaces wrong-vin | tallied E11)" \
+  || fail "E11 accepted a pending compact transaction with mismatched transparent inputs"
 
 # A mempool surface read that fails is an E8 mismatch, not an empty mempool.
 pending_unread=$(

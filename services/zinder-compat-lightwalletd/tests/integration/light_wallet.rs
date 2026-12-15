@@ -1778,6 +1778,28 @@ async fn history_rows_out_of_canonical_order_end_the_stream() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn history_malformed_txid_returns_data_loss() -> Result<()> {
+    let (fixture, _) =
+        history_fixture([method("getaddresstxids")
+            .reply_with(|_| RpcReply::result(json!(["not-valid-hex-txid"])))])?;
+    let refusal = fixture
+        .adapter
+        .get_taddress_transactions(history_request(1, 1))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected DATA_LOSS for malformed node txid"))?;
+    assert_eq!(refusal.code(), Code::DataLoss);
+    let txid_refusal = fixture
+        .adapter
+        .get_taddress_txids(history_request(1, 1))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected DATA_LOSS for malformed node txid on GetTaddressTxids"))?;
+    assert_eq!(txid_refusal.code(), Code::DataLoss);
+    Ok(())
+}
+
 /// A node whose first page shows three outputs at height 2,
 /// and whose reread from height 2 returns `continuation`.
 fn utxo_cutoff_fixture(continuation: RpcReply) -> Result<Fixture> {
