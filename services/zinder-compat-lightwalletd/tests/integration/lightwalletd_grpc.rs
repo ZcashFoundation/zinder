@@ -3556,6 +3556,10 @@ struct EpochPinRecorder<Inner> {
     published_view: Arc<Mutex<Option<Inner>>>,
     current_view_index: Arc<AtomicUsize>,
     replace_before_header: Option<(usize, BlockHeight)>,
+    /// Serves the next view from the next unpinned encoded-range read on, as
+    /// a replacement that lands between a later chunk's last look at the tip
+    /// and its read does.
+    replace_before_current_encoded_read: Arc<AtomicBool>,
     refuse_block_header_reads: bool,
     completed_subtree_reads: Arc<AtomicUsize>,
     /// Epoch of the view that answered each successful compact-block range read.
@@ -3626,6 +3630,7 @@ impl<Inner> EpochPinRecorder<Inner> {
             published_view: Arc::default(),
             current_view_index: Arc::new(AtomicUsize::new(0)),
             replace_before_header: None,
+            replace_before_current_encoded_read: Arc::new(AtomicBool::new(false)),
             refuse_block_header_reads: false,
             completed_subtree_reads: Arc::new(AtomicUsize::new(0)),
             served_compact_block_epochs: Arc::new(Mutex::new(Vec::new())),
@@ -3641,6 +3646,14 @@ impl<Inner> EpochPinRecorder<Inner> {
     /// permit. Each read returns the permit it took.
     fn with_later_chunk_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
         self.later_chunk_gate = Some(gate);
+        self
+    }
+
+    /// Serves the next view from the next unpinned encoded-range read on, the
+    /// read of a later block-range chunk.
+    fn replacing_before_next_current_encoded_read(self) -> Self {
+        self.replace_before_current_encoded_read
+            .store(true, Ordering::SeqCst);
         self
     }
 
@@ -4140,7 +4153,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         request: zinder_store::EncodedCompactBlockRangeRequest,
         at_epoch_id: Option<ChainEpochId>,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<zinder_store::EncodedCompactBlockRange>, QueryError> {
+    ) -> Result<Option<zinder_query::EncodedCompactBlockRangeRead>, QueryError> {
         if !self.expose_encoded_range {
             return Ok(None);
         }
@@ -4180,6 +4193,13 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             self.later_chunk_gate_reached.notify_one();
             let _permit = gate.acquire().await;
         }
+        if at_epoch_id.is_none()
+            && self
+                .replace_before_current_encoded_read
+                .swap(false, Ordering::SeqCst)
+        {
+            self.advance_view();
+        }
         self.record(at_epoch_id);
         self.offered_compact_block_ranges.lock().push(request.range);
         let view_index = self.view_index();
@@ -4188,11 +4208,13 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             .encoded_compact_block_range_up_to(request, at_epoch_id, cancel)
             .await;
         self.advance_view();
-        let recorded_range = served
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map_or(request.range, |encoded| encoded.covered);
+        let recorded_range = match &served {
+            Ok(Some(zinder_query::EncodedCompactBlockRangeRead::Read { range, .. })) => {
+                range.covered
+            }
+            Ok(Some(zinder_query::EncodedCompactBlockRangeRead::TipBelowRange { .. }) | None)
+            | Err(_) => request.range,
+        };
         self.recorded_encoded_ranges.lock().push(recorded_range);
         served
     }

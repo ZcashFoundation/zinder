@@ -26,8 +26,8 @@ use zinder_proto::capabilities::{
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, ChainEventStreamFamily, ChainEventStreamResume,
-    ChainEventsResumePoint, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
-    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
+    ChainEventsResumePoint, EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder,
+    RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -37,7 +37,7 @@ use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
     COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlockAtEpoch,
     CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
-    DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
+    DEFAULT_MAX_FULL_BLOCK_RANGE, EncodedCompactBlockRangeRead, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
     NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
     ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
@@ -1958,7 +1958,7 @@ where
         request: EncodedCompactBlockRangeRequest,
         at_epoch_id: Option<ChainEpochId>,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<EncodedCompactBlockRange>, QueryError> {
+    ) -> Result<Option<EncodedCompactBlockRangeRead>, QueryError> {
         if request.range.start > request.range.end {
             return Err(QueryError::InvalidBlockRange {
                 start_height: request.range.start,
@@ -1970,11 +1970,24 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| {
                 let cancel = cancel.clone();
                 async move {
-                    let _ = Self::chain_epoch(&pair, at_epoch_id)?;
-                    pair.canonical()
+                    // The reach check reads the epoch the canonical read runs
+                    // at, so a tip lowered since the caller looked answers
+                    // here rather than as rows missing above it.
+                    let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                    if chain_epoch.visible_tip_height < request.range.end {
+                        return Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange {
+                            chain_epoch,
+                        }));
+                    }
+                    let range = pair
+                        .canonical()
                         .encoded_compact_block_range_up_to(request, cancel)
                         .await
-                        .map_err(QueryError::canonical_read)
+                        .map_err(QueryError::canonical_read)?;
+                    Ok(
+                        range
+                            .map(|range| EncodedCompactBlockRangeRead::Read { chain_epoch, range }),
+                    )
                 }
             })
             .await
