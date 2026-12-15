@@ -78,7 +78,7 @@ impl PostgresSlotState {
 
     fn withdraw(&mut self, slot: &SharedCanonicalReaderSlot, readiness: &ComposedReadiness) {
         self.clear_slot(slot);
-        readiness.publish_input(
+        readiness.publish_input_unless_writer_halted(
             ReadinessInput::CanonicalCatchup,
             ReadinessCause::WriterStatusUnavailable,
         );
@@ -351,14 +351,14 @@ async fn refresh_slot_once(
     let outcome = match snapshot {
         Ok((snapshot, fence)) => {
             let cause = state.observe_writer_lease(slot, fence.lease_active, Instant::now());
-            if cause.permits_traffic() {
+            if fence.reorg_window_exceeded.is_none() && cause.permits_traffic() {
                 publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
             }
             publish_catch_up(composed_readiness, &fence, cause);
             Ok(())
         }
         Err(error @ PostgresStoreError::StoreNotReady { .. }) => {
-            composed_readiness.publish_input(
+            composed_readiness.publish_input_unless_writer_halted(
                 ReadinessInput::CanonicalCatchup,
                 ReadinessCause::Syncing {
                     lag_blocks: None,
@@ -368,7 +368,7 @@ async fn refresh_slot_once(
             Err(error)
         }
         Err(error @ PostgresStoreError::AdmissionRefused { .. }) => {
-            composed_readiness.publish_input(
+            composed_readiness.publish_input_unless_writer_halted(
                 ReadinessInput::CanonicalCatchup,
                 ReadinessCause::SchemaMismatch,
             );
@@ -381,7 +381,7 @@ async fn refresh_slot_once(
                 %error,
                 "PostgreSQL explorer canonical catch-up failed"
             );
-            composed_readiness.publish_input(
+            composed_readiness.publish_input_unless_writer_halted(
                 ReadinessInput::CanonicalCatchup,
                 ReadinessCause::StorageUnavailable,
             );
@@ -394,24 +394,29 @@ async fn refresh_slot_once(
 
 /// Publishes lease readiness and the recorded hold together.
 ///
-/// Recorded canonical store damage refuses calls whatever the lease says, and
-/// an unconfirmed tip refuses them when the writer's lease would otherwise
-/// admit them.
+/// A recorded writer reorg halt refuses calls with its typed cause whatever
+/// the lease or any other record says. Recorded canonical store damage
+/// refuses them whatever the lease says, and an unconfirmed tip refuses them
+/// when the writer's lease would otherwise admit them.
 fn publish_catch_up(
     composed_readiness: &ComposedReadiness,
     fence: &PostgresWriterFenceStatus,
     lease_cause: ReadinessCause,
 ) {
-    let cause = match fence.canonical_store_damaged {
-        Some(damage) => ReadinessCause::canonical_store_damaged(damage.height(), damage.pool),
-        None if lease_cause.permits_traffic()
-            && fence
-                .upgrade_not_decodable
-                .is_some_and(|park| park.tip_unconfirmed) =>
+    let cause = match (fence.reorg_window_exceeded, fence.canonical_store_damaged) {
+        (Some(halt), _) => ReadinessCause::from(halt.readiness_detail()),
+        (None, Some(damage)) => {
+            ReadinessCause::canonical_store_damaged(damage.height(), damage.pool)
+        }
+        (None, None)
+            if lease_cause.permits_traffic()
+                && fence
+                    .upgrade_not_decodable
+                    .is_some_and(|park| park.tip_unconfirmed) =>
         {
             ReadinessCause::CanonicalTipUnconfirmed
         }
-        None => lease_cause,
+        (None, None) => lease_cause,
     };
     composed_readiness.publish_input_and_writer_upgrade_park(
         ReadinessInput::CanonicalCatchup,
@@ -471,19 +476,16 @@ fn log_postgres_explorer_started(explorer_config: &ExplorerConfig) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn postgres_explorer_withdraws_after_writer_lease_staleness_ceiling()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let segment_dir = tempfile::tempdir()?;
-        let mut state = PostgresSlotState {
+    fn test_slot_state(
+        path: &std::path::Path,
+    ) -> Result<PostgresSlotState, Box<dyn std::error::Error>> {
+        Ok(PostgresSlotState {
             config: PostgresReaderConfig::new(
                 zinder_postgres::PostgresPoolConfig::new(
                     String::from("postgresql://127.0.0.1:1").into(),
-                    "explorer_lease_test",
+                    "explorer_test",
                 ),
-                Arc::new(zinder_segment_store::FsSegmentBlobStore::open(
-                    segment_dir.path(),
-                )?),
+                Arc::new(zinder_segment_store::FsSegmentBlobStore::open(path)?),
                 zinder_core::Network::ZcashRegtest,
             ),
             reader: None,
@@ -491,7 +493,14 @@ mod tests {
             last_epoch_key: None,
             last_active_lease_at: None,
             staleness_ceiling: Duration::from_secs(30),
-        };
+        })
+    }
+
+    #[test]
+    fn postgres_explorer_withdraws_after_writer_lease_staleness_ceiling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let segment_dir = tempfile::tempdir()?;
+        let mut state = test_slot_state(segment_dir.path())?;
         let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
         let start = Instant::now();
 
@@ -564,6 +573,7 @@ mod tests {
             metadata_updated_age_ms: 0,
             activation_schedule: None,
             canonical_store_damaged: None,
+            reorg_window_exceeded: None,
             upgrade_not_decodable: park,
         }
     }
@@ -614,6 +624,63 @@ mod tests {
                 recorded.map(PostgresWriterUpgradePark::readiness_detail)
             );
         }
+    }
+
+    /// Neither a failed catch-up nor lease expiry clears a recorded reorg halt.
+    #[test]
+    fn a_recorded_reorg_halt_refuses_explorer_calls_until_the_writer_clears_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let readiness = Readiness::default();
+        let composed =
+            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let halt = zinder_postgres::PostgresWriterReorgHalt {
+            required_depth: 1_001,
+            configured_window_blocks: 1_000,
+            covered_depth_blocks: 1_000,
+        };
+        let halted = ReadinessCause::from(halt.readiness_detail());
+        let mut fence = fence_holding_at(None);
+        fence.reorg_window_exceeded = Some(halt);
+        fence.canonical_store_damaged = Some(zinder_store::CanonicalStoreDamage::UNKNOWN);
+
+        for lease_cause in [
+            ReadinessCause::Ready,
+            ReadinessCause::WriterStatusUnavailable,
+        ] {
+            publish_catch_up(&composed, &fence, lease_cause);
+            let report = readiness.report();
+            assert!(!report.is_ready);
+            assert_eq!(report.cause, halted);
+        }
+
+        let segment_dir = tempfile::tempdir()?;
+        let mut state = test_slot_state(segment_dir.path())?;
+        state.last_epoch_key = Some((ChainEpochId::new(1), BlockHash::from_bytes([1; 32])));
+        state.last_active_lease_at = Some(Instant::now());
+        let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
+        state.withdraw(&slot, &composed);
+        assert!(state.last_epoch_key.is_none());
+        assert_eq!(readiness.report().cause, halted);
+        for cause in [
+            ReadinessCause::StorageUnavailable,
+            ReadinessCause::Syncing {
+                lag_blocks: None,
+                wait_reason: None,
+            },
+            ReadinessCause::SchemaMismatch,
+        ] {
+            composed.publish_input_unless_writer_halted(ReadinessInput::CanonicalCatchup, cause);
+            assert_eq!(readiness.report().cause, halted);
+        }
+
+        fence.reorg_window_exceeded = None;
+        fence.canonical_store_damaged = None;
+        publish_catch_up(&composed, &fence, ReadinessCause::Ready);
+        let cleared = readiness.report();
+        assert!(cleared.is_ready);
+        assert_eq!(cleared.cause, ReadinessCause::Ready);
+        Ok(())
     }
 
     /// Damage recorded in the store refuses every call, whatever the

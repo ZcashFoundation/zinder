@@ -1,0 +1,7 @@
+kind: changed
+body: 'PostgreSQL canonical schema 11 keeps a deep-fork halt across restarts and lease takeovers. Earlier 0.x layouts and schema 11 require matching binaries. Build a fresh schema and dependent projections. Grant SELECT, INSERT, and UPDATE on `canonical_writer_reorg_halt` to the writer and SELECT to readers. Schedule downtime to drain traffic and switch all roles together. Retain the old schema, segment blobs, and projections to roll back with the previous binaries. RocksDB stores are unchanged.'
+time: 2026-12-13T23:26:27.456102165Z
+custom:
+    Bump: major
+    PR: "1263"
+    Upgrade: canonical-rebuild

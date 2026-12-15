@@ -568,6 +568,7 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         // appear both in a later page and as an event, and an evicted
         // transaction may be added again. lightwalletd sends each txid once
         // per block interval, so the stream drops txids it already sent.
+        let watch = self.block_methods.watch_writer_park("GetMempoolStream");
         let (first_page, event_stream) = mempool_surface
             .open_mempool_stream(LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE)
             .await
@@ -601,10 +602,7 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             } else {
                 Box::pin(raw_transaction_stream)
             };
-        Ok(Response::new(
-            self.block_methods
-                .end_chain_tip_stream_on_upgrade_hold(bounded_stream, "GetMempoolStream"),
-        ))
+        Ok(Response::new(watch.guard(bounded_stream)))
     }
 }
 

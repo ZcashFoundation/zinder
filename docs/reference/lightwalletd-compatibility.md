@@ -696,6 +696,7 @@ Aligning with `lightwallet-protocol` v0.7.0 (`zcash/zips#1530`, `lightwalletd#64
 - The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. The stream does not wait for the reader to publish the new tip; the same notification starts the reader's catch-up. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.
+- If ingest parks on a reorg deeper than its window, the stream ends with `FAILED_PRECONDITION` and `REORG_WINDOW_EXCEEDED`, as new calls fail. See [Readiness](readiness.md#wallet-serving-readers).
 
 ## RPC wait budgets
 

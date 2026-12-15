@@ -31,6 +31,7 @@ use crate::encoding::{
     u32_to_i32, u64_to_i64,
 };
 use crate::reader::PostgresWriterUpgradePark;
+use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
 use crate::schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, require_empty_store,
     validate_schema_name,
@@ -1365,6 +1366,47 @@ impl PostgresCanonicalWriter {
                 })
             })
             .await
+    }
+
+    /// Returns the reorg halt recorded in the store, whatever lease term
+    /// recorded it, so a writer that takes the fence keeps a predecessor's
+    /// halt until its own node confirms the stored tip.
+    pub async fn reorg_halt(&self) -> Result<Option<PostgresWriterReorgHalt>, PostgresStoreError> {
+        crate::reorg_halt::read_reorg_halt(&self.pool).await
+    }
+
+    /// Records that this writer stopped on a node fork deeper than its reorg
+    /// window, so that readers refuse traffic over it after this writer
+    /// releases its lease.
+    ///
+    /// The write runs in one transaction with the writer-fence check, so only
+    /// the writer that holds a live lease records it, and it fails unless it
+    /// wrote the row. The halt stays until a writer clears it.
+    pub async fn record_reorg_halt(
+        &self,
+        halt: PostgresWriterReorgHalt,
+    ) -> Result<(), PostgresStoreError> {
+        crate::reorg_halt::record_reorg_halt(&self.pool, &self.reorg_halt_fence(), halt).await
+    }
+
+    /// Clears the reorg halt, whatever lease term recorded it, and returns
+    /// whether the store held one.
+    ///
+    /// Call it only once this writer's node confirmed the store's visible tip
+    /// or the writer committed a replacement its node serves; taking the
+    /// fence alone confirms nothing. The write runs in one transaction with
+    /// the writer-fence check, so only the writer that holds a live lease
+    /// clears it.
+    pub async fn clear_reorg_halt(&self) -> Result<bool, PostgresStoreError> {
+        crate::reorg_halt::clear_reorg_halt(&self.pool, &self.reorg_halt_fence()).await
+    }
+
+    fn reorg_halt_fence(&self) -> ReorgHaltFence<'_> {
+        ReorgHaltFence {
+            owner_id: &self.owner_id,
+            lease_term: self.lease_term,
+            lease_ttl: self.lease_ttl,
+        }
     }
 
     /// Monotonically admits a newer `NetworkUpgradeActivations` revision if changed above visible tip.

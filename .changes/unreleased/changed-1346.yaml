@@ -1,7 +1,0 @@
-kind: changed
-body: Tree-state reads at a checkpointed height now try the exact stored checkpoint before seeking to the newest row at or below it, avoiding a reverse iterator on dense history. Responses, retained-history bounds, and corruption checks are unchanged.
-time: 2026-12-15T14:04:05Z
-custom:
-    Bump: patch
-    PR: "1346"
-    Upgrade: compatible

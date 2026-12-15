@@ -1,4 +1,4 @@
-//! Ends open chain-tip streams once the canonical writer holds at an upgrade.
+//! Ends event streams when the canonical writer can no longer serve them.
 
 use std::{
     pin::Pin,
@@ -10,67 +10,73 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use crate::{
-    Readiness, ReadinessCause, WalletRpcMetricsLayer, not_ready_status,
-    public_grpc_server::WalletRpcMethod, readiness::TrafficAdmission,
+    Readiness, WalletRpcMetricsLayer, not_ready_status, public_grpc_server::WalletRpcMethod,
+    readiness::TrafficAdmission,
 };
 
 type ServerStream<Message> = Pin<Box<dyn Stream<Item = Result<Message, Status>> + Send>>;
 
-/// Yields `stream` until `readiness` records an upgrade hold, then the
-/// refusal a new `method` call of `surface` gets, then ends.
+/// Watches for a writer halt or upgrade hold throughout an event stream's lifetime.
 ///
-/// [`TrafficReadinessInterceptor`](crate::TrafficReadinessInterceptor)
-/// refuses a call whose every answer depends on the chain tip only when the
-/// call begins. A long-lived stream of such a call, such as a mempool event
-/// stream, ends this way when a hold begins, because the held chain view is
-/// no longer the chain tip the stream answers above. The stream reads
-/// [`ReadinessReport::upgrade_hold`](crate::ReadinessReport::upgrade_hold)
-/// rather than the cause, so it ends even when a refusing cause, such as
-/// `canonical_tip_unconfirmed`, replaced `upgrade_not_decodable` before the
-/// stream observed it, or when the hold began and ended between two
-/// observations. The refusal counts as a readiness refusal of `method`.
-/// Without `readiness`, `stream` is returned unchanged.
-pub fn end_chain_tip_stream_on_upgrade_hold<Message: Send + 'static>(
-    stream: ServerStream<Message>,
-    readiness: Option<&Readiness>,
-    surface: WalletRpcMetricsLayer,
-    method: &'static str,
-) -> ServerStream<Message> {
-    match readiness {
-        Some(readiness) => {
+/// Start the watch before awaiting the opening snapshot. A halt can start
+/// and clear during that read or between polls of the response stream.
+pub struct WriterParkWatch {
+    refusal: Option<BoxFuture<'static, Status>>,
+}
+
+impl WriterParkWatch {
+    /// Watches the traffic gate for `method`, or passes through when no gate is configured.
+    #[must_use]
+    pub fn new(
+        readiness: Option<&Readiness>,
+        surface: WalletRpcMetricsLayer,
+        method: &'static str,
+    ) -> Self {
+        let refusal = readiness.map(|readiness| {
             let admission = readiness.subscribe_traffic_admission();
             let admission_at_open = *admission.borrow();
-            Box::pin(EndOnUpgradeHold {
+            Box::pin(writer_park_refusal(
+                admission,
+                admission_at_open,
+                WalletRpcMethod::of(surface, method),
+            )) as BoxFuture<'static, Status>
+        });
+        Self { refusal }
+    }
+
+    /// Ends the stream with the same refusal a new call would receive.
+    ///
+    /// A reorg halt ends every event stream. An upgrade hold ends only
+    /// tip-dependent streams such as mempool events. A halt takes priority
+    /// and counts as one readiness refusal for this method.
+    pub fn guard<Message: Send + 'static>(
+        self,
+        stream: ServerStream<Message>,
+    ) -> ServerStream<Message> {
+        match self.refusal {
+            Some(park) => Box::pin(EndOnWriterPark {
                 stream: Some(stream),
-                hold: Box::pin(upgrade_hold_refusal(
-                    admission,
-                    admission_at_open,
-                    WalletRpcMethod::of(surface, method),
-                )),
-            })
+                park,
+            }),
+            None => stream,
         }
-        None => stream,
     }
 }
 
-/// Refuses a stream that opens during a hold or sees a hold begin after open.
-async fn upgrade_hold_refusal(
+/// Refuses a stream that opens while the writer parks or sees it park after
+/// open.
+async fn writer_park_refusal(
     mut admission: watch::Receiver<TrafficAdmission>,
     admission_at_open: TrafficAdmission,
     method: WalletRpcMethod,
 ) -> Status {
     loop {
-        let hold = admission_at_open.upgrade_hold.or_else(|| {
-            let observed = admission.borrow_and_update();
-            if observed.upgrade_holds_begun == admission_at_open.upgrade_holds_begun {
-                None
-            } else {
-                observed.latest_upgrade_hold
-            }
-        });
-        if let Some(hold) = hold {
+        let refusal = admission
+            .borrow_and_update()
+            .writer_park_since(&admission_at_open, method);
+        if let Some(cause) = refusal {
             method.record_readiness_refusal();
-            return not_ready_status(&ReadinessCause::upgrade_not_decodable(hold));
+            return not_ready_status(&cause);
         }
         if admission.changed().await.is_err() {
             return std::future::pending().await;
@@ -78,13 +84,13 @@ async fn upgrade_hold_refusal(
     }
 }
 
-struct EndOnUpgradeHold<Message> {
-    /// `None` once the stream has ended, by itself or through the hold.
+struct EndOnWriterPark<Message> {
+    /// `None` once the stream has ended, by itself or through the park.
     stream: Option<ServerStream<Message>>,
-    hold: BoxFuture<'static, Status>,
+    park: BoxFuture<'static, Status>,
 }
 
-impl<Message> Stream for EndOnUpgradeHold<Message> {
+impl<Message> Stream for EndOnWriterPark<Message> {
     type Item = Result<Message, Status>;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -92,7 +98,7 @@ impl<Message> Stream for EndOnUpgradeHold<Message> {
         let Some(stream) = this.stream.as_mut() else {
             return Poll::Ready(None);
         };
-        if let Poll::Ready(refusal) = this.hold.as_mut().poll(context) {
+        if let Poll::Ready(refusal) = this.park.as_mut().poll(context) {
             this.stream = None;
             return Poll::Ready(Some(Err(refusal)));
         }
@@ -110,11 +116,16 @@ mod tests {
 
     use tokio_stream::{self as stream, StreamExt as _};
     use tonic::Code;
-    use zinder_proto::{v1::ops::UpgradeNotDecodableDetail, wire::upgrade_not_decodable_refusal};
+    use tonic_types::StatusExt as _;
+    use zinder_proto::{
+        v1::ops::{ErrorReason, ReorgWindowExceededDetail, UpgradeNotDecodableDetail},
+        wire::{decode_reorg_window_exceeded_metadata, upgrade_not_decodable_refusal},
+    };
 
-    use super::{ServerStream, end_chain_tip_stream_on_upgrade_hold};
+    use super::{ServerStream, WriterParkWatch};
     use crate::{
-        ComposedReadiness, Readiness, ReadinessCause, ReadinessState, WalletRpcMetricsLayer,
+        ComposedReadiness, Readiness, ReadinessCause, ReadinessInput, ReadinessState,
+        WalletRpcMetricsLayer,
     };
 
     type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -125,6 +136,12 @@ mod tests {
         transaction_version: None,
     };
 
+    const HALT: ReorgWindowExceededDetail = ReorgWindowExceededDetail {
+        depth: 1_001,
+        configured: 1_000,
+        covered: Some(1_000),
+    };
+
     /// A stream opened while ready keeps serving through readiness changes
     /// that are not a hold, and ends with the hold refusal once one begins.
     #[tokio::test]
@@ -132,12 +149,12 @@ mod tests {
         let readiness = Readiness::new(ReadinessState::ready(Some(2)));
         let open: ServerStream<u32> =
             Box::pin(stream::iter([Ok(1), Ok(2)]).chain(stream::pending()));
-        let mut guarded = end_chain_tip_stream_on_upgrade_hold(
-            open,
+        let mut guarded = WriterParkWatch::new(
             Some(&readiness),
             WalletRpcMetricsLayer::NativeIndex,
             "MempoolEvents",
-        );
+        )
+        .guard(open);
 
         assert_eq!(guarded.next().await.transpose()?, Some(1));
         readiness.set(ReadinessState::ready(Some(3)));
@@ -167,12 +184,12 @@ mod tests {
     async fn a_stream_wrapped_during_a_hold_ends_at_once() -> TestOutcome {
         let readiness = Readiness::new(ReadinessState::upgrade_not_decodable(PARK, Some(2)));
         let open: ServerStream<u32> = Box::pin(stream::iter([Ok(1)]));
-        let mut guarded = end_chain_tip_stream_on_upgrade_hold(
-            open,
+        let mut guarded = WriterParkWatch::new(
             Some(&readiness),
             WalletRpcMetricsLayer::Lightwalletd,
             "GetMempoolStream",
-        );
+        )
+        .guard(open);
 
         let refusal = guarded
             .next()
@@ -197,12 +214,12 @@ mod tests {
     fn open_mempool_events(readiness: &Readiness) -> ServerStream<u32> {
         let open: ServerStream<u32> =
             Box::pin(stream::iter([Ok(1), Ok(2)]).chain(stream::pending()));
-        end_chain_tip_stream_on_upgrade_hold(
-            open,
+        WriterParkWatch::new(
             Some(readiness),
             WalletRpcMetricsLayer::NativeIndex,
             "MempoolEvents",
         )
+        .guard(open)
     }
 
     async fn hold_refusal(
@@ -300,6 +317,124 @@ mod tests {
                 .await
                 .is_err(),
             "the stream ended without a hold"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_halt_during_open_refuses_the_buffered_first_item() -> TestOutcome {
+        let runtime = Readiness::new(ReadinessState::ready(Some(2)));
+        let watch = WriterParkWatch::new(
+            Some(&runtime),
+            WalletRpcMetricsLayer::NativeIndex,
+            "FollowBlocks",
+        );
+        runtime.set(ReadinessState::not_ready(ReadinessCause::from(HALT)));
+        runtime.set(ReadinessState::ready(Some(3)));
+        let mut guarded = watch.guard(Box::pin(stream::iter([Ok(1)])));
+        let refusal = guarded
+            .next()
+            .await
+            .and_then(Result::err)
+            .ok_or("missed halt during open")?;
+        assert_eq!(refusal.code(), Code::FailedPrecondition);
+        assert!(guarded.next().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_halt_between_polls_ends_only_streams_open_during_the_halt() -> TestOutcome {
+        let runtime = Readiness::new(ReadinessState::ready(Some(2)));
+        let mut before = open_mempool_events(&runtime);
+        assert_eq!(before.next().await.transpose()?, Some(1));
+        runtime.set(ReadinessState::not_ready(ReadinessCause::from(HALT)));
+        let during = open_mempool_events(&runtime);
+        runtime.set(ReadinessState::ready(Some(3)));
+        for mut guarded in [before, during] {
+            let refusal = guarded
+                .next()
+                .await
+                .and_then(Result::err)
+                .ok_or("missed halt")?;
+            assert_eq!(refusal.code(), Code::FailedPrecondition);
+            assert_eq!(
+                refusal
+                    .get_error_details()
+                    .error_info()
+                    .map(|info| info.reason.as_str()),
+                Some(ErrorReason::ReorgWindowExceeded.as_str_name())
+            );
+            assert!(guarded.next().await.is_none());
+        }
+        let mut after = open_mempool_events(&runtime);
+        assert_eq!(after.next().await.transpose()?, Some(1));
+        Ok(())
+    }
+
+    /// The halt outranks a hold and still wakes a stream while admission is closed.
+    #[tokio::test]
+    async fn an_open_stream_ends_with_the_typed_refusal_once_the_writer_halts() -> TestOutcome {
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::with_dependency_inputs(
+            runtime.clone(),
+            &[ReadinessInput::IngestControl],
+        );
+        composed.publish_admission(ReadinessState::ready(Some(2)));
+        composed.publish_input(ReadinessInput::IngestControl, ReadinessCause::Ready);
+        let mut guarded = open_mempool_events(&runtime);
+        assert_eq!(guarded.next().await.transpose()?, Some(1));
+
+        composed.publish_admission(ReadinessState::not_ready(
+            ReadinessCause::StorageUnavailable,
+        ));
+        assert_eq!(guarded.next().await.transpose()?, Some(2));
+
+        composed.publish_input_and_writer_upgrade_park(
+            ReadinessInput::IngestControl,
+            ReadinessCause::from(HALT),
+            Some(PARK),
+        );
+        let refusal = tokio::time::timeout(Duration::from_secs(5), guarded.next())
+            .await?
+            .and_then(Result::err)
+            .ok_or("the stream kept serving after the writer halted")?;
+        assert_eq!(refusal.code(), Code::FailedPrecondition);
+        let details = refusal.get_error_details();
+        let error_info = details
+            .error_info()
+            .ok_or("the halt refusal carries no ErrorInfo")?;
+        assert_eq!(
+            error_info.reason,
+            ErrorReason::ReorgWindowExceeded.as_str_name()
+        );
+        let counts = decode_reorg_window_exceeded_metadata(&error_info.metadata);
+        assert_eq!(counts.replacement_depth_blocks, Some(1_001));
+        assert_eq!(counts.reorg_window_blocks, Some(1_000));
+        assert_eq!(counts.covered_depth_blocks, Some(1_000));
+        assert!(guarded.next().await.is_none());
+        Ok(())
+    }
+
+    /// Shutdown outranks a halt, so a stream whose halt shutdown replaced
+    /// before it polled keeps its shutdown ending instead.
+    #[tokio::test]
+    async fn a_stream_ignores_a_halt_that_shutdown_replaced() -> TestOutcome {
+        let runtime = Readiness::default();
+        let composed = ComposedReadiness::new(runtime.clone(), &[]);
+        composed.publish_admission(ReadinessState::ready(Some(2)));
+        let mut guarded = open_mempool_events(&runtime);
+        assert_eq!(guarded.next().await.transpose()?, Some(1));
+
+        composed.publish_shutting_down();
+        composed.publish_input(ReadinessInput::IngestControl, ReadinessCause::from(HALT));
+        assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
+
+        assert_eq!(guarded.next().await.transpose()?, Some(2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), guarded.next())
+                .await
+                .is_err(),
+            "the stream ended on a halt that shutdown replaced"
         );
         Ok(())
     }

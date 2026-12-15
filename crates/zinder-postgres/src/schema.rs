@@ -7,7 +7,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 9;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 11;
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -27,6 +27,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "mempool_event",
     "canonical_standard_fee",
     "canonical_writer_park",
+    "canonical_writer_reorg_halt",
     "tree_state_verification",
     "block_spent_output",
     "block_spent_output_script",
@@ -85,7 +86,11 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
-        add_writer_freshness_table(pool, schema).await?;
+        // Only a matching layout may receive an additive upgrade. A missing
+        // metadata row can also mean a populated store lost its identity.
+        if version.is_some() {
+            add_writer_freshness_table(pool, schema).await?;
+        }
         verify_required_tables_present(pool, schema).await?;
         if version.is_none() {
             initialize_empty_schema(pool, schema, None).await?;
@@ -303,12 +308,13 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
         render_standard_fee_ddl(schema),
         render_writer_park_ddl(schema),
+        render_writer_reorg_halt_ddl(schema),
         render_tree_state_verification_ddl(schema),
         render_spent_output_ddl(schema),
         render_writer_freshness_ddl(schema),
@@ -353,6 +359,30 @@ fn render_writer_park_ddl(schema: &str) -> String {
             tip_unconfirmed BOOLEAN NOT NULL,
             lease_term INT8 NOT NULL,
             observed_at TIMESTAMPTZ NOT NULL
+        );"
+    )
+}
+
+/// The writer's halt on a node fork deeper than its reorg window, which
+/// readers read with the writer fence.
+///
+/// The detail columns are all set while the writer is halted and all `NULL`
+/// once a writer cleared the halt. The row outlives the lease term that wrote
+/// it, and every write raises `revision`, so a reader can tell an older copy
+/// of the row from a clear.
+fn render_writer_reorg_halt_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_reorg_halt (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            required_depth INT8 NULL CHECK (required_depth BETWEEN 0 AND 4294967295),
+            configured_window_blocks INT8 NULL
+                CHECK (configured_window_blocks BETWEEN 0 AND 4294967295),
+            covered_depth_blocks INT8 NULL CHECK (covered_depth_blocks BETWEEN 0 AND 4294967295),
+            lease_term INT8 NOT NULL,
+            revision INT8 NOT NULL CHECK (revision >= 1),
+            recorded_at TIMESTAMPTZ NOT NULL,
+            CHECK ((required_depth IS NULL) = (configured_window_blocks IS NULL)),
+            CHECK ((required_depth IS NULL) = (covered_depth_blocks IS NULL))
         );"
     )
 }

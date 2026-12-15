@@ -81,7 +81,7 @@ mod sections;
 mod service_identity;
 mod startup_phase;
 mod transport;
-mod upgrade_hold_stream;
+mod writer_park_stream;
 
 pub use allocator::RuntimeAllocator;
 pub use auth::{
@@ -220,7 +220,7 @@ pub use transport::{
     connect_zinder_grpc, connect_zinder_grpc_at_startup, connect_zinder_grpc_with_timeout,
     validate_zinder_grpc_endpoint,
 };
-pub use upgrade_hold_stream::end_chain_tip_stream_on_upgrade_hold;
+pub use writer_park_stream::WriterParkWatch;
 pub use zinder_store::{
     CgroupMemorySnapshot, container_memory_budget_bytes, container_memory_snapshot,
 };

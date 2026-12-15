@@ -10,7 +10,7 @@ Check the last block your node supports before you start a sync. A node can answ
 
 | Node | Last supported Mainnet block |
 | --- | ---: |
-| [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0), bundled with Zinder v0.40.1 and v0.41.0 | 3,676,768 |
+| [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0), bundled with Zinder v0.40.1 through v0.41.1 | 3,676,768 |
 | [Zakura 1.9.x](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,678,627 |
 | [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) | 3,680,355 |
 | [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) | 3,777,123 |

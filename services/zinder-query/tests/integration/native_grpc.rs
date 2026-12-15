@@ -1600,6 +1600,131 @@ fn error_reason(status: &Status) -> Option<ops::ErrorReason> {
 }
 
 #[tokio::test]
+async fn chain_events_survive_upgrade_holds_but_observe_reorg_halts_between_polls()
+-> eyre::Result<()> {
+    use zinder_runtime::{Readiness, ReadinessState};
+    use zinder_testkit::UNDECODABLE_TEST_BRANCH_ID;
+
+    let (adapter, _store, _ingest) = native_adapter().await?;
+    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
+    let adapter = adapter.with_traffic_readiness(readiness.clone());
+    let mut events = ChainIndexService::chain_events(
+        &adapter,
+        Request::new(chain::ChainEventsRequest {
+            start: Some(event_stream_start_message(
+                &EventStreamStartPosition::EarliestRetained,
+            )),
+            family: chain::ChainEventStreamFamily::Visible as i32,
+        }),
+    )
+    .await?
+    .into_inner();
+
+    readiness.set(ReadinessState::upgrade_not_decodable(
+        ops::UpgradeNotDecodableDetail {
+            height: 2,
+            consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+            transaction_version: None,
+        },
+        Some(1),
+    ));
+    let first = events
+        .next()
+        .await
+        .ok_or_else(|| eyre!("missing retained event"))??;
+    assert_eq!(first.event_sequence, 1);
+
+    readiness.set(ReadinessState::reorg_window_exceeded(
+        1_001,
+        1_000,
+        Some(1_000),
+        Some(1),
+    ));
+    readiness.set(ReadinessState::ready(Some(1)));
+    let status = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await?
+        .and_then(Result::err)
+        .ok_or_else(|| eyre!("chain event stream missed the writer halt"))?;
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_native_error_reason(&status, ops::ErrorReason::ReorgWindowExceeded)?;
+    assert!(events.next().await.is_none());
+    assert_ne!(earliest_chain_event_cursor(&adapter).await?, [] as [u8; 0]);
+    Ok(())
+}
+
+/// A halt that clears between polls still ends an open `FollowBlocks` stream.
+#[tokio::test]
+async fn follow_blocks_survives_upgrade_holds_but_ends_on_reorg_halts() -> eyre::Result<()> {
+    use zinder_runtime::{Readiness, ReadinessState};
+    use zinder_testkit::UNDECODABLE_TEST_BRANCH_ID;
+
+    let (adapter, _store, _ingest) = native_adapter().await?;
+    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
+    let adapter = adapter
+        .with_follow_idle_interval(Duration::from_millis(50))
+        .with_traffic_readiness(readiness.clone());
+    let mut open = follow_blocks_from_height_one(&adapter).await?;
+    next_follow_step(&mut open).await?;
+
+    readiness.set(ReadinessState::upgrade_not_decodable(
+        ops::UpgradeNotDecodableDetail {
+            height: 2,
+            consensus_branch_id: UNDECODABLE_TEST_BRANCH_ID,
+            transaction_version: None,
+        },
+        Some(1),
+    ));
+    next_follow_step(&mut open).await?;
+
+    readiness.set(ReadinessState::reorg_window_exceeded(
+        1_001,
+        1_000,
+        Some(1_000),
+        Some(1),
+    ));
+    let opened_during_halt = follow_blocks_from_height_one(&adapter).await?;
+    readiness.set(ReadinessState::ready(Some(1)));
+    for mut ended in [open, opened_during_halt] {
+        let status = tokio::time::timeout(Duration::from_secs(5), ended.next())
+            .await?
+            .and_then(Result::err)
+            .ok_or_else(|| eyre!("a follow stream missed the writer halt"))?;
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_native_error_reason(&status, ops::ErrorReason::ReorgWindowExceeded)?;
+        assert!(ended.next().await.is_none());
+    }
+
+    let mut recovered = follow_blocks_from_height_one(&adapter).await?;
+    next_follow_step(&mut recovered).await?;
+    Ok(())
+}
+
+type FollowSteps = Pin<Box<dyn Stream<Item = Result<chain::FollowBlocksStep, Status>> + Send>>;
+
+/// Opens a visible-family `FollowBlocks` stream on the adapter, past the
+/// listener's traffic gate.
+async fn follow_blocks_from_height_one(
+    adapter: &NativeServingAdapter,
+) -> eyre::Result<FollowSteps> {
+    Ok(ChainIndexService::follow_blocks(
+        adapter,
+        Request::new(chain::FollowBlocksRequest {
+            start: Some(chain::follow_blocks_request::Start::FromHeight(1)),
+            family: chain::ChainEventStreamFamily::Visible as i32,
+        }),
+    )
+    .await?
+    .into_inner())
+}
+
+/// Requires the stream's next item to be a step rather than its end.
+async fn next_follow_step(steps: &mut FollowSteps) -> eyre::Result<chain::FollowBlocksStep> {
+    Ok(tokio::time::timeout(Duration::from_secs(5), steps.next())
+        .await?
+        .ok_or_else(|| eyre!("the follow stream ended"))??)
+}
+
+#[tokio::test]
 async fn native_grpc_service_streams_chain_events_from_the_store() -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
 

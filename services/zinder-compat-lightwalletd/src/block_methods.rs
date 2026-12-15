@@ -391,16 +391,11 @@ impl BlockMethods {
         })
     }
 
-    /// Ends an open `method` stream whose answers depend on the chain tip
-    /// with the refusal of [`Self::admit_chain_tip_answer`] once the
-    /// canonical writer holds below a block it cannot decode.
-    pub(crate) fn end_chain_tip_stream_on_upgrade_hold<Message: Send + 'static>(
+    pub(crate) fn watch_writer_park(
         &self,
-        stream: crate::grpc::GrpcStream<Message>,
         method: &'static str,
-    ) -> crate::grpc::GrpcStream<Message> {
-        zinder_runtime::end_chain_tip_stream_on_upgrade_hold(
-            stream,
+    ) -> zinder_runtime::WriterParkWatch {
+        zinder_runtime::WriterParkWatch::new(
             self.serving_readiness.as_ref(),
             WalletRpcMetricsLayer::Lightwalletd,
             method,
