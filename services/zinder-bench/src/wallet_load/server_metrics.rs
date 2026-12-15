@@ -852,31 +852,57 @@ mod tests {
         }
     }
 
+    async fn metrics_endpoint(delta: u32) -> std::io::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/metrics", listener.local_addr()?);
+        tokio::spawn(async move {
+            for reading in [10, 10 + delta] {
+                let (mut socket, _) = listener.accept().await?;
+                let _ = socket.read(&mut [0_u8; 512]).await?;
+                let body = format!(
+                    "HTTP/1.0 200 OK\r\n\r\nprocess_cpu_seconds_total {reading}\n\
+                    zinder_store_settled_segment_pread_bytes_total{{kind=\"shielded\"}} {reading}\n\
+                    zinder_query_tree_state_replay_refusals_total{{reason=\"waiters_full\"}} {reading}\n"
+                );
+                socket.write_all(body.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        Ok(url)
+    }
+
+    #[tokio::test]
+    async fn slot_sampling_excludes_a_slow_opening_gateway_scrape()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reader = metrics_endpoint(2).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}/metrics", listener.local_addr()?);
+        let slow_scrape = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let _ = socket.read(&mut [0_u8; 512]).await?;
+            tokio::time::sleep(super::HELD_SLOTS_READ_INTERVAL).await;
+            let released = std::time::Instant::now();
+            socket
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\nprocess_cpu_seconds_total 1\n")
+                .await?;
+            Ok::<_, std::io::Error>(released)
+        });
+
+        let observation =
+            super::StageObservation::start(Some(&reader), Some(&gateway), None).await?;
+        assert!(observation.gateway.is_some());
+        let sampler = observation.reader.ok_or("no reader metrics")?.held_slots;
+        let released = slow_scrape.await??;
+        assert!(sampler.started >= released);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stage_scrapes_attribute_cpu_and_admission_refusals()
     -> Result<(), Box<dyn std::error::Error>> {
-        async fn endpoint(delta: u32) -> std::io::Result<String> {
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
-            let url = format!("http://{}/metrics", listener.local_addr()?);
-            tokio::spawn(async move {
-                for reading in [10, 10 + delta] {
-                    let (mut socket, _) = listener.accept().await?;
-                    let _ = socket.read(&mut [0_u8; 512]).await?;
-                    let body = format!(
-                        "HTTP/1.0 200 OK\r\n\r\nprocess_cpu_seconds_total {reading}\n\
-                        zinder_store_settled_segment_pread_bytes_total{{kind=\"shielded\"}} {reading}\n\
-                        zinder_query_tree_state_replay_refusals_total{{reason=\"waiters_full\"}} {reading}\n"
-                    );
-                    socket.write_all(body.as_bytes()).await?;
-                }
-                Ok::<_, std::io::Error>(())
-            });
-            Ok(url)
-        }
-
-        let reader = endpoint(2).await?;
-        let gateway = endpoint(1).await?;
-        let node = endpoint(3).await?;
+        let reader = metrics_endpoint(2).await?;
+        let gateway = metrics_endpoint(1).await?;
+        let node = metrics_endpoint(3).await?;
         let observation =
             super::StageObservation::start(Some(&reader), Some(&gateway), Some(&node)).await?;
         let (observed, error, cpu) = observation.finish().await;

@@ -160,7 +160,8 @@ impl Fixture {
                 pool_types: Vec::new(),
             }),
         };
-        let mut history_blocks = Vec::with_capacity(expected.history.len());
+        let history_limit = expected.history.len() + 1;
+        let mut history_blocks = Vec::with_capacity(history_limit);
         let history_count = calls::stream_each(
             recorder,
             "GetTaddressTransactions",
@@ -168,6 +169,9 @@ impl Fixture {
             client.get_taddress_transactions(filter),
             |tx| {
                 history_blocks.push(tx);
+                if history_blocks.len() == history_limit {
+                    return ControlFlow::Break(());
+                }
                 ControlFlow::Continue(())
             },
         )
@@ -433,6 +437,18 @@ mod tests {
                 assert!(rpc["ok_seconds"][p].is_number());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_stops_at_the_first_excess_row() -> Result<(), Box<dyn Error>> {
+        let (success, report) = restore_report(|server| {
+            server.transparent_txs.resize(3, RawTransaction::default());
+        })
+        .await?;
+        assert!(!success);
+        assert_eq!(report["wallet_failures"]["history_mismatch"], 1);
+        assert_eq!(report["wallet_results"][0]["terminal"]["history_count"], 2);
         Ok(())
     }
 
