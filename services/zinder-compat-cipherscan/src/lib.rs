@@ -21419,13 +21419,16 @@ mod tests {
 
         assert_eq!(before_nu8.active_upgrade, NetworkUpgrade::Nu7);
         assert_eq!(cipherscan_upgrade_name(before_nu8.active_upgrade), "NU7");
-        assert_eq!(halving_json(&before_nu8)["fundingStreams"], json!(0.04166666));
-        assert_eq!(halving_json(&before_nu8)["lockbox"], json!(0.06249999));
+        assert_eq!(
+            halving_json(&before_nu8)["fundingStreams"],
+            json!(0.041_666_66)
+        );
+        assert_eq!(halving_json(&before_nu8)["lockbox"], json!(0.062_499_99));
 
         assert_eq!(from_nu8.active_upgrade, NetworkUpgrade::Nu8);
         assert_eq!(cipherscan_upgrade_name(from_nu8.active_upgrade), "NU8");
         assert_eq!(halving_json(&from_nu8)["fundingStreams"], json!(0.0));
-        assert_eq!(halving_json(&from_nu8)["lockbox"], json!(0.10416665));
+        assert_eq!(halving_json(&from_nu8)["lockbox"], json!(0.104_166_65));
         assert_eq!(
             halving_json(&from_nu8)["minerReward"],
             halving_json(&before_nu8)["minerReward"]
