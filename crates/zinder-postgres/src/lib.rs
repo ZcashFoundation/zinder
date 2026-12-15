@@ -28,7 +28,8 @@ mod writer_mempool;
 mod writer_sql;
 
 pub use connection::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT, PostgresPoolConfig,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT,
+    PostgresPoolConfig, PostgresProbePool,
 };
 pub use error::{PostgresSnapshotInvalidation, PostgresStoreError, redact_postgres_url};
 pub use mempool::{

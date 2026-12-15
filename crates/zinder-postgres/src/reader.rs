@@ -33,7 +33,9 @@ use zinder_store::{
     TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
-use crate::connection::{PostgresClientPool, PostgresPoolConfig, check_read_cancellation};
+use crate::connection::{
+    PostgresClientPool, PostgresPoolConfig, PostgresProbePool, check_read_cancellation,
+};
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
     decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention,
@@ -201,7 +203,25 @@ pub async fn probe_ready_store(
     pool_config: &PostgresPoolConfig,
     expected_network: Network,
 ) -> Result<bool, PostgresStoreError> {
-    let pool = PostgresClientPool::new(pool_config.clone())?;
+    let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+    probe_ready_store_with_pool(&pool, expected_network).await
+}
+
+impl PostgresProbePool {
+    /// Probes whether this pool's canonical schema exists and holds a READY
+    /// baseline for `expected_network`, reusing pooled connections.
+    pub async fn probe_ready_store(
+        &self,
+        expected_network: Network,
+    ) -> Result<bool, PostgresStoreError> {
+        probe_ready_store_with_pool(self.inner(), expected_network).await
+    }
+}
+
+async fn probe_ready_store_with_pool(
+    pool: &PostgresClientPool,
+    expected_network: Network,
+) -> Result<bool, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     let expected_net = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
     let table_name = format!("{schema}.store_metadata");
@@ -257,10 +277,10 @@ pub async fn probe_ready_store_summary(
     expected_network: Network,
     configured_reorg: zinder_store::CanonicalReorgPolicy,
 ) -> Result<Option<zinder_store::CanonicalReadyStoreSummary>, PostgresStoreError> {
-    if !probe_ready_store(pool_config, expected_network).await? {
+    let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+    if !probe_ready_store_with_pool(&pool, expected_network).await? {
         return Ok(None);
     }
-    let pool = PostgresClientPool::new(pool_config.clone())?;
     let state = load_admitted_state_at_epoch(
         &pool,
         pool.schema_name(),

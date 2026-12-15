@@ -117,6 +117,39 @@ pub(crate) struct PostgresClientPool {
     inner: Arc<PoolInner>,
 }
 
+/// Reusable bounded PostgreSQL connection pool for readiness probes and schema
+/// initialization without rebuilding TLS roots or TCP connections per poll.
+#[derive(Clone, Debug)]
+pub struct PostgresProbePool {
+    pool: PostgresClientPool,
+}
+
+impl PostgresProbePool {
+    /// Validates pool configuration and TLS certificates synchronously without
+    /// dialing PostgreSQL.
+    pub fn new(config: PostgresPoolConfig) -> Result<Self, PostgresStoreError> {
+        PostgresClientPool::new(config).map(|pool| Self { pool })
+    }
+
+    /// Validates pool configuration and initializes TLS certificates off async
+    /// worker threads without dialing PostgreSQL.
+    pub async fn new_async(config: PostgresPoolConfig) -> Result<Self, PostgresStoreError> {
+        PostgresClientPool::new_async(config)
+            .await
+            .map(|pool| Self { pool })
+    }
+
+    /// Returns the validated schema name configured on this probe pool.
+    #[must_use]
+    pub fn schema_name(&self) -> &str {
+        self.pool.schema_name()
+    }
+
+    pub(crate) const fn inner(&self) -> &PostgresClientPool {
+        &self.pool
+    }
+}
+
 struct PoolInner {
     schema_name: String,
     prepared: PreparedPostgresEndpoint,

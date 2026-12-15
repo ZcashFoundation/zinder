@@ -35,7 +35,7 @@ Inside those presets, Zinder separates storage writes from reads cleanly. A depl
 | Role | What it does | Writes | Reads | Presets |
 | --- | --- | --- | --- | --- |
 | `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC, and optionally Indexer gRPC ([node source boundary](node-source-boundary.md)) | All |
-| `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store | Canonical store, ingest control | `wallet`, `explorer` |
+| `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store (RocksDB primary or `[wallet.postgres]` schema) | Canonical store and ingest control (on RocksDB); canonical PostgreSQL schema and segment store (on PostgreSQL) | `wallet`, `explorer` (RocksDB); `zinder run projector` (PostgreSQL) |
 | `zinder-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` |
 | `zinder-query` | Serves the native `ChainIndex` and `WalletIndex` gRPC services on one listener and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast (on `postgres`, the canonical store with the writer's mempool tables, the optional wallet store, and the node, serving `ChainIndex` alone or `ChainIndex` and `WalletIndex` when configured) | `wallet`, `explorer`, and `light-wallet` on `postgres` |
 | `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
@@ -105,7 +105,7 @@ flowchart LR
 Each deployment uses one storage topology ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
 - **`rocksdb`** runs every runtime against stores on one host or `ReadWriteOnce` persistent volume, because a RocksDB secondary reads the primary's files on the same filesystem. It serves every preset.
-- **`postgres`** keeps canonical and mempool state in PostgreSQL and settled segments in object storage. One `zinder index` writer feeds stateless `light-wallet` readers that run on any host, such as Google Cloud Run. The Zcash Foundation's public lightwalletd endpoints run this way.
+- **`postgres`** keeps canonical, mempool, and wallet-projection state in separate PostgreSQL schemas and settled segments in object storage. A fenced `zinder-ingest` writer (`zinder index`) maintains the canonical schema, `zinder-projector` (`zinder run projector`) builds and follows the distinct `[wallet.postgres]` schema under its own `wallet_writer_fence`, and stateless `light-wallet` and canonical `explorer` readers (`zinder serve --readers-only`) run on any host, such as Google Cloud Run. The Zcash Foundation's public lightwalletd endpoints run in the `light-wallet` configuration; full `wallet`-preset serving (`WalletIndex`) on PostgreSQL still waits on `zinder-query` wallet serving and the [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) benchmark gate.
 
 Remote consumers connect over gRPC or REST in both topologies.
 
@@ -115,7 +115,7 @@ flowchart TD
     Disk --> Compose["Linux VM / Compose: zinder-index + zinder-serve --readers-only"]
     Disk --> PaaS["Single-Volume PaaS (Railway): zinder serve"]
     Disk --> K8s["Kubernetes StatefulSet (replicas: 1, ReadWriteOnce PVC)"]
-    Writer["zinder index (one fenced writer)"] --> Postgres["Managed PostgreSQL + S3-compatible segment store"]
+    Writer["zinder index / zinder run projector (fenced canonical + wallet writers)"] --> Postgres["Managed PostgreSQL + S3-compatible segment store"]
     Postgres --> Readers["Stateless zinder serve --readers-only (Cloud Run, Cloudflare Containers, Kubernetes Deployment)"]
 ```
 

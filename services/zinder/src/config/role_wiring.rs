@@ -129,7 +129,6 @@ pub(crate) fn projector(
         storage.initial_catchup_timeout_ms = None;
         storage.secondary_replica_lag_threshold_chain_epochs = None;
         storage.serving_pair_staleness_ceiling_ms = None;
-        config.projector_control = ProjectorControlSection::default();
     } else {
         clear_reader_catchup_fields(storage);
     }

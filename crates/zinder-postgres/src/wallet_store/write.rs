@@ -97,7 +97,7 @@ pub(crate) async fn claim_wallet_writer_fence(
                     })?
                     .ok_or_else(|| PostgresStoreError::WriterFenceLost {
                         expected_term: 0,
-                        reason: "wallet_writer_fence is held by another active owner".to_owned(),
+                        reason: crate::error::ACTIVE_WALLET_FENCE_HELD_REASON.to_owned(),
                     })?;
                 let term = i64_to_u64(updated.get(0), "lease_term")?;
                 Ok((txn, term))

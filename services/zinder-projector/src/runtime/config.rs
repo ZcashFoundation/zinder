@@ -456,11 +456,17 @@ pub(crate) fn load_backup_config(
     let capture_settings = std::env::vars().filter(|(name, _)| {
         name == "ZINDER_NETWORK"
             || name.starts_with("ZINDER_NETWORK_")
+            || name == "ZINDER_STORAGE__ENGINE"
             || name == "ZINDER_PROJECTOR_CONTROL"
             || name.starts_with("ZINDER_PROJECTOR_CONTROL_")
             || name == "ZINDER_STORAGE__DATA_DIR"
     });
     let raw = load_raw_projector_config(config_path, overrides, capture_settings)?;
+    if raw.storage.engine == Some(StorageEngine::Postgres) {
+        return Err(ConfigError::invalid(
+            "zinder backup is unsupported when storage.engine = \"postgres\"; use PostgreSQL backups and segment object-store versioning",
+        ));
+    }
     let storage_data_dir = validate_optional_data_dir(raw.storage.data_dir)?;
     Ok((
         raw.network.resolve()?,
@@ -769,9 +775,12 @@ fn resolve_postgres_backend_config(
     if matches!(
         raw.projector_control.listen_addr,
         zinder_runtime::Toggle::Enabled(_)
-    ) {
+    ) || raw.projector_control.bearer_token.is_some()
+        || raw.projector_control.bearer_token_path.is_some()
+        || raw.projector_control.checkpoint_staging_root.is_some()
+    {
         return Err(ConfigError::invalid(
-            "projector_control is not supported with storage.engine = \"postgres\"",
+            "projector_control is not supported with storage.engine = \"postgres\"; remove [projector_control] settings",
         )
         .into());
     }
@@ -1348,6 +1357,61 @@ mod tests {
             )
             .is_err()
         );
+
+        for (key, value) in [
+            (
+                "ZINDER_PROJECTOR_CONTROL__LISTEN_ADDR",
+                "127.0.0.1:9101".to_owned(),
+            ),
+            (
+                "ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN",
+                "inline-projector-token".to_owned(),
+            ),
+            (
+                "ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN_PATH",
+                "/tmp/projector-token".to_owned(),
+            ),
+            (
+                "ZINDER_PROJECTOR_CONTROL__CHECKPOINT_STAGING_ROOT",
+                "/tmp/projector-checkpoints".to_owned(),
+            ),
+        ] {
+            let mut with_control = base_postgres_projector_env();
+            with_control.push((key.to_owned(), value));
+            let err = super::load_projector_config_with_env(
+                None,
+                super::ProjectorConfigOverrides::default(),
+                with_control,
+            )
+            .err()
+            .map_or_default(|error| error.to_string());
+            assert!(
+                err.contains(
+                    "projector_control is not supported with storage.engine = \"postgres\""
+                ),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_backup_config_rejects_postgres_storage_engine_from_config_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let config_path = scratch.path().join("projector.toml");
+        std::fs::write(
+            &config_path,
+            "[network]\nname = \"zcash-regtest\"\n[storage]\nengine = \"postgres\"\n",
+        )?;
+        let err = super::load_backup_config(
+            Some(config_path),
+            super::ProjectorConfigOverrides::default(),
+        )
+        .err()
+        .ok_or("expected load_backup_config to reject postgres engine")?
+        .to_string();
+        assert!(err.contains("zinder backup is unsupported"), "{err}");
+        Ok(())
     }
 
     #[test]

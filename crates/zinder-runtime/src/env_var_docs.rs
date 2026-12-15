@@ -2680,9 +2680,10 @@ const WALLET_POSTGRES_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Stable slot name for one PostgreSQL wallet projector across restarts. A new \
-                      process with the same name reclaims `wallet_writer_fence` immediately. Omit \
-                      for a random ID per process. Use a nonempty name without control characters \
-                      or surrounding whitespace.",
+                      process with the same name reclaims `wallet_writer_fence` immediately; a \
+                      process with a random or different ID waits with backoff until the prior \
+                      lease expires. Omit for a random ID per process. Use a nonempty name without \
+                      control characters or surrounding whitespace.",
     },
     EnvVarDoc {
         name: "ZINDER_WALLET__POSTGRES__SCHEMA",

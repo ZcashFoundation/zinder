@@ -542,12 +542,15 @@ pub fn resolve_postgres_projector_canonical_reader_storage(
     )?;
     let database_url = match read_override {
         Some(url) => url,
-        None => resolve_required_secret(
+        None => resolve_optional_secret(
             section.write_url.as_ref(),
             section.write_url_path.as_deref(),
-            "storage.postgres.read_url",
+            "storage.postgres.write_url",
             "storage.postgres.write_url_path",
-        )?,
+        )?
+        .ok_or(ConfigError::MissingField {
+            field: "storage.postgres.read_url",
+        })?,
     };
     resolve_postgres_common(section, database_url)
 }
@@ -568,12 +571,15 @@ pub fn resolve_postgres_wallet_writer_storage(
     )?;
     let database_url = match override_url {
         Some(url) => url,
-        None => resolve_required_secret(
+        None => resolve_optional_secret(
             storage.write_url.as_ref(),
             storage.write_url_path.as_deref(),
-            "wallet.postgres.write_url",
+            "storage.postgres.write_url",
             "storage.postgres.write_url_path",
-        )?,
+        )?
+        .ok_or(ConfigError::MissingField {
+            field: "wallet.postgres.write_url",
+        })?,
     };
     let mut resolved = resolve_postgres_common(storage, database_url)?;
     resolved.schema_name = wallet_schema;
@@ -595,12 +601,15 @@ pub fn resolve_postgres_wallet_reader_storage(
     )?;
     let database_url = match override_url {
         Some(url) => url,
-        None => resolve_required_secret(
+        None => resolve_optional_secret(
             storage.read_url.as_ref(),
             storage.read_url_path.as_deref(),
-            "wallet.postgres.read_url",
+            "storage.postgres.read_url",
             "storage.postgres.read_url_path",
-        )?,
+        )?
+        .ok_or(ConfigError::MissingField {
+            field: "wallet.postgres.read_url",
+        })?,
     };
     let mut resolved = resolve_postgres_common(storage, database_url)?;
     resolved.schema_name = wallet_schema;
@@ -1028,6 +1037,80 @@ mod tests {
             resolved.database_url.expose_secret(),
             "postgres://canon_rw@127.0.0.1:5432/zinder"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_postgres_url_mutual_exclusion_and_missing_errors_name_exact_fields()
+    -> Result<(), ConfigError> {
+        let mut storage = PostgresStorageSection {
+            write_url: Some(
+                SecretInput::new("postgres://canon_rw@127.0.0.1:5432/zinder")
+                    .map_err(ConfigError::invalid)?,
+            ),
+            write_url_path: Some(PathBuf::from("/etc/zinder/write_url")),
+            ..PostgresStorageSection::default()
+        };
+        let canon_reader_err = resolve_postgres_projector_canonical_reader_storage(&storage)
+            .err()
+            .ok_or_else(|| ConfigError::invalid("expected mutual exclusion error"))?
+            .to_string();
+        assert!(
+            canon_reader_err.contains("storage.postgres.write_url_path")
+                && canon_reader_err.contains("storage.postgres.write_url")
+                && !canon_reader_err.contains("storage.postgres.read_url"),
+            "{canon_reader_err}"
+        );
+
+        let wallet = WalletPostgresSection::default();
+        let wallet_writer_err = resolve_postgres_wallet_writer_storage(&storage, &wallet)
+            .err()
+            .ok_or_else(|| ConfigError::invalid("expected mutual exclusion error"))?
+            .to_string();
+        assert!(
+            wallet_writer_err.contains("storage.postgres.write_url_path")
+                && wallet_writer_err.contains("storage.postgres.write_url")
+                && !wallet_writer_err.contains("wallet.postgres.write_url"),
+            "{wallet_writer_err}"
+        );
+
+        storage.write_url = None;
+        storage.write_url_path = None;
+        storage.read_url = Some(
+            SecretInput::new("postgres://canon_ro@127.0.0.1:5432/zinder")
+                .map_err(ConfigError::invalid)?,
+        );
+        storage.read_url_path = Some(PathBuf::from("/etc/zinder/read_url"));
+        let wallet_reader_err = resolve_postgres_wallet_reader_storage(&storage, &wallet)
+            .err()
+            .ok_or_else(|| ConfigError::invalid("expected mutual exclusion error"))?
+            .to_string();
+        assert!(
+            wallet_reader_err.contains("storage.postgres.read_url_path")
+                && wallet_reader_err.contains("storage.postgres.read_url")
+                && !wallet_reader_err.contains("wallet.postgres.read_url"),
+            "{wallet_reader_err}"
+        );
+
+        let empty_storage = PostgresStorageSection::default();
+        assert!(matches!(
+            resolve_postgres_projector_canonical_reader_storage(&empty_storage),
+            Err(ConfigError::MissingField {
+                field: "storage.postgres.read_url"
+            })
+        ));
+        assert!(matches!(
+            resolve_postgres_wallet_writer_storage(&empty_storage, &wallet),
+            Err(ConfigError::MissingField {
+                field: "wallet.postgres.write_url"
+            })
+        ));
+        assert!(matches!(
+            resolve_postgres_wallet_reader_storage(&empty_storage, &wallet),
+            Err(ConfigError::MissingField {
+                field: "wallet.postgres.read_url"
+            })
+        ));
         Ok(())
     }
 }

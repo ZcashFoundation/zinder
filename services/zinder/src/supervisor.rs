@@ -274,6 +274,7 @@ enum StartupGate {
     PostgresWalletReady {
         pool_config: zinder_postgres::PostgresPoolConfig,
         network: zinder_core::Network,
+        probe_pool: tokio::sync::OnceCell<zinder_postgres::PostgresProbePool>,
     },
     TcpEndpoint {
         addr: SocketAddr,
@@ -308,6 +309,7 @@ impl StartupGate {
                     (None, Some(wallet_pool)) => Self::PostgresWalletReady {
                         pool_config: zinder_query::build_postgres_pool_config(wallet_pool),
                         network: plan.network,
+                        probe_pool: tokio::sync::OnceCell::new(),
                     },
                     (None, None) => Self::None,
                 }
@@ -644,8 +646,10 @@ async fn wait_for_postgres_store_ready(
     {
         shared_ops.set_stage(StartupStage::CatchingUpWalletProjection);
         let wallet_pool_config = zinder_query::build_postgres_pool_config(wallet_pool_settings);
+        let wallet_probe =
+            zinder_postgres::PostgresProbePool::new_async(wallet_pool_config).await?;
         wait_for_postgres_probe_with(cancel, || {
-            zinder_postgres::probe_ready_wallet_store(&wallet_pool_config, plan.network)
+            wallet_probe.probe_ready_wallet_store(plan.network)
         })
         .await?;
     }
@@ -657,10 +661,9 @@ async fn wait_for_postgres_probe(
     network: zinder_core::Network,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
-    wait_for_postgres_probe_with(cancel, || {
-        zinder_postgres::probe_ready_store(pool_config, network)
-    })
-    .await
+    let canonical_probe =
+        zinder_postgres::PostgresProbePool::new_async(pool_config.clone()).await?;
+    wait_for_postgres_probe_with(cancel, || canonical_probe.probe_ready_store(network)).await
 }
 
 async fn wait_for_postgres_probe_with<F, Fut>(
@@ -680,17 +683,11 @@ where
         match probe {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(
-                error @ (zinder_postgres::PostgresStoreError::Config { .. }
-                | zinder_postgres::PostgresStoreError::Tls { .. }
-                | zinder_postgres::PostgresStoreError::AdmissionRefused { .. }),
-            ) => return Err(SupervisorError::PostgresStoreProbe(error)),
             Err(error) => {
-                tracing::debug!(
-                    target: "zinder::supervisor",
-                    %error,
-                    "transient PostgreSQL readiness probe error; retrying"
-                );
+                let _ = classify_postgres_probe_error(
+                    error,
+                    "transient PostgreSQL readiness probe error; retrying",
+                )?;
             }
         }
         tokio::select! {
@@ -699,6 +696,21 @@ where
             () = tokio::time::sleep(STORE_POLL_INTERVAL) => {}
         }
     }
+}
+
+fn classify_postgres_probe_error(
+    error: zinder_postgres::PostgresStoreError,
+    transient_message: &'static str,
+) -> Result<bool, SupervisorError> {
+    if error.is_fatal_for_reader() || error.is_insufficient_privilege() {
+        return Err(SupervisorError::PostgresStoreProbe(error));
+    }
+    tracing::debug!(
+        target: "zinder::supervisor",
+        %error,
+        "{transient_message}"
+    );
+    Ok(false)
 }
 
 async fn wait_for_store_ready(
@@ -801,18 +813,30 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
         StartupGate::PostgresWalletReady {
             pool_config,
             network,
-        } => Ok(
-            zinder_postgres::probe_ready_wallet_store(pool_config, *network)
+            probe_pool,
+        } => {
+            let pool = match probe_pool
+                .get_or_try_init(|| {
+                    zinder_postgres::PostgresProbePool::new_async(pool_config.clone())
+                })
                 .await
-                .unwrap_or_else(|error| {
-                    tracing::debug!(
-                        target: "zinder::supervisor",
-                        error = %error,
-                        "postgres wallet readiness probe failed; retrying"
+            {
+                Ok(pool) => pool,
+                Err(error) => {
+                    return classify_postgres_probe_error(
+                        error,
+                        "postgres wallet readiness probe pool init failed; retrying",
                     );
-                    false
-                }),
-        ),
+                }
+            };
+            match pool.probe_ready_wallet_store(*network).await {
+                Ok(ready) => Ok(ready),
+                Err(error) => classify_postgres_probe_error(
+                    error,
+                    "postgres wallet readiness probe failed; retrying",
+                ),
+            }
+        }
         StartupGate::TcpEndpoint { addr } => Ok(TcpStream::connect(*addr).await.is_ok()),
     }
 }
@@ -2198,6 +2222,75 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{readyz}");
         assert_eq!(readyz["phase"], "failed", "{readyz}");
         endpoint.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_probe_error_classifier_rejects_fatal_and_privilege_errors() -> eyre::Result<()> {
+        use zinder_postgres::PostgresStoreError;
+
+        let fatal_cases = [
+            PostgresStoreError::Config {
+                reason: "bad config".to_owned(),
+            },
+            PostgresStoreError::Tls {
+                reason: "bad cert".to_owned(),
+            },
+            PostgresStoreError::AdmissionRefused {
+                reason: "wrong network".to_owned(),
+            },
+            PostgresStoreError::NetworkUpgradeScheduleConflict {
+                admitted_revision: 1,
+                canonical_tip_height: zinder_core::BlockHeight::new(5),
+            },
+            PostgresStoreError::WalletProjectionCorrupt {
+                reason: "bad row".to_owned(),
+            },
+            PostgresStoreError::Sql {
+                operation: "probing wallet_control",
+                code: Some("42501".to_owned()),
+                detail: "permission denied for schema wallet".to_owned(),
+            },
+        ];
+        for err in fatal_cases {
+            let classified =
+                classify_postgres_probe_error(err, "postgres wallet readiness probe failed");
+            assert!(
+                matches!(classified, Err(SupervisorError::PostgresStoreProbe(_))),
+                "{classified:?}"
+            );
+        }
+
+        let transient = PostgresStoreError::Connect {
+            operation: "dialing postgres",
+            detail: "connection refused".to_owned(),
+        };
+        assert!(!classify_postgres_probe_error(transient, "retrying")?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_wallet_gate_fails_closed_on_invalid_pool_config() -> eyre::Result<()> {
+        let mut pool_config = zinder_postgres::PostgresPoolConfig::new(
+            secrecy::SecretString::from("not-a-valid-url".to_owned()),
+            "wallet",
+        );
+        pool_config.ssl_mode = zinder_postgres::PostgresSslMode::Disable;
+        let gate = StartupGate::PostgresWalletReady {
+            pool_config,
+            network: zinder_core::Network::ZcashRegtest,
+            probe_pool: tokio::sync::OnceCell::new(),
+        };
+        let outcome = gate_satisfied(&gate).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(SupervisorError::PostgresStoreProbe(
+                    zinder_postgres::PostgresStoreError::Config { .. }
+                ))
+            ),
+            "{outcome:?}"
+        );
         Ok(())
     }
 }

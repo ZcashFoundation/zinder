@@ -5,8 +5,8 @@ use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use zinder_core::Network;
 use zinder_postgres::{
-    PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode, PostgresStoreError,
-    PostgresWalletStore, probe_ready_store,
+    PostgresPoolConfig, PostgresProbePool, PostgresReaderConfig, PostgresSslMode,
+    PostgresStoreError,
 };
 use zinder_runtime::{
     PostgresSslModeSetting, Readiness, ReadinessCause, ReadinessState,
@@ -34,6 +34,9 @@ use crate::postgres_follow::{
     PostgresWalletFollowError, PostgresWalletFollowOptions, PostgresWalletFollowSession,
 };
 
+const INITIAL_FENCE_WAIT_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_FENCE_WAIT_BACKOFF: Duration = Duration::from_secs(1);
+
 pub(super) async fn project_postgres_wallet(
     config: &ProjectorConfig,
     pg: &ProjectorPostgresConfig,
@@ -43,6 +46,15 @@ pub(super) async fn project_postgres_wallet(
 ) -> Result<(), ProjectorError> {
     let canonical_pool = build_postgres_pool_config(&pg.canonical_reader);
     let wallet_pool = build_postgres_pool_config(&pg.wallet_writer);
+    if wallet_pool.schema_name == canonical_pool.schema_name {
+        return Err(PostgresStoreError::Config {
+            reason: format!(
+                "wallet schema '{}' must not match canonical schema '{}'",
+                wallet_pool.schema_name, canonical_pool.schema_name
+            ),
+        }
+        .into());
+    }
     let blob_store = build_segment_blob_store(&pg.segment_store)?;
     let mut canonical_reader_config =
         PostgresReaderConfig::new(canonical_pool.clone(), blob_store, config.network);
@@ -54,8 +66,10 @@ pub(super) async fn project_postgres_wallet(
     };
 
     *active_phase = Some(StartupPhase::OpenStorage.start());
+    let canonical_probe = PostgresProbePool::new_async(canonical_pool.clone()).await?;
+    let wallet_probe = PostgresProbePool::new_async(wallet_pool.clone()).await?;
     if !wait_for_postgres_canonical_ready(
-        &canonical_pool,
+        &canonical_probe,
         config.network,
         pg.secondary_catchup_interval,
         readiness,
@@ -66,44 +80,170 @@ pub(super) async fn project_postgres_wallet(
         return Ok(());
     }
 
-    PostgresWalletStore::ensure_schema_initialized(&wallet_pool, &canonical_pool.schema_name)
+    wallet_probe
+        .ensure_wallet_schema_initialized(&canonical_pool.schema_name)
         .await?;
-    let existing_control =
-        PostgresWalletStore::inspect_control_state(&wallet_pool, config.network).await?;
     complete_pending_phase(active_phase);
     *active_phase = Some(StartupPhase::RecoverState.start());
 
-    let needs_cold_build = match existing_control {
-        None => true,
-        Some(control) => !matches!(control.build_state, WalletProjectionBuildState::Ready(_)),
+    let loop_ctx = PostgresProjectorContext {
+        config,
+        pg,
+        canonical_reader_config: &canonical_reader_config,
+        wallet_pool: &wallet_pool,
+        wallet_probe: &wallet_probe,
+        owner_id: &owner_id,
     };
-    if needs_cold_build {
-        let mut build_options = PostgresWalletBuildOptions::new(
-            canonical_reader_config.clone(),
-            wallet_pool.clone(),
-            owner_id.clone(),
-            config.reorg_window_blocks,
+    run_postgres_projector_loop(&loop_ctx, readiness, cancel, active_phase).await
+}
+
+struct PostgresProjectorContext<'a> {
+    config: &'a ProjectorConfig,
+    pg: &'a ProjectorPostgresConfig,
+    canonical_reader_config: &'a PostgresReaderConfig,
+    wallet_pool: &'a PostgresPoolConfig,
+    wallet_probe: &'a PostgresProbePool,
+    owner_id: &'a str,
+}
+
+impl PostgresProjectorContext<'_> {
+    fn build_options(&self) -> PostgresWalletBuildOptions {
+        let mut opts = PostgresWalletBuildOptions::new(
+            self.canonical_reader_config.clone(),
+            self.wallet_pool.clone(),
+            self.owner_id,
+            self.config.reorg_window_blocks,
         );
-        build_options.max_accounted_reorg_undo_bytes =
-            Some(config.build.max_accounted_reorg_undo_bytes);
-        let built = build_postgres_wallet(build_options, readiness, &cancel).await?;
-        if !built {
+        opts.max_accounted_reorg_undo_bytes =
+            Some(self.config.build.max_accounted_reorg_undo_bytes);
+        opts
+    }
+
+    fn follow_options(&self) -> PostgresWalletFollowOptions {
+        let mut opts = PostgresWalletFollowOptions::new(
+            self.canonical_reader_config.clone(),
+            self.wallet_pool.clone(),
+            self.owner_id,
+        );
+        opts.secondary_catchup_interval = self.pg.secondary_catchup_interval;
+        opts.max_transition_logical_bytes = self.config.follow.max_transition_logical_bytes;
+        opts.max_accounted_reorg_undo_bytes =
+            Some(self.config.build.max_accounted_reorg_undo_bytes);
+        opts
+    }
+}
+
+async fn run_postgres_projector_loop(
+    ctx: &PostgresProjectorContext<'_>,
+    readiness: &Readiness,
+    cancel: CancellationToken,
+    active_phase: &mut Option<StartupPhaseGuard>,
+) -> Result<(), ProjectorError> {
+    let mut fence_wait_delay = INITIAL_FENCE_WAIT_BACKOFF;
+    let mut logged_fence_wait = false;
+    loop {
+        if cancel.is_cancelled() {
             return Ok(());
         }
+        let existing_control = ctx
+            .wallet_probe
+            .inspect_wallet_control_state(ctx.config.network)
+            .await?;
+        let needs_cold_build = match existing_control {
+            None => true,
+            Some(control) => !matches!(control.build_state, WalletProjectionBuildState::Ready(_)),
+        };
+        if needs_cold_build {
+            match build_postgres_wallet(ctx.build_options(), readiness, &cancel).await {
+                Ok(true) => {
+                    fence_wait_delay = INITIAL_FENCE_WAIT_BACKOFF;
+                    logged_fence_wait = false;
+                }
+                Ok(false) => return Ok(()),
+                Err(ProjectorError::PostgresBuild(PostgresWalletBuildError::WalletStore {
+                    source,
+                })) if source.is_active_wallet_fence_held() => {
+                    if !wait_for_wallet_fence_backoff(
+                        ctx.owner_id,
+                        &mut fence_wait_delay,
+                        &mut logged_fence_wait,
+                        readiness,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+
+        match follow_postgres_wallet(
+            ctx.follow_options(),
+            readiness,
+            cancel.clone(),
+            active_phase,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(ProjectorError::PostgresFollow(PostgresWalletFollowError::WalletStore {
+                source,
+            })) if source.is_active_wallet_fence_held() => {
+                if !wait_for_wallet_fence_backoff(
+                    ctx.owner_id,
+                    &mut fence_wait_delay,
+                    &mut logged_fence_wait,
+                    readiness,
+                    &cancel,
+                )
+                .await
+                {
+                    return Ok(());
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
+}
 
-    if cancel.is_cancelled() {
-        return Ok(());
+async fn wait_for_wallet_fence_backoff(
+    owner_id: &str,
+    delay: &mut Duration,
+    logged_wait: &mut bool,
+    readiness: &Readiness,
+    cancel: &CancellationToken,
+) -> bool {
+    if *logged_wait {
+        tracing::debug!(
+            target: "zinder::projector",
+            event = "postgres_wallet_fence_held_retrying",
+            owner_id,
+            delay_ms = delay.as_millis(),
+            "wallet_writer_fence still held by another active owner; retrying"
+        );
+    } else {
+        tracing::info!(
+            target: "zinder::projector",
+            event = "postgres_wallet_fence_held_waiting",
+            owner_id,
+            "wallet_writer_fence is held by another active owner; waiting with backoff"
+        );
+        *logged_wait = true;
     }
-
-    let mut follow_options =
-        PostgresWalletFollowOptions::new(canonical_reader_config, wallet_pool, owner_id);
-    follow_options.secondary_catchup_interval = pg.secondary_catchup_interval;
-    follow_options.max_transition_logical_bytes = config.follow.max_transition_logical_bytes;
-    follow_options.max_accounted_reorg_undo_bytes =
-        Some(config.build.max_accounted_reorg_undo_bytes);
-
-    follow_postgres_wallet(follow_options, readiness, cancel, active_phase).await
+    readiness.set(ReadinessState::syncing(None, None, None));
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => return false,
+        () = tokio::time::sleep(*delay) => {}
+    }
+    *delay = (*delay * 2).min(MAX_FENCE_WAIT_BACKOFF);
+    true
 }
 
 async fn follow_postgres_wallet(
@@ -122,9 +262,14 @@ async fn follow_postgres_wallet(
         Ok(session) => session,
         Err(PostgresWalletFollowError::Cancelled) if cancel.is_cancelled() => return Ok(()),
         Err(error) => {
-            readiness.set(ReadinessState::not_ready(
-                ReadinessCause::StorageUnavailable,
-            ));
+            if !matches!(
+                &error,
+                PostgresWalletFollowError::WalletStore { source } if source.is_active_wallet_fence_held()
+            ) {
+                readiness.set(ReadinessState::not_ready(
+                    ReadinessCause::StorageUnavailable,
+                ));
+            }
             return Err(error.into());
         }
     };
@@ -176,13 +321,19 @@ async fn build_postgres_wallet(
         }
         Err(PostgresWalletBuildError::Cancelled) if cancel.is_cancelled() => Ok(false),
         Err(error) => {
-            if matches!(
+            let fence_held = matches!(
                 &error,
-                PostgresWalletBuildError::WalletStore { source } if source.is_fatal_for_writer()
-            ) || matches!(
-                &error,
-                PostgresWalletBuildError::CanonicalFenceMismatch { .. }
-            ) {
+                PostgresWalletBuildError::WalletStore { source } if source.is_active_wallet_fence_held()
+            );
+            if !fence_held
+                && (matches!(
+                    &error,
+                    PostgresWalletBuildError::WalletStore { source } if source.is_fatal_for_writer()
+                ) || matches!(
+                    &error,
+                    PostgresWalletBuildError::CanonicalFenceMismatch { .. }
+                ))
+            {
                 readiness.set(ReadinessState::not_ready(
                     ReadinessCause::StorageUnavailable,
                 ));
@@ -193,7 +344,7 @@ async fn build_postgres_wallet(
 }
 
 async fn wait_for_postgres_canonical_ready(
-    canonical_pool: &PostgresPoolConfig,
+    canonical_probe: &PostgresProbePool,
     network: Network,
     poll_interval: Duration,
     readiness: &Readiness,
@@ -207,7 +358,7 @@ async fn wait_for_postgres_canonical_ready(
         let probe = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(false),
-            probe = probe_ready_store(canonical_pool, network) => probe,
+            probe = canonical_probe.probe_ready_store(network) => probe,
         };
         match probe {
             Ok(true) => return Ok(true),
@@ -215,7 +366,7 @@ async fn wait_for_postgres_canonical_ready(
                 if !logged_wait {
                     tracing::info!(
                         target: "zinder::projector",
-                        schema = %canonical_pool.schema_name,
+                        schema = %canonical_probe.schema_name(),
                         "waiting for PostgreSQL canonical store to become ready"
                     );
                     logged_wait = true;

@@ -1324,30 +1324,113 @@ attempts, including retries.
 
 ### PostgreSQL wallet projection
 
-The `zinder-postgres` wallet schema (`WALLET_SCHEMA_FORMAT_VERSION = 6`)
-stores settled state in `settled_*` tables and unsettled or displaced live
-blocks in `live_block` with `ON DELETE CASCADE` child deltas. Each `live_block`
-row carries `source_sequence_digest_before`, `source_sequence_digest_after`, and
-`same_block_created_outpoints` so `PostgresWalletSnapshot` can reconstruct
-`WalletReorgUndo` rows without storing a separate undo table.
+#### Wallet schema and roles
+
+The `zinder-postgres` wallet schema (`WALLET_SCHEMA_FORMAT_VERSION = 6`) lives
+in `[wallet.postgres].schema` (defaulting to `wallet`) and must stay distinct
+from `[storage.postgres].schema` (both configuration resolution and runtime
+startup reject matching schema names). It defines three least-privilege roles in
+`WALLET_ROLE_INVENTORY`: `SchemaOwner` (DDL ownership), `WalletWriter`
+(`zinder-projector`, DML on wallet tables and `SELECT` on canonical read tables,
+no DDL authority), and `Reader` (`SELECT`-only across wallet tables and
+canonical admission metadata).
+
+On startup, `ensure_wallet_schema_initialized` checks `to_regclass` for
+`wallet_control` and every required table in `WALLET_REQUIRED_TABLES`. When the
+schema is pre-provisioned by `SchemaOwner`, `WalletWriter` admits it without
+issuing DDL and checks `schema_version` and `value_encoding_version`. When
+absent or empty, the projector creates the schema (if needed) and tables
+automatically.
+
+Settled projection state lives in `settled_unspent_output`,
+`settled_spent_output`, `settled_address_tx_chunk` (packing up to 128 entries of
+40 bytes each), `settled_address_balance`, and `settled_block_hash`. Unsettled
+and displaced live blocks live in `live_block` with `ON DELETE CASCADE` child
+tables (`live_created_output`, `live_spent_output`, `live_address_transaction`,
+and `live_address_balance_delta`). Each `live_block` row carries
+`source_sequence_digest_before`, `source_sequence_digest_after`, and
+`same_block_created_outpoints` so `PostgresWalletSnapshot` reconstructs
+`WalletReorgUndo` rows without a separate undo table. Displaced `live_block`
+rows remain readable (`displaced = TRUE`) for concurrent pinned snapshots until
+`prune_displaced_live_blocks` deletes rows at `height <= settled_tip_height`
+past the grace period. `wallet_control` row 1 stores the network,
+`supported_reorg_depth`, `writer_generation`, `build_state`, logical family row
+counts, and `WalletProjectionAccumulator` (from which `projection_digest` is
+derived on read).
 
 `PostgresWalletSnapshot` opens at the current READY `source_tip` (`open`) or at
 a retained historical or displaced tip (`open_at_tip`), and `PostgresWalletStore`
 wraps it with a `PostgresWalletWriterFence` for `WalletTransitionStore` writes,
-fenced `initialize_checkpointed`, and `prune_displaced_live_blocks` (which
-deletes only displaced rows at `height <= settled_tip_height` past the grace
-period). Every read runs in a `REPEATABLE READ READ ONLY` transaction that
-verifies the pinned fork back to `settled_tip`; separate snapshot calls do not
-share one database snapshot, so multi-read planning must go through
-`read_transaction` (which caches the pinned fork's block hashes once per
-transaction, passes `block_hash = ANY(...)` to queries, aggregates
-`reorg_undo_logical_bytes` in one query, continues to validate `wallet_control`
-and `pinned_tip` on every SQL statement, and can retry once on `SQLSTATE
-40001`). `read_control`
-supports only snapshots admitted at the current tip and refuses historical pins
-with `PostgresStoreError::InvalidRequest`. Wallet adapter failures surface as
+fenced `initialize_checkpointed`, and `prune_displaced_live_blocks`. Every read
+runs in a `REPEATABLE READ READ ONLY` transaction that verifies the pinned fork
+back to `settled_tip`; separate snapshot calls do not share one database
+snapshot, so multi-read planning goes through `read_transaction` (which caches
+the pinned fork's block hashes once per transaction, passes
+`block_hash = ANY(...)` to queries, aggregates `reorg_undo_logical_bytes` in one
+query, validates `wallet_control` and `pinned_tip` on every SQL statement, and
+retries once on `SQLSTATE 40001`). `read_control` supports only snapshots
+admitted at the current tip and refuses historical pins with
+`PostgresStoreError::InvalidRequest`. Wallet adapter failures surface as
 `PostgresStoreError::WalletContract`, `WalletSnapshotInvalidated`,
 `WalletWriterGenerationMismatch`, `WalletTransitionRejected`, and
 `WalletProjectionCorrupt`.
 
-The PostgreSQL follower (`PostgresWalletFollowSession`) keeps a READY wallet at the canonical tip under its own `wallet_writer_fence`. Each transition plans from the wallet's admitted source position, applies an append, a reorg rollback plus winning-branch replay, or a settlement in one fenced transaction, publishes the next READY evidence with a compare-and-swap writer generation, and prunes displaced live blocks after commit. It parks without mutating the wallet when the canonical event floor has passed its cursor (`WalletRebuildRequired`) or a transition exceeds the logical-byte limit, and it resumes from the last READY generation after a restart. A lost commit response is resolved by re-admitting the wallet and adopting the transition when it is durable.
+#### Wallet writer fence
+
+`wallet_writer_fence` (singleton row `id = 1` in the wallet schema) serializes
+all wallet writes (`begin_cold_build`, `apply_transition_batch_async`,
+`initialize_checkpointed`, and `prune_displaced_live_blocks`). Each row tracks
+`owner_id`, `instance_id` UUID, monotonic `lease_term`, and database-clock
+`lease_expires_at`. `zinder-projector` takes `owner_id` from
+`wallet.postgres.writer_id` when configured, or generates a random per-process
+`zinder-projector-<hex>` ID.
+
+Both cold build and continuous following claim a 30-second lease and renew it on
+a background heartbeat every 10 seconds (`lease_ttl / 3`, minimum 250 ms). A new
+process sharing the same `wallet.postgres.writer_id` reclaims the slot
+immediately and advances `lease_term`, fencing out the previous process. When
+another active owner holds a non-expired lease (for example, after an ungraceful
+restart with a random or different `writer_id`), `zinder-projector` waits with
+exponential backoff (100 ms up to 1 second), reports `Syncing` readiness, and
+honors cancellation instead of exiting. Once a process holds the fence, losing
+that lease to expiration or preemption mid-build or mid-follow is fatal: the
+projector marks readiness `StorageUnavailable` and exits with `WriterFenceLost`.
+
+#### Build-then-follow lifecycle
+
+Under `storage.engine = "postgres"`, `zinder-projector` reuses two
+`PostgresProbePool` instances (for `[storage.postgres]` and `[wallet.postgres]`)
+through the following lifecycle:
+
+1. **Schema and canonical readiness**: Refuses identical canonical and wallet
+   schema names, polls canonical readiness via `probe_ready_store` (failing
+   immediately on fatal admission errors such as wrong network, and retrying
+   recoverable connection or `StoreNotReady` errors while reporting `Syncing`
+   or `StorageUnavailable`), and runs `ensure_wallet_schema_initialized`.
+2. **State inspection**: Reads `wallet_control` via `inspect_wallet_control_state`.
+   An absent row or `BUILD_STATE_BUILDING` enters cold build; `BUILD_STATE_READY`
+   skips directly to continuous following.
+3. **Fenced cold build**: `build_postgres_wallet_from_canonical_with_cancellation`
+   admits a fixed READY canonical snapshot, verifies the replay contract and
+   reorg depth, claims `wallet_writer_fence`, truncates any partial prior
+   `BUILDING` rows, writes `BUILD_STATE_BUILDING`, and replays settled and live
+   chunks within `max_transition_logical_bytes` (adaptively splitting dense
+   chunks). Only the final batch reaching `visible_tip` transitions
+   `wallet_control` atomically to `BUILD_STATE_READY` with full
+   `WalletProjectionReadyEvidence`, after which the build releases
+   `wallet_writer_fence`. Cooperative cancellation before `READY` leaves
+   `BUILD_STATE_BUILDING` intact and releases the fence so a subsequent run
+   rebuilds cleanly.
+4. **Fenced continuous following**: `PostgresWalletFollowSession` claims
+   `wallet_writer_fence`, admits the READY wallet and canonical reader, aligns
+   cursors, and loops on `secondary_catchup_interval` (default 250 ms) or
+   external wake hints. Each transition plans from the wallet's admitted source
+   position, applies an append, a reorg rollback plus winning-branch replay, or
+   a settlement in one fenced compare-and-swap transaction (advancing
+   `writer_generation`), and prunes displaced live blocks past the grace period.
+   The follower retries recoverable canonical refresh errors with backoff while
+   preserving the last READY generation, parks without mutating the wallet when
+   the canonical event floor has passed its cursor (`WalletRebuildRequired`) or a
+   transition exceeds `max_transition_logical_bytes`
+   (`WalletTransitionLimitExceeded`), and releases `wallet_writer_fence` on
+   orderly shutdown.

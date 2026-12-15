@@ -51,7 +51,7 @@ use zinder_wallet_projection::{
 };
 
 use crate::PostgresStoreError;
-use crate::connection::{PostgresClientPool, PostgresPoolConfig};
+use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool};
 use crate::wallet_schema::validate_postgres_identifier;
 use crate::wallet_store::codec::{decode_height_key, decode_lock_hash_key};
 
@@ -1517,9 +1517,10 @@ impl PostgresWalletStore {
         pool_config: &PostgresPoolConfig,
         canonical_schema: &str,
     ) -> Result<(), PostgresStoreError> {
-        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
-        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-        crate::wallet_schema::ensure_wallet_schema_initialized(&pool, canonical_schema).await
+        let probe = PostgresProbePool::new_async(pool_config.clone()).await?;
+        probe
+            .ensure_wallet_schema_initialized(canonical_schema)
+            .await
     }
 
     /// Inspects `wallet_control` row 1 without requiring `BUILD_STATE_READY`.
@@ -1530,9 +1531,8 @@ impl PostgresWalletStore {
         pool_config: &PostgresPoolConfig,
         expected_network: Network,
     ) -> Result<Option<WalletStoreControlRecord>, PostgresStoreError> {
-        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
-        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-        read::inspect_wallet_control_state(&pool, expected_network).await
+        let probe = PostgresProbePool::new_async(pool_config.clone()).await?;
+        probe.inspect_wallet_control_state(expected_network).await
     }
 
     /// Releases `wallet.wallet_writer_fence` if it is still held by `fence`.
@@ -2028,6 +2028,43 @@ async fn read_encoded_in_txn(
     }
 }
 
+impl PostgresProbePool {
+    /// Ensures the PostgreSQL wallet schema and required tables exist using
+    /// this reusable probe pool.
+    pub async fn ensure_wallet_schema_initialized(
+        &self,
+        canonical_schema: &str,
+    ) -> Result<(), PostgresStoreError> {
+        let _ = validate_postgres_identifier(self.schema_name(), "wallet schema name")?;
+        crate::wallet_schema::ensure_wallet_schema_initialized(self.inner(), canonical_schema).await
+    }
+
+    /// Inspects `wallet_control` row 1 without requiring `BUILD_STATE_READY`,
+    /// reusing pooled connections.
+    pub async fn inspect_wallet_control_state(
+        &self,
+        expected_network: Network,
+    ) -> Result<Option<WalletStoreControlRecord>, PostgresStoreError> {
+        let _ = validate_postgres_identifier(self.schema_name(), "wallet schema name")?;
+        read::inspect_wallet_control_state(self.inner(), expected_network).await
+    }
+
+    /// Probes whether this pool's wallet schema exists and holds a READY wallet
+    /// projection for `expected_network`, reusing pooled connections.
+    pub async fn probe_ready_wallet_store(
+        &self,
+        expected_network: Network,
+    ) -> Result<bool, PostgresStoreError> {
+        let Some(control) = self.inspect_wallet_control_state(expected_network).await? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            control.build_state,
+            WalletProjectionBuildState::Ready(_)
+        ))
+    }
+}
+
 /// Probes whether `pool_config`'s wallet schema exists and holds a READY
 /// wallet projection for `expected_network`.
 ///
@@ -2038,15 +2075,8 @@ pub async fn probe_ready_wallet_store(
     pool_config: &PostgresPoolConfig,
     expected_network: Network,
 ) -> Result<bool, PostgresStoreError> {
-    let Some(control) =
-        PostgresWalletStore::inspect_control_state(pool_config, expected_network).await?
-    else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        control.build_state,
-        WalletProjectionBuildState::Ready(_)
-    ))
+    let probe = PostgresProbePool::new_async(pool_config.clone()).await?;
+    probe.probe_ready_wallet_store(expected_network).await
 }
 
 fn map_postgres_or_contract_error(
