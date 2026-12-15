@@ -250,6 +250,7 @@ macro_rules! chain_index_conformance {
             chain_events_resume_point_answers_from_the_served_fence,
             a_pin_on_a_replaced_epoch_answers_from_its_chain_or_is_refused,
             a_cached_tree_state_at_a_replaced_pin_answers_as_a_block_read,
+            an_unpinned_cached_unsettled_tree_state_follows_a_reorg,
             an_empty_subtree_root_read_at_a_replaced_pin_answers_as_a_block_read,
             every_stored_chain_read_answers_from_the_served_chain,
             every_chain_index_answer_states_its_coverage,

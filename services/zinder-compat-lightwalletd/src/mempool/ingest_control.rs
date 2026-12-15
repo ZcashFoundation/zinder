@@ -19,9 +19,8 @@
 //!
 //! With N concurrent lightwalletd `GetMempoolStream` clients there are N
 //! concurrent `IngestControl` `MempoolEvents` subscriptions multiplexed over
-//! the cached channel. Operators capping the public lightwalletd surface
-//! (Caddy, nginx) bound N at the proxy edge; Zinder does not enforce a
-//! process-wide cap.
+//! the cached channel. Operators can bound N at the NGINX edge. Zinder
+//! does not enforce a process-wide cap.
 //! [`spawn_ingest_control_tip_change_publisher`] runs a separate session-per-
 //! reconnect loop for `VisibleChainEvents`, replaying the retained window so a
 //! writer or network interruption cannot hide a tip change from an already-

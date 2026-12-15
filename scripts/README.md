@@ -32,7 +32,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-changelog.sh](test-changelog.sh) | Self-tests changelog fragment validation and release prep scripts |
 | [test-deployment-admission.sh](test-deployment-admission.sh) | Self-tests deployment admission checks against passing and failing deployment fixtures |
 | [test-pir-replica.py](test-pir-replica.py) | Checks replica resource limits, shard assignment, readiness, and encrypted probe selection offline |
-| [test-compat-lightwalletd-caddyfile.sh](test-compat-lightwalletd-caddyfile.sh) | Validates the reference Caddyfile and checks its TLS protocols, readiness gate, and upstream forwarding with Docker |
+| [test-compat-lightwalletd-nginx.mjs](test-compat-lightwalletd-nginx.mjs) | Tests the NGINX wallet edge over HTTP/2 with Node.js and Docker |
 | [test-native-systemd-config.sh](test-native-systemd-config.sh) | Checks that the shipped native systemd configuration uses distinct loopback listeners |
 | [test-native-systemd-regtest.sh](test-native-systemd-regtest.sh) | Installs a GNU/Linux archive on a disposable systemd host and probes its services against the CI Regtest chain |
 | [test-crate-file-boundary.py](test-crate-file-boundary.py) | Builds a scratch workspace under `.tmp/` that includes another crate's files and checks that `check-crate-file-boundary.py` rejects each read |
@@ -101,7 +101,7 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | [load-nu8-regtest-chain.sh](load-nu8-regtest-chain.sh) | Loads the NU8 Regtest chain fixture into a fresh node on its schedule, replaying the transactions from NU8 onward at their original heights |
 | [mine-live-regtest.sh](mine-live-regtest.sh) | Advances blocks on a live Regtest Zebra or Zakura stack |
 | [observability-smoke.sh](observability-smoke.sh) | Smoke-tests Prometheus scrape targets, Grafana dashboards, and alert rules |
-| [prepare-wallet-tls-smoke.py](prepare-wallet-tls-smoke.py) | Prepares local Caddy TLS config and smoke checks for wallet endpoints |
+| [prepare-wallet-tls-smoke.py](prepare-wallet-tls-smoke.py) | Prepares local NGINX TLS config and smoke checks for wallet endpoints |
 | [report-publication-delay.py](report-publication-delay.py) | Measures block-tip to served-epoch publication delay across streams and readers |
 | [run-wallet-lifecycle.py](run-wallet-lifecycle.py) | Drives automated wallet sync and spend lifecycle scenarios against Zinder |
 | [test-container-resource-evidence.sh](test-container-resource-evidence.sh) | Tests container resource-usage evidence capture and threshold validation |
@@ -113,7 +113,7 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | [test-wallet-lifecycle.py](test-wallet-lifecycle.py) | Unit-tests `run-wallet-lifecycle.py` |
 | [trace-wallet-endpoint.py](trace-wallet-endpoint.py) | Captures diagnostic gRPC/HTTP traces against a live wallet endpoint |
 | [verify-nu8-regtest.sh](verify-nu8-regtest.sh) | Starts Zinder against an NU8 Regtest node and compares its answers with the node's, one line per NU8 outcome |
-| [verify-wallet-tls.sh](verify-wallet-tls.sh) | Verifies TLS, ALPN (`h2`), HTTP/2, and gRPC-Web headers on a public proxy |
+| [verify-wallet-tls.sh](verify-wallet-tls.sh) | Checks local TLS trust, ALPN, and wallet RPCs against a frozen reader |
 | [wallet-lifecycle.example.json](wallet-lifecycle.example.json) | Example lifecycle scenario manifest for `run-wallet-lifecycle.py` |
 
 ## Benchmarks & Chain Fixtures

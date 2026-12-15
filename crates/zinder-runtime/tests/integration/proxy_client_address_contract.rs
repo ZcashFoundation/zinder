@@ -2,7 +2,7 @@
 //!
 //! A listener that trusts [`PROXY_CLIENT_ADDRESS_HEADER`] lets whoever sets
 //! the header choose the client its requests count against. The reference
-//! Caddy template must therefore replace the header on the requests it
+//! NGINX template must therefore replace the header on the requests it
 //! forwards to the gRPC listener, the TLS runbook must stop every listener's
 //! trust before restoring a proxy configuration that passes client headers
 //! on, and it must name every network that reaches the listener without the
@@ -18,7 +18,7 @@ use std::{fs, path::PathBuf};
 use eyre::{Result, ensure, eyre};
 use zinder_runtime::{ENVIRONMENT_VARIABLES, PROXY_CLIENT_ADDRESS_HEADER};
 
-const CADDYFILE: &str = include_str!("../../../../deploy/compat-lightwalletd.Caddyfile");
+const NGINX_CONFIG: &str = include_str!("../../../../deploy/compat-lightwalletd.nginx.conf");
 const TLS_RUNBOOK: &str = include_str!("../../../../docs/runbooks/exposing-over-tls.md");
 const BASE_COMPOSE_FILE: &str = "docker-compose.yml";
 
@@ -53,51 +53,31 @@ fn wallet_serving_compose_files() -> Result<Vec<(String, String)>> {
     Ok(files)
 }
 
-/// The lines inside a Caddy block, without its opening and closing lines.
-fn caddy_block<'a>(lines: impl Iterator<Item = &'a str>, prefix: &str) -> Result<Vec<&'a str>> {
-    let mut lines = lines
-        .map(str::trim)
-        .skip_while(|line| !(line.starts_with(prefix) && line.ends_with('{')));
-    lines
-        .next()
-        .ok_or_else(|| eyre!("the Caddy template has no {prefix} block"))?;
-    let mut depth = 1_usize;
-    let mut block = Vec::new();
-    for line in lines {
-        // Placeholders such as `{http.request.remote}` open and close on one
-        // line, so only block braces change the depth.
-        depth = (depth + line.matches('{').count())
-            .checked_sub(line.matches('}').count())
-            .ok_or_else(|| eyre!("unbalanced braces in the Caddy template at {line:?}"))?;
-        if depth == 0 {
-            return Ok(block);
-        }
-        block.push(line);
-    }
-    Err(eyre!("the Caddy template's {prefix} block never closes"))
-}
-
-/// Checks that the gRPC upstream block replaces the client address header
-/// with the address of the wallet's own connection.
-fn replaces_the_client_address_header_upstream(caddyfile: &str) -> Result<()> {
-    let directives = caddy_block(caddyfile.lines(), "reverse_proxy h2c://")?
-        .into_iter()
-        .filter(|line| line.starts_with("header_up"))
-        .collect::<Vec<_>>();
-    let [directive] = directives.as_slice() else {
-        return Err(eyre!(
-            "the gRPC upstream block sets {} upstream headers; expected one: {directives:?}",
-            directives.len()
-        ));
-    };
-    // `header_up <name> <value>` replaces what the client sent. A `+name`
-    // would append to it, and the client's own value would reach Zinder.
-    let fields = directive.split_whitespace().collect::<Vec<_>>();
+fn replaces_the_client_address_header_upstream(config: &str) -> Result<()> {
+    let (_, location) = config
+        .split_once("location ~ ^/cash")
+        .ok_or_else(|| eyre!("missing wallet location"))?;
+    let (wallet, _) = location
+        .split_once("\n        }")
+        .ok_or_else(|| eyre!("unclosed wallet location"))?;
     ensure!(
-        matches!(fields.as_slice(), [_, name, "{http.request.remote}"]
-            if name.eq_ignore_ascii_case(PROXY_CLIENT_ADDRESS_HEADER)),
-        "the gRPC upstream block must replace {PROXY_CLIENT_ADDRESS_HEADER} with the client \
-         connection's address: {directive}"
+        wallet.contains("grpc_pass grpc://127.0.0.1:9067;"),
+        "missing wallet upstream"
+    );
+    let values = wallet
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == "grpc_set_header"
+                && fields
+                    .next()?
+                    .eq_ignore_ascii_case(PROXY_CLIENT_ADDRESS_HEADER))
+            .then(|| fields.collect::<Vec<_>>())
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        values == [["$wallet_peer;"]],
+        "replace {PROXY_CLIENT_ADDRESS_HEADER} once with the wallet peer"
     );
     Ok(())
 }
@@ -177,60 +157,42 @@ fn index_networks(compose: &str) -> Result<Vec<&str>> {
 }
 
 #[test]
-fn the_caddy_template_replaces_the_header_the_listener_reads() -> Result<()> {
-    replaces_the_client_address_header_upstream(CADDYFILE)
+fn the_nginx_template_replaces_the_header_the_listener_reads() -> Result<()> {
+    replaces_the_client_address_header_upstream(NGINX_CONFIG)
 }
 
 #[test]
-fn the_caddy_readiness_gate_reuses_a_bounded_pool_for_status_only_probes() -> Result<()> {
-    let gate = caddy_block(
-        CADDYFILE.lines(),
-        "forward_auth 127.0.0.1:{$DEPLOY_SERVE_OPS_HOST_PORT}",
-    )?;
-    for directive in ["uri /readyz", "method HEAD", "header_down -Content-Length"] {
+fn the_nginx_readiness_gate_does_not_cap_concurrent_probes() {
+    for directive in [
+        "worker_processes 1;",
+        "server 127.0.0.1:9108;",
+        "keepalive 16;",
+        "keepalive_timeout 5s;",
+        "auth_request /_ready;",
+        "proxy_method HEAD;",
+        "proxy_pass_request_body off;",
+        "proxy_pass http://reader_ops/readyz;",
+    ] {
         assert!(
-            gate.contains(&directive),
-            "missing readiness directive {directive}"
+            NGINX_CONFIG.lines().any(|line| line.trim() == directive),
+            "missing {directive}"
         );
     }
-    let transport = caddy_block(gate.into_iter(), "transport http ")?;
-    assert!(transport.contains(&"max_conns_per_host 16"));
-    assert!(transport.contains(&"keepalive 5s"));
-    Ok(())
 }
 
 #[test]
 fn a_header_set_outside_the_grpc_upstream_block_does_not_count() {
-    // `forward_auth` takes `header_up` too, but sets it only on the
-    // readiness request, so the wallet's own header reaches Zinder.
-    let caddyfile = "\
-https://example.org:443 {
-\troute {
-\t\tforward_auth 127.0.0.1:9107 {
-\t\t\turi /readyz
-\t\t\theader_up X-Zinder-Client-Address {http.request.remote}
-\t\t}
-
-\t\treverse_proxy h2c://127.0.0.1:{$DEPLOY_COMPAT_HOST_PORT} {
-\t\t\tflush_interval -1
-\t\t}
-\t}
-}
-";
-
-    assert_eq!(
-        caddy_block(caddyfile.lines(), "reverse_proxy h2c://").ok(),
-        Some(vec!["flush_interval -1"])
-    );
-    assert!(replaces_the_client_address_header_upstream(caddyfile).is_err());
+    let header = "grpc_set_header X-Zinder-Client-Address $wallet_peer;";
+    let misplaced = format!("{header}\n{}", NGINX_CONFIG.replace(header, ""));
+    assert!(replaces_the_client_address_header_upstream(&misplaced).is_err());
 }
 
 #[test]
 fn the_runbook_stops_trusting_the_header_before_restoring_an_older_proxy() -> Result<()> {
     let rollback = section(TLS_RUNBOOK, "## Roll back the proxy")?;
     let restore = rollback
-        .find("reload Caddy")
-        .ok_or_else(|| eyre!("the rollback never reloads Caddy"))?;
+        .find("reload NGINX")
+        .ok_or_else(|| eyre!("the rollback never reloads NGINX"))?;
     let trust_settings = ENVIRONMENT_VARIABLES
         .iter()
         .filter(|variable| variable.toml_path.ends_with(".trust_proxy_client_address"))
@@ -246,7 +208,7 @@ fn the_runbook_stops_trusting_the_header_before_restoring_an_older_proxy() -> Re
             .ok_or_else(|| eyre!("the rollback never turns {name} off"))?;
         ensure!(
             distrust < restore,
-            "the rollback must turn {name} off before Caddy loads an older configuration, \
+            "the rollback must turn {name} off before NGINX loads an older configuration, \
              which passes a client's own header on"
         );
     }

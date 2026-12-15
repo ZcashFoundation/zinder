@@ -78,7 +78,11 @@ Prometheus and Grafana.
 
 ## TLS reverse proxy
 
-A public Zinder endpoint terminates TLS, enforces per-client request/stream limits, restricts routes to explicit service methods plus `GET /status`, and checks internal `/readyz` at an edge proxy such as NGINX (`nginx:stable-alpine`). See [compat-lightwalletd.Caddyfile](compat-lightwalletd.Caddyfile) and [Exposing over TLS](../docs/runbooks/exposing-over-tls.md) for the legacy Caddy loopback reference template.
+NGINX is the production and reference proxy for public wallet endpoints.
+The [single-reader configuration](compat-lightwalletd.nginx.conf) terminates
+TLS, limits calls and streams per IP, checks private readiness, and exposes
+only listed wallet methods and `GET /status`. Follow [Exposing over TLS](../docs/runbooks/exposing-over-tls.md#production-proxy-setup)
+before enabling trust in forwarded client addresses.
 
 Zinder can also terminate TLS itself; see [Public gRPC TLS](../docs/reference/configuration.md#public-grpc-tls). Responses are uncompressed unless you opt in; see [Response compression](../docs/reference/configuration.md#response-compression).
 

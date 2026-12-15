@@ -21,6 +21,7 @@ Check that `network` is `zcash-testnet` and `status` is `ready` before you [read
 
 - [Run a wallet server](runbooks/deploying.md#personal-node-compose) alongside a synced archive Zebra node.
 - [Choose what to index](runbooks/deploying.md#step-1-choose-a-preset) for a wallet, app, or explorer.
+- [Set up NGINX](runbooks/exposing-over-tls.md#production-proxy-setup) to serve wallets over TLS and limit requests per client.
 - [Share a PostgreSQL index across regions](runbooks/deploying.md#stateless-readers-on-postgresql) for `light-wallet` servers.
 
 Zinder is in alpha. Pin a release and check the [upgrade instructions](runbooks/deploying-on-a-vm.md#upgrade-restart-and-roll-back) before changing versions.

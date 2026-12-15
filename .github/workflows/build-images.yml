@@ -17,7 +17,7 @@ on:
       - "deploy/docker-compose.tor.yml"
       - "deploy/profiles/**"
       - "deploy/systemd/**"
-      - "deploy/compat-lightwalletd.Caddyfile"
+      - "deploy/compat-lightwalletd.nginx.conf"
       - "deploy/release-images.json"
       - "deploy/kubernetes/**"
       - "scripts/validate-deployment-admission.sh"

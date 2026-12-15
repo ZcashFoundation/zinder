@@ -1,7 +1,6 @@
 # Exposing over TLS
 
-Zinder can terminate TLS on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners. Use an edge proxy for managed certificate
-issuance, HTTP/3, and per-client request-rate limits. Keep ops, control, and
+Zinder can terminate TLS on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners. Use the [NGINX reference](#production-proxy-setup) for a public wallet edge with per-client limits. Keep ops, control, and
 observability ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
 ## Choose a certificate trusted by wallets
@@ -43,10 +42,11 @@ if the combined explorer preset uses either listener as an upstream.
 
 Start Zinder and verify the gRPC listener from a client that trusts the
 certificate and uses its hostname. For a private CA, pass the CA bundle
-with `grpcurl -cacert`.
+with `grpcurl -cacert`. Run the examples from the repository root to use the local protocol files.
 
 ```bash
-grpcurl lightwalletd.example.org:9067 \
+grpcurl -import-path crates/zinder-proto/proto/compat/lightwalletd -proto service.proto \
+  lightwalletd.example.org:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 
@@ -60,7 +60,7 @@ Keep the leaf private key when renewing, for example with
 before changing the leaf key. zingolib proposes pinning the leaf SPKI for its
 default indexer name. [zingolib pinning proposal](https://github.com/zingolabs/zingolib/pull/3054).
 
-Replace the PEM files after renewal. Reload Caddy if it terminates TLS.
+Replace the PEM files after renewal. Reload NGINX if it terminates TLS.
 Built-in TLS picks up file changes within 60 seconds. On Unix you can reload
 immediately by sending `SIGHUP` to the `zinder serve` supervisor PID after the
 listener starts serving. The supervisor forwards the signal to serving roles
@@ -86,68 +86,56 @@ previous valid material while you correct the files.
 
 ## Production proxy setup
 
-This Caddy example terminates TLS on port `443`, checks `/readyz` for each new
-call, and forwards h2c to a plaintext Zinder listener on host loopback. It
-replaces `X-Zinder-Client-Address` so Zinder can apply its receive limits per
-client connection. Keep built-in TLS disabled for the backends in this example.
-
-The shipped template covers the lightwalletd `CompactTxStreamer` listener only.
-[Expose the native endpoint too](#expose-the-native-endpoint-too) adds a site
-block for the native query listener or `ExplorerQuery`.
+Use [the standalone NGINX configuration](../../deploy/compat-lightwalletd.nginx.conf)
+for one lightwalletd-compatible reader. It terminates TLS on TCP port 443,
+checks readiness for each wallet call, and forwards HTTP/2 without TLS (h2c)
+to loopback. It allows the wallet methods except `Ping`, browser preflights
+on those routes, and `GET /status`. Reflection and private ops routes stay
+closed. The example uses a supplied certificate and does not advertise HTTP/3.
 
 ### Prerequisites
 
-- All `/readyz` endpoints return `200` ([Initial sync](initial-sync.md)) on the host loopback ports in [Processes and canonical ports](deploying.md#what-you-deploy).
-- A public DNS name (`A` and optional `AAAA` records) pointing to the Caddy host, and a [wallet-trusted certificate](#choose-a-certificate-trusted-by-wallets) for that exact name.
-- Caddy 2 on the Zinder host and `grpcurl` on an external host. For QUIC connection migration, use a Caddy build with quic-go 0.50.0 or later. [quic-go server-side path validation](https://github.com/quic-go/quic-go/releases/tag/v0.50.0).
-- Inbound TCP `443` for HTTP/2 and UDP `443` for HTTP/3 through the host firewall and any network firewall, port forward, or container port mapping in front of Caddy. Keep all other Zinder ports closed externally.
+- Run NGINX on the Zinder host with the SSL, HTTP/2, gRPC, and `auth_request` modules. The example uses `http2 on` (NGINX 1.25.1 or later).
+- Point your DNS A record to that host and allow inbound TCP 443. Add `listen [::]:443 ssl;` and verify IPv6 before publishing an AAAA record.
+- Install a [wallet-trusted certificate](#choose-a-certificate-trusted-by-wallets) and restrict the private key to the NGINX service.
+- Confirm the reader's private `/readyz` returns 200 after [initial sync](initial-sync.md). Leave built-in TLS, PROXY protocol, and header trust off on the loopback gRPC backend during setup.
 
-### Configure Caddy
+### Configure NGINX
 
-`deploy/compat-lightwalletd.Caddyfile` reads these environment variables from Caddy's service environment (restrict the private key and its directory to the Caddy account):
-
-| Variable | Value |
-| --- | --- |
-| `DEPLOY_COMPAT_PUBLIC_FQDN` | Public DNS name, e.g. `lightwalletd.example.org` |
-| `DEPLOY_COMPAT_TLS_CERT_FILE` | Path to certificate chain |
-| `DEPLOY_COMPAT_TLS_KEY_FILE` | Path to private key |
-| `DEPLOY_COMPAT_HOST_PORT` | Compatibility gRPC host port (`9067` Mainnet) |
-| `DEPLOY_SERVE_OPS_HOST_PORT` | Reader ops `/readyz` host port (`9108` under `zinder-serve` / Compose, or `9107` standalone) |
-
-Apply in this exact order so Caddy strips client-supplied headers **before** Zinder trusts `X-Zinder-Client-Address`:
-
-1. Validate the Caddyfile:
-
-   ```bash
-   caddy adapt --config deploy/compat-lightwalletd.Caddyfile \
-     --adapter caddyfile --validate >/dev/null
-   ```
-
-2. Load the config into Caddy (e.g. `caddy reload` or restart the Caddy service).
-3. Verify the isolation requirements in [Keep wallets apart in the receive limit](#keep-wallets-apart-in-the-receive-limit), add `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true` to your Compose runtime `zinder.env` file (or `compat.trust_proxy_client_address = true` outside Compose), and recreate `zinder-serve` (or standalone `zinder-compat-lightwalletd`) using the deployment's `deploy.env` file and `-f` list.
-
-The template sets `auto_https off` and uses the supplied certificate. Follow
-the [renewal steps](#renew-certificates-without-breaking-pinned-clients) when
-replacing it.
-
-The template explicitly sets `protocols h1 h2 h3`. Caddy advertises HTTP/3 on responses over HTTP/2 with an `Alt-Svc` header containing `h3=":443"`. Clients that fall back to HTTP/2 can reach the endpoint over TCP `443` when UDP is blocked. Native gRPC clients that use HTTP/2 continue to negotiate `h2`. [HTTP/3 discovery](https://www.rfc-editor.org/rfc/rfc9114#section-3.1).
-
-An active HTTP/3 stream can survive a network change when the client initiates QUIC connection migration and Caddy can validate and switch to the new path. That path must reach the same Caddy instance. [QUIC connection migration](https://www.rfc-editor.org/rfc/rfc9000#section-9).
+1. Copy the standalone configuration to a dedicated NGINX instance as
+   `/etc/nginx/nginx.conf`. It includes the `events` and `http` sections.
+   Set `server_name`, `ssl_certificate`, and `ssl_certificate_key` to your
+   public hostname and PEM paths. Set `grpc_pass` to the compatibility port
+   (Mainnet `9067`) and `reader_ops` to the ops port (`9108` for `zinder serve`,
+   `9107` standalone). Use the host ports from your deployment.
+2. Review [rate limits](#add-access-control-and-rate-limits). Run `nginx -t`,
+   then start NGINX or run `nginx -s reload` on a running instance.
+3. Check [listener isolation](#keep-wallets-apart-in-the-receive-limit).
+   Only after NGINX replaces the client header on every route, set
+   `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true` in the runtime environment
+   and recreate the reader with the deployment's env file and Compose overlays.
+   For a standalone role, set `compat.trust_proxy_client_address = true` and restart.
+4. [Verify from outside](#verify-from-outside). When adding readers, preserve
+   [connection affinity](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)
+   and probe the reader that will serve the call.
 
 ## Allow client pings through the proxy
 
 Wallets send HTTP/2 keepalive pings on their own schedule, every 15 seconds, every 30 seconds, or every 5 minutes, some while a long range stream is open and some while the connection is idle. Zinder answers these pings at any rate ([Public gRPC listeners](../reference/configuration.md#public-grpc-listeners)). A proxy that terminates HTTP/2 answers them itself, so Zinder never sees them and the proxy's ping policy decides whether the connection survives.
 
-Configure the proxy to accept a client ping every 15 seconds, while a stream is open and while the connection is idle. A proxy that refuses pings sent that often, as a strict ping-enforcement policy does, closes the connection with `GOAWAY` and `too_many_pings`, which ends every stream on it, including parallel `GetBlockRange` streams. The reference Caddyfile sets no ping policy, so it needs no change.
+Configure the proxy to accept a client ping every 15 seconds, while a stream is open and while the connection is idle. A proxy that refuses pings sent that often, as a strict ping-enforcement policy does, closes the connection with `GOAWAY` and `too_many_pings`, which ends every stream on it, including parallel `GetBlockRange` streams. Test both cases after changing edge timeouts.
 
 ## Keep wallets apart in the receive limit
 
 Zinder admits at most 32 requests at once whose message is over 16 KiB, or compressed, and still arriving. Smaller requests take no slot while a 32 MiB process-wide budget covers their decode memory ([Public gRPC listeners](../reference/configuration.md#public-grpc-listeners)). When the slots are full, a request that needs one evicts the oldest slot of the client holding the most slots (strictly more than the requester) or fails with `UNAVAILABLE`.
 
-Because Caddy multiplexes wallets onto a few pooled `h2c` connections, Zinder would otherwise treat every wallet behind Caddy as one client. With `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true` and Caddy setting `X-Zinder-Client-Address` to `{http.request.remote}`, Zinder keys each wallet connection independently:
+The NGINX template replaces `X-Zinder-Client-Address` with the wallet's
+`ip:port` (including brackets around IPv6 addresses). With header trust
+enabled, Zinder can identify the same wallet connection across separate
+upstream connections. This assumes NGINX sees the client directly.
 
-- Caddy must replace `X-Zinder-Client-Address` on every forwarded call as one `ip:port` or bare IP. Missing, repeated, comma-separated, or malformed values fall back to Caddy's own connection and increment `zinder_grpc_proxy_client_address_fallbacks_total` (headerless supervisor `grpc.health.v1.Health/Check` probes use loopback and do not increment it). A proxy forwarding only a bare IP (such as GCP Global External Application Load Balancer) groups all connections from that IP as one client; ensure its replace semantics are `true` so it never appends.
-- Only Caddy (and equally trusted peers) may reach the listening port directly, because Zinder trusts the header from any caller once enabled. In the Compose deployment, every public listener shares `zinder-index`'s network namespace and is directly reachable from:
+- A bare IP groups all connections from that address. Missing, repeated, comma-separated, or malformed values fall back to the proxy connection and increment `zinder_grpc_proxy_client_address_fallbacks_total`. Headerless supervisor health probes are exempt.
+- Only NGINX (and equally trusted peers) may reach the listening port directly, because Zinder trusts the header from any caller once enabled. In the Compose deployment, every public listener shares `zinder-index`'s network namespace and is directly reachable from:
   - host processes via loopback or container addresses;
   - every container on the Compose `node` network (`DEPLOY_NODE_NETWORK`, including the node and any external fallback node networks you attach); and
   - every container on the Compose `observability` network (including Prometheus and Grafana).
@@ -177,11 +165,23 @@ Probe `/readyz` on the private ops port for backend readiness, or send a valid P
 
 ## How readiness reaches wallets
 
-Caddy checks `HEAD /readyz` once per new gRPC call (16 pooled connections, leaving 48 of the 64 ops connections free; 5s idle close before Zinder's 10s idle deadline). A `503` causes Caddy to reject the call (`UNAVAILABLE` to gRPC clients); once admitted, an active block-range stream continues if readiness later changes, while `zinder-compat-lightwalletd` re-checks readiness before starting the RPC handler. Node outages do not drain compatibility ([During a node outage](../reference/readiness.md#during-a-node-outage)).
+NGINX sends an internal `HEAD /readyz` before forwarding each RPC or
+preflight. Only a 2xx response admits the call. A failed readiness probe
+returns HTTP 503 to the client (gRPC `UNAVAILABLE`). The ops upstream keeps
+up to 16 idle connections for five seconds and reuses them; that is an idle
+cache, not an active-connection ceiling, so concurrent probes can open more
+than 16 connections, bounded by `worker_connections` and the ops listener's
+own admission. An admitted stream can continue through a readiness change.
+The compatibility service also checks readiness when the handler starts. See
+[During a node outage](../reference/readiness.md#during-a-node-outage).
 
 ## Add access control and rate limits
 
-The shipped Caddyfile sets no client authentication and no rate limits. Before announcing a public endpoint, configure both in Caddy or your edge gateway, covering new connections and requests. Zinder's own [range admission](../reference/configuration.md#wallet-block-range-admission) limits only block-range calls for each client. Allow one new TLS connection per wallet every 10 seconds, with headroom for short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per syncing wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision).
+The example allows 120 requests per second per source IP with a burst of 160
+and up to 32 concurrent wallet requests per IP. HTTP/2 streams count separately.
+Size these limits for your traffic. Configure new-connection limits and any
+required client authentication separately before announcing the endpoint.
+Zinder's own [range admission](../reference/configuration.md#wallet-block-range-admission) limits only block-range calls for each client. Allow one new TLS connection per wallet every 10 seconds, with headroom for short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per syncing wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision).
 
 <a id="enable-browser-wallets"></a>
 
@@ -189,36 +189,36 @@ The shipped Caddyfile sets no client authentication and no rate limits. Before a
 
 Set the target listener's [`cors_origins`](../reference/configuration.md#browser-access)
 to the browser application's `location.origin` and restart that runtime.
-Forward both OPTIONS preflights and gRPC-Web POST requests through the same
-Caddy site as native gRPC. Keep edge rate limits in the proxy.
+The NGINX wallet route forwards OPTIONS preflights and gRPC-Web POST
+requests. Check the browser network panel for the allowed origin and a
+successful RPC. Verify that `GetBlockRange` advances the scanned height.
 
-If you run a [personal wallet server](deploying.md#connect-a-browser-wallet), allow the browser origin and point Caddy at `127.0.0.1:9067` on the same host. Keep port `9108` private.
+For a [personal wallet server](deploying.md#connect-a-browser-wallet) on Mainnet, point NGINX at `127.0.0.1:9067` on the same host. Keep the ops port `9108` private.
 
-Browsers that negotiate HTTP/3 can send gRPC-Web calls to Caddy over `h3`.
-Caddy forwards the requests to Zinder over `h2c`. In the browser network
-panel, check that preflight grants your origin and that the RPC completes.
-For lightwalletd sync, confirm that `GetBlockRange` advances scanned height.
-Check that the Protocol column shows `h3` after discovery. Block UDP port
-443 on the test client and repeat the call to confirm it also works over
-`h2`.
-
-If preflight fails, check `/readyz` first because Caddy applies
-`forward_auth` to OPTIONS too. Then compare the request's `Origin` header,
-including its port, with the configured origin. If ExplorerQuery requires a
-bearer token, let preflight request the `authorization` header and send the
+If preflight fails, check `/readyz` first. Compare the browser's `Origin`
+including its port with the configured origin. If ExplorerQuery requires
+a bearer token, allow the `authorization` header in preflight and send the
 token on the POST.
 
 ## Expose the native endpoint too
 
-To expose the native query listener or `ExplorerQuery` (with `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or `--preset explorer` on standalone CLI runs), add a site block per service to the Caddyfile with its own DNS name, certificate, `forward_auth` ops port, `reverse_proxy h2c://127.0.0.1:<port>`, and `header_up X-Zinder-Client-Address {http.request.remote}`:
+Use a separate NGINX virtual host and certificate for each service. Replace
+the compatibility allowlist with the exact native methods you intend to
+serve. Keep the readiness gate and header replacement on each route.
+For `zinder serve`, use the shared ops port `9108`. For standalone roles,
+use the corresponding private ops port below.
 
-- **Native query listener** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9106` standalone) and `DEPLOY_QUERY_HOST_PORT` (`9102` Mainnet); once Caddy reloads, set `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.chain.ChainIndex/ServerInfo`. See [Integration surfaces](../reference/integration-surfaces.md).
-- **`ExplorerQuery`:** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9069` standalone) and `DEPLOY_EXPLORER_HOST_PORT` (`9068` Mainnet); once Caddy reloads, set `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.explorer.ExplorerQuery/ServerInfo`.
+| Listener | Mainnet gRPC | Standalone ops | Enable only after isolation and reload |
+| --- | --- | --- | --- |
+| `ChainIndex` and `WalletIndex` | 9102 | 9106 | `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` |
+| `ExplorerQuery` | 9068 | 9069 | `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true` |
+
+Verify `ChainIndex/ServerInfo` or `ExplorerQuery/ServerInfo` on the corresponding host. See [Integration surfaces](../reference/integration-surfaces.md).
 
 ## Verify TLS negotiation
 
 The built-in listener uses rustls with the `ring` provider and negotiates a
-classical group such as `X25519`, which zingolib accepts. Caddy's selection
+classical group such as `X25519`, which zingolib accepts. NGINX's selection
 depends on its TLS stack and settings.
 
 Check the group selected by your endpoint:
@@ -249,22 +249,12 @@ Run from a machine outside the host's network:
 2. Call `GetLightdInfo` over TLS (expect your network and `"taddrSupport": true`):
 
    ```bash
-   grpcurl -d '{}' "$name:443" \
+   grpcurl -import-path crates/zinder-proto/proto/compat/lightwalletd -proto service.proto \
+     -d '{}' "$name:443" \
      cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
    ```
 
-3. With a curl build that reports `HTTP2` and `HTTP3` in `curl --version`, check that the first command reports `HTTP/2` and an `Alt-Svc` header containing `h3=":443"`. The second must report `HTTP/3`. These probes check the edge transport. Use the RPC and browser checks to verify wallet calls.
-
-   ```bash
-   curl --http2 --max-time 10 -sS -D - -o /dev/null \
-     -w 'HTTP/%{http_version}\n' "https://$name/"
-   curl --http3-only --max-time 10 -sS -o /dev/null \
-     -w 'HTTP/%{http_version}\n' "https://$name/"
-   ```
-
-   If HTTP/3 fails while HTTP/2 succeeds, check UDP `443` on each firewall, forwarder, and port mapping. To test fallback, block UDP `443` on the test client and repeat the second command with `--http3` in place of `--http3-only`. It should report `HTTP/2`.
-
-4. Scan every public IP of the host. Confirm only port `443` answers on TCP and UDP and that `grpcurl -plaintext "$name:443" list` fails. All private gRPC, ops, control, and observability ports must be unreachable.
+3. Confirm `curl --fail "https://$name/status"` reports the expected network and preset. Verify `/readyz`, `/metrics`, and unlisted RPCs return 404. Keep gRPC backends, ops, control, and observability ports private.
 
 ## Supported wallets
 
@@ -272,7 +262,7 @@ Wallet apps are supported by name after end-to-end certification ([Claim boundar
 
 ## Roll back the proxy
 
-If a Caddy change or certificate rotation breaks serving, roll back in this order so Zinder stops trusting `X-Zinder-Client-Address` **before** Caddy loads a config that omits `header_up`:
+If a change to NGINX or certificate rotation breaks serving, roll back in this order so Zinder stops trusting `X-Zinder-Client-Address` **before** NGINX loads a configuration that omits header replacement:
 
 1. Set `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=false` (and `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=false` / `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=false` if enabled) in your `zinder.env` file, then recreate the reader service using your `deploy.env` file and `-f` list:
 
@@ -284,7 +274,7 @@ If a Caddy change or certificate rotation breaks serving, roll back in this orde
    ```
 
    Outside Compose, set `trust_proxy_client_address = false`, restart each runtime, and confirm with `--print-config`.
-2. Restore the previous certificate files and Caddyfile, and reload Caddy.
+2. Restore the previous certificate files and NGINX configuration, run `nginx -t`, and reload NGINX.
 3. If no valid certificate is available, stop serving the public name.
 4. Repeat [Verify from outside](#verify-from-outside).
 
@@ -296,18 +286,20 @@ A proxy rollback does not alter Zinder's stores.
 
 ### Verify a local TLS route
 
-For an isolated local fixture, generate a short-lived (2-day) private CA and loopback Caddy config for `localhost` / `127.0.0.1` without touching system trust roots. Prerequisites: Python 3, OpenSSL, Caddy v2, GNU `timeout`, `ripgrep`, and `grpcurl`.
+Run the following from the repository root with Python 3, OpenSSL, NGINX,
+GNU `timeout`, `ripgrep`, and `grpcurl` installed. Start the plaintext
+reader on loopback port 32567 with ops on 32507. The script creates a
+two-day CA for this test only. Use a fresh directory.
 
 ```bash
+mkdir -p .tmp
 python3 scripts/prepare-wallet-tls-smoke.py --output .tmp/wallet-tls \
   --port 32543 --grpc-port 32567 --ops-port 32507
-caddy adapt --config "$PWD/.tmp/wallet-tls/Caddyfile" --adapter caddyfile --validate >/dev/null
-XDG_DATA_HOME="$PWD/.tmp/wallet-tls/data" \
-XDG_CONFIG_HOME="$PWD/.tmp/wallet-tls/config" \
-  caddy run --config "$PWD/.tmp/wallet-tls/Caddyfile" --adapter caddyfile
+nginx -p "$PWD/.tmp/wallet-tls/" -c nginx.conf -e stderr -t
+nginx -p "$PWD/.tmp/wallet-tls/" -c nginx.conf -e stderr -g 'daemon off;'
 ```
 
-In a second terminal against a frozen fixture, verify handshake, CA trust, SNI rejection, and plaintext rejection:
+In a second terminal against a frozen fixture, verify handshake, CA trust, hostname verification, and plaintext rejection:
 
 ```bash
 scripts/verify-wallet-tls.sh .tmp/wallet-tls 32543 32567 .tmp/wallet-tls-receipt
@@ -321,7 +313,7 @@ zinder-bench lightwalletd-wallet-load --endpoint https://127.0.0.1:32543 \
   --workload classic-sdk --wallets 1 --from-height 150 --to-height 150
 ```
 
-Stop Caddy and delete `.tmp/wallet-tls` once finished. Before testing a wallet
+Stop NGINX and delete `.tmp/wallet-tls` once finished. Before testing a wallet
 with this fixture, check its [certificate trust requirements](#choose-a-certificate-trusted-by-wallets).
 
 ### Attribute wallet traffic and exclude fallback
