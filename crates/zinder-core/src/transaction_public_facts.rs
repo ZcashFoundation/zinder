@@ -274,9 +274,13 @@ impl TransactionComponentCounts {
     ///
     /// - zero bytes when the corresponding count is zero;
     /// - non-zero `transparent_pq_input_size_bytes` only for [`TransactionVersion::V7`];
-    /// - at least 41 bytes per pre-v7 input, 43 bytes per v7 legacy or PQ input,
-    ///   and 9 bytes per output; and
-    /// - non-zero legacy and PQ byte totals each fit within `transparent_input_count`.
+    /// - non-zero legacy and PQ byte totals each hold at least one input at
+    ///   their minimum per-input byte floor (`41` bytes for pre-v7 legacy inputs,
+    ///   `43` bytes for v7 legacy and PQ inputs) and `9` bytes per output; and
+    /// - the sum of the per-kind maximum input capacities
+    ///   (`legacy_bytes / min_legacy + pq_bytes / 43`) is at least
+    ///   `transparent_input_count`, while `transparent_input_count` is at least
+    ///   the count of non-zero input parts.
     ///
     /// Stored counts that fail this check are invalid or were written without sizes.
     #[must_use]
@@ -294,18 +298,17 @@ impl TransactionComponentCounts {
             self.transparent_legacy_input_size_bytes == 0
                 && self.transparent_pq_input_size_bytes == 0
         } else {
-            let min_legacy_count = u32::from(self.transparent_legacy_input_size_bytes > 0);
-            let min_pq_count = u32::from(self.transparent_pq_input_size_bytes > 0);
-            let legacy_fits = self.transparent_legacy_input_size_bytes == 0
-                || u64::from(self.transparent_legacy_input_size_bytes) >= min_input_size;
-            let pq_fits = self.transparent_pq_input_size_bytes == 0
-                || u64::from(self.transparent_pq_input_size_bytes) >= MIN_V7_TRANSPARENT_INPUT_SIZE;
-            let total_input_bytes = self.transparent_input_size_bytes();
-            let min_total_bytes = u64::from(self.transparent_input_count) * min_input_size;
-            self.transparent_input_count >= min_legacy_count + min_pq_count
-                && legacy_fits
-                && pq_fits
-                && total_input_bytes >= min_total_bytes
+            let min_legacy_count = u64::from(self.transparent_legacy_input_size_bytes > 0);
+            let min_pq_count = u64::from(self.transparent_pq_input_size_bytes > 0);
+            let max_legacy_count =
+                u64::from(self.transparent_legacy_input_size_bytes) / min_input_size;
+            let max_pq_count =
+                u64::from(self.transparent_pq_input_size_bytes) / MIN_V7_TRANSPARENT_INPUT_SIZE;
+            let total_count = u64::from(self.transparent_input_count);
+            min_legacy_count <= max_legacy_count
+                && min_pq_count <= max_pq_count
+                && min_legacy_count + min_pq_count <= total_count
+                && total_count <= max_legacy_count + max_pq_count
         };
         let outputs_fit = if self.transparent_output_count == 0 {
             self.transparent_output_size_bytes == 0
@@ -769,6 +772,20 @@ mod tests {
         assert!(sized(2, 43, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
         assert!(!sized(1, 43, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
         assert!(!sized(2, 42, 100, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        // Per-kind capacity: 3 inputs cannot fit when 64B legacy + 65B PQ each hold at most 1 input.
+        assert!(!sized(3, 64, 65, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 85, 44, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 44, 85, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 128, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(!sized(3, 0, 128, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        // Valid 3-input minimum-size combinations across legacy and PQ splits.
+        assert!(sized(3, 129, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 86, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 43, 86, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 0, 129, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V7));
+        assert!(sized(3, 123, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(3, 122, 0, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V5));
+        assert!(!sized(3, 82, 43, 0, 0).transparent_sizes_fit_counts(TransactionVersion::V6));
     }
 
     #[test]
