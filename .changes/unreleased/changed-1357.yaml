@@ -1,7 +1,0 @@
-kind: changed
-body: The wallet projection's sorted-record drains reuse one value buffer per drain instead of allocating one per record, and the address-transaction drain holds its canonical value on the stack. Memory budgets, run formats, validators, and exported evidence are unchanged.
-time: 2026-12-15T21:00:17Z
-custom:
-    Bump: patch
-    PR: "1357"
-    Upgrade: compatible

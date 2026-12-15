@@ -1,7 +1,0 @@
-kind: fixed
-body: On RocksDB and PostgreSQL, a mismatch in separately stored header fields now fails the proof or header request while keeping intact blocks and transactions readable. This fix uses the same storage layout and requires no downtime or extra rebuild. To roll it back, redeploy the previous binary for that schema.
-time: 2026-12-15T21:32:20.170531945Z
-custom:
-    Bump: patch
-    PR: "1361"
-    Upgrade: compatible

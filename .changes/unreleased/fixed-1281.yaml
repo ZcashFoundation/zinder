@@ -1,7 +1,0 @@
-kind: fixed
-body: 'PostgreSQL ChainIndex, lightwalletd compatibility, and Explorer readers refuse requests with `REORG_WINDOW_EXCEEDED` while a recorded deep-fork halt stands. Open chain and mempool streams end with that reason. Serving resumes after the writer clears the halt. Use the schema 11 rebuild in #1263, including dependent projections. Grant SELECT on `canonical_writer_reorg_halt` to readers and SELECT, INSERT, and UPDATE to the writer. Schedule downtime to switch all roles together. For rollback, use the previous binaries with their matching schema, segment blobs, and projections.'
-time: 2026-12-14T00:49:56.246925688Z
-custom:
-    Bump: patch
-    PR: "1281"
-    Upgrade: canonical-rebuild
