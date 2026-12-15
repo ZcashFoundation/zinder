@@ -1,0 +1,7 @@
+kind: added
+body: The Zinder site brings the landing page, wallet connection guide, operator handbook, and indexer comparison together.
+time: 2026-12-15T17:07:30Z
+custom:
+    Bump: patch
+    PR: "1350"
+    Upgrade: compatible

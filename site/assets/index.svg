@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="index" viewBox="0 0 640 520" width="640" height="520">
+  <defs>
+    <linearGradient id="stock" x1="0" x2="1" y1=".1" y2=".8">
+      <stop stop-color="#fcfaf5"/>
+      <stop offset=".76" stop-color="#edece8"/>
+      <stop offset="1" stop-color="#d3d0c9"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#c1bdb5"/>
+      <stop offset=".15" stop-color="#e7e5df"/>
+      <stop offset=".96" stop-color="#c3c0ba"/>
+      <stop offset="1" stop-color="#787572"/>
+    </linearGradient>
+    <linearGradient id="ember" x1=".2" y1=".2" x2=".8" y2=".9">
+      <stop stop-color="#ff995b"/>
+      <stop offset=".31" stop-color="#ff853d"/>
+      <stop offset=".81" stop-color="#eb5a1a"/>
+      <stop offset="1" stop-color="#a43604"/>
+    </linearGradient>
+    <linearGradient id="fall" x2="0" y2="1">
+      <stop stop-color="#101012" stop-opacity="0"/>
+      <stop offset="1" stop-color="#101012" stop-opacity=".48"/>
+    </linearGradient>
+    <pattern id="holes" width="12" height="21" patternUnits="userSpaceOnUse">
+      <rect width="5" height="11" y="5" rx=".8" fill="#222226"/>
+    </pattern>
+    <pattern id="dots" width="6" height="6" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#121a1f"/>
+    </pattern>
+    <filter id="shade" x="-.25" y="-.45" width="1.5" height="2">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <rect id="sheet" width="304" height="201" rx="8" fill="url(#edge)" stroke="#464542" stroke-width="1.15"/>
+    <g id="quire">
+      <use href="#sheet" x="30" y="-25.2"/>
+      <use href="#sheet" x="24" y="-20.16"/>
+      <use href="#sheet" x="18" y="-15.12"/>
+      <use href="#sheet" x="12" y="-10.08"/>
+      <use href="#sheet" x="6" y="-5.04"/>
+      <use href="#sheet"/>
+    </g>
+    <path id="divider" d="M0 9Q0 0 9 0H295Q304 0 304 9V192Q304 201 295 201H9Q0 201 0 192Z"/>
+    <path id="tab" d="M0 0h9c9 0 7-25 16-25h79c9 0 7 25 16 25h5"/>
+    <g id="stamp" transform="translate(4.68 26.85) scale(.032 -.032)" fill="#121a1f">
+      <path d="M45 0L0 117 349 549V564H10V675H457L502 558 153 126V111H505V0Z"/>
+      <path d="M648 772l97 -97 -97 -97 -97 97Z" fill="#ca4100"/>
+    </g>
+  </defs>
+
+  <path d="m47 366 308 120 249-110-302-121Z" fill="#100e0b" filter="url(#shade)" opacity=".26"/>
+  <g transform="matrix(1 .4 0 1 43 171)">
+    <g stroke="#353433" stroke-width="1.4" fill="url(#stock)" transform="translate(246 -206.64)">
+      <use href="#divider"/>
+      <use href="#tab" x="178"/>
+    </g>
+    <g font-family="ui-monospace, monospace" font-size="13" fill="#121a1f" text-anchor="middle" font-weight="550">
+      <text x="488" y="-215">3,000,000</text>
+    </g>
+    <use href="#quire" x="210" y="-176.4"/>
+    <use href="#quire" x="174" y="-146.16"/>
+    <use href="#quire" x="138" y="-115.92"/>
+
+    <g transform="translate(126 -179)">
+      <g fill="#a43604" stroke="#7d310f" stroke-width="2" transform="translate(3 -1)">
+        <use href="#divider"/>
+        <use href="#tab" x="81"/>
+      </g>
+      <use href="#divider" fill="url(#ember)" stroke="#8a3712" stroke-width="1.3"/>
+      <use href="#tab" x="81" fill="#ff914e" stroke="#8a3712" stroke-width="1.3"/>
+      <text x="145" y="-8" font-family="ui-monospace, monospace" font-size="13" text-anchor="middle" font-weight="550" fill="#321707">2,000,000</text>
+      <path d="M14 9H290" stroke="#ffd0a1" stroke-width="1.5"/>
+      <rect x="22" y="24" width="258" height="58" fill="url(#dots)" opacity=".35"/>
+      <path d="M24 28h17v12H24zM60 46h24v6H60zM174 34h12v10h-12zM235 28h40v12h-40zM96 40h41v6H96z" fill="#6c2a0c"/>
+      <rect y="30" width="304" height="65" fill="url(#fall)"/>
+    </g>
+
+    <use href="#quire" x="84" y="-70.56"/>
+    <use href="#quire" x="48" y="-40.32"/>
+    <use href="#quire" x="12" y="-10.08"/>
+    <use href="#sheet" x="6" y="-5.04"/>
+    <use href="#divider" fill="url(#stock)" stroke="#262528" stroke-width="1.5"/>
+    <use href="#tab" fill="#fcfaf5" stroke="#262528" stroke-width="1.5"/>
+    <text x="64" y="-8" font-family="ui-monospace, monospace" font-size="13" font-weight="550" fill="#121a1f" text-anchor="middle">1,000,000</text>
+    <use href="#stamp" transform="translate(85 18) scale(3.75)"/>
+    <path d="M22 18v12M22 18h12M282 18v12M282 18h-12" fill="none" stroke="#858480"/>
+    <path d="M21 147H283" stroke="#aeaba5"/>
+    <rect x="24" y="161" width="257" height="23" fill="url(#holes)"/>
+  </g>
+</svg>

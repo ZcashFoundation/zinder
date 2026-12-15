@@ -1,78 +1,47 @@
-# Zinder documentation
+<a id="zinder-documentation"></a>
 
-Pick the section that matches what you are doing. Each page states at the top what it answers and who it is for. For the full sidebar navigation tree, see [SUMMARY.md](SUMMARY.md).
+# Get started with Zinder
 
-## Start & Evaluate
+[Connect your wallet](reference/public-endpoints.md#hosts) to the Zcash Foundation’s public lightwalletd servers without running a node. Before looking up a payment, [check what the server can see](reference/wallet-privacy.md).
 
-- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment profiles, packaging options, and what is supported today versus planned.
-- [Use cases](use-cases.md): consumer integration patterns for light wallets, browser wallets, native backends, payment trackers, faucets, explorers, and wallet SDK tests.
-- [Indexer comparison](reference/indexer-comparison.md): Zinder beside Zebra, Zakura, ztreamer, Zingod, and Go lightwalletd, feature by feature.
-- [How Zinder works](architecture/overview.md): the runtimes, the stores, and how a block becomes a wallet response.
+<a id="start--evaluate"></a>
+<a id="try-zinder"></a>
 
-## Deploy & Operate
+## Check the Testnet server
 
-Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, which wallets each configuration can serve, host sizing, ports, cloud options, and the zero-TOML Docker Compose quickstart (or browse [deploy/README.md](../deploy/README.md)).
+```sh
+curl -fsS https://testnet.lwd.zfnd.org/status
+```
 
-- [Deploying on a VM](runbooks/deploying-on-a-vm.md): Compose + systemd, Zakura, node failover, and `zinder` binary verification.
-- [Deploying the single-volume container](runbooks/deploying-single-volume.md): single-volume `zinder serve` deployments on PaaS platforms (e.g., Railway) and Kubernetes `StatefulSet`.
-- [Exposing over TLS](runbooks/exposing-over-tls.md): NGINX TLS proxy template (HTTP/2), per-client limits, PROXY protocol, and browser origins.
-- [Serve wallets over Tor](runbooks/tor-onion-service.md) with public or private access and see what wallet RPCs disclose.
-- [Pair Zinder with a private query server](runbooks/private-wallet-lookup.md) and check transparent history and transaction display against the chain.
-- [Serve wallets behind an Oblivious HTTP gateway](runbooks/oblivious-http-gateway.md): the backend profile, trusted-aggregator admission, deadlines, and sizing for a gateway such as `zodl-ohttp`.
-- [Initial sync](runbooks/initial-sync.md): first-sync phases, progress metrics, and recovery.
-- [Bulk-catchup resource tuning](runbooks/bulk-catchup-resource-tuning.md): tuning CPU, memory, and sort budgets during construction.
-- [Upgrading the node](runbooks/upgrading-the-node.md): upgrading Zebra or Zakura without rebuilding stores.
-- [Backups and edge snapshots](runbooks/private-backups.md): coherent private backups and `ADR-0024` verified edge-snapshot bootstrap.
+Check that `network` is `zcash-testnet` and `status` is `ready` before you [read the latest block](reference/public-endpoints.md#read-the-latest-block-on-testnet). If the server is still catching up, [check the cause](reference/public-endpoints.md#check-server-status).
 
-## Integrate Clients
+<a id="deploy--operate"></a>
 
-Start with [Integration surfaces](reference/integration-surfaces.md) for protocol selection, client error handling, and the [Rust quickstart](reference/integration-surfaces.md#quickstart).
+## Run a server
 
-- [Public endpoints](reference/public-endpoints.md): the Zcash Foundation's public hosts, their transports, and how clients should use them.
-- [Lightwalletd compatibility](reference/lightwalletd-compatibility.md): `CompactTxStreamer` serving modes, claim boundaries, and method behavior.
-- [Wallet data plane](architecture/wallet-data-plane.md): native `ChainIndex` and `WalletIndex` methods, epoch pinning, and range limits.
-- [Chain events](architecture/chain-events.md): the resumable, reorg-aware event stream.
-- [Explorer plane](architecture/explorer-plane.md): `ExplorerQuery` setup, freshness, privacy refusals, and how Zinder derives paid and conventional fees.
-- [Cipherscan adapter](architecture/cipherscan-adapter.md): REST and WebSocket compatibility for an unchanged Cipherscan UI.
+- [Run a wallet server](runbooks/deploying.md#personal-node-compose) alongside a synced archive Zebra node.
+- [Choose what to index](runbooks/deploying.md#step-1-choose-a-preset) for a wallet, app, or explorer.
+- [Set up NGINX](runbooks/exposing-over-tls.md#production-proxy-setup) to serve wallets over TLS and limit requests per client.
+- [Share a PostgreSQL index across regions](runbooks/deploying.md#stateless-readers-on-postgresql) for `light-wallet` servers.
 
-## Reference
+Zinder is in alpha. Pin a release and check the [upgrade instructions](runbooks/deploying-on-a-vm.md#upgrade-restart-and-roll-back) before changing versions.
 
-- [Configuration](reference/configuration.md): settings, profiles, environment variables, and public listener limits.
-- [Readiness](reference/readiness.md): `/healthz`, `/readyz`, the `/status` summary, gRPC health, and every readiness cause.
-- [Metrics and logs](reference/metrics.md): Prometheus metrics, alert signals, and structured log fields.
-- [Capabilities](reference/capabilities.md): `ServerInfo` capability strings and advertisement rules.
-- [Error vocabulary](reference/error-vocabulary.md): `ErrorInfo` reasons, status codes, and retry dispositions.
-- [Chain data catalog](reference/chain-data-catalog.md): what chain data Zinder stores and which methods serve it.
+<a id="integrate-clients"></a>
+<a id="build-an-application"></a>
 
-## Architecture, ADRs & Contribute
+## Build an app
 
-### Architecture and design decisions
+On RocksDB, choose `wallet` for [payment tracking](architecture/chain-events.md) or `explorer` to add [explorer queries](architecture/explorer-plane.md).
 
-- [Service operations](architecture/service-operations.md): startup phases, shutdown, security boundary, recovery, and runtime images.
-- [Chain ingestion](architecture/chain-ingestion.md): canonical commit pipeline, reorgs, and node failover.
-- [Node source boundary](architecture/node-source-boundary.md): how `zinder-source` talks to Zebra and Zakura.
-- [Storage backend](architecture/storage-backend.md): RocksDB primaries, secondaries, and bounded memory.
-- [Materialized-view plane](architecture/materialized-view-plane.md): rebuildable Explorer views and schema admission.
-- [Public interfaces](architecture/public-interfaces.md): vocabulary spine, naming rules, and wire conventions.
-- [Zcash chain workload eras](architecture/zcash-chain-workload-eras.md): Mainnet density eras for interpreting sync benchmarks.
-- [Architecture decision records](adrs/README.md): why each lasting decision was made, indexed by domain.
+Try the [Rust quickstart](reference/integration-surfaces.md#quickstart) to read the chain tip, or [choose an API](reference/integration-surfaces.md#choose-a-protocol) for your app.
 
-### Contribute and maintainer operations
+<a id="reference"></a>
+<a id="architecture-adrs--contribute"></a>
+<a id="architecture-and-design-decisions"></a>
+<a id="explore-further"></a>
+<a id="contribute-and-maintainer-operations"></a>
+<a id="keeping-the-documentation-useful"></a>
 
-- [Testing](runbooks/testing.md): test tiers, the validation gate, CI, and live node tests.
-- [Scripts index](../scripts/README.md): repository inventory of CI gates, release/SBOM scripts, benchmark runners, and wallet certification harnesses.
-- [Releasing Zinder](runbooks/releasing.md): version bumps, changelogs, signed artifacts, and release recovery.
-- [Measure a wallet-serving deployment](runbooks/serving-census.md): retained-interval availability and telemetry collection.
-- [Compare wallet reader performance](runbooks/wallet-performance-qualification.md): paired reader regression and frozen Testnet benchmarks.
-- [Capturing node fixtures](runbooks/capturing-node-fixtures.md): refreshing checked-in Zakura Regtest fixtures.
-- [Restoring the Mainnet benchmark fixture](runbooks/mainnet-benchmark-fixture.md): bringing up frozen Mainnet GCP snapshots for drills and benchmarks.
-- [Verify the Cipherscan adapter](runbooks/cipherscan-adapter-verification.md): end-to-end verification against a Cipherscan checkout.
+## More guides
 
-## Keeping the documentation useful
-
-- **Describe the code that exists.** Update a page in the same change that alters the behavior it describes. Keep migration history, dated evidence, and commit hashes out; issues and Git history hold those.
-- **One page owns each topic.** Explain a topic once, in the page listed above, and link to it from everywhere else. Do not restate it.
-- **Match the page to the reader's task.** A runbook gives steps and the result that confirms success. A reference page gives facts to look up. An architecture page explains how something works. An ADR records why.
-- **Put the common case first.** Start with what most readers need, in few words. Exceptions and detail come after, under their own headings.
-- **Update an ADR in place** when a decision in its domain changes. Add a new one only for a new domain.
-- **Format for both GitHub and static doc sites.** Keep one `# H1` title per page, use repo-relative `.md` links rather than hardcoded commit URLs, label support status explicitly (`Supported`, `In flight`, or `Planned`), and keep tables narrow enough to scan on a phone.
+[Compare indexers](reference/indexer-comparison.md), [choose an API by task](use-cases.md), check [feature availability](features.md), or explore the [architecture](architecture/overview.md).

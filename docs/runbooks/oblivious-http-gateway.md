@@ -1,14 +1,12 @@
-# Serve wallets behind an Oblivious HTTP gateway
+<a id="serve-wallets-behind-an-oblivious-http-gateway"></a>
 
-ZODL wallets sync through an Oblivious HTTP (OHTTP) gateway by default. An
-independent relay sees each wallet's network address but only sealed bytes.
-The gateway, such as `zodl-ohttp`, opens each request. When it needs an
-upstream answer, it calls a backend over lightwalletd gRPC. This page makes
-Zinder's lightwalletd-compatible listener that backend. Zinder runs no OHTTP itself.
-[ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the
-boundary, and [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
-lists how the listener meets it and whether it is qualified behind a running
-gateway.
+# Use Zinder behind an OHTTP gateway
+
+<!-- description: Set up an Oblivious HTTP gateway and test the path from a wallet through a relay to Zinder. Check what each service can see. -->
+
+Run Zinder as the lightwalletd backend for a separate Oblivious HTTP (OHTTP) gateway such as `zodl-ohttp`. The wallet sends encrypted requests through a relay. The gateway opens them and asks Zinder for data it needs. [Wallet privacy](../reference/wallet-privacy.md#sync-with-ohttp) explains what each service sees.
+
+**Test your route before offering it to wallets.** Zinder served a [Testnet payment](../reference/lightwalletd-compatibility.md#live-testnet-payment-with-the-vizor-wallet-engine) through a simulated relay. Some [dense Mainnet ranges](../reference/lightwalletd-compatibility.md#mainnet-range-results) exceeded the client’s size limit. [Qualify your own route](#qualify-a-route) with independent operators and a released wallet.
 
 ## Before you start
 

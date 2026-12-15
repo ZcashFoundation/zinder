@@ -1,0 +1,76 @@
+/* Kindling. The spark is for the mark and the Zinder series. Use primary for text. */
+:root {
+  --zinder-font-display: "Space Grotesk", system-ui, sans-serif;
+  --zinder-font-body: Inter, system-ui, sans-serif;
+  --zinder-font-mono: "Fira Code", ui-monospace, monospace; /* set font-variant-ligatures: none */
+
+  --zinder-bg: #FAF8F3;
+  --zinder-surface: #FFFFFF;
+  --zinder-surface-2: #EDEEEA;
+  --zinder-border: #D8D9D3;
+  --zinder-border-strong: #727C7F;
+  --zinder-text: #121A1F;
+  --zinder-text-muted: #47535A;
+  --zinder-primary: #A43604;
+  --zinder-primary-contrast: #FFFFFF;
+  --zinder-accent: #00606C;
+  --zinder-spark: #CA4100;
+  --zinder-success: #006940;
+  --zinder-warning: #805100;
+  --zinder-danger: #A3213D;
+  --zinder-info: #275599;
+  --zinder-chart-1: var(--zinder-spark);
+  --zinder-chart-2: #2364A4;
+  --zinder-chart-3: #00796F;
+  --zinder-chart-4: #8659BA;
+  --zinder-chart-5: #986900;
+  --zinder-chart-muted: #757C83;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --zinder-bg: #10171C;
+    --zinder-surface: #182126;
+    --zinder-surface-2: #242F35;
+    --zinder-border: #364249;
+    --zinder-border-strong: #818F96;
+    --zinder-text: #F4F2EA;
+    --zinder-text-muted: #B2BFC1;
+    --zinder-primary: #FF9256;
+    --zinder-primary-contrast: #121A1F;
+    --zinder-accent: #69CDCD;
+    --zinder-spark: #FF853D;
+    --zinder-success: #6BD7A4;
+    --zinder-warning: #FFBE62;
+    --zinder-danger: #FF8F98;
+    --zinder-info: #91B9FF;
+    --zinder-chart-1: var(--zinder-spark);
+    --zinder-chart-2: #74ACFF;
+    --zinder-chart-3: #45C8B2;
+    --zinder-chart-4: #C9B6F9;
+    --zinder-chart-5: #E4BC4C;
+    --zinder-chart-muted: #89939B;
+  }
+}
+:root[data-theme="dark"] {
+  --zinder-bg: #10171C;
+  --zinder-surface: #182126;
+  --zinder-surface-2: #242F35;
+  --zinder-border: #364249;
+  --zinder-border-strong: #818F96;
+  --zinder-text: #F4F2EA;
+  --zinder-text-muted: #B2BFC1;
+  --zinder-primary: #FF9256;
+  --zinder-primary-contrast: #121A1F;
+  --zinder-accent: #69CDCD;
+  --zinder-spark: #FF853D;
+  --zinder-success: #6BD7A4;
+  --zinder-warning: #FFBE62;
+  --zinder-danger: #FF8F98;
+  --zinder-info: #91B9FF;
+  --zinder-chart-1: var(--zinder-spark);
+  --zinder-chart-2: #74ACFF;
+  --zinder-chart-3: #45C8B2;
+  --zinder-chart-4: #C9B6F9;
+  --zinder-chart-5: #E4BC4C;
+  --zinder-chart-muted: #89939B;
+}

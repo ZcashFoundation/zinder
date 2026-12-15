@@ -116,8 +116,7 @@ wraps the `zcash_primitives` (`0.32.0`) transaction
 ([ADR-0006](../adrs/0006-node-source-boundary.md) decision 4). For version 7,
 Zinder reads the ZIP 248 format with group ID `0x8787A320`, post-quantum
 transparent input and output lists, and ZIP 233 NSM value pool deltas (bundle
-type 6). The older `0xFFFFFFF7` placeholder triggers an upgrade hold on this
-branch.
+type 6). The older `0xFFFFFFF7` placeholder triggers an upgrade hold.
 
 When `zebra-chain` refuses a version 7 transaction, the decoder rereads the
 bytes with the ZIP 248 byte layer to name the rule they break. A transaction

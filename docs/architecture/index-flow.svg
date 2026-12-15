@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 442 392" width="442" height="392" role="img" aria-labelledby="title description">
+  <title id="title">One chain index, three RocksDB presets</title>
+  <desc id="description">Zinder reads blocks from Zebra or Zakura. The light-wallet preset serves lightwalletd. The wallet preset adds a local address index and native queries. The explorer preset also serves explorer queries and analytics.</desc>
+  <style>
+    text { font: 17px system-ui, sans-serif; fill: #47535a }
+    .heading { font-size: 19px; font-weight: 650; fill: #121a1f }
+    .preset { font: bold 18px ui-monospace, monospace; fill: #a43604 }
+    .box { fill: #fff; stroke: #727c7f }
+    .index { fill: #fff0e7; stroke: #ca4100 }
+    .branch { fill: none; stroke: #a43604; stroke-width: 2; stroke-linejoin: round }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #b2bfc1 }
+      .heading { fill: #f4f2ea }
+      .preset { fill: #ff9256 }
+      .box { fill: #182126; stroke: #818f96 }
+      .index { fill: #34281f; stroke: #ff9256 }
+      .branch { stroke: #ff9256 }
+    }
+  </style>
+  <path class="branch" d="M221 50v34m-6-7 6 7 6-7m-197 58v216h26m-26-81h26m-26-81h26"/>
+  <rect class="box" x="1" y="1" width="440" height="50" rx="8"/>
+  <text class="heading" x="221" y="33" text-anchor="middle">Zebra or Zakura</text>
+  <rect class="index" x="1" y="85" width="440" height="50" rx="8"/>
+  <text class="heading" x="221" y="117" text-anchor="middle">Zinder builds the chain index</text>
+  <rect class="box" x="56" y="154" width="385" height="70" rx="8"/>
+  <text class="preset" x="72" y="181">light-wallet</text>
+  <text x="72" y="207">Serve wallets over lightwalletd.</text>
+  <rect class="box" x="56" y="235" width="385" height="70" rx="8"/>
+  <text class="preset" x="72" y="262">wallet</text>
+  <text x="72" y="288">Add local address and native queries.</text>
+  <rect class="box" x="56" y="316" width="385" height="70" rx="8"/>
+  <text class="preset" x="72" y="343">explorer</text>
+  <text x="72" y="369">Add explorer queries and analytics.</text>
+</svg>

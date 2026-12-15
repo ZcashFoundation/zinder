@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zinder | Zcash indexer for wallets and explorers</title>
+  <meta name="description" content="Use the Zcash Foundation’s public lightwalletd servers or run Zinder to serve wallets, payment apps, and a block explorer from one index.">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+  <link rel="preload" href="/assets/fonts/SpaceGrotesk-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="/assets/theme.js"></script>
+  <link rel="stylesheet" href="/assets/zinder-tokens.css">
+  <link rel="stylesheet" href="/assets/brand.css">
+  <link rel="stylesheet" href="/assets/home.css">
+  <script src="/assets/copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <nav class="wrap" aria-label="Main">
+      <a class="brand" href="/" aria-label="Zinder home"></a>
+      <a href="/docs/">Docs</a>
+      <a class="wide" href="/docs/reference/indexer-comparison.html">Compare indexers</a>
+      <a class="wide" href="https://perf.zinder.zfnd.org/">Performance</a>
+      <a class="tool" href="https://github.com/ZcashFoundation/zinder" aria-label="Zinder on GitHub" title="Zinder on GitHub">
+        <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#github"/></svg>
+      </a>
+      <label class="appearance" title="Color theme" hidden>
+        <svg class="icon swap" aria-hidden="true"><use href="/assets/icons.svg#sun"/></svg>
+        <svg class="icon swap" aria-hidden="true"><use href="/assets/icons.svg#moon"/></svg>
+        <select id="theme" aria-label="Color theme">
+          <option value="default_theme">System</option>
+          <option value="light">Light</option>
+          <option value="navy">Dark</option>
+        </select>
+      </label>
+    </nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <div class="wrap hero">
+      <div>
+        <h1>One index for Zcash</h1>
+        <p class="lead">Sync your wallet with the Foundation’s public lightwalletd servers, or run Zinder to serve wallets, payment apps, and a block explorer from one index.</p>
+
+        <section id="connect" aria-labelledby="connect-title">
+          <div class="server">
+            <h2 id="connect-title">Zcash Foundation server</h2>
+            <label class="network" hidden>
+              <select id="network" aria-label="Wallet network" autocomplete="off">
+                <option value="https://lwd.zfnd.org">Mainnet</option>
+                <option value="https://testnet.lwd.zfnd.org">Testnet</option>
+              </select>
+              <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#chevron"/></svg>
+            </label>
+          </div>
+          <div class="endpoint" hidden>
+            <code id="address"></code>
+            <button type="button" id="copy">
+              <span class="copy-icon" aria-hidden="true">
+                <svg class="icon swap"><use href="/assets/icons.svg#copy"/></svg>
+                <svg class="icon swap"><use href="/assets/icons.svg#check"/></svg>
+              </span>
+              <span>Copy</span>
+            </button>
+          </div>
+          <noscript>
+            <p>Mainnet <code>https://lwd.zfnd.org</code></p>
+            <p>Testnet <code>https://testnet.lwd.zfnd.org</code></p>
+          </noscript>
+          <p role="status" id="copy-result"></p>
+          <p class="help">Paste into your wallet’s custom server field. <a href="/docs/reference/public-endpoints.html">Setup and privacy</a></p>
+        </section>
+      </div>
+      <img class="index-art" src="/assets/index.svg" width="640" height="520" alt="">
+    </div>
+
+    <div class="wallets" id="wallets">
+      <div class="wrap">
+        <div class="split" id="features">
+          <section aria-labelledby="sync-title">
+            <h2 id="sync-title">Track payments alongside wallet sync</h2>
+            <p>With Zinder’s wallet preset, your app can check a payment’s status and read its block from the same snapshot, even as new blocks arrive. Transparent address lookups stay local.</p>
+            <a class="guide" href="/docs/reference/integration-surfaces.html">Choose an API</a>
+          </section>
+
+          <section aria-labelledby="history-title">
+            <h2 id="history-title">Keep serving blocks during restarts</h2>
+            <p>While your node restarts, wallets can still fetch blocks Zinder has indexed. With the wallet preset, a verified standby can supply new blocks and accept broadcasts.</p>
+            <a class="guide" href="/docs/runbooks/deploying.html#node-failover">Set up node failover</a>
+          </section>
+        </div>
+
+        <section id="privacy" aria-labelledby="privacy-title">
+          <div class="split">
+            <div>
+              <h2 id="privacy-title">Wallet privacy</h2>
+              <p>When you connect directly, the server sees your IP address and any transparent addresses you look up. PIR and OHTTP each need wallet support and a separate service. Changing the server address alone won’t turn them on.</p>
+              <a class="guide" href="/docs/reference/wallet-privacy.html">What the server can see</a>
+            </div>
+            <div>
+              <p><strong>Private information retrieval (PIR)</strong> lets your wallet look up a transparent address without revealing it to the lookup service.</p>
+              <p><strong>Oblivious HTTP (OHTTP)</strong> sends sync requests through a relay so the wallet server can’t see your IP address.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="split" id="deployment" aria-label="Deployment options">
+          <section aria-labelledby="run-title">
+            <h2 id="run-title">RocksDB on one machine</h2>
+            <p>Run Zinder alongside Zebra or Zakura without managing a separate database server. RocksDB keeps the index on local disk, including any address history and explorer data you choose to store.</p>
+            <a class="guide" href="/docs/runbooks/deploying.html#personal-node-compose">Set up a wallet server</a>
+          </section>
+
+          <section aria-labelledby="regions-title">
+            <h2 id="regions-title">PostgreSQL across regions</h2>
+            <p>Add a light wallet server closer to users without rebuilding the index in each region. The servers share one index stored in <a href="/docs/architecture/storage-backend.html#postgresql-engine">PostgreSQL and object storage</a>.</p>
+            <p>The Zcash Foundation uses this setup to <a href="https://forum.zcashcommunity.com/t/serving-zcash-wallets-globally-and-across-continents/59891">serve wallets on three continents</a>.</p>
+            <a class="guide" href="/docs/runbooks/deploying.html#stateless-readers-on-postgresql">Deploy regional wallet servers</a>
+          </section>
+        </section>
+
+        <section id="performance" aria-label="Wallet performance">
+          <section class="split scenario" aria-labelledby="zodl">
+            <div>
+              <h2 id="zodl">ZODL · Syncing 16 wallets at once</h2>
+              <p>Zinder completed <strong>about 9× as many sessions per second</strong> as Go lightwalletd.</p>
+            </div>
+            <dl class="rates" aria-label="Completed sessions per second, higher is better" style="--max: 21.30">
+              <div><dt>Zinder</dt><dd>21.30/s</dd></div>
+              <div style="--rate: 2.37"><dt>Go lightwalletd</dt><dd>2.37/s</dd></div>
+            </dl>
+          </section>
+
+          <section class="split scenario" aria-labelledby="vizor">
+            <div>
+              <h2 id="vizor">Vizor · Finding past transactions</h2>
+              <p>Zinder loaded transparent address history in <strong>84% less time</strong> than Go lightwalletd.</p>
+            </div>
+            <dl class="rates" aria-label="Time to load transparent address history, lower is better" style="--max: 3.08">
+              <div style="--rate: 0.49"><dt>Zinder</dt><dd>0.49 s</dd></div>
+              <div><dt>Go lightwalletd</dt><dd>3.08 s</dd></div>
+            </dl>
+          </section>
+
+          <section class="split scenario" aria-labelledby="zkool">
+            <div>
+              <h2 id="zkool">Zkool · Scanning for payments</h2>
+              <p>In a local test with an empty account, Zkool scanned 200,000 blocks in <strong>under 14 seconds</strong> with Zinder.</p>
+            </div>
+            <dl class="rates scan" aria-label="Zkool scan times with Zinder" style="--max: 13.89">
+              <div style="--rate: 1.84"><dt>10k blocks</dt><dd>1.84 s</dd></div>
+              <div style="--rate: 3.70"><dt>50k blocks</dt><dd>3.70 s</dd></div>
+              <div><dt>200k blocks</dt><dd>13.89 s</dd></div>
+            </dl>
+          </section>
+          <p class="sources">The November 2026 tests simulated requests from ZODL and Vizor wallets. <a href="https://perf.zinder.zfnd.org/#zkool">See the December Zkool test</a></p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="wrap">
+    <a href="https://zfnd.org/">Zcash Foundation</a>
+    <a href="/docs/features.html">Features</a>
+    <a class="narrow" href="/docs/reference/indexer-comparison.html">Compare indexers</a>
+    <a class="narrow" href="https://perf.zinder.zfnd.org/">Performance</a>
+    <a href="https://github.com/ZcashFoundation/zinder/releases">Releases</a>
+  </footer>
+</body>
+</html>

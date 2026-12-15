@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Zinder link preview</title>
+  <style>
+    body {
+      margin: 0;
+      background: var(--zinder-bg);
+      color: var(--zinder-text);
+      font: 510 30px/1.2 Inter, sans-serif;
+      letter-spacing: -.025em;
+    }
+    main {
+      position: absolute;
+      inset: 0 auto 24px 76px;
+      width: 536px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 48px;
+    }
+    header { display: flex; align-items: center; gap: 30px; }
+    #brand svg { width: 194px; height: auto; }
+    #label { color: var(--zinder-text-muted); font-weight: 480; }
+    #label:not(:empty) { border-left: 2px solid var(--zinder-border-strong); padding-left: 30px; }
+    h1 {
+      margin: 0;
+      width: 100%;
+      min-width: 0;
+      font: 630 100px/1.025 SpaceGrotesk, sans-serif;
+      letter-spacing: -.055em;
+      text-wrap: balance;
+    }
+    #art { position: absolute; width: 555px; height: 525px; right: 20px; top: 55px; }
+    #art svg { width: 100%; height: 100%; }
+    #art text { font-family: FiraCode, monospace; }
+  </style>
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="paper" x2=".82" y2="1">
+        <stop stop-color="#fffefa"/><stop offset=".65" stop-color="#f2f0e9"/><stop offset="1" stop-color="#c5c2b9"/>
+      </linearGradient>
+      <linearGradient id="orange" x1=".2" y1="0" x2=".8" y2="1">
+        <stop stop-color="#ffac68"/><stop offset=".45" stop-color="#ff853d"/><stop offset="1" stop-color="#df4c0a"/>
+      </linearGradient>
+      <linearGradient id="metal" x1="0" y1="0" x2=".15" y2="1">
+        <stop stop-color="#e0e0db"/><stop offset=".3" stop-color="#979c9c"/><stop offset=".67" stop-color="#eeeeeb"/><stop offset="1" stop-color="#8f9494"/>
+      </linearGradient>
+      <linearGradient id="ink" x1=".3" y1="0" x2=".75" y2="1">
+        <stop stop-color="#414c50"/><stop offset=".5" stop-color="#232e34"/><stop offset="1" stop-color="#10171c"/>
+      </linearGradient>
+      <pattern id="perforations" width="9" height="9" patternUnits="userSpaceOnUse">
+        <circle cx="4.5" cy="4.5" r="2" fill="#10171c"/>
+      </pattern>
+      <pattern id="ruling" width="12" height="16" patternUnits="userSpaceOnUse">
+        <path stroke="#121a1f" stroke-opacity=".3" d="M0 15.5h12"/>
+      </pattern>
+      <filter id="soft-shadow" x="-.4" y="-.6" width="1.8" height="2.2">
+        <feGaussianBlur stdDeviation="13"/>
+      </filter>
+      <filter id="lift" x="-.4" y="-.5" width="1.8" height="2">
+        <feDropShadow dx="3" dy="8" stdDeviation="7" flood-color="#141417" flood-opacity=".28"/>
+      </filter>
+    </defs>
+  </svg>
+  <main>
+    <header><div id="brand"></div><div id="label"></div></header>
+    <h1></h1>
+  </main>
+  <div id="art"></div>
+</body>
+</html>

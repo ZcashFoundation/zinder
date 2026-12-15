@@ -1,0 +1,133 @@
+@font-face {
+  font-family: "Space Grotesk";
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("fonts/SpaceGrotesk-Variable.woff2") format("woff2");
+}
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/Inter-Variable.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Fira Code";
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("fonts/FiraCode-Variable.woff2") format("woff2");
+}
+:root {
+  -webkit-font-smoothing: antialiased;
+  color-scheme: light;
+  --image-edge: oklch(0 0 0 / .1);
+  --lockup: url("zinder-lockup-light.svg");
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --image-edge: oklch(1 0 0 / .1);
+    --lockup: url("zinder-lockup-dark.svg");
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --image-edge: oklch(1 0 0 / .1);
+  --lockup: url("zinder-lockup-dark.svg");
+}
+.brand {
+  background: var(--lockup) center / contain no-repeat;
+  display: block;
+  width: 7.5rem;
+  height: 2.75rem;
+}
+code, pre, kbd, samp {
+  font-family: var(--zinder-font-mono);
+  font-variant-ligatures: none;
+}
+:focus-visible {
+  outline: 3px solid var(--zinder-accent);
+  outline-offset: 4px;
+}
+::selection {
+  color: var(--zinder-primary-contrast);
+  background: var(--zinder-primary);
+}
+@media (forced-colors: active) {
+  .brand { background-image: none; }
+  .brand::after {
+    content: "Zinder";
+    font: 630 22px/44px var(--zinder-font-display);
+    letter-spacing: -.03em;
+  }
+}
+:where(h1, h2, h3, h4, h5, h6) { text-wrap: balance; }
+:where(p, li, figcaption) { text-wrap: pretty; }
+.icon {
+  display: block;
+  width: 1em;
+  height: 1em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+.tool, .appearance:not([hidden]) {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex: none;
+  color: var(--zinder-text);
+  border-radius: 9px;
+  font-size: 21px;
+}
+.appearance {
+  position: relative;
+  cursor: pointer;
+}
+.appearance select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: inherit;
+  font-size: 16px;
+}
+.appearance:has(:focus-visible) {
+  outline: 3px solid var(--zinder-accent);
+  outline-offset: -2px;
+}
+.swap + .swap,
+:root[data-theme="dark"] .appearance .swap:first-child,
+.done .swap:first-child {
+  opacity: 0;
+  scale: .25;
+  filter: blur(4px);
+}
+.swap + .swap { position: absolute; }
+:root[data-theme="dark"] .appearance .swap + .swap,
+.done .swap + .swap {
+  opacity: 1;
+  scale: 1;
+  filter: none;
+}
+@media (hover: hover) {
+  .tool:hover, .appearance:hover {
+    color: var(--zinder-primary);
+    background-color: var(--zinder-surface-2);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool, .appearance, #copy {
+    transition: scale 130ms ease-out;
+  }
+  :is(.tool, .appearance, #copy):active { scale: .96; }
+  .changed .swap, .copy-icon .swap {
+    transition-property: opacity, scale, filter;
+    transition-duration: 300ms;
+    transition-timing-function: cubic-bezier(.2, 0, 0, 1);
+  }
+}

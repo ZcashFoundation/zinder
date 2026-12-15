@@ -1,5 +1,7 @@
 # Zcash chain workload eras
 
+<!-- description: Some Zcash blocks take longer to index than others. See how historical changes in block activity affect the speed of a first sync. -->
+
 Zcash mainnet blocks are not uniform. Some height ranges hold far more
 transactions, inputs, or shielded actions than others, so a first sync slows
 down and speeds up as it moves through history. This page lists the ranges that

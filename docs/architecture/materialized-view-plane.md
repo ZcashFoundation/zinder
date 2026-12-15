@@ -1,5 +1,7 @@
 # Materialized-view plane
 
+<!-- description: See how Zinder builds and updates the Explorer’s indexes, from block summaries and address activity to fee distributions. -->
+
 This page explains how Zinder builds the Explorer's indexes and aggregates: who writes them, the contract each one follows, which ship, how they replay, and how their schemas change. It is for developers changing a view and operators running one. [ADR-0020](../adrs/0020-materialized-views.md) records why the plane works this way. [Explorer plane](explorer-plane.md) describes the queries that read it.
 
 ## What a materialized view is
