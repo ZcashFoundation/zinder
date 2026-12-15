@@ -2094,7 +2094,7 @@ fn is_local_canonical_block(
 ///
 /// Reads the source block directly above the settled tip, from the blocks
 /// discovery already holds when it reached that height.
-async fn source_forks_below_settlement<Source>(
+pub(super) async fn source_forks_below_settlement<Source>(
     source: &Source,
     request_timeout: Duration,
     cancel: &CancellationToken,

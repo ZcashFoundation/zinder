@@ -24,7 +24,7 @@ use zinder_postgres::{
     PostgresMempoolDelta, PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter,
     PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode, PostgresStandardFeePublisher,
     PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
-    PostgresWriterUpgradePark, probe_ready_store,
+    PostgresWriterReorgHalt, PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
@@ -43,9 +43,9 @@ use zinder_store::{
 };
 
 use crate::{
-    CanonicalFollowError, CanonicalWriterConfig, CanonicalWriterError, HistoricalWorkGate,
-    IngestError, MempoolReadySignal, NodeEndpointMonitor, build_mempool_entry,
-    configured_first_available_height,
+    CanonicalFollowError, CanonicalReorgWindowExceeded, CanonicalWriterConfig,
+    CanonicalWriterError, HistoricalWorkGate, IngestError, MempoolReadySignal, NodeEndpointMonitor,
+    build_mempool_entry, configured_first_available_height,
     mempool::{StagedMempoolRemovals, record_mempool_hydration_failure},
     mempool_ready_channel,
     runtime::{IngestCommandConfig, IngestConfigError, IngestNodeEndpoint},
@@ -69,7 +69,7 @@ use crate::{
             ReplacementMemory, confirm_live_subtree_roots, follow_readiness, next_settled_height,
             prepare_live_block, prepared_replacement_bytes, publish_follow_readiness,
             reorg_window_exceeded, require_nonempty_replacement, source_behind_settled_tip,
-            source_block_bytes, source_request,
+            source_block_bytes, source_forks_below_settlement, source_request,
         },
         freshness::{WriterAttestation, upstream_heights},
         ingest_control::writer_upstream_tip,
@@ -938,6 +938,8 @@ struct PostgresFollowState {
     /// Whether this writer's lease term wrote `stored_park`.
     stored_park_is_ours: bool,
     tip_evidence: PostgresTipEvidence,
+    /// The reorg halt the store holds, as this writer last read or wrote it.
+    stored_reorg_halt: Option<PostgresWriterReorgHalt>,
 }
 
 impl PostgresFollowState {
@@ -958,7 +960,20 @@ impl PostgresFollowState {
             stored_park: writer.upgrade_park().await?,
             stored_park_is_ours: false,
             tip_evidence,
+            stored_reorg_halt: writer.reorg_halt().await?,
         };
+        if let Some(halt) = state.stored_reorg_halt {
+            // Taking the fence confirms nothing: the halt stays until this
+            // writer's node confirms the stored tip.
+            tracing::warn!(
+                target: "zinder::ingest",
+                event = "canonical_reorg_halt_recorded_earlier",
+                required_depth = halt.required_depth,
+                configured_window_blocks = halt.configured_window_blocks,
+                covered_depth_blocks = halt.covered_depth_blocks,
+                "an earlier canonical writer halted on a fork deeper than the reorg window; the halt stays until the node confirms the stored tip"
+            );
+        }
         let Some(park) = state.stored_park else {
             return Ok(state);
         };
@@ -1086,11 +1101,67 @@ pub(crate) async fn follow_postgres_writer(
                 )
                 .await?
             }
+            Err(CanonicalFollowError::ReorgWindowExceeded(evidence)) => {
+                return Err(record_postgres_reorg_halt(writer, evidence).await);
+            }
             Err(error) => return Err(error),
         };
         if !keep_following {
             return Ok(());
         }
+    }
+    Ok(())
+}
+
+/// Records the halt `evidence` describes under this writer's fence, before
+/// the writer stops and releases its lease, so PostgreSQL readers find it
+/// after this lease term ends.
+///
+/// A failed write stops the writer with the storage error instead, so a
+/// halt is never reported as recorded when readers cannot see it.
+async fn record_postgres_reorg_halt(
+    writer: &PostgresCanonicalWriter,
+    evidence: Box<CanonicalReorgWindowExceeded>,
+) -> CanonicalFollowError {
+    let halt = PostgresWriterReorgHalt {
+        required_depth: evidence.required_depth,
+        configured_window_blocks: evidence.configured_window_blocks,
+        covered_depth_blocks: evidence.covered_depth_blocks,
+    };
+    let Err(error) = writer.record_reorg_halt(halt).await else {
+        return CanonicalFollowError::ReorgWindowExceeded(evidence);
+    };
+    tracing::error!(
+        target: "zinder::ingest",
+        event = "canonical_reorg_halt_record_failed",
+        local_tip_height = evidence.local_tip.height.value(),
+        settled_tip_height = evidence.settled_tip.height.value(),
+        required_depth = evidence.required_depth,
+        %error,
+        "could not record the reorg halt for PostgreSQL readers; stopping the writer"
+    );
+    CanonicalFollowError::PostgresStore(error)
+}
+
+/// A new lease alone cannot clear a halt. The node must confirm the visible
+/// tip or the writer must commit a chain the node serves.
+async fn clear_confirmed_postgres_reorg_halt(
+    writer: &PostgresCanonicalWriter,
+    state: &mut PostgresFollowState,
+) -> Result<(), CanonicalFollowError> {
+    let Some(halt) = state.stored_reorg_halt else {
+        return Ok(());
+    };
+    let cleared = writer.clear_reorg_halt().await?;
+    state.stored_reorg_halt = None;
+    if cleared {
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "canonical_reorg_halt_cleared",
+            required_depth = halt.required_depth,
+            visible_tip_height = writer.event_fence().visible_tip().height.value(),
+            "the node confirmed the stored tip; cleared the reorg halt an earlier writer recorded"
+        );
     }
     Ok(())
 }
@@ -1198,6 +1269,7 @@ async fn step_or_park_postgres_follow_iteration(
                 .upgrade_park
                 .release_after_commit(readiness, writer.event_fence().visible_tip());
             sync_stored_postgres_park(writer, state, false).await?;
+            clear_confirmed_postgres_reorg_halt(writer, state).await?;
             return Ok(true);
         }
         PostgresStep::Stopped => return Ok(false),
@@ -1211,6 +1283,11 @@ async fn step_or_park_postgres_follow_iteration(
         .upgrade_park
         .hold(upgrade, readiness, writer.event_fence().visible_tip());
     sync_stored_postgres_park(writer, state, tip_unconfirmed).await?;
+    if !tip_unconfirmed {
+        // A hold with a confirmed tip saw the node's best chain hold the
+        // visible tip.
+        clear_confirmed_postgres_reorg_halt(writer, state).await?;
+    }
     if recheck_now {
         return Ok(true);
     }
@@ -1876,10 +1953,15 @@ async fn discover_postgres_fork(
     let mut source_blocks = BTreeMap::new();
     if let Some(block) = prefetched {
         memory.retain_source(&block);
-        if memory.exceeded() {
-            return Err(memory.exceeded_error(1, 0));
-        }
         source_blocks.insert(block.height, block);
+        enforce_postgres_discovery_budget(
+            writer,
+            nodes,
+            config,
+            (cancel, (renew_cadence, &mut *last_renewal)),
+            (observed_tip, &source_blocks, &*memory),
+        )
+        .await?;
     }
 
     // No block at or above an undecodable activation is read.
@@ -1890,7 +1972,6 @@ async fn discover_postgres_fork(
             .min(below_boundary.unwrap_or(BlockHeight::new(u32::MAX))),
     );
     let mut common_parent = None;
-    let mut discovered_blocks = 0_u32;
     while let Some(height) = search_height.filter(|h| *h > settled_tip.height) {
         let src_blk = renew_lease_while(
             source_request(config.request_timeout, cancel, nodes.fetch_block_at(height)),
@@ -1909,14 +1990,18 @@ async fn discover_postgres_fork(
             common_parent = Some(BlockId::new(height, src_blk.hash));
             break;
         }
-        discovered_blocks = discovered_blocks.saturating_add(1);
         memory.retain_source(&src_blk);
-        if memory.exceeded() {
-            return Err(memory.exceeded_error(discovered_blocks, 0));
-        }
         let found_settled_parent = height.value() == settled_tip.height.value().saturating_add(1)
             && src_blk.parent_hash == settled_tip.hash;
         source_blocks.insert(height, src_blk);
+        enforce_postgres_discovery_budget(
+            writer,
+            nodes,
+            config,
+            (cancel, (renew_cadence, &mut *last_renewal)),
+            (observed_tip, &source_blocks, &*memory),
+        )
+        .await?;
         if found_settled_parent {
             common_parent = Some(settled_tip);
             break;
@@ -1928,6 +2013,53 @@ async fn discover_postgres_fork(
         reorg_window_exceeded(local_tip, observed_tip, settled_tip, configured_window)
     })?;
     Ok((common_parent, source_blocks))
+}
+
+/// Stops fork discovery once the blocks it holds exceed the replacement
+/// budget.
+///
+/// A source branch that already leaves the settled tip forks below
+/// settlement, so the writer halts on the reorg window, as completed
+/// discovery would, instead of exiting on the budget and restarting into the
+/// same fork without recording a halt.
+async fn enforce_postgres_discovery_budget(
+    writer: &PostgresCanonicalWriter,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    config: &crate::CanonicalFollowConfig,
+    (cancel, (renew_cadence, last_renewal)): (&CancellationToken, (Duration, &mut TokioInstant)),
+    (observed_tip, source_blocks, memory): (
+        BlockId,
+        &BTreeMap<BlockHeight, SourceBlock>,
+        &ReplacementMemory,
+    ),
+) -> Result<(), CanonicalFollowError> {
+    if !memory.exceeded() {
+        return Ok(());
+    }
+    let epoch = writer.visible_epoch();
+    let settled_tip = BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash);
+    let forks_below_settlement = renew_lease_while(
+        source_forks_below_settlement(
+            nodes,
+            config.request_timeout,
+            cancel,
+            settled_tip,
+            source_blocks,
+        ),
+        || writer.renew_lease(),
+        renew_cadence,
+        last_renewal,
+    )
+    .await?;
+    if forks_below_settlement {
+        return Err(reorg_window_exceeded(
+            writer.event_fence().visible_tip(),
+            observed_tip,
+            settled_tip,
+            writer.reorg_policy().reorg_window_blocks(),
+        ));
+    }
+    Err(memory.exceeded_error(u32::try_from(source_blocks.len()).unwrap_or(u32::MAX), 0))
 }
 
 type ReplacementPair = (

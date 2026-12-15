@@ -22,9 +22,9 @@ When a replacement commits, the best-chain indexes no longer hold the displaced 
 3. **The window is never lowered in place.** The writer and the projector refuse a smaller window without changing the store. Lowering requires a rebuild.
 4. **Readers require the exact effective window.** A reader configured with a different window refuses to open the store, and an open reader refuses to catch up past a raise until it restarts with the new window.
 5. **Ingest parks only on evidence of a fork.** A node that is merely behind Zinder's chain, as after a node restart loses its unfinalized blocks, makes ingest wait instead of park.
-6. **A parked writer stays up and refuses wallet traffic.** It keeps its control plane, so readers refuse requests with the typed `REORG_WINDOW_EXCEEDED` instead of failing to connect. The halt is sticky: a later writer-status failure does not replace it with a cause that admits traffic.
+6. **A parked writer stays up and refuses wallet traffic.** It keeps its control plane, so readers refuse requests with the typed `REORG_WINDOW_EXCEEDED` instead of failing to connect. The halt is sticky: a later writer-status failure does not replace it with a cause that admits traffic. PostgreSQL has no writer control plane, so a parked PostgreSQL writer records the halt in the store under its lease before it releases the lease. The record outlives the lease, a takeover, and a restart, and only a writer whose node confirms the stored tip, or that commits a replacement within the window, clears it.
 7. **A restarted writer does not vouch for its fence until the node confirms it.** Wallet-serving readers refuse traffic until then, because Zinder fails closed rather than serve a fence nobody has confirmed.
-8. **A deep replacement has its own memory budget.** A replacement holds its whole suffix in memory before its atomic commit. `ingest.follow.max_replacement_bytes` bounds it, and exceeding the bound ends ingest with a typed error before any write.
+8. **A deep replacement has its own memory budget.** A replacement holds its whole suffix in memory before its atomic commit. `ingest.follow.max_replacement_bytes` bounds it, and exceeding the bound ends ingest with a typed error before any write. A fork that discovery has already shown leaves the settled tip parks instead, because no budget makes it replaceable.
 9. **The writer archives displaced blocks atomically.** The write batch that commits a replacement also records the displaced blocks' header facts, transaction ids, coinbase payouts, and any retained raw bytes. The archive is kept permanently. Its public methods report the height from which coverage starts and never claim to reconstruct earlier branches.
 
 [Chain ingestion](../architecture/chain-ingestion.md) describes replacement and parking. [Readiness](../reference/readiness.md#readiness-causes) lists the causes readers report.
@@ -46,3 +46,7 @@ When a replacement commits, the best-chain indexes no longer hold the displaced 
 - **A smaller default, such as 300 blocks.** Any value below the node's bound still parks on reorgs the node can produce.
 - **Restart the container after a park.** The restarted writer parks on the same reorg, and clients get refused connections instead of a typed refusal.
 - **Capture displaced blocks later in the Explorer.** It races the atomic replacement and can mix epochs.
+
+## Revision history
+
+- 2026-12-13. Decision 6 extends the sticky halt to PostgreSQL, which keeps it in the store, and decision 8 parks a fork below settlement that exhausts the replacement budget during discovery.
