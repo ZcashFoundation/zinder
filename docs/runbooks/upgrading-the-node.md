@@ -1,13 +1,34 @@
 # Upgrading the node
 
-Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. The Zinder stores stay intact with no rebuild.
+Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. You can keep the index if the new node agrees with the chain and the upgrade schedule through the stored tip.
 
 Ingest admits network-upgrade table changes strictly above the store's tip (assigning a new revision number) and refuses changes at or below it ([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)).
+
+## Check Mainnet support
+
+Check the last block your node supports before you start a sync. A node can answer requests for old blocks after it falls behind. Compare its tip with an independent source and check its [release notes](https://github.com/ZcashFoundation/zebra/releases).
+
+| Node | Last supported Mainnet block |
+| --- | ---: |
+| [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0), bundled with Zinder v0.40.1 | 3,676,768 |
+| [Zakura 1.9.x](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,678,627 |
+| [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) | 3,680,355 |
+| [Zakura 1.10.0](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,728,739 |
+
+The first three stop before Mainnet NU8 at block 3,685,000. Zakura 1.10.0 includes the activation height. Zinder’s [node qualification](#before-you-start) still covers only Zebra 7.3.0 and Zakura 1.9.1. Test a newer pair on separate storage before directing wallets to it. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
+
+## Public Testnet after NU8
+
+Public Testnet activated NU8 at block **4,726,000**. Zebra 7.x and Zebra 8.0.0-rc.0 followed different forks. The [Zebra 8.0.0-rc.1 release notes](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) give the recovery steps and identify the canonical chain. The block hash at height 4,726,000 starts with `0000192b58c1` and the one at 4,727,361 starts with `000007071846`. Compare both in display order. A matching height alone is insufficient.
+
+If your node finalized blocks on the wrong chain, follow the node’s recovery instructions first. Keep the old index separate. If the upgrade table changed at or below Zinder’s stored tip, [build a fresh index](initial-sync.md) from the corrected node.
+
+The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use the Zebra release candidate. They do not certify every deployment on public Testnet. For wallet development, you can [use the public Testnet server](../reference/public-endpoints.md#hosts).
 
 ## Before you start
 
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.3.0**, **Zakura 1.9.1**).
+- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates on your network. The certified node versions are **Zebra 7.3.0** and **Zakura 1.9.1**. Neither covers NU8.
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
 - Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
 - Before a Zakura state format upgrade, let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip so your copy includes the most recent blocks.

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 580">
+  <defs>
+    <linearGradient id="rack-side" x2="1" y2=".3">
+      <stop stop-color="#8a8983"/><stop offset=".32" stop-color="#c4c3bb"/><stop offset="1" stop-color="#a8a8a1"/>
+    </linearGradient>
+    <pattern id="rack-slots" width="11" height="38" patternUnits="userSpaceOnUse">
+      <rect x="3" width="5.6" height="32" fill="#20282a" rx="2.8"/>
+    </pattern>
+    <g id="unit">
+      <g stroke="#292b28" stroke-width="2" stroke-linejoin="round">
+        <path d="M54 150 282 54.24 577 166.34 349 262.1Z" fill="url(#paper)"/>
+        <g transform="matrix(1 -.42 0 1 349 262.1)">
+          <path d="M0 0H228V62Q228 70 220 70H0Z" fill="url(#rack-side)"/>
+          <path d="M16 5H216M10 64H221" stroke="#f8f6ef" stroke-opacity=".55"/>
+          <rect x="51" y="16" width="154" height="39" fill="url(#perforations)" stroke="none"/>
+          <path d="M18 15v42" stroke="#454944"/>
+        </g>
+        <g transform="matrix(1 .38 0 1 54 150)">
+          <path d="M0 0H295V70H9Q0 70 0 61Z" fill="url(#paper)"/>
+          <path d="M6 4H291" stroke="#fff"/>
+          <rect x="17" y="11" width="122" height="48" rx="5" fill="#212b30"/>
+          <path d="M26 23H125M26 45H125" stroke="#899092" stroke-width="4"/>
+          <path d="M27 27H98M27 49H98" stroke="#0a1014" stroke-width="4"/>
+          <circle cx="158" cy="35" r="6" fill="#ff853d"/>
+          <circle cx="179" cy="35" r="6" fill="#faf8f3"/>
+          <rect x="198" y="21" width="75" height="26" fill="url(#perforations)" stroke="none"/>
+        </g>
+      </g>
+    </g>
+  </defs>
+  <path d="M47 416 341 546 602 433 296 303Z" fill="#221607" opacity=".23" filter="url(#soft-shadow)"/>
+  <use href="#unit" y="182"/>
+  <use href="#unit" y="91"/>
+  <use href="#unit"/>
+  <g stroke-linejoin="round" stroke-width="2" stroke="#642c13">
+    <path d="M54 150 282 54.24 577 166.34 349 262.1Z" fill="url(#orange)"/>
+    <path d="M349 262.1 577 166.34V230Q577 235 568 240L349 332Z" fill="#bd480e"/>
+    <g transform="matrix(1 -.42 0 1 349 262.1)">
+      <rect x="54" y="17" width="149" height="36" fill="url(#perforations)" stroke="none" opacity=".8"/>
+      <path d="M10 6H222M11 63H218" stroke="#fa9957" opacity=".65"/>
+    </g>
+    <g transform="matrix(1 .38 0 1 54 150)">
+      <path d="M0 0H295V70H9Q0 70 0 61Z" fill="url(#orange)"/>
+      <path d="M5 5H290" stroke="#ffd0a1"/>
+      <rect x="21" y="19" width="159" height="32" fill="url(#perforations)" stroke="none"/>
+      <circle cx="250" cy="35" r="18" fill="url(#ink)"/>
+      <path d="M243 29a10 10 0 1 0 14 0M250 20v16" fill="none" stroke="#ffe2c8" stroke-width="3.5"/>
+    </g>
+    <g transform="matrix(1 .38 -1 .42 282 54.24)">
+      <rect x="15" y="14" width="264" height="199" rx="7" fill="none" stroke-opacity=".45"/>
+      <path d="M39 37H256M39 192H256" stroke-dasharray="7 5" opacity=".7"/>
+      <path d="m99 66 96 0 0 96h-96z" fill="#182329" stroke="none"/>
+      <path d="M124 90h48v48h-48z" fill="#ff9256" stroke="none"/>
+    </g>
+  </g>
+</svg>

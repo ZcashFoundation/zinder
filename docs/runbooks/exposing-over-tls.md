@@ -1,7 +1,6 @@
 # Exposing over TLS
 
-Zinder can terminate TLS on its lightwalletd-compatible, native query
-(`ChainIndex` and `WalletIndex`), and `ExplorerQuery` gRPC listeners. Use an edge proxy for managed certificate
+Zinder can terminate TLS on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners. Use an edge proxy for managed certificate
 issuance, HTTP/3, and per-client request-rate limits. Keep ops, control, and
 observability ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
@@ -191,8 +190,9 @@ The shipped Caddyfile sets no client authentication and no rate limits. Before a
 Set the target listener's [`cors_origins`](../reference/configuration.md#browser-access)
 to the browser application's `location.origin` and restart that runtime.
 Forward both OPTIONS preflights and gRPC-Web POST requests through the same
-Caddy site as native gRPC. Keep edge rate limits in the proxy. For lightwalletd
-sync, select `compat.serving = "wallet"` or `"light-wallet"`.
+Caddy site as native gRPC. Keep edge rate limits in the proxy.
+
+If you run a [personal wallet server](deploying.md#connect-a-browser-wallet), allow the browser origin and point Caddy at `127.0.0.1:9067` on the same host. Keep port `9108` private.
 
 Browsers that negotiate HTTP/3 can send gRPC-Web calls to Caddy over `h3`.
 Caddy forwards the requests to Zinder over `h2c`. In the browser network
@@ -212,7 +212,7 @@ token on the POST.
 
 To expose the native query listener or `ExplorerQuery` (with `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or `--preset explorer` on standalone CLI runs), add a site block per service to the Caddyfile with its own DNS name, certificate, `forward_auth` ops port, `reverse_proxy h2c://127.0.0.1:<port>`, and `header_up X-Zinder-Client-Address {http.request.remote}`:
 
-- **Native `ChainIndex` and `WalletIndex`:** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9106` standalone) and `DEPLOY_QUERY_HOST_PORT` (`9102` Mainnet); once Caddy reloads, set `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.chain.ChainIndex/ServerInfo`. See [Integration surfaces](../reference/integration-surfaces.md).
+- **Native query listener** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9106` standalone) and `DEPLOY_QUERY_HOST_PORT` (`9102` Mainnet); once Caddy reloads, set `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.chain.ChainIndex/ServerInfo`. See [Integration surfaces](../reference/integration-surfaces.md).
 - **`ExplorerQuery`:** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9069` standalone) and `DEPLOY_EXPLORER_HOST_PORT` (`9068` Mainnet); once Caddy reloads, set `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.explorer.ExplorerQuery/ServerInfo`.
 
 ## Verify TLS negotiation

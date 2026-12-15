@@ -1,0 +1,140 @@
+name: docs-site
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "site/**"
+      - "book-assets/**"
+      - "book.toml"
+      - "scripts/*docs-site*"
+      - "scripts/docs-site-cards/**"
+      - "scripts/check-docs-*"
+      - "scripts/verify-docs-deploy.sh"
+      - "scripts/install-ci-tool.sh"
+      - ".github/ci-tools.lock"
+      - ".github/workflows/docs-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-site-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build and check the site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.bundle.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned tools
+        run: |
+          scripts/install-ci-tool.sh mdbook
+          scripts/install-ci-tool.sh lychee
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          npm ci --prefix scripts/docs-site-cards --ignore-scripts
+          npm run --prefix scripts/docs-site-cards install-browser -- --with-deps
+      - name: Check the publishing boundary
+        run: scripts/test-docs-site.sh
+      - name: Build and check internal links
+        env:
+          DOCS_SITE_HOSTNAME: ${{ vars.DOCS_SITE_HOSTNAME }}
+        run: |
+          scripts/check-docs-nav.sh
+          scripts/build-docs-site.sh dist
+          scripts/check-docs-links.sh dist
+      - name: Name the checked bundle
+        id: bundle
+        run: echo "name=zinder-docs-build-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest and request publication
+    needs: build
+    if: >-
+      github.repository == 'ZcashFoundation/zinder' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      vars.DOCS_SITE_HOSTNAME != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      SITE: ${{ vars.DOCS_SITE_HOSTNAME }}
+      ARTIFACT: zinder-docs-site-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Write the publication manifest
+        run: python3 scripts/docs-site-manifest.py dist --site "$SITE"
+      - name: Attest the manifest
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/manifest.v1.json
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT }}-attestation
+          path: ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check the source revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::main has advanced. Run docs-site on the current revision."
+            exit 1
+          fi
+      - name: Create the platform dispatch token
+        id: dispatch
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.PUBLISH_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.PUBLISH_DISPATCH_APP_PRIVATE_KEY }}
+          owner: ZcashFoundation
+          repositories: zf-platform
+          permission-actions: write
+      - name: Dispatch the Foundation publisher
+        env:
+          GH_TOKEN: ${{ steps.dispatch.outputs.token }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+        run: |
+          jq --arg url "$ATTESTATION_URL" --arg name "$ARTIFACT" '.source | {
+            source_repository: (.repository | split("/")[1]),
+            source_repository_id: .repository_id, source_sha: .sha,
+            source_run_id: (.run_id | tostring), source_run_attempt: (.run_attempt | tostring),
+            job_workflow_ref, artifact_name: $name, manifest_path: "manifest.v1.json",
+            bundle_artifact_name: ($name + "-attestation"), attestation_url: $url
+          }' dist/manifest.v1.json |
+            gh workflow run publish.yml --repo ZcashFoundation/zf-platform --ref main --json
+          echo "Requested publication for $SITE. Check the platform run for the result." >> "$GITHUB_STEP_SUMMARY"

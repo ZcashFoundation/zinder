@@ -1,96 +1,58 @@
 # Use cases
 
-This page maps each Zcash consumer pattern to the Zinder surface and deployment pieces it needs. For capability details, reliability guarantees, and deployment profiles, see [Features and roadmap](features.md).
+<!-- description: Find the Zinder API for syncing a wallet, tracking a payment, or building a block explorer. Check which features you can use today. -->
 
-In every pattern, Zinder serves public chain data from your configured node. Keys, trial decryption, shielded balances, transaction building, and signing stay in your application.
+The public servers support lightwalletd. For native queries, [match your client to the server version](reference/integration-surfaces.md#match-your-client-to-the-server) before you start.
 
-## At a glance
-
-| Consumer | Zinder surface | Enabled by default | Pattern summary |
-| --- | --- | --- | --- |
-| Light wallet | `CompactTxStreamer` on `zinder-compat-lightwalletd` | Yes | Existing lightwalletd client with no protocol changes |
-| Private light wallet | `CompactTxStreamer` on `zinder-compat-lightwalletd` behind a third-party OHTTP gateway | No (gateway operator) | ZODL wallets over `zodl-ohttp`; not yet qualified |
-| Browser wallet or dashboard | gRPC-Web on `zinder-compat-lightwalletd`, `zinder-query`, or `zinder-explorer` | Yes (CORS via `cors_origins`) | Browser SDK (e.g., WebZjs) or generated gRPC-Web client over the same HTTPS endpoint |
-| Native wallet or backend | `ChainIndex` and `WalletIndex` on `zinder-query`, or `zinder-client` | Yes | Multi-call epoch-pinned reads, typed retry policy, opt-in read retries, capability checks |
-| Mobile wallet wake-up | `zinder-client` companion over `ChainEvents` | Planned | Coalesced public tip wake-ups for the wallet operator's push gateway |
-| Payment or deposit tracker | `ChainEvents` + transparent queries on `zinder-query` | Yes | Resumable reorg-aware cursor + outpoint spend checks |
-| Faucet or transaction sender | `BroadcastTransaction` + `Transaction` on `zinder-query` | Yes | Typed broadcast verdicts with multi-node failover |
-| Block explorer | `ExplorerQuery` on `zinder-explorer` (plus optional `zinder-compat-cipherscan`) | Optional (`--preset explorer`) | Block, transaction, transparent address, search, and mempool queries, plus fee, flow, and ranking analytics |
-| Multi-product operator | All of the above | Explorer optional | Several products sharing one canonical index |
-| Wallet SDK CI | `zinder dev darkside` | Separate dev command | Scripted compact sync, reorgs, and broadcasts over gRPC or gRPC-Web with no node |
+<a id="at-a-glance"></a>
 
 ## Light wallets
 
-Point an existing `CompactTxStreamer` wallet or SDK at `zinder-compat-lightwalletd`. No client code change is required.
+[Connect to a public server](reference/public-endpoints.md#hosts) or [run your own](runbooks/deploying.md#personal-node-compose). To serve transparent address history locally, run the [`wallet` preset](features.md#deployment-profiles).
 
-- Choose the `wallet` preset for local transparent indexes or `light-wallet` for a smaller shielded-focused footprint ([Features and roadmap](features.md#deployment-profiles)).
-- `Ping` stays disabled unless explicitly enabled for load testing, and `GetAddressUtxos` and transparent address history enforce Zinder-specific limits. See [Lightwalletd compatibility](reference/lightwalletd-compatibility.md).
-- A named wallet release is supported once it passes end-to-end certification for the target network.
-- To run a private endpoint for your own wallet, start the [personal-node Compose bundle](runbooks/deploying.md#personal-node-compose), which includes an archive Zebra node.
-- To reach a self-hosted endpoint over Tor, run the reference Compose stack with its Tor overlay as a [Tor v3 onion service](runbooks/tor-onion-service.md).
-- Wallets such as ZODL reach a backend privately through their own Oblivious HTTP gateway. Zinder serves that gateway as its backend and holds no gateway keys ([ADR-0025](adrs/0025-oblivious-http-gateway-boundary.md), [Behind an OHTTP gateway](reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)).
+Check [what the server sees](reference/wallet-privacy.md) before looking up an address. For [post-quantum addresses](reference/lightwalletd-compatibility.md#post-quantum-addresses), use a server that reports `pqTransparentSupport`. The public servers cannot answer those requests.
 
 ## Browser wallets
 
-Point a browser SDK such as WebZjs at the same HTTPS URL native light wallets use, after adding your wallet's origin to `compat.cors_origins` on `zinder-compat-lightwalletd` ([Exposing over TLS](runbooks/exposing-over-tls.md#enable-browser-wallets)).
-
-- Use a `wallet` or `light-wallet` endpoint so subtree roots and tree states are available alongside compact blocks.
-- Prefer binary gRPC-Web (`application/grpc-web+proto`) for block ranges to avoid base64 payload expansion, and use `GetTaddressBalance` for unary transparent balances. See [Browser wallets](reference/integration-surfaces.md#browser-wallets).
-- New browser wallets and dashboards can call `ChainIndex`, `WalletIndex`, or `ExplorerQuery` over gRPC-Web on the `zinder-query` and `zinder-explorer` listeners. See [Browser clients for the native APIs](reference/integration-surfaces.md#browser-clients-for-the-native-apis).
+Configure your browser SDK (such as WebZjs) to fetch block ranges over [binary gRPC-Web](reference/integration-surfaces.md#browser-wallets) from the server’s HTTPS address. On self-hosted servers, [allow the app’s origin](runbooks/exposing-over-tls.md#enable-browser-clients).
 
 ## Native wallets and backends
 
-Build new wallets, SDKs, and server-side services on `ChainIndex` and `WalletIndex` (or the typed `zinder-client` Rust crate) rather than `CompactTxStreamer`:
+The [Rust quickstart](reference/integration-surfaces.md#quickstart) uses the `wallet` preset on RocksDB and the native APIs introduced in v0.41.0.
 
-1. Call `ServerInfo` on connect to confirm `network`, `contract_revision`, and required [capabilities](reference/capabilities.md).
-2. Capture a chain snapshot (`snapshot()` / `at_visible_tip`) so block reads, tree states, and transparent queries agree on one chain epoch.
-3. Branch on `google.rpc.ErrorInfo` reasons (or `IndexerError::retry_policy()` in Rust) instead of message text.
+1. Check the network and [available history](architecture/wallet-data-plane.md#data-coverage).
+2. Read blocks, trees, and addresses from one snapshot to keep the results consistent as new blocks arrive. Check [how current it is](architecture/wallet-data-plane.md#chain-freshness) before showing a balance.
+3. To keep a local copy, use [`FollowBlocks`](architecture/wallet-data-plane.md#follow-blocks). After a fork, `Rewind` tells you where to undo changes before you apply the replacement blocks.
 
-Beyond ascending block ranges, `ChainIndex` scans blocks newest first or by pool, streams only nullifiers, and returns the node's recommended fee, and `WalletIndex` answers batches of transparent addresses ([Wallet data plane](architecture/wallet-data-plane.md#methods)).
-
-A server-side wallet pairs `zinder-client` with a wallet library such as `librustzcash` while keeping keys and scanning local. For private TLS roots, server key pinning, and SOCKS5, see [Remote client settings](reference/integration-surfaces.md#remote-client-settings). Start from the [Rust quickstart](reference/integration-surfaces.md#quickstart).
-
-To test a wallet SDK against scripted sync, reorgs, and broadcasts without a node, use `zinder dev darkside` ([Run Darkside in wallet SDK CI](runbooks/testing.md#run-darkside-in-wallet-sdk-ci)).
-
-## Mobile wallet wake-ups
-
-The ratified silent wake-up design is a stateless `zinder-client` companion example outside `bin/zinder`. The bridge holds no device push tokens or viewing keys. It subscribes to `ChainEvents` with `live_tail` on every connection, without persisting or replaying cursors. Each webhook is a level-triggered signal to sync to the current tip. See [ADR-0013](adrs/0013-chain-event-streams.md) and [#698](https://github.com/ZcashFoundation/zinder/issues/698).
-
-The bridge coalesces tip changes for 20–30 minutes by default, within Apple's guidance of about two to three background pushes per hour. It sends only public `(network, chain_epoch_id, visible_tip, settled_tip_height)` facts to the wallet operator's push gateway and signs the payload and timestamp with HMAC-SHA256. The operator's gateway manages device tokens and push delivery. Wallets jitter reconnects before syncing from their last durable state. [APNs background updates](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app).
+Use `zinder dev darkside` to [test your SDK against a scripted chain](runbooks/testing.md#run-darkside-in-wallet-sdk-ci) without running a node.
 
 ## Payment and deposit tracking
 
-Backends that credit deposits or reconcile settlements combine three native contracts:
+To check whether one payment was mined, use [`Transaction` with `status_only`](architecture/wallet-data-plane.md#transactions-and-status). To track many payments, import past deposits and follow new blocks.
 
-- **`ChainEvents`:** Seed from a `ChainEventsResumePoint`, then persist the opaque `cursor` from every event, including `CursorAdvanced`, and pass it back on reconnect. Events are retained for 7 days by default. An expired cursor or a `STORE_REPLACED` refusal rebuilds from a new resume point. See [Chain events](architecture/chain-events.md).
-- **Transparent queries:** Read, through `WalletIndex`, address UTXOs and balances for up to 256 addresses per batch, height-bounded transaction IDs, and mined spend status for up to 1,024 outpoints per call via `TransparentOutpointSpendStatus`.
-- **Mempool:** Observe unconfirmed activity through mempool snapshots and events, and detect shielded deposits by scanning compact blocks with your own viewing keys.
+- **v0.40.1** can [replay retained events](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/architecture/chain-events.md#start-a-stream). For deposits older than the retained events, scan those blocks separately.
+- **From v0.41.0**, [`ChainEventsResumePoint`](architecture/chain-events.md#start-from-a-snapshot) gives you a snapshot and a cursor. Resume from that cursor to catch blocks that arrived during the import.
 
-See [Wallet data plane](architecture/wallet-data-plane.md) for range and epoch rules.
+Save each cursor with the update it represents. If it expires, [start from a new snapshot](architecture/chain-events.md#resume-with-a-cursor).
+
+For transparent deposits, [check unspent outputs](architecture/wallet-data-plane.md#transparent-address-data) or [find which transaction spent an output](architecture/wallet-data-plane.md#outpoint-spend-status). For shielded deposits, scan compact blocks with your own viewing keys.
 
 ## Faucets and transaction senders
 
-Build and sign transactions in your service, submit them with `BroadcastTransaction`, and confirm status with `Transaction`:
-
-- `BroadcastTransaction` returns one of six typed outcomes (`accepted`, `duplicate`, `invalid_encoding`, `queued`, `rejected` with a reason, or `unknown`) and fails over across configured nodes on transport or consensus-branch failure. Do not resend after `accepted`, `duplicate`, or `queued`, and look the transaction up after `unknown` before you submit it again ([Broadcast](architecture/wallet-data-plane.md#broadcast)).
-- `Transaction` reports mined, in-mempool, or proven-absent status at one snapshot. [Absence](architecture/wallet-data-plane.md#absence) describes how absence is judged against the mempool.
-
-Block templates and mined-block submission stay on the node; miners and mining faucets call the node's JSON-RPC directly.
+Sign the transaction in your app, then call `BroadcastTransaction` and [check the result](architecture/wallet-data-plane.md#broadcast). An `unknown` result can mean the node accepted the transaction but the reply was lost. Look it up before retrying.
 
 ## Block explorers
 
-Run with `--preset explorer` (or set `deployment.profile = "explorer"`) to start `zinder-materializer`, `zinder-explorer`, and `zinder-compat-cipherscan` alongside the wallet plane. The Explorer answers block, transaction, transparent address, search, and mempool queries, plus fee, flow, and ranking analytics.
+Run the `explorer` preset on RocksDB. Before querying [analytics](architecture/explorer-plane.md#query-families), check `ExplorerQuery.ServerInfo` because explorer views can lag behind the wallet index.
 
-- Displaced-block queries read the canonical store. Block, analytics, and history methods read the materializer's views, and search and mempool methods read `ChainIndex` ([Query families](architecture/explorer-plane.md#query-families)).
-- A view-backed method is available only once its views have caught up. Check the capabilities in `ExplorerQuery.ServerInfo` before calling it.
-- Explorer views live in a separate, rebuildable store and never block wallet serving.
-- Shielded addresses return a typed privacy refusal; the Explorer never scans shielded data.
-- `zinder-compat-cipherscan` fronts an unchanged Cipherscan UI ([Cipherscan adapter](architecture/cipherscan-adapter.md)).
+In v0.40.1, supply and pool queries can fail, and amounts leaving a shielded pool include the fee. The [supply fix](https://github.com/ZcashFoundation/zinder/pull/1225) and [amount correction](https://github.com/ZcashFoundation/zinder/pull/1250) shipped in v0.41.0.
 
-See [Explorer plane](architecture/explorer-plane.md) for setup and method contracts.
+From v0.41.0, the [Rust `ExplorerIndex` client](reference/integration-surfaces.md#explorer-and-analytics-backends) can read a block and its transactions from one snapshot. For a Cipherscan frontend, use the [REST and WebSocket adapter](architecture/cipherscan-adapter.md).
 
 ## Multi-product operators
 
-Run one Zinder deployment to serve lightwalletd wallets, browser wallets, native backends, payment trackers, and an optional explorer simultaneously. Separate reader processes share one canonical index on the host, observe the same chain epochs, and avoid operating a separate indexer per product.
+One RocksDB host can serve wallets, a payment tracker, and an explorer from the same index. To serve lightwalletd across hosts, use [stateless PostgreSQL readers](runbooks/deploying.md#stateless-readers-on-postgresql).
 
-To deploy, start with [Deploying Zinder](runbooks/deploying.md).
+## Mobile wallet wake-ups
+
+Zinder does not send push notifications. A [proposed companion service](adrs/0013-chain-event-streams.md) would follow the latest `ChainEvents` with `live_tail` and tell wallet operators when the chain advances. Each wallet would sync from its own saved state.

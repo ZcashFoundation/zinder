@@ -1,41 +1,69 @@
-# Public endpoints
+<a id="public-endpoints"></a>
 
-The Zcash Foundation runs public Zinder lightwalletd endpoints that any wallet can use. This page lists the hosts, their transports, and how clients should use them. It is for wallet and application developers. To run your own endpoint, see [Deploying Zinder](../runbooks/deploying.md).
+# Connect a wallet
 
-## Hosts
+<!-- description: Connect a wallet to the Zcash Foundation’s Mainnet or Testnet server. Get the server address and check that it’s ready to sync. -->
 
-Each host serves one Zcash network over HTTPS on port 443 with the `light-wallet` preset.
+If your wallet lets you choose a lightwalletd server, you can connect to the Zcash Foundation’s public Zinder servers without running a node.
 
-| Host | Network | Protocol |
-| --- | --- | --- |
-| `https://lwd.zfnd.org` | Mainnet | lightwalletd `CompactTxStreamer` |
-| `https://testnet.lwd.zfnd.org` | Testnet | lightwalletd `CompactTxStreamer` |
+<a id="hosts"></a>
 
-Pick the network as [Choose a network](integration-surfaces.md#choose-a-network) describes. Each host reports its preset in `GET /status`; [Choose a preset](../runbooks/deploying.md#step-1-choose-a-preset) describes what each preset serves.
+<a id="choose-your-network"></a>
 
-The Foundation does not host native `ChainIndex`, `WalletIndex`, or `ExplorerQuery` endpoints. To use `zinder-client`, run your own deployment with the `wallet` preset; for `ExplorerQuery` or Cipherscan REST, use the `explorer` preset. [Deploying Zinder](../runbooks/deploying.md) covers both.
+## Wallet server addresses
 
-The hosts run stateless readers on the `postgres` topology, as [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql) describes.
+Paste the address for your network into your wallet’s custom server field.
 
-### Confirm what a host runs
+**Mainnet**
 
-Ask the host instead of relying on this page.
+<pre data-copy-label="Copy Mainnet address"><code class="language-text">https://lwd.zfnd.org</code></pre>
 
-- `GET /status` on any host returns JSON with `version`, `git_commit`, `network`, `preset`, and the served tip heights. [Readiness](readiness.md#public-status) describes the fields.
-- `GetLightdInfo` returns `version`, `gitCommit`, and `chainName`.
+**Testnet**
 
-## Transports
+<pre data-copy-label="Copy Testnet address"><code class="language-text">https://testnet.lwd.zfnd.org</code></pre>
 
-Every host serves gRPC over TLS on port 443.
+If your wallet asks for a host and port, omit `https://`, use port `443`, and enable TLS. After connecting, check that your wallet shows the intended network and that its sync height is advancing or already current.
 
-- **gRPC-Web** works on every host. Every host answers a browser preflight with `access-control-allow-origin: *`, so a browser application on any origin can call it. See [Browser wallets](integration-surfaces.md#browser-wallets) for client setup.
-- **HTTP/3** is available on a host that advertises it with `Alt-Svc`. Other hosts use HTTP/2.
+Your keys stay in your wallet. When you connect directly, the server sees your IP address and any transparent addresses you look up. [See what PIR and OHTTP can hide](wallet-privacy.md).
 
-gRPC reflection is off on every host, so `grpcurl` and similar tools need local `.proto` files. [Generate bindings from a pinned release](integration-surfaces.md#generate-bindings-from-a-pinned-release) shows how to get them from the contract archive.
+<a id="confirm-what-a-host-runs"></a>
+
+## Check server status
+
+Open [Testnet status](https://testnet.lwd.zfnd.org/status) in your browser or run this command.
+
+```sh
+curl -fsS https://testnet.lwd.zfnd.org/status
+```
+
+Check the JSON response for `network` set to `zcash-testnet` and `status` set to `ready`. The server returns HTTP 200 even while it catches up. If `status` is `not_ready`, check the `cause` field before retrying.
+
+[Mainnet status](https://lwd.zfnd.org/status) reports `zcash-mainnet`. See [status fields](readiness.md#public-status) to check the version and block height.
+
+## Read the latest block on Testnet
+
+Install [grpcurl](https://github.com/fullstorydev/grpcurl#installation) and run this command from the root of a [Zinder checkout](https://github.com/ZcashFoundation/zinder). The command supplies the protocol files because the public servers disable gRPC reflection.
+
+```sh
+grpcurl -import-path crates/zinder-proto/proto/compat/lightwalletd \
+  -proto service.proto -d '{}' testnet.lwd.zfnd.org:443 \
+  cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
+```
+
+The reply contains a block `height` and `hash`. The height may have advanced since your status check. To verify the network over gRPC, replace `GetLatestBlock` with `GetLightdInfo` and look for `chainName` set to `test`.
+
+If `grpcurl` cannot find `service.proto`, check your working directory. You can also use the [protocol archive from a release](integration-surfaces.md#generate-bindings-from-a-pinned-release) and set `-import-path proto/compat/lightwalletd` from its extracted root.
+
+<a id="transports"></a>
+
+## Supported connections
+
+Both hosts serve `CompactTxStreamer` over gRPC and [gRPC-Web](integration-surfaces.md#browser-wallets). They allow cross-origin gRPC-Web requests from any browser origin. Use HTTP/2 unless the host advertises HTTP/3 with `Alt-Svc`.
+
+The public servers offer lightwalletd only. For [post-quantum address lookups](lightwalletd-compatibility.md#post-quantum-addresses), use `wallet` on RocksDB. For native queries or an explorer, [run your own server](integration-surfaces.md#choose-a-protocol).
 
 ## Client guidance
 
-- **Retry reads with backoff.** Per-client-IP limits at the edge answer `UNAVAILABLE`, and wallets behind one public IP address share them. When a response carries `grpc-retry-pushback-ms`, wait at least that long. See [retry pushback](error-vocabulary.md#retry-pushback).
-- **Do not retry transaction submission automatically.** After a failed or interrupted `SendTransaction`, check whether the transaction reached the mempool or a block before you send it again.
-- **Check the server before you depend on a method.** `GetLightdInfo` reports the chain and the lightwalletd protocol version. [Integration surfaces](integration-surfaces.md#what-every-client-must-handle) lists what every client must handle.
-- **Use `GET /status` for monitoring.** The hosts do not expose `/healthz` or `/readyz`. [Readiness](readiness.md#public-status) describes the fields.
+- **Retry reads with backoff.** Wallets that share a public IP address also share rate limits. After `UNAVAILABLE`, increase the delay between attempts and [respect any minimum delay](error-vocabulary.md#retry-pushback) in `grpc-retry-pushback-ms`.
+- **Check a transaction before resending it.** If `SendTransaction` fails or the connection closes, check the mempool and the chain before sending it again. A lost reply does not tell you whether the transaction went through.
+- **Check what the server supports.** `GetLightdInfo` reports the chain and the lightwalletd protocol version. See [what every client must handle](integration-surfaces.md#what-every-client-must-handle).

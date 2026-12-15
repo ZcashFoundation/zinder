@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 580">
+  <defs>
+    <linearGradient id="glass" x1=".7" y1="0" x2=".3" y2="1">
+      <stop stop-color="#fff" stop-opacity=".16"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <path id="tick" d="M0-174v25m0-31v7" stroke-width="7"/>
+    <g id="interval">
+      <use href="#tick"/>
+      <path d="M0-178v13" transform="rotate(6)" stroke-width="3"/>
+      <path d="M0-178v13" transform="rotate(12)" stroke-width="3"/>
+      <path d="M0-178v13" transform="rotate(18)" stroke-width="3"/>
+      <path d="M0-178v13" transform="rotate(24)" stroke-width="3"/>
+    </g>
+    <g id="fastener" stroke="#262f32" stroke-width="2">
+      <circle r="9" fill="url(#metal)"/>
+      <path d="M-5 5 5-5" stroke-width="3"/>
+    </g>
+  </defs>
+  <ellipse cx="320" cy="512" rx="198" ry="25" opacity=".58" filter="url(#soft-shadow)"/>
+  <g transform="translate(321 279)">
+    <g stroke="#0a1116" stroke-width="3">
+      <circle r="231" cy="18" fill="url(#ink)"/>
+      <circle r="231" fill="url(#metal)"/>
+      <circle r="224" fill="none" stroke="#fff" stroke-opacity=".5" stroke-width="2"/>
+      <circle r="207" fill="url(#ink)"/>
+      <circle r="201" fill="none" stroke="#f8f6f1" stroke-width="2" opacity=".4"/>
+    </g>
+    <path d="M-122 71a141 141 0 1 1 244 0" stroke="#111a1e" fill="none" stroke-width="6"/>
+    <path d="M70.5-122.1a141 141 0 0 1 51.6 192.6" stroke="url(#orange)" fill="none" stroke-width="11"/>
+    <g stroke="#f6f3eb">
+      <use href="#interval" transform="rotate(-120)"/>
+      <use href="#interval" transform="rotate(-90)"/>
+      <use href="#interval" transform="rotate(-60)"/>
+      <use href="#interval" transform="rotate(-30)"/>
+      <use href="#interval"/>
+      <use href="#interval" transform="rotate(30)" stroke="#ff924d"/>
+      <use href="#interval" transform="rotate(60)" stroke="#ff924d"/>
+      <use href="#interval" transform="rotate(90)" stroke="#ff924d"/>
+      <use href="#tick" transform="rotate(120)" stroke="#ff924d"/>
+    </g>
+    <g fill="#111a20" stroke="#555f63" stroke-width="2">
+      <rect x="-76" y="106" width="152" height="38" rx="7"/>
+      <path d="M-62 116v19M-49 116v19M-36 116v19M-23 116v19M-10 116v19M3 116v19M16 116v19M29 116v19M42 116v19M55 116v19" stroke="#ff833d" stroke-width="8"/>
+    </g>
+    <g transform="rotate(55)" filter="url(#lift)">
+      <path d="M-17 55 0-157 17 55 0 65Z" fill="url(#orange)" stroke="#0e181e" stroke-width="2"/>
+      <path d="M0-157 17 55 0 65Z" fill="#db5419"/>
+      <path d="M0-145V-21" stroke="#ffca99" stroke-width="2"/>
+    </g>
+    <circle r="34" fill="url(#metal)" stroke="#0f171b" stroke-width="3"/>
+    <circle r="25" fill="url(#ink)"/>
+    <path d="M0-14 14 0 0 14-14 0Z" fill="#ff833d"/>
+    <use href="#fastener" x="-154" y="-154"/><use href="#fastener" x="154" y="-154"/>
+    <use href="#fastener" x="-154" y="154"/><use href="#fastener" x="154" y="154"/>
+    <path d="M-188 48A194 194 0 0 1 174-86Q30-130-188 48Z" fill="url(#glass)"/>
+  </g>
+</svg>

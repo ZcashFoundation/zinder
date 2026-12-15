@@ -1,5 +1,7 @@
 # Releasing Zinder
 
+<!-- description: Prepare the changelog, tag a Zinder release, verify the published files, and recover if a release fails. -->
+
 This runbook is for maintainers who cut a Zinder release. It covers preparing
 the version and changelog, tagging, approving publication, verifying the
 result, and recovering when a release fails. Why the artifacts are built and

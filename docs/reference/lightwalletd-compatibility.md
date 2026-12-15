@@ -1,5 +1,7 @@
 # Lightwalletd compatibility
 
+<!-- description: Check which lightwalletd methods Zinder serves and where responses differ from Go lightwalletd. -->
+
 This page is the reference for how `zinder-compat-lightwalletd` answers the lightwalletd `CompactTxStreamer` protocol, and where its behavior differs from Go lightwalletd. It is for wallet developers who point an existing lightwalletd client at Zinder, and for operators who run the compatibility runtime.
 
 Wallet serving reads the stored data described in [Wallet data plane](../architecture/wallet-data-plane.md). The light-wallet profile combines canonical data with node-backed reads.
@@ -722,7 +724,7 @@ The streaming limits in the table bound specific waits. Whether a response meets
 
 ## Behind an Oblivious HTTP gateway
 
-**No public route is qualified.** Zinder v0.40.1 served Regtest, a frozen Mainnet snapshot, and a live Testnet payment through a relay simulator. Some dense Mainnet ranges exceeded the client limit. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) defines the backend profile for the third-party gateway that ZODL wallets use by default. The [operator runbook](../runbooks/oblivious-http-gateway.md#qualify-a-route) describes how to qualify a deployment.
+Zinder serves the gateway’s lightwalletd requests. [The relay and gateway run separately](wallet-privacy.md#sync-with-ohttp). **No public route is qualified.** Tests with a relay simulator covered Regtest, a frozen Mainnet snapshot, and a live Testnet payment on Zinder v0.40.1. Some dense Mainnet ranges exceeded the client limit. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) defines the backend profile for the third-party gateway that ZODL wallets use by default. The [operator runbook](../runbooks/oblivious-http-gateway.md#qualify-a-route) describes how to qualify a deployment.
 
 | Profile requirement | Current behavior |
 | --- | --- |

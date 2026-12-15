@@ -1,5 +1,7 @@
 # Testing
 
+<!-- description: Choose the right tests for a Zinder change, run the same checks as CI, and test against a Zebra or Zakura node. -->
+
 This runbook tells contributors how to run Zinder's tests: the test tiers,
 the validation gate every change must pass, what CI runs, and how to run the
 live tests against a real Zebra or Zakura node.
@@ -386,6 +388,7 @@ exercises it.
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The Rust jobs below, `dependency hygiene` (changelog, runbook, alignment, and release-policy scripts, `cargo deny`, and `cargo machete`), and the vendored protocols. `ci gate` passes only when all of them do. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
+| [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
 | `live-tests` | Node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on the Zebra release candidate |
 | `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Three Regtest scenarios share the outputs. |

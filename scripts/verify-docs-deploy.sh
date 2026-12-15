@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Usage: scripts/verify-docs-deploy.sh BASE_URL
+set -euo pipefail
+[[ $# == 1 ]] || { echo >&2 "usage: verify-docs-deploy.sh BASE_URL"; exit 2; }
+base="${1%/}"
+cd "$(dirname "$0")/.."
+mkdir -p .tmp
+scratch="$(mktemp -d .tmp/docs-verify.XXXXXX)"
+trap 'rm -rf -- "$scratch"' EXIT
+
+check() {
+  local path=$1 expected=$2 pattern=$3 status
+  status=$(curl --silent --show-error --location --max-redirs 3 --max-time 25 \
+    --output "$scratch/body" --dump-header "$scratch/headers" \
+    --write-out '%{http_code}' "$base$path")
+  if [[ "$status" != "$expected" ]] || ! grep -Fqi -- "$pattern" "$scratch/body"; then
+    echo >&2 "unexpected page for $path (HTTP $status, expected $expected and '$pattern')"
+    exit 1
+  fi
+}
+
+check_card() {
+  local route=$1 url path response
+  url=$(sed -n 's/.*property="og:image" content="\([^"]*\)".*/\1/p' "$scratch/body")
+  path="/assets/social/${url##*/}"
+  if [[ ! "$path" =~ ^/assets/social/[0-9a-f]{20}\.png$ ]] ||
+     ! grep -Fq "name=\"twitter:image\" content=\"$url\"" "$scratch/body"; then
+    echo >&2 "missing or inconsistent link preview for $route"
+    exit 1
+  fi
+  if [[ "$base" == https://* ]]; then
+    if [[ "$url" != "$base$path" ]] || ! grep -Fq "property=\"og:url\" content=\"$base$route\"" "$scratch/body"; then
+      echo >&2 "link preview for $route does not point to $base"
+      exit 1
+    fi
+  fi
+  response=$(curl --silent --show-error --max-time 25 --output "$scratch/card" \
+    --write-out '%{http_code} %{content_type}' "$base$path")
+  if [[ "$response" != "200 image/png" || ! -s "$scratch/card" ]]; then
+    echo >&2 "link preview for $route returned $response"
+    exit 1
+  fi
+}
+
+check / 200 'id="connect"'
+check_card /
+for header in 'content-security-policy:' 'x-content-type-options: nosniff' 'referrer-policy:'; do
+  grep -Fqi "$header" "$scratch/headers" || { echo >&2 "missing $header"; exit 1; }
+done
+check /docs 200 'id="book-brand"'
+check /docs/reference/public-endpoints.html 200 'https://testnet.lwd.zfnd.org'
+check /docs/reference/wallet-privacy.html 200 'id="private-lookups-with-pir"'
+check_card /docs/reference/wallet-privacy
+check /docs/runbooks/deploying.html 200 'id="personal-node-compose"'
+check /docs/reference/indexer-comparison 200 'id="when-the-validator-is-down"'
+check /docs/architecture/index-flow.svg 200 'One chain index'
+check /assets/brand.css 200 'Space Grotesk'
+check /assets/zinder-tokens.css 200 '--zinder-primary:'
+for theme in light dark; do
+  check "/assets/zinder-lockup-$theme.svg" 200 '<title>Zinder</title>'
+done
+check /assets/index.svg 200 'id="index"'
+check /assets/icons.svg 200 'id="copy"'
+check /assets/copy.js 200 'clipboard.writeText'
+check /docs-site-missing-page 404 'Page not found'
+check /docs/docs-site-missing-page 404 'Guide not found'
+echo "verified $base"

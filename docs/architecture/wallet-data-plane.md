@@ -1,5 +1,7 @@
 # Wallet data plane
 
+<!-- description: Learn which queries ChainIndex and WalletIndex support, how reads stay consistent, and which work belongs in the wallet. -->
+
 This page describes what the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC services return and the rules a client can rely on: which reads agree with each other, how ranges and pages are bounded, and which errors to handle. It is for developers who build a wallet backend or SDK against `zinder-query`. Clients of the lightwalletd protocol use `zinder-compat-lightwalletd` instead, described in [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md).
 
 Zinder serves public chain data. Keys, trial decryption, note and account state, and transaction building stay in the wallet, as [Overview](overview.md) explains. The reasons for this API shape are recorded in [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) and [ADR-0015](../adrs/0015-wallet-runtime-composition.md). Capability strings are listed in [Capabilities](../reference/capabilities.md), and error reasons with their retry rules in [Error vocabulary](../reference/error-vocabulary.md).
@@ -239,11 +241,13 @@ Step 3 reads from one epoch whose chain contains the cutoff block, so the result
 
 The client learns an unpinned range's cutoff only when the range ends. To save progress durably while a range runs, pin it to a snapshot, whose settled tip is known before the first block, and verify the saved block against the chain before keeping state built on it after a restart.
 
-To keep state in step with the chain rather than read one range, use [`FollowBlocks`](#follow-blocks), which resolves forks on the server.
+<a id="follow-blocks"></a>
 
-## Follow blocks
+## Handle forks with FollowBlocks
 
-`FollowBlocks(start, family)` keeps a consumer's state in step with the chain. `start` is the height of the first block to apply, or a checkpoint the stream issued earlier. The stream never ends on its own. It sends four kinds of steps:
+Use `ChainIndex.FollowBlocks` on `main` to keep a local copy of the chain up to date. If a fork replaces blocks, the server tells you how far to rewind. For an app that only needs the ranges that changed, [subscribe to chain events](chain-events.md).
+
+Call `FollowBlocks(start, family)` with the first height to apply or a checkpoint the stream issued earlier. The stream stays open and sends four kinds of steps.
 
 | Step | Meaning |
 | --- | --- |

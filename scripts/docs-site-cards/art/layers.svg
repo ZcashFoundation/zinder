@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 580">
+  <defs>
+    <g id="layer" stroke="#131d21" stroke-width="2" stroke-linejoin="round">
+      <path d="M66 142v22q0 8 9 12l233 94q12 5 24 0l233-94q9-4 9-12v-22Z" fill="url(#metal)"/>
+      <path d="M320 242v30q7 0 12-2l233-94q9-4 9-12v-22Z" fill="#22292d" opacity=".3" stroke="none"/>
+      <path d="M75 132 308 38q12-5 24 0l233 94q18 9 0 18l-233 94q-12 5-24 0L75 150q-18-9 0-18Z" fill="currentColor"/>
+      <path d="M96 143 320 53l224 90-224 90Z" fill="none" stroke="#272b2c" stroke-width="1" opacity=".34"/>
+      <path d="M84 165 293 249" stroke-width="9" stroke-dasharray="3 7"/>
+      <path d="M347 244 403 221M411 218 441 206" stroke-width="4" stroke-linecap="round"/>
+      <path d="M490 187 545 165" stroke-width="7" stroke-dasharray="4 8"/>
+    </g>
+    <g id="chip">
+      <path fill="#f3f0e9" d="M0 0 48-20 96 0 48 20Z"/>
+      <path fill="url(#metal)" d="M0 0v42l48 20V20Z"/>
+      <path fill="#888c8a" d="M96 0v42L48 62V20Z"/>
+      <path fill="#232e34" d="M15 0 48-13 81 0 48 13Z"/>
+    </g>
+  </defs>
+  <ellipse cx="327" cy="485" rx="226" ry="55" filter="url(#soft-shadow)" opacity=".6"/>
+  <use href="#layer" transform="translate(0 257)" style="color:#e6e5de"/>
+  <path d="M121 404 320 484 519 404" stroke="#626763" stroke-width="38" fill="none" filter="url(#soft-shadow)"/>
+  <path d="M120 405V270M249 455V330M391 455V330M520 405V270" stroke="#38434a" stroke-dasharray="8 8" stroke-width="3"/>
+  <use href="#layer" transform="translate(0 128)" style="color:#ff843c"/>
+  <path d="M124 273 320 352 516 273" stroke="#ac410e" stroke-width="32" fill="none" filter="url(#soft-shadow)"/>
+  <path d="M120 274V139M249 324V199M391 324V199M520 274V139" stroke="#f4ede0" stroke-dasharray="8 8" stroke-width="3"/>
+  <use href="#layer" style="color:#f4f3ef"/>
+  <g stroke="#495458" stroke-width="3" fill="none">
+    <path d="M139 141 320 68l181 73-181 73Z"/>
+    <path d="M207 113 432 203M208 203 432 113M249 95l225 90M166 185 391 95"/>
+    <path d="M139 141h49m264 0h49m-181 73V68"/>
+  </g>
+  <g stroke="#1b262c" stroke-width="2.5" stroke-linejoin="round">
+    <use href="#chip" x="272" y="46"/>
+    <use href="#chip" x="193" y="81"/>
+    <use href="#chip" x="351" y="81"/>
+    <g transform="translate(272 116)">
+      <path fill="#ffb778" d="M0 0 48-20 96 0 48 20Z"/>
+      <path fill="url(#orange)" d="M0 0v42l48 20V20Z"/>
+      <path fill="#d35216" d="M96 0v42L48 62V20Z"/>
+      <path fill="#87360e" stroke="none" d="M15 0 48-13 81 0 48 13Z"/>
+    </g>
+  </g>
+</svg>

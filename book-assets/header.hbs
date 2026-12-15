@@ -1,0 +1,35 @@
+<a class="skip" id="book-skip" href="#mdbook-content">Skip to content</a>
+<div class="book-heading" hidden>
+    <button id="book-menu" class="tool" type="button" aria-label="Table of contents" aria-controls="mdbook-sidebar" title="Table of contents">
+        <svg class="icon swap" aria-hidden="true"><use href="/assets/icons.svg#menu"/></svg>
+        <svg class="icon swap" aria-hidden="true"><use href="/assets/icons.svg#close"/></svg>
+    </button>
+    <a class="brand" id="book-brand" href="/" aria-label="Zinder home"></a>
+    <a class="book-version" href="/docs/">Docs</a>
+    <span id="search-label">
+        <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#search"/></svg>
+        <span>Search docs</span>
+        <kbd aria-hidden="true">/</kbd>
+    </span>
+    <a class="tool" href="{{git_repository_url}}" aria-label="Zinder on GitHub" title="Zinder on GitHub">
+        <svg class="icon" aria-hidden="true"><use href="/assets/icons.svg#github"/></svg>
+    </a>
+    <label class="appearance" title="Color theme" hidden>
+      <svg class="icon swap" aria-hidden="true"><use href="/assets/icons.svg#sun"/></svg>
+      <svg class="icon swap" aria-hidden="true"><use href="/assets/icons.svg#moon"/></svg>
+      <select id="theme" aria-label="Color theme">
+        <option value="default_theme">System</option>
+        <option value="light">Light</option>
+        <option value="navy">Dark</option>
+      </select>
+    </label>
+</div>
+<template id="code-copy">
+    <button class="copy-code" type="button">
+        <span class="copy-icon" aria-hidden="true">
+            <svg class="icon swap"><use href="/assets/icons.svg#copy"/></svg>
+            <svg class="icon swap"><use href="/assets/icons.svg#check"/></svg>
+        </span>
+    </button>
+    <span class="copy-status" role="status"></span>
+</template>

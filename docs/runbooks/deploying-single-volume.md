@@ -5,7 +5,7 @@ Use this runbook when your platform attaches one persistent volume to one contai
 > [!NOTE]
 > **Key tradeoffs vs. the two-container VM Compose topology:**
 > - **Shared cgroup memory:** Supervised child processes share one container/pod memory ceiling (minimum 8 GB for `wallet`; size 16+ GB if enabling `explorer` views or serving concurrent range clients).
-> - **All-in-one restarts:** Every redeploy, kernel OOM kill, or fail-fast role exit restarts the container cleanly (which discards an unfinished initial build if interrupted before publication).
+> - **Restarts.** Restarting the container before the first index is published discards the unfinished build. On `main`, the supervisor can [restart some roles](../reference/readiness.md#supervisor-endpoint-zinder-serve--zinder-index) without interrupting the others.
 > Zero-TOML configuration works identically inside `zinder serve` — configure `[node]` and `[network]` via `ZINDER_*` environment variables rather than editing a config file.
 
 ## Get the image
@@ -87,7 +87,7 @@ Indexer TLS variables follow the same prefix (for example, `ZINDER_NODE_FALLBACK
 | Port | Serves | Reachable from |
 | --- | --- | --- |
 | `9067` | lightwalletd `CompactTxStreamer` gRPC (plaintext) | Platform/cluster private network |
-| `9102` | Native `ChainIndex` and `WalletIndex` gRPC (plaintext) | Platform/cluster private network |
+| `9102` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) (plaintext) | Platform/cluster private network |
 | `9068` | `ExplorerQuery` gRPC (plaintext, `explorer` preset) | Platform/cluster private network |
 | `9070` | Cipherscan REST adapter (`explorer` preset) | Platform/cluster private network |
 | `9108` | Supervisor T=0 `/healthz`, `/readyz`, and aggregated `/metrics` | Private network + platform/cluster probes |
@@ -108,6 +108,8 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 <a id="kubernetes-statefulset"></a>
 
 ## Deploy on Kubernetes (`StatefulSet`)
+
+Check the image before applying the example. It pins v0.37.1, which predates support for the current ZIP 248 version 7 format. For NU8, choose a [release](https://github.com/ZcashFoundation/zinder/releases) that understands the network upgrade and [check the node](upgrading-the-node.md). Moving from v0.37.1 across [v0.38.0](https://github.com/ZcashFoundation/zinder/releases/tag/v0.38.0) requires a fresh volume for the rebuilt index. Keep the old volume for rollback.
 
 [deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:
 

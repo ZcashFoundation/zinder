@@ -1,19 +1,11 @@
 # Chain events
 
-This page describes the chain event stream that `ChainIndex.ChainEvents`
-serves, and its address-filtered form, `WalletIndex.TransparentAddressChainEvents`:
-what each event says, how a client starts and resumes a stream, what
-happens on a reorg, how long events are kept, and which errors a client must
-handle. It is for developers who build a wallet, indexer, or service that
-reacts to chain changes.
+Use chain events to keep a wallet or payment service in sync. Each event identifies the blocks that changed. If a fork replaces blocks, it also tells you what to undo. Save the cursor with your changes so you can resume after a disconnect.
 
-Each time `zinder-ingest` changes the canonical chain, it records one chain
-event in the same atomic write as the blocks. The event names the block range
-that was committed and, after a reorg, the range that was replaced. A client
-reads events in order and keeps an opaque cursor. After a disconnect, it sends
-the cursor back to recover changes since that position. A client fetches block
-data through the other `ChainIndex` and `WalletIndex` methods. See
-[Wallet data plane](wallet-data-plane.md).
+- **[v0.40.1](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/architecture/chain-events.md#start-a-stream)** serves `WalletQuery.ChainEvents`.
+- **`main`** serves `ChainIndex.ChainEvents` and the address-filtered `WalletIndex.TransparentAddressChainEvents`. When moving to revision 21, [replace earlier cursors](../reference/integration-surfaces.md#match-your-client-to-the-server).
+
+Ingest records each event in the same atomic write as the blocks. Fetch the [block data](wallet-data-plane.md) separately.
 
 ## Event contents
 
@@ -81,32 +73,36 @@ A cursor records its family. With `after_cursor`, the cursor's family applies.
 The request's `family` must be left at its default or match the cursor, or the
 request fails with `INVALID_ARGUMENT`.
 
-A server that advertises `contract_revision` 12 or later sends
-`zinder-chain-event-family: settled` in the initial gRPC metadata whenever the
-resolved family is Settled, including on cursor resume. A server below revision
-12 can stay silent as blocks settle, so custom gRPC clients should check
-`ServerInfo` before subscribing to Settled; `zinder-client` requires
-`contract_revision` 17 or later and validates the serving channel before
-subscribing.
+For a Settled stream, check for `zinder-chain-event-family: settled` in the initial gRPC metadata, including when you resume. Servers have sent this header since revision 12. The Rust client also checks the [supported contract revision](#resume-with-a-cursor) before subscribing.
 
 ### Start from a snapshot
 
-A consumer that seeds its state from block reads and then follows events
-calls `ChainIndex.ChainEventsResumePoint` with the family it will follow.
-From one admission, the response carries:
+A payment service can miss a deposit if it finishes a scan and then subscribes to new events. A block might arrive between those two steps. Use `ChainIndex.ChainEventsResumePoint` to get the snapshot and the cursor together.
 
-- `chain_view`, the snapshot to pin every seeding read to;
-- `through_block`, the last block the family covers in that snapshot: the
-  visible tip for Visible and the settled tip for Settled;
-- `resume_cursor`, which resumes the family strictly after `through_block`;
-- `store_lineage_id`, which identifies the store that issued the cursor.
+1. Choose the [event family](#start-a-stream) you will follow. Look for `chain.events.resume_point_v1` in the server’s capabilities. In Rust, call `RemoteChainIndex::chain_events_resume_point`.
+2. Pin the initial reads to `chain_view.chain_epoch`. Import through `through_block`, the visible or settled tip for that family. Save the result, `store_lineage_id`, and `resume_cursor` together.
+3. Subscribe to `ChainEvents` with `start.after_cursor` set to `resume_cursor`. If you imported through block 12 and block 13 arrived during the import, the stream includes block 13.
 
-Seed state through `through_block`, then subscribe with `after_cursor` set to
-`resume_cursor`. The stream delivers every later change exactly once. A
-snapshot and a separately opened `live_tail` stream can miss or repeat the
-changes between them. Servers that serve the call advertise
-`chain.events.resume_point_v1`, and `zinder-client` exposes it as
-`RemoteChainIndex::chain_events_resume_point`.
+<details>
+<summary>Try it on a local server with grpcurl and jq</summary>
+
+Use the `wallet` preset on `main` with reflection enabled. These commands watch the visible chain without changing it.
+
+```bash
+server=127.0.0.1:9102
+api=zinder.v1.chain.ChainIndex
+position=$(grpcurl -plaintext -d '{}' "$server" "$api/ChainEventsResumePoint")
+printf '%s\n' "$position" | jq '.throughBlock.height'
+```
+
+Read the height, then start the stream. Any blocks that arrived in the meantime appear after that position. If the chain has not changed, the command waits for a new event. Press Ctrl+C to stop.
+
+```bash
+printf '%s\n' "$position" | jq '{start:{afterCursor:.resumeCursor}}' |
+  grpcurl -plaintext -d @ "$server" "$api/ChainEvents"
+```
+
+</details>
 
 ## Resume with a cursor
 

@@ -1,12 +1,14 @@
 # Initial sync
 
+<!-- description: Follow your first Zinder sync, check when wallets can connect, and find out how to recover if indexing stops. -->
+
 This runbook covers starting Zinder on empty storage: what each runtime builds, how to track construction progress on `/readyz` and `/metrics`, and how to recover if a build stops.
 
 On an empty store, `zinder-ingest` builds the canonical store from genesis (or an edge snapshot; see [Backups and Edge Snapshots](private-backups.md)), `zinder-projector` derives the wallet store from it, and `zinder-query` and `zinder-compat-lightwalletd` start serving once both stores are published. Mainnet disk budgets are in [Size your host](deploying.md#what-you-need).
 
 ## Before you start
 
-- Your node is an archive Zebra 7.3.0 or non-fast-sync Zakura 1.9.1 on the target network and is fully synced.
+- Use a synced archive node. Check its [Mainnet support window](upgrading-the-node.md#check-mainnet-support). For Zakura, sync without fast sync so Zinder can read historical commitment trees. For [public Testnet after NU8](upgrading-the-node.md#public-testnet-after-nu8), confirm the node follows the canonical chain before indexing.
 - `storage.path` (or `--data-dir` / `storage.data_dir`) is empty or absent, and `wallet.path` does not exist. The projector opens any existing `wallet.path`, even an empty directory, as a wallet store.
 - Your `--preset` (`deployment.profile`) and `--full-blocks` (`storage.full_blocks` / `storage.raw_blob_policy`) match your intended configuration before starting (see [Step 1: Choose a preset](deploying.md#choose-a-profile)).
 
