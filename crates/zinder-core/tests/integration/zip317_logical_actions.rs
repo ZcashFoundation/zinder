@@ -7,7 +7,7 @@
 
 use zcash_primitives::transaction::fees::zip317::FeeRule as StandardFeeRule;
 use zcash_primitives::transaction::fees::{FeeRule as _, transparent::InputSize};
-use zcash_protocol::consensus::MAIN_NETWORK;
+use zcash_protocol::consensus::{BranchId, MAIN_NETWORK};
 use zinder_core::{
     ActionCountingError, ActionCountingRule, BlockHeight, ConsensusBranchId, LockTime, Network,
     NetworkUpgradeActivation, NetworkUpgradeActivations, TransactionComponentCounts, TransactionId,
@@ -258,6 +258,48 @@ const GOLDEN_VECTORS: &[GoldenVector] = &[
         expected_nu8_input: 2,
         expected_nu8_total: 2,
         expected_nu8_billed: 2,
+    },
+    GoldenVector {
+        name: "adr_0028_worked_example_combined_2400",
+        legacy_bytes: 179,
+        pq_bytes: 1_505,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_legacy_input_size_bytes: 179,
+            transparent_pq_input_size_bytes: 1_505,
+            transparent_output_size_bytes: PQ_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        realizability: VectorRealizability::ArithmeticOnly,
+        expected_pre_nu8_input: 12,
+        expected_pre_nu8_total: 12,
+        expected_pre_nu8_billed: 12,
+        expected_nu8_input: 3,
+        expected_nu8_total: 3,
+        expected_nu8_billed: 3,
+    },
+    GoldenVector {
+        name: "adr_0028_worked_example_combined_2401",
+        legacy_bytes: 179,
+        pq_bytes: 1_506,
+        has_pq_output: false,
+        counts: TransactionComponentCounts {
+            transparent_input_count: 2,
+            transparent_output_count: 1,
+            transparent_legacy_input_size_bytes: 179,
+            transparent_pq_input_size_bytes: 1_506,
+            transparent_output_size_bytes: PQ_OUTPUT_BYTES,
+            ..TransactionComponentCounts::EMPTY
+        },
+        realizability: VectorRealizability::ArithmeticOnly,
+        expected_pre_nu8_input: 12,
+        expected_pre_nu8_total: 12,
+        expected_pre_nu8_billed: 12,
+        expected_nu8_input: 4,
+        expected_nu8_total: 4,
+        expected_nu8_billed: 4,
     },
     GoldenVector {
         name: "mixed_boundary_5l_plus_p_799_with_orchard_above_grace",
@@ -663,7 +705,7 @@ fn mainnet_nu8_activations(
 ) -> eyre::Result<NetworkUpgradeActivations> {
     let entries = nu8_height.map_or_else(Vec::new, |activation_height| {
         vec![NetworkUpgradeActivation {
-            branch_id: ConsensusBranchId::new(0x0088_8888),
+            branch_id: ConsensusBranchId::new(u32::from(BranchId::Nu8)),
             activation_height,
             name: ZIP317_REVISION_3_UPGRADE_NAME.to_string(),
         }]
@@ -856,6 +898,40 @@ fn assert_golden_nu8_height(
         "{}: Revision3 conventional fee at NU8",
         vector.name
     );
+}
+
+#[test]
+fn nu8_upgrade_name_and_branch_id_match_zcash_protocol() -> eyre::Result<()> {
+    let expected_branch_id = u32::from(BranchId::Nu8);
+    assert_eq!(expected_branch_id, 0x42E1_3092);
+    assert_eq!(ZIP317_REVISION_3_UPGRADE_NAME, "NU8");
+
+    let activations = mainnet_nu8_activations(Some(TEST_NU8_HEIGHT))?;
+    assert_eq!(
+        activations.active_at(TEST_NU8_HEIGHT).map(|entry| (
+            entry.branch_id,
+            entry.name.as_str(),
+            entry.activation_height
+        )),
+        Some((
+            ConsensusBranchId::new(expected_branch_id),
+            ZIP317_REVISION_3_UPGRADE_NAME,
+            TEST_NU8_HEIGHT,
+        ))
+    );
+    assert_eq!(
+        activations.activation_height_by_name(ZIP317_REVISION_3_UPGRADE_NAME),
+        Some(TEST_NU8_HEIGHT)
+    );
+    assert_eq!(
+        ActionCountingRule::for_height(&activations, BlockHeight::new(TEST_NU8_HEIGHT.value() - 1)),
+        ActionCountingRule::PreNu8
+    );
+    assert_eq!(
+        ActionCountingRule::for_height(&activations, TEST_NU8_HEIGHT),
+        ActionCountingRule::Revision3
+    );
+    Ok(())
 }
 
 #[test]

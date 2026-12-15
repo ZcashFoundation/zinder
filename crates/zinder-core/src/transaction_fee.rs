@@ -202,27 +202,6 @@ impl TransactionPublicFacts {
             .ok()
             .flatten()
     }
-
-    /// Returns the unpriced ZIP 317 action count using an explicit
-    /// [`ActionCountingRule`] rather than an activation schedule.
-    ///
-    /// Returns `None` under the same version and overflow rules as
-    /// [`Self::zip317_logical_actions`] (treating `V7` under
-    /// [`ActionCountingRule::PreNu8`] as invalid).
-    #[must_use]
-    pub fn zip317_logical_actions_with_rule(&self, rule: ActionCountingRule) -> Option<u32> {
-        if !reads_value_flow(self) {
-            return None;
-        }
-        if self.version == TransactionVersion::V7 && rule != ActionCountingRule::Revision3 {
-            return None;
-        }
-        if self.version != TransactionVersion::V7 && self.counts.transparent_pq_input_size_bytes > 0
-        {
-            return None;
-        }
-        self.counts.logical_actions(rule)
-    }
 }
 
 /// ZIP 317 `grace_actions`: the fewest logical actions a conventional fee

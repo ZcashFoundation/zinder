@@ -1121,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_replay_v5_preserves_disjoint_input_sizes_for_postgres_and_rocksdb_parity()
+    fn canonical_replay_v5_postgres_decode_preserves_disjoint_input_sizes()
     -> Result<(), PostgresStoreError> {
         use zinder_core::{
             ActionCountingRule, CanonicalBlockFactsDigestVersion,

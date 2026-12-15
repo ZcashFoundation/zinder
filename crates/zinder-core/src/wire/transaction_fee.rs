@@ -30,6 +30,8 @@ pub fn derive_lightwalletd_compact_fee(transaction: &CanonicalTransactionFacts) 
 
 #[derive(Clone, PartialEq, Message)]
 struct FeeRecord {
+    // Tag 1 previously persisted `logical_actions`; reserved after ADR-0028
+    // removed schedule-dependent action counts from canonical fee records.
     #[prost(uint64, optional, tag = "2")]
     paid_fee_zat: Option<u64>,
     #[prost(uint64, optional, tag = "3")]

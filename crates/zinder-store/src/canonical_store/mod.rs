@@ -166,7 +166,7 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), which schema 3
 /// readers cannot decode. Schema 5 adds the `block_spent_outputs` family,
 /// which records the outputs each block's inputs spend. Schema 6 requires
-/// Schema 6 requires fee facts in the live tail and settled supplements,
+/// fee facts in the live tail and settled supplements,
 /// replay format 4, and block facts digest version 4. Schema 7 bumps
 /// replay format version to 5, block facts digest version to 5, supplement
 /// Tag 2 to v2, and live tail records to v2 for disjoint legacy/PQ transparent
