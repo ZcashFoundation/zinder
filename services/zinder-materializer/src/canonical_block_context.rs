@@ -71,13 +71,14 @@ pub(crate) fn spends_recorded_through(
 /// no spend facts.
 pub struct CanonicalBlockContextReader<'canonical> {
     secondary: &'canonical RocksDbCanonicalSecondary,
-    activations: &'canonical NetworkUpgradeActivations,
+    activations: Option<&'canonical NetworkUpgradeActivations>,
     roots: Option<FinalRootsCursor>,
     resolves_spends: bool,
 }
 
 impl<'canonical> CanonicalBlockContextReader<'canonical> {
-    /// Binds one hydrator to an admitted canonical secondary.
+    /// Binds one hydrator to an admitted canonical secondary and a caller-supplied
+    /// activation table verified during root reconstruction.
     ///
     /// Every hydrated block must have its spent outputs recorded; a range
     /// above the record fails with
@@ -89,9 +90,36 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
     ) -> Self {
         Self {
             secondary,
-            activations,
+            activations: Some(activations),
             roots: Some(FinalRootsCursor { accumulator: None }),
             resolves_spends: true,
+        }
+    }
+
+    /// Binds one hydrator directly to the secondary's latest writer-admitted
+    /// activation schedule, resolving updates on each batch without holding a
+    /// startup snapshot.
+    #[must_use]
+    pub const fn from_admitted_schedule(secondary: &'canonical RocksDbCanonicalSecondary) -> Self {
+        Self {
+            secondary,
+            activations: None,
+            roots: Some(FinalRootsCursor { accumulator: None }),
+            resolves_spends: true,
+        }
+    }
+
+    /// Uses `secondary`'s writer-admitted schedule when present, falling back
+    /// to `fallback` only on baseline stores with no writer schedule record.
+    #[must_use]
+    pub(crate) const fn from_canonical_or_fallback(
+        secondary: &'canonical RocksDbCanonicalSecondary,
+        fallback: &'canonical NetworkUpgradeActivations,
+    ) -> Self {
+        if secondary.network_upgrade_schedule().is_some() {
+            Self::from_admitted_schedule(secondary)
+        } else {
+            Self::new(secondary, fallback)
         }
     }
 
@@ -145,9 +173,11 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
+        let activations = resolve_batch_activations(self.secondary, self.activations)?;
         let mut roots = match self.roots.as_mut() {
             Some(cursor) => {
-                read_final_note_commitment_roots(self.secondary, self.activations, cursor, range)?
+                let root_activations = self.activations.unwrap_or(&activations);
+                read_final_note_commitment_roots(self.secondary, root_activations, cursor, range)?
             }
             None => HashMap::new(),
         };
@@ -158,7 +188,6 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         };
         let intrinsic_value_balances = Arc::new(intrinsic_value_balances(&blocks));
         let network = self.secondary.network();
-        let activations = Arc::new(self.activations.clone());
         let mut contexts = Vec::with_capacity(blocks.len());
         for block in blocks {
             let height = block.block_header.height;
@@ -484,6 +513,37 @@ fn intrinsic_value_balances(
             )
         })
         .collect()
+}
+
+/// Resolves the activation table to apply to batches read from `secondary`.
+///
+/// Prefers the secondary's current writer-admitted activation schedule (updated
+/// whenever the secondary catches up with the canonical writer) and verifies it
+/// against the schedule's authenticated fingerprint and network. Falls back to
+/// `fallback` only when the store holds no writer-admitted schedule revision yet.
+pub(crate) fn resolve_batch_activations(
+    secondary: &RocksDbCanonicalSecondary,
+    fallback: Option<&NetworkUpgradeActivations>,
+) -> Result<Arc<NetworkUpgradeActivations>, MaterializerError> {
+    if let Some(schedule) = secondary.network_upgrade_schedule() {
+        let admitted = schedule.activations();
+        let expected_fingerprint = schedule.activations_fingerprint();
+        if admitted.network() != secondary.network()
+            || admitted.fingerprint(expected_fingerprint.version()) != expected_fingerprint
+        {
+            return Err(MaterializerError::MaterializedViewDispatch(
+                "writer-admitted activation schedule disagrees with canonical store fingerprint"
+                    .to_owned(),
+            ));
+        }
+        return Ok(Arc::new(admitted.clone()));
+    }
+    let fallback = fallback.ok_or_else(|| {
+        MaterializerError::MaterializedViewDispatch(
+            "canonical secondary has no writer-admitted activation schedule".to_owned(),
+        )
+    })?;
+    Ok(Arc::new(fallback.clone()))
 }
 
 fn block_commit_context(
