@@ -172,6 +172,7 @@ async fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() 
         metadata_updated_age_ms: 301_000,
         activation_schedule: None,
         canonical_store_damaged: None,
+        reorg_window_exceeded: None,
         upgrade_not_decodable: None,
     };
     let ceiling = Duration::from_secs(300);
@@ -242,6 +243,7 @@ async fn a_reader_without_a_heartbeat_probe_follows_the_writer_lease() {
         metadata_updated_age_ms: 0,
         activation_schedule: None,
         canonical_store_damaged: None,
+        reorg_window_exceeded: None,
         upgrade_not_decodable: None,
     };
     let ceiling = Duration::from_secs(300);
@@ -294,6 +296,7 @@ async fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clear
         metadata_updated_age_ms: 0,
         activation_schedule: None,
         canonical_store_damaged: None,
+        reorg_window_exceeded: None,
         upgrade_not_decodable: Some(zinder_postgres::PostgresWriterUpgradePark {
             height: zinder_core::BlockHeight::new(101),
             consensus_branch_id: zinder_core::ConsensusBranchId::new(0xFFFF_FFF0),
@@ -368,6 +371,7 @@ async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears
         metadata_updated_age_ms: 0,
         activation_schedule: None,
         canonical_store_damaged: Some(damage),
+        reorg_window_exceeded: None,
         upgrade_not_decodable: None,
     };
     let ceiling = Duration::from_secs(300);
@@ -416,6 +420,7 @@ async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
         metadata_updated_age_ms: 0,
         activation_schedule: None,
         canonical_store_damaged: None,
+        reorg_window_exceeded: None,
         upgrade_not_decodable: None,
     };
     let ceiling = Duration::from_secs(300);

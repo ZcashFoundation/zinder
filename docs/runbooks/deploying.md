@@ -47,7 +47,9 @@ A `rocksdb` deployment cannot spread readers across hosts. The shipped [deploy/k
 
 ### Stateless readers on PostgreSQL
 
-With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace, scale, and upgrade them one at a time. A `postgres` deployment has these parts:
+With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace and scale them one at a time. Rolling upgrades require compatible layouts. For a [canonical rebuild](../architecture/storage-backend.md#postgresql-engine), switch all readers and the writer together during a maintenance window.
+
+A `postgres` deployment has these parts:
 
 - **One writer:** `zinder index` with `ZINDER_STORAGE__POSTGRES__WRITE_URL`. A lease in the database fences the writer, so only one writer commits at a time.
 - **Stateless readers:** `zinder serve --readers-only` with `ZINDER_STORAGE__POSTGRES__READ_URL`. Zinder refuses `zinder serve` without `--readers-only` on `postgres`.

@@ -1,9 +1,8 @@
-//! The writer's freshness attestation under least-privilege roles.
+//! Writer freshness and reorg halts under least-privilege roles.
 //!
 //! The writer publishes with read, insert, and update access to
-//! `writer_freshness`; a reader reads it with select access alone. The
-//! roles here hold the writer's and reader's grants with no other access to
-//! that table.
+//! `writer_freshness` and `canonical_writer_reorg_halt`. Readers need
+//! only select access to both tables.
 
 use std::time::SystemTime;
 
@@ -130,6 +129,21 @@ async fn check_table_upgrade(env: &PostgresTestEnv, roles: &LeastPrivilegeRoles)
     Ok(())
 }
 
+async fn check_halt_grants(
+    writer: &PostgresCanonicalWriter,
+    reader: &PostgresCanonicalReader,
+) -> Result<()> {
+    writer.record_reorg_halt(REORG_HALT).await?;
+    assert_eq!(writer.reorg_halt().await?, Some(REORG_HALT));
+    let (_, halted) = reader.refresh_snapshot().await?;
+    assert_eq!(halted.reorg_window_exceeded, Some(REORG_HALT));
+    assert!(writer.clear_reorg_halt().await?);
+    let (_, cleared) = reader.refresh_snapshot().await?;
+    assert_eq!(cleared.epoch, halted.epoch);
+    assert_eq!(cleared.reorg_window_exceeded, None);
+    Ok(())
+}
+
 async fn check_attestation(
     env: &PostgresTestEnv,
     roles: &LeastPrivilegeRoles,
@@ -149,6 +163,7 @@ async fn check_attestation(
     let mut reader_config = env.reader_config(epoch.network, false);
     reader_config.pool.database_url = role_url(env, &roles.reader)?;
     let (reader, _, _) = PostgresCanonicalReader::open(reader_config).await?;
+    check_halt_grants(&writer, &reader).await?;
     let mempool = reader.mempool_reader();
     assert_eq!(mempool.writer_freshness().await?, None);
 
@@ -271,7 +286,8 @@ impl LeastPrivilegeRoles {
                  GRANT USAGE ON SCHEMA {namespace} TO {writer}, {reader};
                  GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace}
                      TO {writer};
-                 REVOKE DELETE ON {namespace}.writer_freshness FROM {writer};
+                 REVOKE DELETE ON {namespace}.writer_freshness,
+                     {namespace}.canonical_writer_reorg_halt FROM {writer};
                  GRANT SELECT ON ALL TABLES IN SCHEMA {namespace} TO {reader};"
             ))
             .await?;
