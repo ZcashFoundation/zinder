@@ -1,6 +1,0 @@
-kind: fixed
-body: Retain transparent inputs (`CompactTx.vin`) and transparent-input-only transactions in `GetMempoolTx` when `PoolType::TRANSPARENT` is requested (matching upstream `lightwalletd#646`).
-time: 2026-12-15T05:56:00Z
-custom:
-    Bump: patch
-    Upgrade: compatible

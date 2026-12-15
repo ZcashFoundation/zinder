@@ -1175,7 +1175,9 @@ fn node_status(error: SourceError) -> Status {
             Status::unavailable(format!("{error}; retry with backoff"))
         }
         SourceError::SourceProtocolMismatch { .. }
-        | SourceError::InvalidRawTransactionHex { .. } => Status::data_loss(error.to_string()),
+        | SourceError::InvalidRawTransactionHex { .. }
+        | SourceError::InvalidTransactionIdHex { .. }
+        | SourceError::InvalidTransactionIdLength { .. } => Status::data_loss(error.to_string()),
         SourceError::TransparentAddressRowLimitExceeded { .. }
         | SourceError::NodeResponseTooLarge { .. }
         | SourceError::SourceResponseTooLarge { .. } => {
