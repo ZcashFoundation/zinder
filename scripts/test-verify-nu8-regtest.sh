@@ -327,7 +327,8 @@ transfer_parts() (
               {bundleType: 4, bundleVariant: 0, valueZat: -2}],
             pqvout: [{n: 0, valueZat: 5, format: 1, scheme: 1, commitment: "cc"}]},
             {txid: "03", version: 7, hex: "0700008020a38787", vin: [{coinbase: "00"}],
-              vout: [], pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
+              vout: [{n: 0, valueZat: 10, scriptPubKey: {hex: "76a9"}}],
+              pqvout: [{n: 0, valueZat: 6, format: 0, scheme: 1, commitment: "dd"}]}]}
           | if $mode == "old-group" then .tx[0].hex = "07000080f7ffffff"
             elif $mode == "duplicate-fee" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[0]]
             elif $mode == "duplicate-nsm" then .tx[0].valuePoolDeltas += [.tx[0].valuePoolDeltas[2]]
@@ -341,11 +342,11 @@ transfer_parts() (
   eval "$(extract_function base64_map)"
   eval "$(extract_function snapshot_node_chain)"
   snapshot_node_chain "$work/chain.jsonl" 5 5 \
-    && jq -c '.txs[] | {compact, script_input_count, fee_delta, nsm_delta}' "$work/chain.jsonl"
+    && jq -c '.txs[] | {compact, script_input_count, fee_delta, nsm_delta, vout_scripts: [.vout[].script_b64]}' "$work/chain.jsonl"
 )
 parts=$(transfer_parts valid) || fail "the verifier rejected the ZIP 248 group ID, fee, and NSM delta"
-[[ "$parts" == '{"compact":2,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000}
-{"compact":1,"script_input_count":1,"fee_delta":null,"nsm_delta":null}' ]] \
+[[ "$parts" == '{"compact":2,"script_input_count":1,"fee_delta":-1000,"nsm_delta":-500000,"vout_scripts":[]}
+{"compact":2,"script_input_count":1,"fee_delta":null,"nsm_delta":null,"vout_scripts":["dqk="]}' ]] \
   || fail "the verifier misread the transfer's parts, ZIP 248 fee, or ZIP 233 NSM delta: $parts"
 if transfer_parts old-group >"$fixture_root/old-group.log" 2>&1; then
   fail "the verifier accepted the former version 7 group ID"

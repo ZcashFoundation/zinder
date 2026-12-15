@@ -639,7 +639,7 @@ snapshot_node_chain() {
             + .shielded + .ironwood)]}' >"$block.json" \
       || return 1
     { jq -r '"raw \(.)"' "$block.raw"; jq -r '"rev \(.hash)", (.txs[] | "rev \(.txid)", "raw \(.hex)",
-        (.vin[] | "rev \(.txid)"), (.vout[] | "rev \(.script)"),
+        (.vin[] | "rev \(.txid)"), (.vout[] | "raw \(.script)"),
         (.pqvin[] | "rev \(.txid)"), (.pqvout[] | "raw \(.commitment)"))' \
         "$block.json"; } | base64_map >"$block.map" || return 1
     jq -c --slurpfile maps "$block.map" --slurpfile raws "$block.raw" '
