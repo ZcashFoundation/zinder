@@ -272,6 +272,13 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.count().history_proof(plan).await
     }
 
+    async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        self.count().history_leaves(range).await
+    }
+
     async fn block_header_at(
         &self,
         height: BlockHeight,

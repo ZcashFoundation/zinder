@@ -150,6 +150,30 @@ pub(super) fn read_consensus_header_at(
     Ok(Some((header, bytes)))
 }
 
+pub(super) fn read_history_leaves(
+    store: &impl CanonicalServingRead,
+    range: BlockHeightRange,
+) -> Result<Option<Vec<Vec<u8>>>, CanonicalStoreError> {
+    let view = retained_compact_block_span(store);
+    if !store.serving_stored_set().light_client_proofs()
+        || !zinder_proto::valid_compact_witness_range(range)
+        || !contains(view, range.start)
+        || !contains(view, range.end)
+    {
+        return Ok(None);
+    }
+    let heights = range.into_iter().collect::<Vec<_>>();
+    let rows = read_proof_rows(&store.serving_open().db, &heights, &uncached_read_options())?;
+    rows.into_iter()
+        .map(|(height, row)| {
+            crate::light_client_proofs::history_leaf(&row)
+                .map(<[u8]>::to_vec)
+                .map_err(|source| corrupt(height, source))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 pub(super) fn read_history_proof(
     store: &impl CanonicalServingRead,
     plan: &HistoryProofPlan,

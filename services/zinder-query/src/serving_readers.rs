@@ -153,6 +153,14 @@ pub trait CanonicalReader: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Reads one bounded batch of ZIP 221 leaves under this pin.
+    async fn history_leaves(
+        &self,
+        _range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        Ok(None)
+    }
+
     /// Returns the exact admitted canonical event fence.
     fn event_fence(&self) -> CanonicalEventFence;
 

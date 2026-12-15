@@ -6537,6 +6537,7 @@ dependencies = [
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zstd",
 ]
 
 [[package]]
@@ -7080,6 +7081,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.23.1",
+ "blake2b_simd",
  "bytes",
  "const-hex",
  "eyre",

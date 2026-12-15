@@ -1687,6 +1687,7 @@ chain.read.block_id_by_selector_v1
 chain.read.block_header_by_selector_v1
 chain.read.consensus_header_v1
 chain.read.history_proof_v1
+chain.read.compact_block_witnesses_v1
 chain.read.compact_block_at_v2
 chain.read.compact_block_range_v2
 chain.read.compact_block_range_v3

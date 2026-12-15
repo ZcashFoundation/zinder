@@ -288,6 +288,13 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, history_proof(plan)).await
     }
 
+    async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        delegate_served_reader!(self, history_leaves(range)).await
+    }
+
     async fn block_header_at(
         &self,
         height: BlockHeight,

@@ -112,8 +112,8 @@ disposition and the Rust client's policy.
 | Reason | Meaning |
 | --- | --- |
 | `INVALID_BLOCK_RANGE` | `start_height` is above `end_height`. |
-| `INVALID_HISTORY_PROOF_REQUEST` | Supply an anchor height and hash, and distinct leaf heights from Heartwood through the anchor's parent. |
-| `HISTORY_PROOF_TOO_LARGE` | The request exceeds eight heights or the proof exceeds the node, header, or byte budget. Request fewer heights. |
+| `INVALID_HISTORY_PROOF_REQUEST` | Supply an anchor height and hash, and distinct leaf heights from Heartwood through the anchor's parent. For compact witnesses, supply a visible-tip pin and 1 to 128 consecutive heights from Heartwood. |
+| `HISTORY_PROOF_TOO_LARGE` | The history proof exceeds eight heights or the node, header, or byte budget. Request fewer heights. A single witness over the byte limit cannot be served. |
 | `BLOCK_RANGE_TOO_LARGE` | A `CompactNullifiersInRange` or `FullBlocksInRange` range asks for more than 1,000 blocks, or a `CompactBlocksInRange` range does on a server that does not advertise `chain.read.wide_compact_block_range_v1`. |
 | `SUBTREE_ROOT_RANGE_TOO_LARGE` | `max_entries` is above 1,024. |
 | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` | A `TransparentOutpointSpendStatus` request has no outpoints or more than 1,024. |
@@ -191,7 +191,7 @@ data may be corrupt.
 
 | Reason | Meaning |
 | --- | --- |
-| `HISTORY_PROOF_LIMIT_REACHED` | The shared proof and consensus header queue is full or the 150 ms admission deadline expired while waiting for a slot or the next permitted start. Retry with backoff. |
+| `HISTORY_PROOF_LIMIT_REACHED` | The shared proof, compact witness, and consensus header queue is full or the 150 ms admission deadline expired while waiting for a slot or the next permitted start. Retry with backoff. |
 | `TREE_STATE_REPLAY_LIMIT_REACHED` | `TreeStateAtHeight` named a height without a stored checkpoint while the server was already rebuilding one tree state per CPU, and either no rebuild slot freed within the wait (2 seconds by default) or every waiting place was already taken (64 per slot by default), in which case the request is refused at once. A height with a stored checkpoint is never refused this way. |
 | `COMPACT_BLOCK_STREAM_LIMIT_REACHED` | Native `CompactBlocksInRange`, `CompactNullifiersInRange`, or `FollowBlocks` was refused because the server already serves its limit of open compact-block streams (100 by default). A slot frees when an open stream ends or the client drops it and its outstanding read finishes, or when a `FollowBlocks` stream has caught up and its client has read every queued step. The lightwalletd `GetBlockRange` has its own limit and does not carry this reason. |
 | `FORWARDED_READ_LIMIT_REACHED` | A wallet read the server forwards to its node, such as a mined transaction body the store omits, found every slot of its kind taken, and either no slot freed within `query.forwarded_read_wait_ms` (10 seconds by default) or every waiting place was already taken (64 per slot by default), in which case the request is refused at once. The lightwalletd surface refuses the same reads with `UNAVAILABLE` and no reason. The server logs a [`forwarded_read_refused`](metrics.md#forwarded-reads) warning naming the setting that bounds each kind and reason refused. |

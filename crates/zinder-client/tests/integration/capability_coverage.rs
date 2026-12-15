@@ -64,6 +64,8 @@ fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::consensus_header_by_selector;
     let _ = T::history_proof;
     #[cfg(feature = "history-proofs")]
+    let _ = T::authenticated_scan;
+    #[cfg(feature = "history-proofs")]
     let _ = T::verified_tree_state_at;
     let _ = T::compact_block_at;
     let _ = T::compact_blocks_in_range;
@@ -104,6 +106,8 @@ fn assert_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = ChainSnapshot::<&T>::consensus_header_by_selector;
     let _ = ChainSnapshot::<&T>::history_proof;
     #[cfg(feature = "history-proofs")]
+    let _ = ChainSnapshot::<&T>::authenticated_scan;
+    #[cfg(feature = "history-proofs")]
     let _ = ChainSnapshot::<&T>::verified_tree_state_at;
     let _ = ChainSnapshot::<&T>::compact_block_at;
     let _ = ChainSnapshot::<&T>::compact_blocks_in_range;
@@ -135,6 +139,8 @@ fn assert_owned_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = OwnedChainSnapshot::<T>::block_header_by_selector;
     let _ = OwnedChainSnapshot::<T>::consensus_header_by_selector;
     let _ = OwnedChainSnapshot::<T>::history_proof;
+    #[cfg(feature = "history-proofs")]
+    let _ = OwnedChainSnapshot::<T>::authenticated_scan;
     #[cfg(feature = "history-proofs")]
     let _ = OwnedChainSnapshot::<T>::verified_tree_state_at;
     let _ = OwnedChainSnapshot::<T>::compact_block_at;
@@ -272,6 +278,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::consensus_header_by_selector",
         ),
         (CHAIN_READ_HISTORY_PROOF_V1, "ChainIndex::history_proof"),
+        (
+            CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1,
+            "ChainIndex::authenticated_scan",
+        ),
         (
             CHAIN_READ_COMPACT_BLOCK_AT_V2,
             "ChainIndex::compact_block_at",

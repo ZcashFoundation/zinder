@@ -1,5 +1,8 @@
 //! Remote gRPC implementation of the chain-index contract.
 
+#[cfg(feature = "history-proofs")]
+mod authenticated_scan;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -1425,6 +1428,23 @@ impl ChainIndex for RemoteChainIndex {
         self.history_proof_with_epoch(anchor, heights, at_epoch, &required)
             .await
             .map(|(_, proof)| proof)
+    }
+
+    #[cfg(feature = "history-proofs")]
+    async fn authenticated_scan(
+        &self,
+        range: BlockHeightRange,
+        anchor: &crate::HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<crate::AuthenticatedScan, IndexerError> {
+        let heights = crate::history::scan_boundaries(range)?;
+        anchor.check_request(self.network, &heights)?;
+        match self.scan_in_view(range, heights, anchor, at_epoch).await {
+            Err(IndexerError::ChainEpochPinUnavailable) if at_epoch.is_none() => {
+                self.scan_in_view(range, heights, anchor, None).await
+            }
+            outcome => outcome,
+        }
     }
 
     #[cfg(feature = "history-proofs")]

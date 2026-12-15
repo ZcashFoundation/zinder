@@ -1,0 +1,7 @@
+kind: added
+body: Wallets can call `ChainIndex::authenticated_scan` with an independently trusted later block to check shielded payments and spends before scanning. To serve these requests, enable both `storage.full_blocks` and `storage.light_client_proofs` when indexing from genesis. Existing compact reads are unchanged.
+time: 2026-12-15T13:34:42.270082376Z
+custom:
+    Bump: minor
+    PR: "1344"
+    Upgrade: compatible

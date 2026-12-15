@@ -19,6 +19,11 @@ use super::{
     server::{HistoryDeployment, HistoryStore, MAIN_TIP},
 };
 
+mod dense;
+pub(super) use dense::{
+    dense_witness_pages_bind_a_v6_sapling_spend, scans_handle_pin_expiry_between_witness_pages,
+};
+
 /// One leaf in each of the fixture's eight history epochs, scrambled so
 /// results must follow the request order.
 const ONE_LEAF_PER_EPOCH: [u32; 8] = [26, 2, 17, 8, 20, 5, 14, 11];
@@ -622,7 +627,7 @@ fn header_request(include_consensus_header: bool) -> chain::BlockSelectorRequest
 fn assert_refusal<T>(
     call: Result<tonic::Response<T>, tonic::Status>,
     expected: &ErrorReason,
-) -> eyre::Result<()> {
+) -> eyre::Result<tonic::Status> {
     use tonic_types::StatusExt as _;
 
     let status = call.err().ok_or_eyre("server accepted a refused request")?;
@@ -630,7 +635,7 @@ fn assert_refusal<T>(
     let reason = details.error_info().ok_or_eyre("no typed reason")?;
     assert_eq!(reason.domain, zinder_proto::ZINDER_ERROR_DOMAIN);
     assert_eq!(&ErrorReason::from_wire_name(&reason.reason), expected);
-    Ok(())
+    Ok(status)
 }
 
 pub(super) async fn disabled_proofs_do_not_change_ordinary_reads<S: HistoryStore>()
@@ -639,6 +644,7 @@ pub(super) async fn disabled_proofs_do_not_change_ordinary_reads<S: HistoryStore
     let deployment = HistoryDeployment::<S>::on_main(&chain, RawBlobPolicy::All, false).await?;
     let index = deployment.connect()?;
     let server = index.server_info().await?;
+    assert!(!server.supports(Capability::CompactBlockWitnesses));
     assert!(!server.supports(Capability::HistoryProof));
     assert!(!server.supports(Capability::ConsensusHeader));
     let height = BlockHeight::new(25);
@@ -771,4 +777,310 @@ pub(super) async fn proof_wire_limits_and_pins_are_enforced<S: HistoryStore>() -
         &ErrorReason::ChainEpochPinUnavailable,
     )?;
     deployment.shut_down().await
+}
+
+pub(super) async fn authenticated_scans_follow_the_named_branch<S: HistoryStore>()
+-> eyre::Result<()> {
+    use zinder_client::BlockHeightRange;
+
+    let chain = HistoryBranches::load()?;
+    let anchor = chain.anchor(Branch::Main, MAIN_TIP)?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(29));
+    let lean = deploy::<S>(&chain, RawBlobPolicy::None).await?;
+    let index = lean.connect()?;
+    ensure!(
+        !index
+            .server_info()
+            .await?
+            .supports(Capability::CompactBlockWitnesses)
+    );
+    ensure!(
+        index
+            .authenticated_scan(range, &anchor, None)
+            .await
+            .is_err()
+    );
+    lean.shut_down().await?;
+
+    let mut deployment = deploy::<S>(&chain, RawBlobPolicy::All).await?;
+    let index = deployment.connect()?;
+    ensure!(
+        index
+            .server_info()
+            .await?
+            .supports(Capability::CompactBlockWitnesses)
+    );
+    let snapshot = ChainSnapshot::capture(&index).await?;
+    let checked = snapshot.authenticated_scan(range, &anchor).await?;
+    assert_eq!(checked.prior().state().height, BlockHeight::new(1));
+    assert_eq!(checked.end().state().height, range.end);
+    assert_eq!(checked.blocks().len(), 28);
+    check_shielded_fields(&chain, range, &checked)?;
+    for (first, last) in [(2, 2), (4, 7), (9, 18), (22, 26), (26, 26)] {
+        let span = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(last));
+        let subset = index.authenticated_scan(span, &anchor, None).await?;
+        assert_eq!(
+            subset.blocks(),
+            &checked.blocks()[(first as usize - 2)..=(last as usize - 2)]
+        );
+    }
+    deployment.reorg(&chain).await?;
+    let wrong = index
+        .authenticated_scan(range, &anchor, None)
+        .await
+        .err()
+        .ok_or_eyre("old anchor accepted")?;
+    assert_eq!(wrong.reason(), Some(ErrorReason::HistoryAnchorUnavailable));
+    let winner = chain.anchor(Branch::Replacement, chain.tip(Branch::Replacement)?.height)?;
+    let fresh = index.authenticated_scan(range, &winner, None).await?;
+    for block in fresh.blocks() {
+        assert_eq!(
+            block.block_hash(),
+            chain.block_id(Branch::Replacement, block.height())?.hash
+        );
+    }
+    assert_ne!(checked.end().block().roots(), fresh.end().block().roots());
+    match snapshot.authenticated_scan(range, &anchor).await {
+        Ok(still_pinned) => assert_eq!(checked, still_pinned),
+        Err(IndexerError::ChainEpochPinUnavailable) => {}
+        Err(other) => return Err(other.into()),
+    }
+    deployment.shut_down().await
+}
+
+fn check_shielded_fields(
+    chain: &HistoryBranches,
+    range: zinder_client::BlockHeightRange,
+    checked: &zinder_client::AuthenticatedScan,
+) -> eyre::Result<()> {
+    let mut active = Vec::new();
+    for (height, block) in range.into_iter().zip(checked.blocks()) {
+        assert_eq!(block.height(), height);
+        assert_eq!(
+            block.block_hash(),
+            chain.block_id(Branch::Main, height)?.hash
+        );
+        if !block.transactions().is_empty() {
+            active.push(height.value());
+        }
+        for tx in block.transactions() {
+            assert!(tx.data.fee_zat.is_none());
+            assert!(
+                tx.data.transparent_inputs.is_empty()
+                    && tx.data.transparent_outputs.is_empty()
+                    && tx.data.post_quantum_inputs.is_empty()
+                    && tx.data.post_quantum_outputs.is_empty()
+            );
+        }
+    }
+    assert_eq!(active, [4, 5, 6, 7, 19, 23, 26]);
+    Ok(())
+}
+
+pub(super) async fn authenticated_scans_reject_changed_fields_and_missing_blocks<
+    S: HistoryStore,
+>() -> eyre::Result<()> {
+    use zinder_core::history::verify_compact_scan;
+    let chain = HistoryBranches::load()?;
+    let deployment = deploy::<S>(&chain, RawBlobPolicy::All).await?;
+    let index = deployment.connect()?;
+    let anchor = chain.anchor(Branch::Main, MAIN_TIP)?;
+    let range =
+        zinder_client::BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(29));
+    let snapshot = ChainSnapshot::capture(&index).await?;
+    let checked = snapshot.authenticated_scan(range, &anchor).await?;
+    let proof = snapshot
+        .history_proof(anchor.block(), &heights(&[1, 29]))
+        .await?;
+    let witnesses = witness_page(deployment.endpoint(), snapshot.chain_epoch().pin()).await?;
+    let check = |blocks: &[zinder_client::CompactBlock],
+                 page: &[zinder_core::history::CompactBlockWitness]| {
+        verify_compact_scan(chain.activations(), anchor.block(), &proof, blocks, page)
+    };
+    check(checked.blocks(), &witnesses)?;
+    assert_eq!(
+        witnesses,
+        witness_page(deployment.endpoint(), snapshot.chain_epoch().pin()).await?
+    );
+    assert_eq!(witnesses.len(), 28);
+    assert!(witnesses[0].transactions.is_empty() && witnesses[0].final_roots.is_empty());
+    // At NU6.3 all three roots are present. Later only Ironwood changes.
+    assert_eq!(witnesses[17].final_roots.len(), 96);
+    assert_eq!(witnesses[21].final_roots.len(), 32);
+    assert!(check(checked.blocks(), &witnesses[1..]).is_err());
+    assert!(check(&checked.blocks()[1..], &witnesses).is_err());
+    for (height, change) in changed_scan_fields() {
+        let mut blocks = checked.blocks().to_vec();
+        let pos = height - 2;
+        let mut parts = blocks[pos].clone().into_parts();
+        change(&mut parts);
+        blocks[pos] = zinder_client::CompactBlock::new(
+            parts.block_id,
+            parts.previous_block_hash,
+            parts.time,
+            parts.transactions,
+            parts.chain_metadata,
+        )?;
+        assert!(
+            check(&blocks, &witnesses).is_err(),
+            "accepted changed compact fields at {height}"
+        );
+    }
+    let mut hidden = checked.blocks().to_vec();
+    let mut altered = witnesses.clone();
+    let mut parts = hidden[21].clone().into_parts();
+    parts.transactions.clear();
+    hidden[21] = zinder_client::CompactBlock::new(
+        parts.block_id,
+        parts.previous_block_hash,
+        parts.time,
+        parts.transactions,
+        parts.chain_metadata,
+    )?;
+    altered[21].transactions.clear();
+    altered[21].final_roots.clear();
+    assert!(check(&hidden, &altered).is_err());
+    for change in changed_witnesses() {
+        let mut page = witnesses.clone();
+        change(&mut page);
+        assert!(check(checked.blocks(), &page).is_err());
+    }
+    deployment.shut_down().await
+}
+
+type ScanChange = (usize, fn(&mut zinder_core::CompactBlockParts));
+
+fn changed_scan_fields() -> [ScanChange; 12] {
+    [
+        (4, |b| {
+            b.transactions[0].data.sapling_outputs[0].ciphertext[4] ^= 1;
+        }),
+        (6, |b| {
+            b.transactions[0].data.sapling_outputs[0].commitment[0] ^= 1;
+        }),
+        (7, |b| {
+            b.transactions[0].data.orchard_actions[0].ephemeral_key[2] ^= 1;
+        }),
+        (7, |b| {
+            b.transactions[0].data.orchard_actions[0].nullifier[1] ^= 1;
+        }),
+        (19, |b| {
+            b.transactions[0].data.ironwood_actions[0].nullifier[3] ^= 1;
+        }),
+        (23, |b| {
+            b.transactions[0].data.ironwood_actions[0].ciphertext[51] ^= 1;
+        }),
+        (26, |b| {
+            b.transactions[0]
+                .data
+                .post_quantum_inputs
+                .push(zinder_core::CompactTransparentInput {
+                    previous_transaction_id: zinder_core::TransactionId::from_bytes([1; 32]),
+                    previous_output_index: 0,
+                });
+        }),
+        (26, |b| {
+            b.transactions[0]
+                .data
+                .post_quantum_outputs
+                .push(zinder_core::PostQuantumOutput {
+                    value_zat: 1,
+                    format: 0,
+                    scheme: 0,
+                    commitment: [1; 32],
+                });
+        }),
+        (26, |b| b.transactions[0].index += 1),
+        (26, |b| {
+            b.transactions[0].transaction_id = zinder_core::TransactionId::from_bytes([0; 32]);
+        }),
+        (20, |b| b.time ^= 1),
+        (28, |b| {
+            b.previous_block_hash = zinder_core::BlockHash::from_bytes([0; 32]);
+        }),
+    ]
+}
+
+type WitnessChange = fn(&mut [zinder_core::history::CompactBlockWitness]);
+
+fn changed_witnesses() -> [WitnessChange; 10] {
+    [
+        |p| p[9].bits ^= 1,
+        |p| p[2].final_roots[0] ^= 1,
+        |p| p[17].final_roots.truncate(32),
+        |p| p[21].final_roots.extend([0; 32]),
+        |p| p[2].transactions[36] ^= 1,
+        |p| p[5].transactions.push(1),
+        |p| p[17].transactions.truncate(177),
+        |p| p[21].transactions[178] ^= 1,
+        |p| p[24].transactions[177] = 2,
+        |p| p.swap(2, 3),
+    ]
+}
+
+async fn witness_page(
+    endpoint: &str,
+    tip: zinder_client::ChainEpochPin,
+) -> eyre::Result<Vec<zinder_core::history::CompactBlockWitness>> {
+    use tonic_types::StatusExt as _;
+
+    let mut client = ChainIndexClient::connect(endpoint.to_owned()).await?;
+    let pin = zinder_proto::wire::chain_epoch_pin_message(tip);
+    let request = chain::CompactBlockWitnessesRequest {
+        start_height: 2,
+        end_height: 29,
+        at_visible_tip: Some(pin),
+    };
+    let pin = &request.at_visible_tip;
+    for (start_height, end_height, at_visible_tip, field) in [
+        (2, 29, None, "at_visible_tip"),
+        (2, 29, Some(chain::BlockTip::default()), "at_visible_tip"),
+        (0, 29, pin.clone(), "start_height"),
+        (30, 29, pin.clone(), "end_height"),
+        (2, 130, pin.clone(), "end_height"),
+    ] {
+        let bad = chain::CompactBlockWitnessesRequest {
+            start_height,
+            end_height,
+            at_visible_tip,
+        };
+        let status = assert_refusal(
+            client.compact_block_witnesses(bad).await,
+            &ErrorReason::InvalidHistoryProofRequest,
+        )?;
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains(field), "{}", status.message());
+        let details = status.get_error_details();
+        let bad_request = details
+            .bad_request()
+            .ok_or_eyre("no witness field violation")?;
+        let [violation] = bad_request.field_violations.as_slice() else {
+            return Err(eyre!("expected one witness field violation"));
+        };
+        assert_eq!(violation.field, field);
+        assert_ne!(violation.description, "");
+    }
+    let stale = chain::CompactBlockWitnessesRequest {
+        at_visible_tip: Some(chain::BlockTip {
+            height: MAIN_TIP.value(),
+            hash: "00".repeat(32),
+        }),
+        ..request.clone()
+    };
+    assert_refusal(
+        client.compact_block_witnesses(stale).await,
+        &ErrorReason::ChainEpochPinUnavailable,
+    )?;
+    let wire = client.compact_block_witnesses(request).await?.into_inner();
+    let view = wire.chain_view.ok_or_eyre("witness view missing")?;
+    assert!(view.freshness.is_some());
+    assert_eq!(
+        view.chain_epoch.and_then(|epoch| epoch.visible_tip),
+        Some(zinder_proto::wire::chain_epoch_pin_message(tip))
+    );
+    Ok(wire
+        .witnesses
+        .into_iter()
+        .map(zinder_proto::wire::decode_compact_witness)
+        .collect())
 }

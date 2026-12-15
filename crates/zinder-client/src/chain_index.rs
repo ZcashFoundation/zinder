@@ -605,6 +605,18 @@ where
             .await
     }
 
+    /// Authenticates a shielded scan without leaving this snapshot's view.
+    #[cfg(feature = "history-proofs")]
+    pub async fn authenticated_scan(
+        &self,
+        range: BlockHeightRange,
+        anchor: &crate::HistoryAnchor,
+    ) -> Result<crate::AuthenticatedScan, IndexerError> {
+        self.index()
+            .authenticated_scan(range, anchor, Some(self.chain_epoch.pin()))
+            .await
+    }
+
     /// Reads one compact block from the captured canonical epoch.
     pub async fn compact_block_at(
         &self,
@@ -1107,6 +1119,40 @@ pub trait ChainIndex: Send + Sync + 'static {
     ) -> Result<crate::HistoryProof, IndexerError> {
         Err(IndexerError::FailedPrecondition {
             reason: "this index does not serve history proofs".into(),
+        })
+    }
+
+    /// Authenticates every shielded scan field in an ascending, inclusive range.
+    ///
+    /// The caller supplies an independent later anchor. The predecessor must be
+    /// at or after Heartwood. The last height must be below the anchor.
+    /// The returned range has no fees or transparent data. This neither selects
+    /// the best chain nor authenticates complete transactions or memos.
+    ///
+    /// A caller pin is never refreshed. With no pin a remote read restarts the
+    /// entire range once on expiry. Request at most 1,000 blocks. If a
+    /// dense range exceeds the byte budget, retry a shorter range on
+    /// [`IndexerError::AuthenticatedScanTooLarge`]. A failure returns no scan.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use zinder_client::{BlockHeightRange, ChainIndex, HistoryAnchor, IndexerError};
+    /// # async fn read(index: &dyn ChainIndex, range: BlockHeightRange, trusted: &HistoryAnchor) -> Result<(), IndexerError> {
+    /// let scan = index.authenticated_scan(range, trusted, None).await?;
+    /// let (prior, blocks, end) = scan.into_parts();
+    /// # let _ = (prior, blocks, end);
+    /// # Ok(()) }
+    /// ```
+    #[cfg(feature = "history-proofs")]
+    async fn authenticated_scan(
+        &self,
+        _range: BlockHeightRange,
+        _anchor: &crate::HistoryAnchor,
+        _at_epoch: Option<ChainEpochPin>,
+    ) -> Result<crate::AuthenticatedScan, IndexerError> {
+        Err(IndexerError::FailedPrecondition {
+            reason: "this index does not serve authenticated scans".into(),
         })
     }
 

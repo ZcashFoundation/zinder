@@ -1,7 +1,7 @@
 //! The decoder of record for serialized consensus blocks and transactions.
 //!
-//! Every Zinder component that reads facts out of raw block or transaction
-//! bytes calls this module, and no other production code decodes them.
+//! Indexer components read consensus bytes here. A wallet can also check
+//! v4 transaction bytes after proving their inclusion in a block.
 //!
 //! # Decoding
 //!
@@ -56,6 +56,7 @@
 //! commits to the transactions it lists.
 
 mod block;
+mod compact_openings;
 mod error;
 mod transaction;
 mod v7_refusal;
@@ -67,6 +68,7 @@ pub use block::{
     DecodedBlock, DecodedBlockHeader, decode_block, decode_block_header,
     decode_block_without_merkle_check, transaction_merkle_root,
 };
+pub use compact_openings::compact_transaction_openings;
 pub use error::{DecodeError, NewerProtocol, admits_transaction_version, decodes_consensus_branch};
 pub use transaction::{
     DecodedTransaction, TransactionPublicFactSet, decode_transaction, decode_transaction_prefix,

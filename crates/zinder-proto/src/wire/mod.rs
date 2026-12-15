@@ -56,7 +56,9 @@ pub use explorer_field_path::{
     OVERVIEW_MEMPOOL_FIELD_PATH, OVERVIEW_VALUE_POOLS_FIELD_PATH,
     TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
 };
-pub use history::{decode_history_proof, encode_history_proof};
+pub use history::{
+    decode_compact_witness, decode_history_proof, encode_compact_witness, encode_history_proof,
+};
 #[allow(
     deprecated,
     reason = "Preserve legacy constant re-export during transition to PoolType::PqTransparent."

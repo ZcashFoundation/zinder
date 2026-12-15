@@ -33,6 +33,7 @@ use zinder_store::{
 };
 
 mod broadcast_byte_budget;
+mod byte_cache;
 mod cold_transaction;
 mod compact_range_stream;
 mod data_coverage;
@@ -339,6 +340,17 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     ) -> Result<(ChainEpoch, zinder_core::history::HistoryProof), QueryError> {
         Err(QueryError::EndpointCapabilityUnavailable {
             capability: zinder_proto::capabilities::CHAIN_READ_HISTORY_PROOF_V1,
+        })
+    }
+
+    /// Returns a nonempty prefix of the requested evidence under one pin.
+    async fn compact_block_witnesses(
+        &self,
+        _range: BlockHeightRange,
+        _at_epoch_id: ChainEpochId,
+    ) -> Result<(ChainEpoch, Vec<zinder_core::history::CompactBlockWitness>), QueryError> {
+        Err(QueryError::EndpointCapabilityUnavailable {
+            capability: zinder_proto::capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1,
         })
     }
 

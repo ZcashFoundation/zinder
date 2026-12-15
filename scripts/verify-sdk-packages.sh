@@ -136,6 +136,19 @@ pub async fn verified_boundaries(
     const _: () = assert!(zinder_client::MAX_HISTORY_PROOF_LEAVES >= 2);
     index.verified_tree_states_at(&[before, through], trusted, Some(pin)).await
 }
+
+#[cfg(feature = "history-proofs")]
+pub async fn authenticated_scan(
+    index: &dyn ChainIndex,
+    range: zinder_client::BlockHeightRange,
+    trusted: &HistoryAnchor,
+) -> Result<zinder_client::AuthenticatedScan, IndexerError> {
+    let scan = index.authenticated_scan(range, trusted, None).await?;
+    let _: &VerifiedTreeState = scan.prior();
+    let _: &[zinder_client::CompactBlock] = scan.blocks();
+    let _: &VerifiedTreeState = scan.end();
+    Ok(scan)
+}
 RUST
 
 for features in remote history-proofs remote,history-proofs; do

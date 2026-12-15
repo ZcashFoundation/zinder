@@ -19,6 +19,7 @@ include = [
 [features]
 default = ["commitment-tree-codec"]
 history-writer = ["dep:primitive-types", "dep:zcash_history"]
+authenticated-scan = ["history-verification", "dep:zcash_primitives"]
 history-verification = ["dep:equihash", "dep:primitive-types"]
 commitment-tree-codec = ["commitment-tree-frontier", "dep:rayon"]
 commitment-tree-frontier = [

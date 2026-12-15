@@ -43,6 +43,12 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 
     The compatibility adapter adds a lightwalletd proof method only after the method merges upstream, in the shape upstream defines, through [zcash/lightwallet-protocol#21](https://github.com/zcash/lightwallet-protocol/pull/21) or its successor. The adapter fills `CompactBlock.header`, behind an opt-in setting, only if librustzcash ships its ZIP 307 header check ([zcash/librustzcash#126](https://github.com/zcash/librustzcash/issues/126)). If upstream defines a separate header RPC instead, the adapter implements that RPC and leaves `CompactBlock.header` empty.
 
+12. **Wallets can authenticate a shielded scan before storing it.** Zally calls `ChainIndex::authenticated_scan` with a height range and an independently trusted later block. The SDK proves both boundary states, reconstructs the intervening history leaves, and verifies all shielded transaction fields under one epoch pin. A block with zero transactions in every shielded pool needs no transaction evidence. On a block with activity, the wallet checks every transaction position against the Merkle root of the authenticated header.
+
+    The native `CompactBlockWitnesses` method requires both full blocks and light-client proofs. A reader derives witnesses from the same canonical view as the compact blocks. This avoids a second persisted copy of the transaction hashes and keeps the existing publication and reorg boundary on both engines. First reads pay for reading full blocks with shielded activity. A bounded cache can reuse transaction openings by block identity after checking the pin.
+
+    [Authenticated shielded scans](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) describes the version 4 through 6 wire format and the scope of the result. A failed check rejects the full range. The existing compact stream and the lightwalletd compatibility surface keep their contracts.
+
 [Wallet data plane](../architecture/wallet-data-plane.md) describes what each method returns. [Capabilities](../reference/capabilities.md) lists the capability strings.
 
 ## Evidence
@@ -59,6 +65,8 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 - Decision 11, a client-named tip and batched leaves: Judgment. When the server picks the tip, a client that asks about several blocks can receive proofs against different roots. The lightwallet-protocol maintainer raised this on [#21](https://github.com/zcash/lightwallet-protocol/pull/21), Zaino's `GetHistoryProof` (zainod 0.11) takes an optional requested tip, and the Zingo `lcpv2` proposal ([zingolabs/zingolib#3324](https://github.com/zingolabs/zingolib/pull/3324)) takes a tip height and several leaf heights. A shared shape lets one client verifier serve several servers. Reopen if upstream settles on a different shape before Zinder ships, and follow upstream.
 - Decision 11, checking every commitment: Judgment. A proof is only as good as the tree behind it. Zaino 0.11 checks header commitments only through Canopy. Zinder already derives each transaction's authorizing-data digest when it decodes a block, so it can check `hashAuthDataRoot` from NU5 on at low cost.
 - Decision 11, native rollout: Judgment. Separate discovery lets native wallets adopt full headers and proofs together. Reopen if independent verification shows the native extensions cannot bind the proof to the requested tip.
+
+- Decision 12, scope of verification. [ZIP 221](https://zips.z.cash/zip-0221) binds per-pool transaction counts and roots, so it can prove absence. A wallet also needs the nullifiers, ephemeral keys, and ciphertext prefixes it scans. [ZIP 244](https://zips.z.cash/zip-0244) and [ZIP 229](https://zips.z.cash/zip-0229) let it reconstruct a transaction ID using the compact fields and complementary hashes. Version 4 requires the transaction bytes.
 
 ## Consequences
 
@@ -100,6 +108,8 @@ Several optional fields, such as a fee that needs resolved inputs or a raw trans
 - **Add shifted keys or full consensus headers to the default compact payload.** Every scanner would pay extra bytes, and unverified shifted keys can lose receipts.
 
 ## Revision history
+
+- 2026-12-15. Decision 12 records opt-in authenticated shielded scans, the two-store retention requirement, and the wallet verification boundary.
 
 - 2026-12-13. Decision 11 specifies the exclusive anchor, activation links, client checks, and limits of a verified tree state on `ChainIndex` ([#705](https://github.com/ZcashFoundation/zinder/issues/705)).
 - 2026-12-13. Decision 4 states the stored final-root read contract that RocksDB and PostgreSQL share: the admitted schedule through the requested height, retained coverage, and failure on a damaged row.

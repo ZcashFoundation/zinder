@@ -463,6 +463,33 @@ message HistoryProofResponse {
   repeated HistoryEpochProof epochs = 2;
 }
 
+// Complement an ascending, inclusive shielded compact range under the
+// same visible tip as its HistoryProof. Each request covers 1 to 128 blocks.
+message CompactBlockWitnessesRequest {
+  uint32 start_height = 1;
+  uint32 end_height = 2;
+  // Required. Continue a partial page under this exact pin.
+  BlockTip at_visible_tip = 3;
+}
+
+// Nonempty contiguous prefix of the requested heights, up to 3.5 MiB.
+// Continue with the next height until the requested end is reached.
+message CompactBlockWitnessesResponse {
+  ChainView chain_view = 1;
+  repeated CompactBlockWitness witnesses = 2;
+}
+
+// Untrusted evidence. Verify it against the compact blocks and the ZIP 221
+// proof for both boundaries before scanning any transaction.
+message CompactBlockWitness {
+  uint32 height = 1;
+  fixed32 bits = 2;
+  // ZIP 221 roots for pools with transactions, in order. All active roots at upgrade heights.
+  bytes final_roots = 3;
+  // Header and transaction openings. Empty only for zero shielded activity.
+  bytes transactions = 4;
+}
+
 // One ZIP 221 history tree. An activation header closes the previous
 // upgrade's tree before the activation block enters the new tree.
 message HistoryEpochProof {
@@ -1897,6 +1924,9 @@ service ChainIndex {
   // Prove ancestry and the final note roots under a caller-named anchor.
   // Requires chain.read.history_proof_v1.
   rpc HistoryProof(HistoryProofRequest) returns (HistoryProofResponse);
+
+  // Requires chain.read.compact_block_witnesses_v1.
+  rpc CompactBlockWitnesses(CompactBlockWitnessesRequest) returns (CompactBlockWitnessesResponse);
 
   // Return one compact block at a given height.
   rpc CompactBlock(CompactBlockRequest) returns (CompactBlockResponse);

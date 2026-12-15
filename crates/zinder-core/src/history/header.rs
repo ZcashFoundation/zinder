@@ -6,7 +6,7 @@ const FIXED_HEADER_LEN: usize = 140;
 
 // Regtest producers can serialize either supported solution size. The wallet
 // independently checks the actual network parameters and proof of work.
-fn split_header(raw: &[u8]) -> Result<(&[u8], &[u8]), HistoryError> {
+pub(super) fn split_header(raw: &[u8]) -> Result<(&[u8], &[u8]), HistoryError> {
     let (prefix, len) = match raw.get(FIXED_HEADER_LEN..) {
         Some([36, ..]) => (1, 36),
         Some([253, 64, 5, ..]) => (3, 1344),

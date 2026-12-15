@@ -100,6 +100,15 @@ impl<'a> ConsensusHeader<'a> {
         })
     }
 
+    #[cfg(feature = "authenticated-scan")]
+    pub(super) fn matches_scan(&self, block: &crate::CompactBlock, root: &[u8; 32]) -> bool {
+        self.hash == crate::wire::encode_internal_block_hash(block.block_hash())
+            && self.input[4..36]
+                == crate::wire::encode_internal_block_hash(block.previous_block_hash())
+            && self.input[36..68] == *root
+            && self.time == block.time()
+    }
+
     /// Block hash in internal byte order.
     pub(super) const fn hash(&self) -> [u8; 32] {
         self.hash

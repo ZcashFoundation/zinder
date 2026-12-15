@@ -450,6 +450,45 @@ pub struct HistoryProofResponse {
     #[prost(message, repeated, tag = "2")]
     pub epochs: ::prost::alloc::vec::Vec<HistoryEpochProof>,
 }
+/// Complement an ascending, inclusive shielded compact range under the
+/// same visible tip as its HistoryProof. Each request covers 1 to 128 blocks.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactBlockWitnessesRequest {
+    #[prost(uint32, tag = "1")]
+    pub start_height: u32,
+    #[prost(uint32, tag = "2")]
+    pub end_height: u32,
+    /// Required. Continue a partial page under this exact pin.
+    #[prost(message, optional, tag = "3")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
+}
+/// Nonempty contiguous prefix of the requested heights, up to 3.5 MiB.
+/// Continue with the next height until the requested end is reached.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompactBlockWitnessesResponse {
+    #[prost(message, optional, tag = "1")]
+    pub chain_view: ::core::option::Option<ChainView>,
+    #[prost(message, repeated, tag = "2")]
+    pub witnesses: ::prost::alloc::vec::Vec<CompactBlockWitness>,
+}
+/// Untrusted evidence. Verify it against the compact blocks and the ZIP 221
+/// proof for both boundaries before scanning any transaction.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactBlockWitness {
+    #[prost(uint32, tag = "1")]
+    pub height: u32,
+    #[prost(fixed32, tag = "2")]
+    pub bits: u32,
+    /// ZIP 221 roots for pools with transactions, in order. All active roots at upgrade heights.
+    #[prost(bytes = "vec", tag = "3")]
+    pub final_roots: ::prost::alloc::vec::Vec<u8>,
+    /// Header and transaction openings. Empty only for zero shielded activity.
+    #[prost(bytes = "vec", tag = "4")]
+    pub transactions: ::prost::alloc::vec::Vec<u8>,
+}
 /// One ZIP 221 history tree. An activation header closes the previous
 /// upgrade's tree before the activation block enters the new tree.
 #[allow(clippy::all)]
@@ -2691,6 +2730,36 @@ pub mod chain_index_client {
                 .insert(GrpcMethod::new("zinder.v1.chain.ChainIndex", "HistoryProof"));
             self.inner.unary(req, path, codec).await
         }
+        /// Requires chain.read.compact_block_witnesses_v1.
+        pub async fn compact_block_witnesses(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CompactBlockWitnessesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompactBlockWitnessesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zinder.v1.chain.ChainIndex/CompactBlockWitnesses",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "zinder.v1.chain.ChainIndex",
+                        "CompactBlockWitnesses",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         /// Return one compact block at a given height.
         pub async fn compact_block(
             &mut self,
@@ -3301,6 +3370,14 @@ pub mod chain_index_server {
             tonic::Response<super::HistoryProofResponse>,
             tonic::Status,
         >;
+        /// Requires chain.read.compact_block_witnesses_v1.
+        async fn compact_block_witnesses(
+            &self,
+            request: tonic::Request<super::CompactBlockWitnessesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompactBlockWitnessesResponse>,
+            tonic::Status,
+        >;
         /// Return one compact block at a given height.
         async fn compact_block(
             &self,
@@ -3837,6 +3914,52 @@ pub mod chain_index_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = HistoryProofSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zinder.v1.chain.ChainIndex/CompactBlockWitnesses" => {
+                    #[allow(non_camel_case_types)]
+                    struct CompactBlockWitnessesSvc<T: ChainIndex>(pub Arc<T>);
+                    impl<
+                        T: ChainIndex,
+                    > tonic::server::UnaryService<super::CompactBlockWitnessesRequest>
+                    for CompactBlockWitnessesSvc<T> {
+                        type Response = super::CompactBlockWitnessesResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CompactBlockWitnessesRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ChainIndex>::compact_block_witnesses(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CompactBlockWitnessesSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

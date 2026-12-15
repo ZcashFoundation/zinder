@@ -160,9 +160,17 @@ impl NativeWalletEndpointCapabilities {
         if !enabled {
             return self;
         }
+        let full_blocks = self
+            .ordered
+            .contains(&capabilities::CHAIN_READ_FULL_BLOCK_RANGE_V1);
         let ordered = native_index_capabilities()
             .filter(|spec| {
                 self.ordered.contains(&spec.string)
+                    || (full_blocks
+                        && matches!(
+                            spec.policy,
+                            capabilities::AdvertisePolicy::RequiresProofsAndBlockBlobs
+                        ))
                     || matches!(
                         spec.policy,
                         capabilities::AdvertisePolicy::RequiresLightClientProofs

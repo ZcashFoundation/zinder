@@ -578,6 +578,12 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             self.read(move |secondary| secondary.history_proof(&plan)).await
         }
 
+    async fn history_leaves(
+        &self, range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        self.read(move |secondary| secondary.history_leaves(range)).await
+    }
+
         async fn block_header_at(
             &self,
             height: BlockHeight,

@@ -145,6 +145,19 @@ fn encode_row(append: &HistoryAppend, solution: Option<&[u8]>) -> Result<Vec<u8>
     Ok(bytes)
 }
 
+/// Borrows the ZIP 221 leaf in a complete stored history row.
+///
+/// # Errors
+///
+/// Rejects a malformed row or a height without a history leaf.
+pub fn history_leaf(row: &[u8]) -> Result<&[u8], HistoryError> {
+    Row::decode(row)?
+        .nodes
+        .first()
+        .copied()
+        .ok_or(HistoryError::InvalidLeaf)
+}
+
 struct Row<'a> {
     version: Option<HistoryVersion>,
     auth: Option<[u8; 32]>,
