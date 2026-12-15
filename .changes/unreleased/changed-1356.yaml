@@ -1,0 +1,7 @@
+kind: changed
+body: The public wallet proxy template now uses NGINX in place of Caddy. Set the hostname, certificate paths, and loopback ports before loading it. The template serves HTTP/2 and requires separate configuration for HTTP/3.
+time: 2026-12-15T20:37:03.689499078Z
+custom:
+    Bump: patch
+    PR: "1356"
+    Upgrade: compatible

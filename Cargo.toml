@@ -28,7 +28,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.41.0"
+version = "0.41.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -52,6 +52,7 @@ clap = "4.6.10"
 color-eyre = { version = "0.6.5", default-features = false, features = ["track-caller"] }
 composefs-ioctls = "0.10.0"
 const-hex = "1.20.0"
+equihash = { version = "=0.3.1", default-features = false }
 eyre = "0.6.14"
 f4jumble = { version = "0.1.2", default-features = false, features = ["alloc"] }
 flate2 = "1.1.11"
@@ -86,6 +87,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "trace", "tls-ring", "tls-roots"] }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 pasta_curves = { version = "=0.6.4", default-features = false }
+primitive-types = { version = "0.12.2", default-features = false }
 prost = "0.14.6"
 prost-types = "0.14.6"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
@@ -137,6 +139,7 @@ url = "2.5.9"
 # release line selected by `zebra-chain`, and advance the entire stack
 # together so Cargo cannot resolve incompatible duplicate type families.
 zcash_address = { version = "=0.15.0", default-features = false }
+zcash_history = "=0.6.0"
 zcash_keys = { version = "=0.18.0", default-features = false }
 zcash_primitives = { version = "=0.32.0", default-features = false }
 zcash_protocol = { version = "=0.12.0", default-features = false }
@@ -144,9 +147,9 @@ zcash_transparent = { version = "=0.13.0", default-features = false }
 zebra-chain = "20.0.0"
 zip32 = "0.3.0"
 zstd = "0.14"
-zinder-core = { version = "0.41.0", path = "crates/zinder-core" }
+zinder-core = { version = "0.41.1", path = "crates/zinder-core" }
 zinder-rocksdb-bulk-load = { path = "crates/zinder-rocksdb-bulk-load" }
-zinder-client = { version = "0.41.0", path = "crates/zinder-client" }
+zinder-client = { version = "0.41.1", path = "crates/zinder-client" }
 zinder-compat-cipherscan = { path = "services/zinder-compat-cipherscan" }
 zinder-compat-lightwalletd = { path = "services/zinder-compat-lightwalletd" }
 zinder-explorer = { path = "services/zinder-explorer" }
@@ -155,11 +158,11 @@ zinder-ingest = { path = "services/zinder-ingest" }
 zinder-materializer = { path = "services/zinder-materializer" }
 zinder-postgres = { path = "crates/zinder-postgres" }
 zinder-projector = { path = "services/zinder-projector" }
-zinder-proto = { version = "0.41.0", path = "crates/zinder-proto" }
+zinder-proto = { version = "0.41.1", path = "crates/zinder-proto" }
 zinder-query = { path = "services/zinder-query" }
 zinder-runtime = { path = "crates/zinder-runtime" }
 zinder-segment-store = { path = "crates/zinder-segment-store" }
-zinder-segments = { version = "0.41.0", path = "crates/zinder-segments" }
+zinder-segments = { version = "0.41.1", path = "crates/zinder-segments" }
 zinder-source = { path = "crates/zinder-source" }
 zinder-store = { path = "crates/zinder-store" }
 zinder-testkit = { path = "crates/zinder-testkit" }

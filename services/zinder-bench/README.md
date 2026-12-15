@@ -604,15 +604,15 @@ For a two-binary A/B comparison on a private fixture, follow [Wallet performance
 lightwalletd-compatible endpoint the way a real wallet engine does, for many
 simulated wallets at once. The endpoint can be `zinder-compat-lightwalletd`, Go
 lightwalletd, or any other `CompactTxStreamer` server, over `http://` or, through
-a TLS proxy such as the Caddy front of the wallet image, over `https://` with
+the NGINX wallet edge, over `https://` with
 the host's trusted roots. To measure through a proxy that uses a private CA,
 pass `--tls-ca-cert` with the CA's PEM file, which must hold at least one
 usable CA certificate. When the endpoint is a loopback address or an IP, pass
 `--tls-domain-name` with the proxy's site name. The connection dials the
 endpoint's address and sends that name both as the TLS server name and as the
 HTTP/2 `:authority`, with the endpoint's port when it is not 443, so a proxy
-that routes by host, such as the Caddy site in
-[`deploy/compat-lightwalletd.Caddyfile`](../../deploy/compat-lightwalletd.Caddyfile),
+that routes by host, such as the NGINX virtual host in
+[`deploy/compat-lightwalletd.nginx.conf`](../../deploy/compat-lightwalletd.nginx.conf),
 matches the requests. Both flags need an `https://` endpoint. With
 `--tls-ca-cert`, the connection trusts only that CA, not the host's roots, so
 it also works on a host whose platform trust store is empty. Run the same command against each
@@ -746,14 +746,14 @@ instead. Against a server below `v0.5.0`, setup never names Ironwood in
   `GetTaddressBalance` and the unary `GetAddressUtxos` across all of them.
   Each needs at least one `--transparent-address`.
 
-For example, this run reads through a Caddy proxy with a private CA, cycling
+For example, this run reads through NGINX with a private CA, cycling
 across 32 distinct frontiers with a mix of mined, pending, and missing
 transactions:
 
 ```bash
 zinder-bench lightwalletd-wallet-load \
   --endpoint https://127.0.0.1:443 \
-  --tls-ca-cert ./caddy-root.crt \
+  --tls-ca-cert ./ca.pem \
   --tls-domain-name wallet.example \
   --workload point-reads \
   --wallets 16 \
@@ -938,7 +938,7 @@ The simulated wallets do not scan, so each asks for its next blocks as soon as
 the last ones arrive, or, for Slipstream, as soon as its chunk queue has room:
 the load is the most an engine of that shape sends, not an average. They also
 omit what a sync does besides blocks and tree states: `GetSubtreeRoots`,
-mempool streams, and tip polls, and, outside `point-reads`, transparent
+mempool streams, and tip polls, and, outside `point-reads` and restore certification, transparent
 address queries.
 Vizor sizes batches from compiled Mainnet tree sizes; the simulated wallet
 uses the density it has received, so its first batch is 10 blocks. When no
@@ -949,6 +949,119 @@ Each connection gives up when the TCP connection and any TLS handshake have
 not finished within 10 seconds, and sends no HTTP/2 keep-alive pings. Go lightwalletd's grpc-go server closes a connection whose client pings
 more often than every five minutes, so pinging would end streams a real
 wallet keeps.
+
+### Certify a restore against a frozen chain
+
+Use `--restore-fixture` with `classic-sdk`, `slipstream`, or `vizor`. Freeze the
+endpoint and its upstream node. Record the expected balances and ordered
+mined history independently, for example from the transactions used to fund
+a private Regtest chain. Supply one transparent address per simulated wallet
+in launch order. Replace the placeholders below with the address and 64-digit
+RPC display hashes. Include every funding and spending transaction in the
+inclusive range, or use `"history": []` for an address with no such activity.
+
+```json
+{
+  "chain_name": "test",
+  "from_height": 37,
+  "tip_height": 250,
+  "tip_hash_hex": "<tip hash>",
+  "wallets": [
+    {
+      "address": "<transparent address>",
+      "balance_zat": 50000,
+      "history": [{"height": 42, "txid": "<mined transaction ID>"}]
+    }
+  ]
+}
+```
+
+The opening tip, chain, range, and wallet count must match the fixture.
+Each wallet must receive every height and the expected final block hash.
+The timed run includes a fresh connection per wallet for `GetTaddressBalance`,
+`GetTaddressTransactions`, and `GetTransaction` for each expected ID. The
+harness decodes the transaction bodies and checks IDs and mined heights.
+`wallet_results` records completion, timing, failure, and terminal checks
+in launch order. A failed wallet or a changed or unavailable closing tip
+sets `restore.certified` to false. The command writes the report and exits
+nonzero. Without the fixture, the report omits `restore`.
+
+Each wallet can retain up to 8 MiB of history replies and 8 MiB of mined
+transaction replies, including row storage. If a reply exceeds the remaining
+budget, the harness stops reading that set and reports `history_mismatch` or
+`mined_transaction_mismatch`, respectively. The history count includes the
+reply that stopped the stream.
+
+This checks the endpoint's transparent wallet answers. The harness does
+not scan shielded notes or reconstruct a wallet database. Matching tip
+probes cannot rule out a temporary fork between them.
+
+To locate expensive work, compare `rpcs` request counts, `total_ok_seconds`,
+and `ok_seconds` p50, p95, and p99 for tree states, compact ranges, and
+mined transactions. Calls can overlap. Check
+`tree_state_heights.server_observed` for slot waits, `forwarded_read_wait_seconds`,
+and `refusals_by_reason` by stage. Receive refusals identify the pool and
+stale-tip refusals identify the method. `settled_segment_bytes_read` counts
+bytes returned by positional reads when the reader exports them. Page
+cache hits count too. `time_to_first_useful_block_seconds`
+measures arrival of the requested start height, even if a later range
+arrives first.
+
+Use separate, isolated HTTP Prometheus endpoints for `--gateway-metrics-url`,
+`--server-metrics-url` (reader), and `--node-metrics-url`. Each field in
+`cpu_seconds` measures the increase in that process's
+`process_cpu_seconds_total` across the run. Missing, ambiguous, reset, or
+unreadable counters yield `null`. The reader's initial scrape must succeed
+when configured. Process CPU includes other traffic and background tasks.
+
+### Check A/A repeatability
+
+Save the fixture as `.tmp/restore.json`. Use the same binary, endpoint,
+cache conditions, and metrics options for both runs. The following example
+uses the single-wallet fixture above and a local listener. It requires both
+runs to certify with identical requests and bytes. It prints signed changes
+relative to the first run and fails if any headline metric changes by more
+than 3% in either direction.
+
+```bash
+set -e
+out=$(mktemp -d .tmp/restore-aa.XXXXXX)
+for run in a1 a2; do
+  zinder-bench lightwalletd-wallet-load \
+    --endpoint http://127.0.0.1:9067 --workload classic-sdk \
+    --wallets 1 --from-height 37 --restore-fixture .tmp/restore.json \
+    --report "$out/$run.json"
+done
+python3 - "$out" <<'PY'
+import json
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+a, b = [json.loads((Path(sys.argv[1]) / name).read_text(), parse_float=Decimal)
+        for name in ("a1.json", "a2.json")]
+keys = ("restore", "wallet_request_identity_sha256", "total_rpc_bytes", "parameters")
+if not a["restore"]["certified"] or any(a[k] != b[k] for k in keys):
+    sys.exit("A/A runs failed certification or differed in work")
+
+def headlines(run):
+    return {
+        "wallets/s": run["wallets_completed"] / run["wall_seconds"],
+        "restore p95 (s)": run["wallet_sync_seconds"]["p95"],
+        "first useful block p95 (s)": run["time_to_first_useful_block_seconds"]["p95"],
+    }
+
+passed = True
+second = headlines(b)
+for name, first in headlines(a).items():
+    if first <= 0:
+        sys.exit(f"Missing positive baseline for {name}")
+    delta = 100 * (second[name] - first) / first
+    print(f"{name} {delta:+.3f}%")
+    passed &= abs(delta) <= 3
+sys.exit(0 if passed else 1)
+PY
+```
 
 ### Verify PepperSync restore requests locally
 

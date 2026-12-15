@@ -1,5 +1,7 @@
 //! Sans-I/O range planner and fail-closed verification index for `ZSBLKB01`.
 
+mod consensus_header;
+
 use std::ops::Range;
 
 use sha2::{Digest as _, Sha256};

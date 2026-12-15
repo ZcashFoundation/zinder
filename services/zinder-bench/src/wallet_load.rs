@@ -16,6 +16,7 @@ mod mock_streamer;
 mod pepper_sync_client;
 mod point_reads;
 mod raw_range_probe;
+mod restore;
 mod server_metrics;
 mod setup;
 mod slipstream;
@@ -55,7 +56,7 @@ pub(crate) struct LightwalletdWalletLoadArgs {
     #[arg(long)]
     endpoint: String,
     /// Optional PEM CA certificate file for `https://` endpoints with a
-    /// private or local Caddy CA.
+    /// private CA.
     #[arg(long = "tls-ca-cert")]
     tls_ca_cert: Option<PathBuf>,
     /// Name the `https://` endpoint's certificate and virtual host carry,
@@ -151,6 +152,15 @@ pub(crate) struct LightwalletdWalletLoadArgs {
     /// from reads before and after the run and every second during it.
     #[arg(long = "server-metrics-url")]
     server_metrics_url: Option<String>,
+    /// JSON file with the frozen chain tip and expected transparent wallet states.
+    #[arg(long)]
+    restore_fixture: Option<PathBuf>,
+    /// Prometheus endpoint for the gateway process CPU counter.
+    #[arg(long)]
+    gateway_metrics_url: Option<String>,
+    /// Prometheus endpoint for the node process CPU counter.
+    #[arg(long)]
+    node_metrics_url: Option<String>,
     /// Free-form label for the server under test, such as its name and version.
     #[arg(long = "target-label")]
     target_label: Option<String>,
@@ -206,6 +216,10 @@ pub(crate) struct LightwalletdWalletLoadReport {
     wallets: u32,
     parameters: WorkloadParameters,
     wall_seconds: f64,
+    wallet_results: Vec<WalletOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore: Option<RestoreCertification>,
+    cpu_seconds: server_metrics::CpuSeconds,
     wallets_completed: u32,
     wallets_failed: u32,
     /// Failed wallets by the label of the call that ended them, or
@@ -230,6 +244,8 @@ pub(crate) struct LightwalletdWalletLoadReport {
     retries: u64,
     /// From a wallet's start to its first block.
     time_to_first_block_seconds: Percentiles,
+    /// Time until the first accepted block at the requested start height.
+    time_to_first_useful_block_seconds: Percentiles,
     /// From a wallet's start to its last call, over completed wallets.
     wallet_sync_seconds: Percentiles,
     /// SHA-256 of the sorted per-wallet request digests. Each wallet counts
@@ -245,6 +261,34 @@ pub(crate) struct LightwalletdWalletLoadReport {
     /// keeps the client-side results.
     #[serde(skip_serializing_if = "Option::is_none")]
     server_metrics_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RestoreCertification {
+    fixture_sha256: String,
+    fixed_tip: bool,
+    certified: bool,
+}
+
+impl RestoreCertification {
+    fn new(
+        fixture: &restore::Fixture,
+        before: &setup::ObservedBlock,
+        after: &ClosingTip,
+        outcomes: &[WalletOutcome],
+        wallets: u32,
+    ) -> Self {
+        let fixed_tip = matches!(after, ClosingTip::Block(tip) if before.is_same_block_as(tip));
+        Self {
+            fixture_sha256: fixture.sha256.clone(),
+            fixed_tip,
+            certified: fixed_tip
+                && outcomes.len() == wallets as usize
+                && outcomes
+                    .iter()
+                    .all(|wallet| wallet.complete && wallet.terminal.is_some()),
+        }
+    }
 }
 
 /// The endpoint's `GetLightdInfo` identity at the start of the run.
@@ -309,12 +353,15 @@ pub(super) struct WalletPlan {
 pub(super) struct WalletProgress {
     started: Instant,
     txid_limit: usize,
+    from_height: u64,
     tally: Mutex<WalletTally>,
 }
 
 #[derive(Default)]
 struct WalletTally {
+    coverage: Option<restore::Coverage>,
     first_block: Option<Duration>,
+    first_useful_block: Option<Duration>,
     blocks: u64,
     bytes: u64,
     retries: u64,
@@ -322,34 +369,43 @@ struct WalletTally {
 }
 
 /// How one simulated wallet's sync ended.
+#[derive(Debug, Serialize)]
 struct WalletOutcome {
+    complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal: Option<restore::TerminalState>,
     seconds: f64,
     first_block_seconds: Option<f64>,
+    first_useful_block_seconds: Option<f64>,
     retries: u64,
-    failure: Option<CallFailure>,
+    failure: Option<&'static str>,
 }
 
 impl WalletOutcome {
     /// A wallet whose task panicked or was cancelled before it reported.
-    fn task_failed(error: &tokio::task::JoinError) -> Self {
+    fn task_failed() -> Self {
         Self {
+            complete: false,
+            terminal: None,
             seconds: 0.0,
             first_block_seconds: None,
+            first_useful_block_seconds: None,
             retries: 0,
-            failure: Some(CallFailure {
-                label: "client_task_failed",
-                detail: error.to_string(),
-            }),
+            failure: Some("client_task_failed"),
         }
     }
 }
 
 impl WalletProgress {
-    fn new(txid_limit: usize) -> Self {
+    fn new(txid_limit: usize, from_height: u64, fixture: Option<&restore::Fixture>) -> Self {
         Self {
             started: Instant::now(),
             txid_limit,
-            tally: Mutex::new(WalletTally::default()),
+            from_height,
+            tally: Mutex::new(WalletTally {
+                coverage: fixture.map(restore::Coverage::new),
+                ..WalletTally::default()
+            }),
         }
     }
 
@@ -360,6 +416,14 @@ impl WalletProgress {
         tally
             .first_block
             .get_or_insert_with(|| self.started.elapsed());
+        if block.height == self.from_height {
+            tally
+                .first_useful_block
+                .get_or_insert_with(|| self.started.elapsed());
+        }
+        if let Some(coverage) = &mut tally.coverage {
+            coverage.accept(block);
+        }
         tally.blocks = tally.blocks.saturating_add(1);
         tally.bytes = tally.bytes.saturating_add(encoded_bytes);
         let wanted = self.txid_limit.saturating_sub(tally.txids.len());
@@ -384,13 +448,34 @@ impl WalletProgress {
         std::mem::take(&mut self.tally.lock().txids)
     }
 
-    fn finish(&self, outcome: Result<(), CallFailure>) -> WalletOutcome {
+    fn finish(
+        &self,
+        outcome: Result<Option<restore::TerminalState>, CallFailure>,
+    ) -> WalletOutcome {
         let tally = self.tally.lock();
+        let (terminal, failure) = match outcome {
+            Err(error) => (None, Some(error.label)),
+            Ok(Some(state)) => {
+                let complete = tally
+                    .coverage
+                    .as_ref()
+                    .is_some_and(restore::Coverage::complete);
+                let failure = state.certify(complete).err();
+                (Some(state), failure)
+            }
+            Ok(None) if tally.coverage.is_some() => (None, Some("missing_terminal_state")),
+            Ok(None) => (None, None),
+        };
         WalletOutcome {
+            complete: failure.is_none(),
+            terminal,
             seconds: self.started.elapsed().as_secs_f64(),
             first_block_seconds: tally.first_block.map(|elapsed| elapsed.as_secs_f64()),
+            first_useful_block_seconds: tally
+                .first_useful_block
+                .map(|elapsed| elapsed.as_secs_f64()),
             retries: tally.retries,
-            failure: outcome.err(),
+            failure,
         }
     }
 }
@@ -474,6 +559,11 @@ pub(crate) async fn run_lightwalletd_wallet_load(
     let connector = Connector::new(&args.endpoint, Arc::clone(&recorder), &tls_options)
         .map_err(|reason| BenchError::invalid_argument(format!("--endpoint: {reason}")))?;
     let (server, plan, tip_before) = probe(&connector, &args).await?;
+    let restore = args
+        .restore_fixture
+        .as_deref()
+        .map(|path| restore::Fixture::load(path, &args, &server.chain_name, &tip_before, &plan))
+        .transpose()?;
     let probe_totals = RecordedTotals::of(&recorder);
     let plan = Arc::new(plan);
     let setup_connector = connector.with_recorder(Arc::default());
@@ -490,23 +580,20 @@ pub(crate) async fn run_lightwalletd_wallet_load(
         setup.distinct_frontier_heights,
         setup.mined_txids,
         setup.pending_txids,
+        restore,
     ));
     let parameters = settings.parameters(args.workload, &plan);
-    let observation = match &args.server_metrics_url {
-        Some(url) => Some(
-            server_metrics::RunObservation::start(url)
-                .await
-                .map_err(BenchError::wallet_load_endpoint)?,
-        ),
-        None => None,
-    };
+    let observation = server_metrics::StageObservation::start(
+        args.server_metrics_url.as_deref(),
+        args.gateway_metrics_url.as_deref(),
+        args.node_metrics_url.as_deref(),
+    )
+    .await
+    .map_err(BenchError::wallet_load_endpoint)?;
     let started = Instant::now();
     let outcomes = sync_wallets(&args, &connector, &plan, &settings).await;
     let wall = started.elapsed();
-    let (server_observed, server_metrics_error) = match observation {
-        Some(observation) => observation.finish().await,
-        None => (None, None),
-    };
+    let (server_observed, server_metrics_error, cpu_seconds) = observation.finish().await;
     Ok(LightwalletdWalletLoadOutput {
         report: LightwalletdWalletLoadReport::new(
             &args,
@@ -517,7 +604,9 @@ pub(crate) async fn run_lightwalletd_wallet_load(
                 plan: &plan,
                 parameters,
                 wall,
-                outcomes: &outcomes,
+                outcomes,
+                cpu_seconds,
+                fixture: settings.restore.as_ref(),
                 recorder: &recorder,
                 probe_totals,
                 subtree_roots_verification,
@@ -532,6 +621,7 @@ pub(crate) async fn run_lightwalletd_wallet_load(
 /// Settings each workload reads, fixed for the whole run, and the rotation
 /// `point-reads` wallets share through them.
 pub(super) struct WorkloadSettings {
+    restore: Option<restore::Fixture>,
     pub(super) transactions_per_wallet: usize,
     pub(super) split_bytes: u64,
     /// Bytes of Slipstream pieces that may wait on their tree states.
@@ -558,8 +648,10 @@ impl WorkloadSettings {
         distinct_frontier_heights: Vec<u64>,
         mined_txids: Vec<Vec<u8>>,
         pending_txids: Vec<Vec<u8>>,
+        restore: Option<restore::Fixture>,
     ) -> Self {
         Self {
+            restore,
             transactions_per_wallet: usize::try_from(args.transactions_per_wallet)
                 .unwrap_or(usize::MAX),
             split_bytes: args.split_bytes.max(1),
@@ -626,7 +718,7 @@ async fn sync_wallets(
         outcomes.push(
             wallet
                 .await
-                .unwrap_or_else(|error| WalletOutcome::task_failed(&error)),
+                .unwrap_or_else(|_| WalletOutcome::task_failed()),
         );
     }
     outcomes
@@ -639,10 +731,24 @@ async fn sync_wallet(
     settings: Arc<WorkloadSettings>,
     wallet_index: u32,
 ) -> WalletOutcome {
-    let progress = Arc::new(WalletProgress::new(settings.txid_limit(workload)));
+    let progress = Arc::new(WalletProgress::new(
+        settings.txid_limit(workload),
+        plan.from_height,
+        settings.restore.as_ref(),
+    ));
+    let terminal_connector = settings
+        .restore
+        .as_ref()
+        .map(|fixture| (fixture, connector.clone()));
     let outcome = match workload {
         WalletWorkload::Slipstream => {
-            slipstream::sync_wallet(connector, plan, settings, Arc::clone(&progress)).await
+            slipstream::sync_wallet(
+                connector,
+                plan,
+                Arc::clone(&settings),
+                Arc::clone(&progress),
+            )
+            .await
         }
         WalletWorkload::Vizor => vizor::sync_wallet(connector, &plan, &settings, &progress).await,
         WalletWorkload::ClassicSdk => classic_sdk::sync_wallet(connector, &plan, &progress).await,
@@ -650,7 +756,13 @@ async fn sync_wallet(
             point_reads::sync_wallet(connector, &plan, &settings, wallet_index).await
         }
     };
-    progress.finish(outcome)
+    progress.finish(match (outcome, terminal_connector) {
+        (Err(failure), _) => Err(failure),
+        (Ok(()), Some((fixture, connector))) => {
+            fixture.observe(wallet_index, &connector).await.map(Some)
+        }
+        (Ok(()), None) => Ok(None),
+    })
 }
 
 /// Reads the endpoint's identity and tip, as both ZODL apps do before they
@@ -709,7 +821,9 @@ struct RunEvidence<'run> {
     plan: &'run WalletPlan,
     parameters: WorkloadParameters,
     wall: Duration,
-    outcomes: &'run [WalletOutcome],
+    outcomes: Vec<WalletOutcome>,
+    cpu_seconds: server_metrics::CpuSeconds,
+    fixture: Option<&'run restore::Fixture>,
     recorder: &'run CallRecorder,
     probe_totals: RecordedTotals,
     subtree_roots_verification: Option<setup::SubtreeRootsObservation>,
@@ -752,36 +866,36 @@ impl RecordedTotals {
 }
 
 impl LightwalletdWalletLoadReport {
+    pub(crate) fn require_certified(&self) -> Result<(), BenchError> {
+        if let Some(restore) = &self.restore
+            && !restore.certified
+        {
+            return Err(BenchError::wallet_load_endpoint(format!(
+                "restore certification failed (fixed tip: {}, failed wallets: {})",
+                restore.fixed_tip, self.wallets_failed
+            )));
+        }
+        Ok(())
+    }
+
     fn new(args: &LightwalletdWalletLoadArgs, run: RunEvidence<'_>) -> Self {
         let RunEvidence {
-            server,
-            tip_before,
-            tip_after,
-            plan,
-            parameters,
-            wall,
             outcomes,
             recorder,
-            probe_totals,
-            subtree_roots_verification,
-            server_observed,
-            server_metrics_error,
+            tip_before,
+            tip_after,
+            ..
         } = run;
         let mut wallet_failures = BTreeMap::new();
-        for failure in outcomes
-            .iter()
-            .filter_map(|outcome| outcome.failure.as_ref())
-        {
-            *wallet_failures.entry(failure.label).or_insert(0_u32) += 1;
+        for failure in outcomes.iter().filter_map(|outcome| outcome.failure) {
+            *wallet_failures.entry(failure).or_insert(0_u32) += 1;
         }
         let wallets_failed = wallet_failures.values().sum::<u32>();
-        let RecordedTotals {
-            blocks: blocks_received,
-            block_bytes: bytes_received,
-            rpc_bytes: total_rpc_bytes,
-            incomplete_streams,
-        } = RecordedTotals::of(recorder).since(probe_totals);
-        let wall_seconds = wall.as_secs_f64();
+        let restore = run.fixture.map(|fixture| {
+            RestoreCertification::new(fixture, &tip_before, &tip_after, &outcomes, args.wallets)
+        });
+        let totals = RecordedTotals::of(recorder).since(run.probe_totals);
+        let wall_seconds = run.wall.as_secs_f64();
         let per_second = |count: u64| {
             if wall_seconds > 0.0 {
                 calls::count_as_f64(count) / wall_seconds
@@ -795,43 +909,51 @@ impl LightwalletdWalletLoadReport {
             workload: args.workload,
             endpoint: args.endpoint.clone(),
             target_label: args.target_label.clone(),
-            server,
+            server: run.server,
             tip_before,
             tip_after,
-            from_height: plan.from_height,
-            to_height: plan.to_height,
+            from_height: run.plan.from_height,
+            to_height: run.plan.to_height,
             wallets: args.wallets,
-            parameters,
+            parameters: run.parameters,
             wall_seconds,
             wallets_completed: args.wallets.saturating_sub(wallets_failed),
             wallets_failed,
             wallet_failures,
-            blocks_received,
-            bytes_received,
-            total_rpc_bytes,
-            incomplete_streams,
-            blocks_per_second: per_second(blocks_received),
-            bytes_per_second: per_second(bytes_received),
+            blocks_received: totals.blocks,
+            bytes_received: totals.block_bytes,
+            total_rpc_bytes: totals.rpc_bytes,
+            incomplete_streams: totals.incomplete_streams,
+            blocks_per_second: per_second(totals.blocks),
+            bytes_per_second: per_second(totals.block_bytes),
             retries: outcomes.iter().map(|outcome| outcome.retries).sum(),
             time_to_first_block_seconds: Percentiles::of(
                 outcomes
                     .iter()
                     .filter_map(|outcome| outcome.first_block_seconds),
             ),
+            time_to_first_useful_block_seconds: Percentiles::of(
+                outcomes
+                    .iter()
+                    .filter_map(|outcome| outcome.first_useful_block_seconds),
+            ),
             wallet_sync_seconds: Percentiles::of(
                 outcomes
                     .iter()
-                    .filter(|outcome| outcome.failure.is_none())
+                    .filter(|outcome| outcome.complete)
                     .map(|outcome| outcome.seconds),
             ),
+            restore,
+            cpu_seconds: run.cpu_seconds,
+            wallet_results: outcomes,
             wallet_request_identity_sha256: recorder.wallet_request_identity_sha256(),
             rpcs: recorder.rpc_summaries(),
-            tree_state_heights: server_observed.map_or_else(
+            tree_state_heights: run.server_observed.map_or_else(
                 || recorder.tree_state_heights(),
                 |observed| recorder.tree_state_heights().with_server_observed(observed),
             ),
-            subtree_roots_verification,
-            server_metrics_error,
+            subtree_roots_verification: run.subtree_roots_verification,
+            server_metrics_error: run.server_metrics_error,
         }
     }
 }
@@ -953,6 +1075,9 @@ mod tests {
             include_taddress_balance: false,
             include_address_utxos_unary: false,
             server_metrics_url: None,
+            gateway_metrics_url: None,
+            node_metrics_url: None,
+            restore_fixture: None,
             target_label: Some("zinder-compat-lightwalletd test server".to_owned()),
             report: None,
         }

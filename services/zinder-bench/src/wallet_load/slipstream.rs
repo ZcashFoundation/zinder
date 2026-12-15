@@ -171,6 +171,7 @@ pub(super) async fn sync_wallet(
     stream::iter(wallet.progress.take_txids())
         .for_each_concurrent(GET_TRANSACTION_CONCURRENCY, |txid| {
             calls::get_transaction(recorder, wallet.client.clone(), LIMITS, txid)
+                .map_ok(drop)
                 .unwrap_or_else(drop)
         })
         .await;
@@ -542,6 +543,7 @@ mod tests {
             sapling_activation_height: 1,
         });
         let mut settings = WorkloadSettings {
+            restore: None,
             transactions_per_wallet: 0,
             split_bytes: DEFAULT_SPLIT_BYTES,
             queue_budget_bytes: DEFAULT_QUEUE_BUDGET_BYTES,
@@ -563,7 +565,7 @@ mod tests {
             connector,
             plan,
             Arc::new(settings),
-            Arc::new(WalletProgress::new(0)),
+            Arc::new(WalletProgress::new(0, 1, None)),
         )
         .await;
         Ok((synced, recorder))

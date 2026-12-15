@@ -344,6 +344,7 @@ pub(crate) fn held_construction_writer_config(
         ),
         checkpoint_height: None,
         raw_blob_retention: RawBlobRetention::None,
+        light_client_proofs: false,
         reorg_window_blocks: 100,
         tree_state_checkpoint_selection: None,
         follow: CanonicalFollowConfig {

@@ -96,6 +96,15 @@ batch `N + 1`, while the preparation watermark still bounds total in-flight
 block memory. The stored trees, checkpoints, final roots, and subtree roots do
 not depend on the worker count.
 
+With [history proofs](wallet-data-plane.md#verify-a-historical-tree-state)
+enabled, each block from Heartwood needs the final roots for all active
+pools. Construction checks the selected checkpoints first and reuses their
+roots. Between checkpoints, it hashes only changed frontiers. Each worker
+handles up to four roots together, combining pairs at the same tree level
+with the pool's batch primitive. Orchard and Ironwood use the same primitive
+but retain separate frontiers. A block's history leaf includes the resulting
+roots, and the next header authenticates the updated history tree.
+
 Before publishing, construction compares its derived tree state at the build
 tip, and every subtree root the loaded blocks complete, with the node's.
 If the roots disagree on the first comparison, ingest repeats the reads and
@@ -170,7 +179,9 @@ default matches the node's own finalization bound.
 On a reorg, ingest walks back to the last block both chains share, prepares the
 replacement suffix in memory, and commits it atomically. The memory held is
 capped by `ingest.follow.max_replacement_bytes` (2 GiB by default). A larger
-replacement stops the writer with an error that names the setting.
+replacement stops the writer with an error that names the setting. When the
+walk reaches the cap after the node's branch has already left the settled tip,
+the fork is deeper than the window, and ingest parks as described next.
 
 A fork at or below the settled tip is deeper than the window. Ingest then
 parks: it stops following, keeps its control API open, and reports
@@ -178,6 +189,18 @@ parks: it stops following, keeps its control API open, and reports
 A parked writer needs an operator. A node whose tip is an older block of the
 store's own chain is behind, not forked, so ingest reports `node_unavailable`
 and waits.
+
+A PostgreSQL deployment has no writer control API, so readers learn of the
+fork from the store. Before it releases its lease, the parked writer records
+the required depth, the configured window, and the depth the window covered
+in the `canonical_writer_reorg_halt` table, in the same transaction as its
+lease check. A failed write stops the writer with the storage error and logs
+`canonical_reorg_halt_record_failed`, so the next start finds the fork again.
+The record outlives the lease, a takeover, and a restart. A writer that takes
+the lease logs `canonical_reorg_halt_recorded_earlier` and keeps the record.
+It clears the record, and logs `canonical_reorg_halt_cleared`, only once its
+node confirms the stored tip or it commits a replacement within the window. A
+node that is behind or unreachable confirms nothing, so the record stays.
 
 Raising `ingest.reorg_window_blocks` takes effect on the next start. The
 settled tip then holds until the visible tip is a full new window above it.
@@ -620,16 +643,36 @@ block. A RocksDB writer commits each run through its command queue between
 live commits. On PostgreSQL the pass commits each run on its own connection
 and holds the writer's fence only for a final check and `COMMIT`, which
 orders it with block commits
-([PostgreSQL spent outputs](storage-backend.md#postgresql-spent-outputs)). A run also ends after the block that brings its
-transactions and recorded rows to 64 MiB, so dense blocks and blocks that
-spend long scripts make shorter runs, and each run reads only the blocks the
-previous run's size per block says fit, at most eight blocks ahead of the one
-it measures. A run resolves its spends in batches
-that end at the block bringing a batch to 4,096 inputs, so it holds the spent
-outputs of one batch at a time. A RocksDB writer serves its queue even without
-`ingest_control.listen_addr`. The pass finds each
-spent output in the run itself, then among the unspent outputs earlier runs
-created, and last in the block that created it. It keeps up to 1,600,000
+([PostgreSQL spent outputs](storage-backend.md#postgresql-spent-outputs)).
+
+A run ends after the first block that brings it to 16,384 spent inputs or
+64 MiB of transactions and recorded rows. Both limits keep a whole block
+together. The input limit bounds how much resolution a restart can lose
+even when scripts are short. The pass plans the next range from the previous
+run's bytes and inputs per block and reads ahead by at most eight blocks.
+A RocksDB writer serves its queue even without `ingest_control.listen_addr`.
+
+On Linux, the RocksDB pass samples the blocking thread's CPU time and
+time waiting for CPU. Two delays of at least 150 microseconds within
+80 ms cause the pass to yield between reads, aiming for one eighth of a
+core. Under contention it samples at the first opportunity after 500
+microseconds of work. It checks between scan blocks, batches, and groups
+of up to 32 creating heights. It requests up to 16 ms of sleep at a
+time and checks cancellation every 2 ms. After 80 ms without renewed
+contention the pass resumes at full speed. It skips these waits if
+scheduler counters are unavailable. The writer and PostgreSQL recording
+pass never wait on this pacing rule.
+
+The pass resolves each batch through the block that brings it to 4,096
+inputs. It looks for each spent output in the run itself, then among unspent
+outputs of earlier runs, and finally in the block that created it. When it
+reads a creating block, it can also keep outputs for up to 12,288 later
+inputs in this run. It keeps only post-quantum locks and scripts of at most
+32 bytes this way. Before reuse, the transaction ID, block height, hash, and
+transaction position must match the canonical location. Other requests use
+the ordinary lookup. The pass discards these answers at the end of the run.
+
+Across runs the pass keeps up to 1,600,000
 unspent outputs whose scripts total at most 32 bytes per output of that
 bound, about 260 MB, and drops those created at the oldest heights first, so
 the bound changes only how many creating blocks it reads, never a result. A

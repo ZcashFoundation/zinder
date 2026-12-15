@@ -391,6 +391,17 @@ impl SettledSegmentIndexEntry {
 
     /// Decodes one `V1` big-endian binary record, failing closed on any anomaly.
     pub(crate) fn decode_v1(bytes: &[u8]) -> Result<Self, SettledSegmentsError> {
+        let entry = Self::decode_v1_unvalidated(bytes)?;
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    /// Decodes one `V1` record's fields and format without [`Self::validate`].
+    ///
+    /// Only a caller that compares the result with an entry it already
+    /// validated may skip the validation: an equal entry passes it as that
+    /// entry did.
+    pub(crate) fn decode_v1_unvalidated(bytes: &[u8]) -> Result<Self, SettledSegmentsError> {
         let mut cursor = ByteReader::new(bytes);
         let version = cursor.read_u16_be("index.format_version")?;
         if version != SETTLED_SEGMENT_INDEX_FORMAT_V1 {
@@ -429,7 +440,6 @@ impl SettledSegmentIndexEntry {
             raw_block_identity,
             end_sequence_checkpoint,
         };
-        entry.validate()?;
         Ok(entry)
     }
 }

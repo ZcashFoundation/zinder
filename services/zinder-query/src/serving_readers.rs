@@ -28,12 +28,12 @@ use async_trait::async_trait;
 use thiserror::Error;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
-    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentLockHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
+    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionBlobArtifact, TransactionId, TransactionLocation,
+    TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
@@ -129,6 +129,36 @@ pub trait CanonicalReader: Send + Sync + 'static {
     /// fence, or `None` when the reader does not expose it.
     fn reorg_window_blocks(&self) -> Option<u32> {
         None
+    }
+
+    /// How to serve history reads, or `None` if this fence lacks complete proof material.
+    fn history_read_mode(&self) -> Option<crate::HistoryReadMode> {
+        None
+    }
+
+    /// Reads a typed header with its exact consensus bytes at this fence.
+    async fn consensus_header_by_selector(
+        &self,
+        _selector: BlockSelector,
+    ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads all selected history rows and headers at this fence. An absent
+    /// result means the anchor is unavailable or proofs were not retained.
+    async fn history_proof(
+        &self,
+        _plan: &zinder_store::light_client_proofs::HistoryProofPlan,
+    ) -> Result<Option<zinder_core::history::HistoryProof>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads one bounded batch of ZIP 221 leaves under this pin.
+    async fn history_leaves(
+        &self,
+        _range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        Ok(None)
     }
 
     /// Returns the exact admitted canonical event fence.

@@ -122,23 +122,25 @@ does not make the publisher's data arrive sooner.
 
 ## Connect a wallet over HTTPS
 
-Use a separate HTTPS origin with a wallet-trusted certificate. The
-following Caddy 2 example runs on the replica host. Replace the sample
-hostname and keep HTTP/1.1 available to clients.
+Use a separate HTTPS origin with a wallet-trusted certificate. Add this
+server to the NGINX `http` block on the replica host. Replace the sample
+hostname and PEM paths. Keep HTTP/1.1 available to clients.
 
-```caddyfile
-pir.example.org {
-	@wallet path /enhance/v1/* /status/v1/* /transparent/v1/* /receiver/v1/*
-	handle @wallet {
-		reverse_proxy 127.0.0.1:8090 {
-			header_up -X-Forwarded-For
-			header_up -Forwarded
-			header_up -X-Real-IP
-		}
-	}
-	handle {
-		respond 404
-	}
+```nginx
+server {
+    listen 443 ssl;
+    server_name pir.example.org;
+    ssl_certificate /etc/nginx/certs/pir.crt;
+    ssl_certificate_key /etc/nginx/certs/pir.key;
+    access_log off;
+
+    location ~ ^/(enhance|status|transparent|receiver)/v1/ {
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Real-IP "";
+        proxy_pass http://127.0.0.1:8090;
+    }
+    location / { return 404; }
 }
 ```
 

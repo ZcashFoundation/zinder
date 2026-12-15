@@ -13,7 +13,7 @@ Tests are split into tiers by where they live. Each tier has a
 | --- | --- | --- | --- | --- |
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
-| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-ingest`, `zinder-explorer`, and `zinder-query` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
+| T1 PostgreSQL | Selected tests in `zinder-bench`, `zinder-postgres`, `zinder-compat-lightwalletd`, `zinder-ingest`, `zinder-explorer`, `zinder-query`, and `zinder-client` | `ci-postgres` | A disposable PostgreSQL database | Every pull request |
 | T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
@@ -114,6 +114,7 @@ Run these in addition to the default gate when your change touches the area.
 | A crate's dependencies or a new workspace package | `python3 -B scripts/test-dependency-boundary.py` |
 | A file a crate includes, or `scripts/check-crate-file-boundary.py` | `python3 -B scripts/check-crate-file-boundary.py`, and `python3 -B scripts/test-crate-file-boundary.py` |
 | A read conformance engine or family, a `ci-pr` test step, or `scripts/check-read-conformance-selection.py` | `python3 -B scripts/test-read-conformance-selection.py`, and `scripts/test-nextest-selectors.sh` |
+| Native history proofs, consensus headers, or verified tree states | [Native history proofs](#native-history-proofs) and the [PostgreSQL gate](#postgresql-gate) |
 | The PostgreSQL benchmark path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
@@ -132,6 +133,34 @@ Buf and serves them as published releases through a fake `gh`.
 answers pull request lookups through a fake `gh`. None of them needs the
 network. The `proto breaking` job runs all three before comparing contracts.
 
+### Native history proofs
+
+Use the solved Regtest fixture to test a client against a RocksDB reader
+over loopback gRPC. The tests cover all eight history epochs through NU7,
+a reorg across an activation, and a displaced anchor. They also replay
+archived Mainnet responses to check how the SDK handles a pin expiring
+partway through a batch.
+
+```bash
+cargo nextest run --locked -p zinder-client --features history-proofs --profile=ci \
+  -E 'test(/^integration::history_proof::/)'
+```
+
+The [PostgreSQL gate](#postgresql-gate) enables the same SDK feature. It
+runs the shared cases against a PostgreSQL reader and compares the proof
+bytes from both stores before and after the reorg. Neither test run needs
+a live Zcash node.
+
+To check an offline client without the gRPC transport, run the verifier
+tests on the host and compile the same feature for WebAssembly.
+
+```bash
+cargo nextest run --locked -p zinder-client --no-default-features --features history-proofs \
+  --lib --profile=ci -E 'test(/^history::/)'
+rustup target add wasm32-unknown-unknown
+cargo check --locked -p zinder-client --no-default-features --features history-proofs --target wasm32-unknown-unknown
+```
+
 ### PostgreSQL gate
 
 The direct PostgreSQL gate covers the benchmark, canonical store,
@@ -147,8 +176,8 @@ shows how to start and remove that database.
 
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
-  cargo nextest run --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query)'
+  cargo nextest run --locked --workspace --all-features --profile=ci-postgres --run-ignored=all \
+    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client)'
 ```
 
 The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
@@ -196,6 +225,11 @@ replays a reorg window raise. The stale snapshot must return `StoreNotReady`.
 The next refresh on that standby must recover without losing the original
 pin. A later confirmed raise must still refuse the reader.
 
+The same test switches between the primary and a paused standby during a
+deep-fork halt. Check that the halt survives a lease takeover at the same
+chain epoch, that the previous owner cannot clear it, and that the reader
+resumes on the standby only after it replays the successor's clear.
+
 ### Heavy probes
 
 Coverage and mutation testing are slow. Scheduled CI runs them weekly. The
@@ -213,8 +247,8 @@ is therefore caught only by a `zinder-store` test, so put the assertion that
 kills a mutant in the crate that owns the mutated file.
 
 Append `--list` to the mutation command to inspect the selected functions and
-mutations. The selection lists 1,222 mutants. CI splits them across eight
-shards of about 153 mutants, tests three mutants at a time with `--jobs 3`,
+mutations. The selection lists 1,251 mutants. CI splits them across eight
+shards of about 156 mutants, tests three mutants at a time with `--jobs 3`,
 and gives each shard a 180-minute job timeout. If a shard approaches the
 timeout, increase the workflow matrix and the `--shard` denominator together.
 Use `--shard 0/8` to run one shard locally.
@@ -260,6 +294,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-source/src/decode/error.rs \
   --file crates/zinder-source/src/decode/v7_refusal.rs \
   --file crates/zinder-postgres/src/range_continuity.rs \
+  --file crates/zinder-postgres/src/reorg_halt.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
@@ -277,9 +312,10 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-wallet-rocksdb/src/transition.rs \
   --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
   --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
+  --re 'zinder-postgres/src/reorg_halt\.rs:.*\b(ObservedReorgHalt::(newer|reported_with)|PostgresWriterReorgHalt::readiness_detail)\b' \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
-  --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
+  --re 'variable_value_sort\.rs:.*\b(next_record|next_record_into|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
   --re 'block_replay\.rs:.*\b(CanonicalReplaySliceSource|CanonicalReplaySliceScan|expected_visible_block_count)\b' \
   --re 'projection_load\.rs:.*\b(partition_settled_height_chunks|parallel_scan_worker_count|verify_completed_chunks|scan_one_settled_chunk|spawn_canonical_scan_worker)\b' \
   --re 'accumulator_hashing\.rs:.*\b(append_row|insert_unspent_output|settle|make_room|submit|spawn|drain|combine|push_row|push_unspent_output|hash_partial|HashingWorkers::start)\b' \
@@ -1649,6 +1685,9 @@ chain.read.visible_tip_block_v1
 chain.read.settled_tip_block_v1
 chain.read.block_id_by_selector_v1
 chain.read.block_header_by_selector_v1
+chain.read.consensus_header_v1
+chain.read.history_proof_v1
+chain.read.compact_block_witnesses_v1
 chain.read.compact_block_at_v2
 chain.read.compact_block_range_v2
 chain.read.compact_block_range_v3

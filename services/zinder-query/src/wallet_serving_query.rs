@@ -26,8 +26,8 @@ use zinder_proto::capabilities::{
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, ChainEventStreamFamily, ChainEventStreamResume,
-    ChainEventsResumePoint, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
-    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
+    ChainEventsResumePoint, EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder,
+    RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -37,7 +37,7 @@ use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
     COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlockAtEpoch,
     CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
-    DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
+    DEFAULT_MAX_FULL_BLOCK_RANGE, EncodedCompactBlockRangeRead, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
     NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
     ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
@@ -206,6 +206,8 @@ fn validate_transparent_history_cursor_key(
 
 #[cfg(test)]
 mod subtree_root_tests;
+
+mod compact_witnesses;
 
 #[cfg(test)]
 mod tests {
@@ -551,10 +553,12 @@ impl WalletServingQuery<()> {
     #[must_use]
     pub fn from_serving_pair_slot(serving_pair_slot: WalletServingPairSlot) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_wallet_serving_pair(raw_blob_retention)
-                    .with_follow_checkpoints(issues_checkpoints),
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: (),
@@ -583,11 +587,13 @@ impl WalletServingQuery<()> {
     #[must_use]
     pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
                 raw_blob_retention,
             )
-            .with_follow_checkpoints(issues_checkpoints),
+            .with_follow_checkpoints(issues_checkpoints)
+            .with_light_client_proofs(proofs),
             ..Self::from_serving_pair_slot(serving_pair_slot)
         }
     }
@@ -609,11 +615,13 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
         mempool: PostgresLiveMempool,
     ) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention)
-                    .with_follow_checkpoints(issues_checkpoints),
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
             serving_pair_slot: storage_only.serving_pair_slot,
             broadcaster: (),
             native_ingest: mempool,
@@ -667,13 +675,15 @@ impl WalletServingQuery<(), AdmittedIngestControl> {
         ingest_control: AdmittedIngestControl,
     ) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
                     raw_blob_retention,
                     &ingest_control,
                 )
-                .with_follow_checkpoints(issues_checkpoints),
+                .with_follow_checkpoints(issues_checkpoints)
+                .with_light_client_proofs(proofs),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: ingest_control,
@@ -1152,7 +1162,7 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                         &pair,
                     )
                 }) {
-                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                    Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await?;
                     return Ok(ControlFlow::Break((epoch, ready)));
                 }
                 let req_deadline = *deadline_ref.get_or_init(|| self.tree_state_replays.deadline());
@@ -1171,8 +1181,10 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 )
                 .await?
                 {
+                    // A stored state was read through the pair's snapshot,
+                    // which checked its epoch in the same read.
                     if matches!(ready, ReadyState::Cached(_)) {
-                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                        Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await?;
                     }
                     return Ok(ControlFlow::Break((
                         epoch,
@@ -1242,11 +1254,13 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 .tree_state_replays
                 .select(key, cache_gen, req_deadline, carried)?
             {
+                // The settled cache keeps only settled heights, which a
+                // reorg cannot replace, so only a pin needs confirming.
                 Selection::Ready(state) => {
                     if at_epoch_id.is_some() {
                         serving_read::read_at(pin, move |pair| async move {
                             Self::chain_epoch(&pair, at_epoch_id)?;
-                            Self::confirm_cached_epoch(&pair, at_epoch_id).await
+                            Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await
                         })
                         .await?;
                     }
@@ -1271,9 +1285,13 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 return Ok(ControlFlow::Continue(None));
             };
             // A read can join a replay that another read started before a
-            // reorg.
-            Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
-            Ok(ControlFlow::Break((epoch, ServedState::Replayed(replayed))))
+            // reorg, so the state is kept for later reads only once its
+            // epoch is confirmed.
+            Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await?;
+            Ok(ControlFlow::Break((
+                epoch,
+                ServedState::Replayed(subscription.remember(replayed)),
+            )))
         })
         .await
     }
@@ -1352,16 +1370,57 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<(), QueryError> {
         if at_epoch_id.is_some() || pair.has_missing_table_file() {
-            pair.canonical()
-                .validate_snapshot()
-                .await
-                .map_err(QueryError::canonical_read)?;
+            Self::validate_snapshot(pair).await?;
         }
         Ok(())
     }
 
+    /// Confirms that `pair` still serves its epoch before a read answers the
+    /// tree state at `height` from what the pair or the settled cache kept,
+    /// or from a replay that another read started.
+    ///
+    /// A `PostgreSQL` reorg replaces only blocks above the settled tip, so a
+    /// settled height is confirmed as [`Self::confirm_cached_epoch`] does,
+    /// without a storage read for an unpinned read. A height above the
+    /// settled tip is always confirmed, because the pair's snapshot may have
+    /// lost its tip before the next refresh retires the pair: a pinned read
+    /// is then refused, and an unpinned one answers from the replacement.
+    async fn confirm_tree_state_epoch(
+        pair: &WalletServingReadPair,
+        at_epoch_id: Option<ChainEpochId>,
+        height: BlockHeight,
+    ) -> Result<(), QueryError> {
+        if height > pair.chain_epoch().settled_tip_height {
+            return Self::validate_snapshot(pair).await;
+        }
+        Self::confirm_cached_epoch(pair, at_epoch_id).await
+    }
+
+    /// Checks that `pair`'s snapshot still holds the tip it was admitted at.
+    async fn validate_snapshot(pair: &WalletServingReadPair) -> Result<(), QueryError> {
+        pair.canonical()
+            .validate_snapshot()
+            .await
+            .map_err(QueryError::canonical_read)
+    }
+
+    async fn confirm_history_epoch(
+        pair: Arc<WalletServingReadPair>,
+        at_epoch_id: Option<ChainEpochId>,
+        limit: &crate::history_reads::HistoryReadLimit,
+    ) -> Result<(), QueryError> {
+        if at_epoch_id.is_none() && !pair.has_missing_table_file() {
+            return Ok(());
+        }
+        limit
+            .run(1, async move {
+                Self::confirm_cached_epoch(&pair, at_epoch_id).await
+            })
+            .await
+    }
+
     /// Returns the latest tree-state checkpoint of `pair`, confirming its
-    /// epoch as [`Self::confirm_cached_epoch`] does.
+    /// epoch as [`Self::confirm_tree_state_epoch`] does.
     ///
     /// The pair loads its checkpoint once, so a caller can receive a load
     /// that another read started before a reorg. The epoch is confirmed
@@ -1371,7 +1430,8 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<&Arc<CachedTreeState>, QueryError> {
         let checkpoint = pair.latest_tree_state_checkpoint().await?;
-        Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+        let height = checkpoint.state().block_id().height;
+        Self::confirm_tree_state_epoch(pair, at_epoch_id, height).await?;
         Ok(checkpoint)
     }
 
@@ -1385,6 +1445,39 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             .map_err(QueryError::canonical_read)?
             .map(|header| BlockId::new(height, header.block_hash))
             .ok_or(QueryError::BlockNotInBestChain)
+    }
+
+    async fn selected_header(
+        pair: &WalletServingReadPair,
+        selector: BlockSelector,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<BlockHeaderAtEpoch, QueryError> {
+        let chain_epoch = Self::chain_epoch(pair, at_epoch_id)?;
+        // A visible height needs no resolution, because the header
+        // read answers whether the height is in the best chain, and
+        // the reader resolves a hash and reads its header in one
+        // read.
+        let block_header = match selector {
+            BlockSelector::Height(height) if height <= chain_epoch.visible_tip_height => {
+                pair.canonical().block_header_at(height).await
+            }
+            BlockSelector::Hash(hash) => pair.canonical().block_header_by_hash(hash).await,
+            BlockSelector::Height(_) => {
+                Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+                return Err(QueryError::BlockNotInBestChain);
+            }
+            _ => return Err(unsupported_block_selector()),
+        }
+        .map_err(QueryError::canonical_read)?
+        .ok_or(QueryError::BlockNotInBestChain)?
+        .into_header();
+        if block_header.block_id.height > chain_epoch.visible_tip_height {
+            return Err(QueryError::BlockNotInBestChain);
+        }
+        Ok(BlockHeaderAtEpoch {
+            chain_epoch,
+            block_header,
+        })
     }
 
     async fn resolve_block_id_by_selector(
@@ -1630,30 +1723,139 @@ where
         serving_read::run(
             "block_header_by_selector",
             self.pin(at_epoch_id),
+            move |pair| async move { Self::selected_header(&pair, selector, at_epoch_id).await },
+        )
+        .await
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(BlockHeaderAtEpoch, Vec<u8>), QueryError> {
+        serving_read::run(
+            "consensus_header_by_selector",
+            self.pin(at_epoch_id),
             move |pair| async move {
+                let limit = self
+                    .serving_pair_slot
+                    .proof_reads(capabilities::CHAIN_READ_CONSENSUS_HEADER_V1)?;
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                // A visible height needs no resolution, because the header
-                // read answers whether the height is in the best chain, and
-                // the reader resolves a hash and reads its header in one
-                // read.
-                let block_header = match selector {
-                    BlockSelector::Height(height) if height <= chain_epoch.visible_tip_height => {
-                        pair.canonical().block_header_at(height).await
+                match selector {
+                    BlockSelector::Height(height) if height > chain_epoch.visible_tip_height => {
+                        Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                        return Err(QueryError::BlockNotInBestChain);
                     }
-                    BlockSelector::Hash(hash) => pair.canonical().block_header_by_hash(hash).await,
-                    BlockSelector::Height(_) => return Err(QueryError::BlockNotInBestChain),
+                    BlockSelector::Hash(_) | BlockSelector::Height(_) => {}
                     _ => return Err(unsupported_block_selector()),
                 }
-                .map_err(QueryError::canonical_read)?
-                .ok_or(QueryError::BlockNotInBestChain)?
-                .into_header();
-                if block_header.block_id.height > chain_epoch.visible_tip_height {
+                let (header, bytes) = limit
+                    .run(1, async move {
+                        pair.canonical()
+                            .consensus_header_by_selector(selector)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                            .ok_or(QueryError::BlockNotInBestChain)
+                    })
+                    .await?;
+                if header.height > chain_epoch.visible_tip_height {
                     return Err(QueryError::BlockNotInBestChain);
                 }
-                Ok(BlockHeaderAtEpoch {
-                    chain_epoch,
-                    block_header,
-                })
+                Ok((
+                    BlockHeaderAtEpoch {
+                        chain_epoch,
+                        block_header: header.into_header(),
+                    },
+                    bytes,
+                ))
+            },
+        )
+        .await
+    }
+
+    async fn compact_block_witnesses(
+        &self,
+        range: BlockHeightRange,
+        at_epoch_id: ChainEpochId,
+    ) -> Result<(ChainEpoch, Vec<zinder_core::history::CompactBlockWitness>), QueryError> {
+        let at = Some(at_epoch_id);
+        serving_read::run(
+            "compact_block_witnesses",
+            self.pin(at),
+            move |pair| async move {
+                let capability = capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1;
+                let limit = self.serving_pair_slot.proof_reads(capability)?;
+                if !pair.raw_blob_retention().retains_block_blobs() {
+                    return Err(unavailable(capability));
+                }
+                let epoch = Self::chain_epoch(&pair, at)?;
+                if range.end > epoch.visible_tip_height {
+                    Self::confirm_history_epoch(pair, at, limit).await?;
+                    return Err(QueryError::BlockNotInBestChain);
+                }
+                compact_witnesses::validate(&pair, range)?;
+                // Each page can read and hash multiple full blocks.
+                let page = limit
+                    .run_blocking(
+                        zinder_proto::MAX_COMPACT_WITNESS_PAGE_BLOCKS as usize,
+                        compact_witnesses::page(pair, range, Arc::clone(&limit.openings)),
+                    )
+                    .await?;
+                Ok((epoch, page))
+            },
+        )
+        .await
+    }
+
+    async fn history_proof(
+        &self,
+        anchor: BlockId,
+        heights: Vec<BlockHeight>,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(ChainEpoch, zinder_core::history::HistoryProof), QueryError> {
+        use zinder_core::history::HistoryError;
+        use zinder_store::light_client_proofs::HistoryProofPlan;
+
+        serving_read::run(
+            "history_proof",
+            self.pin(at_epoch_id),
+            move |pair| async move {
+                let capability = capabilities::CHAIN_READ_HISTORY_PROOF_V1;
+                let limit = self.serving_pair_slot.proof_reads(capability)?;
+                let epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                if anchor.height > epoch.visible_tip_height
+                    || (anchor.height == epoch.visible_tip_height
+                        && anchor.hash != epoch.visible_tip_hash)
+                {
+                    Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                    return Err(QueryError::HistoryAnchorUnavailable);
+                }
+                let plan =
+                    HistoryProofPlan::new(pair.network_upgrade_activations(), anchor, &heights)
+                        .map_err(|error| {
+                            if error == HistoryError::TooLarge {
+                                QueryError::HistoryProofTooLarge
+                            } else if error == HistoryError::InvalidLeaf {
+                                QueryError::InvalidHistoryProofRequest
+                            } else if error == HistoryError::UnsupportedUpgrade {
+                                QueryError::EndpointCapabilityUnavailable { capability }
+                            } else {
+                                QueryError::ArtifactCorrupt {
+                                    family: ArtifactFamily::BlockHeader,
+                                    reason: error.to_string(),
+                                }
+                            }
+                        })?;
+                let proof = limit
+                    .run(plan.heights().len(), async move {
+                        pair.canonical()
+                            .history_proof(&plan)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                            .ok_or(QueryError::HistoryAnchorUnavailable)
+                    })
+                    .await?;
+                Ok((epoch, proof))
             },
         )
         .await
@@ -1756,7 +1958,7 @@ where
         request: EncodedCompactBlockRangeRequest,
         at_epoch_id: Option<ChainEpochId>,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<EncodedCompactBlockRange>, QueryError> {
+    ) -> Result<Option<EncodedCompactBlockRangeRead>, QueryError> {
         if request.range.start > request.range.end {
             return Err(QueryError::InvalidBlockRange {
                 start_height: request.range.start,
@@ -1768,11 +1970,24 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| {
                 let cancel = cancel.clone();
                 async move {
-                    let _ = Self::chain_epoch(&pair, at_epoch_id)?;
-                    pair.canonical()
+                    // The reach check reads the epoch the canonical read runs
+                    // at, so a tip lowered since the caller looked answers
+                    // here rather than as rows missing above it.
+                    let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                    if chain_epoch.visible_tip_height < request.range.end {
+                        return Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange {
+                            chain_epoch,
+                        }));
+                    }
+                    let range = pair
+                        .canonical()
                         .encoded_compact_block_range_up_to(request, cancel)
                         .await
-                        .map_err(QueryError::canonical_read)
+                        .map_err(QueryError::canonical_read)?;
+                    Ok(
+                        range
+                            .map(|range| EncodedCompactBlockRangeRead::Read { chain_epoch, range }),
+                    )
                 }
             })
             .await
@@ -2206,6 +2421,10 @@ where
                         return None;
                     }
                     let epoch = pair.chain_epoch();
+                    // Only a settled height skips the snapshot check.
+                    if height > epoch.settled_tip_height {
+                        return None;
+                    }
                     pair.cached_latest_tree_state_at(height)
                         .or_else(|| {
                             self.tree_state_replays.cached_for_reader(
@@ -2258,10 +2477,15 @@ where
         serving_read::record("latest_tree_state_checkpoint", None, async {
             if at_epoch_id.is_none()
                 && let Some((network, cached)) = self.serving_pair_slot.with_ephemeral(|pair| {
+                    let epoch = pair.chain_epoch();
+                    // Only a settled checkpoint skips the snapshot check.
                     (!pair.has_missing_table_file())
                         .then(|| pair.cached_latest_tree_state_checkpoint().cloned())
                         .flatten()
-                        .map(|cached| (pair.chain_epoch().network, cached))
+                        .filter(|cached| {
+                            cached.state().block_id().height <= epoch.settled_tip_height
+                        })
+                        .map(|cached| (epoch.network, cached))
                 })
             {
                 return Ok(cached.to_hex(network));
@@ -2878,7 +3102,7 @@ mod tree_state_replay_limit_tests {
 
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    use zinder_core::{BlockHeight, ChainEpochId, Network};
+    use zinder_core::{BlockHeight, ChainEpochId, Network, wire::encode_rpc_block_hash_hex};
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
         sample_regtest_upgrade_activations,
@@ -2888,7 +3112,7 @@ mod tree_state_replay_limit_tests {
         QueryError, RocksDbCanonicalReader, RocksDbWalletReader, TreeState, WalletQueryApi,
         WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
         observed_canonical_reader::{ObservedCanonicalReader, ReplayGate},
-        tree_state_replay_limit::TreeStateReplayLimit,
+        tree_state_replay_limit::{ReaderGeneration, ReplayKey, Selection, TreeStateReplayLimit},
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3053,6 +3277,112 @@ mod tree_state_replay_limit_tests {
             assert!(refuses_pin(&answer, pin), "{name} read answered {answer:?}");
         }
         assert_eq!(replays.runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Neither read confirmed the replay's epoch, so neither kept it.
+        let key = ReplayKey::new(height, reader.as_ref());
+        let weak = Arc::downgrade(&reader);
+        let generation = ReaderGeneration::static_for_test(&weak, true);
+        let deadline = query.tree_state_replays.deadline();
+        assert!(
+            matches!(
+                query
+                    .tree_state_replays
+                    .select(&key, &generation, deadline, None)?,
+                Selection::Waiting(_)
+            ),
+            "a replay whose epoch was refused entered the settled cache"
+        );
+        Ok(())
+    }
+
+    /// An unpinned cached unsettled tree state follows a replaced tip.
+    ///
+    /// Once a reorg replaced the pair's tip, the read answers from the
+    /// replacement, while a settled height keeps answering from the cache
+    /// without a snapshot check.
+    #[tokio::test]
+    async fn an_unpinned_cached_unsettled_tree_state_follows_a_replaced_tip()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
+        let replacement_chain = chain.fork_at(BlockHeight::new(3))?.extend_blocks(3);
+        let stale = observed_serving_pair(&chain, 5, 2)?;
+        let replacement = observed_serving_pair(&replacement_chain, 5, 2)?;
+        let stale_pair = Arc::clone(&stale.pair);
+        let replacement_pair = Arc::clone(&replacement.pair);
+        let slot = WalletServingPairSlot::new(stale.pair);
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        let (tip, settled) = (BlockHeight::new(5), BlockHeight::new(2));
+
+        let cached_latest = query.latest_tree_state_checkpoint_hex(None).await?;
+        assert_eq!(cached_latest.height, tip);
+        let cached_tip = query.tree_state_at(tip, None).await?;
+        let cached_settled = query.tree_state_at(settled, None).await?;
+        let cached_settled_hex = query.tree_state_hex_at(settled, None).await?;
+        let reads = stale.reader.reads();
+        stale.reader.replace_snapshot();
+
+        // No reorg replaces a settled block, so neither form checks the
+        // snapshot or reads storage.
+        assert_eq!(query.tree_state_at(settled, None).await?, cached_settled);
+        assert_eq!(
+            query.tree_state_hex_at(settled, None).await?,
+            cached_settled_hex
+        );
+        assert_eq!(stale.reader.reads(), reads);
+        assert!(!stale_pair.has_missing_table_file());
+
+        let publish_replacement = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !stale_pair.has_missing_table_file() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            slot.publish_for_test(Arc::clone(&replacement_pair));
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let (native, hex, latest, published) = tokio::join!(
+            query.tree_state_at(tip, None),
+            query.tree_state_hex_at(tip, None),
+            query.latest_tree_state_checkpoint_hex(None),
+            publish_replacement,
+        );
+        published?;
+        let replaced_tip = replacement_pair.chain_epoch().visible_tip_hash;
+        assert_ne!(replaced_tip, cached_tip.block_hash);
+        let native = native?;
+        assert_eq!(native.block_hash, replaced_tip);
+        assert_eq!(native.chain_epoch, replacement_pair.chain_epoch());
+        let replaced_hex = encode_rpc_block_hash_hex(replaced_tip);
+        assert_eq!(hex?.hash, replaced_hex);
+        assert_eq!(latest?.hash, replaced_hex);
+        Ok(())
+    }
+
+    /// A pinned read of an unsettled tree state that the pair cached is
+    /// refused once a reorg replaced the pinned tip.
+    #[tokio::test]
+    async fn a_pinned_cached_unsettled_tree_state_is_refused_after_a_replaced_tip()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
+        let stale = observed_serving_pair(&chain, 5, 2)?;
+        let pin = stale.pair.chain_epoch().id;
+        let query =
+            WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(stale.pair));
+        let tip = BlockHeight::new(5);
+        query.tree_state_at(tip, Some(pin)).await?;
+        query.tree_state_hex_at(tip, Some(pin)).await?;
+        stale.reader.replace_snapshot();
+
+        let native = query.tree_state_at(tip, Some(pin)).await;
+        assert!(refuses_pin(&native, pin), "native read answered {native:?}");
+        let hex = query.tree_state_hex_at(tip, Some(pin)).await;
+        assert!(
+            matches!(
+                hex,
+                Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == pin
+            ),
+            "hex read answered {hex:?}"
+        );
         Ok(())
     }
 

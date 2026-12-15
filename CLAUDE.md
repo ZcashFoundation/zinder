@@ -72,6 +72,18 @@ cargo mutants \
   --file crates/zinder-store/src/canonical_store/served_tree_state.rs \
   --file crates/zinder-store/src/canonical_store/tree_state_replay.rs \
   --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
+  --file crates/zinder-store/src/light_client_proofs.rs \
+  --file crates/zinder-store/src/light_client_proofs/plan.rs \
+  --file crates/zinder-segments/src/raw_block/index/consensus_header.rs \
+  --file crates/zinder-core/src/history/writer/block.rs \
+  --file crates/zinder-core/src/history/verification.rs \
+  --file crates/zinder-core/src/history/verification/node.rs \
+  --file crates/zinder-core/src/history/verification/scan.rs \
+  --file crates/zinder-core/src/history/verification/scan/legacy.rs \
+  --file crates/zinder-core/src/history/verification/scan/transaction.rs \
+  --file crates/zinder-source/src/decode/compact_openings.rs \
+  --file crates/zinder-client/src/history/scan.rs \
+  --file crates/zinder-client/src/history.rs \
   --file crates/zinder-core/src/network_upgrade_activations.rs \
   --file crates/zinder-core/src/wire/transaction_fee.rs \
   --file crates/zinder-core/src/transaction_fee.rs \
@@ -86,6 +98,7 @@ cargo mutants \
   --file crates/zinder-source/src/decode/error.rs \
   --file crates/zinder-source/src/decode/v7_refusal.rs \
   --file crates/zinder-postgres/src/range_continuity.rs \
+  --file crates/zinder-postgres/src/reorg_halt.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
@@ -104,9 +117,17 @@ cargo mutants \
   --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
   --re 'snapshot\.rs:.*\bEntryReaders::kernel_verified\b|verification_record\.rs:.*\b(payload_scan_failed|payload_scan)\b' \
   --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
+  --re 'zinder-postgres/src/reorg_halt\.rs:.*\b(ObservedReorgHalt::(newer|reported_with)|PostgresWriterReorgHalt::readiness_detail)\b' \
+  --re 'light_client_proofs(/plan)?\.rs:.*\b(encode_proof_row|check_epoch|decode_prefix|assemble_from_prefixes)\b' \
+  --re 'consensus_header\.rs:.*\bverify_consensus_header_prefix\b' \
+  --re 'history/(writer/block|verification|verification/node)\.rs:.*\b(auth_data_root|block_commitment|verify_history|combine)\b' \
+  --re 'history/verification/scan(/legacy|/transaction)?\.rs:.*\b(verify_compact_scan|scan_leaf|check_cover|check_v4|effects_id|merkle_root|check)\b' \
+  --re 'decode/compact_openings\.rs:.*\b(compact_transaction_openings|put_transaction)\b' \
+  --re 'zinder-client/src/history/scan\.rs:.*\b(check_sizes|scan_boundaries)\b' \
+  --re 'zinder-client/src/history\.rs:.*\b(bind|check_pool)\b' \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
-  --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
+  --re 'variable_value_sort\.rs:.*\b(next_record|next_record_into|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
   --re 'block_replay\.rs:.*\b(CanonicalReplaySliceSource|CanonicalReplaySliceScan|expected_visible_block_count)\b' \
   --re 'projection_load\.rs:.*\b(partition_settled_height_chunks|parallel_scan_worker_count|verify_completed_chunks|scan_one_settled_chunk|spawn_canonical_scan_worker)\b' \
   --re 'accumulator_hashing\.rs:.*\b(append_row|insert_unspent_output|settle|make_room|submit|spawn|drain|combine|push_row|push_unspent_output|hash_partial|HashingWorkers::start)\b' \

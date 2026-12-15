@@ -14,6 +14,7 @@ mod range_continuity;
 mod reader;
 mod reader_archive;
 mod reader_segments;
+mod reorg_halt;
 mod schema;
 mod segment_sealer;
 mod spent_outputs;
@@ -39,9 +40,17 @@ pub use reader::{
     PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
+pub use reorg_halt::PostgresWriterReorgHalt;
 pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
     CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
+};
+
+// ADR-0028 decision 6 requires reviewing both versions when shared records
+// change. An engine-specific table can advance just one version.
+const _: () = {
+    assert!(zinder_store::CANONICAL_STORE_SCHEMA_VERSION == 9);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 13);
 };
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};

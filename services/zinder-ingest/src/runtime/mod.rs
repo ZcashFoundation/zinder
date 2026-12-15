@@ -283,17 +283,18 @@ async fn run_probe(
     let store_tip = if runtime_config.storage_engine == zinder_runtime::StorageEngine::Postgres {
         crate::writer::postgres_writer::probe_postgres_ready_tip(&runtime_config).await?
     } else {
-        let store = zinder_store::RocksDbCanonicalStore::open_ready(
+        let tip = zinder_store::RocksDbCanonicalStore::probe_ready_tip(
             &runtime_config.storage_path,
             &activations,
             runtime_config.raw_blob_policy.to_retention(),
             zinder_store::CanonicalReorgPolicy::new(runtime_config.reorg_window_blocks)
                 .map_err(crate::CanonicalWriterError::from)?,
             runtime_config.canonical_rocksdb_budget,
+            runtime_config.light_client_proofs,
         )
         .map_err(crate::CanonicalWriterError::from)
         .map_err(IngestConfigError::from)?;
-        Some(store.event_fence().visible_tip().height.value())
+        Some(tip.height.value())
     };
     let phase = classify_phase(
         store_tip,
@@ -1090,6 +1091,7 @@ fn canonical_writer_config(
             .run_overrides
             .checkpoint_height,
         raw_blob_retention: command_config.runtime_config.raw_blob_policy.to_retention(),
+        light_client_proofs: command_config.runtime_config.light_client_proofs,
         reorg_window_blocks: command_config.runtime_config.reorg_window_blocks,
         tree_state_checkpoint_selection: command_config.construction_checkpoint_selection(),
         follow: CanonicalFollowConfig {
@@ -1159,6 +1161,7 @@ fn log_canonical_writer_start(
         active_node_position,
         schema_version = zinder_store::CANONICAL_STORE_SCHEMA_VERSION,
         raw_blob_retention = %writer_config.raw_blob_retention,
+        light_client_proofs = writer_config.light_client_proofs,
         reorg_window_blocks = writer_config.reorg_window_blocks,
         tree_hashing_workers = writer_config.construction.pipeline_limits.tree_hashing_workers.get(),
         tree_state_checkpoint_selection = ?writer_config.tree_state_checkpoint_selection,
@@ -1920,6 +1923,93 @@ mod tests {
         let composed = writer_readiness_for(readiness.clone(), Some(&health), &termination);
         composed.publish_admission(zinder_runtime::ReadinessState::ready(Some(7)));
         assert!(readiness.report().is_ready);
+    }
+
+    #[test]
+    fn probes_refuse_a_store_built_under_the_other_proof_setting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for setting in [false, true] {
+            assert!(super::config::require_store_light_client_proofs(setting, setting).is_ok());
+            let refusal = super::config::require_store_light_client_proofs(setting, !setting)
+                .err()
+                .ok_or("a mismatched store passed the probe")?;
+            assert!(
+                refusal.to_string().contains("requires a rebuild"),
+                "{refusal}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `storage.light_client_proofs` is off unless configured, reaches the
+    /// writer and the printed config, and refuses a checkpointed build.
+    #[test]
+    fn light_client_proofs_default_off_reach_the_writer_and_need_complete_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempdir()?;
+        let load =
+            |storage: &str,
+             ingest: &str|
+             -> Result<super::config::IngestCommandConfig, Box<dyn std::error::Error>> {
+                let config_path = temporary.path().join("zinder-ingest.toml");
+                fs::write(
+                    &config_path,
+                    format!(
+                        r#"[network]
+name = "zcash-regtest"
+
+[node]
+json_rpc_addr = "http://127.0.0.1:39232"
+
+[storage]
+path = "{}"
+{storage}
+
+[ingest.run_overrides]
+{ingest}
+"#,
+                        temporary.path().join("store").display()
+                    ),
+                )?;
+                Ok(super::config::load_ingest_config(
+                    Some(config_path),
+                    super::IngestConfigOverrides::default(),
+                )?)
+            };
+        let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
+
+        for (storage, ingest, enabled) in [
+            ("", "", false),
+            ("light_client_proofs = false", "", false),
+            ("light_client_proofs = true", "", true),
+            ("light_client_proofs = true", "checkpoint_height = 0", true),
+        ] {
+            let command_config = load(storage, ingest)?;
+            assert_eq!(
+                command_config.runtime_config.light_client_proofs, enabled,
+                "{storage} {ingest}"
+            );
+            let writer_config =
+                super::canonical_writer_config(&command_config, Arc::clone(&activations));
+            assert_eq!(writer_config.light_client_proofs, enabled);
+            let rendered = super::config::redacted_ingest_config_toml(&command_config)?;
+            assert!(
+                rendered.contains(&format!("light_client_proofs = {enabled}")),
+                "{rendered}"
+            );
+        }
+
+        let refused = load("light_client_proofs = true", "checkpoint_height = 1000")
+            .err()
+            .ok_or("a checkpointed proof store was accepted")?;
+        assert!(
+            refused.to_string().contains(
+                "storage.light_client_proofs = true requires a canonical store built from genesis"
+            ),
+            "{refused}"
+        );
+        assert!(load("", "checkpoint_height = 1000").is_ok());
+        Ok(())
     }
 
     /// A fallback slower than `[node]` keeps its own request timeout after a

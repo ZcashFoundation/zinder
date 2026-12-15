@@ -17,7 +17,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 use zinder_proto::compat::lightwalletd::{
-    BlockId, BlockRange, CompactBlock, TreeState, TxFilter,
+    BlockId, BlockRange, CompactBlock, RawTransaction, TreeState, TxFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_store::TREE_STATE_CHECKPOINT_STRIDE;
@@ -313,6 +313,7 @@ impl CallRecorder {
                         requests: samples.statuses.values().sum(),
                         statuses: samples.statuses.clone(),
                         status_examples: samples.status_examples.clone(),
+                        total_ok_seconds: samples.ok_seconds.iter().sum(),
                         ok_seconds: Percentiles::of(samples.ok_seconds.iter().copied()),
                         expected_miss_seconds: (!samples.expected_miss_seconds.is_empty()).then(
                             || Percentiles::of(samples.expected_miss_seconds.iter().copied()),
@@ -402,6 +403,7 @@ pub(crate) struct RpcSummary {
     /// The first message the client received with each failed status.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     status_examples: BTreeMap<&'static str, String>,
+    total_ok_seconds: f64,
     /// Latency of successful calls. A stream counts until its last block.
     ok_seconds: Percentiles,
     /// Latency of calls that ended with the status their method expects,
@@ -483,6 +485,7 @@ pub(crate) struct Percentiles {
     count: u64,
     p50: f64,
     p90: f64,
+    p95: f64,
     p99: f64,
     max: f64,
 }
@@ -502,6 +505,7 @@ impl Percentiles {
             count: u64::try_from(sorted.len()).unwrap_or(u64::MAX),
             p50: nearest_rank(50),
             p90: nearest_rank(90),
+            p95: nearest_rank(95),
             p99: nearest_rank(99),
             max: sorted.last().copied().unwrap_or_default(),
         }
@@ -597,7 +601,7 @@ pub(super) async fn get_transaction(
     mut client: LwdClient,
     limits: CallLimits,
     txid: Vec<u8>,
-) -> Result<(), CallFailure> {
+) -> Result<RawTransaction, CallFailure> {
     let request = transaction_filter(txid);
     recorder.note_request("GetTransaction", &request);
     unary(
@@ -607,7 +611,6 @@ pub(super) async fn get_transaction(
         client.get_transaction(request),
     )
     .await
-    .map(drop)
 }
 
 fn transaction_filter(txid: Vec<u8>) -> TxFilter {
@@ -1303,6 +1306,7 @@ mod tests {
         assert_eq!(summary.count, 10);
         assert!((summary.p50 - 5.0).abs() < f64::EPSILON);
         assert!((summary.p90 - 9.0).abs() < f64::EPSILON);
+        assert!((summary.p95 - 10.0).abs() < f64::EPSILON);
         assert!((summary.max - 10.0).abs() < f64::EPSILON);
         assert!(Percentiles::of(std::iter::empty()).max.abs() < f64::EPSILON);
     }

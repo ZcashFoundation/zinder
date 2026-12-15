@@ -5,8 +5,11 @@ use std::{sync::Arc, time::Duration};
 
 use eyre::eyre;
 use tokio_util::sync::CancellationToken;
-use zinder_core::{BlockHeight, BlockId, TransparentLock, UnixTimestampMillis};
-use zinder_postgres::{PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresWriterConfig};
+use zinder_core::{BlockHeight, BlockHeightRange, BlockId, TransparentLock, UnixTimestampMillis};
+use zinder_postgres::{
+    PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresSpentOutputSource,
+    PostgresWriterConfig,
+};
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
@@ -63,9 +66,45 @@ async fn postgres_records_the_spent_outputs_rocksdb_records() -> eyre::Result<()
         .map(BlockHeight::new)
         .collect::<Vec<_>>();
     assert_engines_read_the_same_record(&rocksdb, &postgres, &heights).await?;
-    drop(postgres);
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let source = PostgresSpentOutputSource::new(&postgres, runtime);
+        assert_identical_encodings(&rocksdb, &source, tip.height)
+    })
+    .await??;
     drop(reader);
     drop_fixture_schema(&config.pool).await
+}
+
+/// Resolve one block at a time on PostgreSQL so spends of earlier blocks
+/// take the canonical lookup even when the other engine resolves them in-run.
+fn assert_identical_encodings(
+    rocksdb: &RocksDbCanonicalStore,
+    postgres: &PostgresSpentOutputSource<'_>,
+    tip: BlockHeight,
+) -> eyre::Result<()> {
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), tip);
+    let together = rocksdb.resolve_spent_outputs(&mut SpentOutputResolver::new(0), range)?;
+    assert_eq!(
+        together.records().last().map(|row| row.block().height),
+        Some(tip)
+    );
+    let mut resolver = SpentOutputResolver::new(0);
+    for expected in together.records() {
+        let height = expected.block().height;
+        let separate =
+            resolver.resolve_run(postgres, BlockHeightRange::inclusive(height, height))?;
+        let [actual] = separate.records() else {
+            return Err(eyre!(
+                "expected one spent-output record at {}",
+                height.value()
+            ));
+        };
+        assert_eq!(actual.block(), expected.block());
+        assert_eq!(actual.row(), expected.row());
+        assert_eq!(actual.script_chunks(), expected.script_chunks());
+    }
+    Ok(())
 }
 
 /// Checks every read of the record at `heights` in both engines, and that

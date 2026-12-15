@@ -2774,6 +2774,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
+            proof_input: None,
             facts,
             replay_envelope,
             compact_block,

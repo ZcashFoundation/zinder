@@ -21,11 +21,12 @@ use parking_lot::RwLock;
 use tokio::sync::OnceCell;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
-    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
+    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -281,6 +282,7 @@ pub struct RocksDbLockedCanonicalReader {
     activation_schedule: Option<CanonicalActivationSchedule>,
     raw_blob_retention: RawBlobRetention,
     reorg_window_blocks: u32,
+    light_client_proofs: bool,
     event_fence: CanonicalEventFence,
     chain_epoch: ChainEpoch,
     epoch_guard: LockedEpochGuard,
@@ -305,6 +307,7 @@ impl RocksDbLockedCanonicalReader {
             activation_schedule: guard.network_upgrade_schedule().cloned(),
             raw_blob_retention: guard.raw_blob_retention(),
             reorg_window_blocks: guard.reorg_policy().reorg_window_blocks(),
+            light_client_proofs: guard.light_client_proofs(),
             event_fence: guard.event_fence(),
             chain_epoch,
             epoch_guard: LockedEpochGuard::Exact(chain_epoch),
@@ -546,6 +549,40 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             })
             .await
         }
+
+        async fn consensus_header_by_selector(
+            &self,
+            selector: BlockSelector,
+        ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, StorageReadError> {
+            match selector {
+                BlockSelector::Height(height) => {
+                    self.read(move |secondary| secondary.consensus_header_at(height)).await
+                }
+                BlockSelector::Hash(hash) => {
+                    self.read(move |secondary| match secondary.block_hash_lookup(hash)? {
+                        BlockHashLookup::Resolved(id) => secondary.consensus_header_at(id.height),
+                        BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => Ok(None),
+                    }).await
+                }
+                _ => Err(StorageReadError::InvalidRequest {
+                    reason: "unsupported block selector".to_owned(),
+                }),
+            }
+        }
+
+        async fn history_proof(
+            &self,
+            plan: &zinder_store::light_client_proofs::HistoryProofPlan,
+        ) -> Result<Option<zinder_core::history::HistoryProof>, StorageReadError> {
+            let plan = plan.clone();
+            self.read(move |secondary| secondary.history_proof(&plan)).await
+        }
+
+    async fn history_leaves(
+        &self, range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        self.read(move |secondary| secondary.history_leaves(range)).await
+    }
 
         async fn block_header_at(
             &self,
@@ -1104,6 +1141,11 @@ impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
         Some(self.reorg_window_blocks)
     }
 
+    fn history_read_mode(&self) -> Option<crate::HistoryReadMode> {
+        self.light_client_proofs
+            .then_some(crate::HistoryReadMode::Blocking)
+    }
+
     fn event_fence(&self) -> CanonicalEventFence {
         self.event_fence
     }
@@ -1148,6 +1190,12 @@ impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
 
     fn reorg_window_blocks(&self) -> Option<u32> {
         Some(self.secondary.reorg_policy().reorg_window_blocks())
+    }
+
+    fn history_read_mode(&self) -> Option<crate::HistoryReadMode> {
+        self.secondary
+            .light_client_proofs()
+            .then_some(crate::HistoryReadMode::Blocking)
     }
 
     fn event_fence(&self) -> CanonicalEventFence {

@@ -8,6 +8,8 @@
 //! that may only use the schema and select from its tables, the privileges a
 //! production reader role holds.
 
+mod reorg_halt;
+
 use std::{
     future::Future,
     sync::{
@@ -30,7 +32,8 @@ use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalSnapshot, PostgresCanonicalWriter,
     PostgresMempoolReader, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
     PostgresSpentOutputSource, PostgresSslMode, PostgresWalletSnapshot, PostgresWriterConfig,
-    PostgresWriterFreshnessPublisher, WALLET_REQUIRED_TABLES, render_wallet_schema_ddl,
+    PostgresWriterFreshnessPublisher, PostgresWriterReorgHalt, WALLET_REQUIRED_TABLES,
+    render_wallet_schema_ddl,
 };
 use zinder_projector::{
     postgres_build::{PostgresWalletBuildOptions, build_postgres_wallet_from_canonical},
@@ -39,8 +42,8 @@ use zinder_projector::{
     },
 };
 use zinder_query::{
-    NativeIndexGrpcAdapter, PostgresCanonicalReader, PostgresLiveMempool, PostgresWalletReader,
-    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
+    NativeIndexGrpcAdapter, OpenedPostgresCanonical, PostgresCanonicalReader, PostgresLiveMempool,
+    PostgresWalletReader, WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
 };
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::{
@@ -348,14 +351,34 @@ impl PostgresReaderHarness {
         zinder_postgres::PostgresCanonicalReader,
         PostgresCanonicalSnapshot,
     )> {
+        let (reader, snapshot, _) = self.open_reader_with_fence()?;
+        Ok((reader, snapshot))
+    }
+
+    /// Admits a fresh reader, with the snapshot it opened and the writer
+    /// fence recorded beside it.
+    fn open_reader_with_fence(&self) -> eyre::Result<OpenedPostgresCanonical> {
         let config = PostgresReaderConfig::new(
             self.schema.reader_pool_config()?,
             Arc::clone(&self.blob_store),
             self.activations.network(),
         );
-        let (reader, snapshot, _) =
-            block_on(zinder_postgres::PostgresCanonicalReader::open(config))?;
-        Ok((reader, snapshot))
+        Ok(block_on(zinder_postgres::PostgresCanonicalReader::open(
+            config,
+        ))?)
+    }
+
+    /// Records the writer's halt on a fork deeper than its reorg window, as a
+    /// writer that parks does before it releases its lease.
+    fn record_reorg_halt(&self, halt: PostgresWriterReorgHalt) -> eyre::Result<()> {
+        block_on(self.writer.record_reorg_halt(halt))?;
+        Ok(())
+    }
+
+    /// Clears the recorded halt, as a writer whose node confirms the stored
+    /// tip does, and returns whether the store held one.
+    fn clear_reorg_halt(&self) -> eyre::Result<bool> {
+        Ok(block_on(self.writer.clear_reorg_halt())?)
     }
 
     /// Opens a reader of the store's mempool tables.

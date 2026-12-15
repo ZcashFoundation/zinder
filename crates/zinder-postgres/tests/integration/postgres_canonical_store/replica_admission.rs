@@ -325,6 +325,229 @@ async fn raise_reorg_window(env: &PostgresTestEnv, blocks: u32) -> Result<()> {
     Ok(())
 }
 
+/// A reorg halt a reader observed outlives an endpoint that never replayed
+/// it, a writer takeover, and an endpoint that has not replayed its clear.
+///
+/// It builds its own store, because the reorg window test replaces the
+/// shared store's metadata table with a view.
+pub(super) async fn verify_standby_reorg_halt(standby_url: &str) -> Result<()> {
+    let env = PostgresTestEnv::setup("halt_replica").await?;
+    let (primary, primary_task) = connect(env.write_url.expose_secret()).await?;
+    let (standby, standby_task) = connect(standby_url).await?;
+    let outcome = check_standby_reorg_halt(&env, standby_url, &primary, &standby).await;
+    let resumed = standby.execute("SELECT pg_wal_replay_resume()", &[]).await;
+    primary_task.abort();
+    standby_task.abort();
+    resumed?;
+    outcome?;
+    env.cleanup().await
+}
+
+async fn check_standby_reorg_halt(
+    env: &PostgresTestEnv,
+    standby_url: &str,
+    primary: &tokio_postgres::Client,
+    standby: &tokio_postgres::Client,
+) -> Result<()> {
+    eyre::ensure!(
+        standby
+            .query_one("SELECT pg_is_in_recovery()", &[])
+            .await?
+            .get::<_, bool>(0),
+        "the standby URL must name a physical standby",
+    );
+    drop(build_fee_test_writer(env).await?);
+    let proxy = ProxiedReader::start(env, standby_url).await?;
+    let outcome = async {
+        let (reader, pin, initial) = PostgresCanonicalReader::open(proxy.config.clone()).await?;
+        eyre::ensure!(
+            initial.reorg_window_exceeded.is_none(),
+            "a new store must not report a halt",
+        );
+        wait_for_replay(primary, standby).await?;
+        standby.execute("SELECT pg_wal_replay_pause()", &[]).await?;
+        wait_for_pause(standby).await?;
+        let replica = ReorgHaltReplica {
+            env,
+            proxy: &proxy,
+            primary,
+            standby,
+            reader: &reader,
+        };
+        let writer = replica.record_behind_standby(&pin, &initial).await?;
+        let successor = replica.take_over(&writer).await?;
+        let recovered = replica.clear_ahead_of_standby(&successor).await?;
+        eyre::ensure!(
+            recovered.chain_epoch() == pin.chain_epoch(),
+            "a halt and its clear must not move the visible epoch",
+        );
+        pin.validate_pin().await?;
+        Ok(())
+    }
+    .await;
+    proxy.task.abort();
+    outcome
+}
+
+/// A reader routed through a proxy, with a standby paused while a writer
+/// records and clears a reorg halt on the primary.
+struct ReorgHaltReplica<'a> {
+    env: &'a PostgresTestEnv,
+    proxy: &'a ProxiedReader,
+    primary: &'a tokio_postgres::Client,
+    standby: &'a tokio_postgres::Client,
+    reader: &'a PostgresCanonicalReader,
+}
+
+impl ReorgHaltReplica<'_> {
+    const HALTED_LEASE: Duration = Duration::from_secs(3);
+
+    async fn record_behind_standby(
+        &self,
+        pin: &zinder_postgres::PostgresCanonicalSnapshot,
+        initial: &zinder_postgres::PostgresWriterFenceStatus,
+    ) -> Result<PostgresCanonicalWriter> {
+        // The builder left its lease live, so only its owner reopens at once.
+        let writer = open_halt_writer(self.env, "fee-test", Self::HALTED_LEASE).await?;
+        writer.record_reorg_halt(REORG_HALT).await?;
+        let (_, halted) = self.reader.refresh_snapshot().await?;
+        eyre::ensure!(
+            halted.epoch == initial.epoch && halted.reorg_window_exceeded == Some(REORG_HALT),
+            "the primary must report the halt at the opening epoch",
+        );
+        eyre::ensure!(
+            self.recorded_halts(self.standby).await? == 0,
+            "the paused standby must not have replayed the halt",
+        );
+        self.proxy.backend.send_replace(self.proxy.standby_addr);
+        let (stale_pin, stale) = refresh_after_switch(self.reader).await?;
+        eyre::ensure!(
+            stale_pin.chain_epoch() == pin.chain_epoch()
+                && stale.lease_term == initial.lease_term
+                && stale.lease_term != halted.lease_term,
+            "the paused standby must serve the opening epoch and writer fence",
+        );
+        eyre::ensure!(
+            stale.reorg_window_exceeded == Some(REORG_HALT),
+            "a standby that never replayed the halt must not clear it",
+        );
+        pin.validate_pin().await?;
+        Ok(writer)
+    }
+
+    async fn take_over(&self, writer: &PostgresCanonicalWriter) -> Result<PostgresCanonicalWriter> {
+        self.wait_for_lease_expiry().await?;
+        let successor = open_halt_writer(self.env, "successor", Duration::from_secs(60)).await?;
+        eyre::ensure!(
+            successor.reorg_halt().await? == Some(REORG_HALT),
+            "the successor must keep its predecessor's halt",
+        );
+        eyre::ensure!(
+            matches!(
+                writer.clear_reorg_halt().await,
+                Err(PostgresStoreError::WriterFenceLost { .. })
+            ),
+            "the previous owner must not clear the halt under the successor's fence",
+        );
+        self.standby
+            .execute("SELECT pg_wal_replay_resume()", &[])
+            .await?;
+        wait_for_replay(self.primary, self.standby).await?;
+        let (_, caught_up) = self.reader.refresh_snapshot().await?;
+        eyre::ensure!(
+            caught_up.lease_term == Some(successor.lease_term())
+                && caught_up.reorg_window_exceeded == Some(REORG_HALT),
+            "the caught-up standby must report the halt under the successor's fence",
+        );
+        Ok(successor)
+    }
+
+    async fn clear_ahead_of_standby(
+        &self,
+        successor: &PostgresCanonicalWriter,
+    ) -> Result<zinder_postgres::PostgresCanonicalSnapshot> {
+        self.standby
+            .execute("SELECT pg_wal_replay_pause()", &[])
+            .await?;
+        wait_for_pause(self.standby).await?;
+        self.proxy.backend.send_replace(self.proxy.primary_addr);
+        eyre::ensure!(
+            successor.clear_reorg_halt().await?,
+            "the successor must clear the recorded halt",
+        );
+        let (_, cleared) = refresh_after_switch(self.reader).await?;
+        eyre::ensure!(
+            cleared.reorg_window_exceeded.is_none(),
+            "the primary must report the clear",
+        );
+        eyre::ensure!(
+            self.recorded_halts(self.primary).await? == 0
+                && self.recorded_halts(self.standby).await? == 1,
+            "only the primary must hold the clear",
+        );
+        self.proxy.backend.send_replace(self.proxy.standby_addr);
+        for _ in 0..2 {
+            let (_, stale) = refresh_after_switch(self.reader).await?;
+            eyre::ensure!(
+                stale.reorg_window_exceeded == Some(REORG_HALT),
+                "an endpoint that still names the cleared halt must stay refused",
+            );
+        }
+        self.standby
+            .execute("SELECT pg_wal_replay_resume()", &[])
+            .await?;
+        wait_for_replay(self.primary, self.standby).await?;
+        let (recovered, status) = self.reader.refresh_snapshot().await?;
+        eyre::ensure!(
+            status.reorg_window_exceeded.is_none() && self.recorded_halts(self.standby).await? == 0,
+            "the standby must report the clear once it replays it",
+        );
+        Ok(recovered)
+    }
+
+    async fn recorded_halts(&self, client: &tokio_postgres::Client) -> Result<i64> {
+        let sql = format!(
+            "SELECT count(*) FROM {}.canonical_writer_reorg_halt
+             WHERE required_depth IS NOT NULL",
+            self.env.schema_name,
+        );
+        Ok(client.query_one(&sql, &[]).await?.get(0))
+    }
+
+    async fn wait_for_lease_expiry(&self) -> Result<()> {
+        let sql = format!(
+            "SELECT lease_expires_at < clock_timestamp()
+             FROM {}.canonical_writer_fence WHERE id = 1",
+            self.env.schema_name,
+        );
+        tokio::time::timeout(Self::HALTED_LEASE * 3, async {
+            while !self.primary.query_one(&sql, &[]).await?.get::<_, bool>(0) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .await??;
+        Ok(())
+    }
+}
+
+async fn open_halt_writer(
+    env: &PostgresTestEnv,
+    owner: &str,
+    lease_ttl: Duration,
+) -> Result<PostgresCanonicalWriter> {
+    let activations = sample_regtest_upgrade_activations();
+    let writer = PostgresCanonicalWriter::open_ready(
+        env.writer_config(owner, 2, lease_ttl),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    Ok(writer)
+}
+
 async fn wait_for_pause(standby: &tokio_postgres::Client) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         while standby

@@ -199,6 +199,92 @@ fn chain_store(temporary: &TempDir) -> Result<RocksDbCanonicalStore, Box<dyn std
     )
 }
 
+/// Five batches spend different outputs of the same creating transaction.
+fn dense_spending_chain(block: &mut CanonicalBuildBlock) {
+    spending_chain(block);
+    let height = block.facts.block_header.height.value();
+    let Some(transaction) = block.facts.transactions.last_mut() else {
+        return;
+    };
+    if height == 1 {
+        transaction.transparent_outputs = (0..5 * 4_096)
+            .map(|index| TransparentOutputFact::script(index, u64::from(index), vec![0x51; 25]))
+            .collect();
+    } else {
+        let start = (height - 2) * 4_096;
+        transaction.transparent_inputs = (0..4_096)
+            .map(|index| TransparentInputFact::new(index, outpoint(1, start + index)))
+            .collect();
+    }
+}
+
+#[test]
+fn dense_runs_commit_a_prefix_and_resume_on_the_next_block() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = store_at(
+        &temporary.path().join("dense"),
+        6,
+        0,
+        None,
+        dense_spending_chain,
+    )?;
+    let mut resolver = SpentOutputResolver::new(0);
+    store.commit_spent_outputs(&store.resolve_spent_outputs(&mut resolver, range(1, 1))?)?;
+    let first = store.resolve_spent_outputs(&mut resolver, range(2, 6))?;
+    assert_eq!(first.blocks(), Some((block_id(2, 0), block_id(5, 0))));
+    assert_eq!(first.resolution_counts().from_canonical, 16_384);
+    assert_eq!(first.resolution_counts().creating_block_reads, 1);
+    store.commit_spent_outputs(&first)?;
+    assert_eq!(
+        store.next_unrecorded_spent_output_range()?,
+        Some(range(6, 6))
+    );
+
+    let last = store.resolve_spent_outputs(&mut SpentOutputResolver::new(0), range(6, 6))?;
+    store.commit_spent_outputs(&last)?;
+    assert_eq!(store.spent_outputs_recorded_through()?, Some(height(6)));
+    for (h, row) in (2..=6).zip(first.records().iter().chain(last.records())) {
+        let reference =
+            store.resolve_spent_outputs(&mut SpentOutputResolver::new(0), range(h, h))?;
+        let expected = reference.records().first().ok_or("missing reference row")?;
+        assert_eq!(row.row(), expected.row());
+        assert_eq!(row.script_chunks(), expected.script_chunks());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_oversized_spending_block_advances_the_prefix_whole() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = store_at(&temporary.path().join("large"), 3, 0, None, |block| {
+        dense_spending_chain(block);
+        let height = block.facts.block_header.height.value();
+        if height > 1
+            && let Some(spend) = block.facts.transactions.last_mut()
+        {
+            let indices = if height == 2 {
+                0..16_385
+            } else {
+                16_385..16_386
+            };
+            spend.transparent_inputs = indices
+                .zip(0..)
+                .map(|(output, input)| TransparentInputFact::new(input, outpoint(1, output)))
+                .collect();
+        }
+    })?;
+    let mut resolver = SpentOutputResolver::new(0);
+    store.commit_spent_outputs(&store.resolve_spent_outputs(&mut resolver, range(1, 1))?)?;
+    let runs = record_runs(&store, &mut resolver, 2)?;
+    let sizes = runs
+        .iter()
+        .map(|run| run.resolution_counts().from_canonical)
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [16_385, 1]);
+    assert_eq!(store.spent_outputs_recorded_through()?, Some(height(3)));
+    Ok(())
+}
+
 /// Resolves and commits at most `runs` runs above the recorded heights, as
 /// the writer does, and returns the committed runs.
 fn record_runs(

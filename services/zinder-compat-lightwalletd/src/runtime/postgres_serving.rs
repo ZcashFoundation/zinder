@@ -1147,6 +1147,7 @@ mod tests {
             transactions: Vec::new(),
         };
         Ok(zinder_store::CanonicalBuildBlock {
+            proof_input: None,
             replay_envelope: zinder_core::encode_canonical_block_replay(
                 &facts,
                 zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,
@@ -1461,5 +1462,325 @@ mod tests {
                 RpcReply::result(json!({"height": height, "hash": tip.hash.as_bytes()}))
             }),
         ])
+    }
+
+    /// The halt a writer of the one-block reorg window records.
+    const REORG_HALT: zinder_postgres::PostgresWriterReorgHalt =
+        zinder_postgres::PostgresWriterReorgHalt {
+            required_depth: 2,
+            configured_window_blocks: 1,
+            covered_depth_blocks: 1,
+        };
+    /// How long the listener may take to observe a record the writer changed.
+    const HALT_REFRESH_DEADLINE: Duration = Duration::from_secs(10);
+
+    type LightwalletdClient =
+        zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient<
+            tonic::transport::Channel,
+        >;
+    type MempoolStream = tonic::Streaming<zinder_proto::compat::lightwalletd::RawTransaction>;
+
+    /// A recorded reorg halt refuses calls at the listener and ends an open
+    /// `GetMempoolStream` with `REORG_WINDOW_EXCEEDED` until the writer
+    /// clears it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a disposable PostgreSQL database"]
+    async fn postgres_reorg_halt_refuses_the_listener_until_the_writer_clears_it()
+    -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_reorg_halt_{}", std::process::id());
+        let pool = zinder_postgres::PostgresPoolConfig::new(url.clone().into(), &schema);
+        let segments = tempfile::tempdir()?;
+        let blobs: Arc<dyn zinder_segment_store::SegmentBlobStore> = Arc::new(
+            zinder_segment_store::FsSegmentBlobStore::open(segments.path())?,
+        );
+        let schedule = zinder_testkit::sample_regtest_upgrade_activations();
+        let writer = build_slot_store(
+            zinder_postgres::PostgresWriterConfig::new(
+                pool.clone(),
+                Arc::clone(&blobs),
+                "reorg-halt",
+            ),
+            &schedule,
+        )
+        .await?;
+        let tip = writer.event_fence().visible_tip();
+        let mut mempool = writer.open_mempool_writer().await?;
+        mempool
+            .replace_snapshot(
+                &[fixture_mempool_entry(writer.visible_epoch(), 7)?],
+                &[],
+                UnixTimestampMillis::now(),
+                tip,
+            )
+            .await?;
+        let node = peer_health_node(&schedule, tip)?;
+        let config = halt_listener_config(&url, &schema, segments.path(), &node.url())?;
+        let reader_cfg = PostgresReaderConfig::new(pool, blobs, schedule.network());
+        let checked = check_reorg_halt_at_the_listener(&config, &reader_cfg, &writer).await;
+        drop(mempool);
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+        let driver = tokio::spawn(conn);
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await?;
+        driver.abort();
+        checked
+    }
+
+    async fn check_reorg_halt_at_the_listener(
+        config: &LightwalletdConfig,
+        reader_cfg: &PostgresReaderConfig,
+        writer: &zinder_postgres::PostgresCanonicalWriter,
+    ) -> eyre::Result<()> {
+        let mut listener = Box::pin(HaltListener::serve(config, reader_cfg)).await?;
+        let checked = listener.check_halt_lifecycle(writer).await;
+        let stopped = listener.shut_down().await;
+        checked.and(stopped)
+    }
+
+    /// Light-wallet serving configuration for a store in `schema`, served
+    /// with the node at `node_url`.
+    fn halt_listener_config(
+        url: &str,
+        schema: &str,
+        segments: &std::path::Path,
+        node_url: &str,
+    ) -> eyre::Result<LightwalletdConfig> {
+        let segments = segments
+            .to_str()
+            .ok_or_else(|| eyre::eyre!("the segment directory path is not UTF-8"))?;
+        let environment = [
+            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+            ("ZINDER_NETWORK__NAME", "zcash-regtest"),
+            ("ZINDER_NODE__JSON_RPC_ADDR", node_url),
+            ("ZINDER_STORAGE__ENGINE", "postgres"),
+            ("ZINDER_STORAGE__POSTGRES__READ_URL", url),
+            ("ZINDER_STORAGE__POSTGRES__SCHEMA", schema),
+            ("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable"),
+            ("ZINDER_STORAGE__SEGMENT_STORE__BACKEND", "fs"),
+            ("ZINDER_STORAGE__SEGMENT_STORE__PATH", segments),
+        ]
+        .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
+        Ok(super::super::load_lightwalletd_config_with_env(
+            None,
+            super::super::LightwalletdConfigOverrides::default(),
+            environment,
+        )?)
+    }
+
+    /// The `PostgreSQL` light-wallet listener, its tasks, and its readiness,
+    /// as [`run_postgres_canonical`] composes them.
+    struct HaltListener {
+        client: LightwalletdClient,
+        shutdown: zinder_runtime::ShutdownRequest,
+        supervised: JoinHandle<Result<(), zinder_runtime::RuntimeSupervisionError>>,
+        _forwarded_read_warnings: DropGuard,
+    }
+
+    impl HaltListener {
+        /// Opens the store and publishes the readiness its first fence
+        /// carries before serving, as the runtime does.
+        async fn serve(
+            config: &LightwalletdConfig,
+            reader_cfg: &PostgresReaderConfig,
+        ) -> eyre::Result<Self> {
+            let runtime = SupervisedRuntime::new(crate::runtime::SERVICE.name);
+            let readiness = Readiness::default();
+            let serving_readiness =
+                LightWalletServingReadiness::with_node_observed(readiness.clone());
+            let source = admit_light_wallet_source(config)?;
+            let (pg_reader, snapshot, fence) = open_postgres_canonical(
+                reader_cfg,
+                zinder_store::CanonicalReorgPolicy::new(1)?,
+                &serving_readiness.dependencies(),
+            )
+            .await?;
+            let epoch = snapshot.chain_epoch();
+            serving_readiness.runtime().set_served_chain_epoch(&epoch);
+            publish_postgres_storage_readiness(
+                &serving_readiness.dependencies(),
+                &fence,
+                config.storage.serving_pair_staleness_ceiling,
+                Some(&pg_reader.mempool_reader()),
+            )
+            .await;
+            let slot = CanonicalReaderSlot::new(ServedCanonicalReader::Postgres(Arc::new(
+                PostgresCanonicalReader::new(snapshot.clone()),
+            )));
+            let incoming = TcpListener::bind("127.0.0.1:0").await?;
+            let address = incoming.local_addr()?;
+            let poll_interval = node_poll_interval(config);
+            let (tip_tx, tip_rx) = watch::channel(epoch.id.value());
+            let (server, tasks, forwarded_read_warnings) = build_server_and_tasks(
+                config,
+                (&runtime, &readiness, &serving_readiness, incoming),
+                (
+                    slot,
+                    pg_reader,
+                    snapshot,
+                    fence.lease_active.then(Instant::now),
+                ),
+                (source, poll_interval, tip_tx, tip_rx),
+                (
+                    NodeTipWitness::for_poll_interval(poll_interval),
+                    None,
+                    runtime.stopping(),
+                ),
+            )?;
+            let shutdown = runtime.shutdown_request();
+            let supervised = tokio::spawn(runtime.supervise(server, tasks, move || {
+                serving_readiness.publish_shutting_down();
+            }));
+            let client = LightwalletdClient::connect(format!("http://{address}")).await?;
+            Ok(Self {
+                client,
+                shutdown,
+                supervised,
+                _forwarded_read_warnings: forwarded_read_warnings,
+            })
+        }
+
+        /// Serves before the halt, refuses calls and ends the stream opened
+        /// before it during the halt, and serves again once it clears.
+        async fn check_halt_lifecycle(
+            &mut self,
+            writer: &zinder_postgres::PostgresCanonicalWriter,
+        ) -> eyre::Result<()> {
+            self.stored_block().await?;
+            let mut opened_before_halt = self.mempool_stream().await?;
+
+            writer.record_reorg_halt(REORG_HALT).await?;
+            assert_reorg_halt(&self.await_refusal().await?)?;
+            assert_reorg_halt(&mempool_stream_end(&mut opened_before_halt).await?)?;
+
+            eyre::ensure!(
+                writer.clear_reorg_halt().await?,
+                "the store must hold the halt"
+            );
+            self.await_admission().await?;
+            let _reopened = self.mempool_stream().await?;
+            Ok(())
+        }
+
+        /// Reads a block the store holds, which needs no node.
+        async fn stored_block(&mut self) -> Result<(), tonic::Status> {
+            self.client
+                .get_block(zinder_proto::compat::lightwalletd::BlockId {
+                    height: 1,
+                    hash: Vec::new(),
+                })
+                .await?;
+            Ok(())
+        }
+
+        /// Opens `GetMempoolStream` and waits for the snapshot entry, so the
+        /// stream is open before the test goes on.
+        async fn mempool_stream(&mut self) -> eyre::Result<MempoolStream> {
+            let mut stream = self
+                .client
+                .get_mempool_stream(zinder_proto::compat::lightwalletd::Empty {})
+                .await?
+                .into_inner();
+            let first = tokio::time::timeout(HALT_REFRESH_DEADLINE, stream.message())
+                .await??
+                .ok_or_else(|| eyre::eyre!("the mempool stream ended before its snapshot"))?;
+            eyre::ensure!(
+                first.data == 7_u32.to_be_bytes().repeat(4),
+                "the mempool stream sent {first:?}"
+            );
+            Ok(stream)
+        }
+
+        /// Waits for the refresh that reads the halt and returns the refusal.
+        async fn await_refusal(&mut self) -> eyre::Result<tonic::Status> {
+            let deadline = Instant::now() + HALT_REFRESH_DEADLINE;
+            loop {
+                if let Err(status) = self.stored_block().await {
+                    return Ok(status);
+                }
+                eyre::ensure!(
+                    Instant::now() < deadline,
+                    "the listener kept serving after the writer recorded its halt"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        /// Waits for the refresh that reads the writer's clear.
+        async fn await_admission(&mut self) -> eyre::Result<()> {
+            let deadline = Instant::now() + HALT_REFRESH_DEADLINE;
+            while let Err(status) = self.stored_block().await {
+                assert_reorg_halt(&status)?;
+                eyre::ensure!(
+                    Instant::now() < deadline,
+                    "the listener kept refusing after the writer cleared its halt"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(())
+        }
+
+        /// Stops the listener, so it releases its reader before the test
+        /// drops the schema.
+        async fn shut_down(self) -> eyre::Result<()> {
+            let Self {
+                client,
+                shutdown,
+                supervised,
+                _forwarded_read_warnings: forwarded_read_warnings,
+            } = self;
+            shutdown.request();
+            drop(client);
+            supervised.await??;
+            drop(forwarded_read_warnings);
+            Ok(())
+        }
+    }
+
+    /// Returns the status an open mempool stream ends with, which must follow
+    /// no further transaction.
+    async fn mempool_stream_end(stream: &mut MempoolStream) -> eyre::Result<tonic::Status> {
+        match tokio::time::timeout(HALT_REFRESH_DEADLINE, stream.message()).await {
+            Ok(Err(status)) => Ok(status),
+            Ok(Ok(Some(transaction))) => Err(eyre::eyre!(
+                "the halted mempool stream sent {transaction:?}"
+            )),
+            Ok(Ok(None)) => Err(eyre::eyre!(
+                "the halted mempool stream ended without a status"
+            )),
+            Err(_) => Err(eyre::eyre!(
+                "the mempool stream kept running after the writer halted"
+            )),
+        }
+    }
+
+    /// Checks that `status` is the typed refusal of [`REORG_HALT`].
+    fn assert_reorg_halt(status: &tonic::Status) -> eyre::Result<()> {
+        use tonic_types::StatusExt as _;
+
+        eyre::ensure!(
+            status.code() == tonic::Code::FailedPrecondition,
+            "expected FAILED_PRECONDITION, got {status:?}"
+        );
+        let details = status.get_error_details();
+        let error_info = details
+            .error_info()
+            .ok_or_else(|| eyre::eyre!("the halt refusal carries no ErrorInfo: {status:?}"))?;
+        eyre::ensure!(
+            error_info.reason
+                == zinder_proto::v1::ops::ErrorReason::ReorgWindowExceeded.as_str_name(),
+            "expected REORG_WINDOW_EXCEEDED, got {status:?}"
+        );
+        let depths =
+            zinder_proto::wire::decode_reorg_window_exceeded_metadata(&error_info.metadata);
+        eyre::ensure!(
+            depths.replacement_depth_blocks == Some(u64::from(REORG_HALT.required_depth))
+                && depths.reorg_window_blocks
+                    == Some(u64::from(REORG_HALT.configured_window_blocks))
+                && depths.covered_depth_blocks == Some(u64::from(REORG_HALT.covered_depth_blocks)),
+            "the refusal must carry the recorded depths, got {status:?}"
+        );
+        Ok(())
     }
 }

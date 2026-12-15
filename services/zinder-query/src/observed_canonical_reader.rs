@@ -18,10 +18,11 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockSpentOutputValues, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock, DisplacedBlock,
-    DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransactionLocation,
+    BlockHeightRange, BlockSelector, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
+    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
+    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -251,6 +252,31 @@ impl CanonicalReader for ObservedCanonicalReader {
 
     fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
         self.inner.stream_token_authenticator()
+    }
+
+    fn history_read_mode(&self) -> Option<crate::HistoryReadMode> {
+        self.inner.history_read_mode()
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+    ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, StorageReadError> {
+        self.count().consensus_header_by_selector(selector).await
+    }
+
+    async fn history_proof(
+        &self,
+        plan: &zinder_store::light_client_proofs::HistoryProofPlan,
+    ) -> Result<Option<zinder_core::history::HistoryProof>, StorageReadError> {
+        self.count().history_proof(plan).await
+    }
+
+    async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        self.count().history_leaves(range).await
     }
 
     async fn block_header_at(

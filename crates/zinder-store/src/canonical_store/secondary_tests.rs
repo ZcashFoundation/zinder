@@ -3332,6 +3332,70 @@ fn secondary_catch_up_rejects_non_trailing_segment_mutation_and_beyond_checkpoin
     Ok(())
 }
 
+#[test]
+fn an_index_that_starts_with_the_held_entries_reads_only_the_rows_after_them_checked()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::store_access::read_settled_segment_entries_after;
+
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let store = seed_three_epoch_live_store(&store_path, &activations)?;
+    let db = &store.bounded_open.db;
+    let index_cf = column_family(db, super::rocksdb::SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)?;
+    let put_entry = |entry: &super::settled_segments::layout::SettledSegmentIndexEntry| -> Result<(), Box<dyn std::error::Error>> {
+        db.put_cf(
+            &index_cf,
+            zinder_core::wire::encode_height_key_ascending(entry.start_height),
+            entry.encode_v1()?,
+        )?;
+        Ok(())
+    };
+    let (entry1, entry2, entry3) = (
+        synthetic_settled_entry(1, 1, 1),
+        synthetic_settled_entry(2, 2, 2),
+        synthetic_settled_entry(3, 4, 3),
+    );
+    put_entry(&entry1)?;
+    put_entry(&entry2)?;
+    let held = vec![entry1.clone(), entry2.clone()];
+
+    assert_eq!(
+        read_settled_segment_entries_after(db, &held)?,
+        Some(Vec::new())
+    );
+    assert_eq!(read_settled_segment_entries_after(db, &[])?, None);
+
+    put_entry(&entry3)?;
+    assert_eq!(
+        read_settled_segment_entries_after(db, &held)?,
+        Some(vec![entry3.clone()])
+    );
+
+    // A row after the held entries that does not follow the last of them is
+    // refused as the whole-index read refuses it.
+    put_entry(&synthetic_settled_entry(6, 7, 6))?;
+    let gap = read_settled_segment_entries_after(db, &held)
+        .err()
+        .ok_or("a gap after the held entries was admitted")?;
+    assert!(matches!(gap, CanonicalStoreError::SettledSegment { .. }));
+    db.delete_cf(
+        &index_cf,
+        zinder_core::wire::encode_height_key_ascending(BlockHeight::new(6)),
+    )?;
+
+    // A held row that changed, or a held entry the index no longer holds,
+    // leaves the decision to the whole-index read.
+    put_entry(&synthetic_settled_entry(2, 2, 99))?;
+    assert_eq!(read_settled_segment_entries_after(db, &held)?, None);
+    put_entry(&entry2)?;
+    assert_eq!(
+        read_settled_segment_entries_after(db, &[entry1, entry2, entry3.clone(), entry3])?,
+        None
+    );
+    Ok(())
+}
+
 fn boundary_det_hash(height: u32) -> [u8; 32] {
     let mut out = [0_u8; 32];
     out[..4].copy_from_slice(&height.to_be_bytes());
@@ -3548,6 +3612,7 @@ fn boundary_block_with_transaction(
         })
         .transpose()?;
     Ok(crate::CanonicalBuildBlock {
+        proof_input: None,
         compact_block: zinder_core::CompactBlock::new(
             BlockId::new(height, BlockHash::from_bytes(block_hash)),
             BlockHash::from_bytes(parent_hash),
@@ -3572,6 +3637,77 @@ fn published_4096_boundary_store(
     store_path: &std::path::Path,
 ) -> Result<(RocksDbCanonicalStore, NetworkUpgradeActivations), Box<dyn std::error::Error>> {
     published_boundary_store(store_path, 4_104)
+}
+
+#[test]
+fn ready_tip_probe_checks_pinned_segments_without_repairing_the_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::{
+        layout::SettledSegmentFilePaths, verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+    };
+
+    let directory = TempDir::new()?;
+    let path = directory.path().join("canonical");
+    let (store, activations) = published_4096_boundary_store(&path)?;
+    let [entry] = store.sealed_segments.as_slice() else {
+        return Err("expected one sealed segment".into());
+    };
+    let files = SettledSegmentFilePaths::for_entry(&path, entry)?;
+    let probe = || {
+        RocksDbCanonicalStore::probe_ready_tip(
+            &path,
+            &activations,
+            RawBlobRetention::None,
+            store.reorg_policy(),
+            RocksDbResourceBudget::for_local_tests(),
+            false,
+        )
+    };
+    let record = path.join(SEGMENT_VERIFICATION_RECORD_FILE_NAME);
+    let manifest = path.join(crate::SEGMENTS_MANIFEST_FILE_NAME);
+    std::fs::remove_file(&manifest)?;
+    std::fs::write(&record, b"stale")?;
+    assert_eq!(probe()?, store.ready_evidence().visible_tip);
+    std::fs::remove_file(&files.shielded)?;
+    assert!(matches!(
+        probe(),
+        Err(CanonicalStoreError::SettledSegment { .. })
+    ));
+    assert_eq!(std::fs::read(&record)?, b"stale");
+    assert!(!manifest.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn ready_tip_probe_refuses_a_missing_publication_event() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let path = directory.path().join("canonical");
+    let store = published_store(
+        &path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let db = &store.bounded_open.db;
+    let events = column_family(db, CHAIN_EVENT_COLUMN_FAMILY)?;
+    db.delete_cf(
+        &events,
+        store.ready_evidence().visible_event_sequence.to_be_bytes(),
+    )?;
+    let result = RocksDbCanonicalStore::probe_ready_tip(
+        &path,
+        &activations,
+        RawBlobRetention::All,
+        store.reorg_policy(),
+        RocksDbResourceBudget::for_local_tests(),
+        false,
+    );
+    assert!(
+        matches!(result, Err(CanonicalStoreError::PublicationRefused { .. })),
+        "{result:?}"
+    );
+    Ok(())
 }
 
 fn settled_fixture_bytes(
@@ -3813,6 +3949,67 @@ fn published_boundary_store_with_transactions(
     ))?;
     let store = validated.publish_baseline(publication)?;
     Ok((store, activations))
+}
+
+#[test]
+fn bounded_settled_reads_reconstruct_only_the_blocks_that_fit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::reader::SETTLED_BLOCKS_RECONSTRUCTED;
+    use zinder_core::{CompactSaplingSpend, PrivacyShape};
+
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let (store, _) = published_boundary_store_with_transactions(&path, 4_104, |height| {
+        let (mut compact, mut facts) = boundary_tx_and_facts(height);
+        // A small first probe in either direction predicts a full second batch.
+        if (4..=8).contains(&height) {
+            compact.data.sapling_spends = (0..1_024)
+                .map(|index| CompactSaplingSpend {
+                    nullifier: boundary_det_hash(height * 1_024 + index),
+                })
+                .collect();
+            facts.public_facts.counts.sapling_spend_count = 1_024;
+            facts.public_facts.privacy_shape = if facts.transparent_outputs.is_empty() {
+                PrivacyShape::ShieldedOnly
+            } else {
+                PrivacyShape::Mixed
+            };
+        }
+        (compact, facts)
+    })?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(3), BlockHeight::new(9));
+    let all = store.compact_blocks_in_range(range)?;
+    let bytes = |index: usize| crate::encode_compact_block_artifact(&all[index]).len();
+    for (order, first, second, third) in [
+        (HeightOrder::Ascending, 0, 1, 2),
+        (HeightOrder::Descending, 6, 5, 4),
+    ] {
+        let first_bytes = bytes(first);
+        let pair_bytes = first_bytes + bytes(second);
+        for (budget, expected) in [
+            (0, 1),
+            (first_bytes, 1),
+            (pair_bytes - 1, 1),
+            (pair_bytes, 2),
+            (pair_bytes + 1, 2),
+            (pair_bytes + bytes(third), 3),
+            (usize::MAX, all.len()),
+        ] {
+            SETTLED_BLOCKS_RECONSTRUCTED.set(0);
+            let blocks = store.compact_blocks_in_range_up_to(range, order, budget)?;
+            let start = match order {
+                HeightOrder::Ascending => 0,
+                HeightOrder::Descending => all.len() - expected,
+            };
+            assert_eq!(blocks, all[start..start + expected]);
+            assert_eq!(
+                SETTLED_BLOCKS_RECONSTRUCTED.get(),
+                expected,
+                "{order:?} read with a {budget}-byte budget"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

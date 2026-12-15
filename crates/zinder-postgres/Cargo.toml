@@ -33,7 +33,7 @@ tokio-postgres.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
-zinder-core.workspace = true
+zinder-core = { workspace = true, features = ["history-writer"] }
 zinder-proto.workspace = true
 zinder-segment-store.workspace = true
 zinder-segments.workspace = true
@@ -41,6 +41,7 @@ zinder-store.workspace = true
 zinder-wallet-projection.workspace = true
 
 [dev-dependencies]
+zinder-core = { workspace = true, features = ["history-verification"] }
 async-trait.workspace = true
 eyre.workspace = true
 rcgen.workspace = true
@@ -48,6 +49,8 @@ secrecy.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 tokio-postgres.workspace = true
+zinder-ingest.workspace = true
+zinder-source.workspace = true
 zinder-testkit.workspace = true
 
 [lints]

@@ -1,6 +1,5 @@
 mod rocksdb;
 
-pub(crate) use rocksdb::build_uncached_block_based_table_factory;
 pub use rocksdb::{
     BoundedRocksDbOpen, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,
     RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceGaugeInputs, SharedBlockCache,
@@ -9,4 +8,7 @@ pub use rocksdb::{
     keep_blocks_of_dropped_table_files, open_bounded_rocksdb, open_bounded_rocksdb_read_only_probe,
     record_instance_memory_gauges, record_rocksdb_resource_gauges,
     record_shared_block_cache_gauges,
+};
+pub(crate) use rocksdb::{
+    build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory,
 };

@@ -343,6 +343,7 @@ impl LiveWriter {
             },
             checkpoint_height: None,
             raw_blob_retention: RawBlobRetention::All,
+            light_client_proofs: false,
             reorg_window_blocks: node.reorg_window_blocks,
             tree_state_checkpoint_selection: None,
             follow: CanonicalFollowConfig {

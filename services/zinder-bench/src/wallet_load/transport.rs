@@ -32,7 +32,7 @@ pub(super) struct TlsOptions {
 /// store is empty or unreadable still reaches a server behind a private CA.
 /// A `tls_options` domain name is both the TLS server name
 /// and the HTTP/2 `:authority`, so a proxy that routes by virtual host, such
-/// as Caddy, matches the request while the connection dials the URL's
+/// as NGINX, matches the request while the connection dials the URL's
 /// address. An `http` URL stays plaintext HTTP/2 and refuses TLS overrides.
 pub(super) fn wallet_endpoint(
     url: &str,

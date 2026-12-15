@@ -41,9 +41,10 @@ use super::{
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CHAIN_EPOCH_COLUMN_FAMILY,
         CHAIN_EVENT_COLUMN_FAMILY, CanonicalStoreAdmissionExpectation,
-        LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY,
-        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
-        admit_existing_store, canonical_column_family_descriptors, validate_open_store_control,
+        LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY, TRANSACTION_LOCATION_COLUMN_FAMILY,
+        TREE_STATE_CHECKPOINT_COLUMN_FAMILY, admit_existing_store,
+        canonical_column_family_descriptors, validate_open_store_control,
     },
     settled_segments::{
         cache::SettledSegmentReaderCache,
@@ -1680,6 +1681,11 @@ fn validate_cold_block_families(
             TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
             expected.tree_state_checkpoint_count,
             expected.tree_state_checkpoint_logical_bytes,
+        ),
+        (
+            LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+            expected.light_client_proof_count,
+            expected.light_client_proof_logical_bytes,
         ),
     ];
     let mut family_evidence = Vec::with_capacity(

@@ -17,6 +17,9 @@ mod encoded_compact_range;
 mod event_lifecycle;
 #[cfg(test)]
 mod event_lifecycle_tests;
+mod light_client_proof_rows;
+#[cfg(test)]
+mod light_client_proof_tests;
 mod live_commit;
 mod live_replacement;
 #[cfg(test)]
@@ -174,13 +177,15 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// input byte counts (`ZIP 317 Revision 3`). Schema 8 bumps supplement Tag 1 to
 /// v2 (adding `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08`) and live tail records to v3
 /// (adding `LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT = 1 << 3`) for compact
-/// post-quantum transparent inputs and outputs.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 8;
+/// post-quantum transparent inputs and outputs. Schema 9 adds the `light_client_proof`
+/// family and records proof retention in the control record and construction
+/// manifest.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 9;
 
 // Independent compile-time pin binding `RocksDB`'s physical schema version
 // to the canonical replay contract versions it can hold.
 const _: () = {
-    assert!(CANONICAL_STORE_SCHEMA_VERSION == 8);
+    assert!(CANONICAL_STORE_SCHEMA_VERSION == 9);
     assert!(CanonicalBlockReplayFormatVersion::CURRENT.value() == 5);
     assert!(CanonicalBlockFactsDigestVersion::CURRENT.value() == 5);
     assert!(CanonicalBlockFactsSequenceDigestVersion::CURRENT.value() == 1);
@@ -248,6 +253,7 @@ impl CanonicalReorgPolicy {
 /// records the selection in the construction manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CanonicalStoreBuildPlan {
+    light_client_proofs: bool,
     network: zinder_core::Network,
     network_upgrade_activations_fingerprint: NetworkUpgradeActivationsFingerprint,
     raw_blob_retention: RawBlobRetention,
@@ -269,6 +275,7 @@ impl CanonicalStoreBuildPlan {
         validate_required_network_upgrades(network_upgrade_activations)?;
         let network = network_upgrade_activations.network();
         Self {
+            light_client_proofs: false,
             network,
             network_upgrade_activations_fingerprint: network_upgrade_activations
                 .fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1),
@@ -305,6 +312,7 @@ impl CanonicalStoreBuildPlan {
             &checkpoint.frontiers,
         )?;
         Self {
+            light_client_proofs: false,
             network: network_upgrade_activations.network(),
             network_upgrade_activations_fingerprint: network_upgrade_activations
                 .fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1),
@@ -317,7 +325,29 @@ impl CanonicalStoreBuildPlan {
         .validate()
     }
 
+    /// Selects whether to retain consensus headers and ZIP 221 history proofs.
+    ///
+    /// # Errors
+    ///
+    /// A note-tree checkpoint cannot seed the history trees of earlier upgrades.
+    pub fn with_light_client_proofs(
+        mut self,
+        enabled: bool,
+    ) -> Result<Self, CanonicalStoreBuildPlanError> {
+        self.light_client_proofs = enabled;
+        self.validate()
+    }
+
+    /// Returns the proof retention contract selected at construction.
+    #[must_use]
+    pub const fn light_client_proofs(&self) -> bool {
+        self.light_client_proofs
+    }
+
     pub(super) fn validate(self) -> Result<Self, CanonicalStoreBuildPlanError> {
+        if self.light_client_proofs && self.history_bounds.preceding_checkpoint().is_some() {
+            return Err(CanonicalStoreBuildPlanError::ProofsRequireCompleteHistory);
+        }
         match self.history_bounds.preceding_checkpoint() {
             None if self.history_predecessor.block_id
                 != BlockId::new(BlockHeight::new(0), self.network.genesis_hash()) =>
@@ -443,6 +473,9 @@ impl CanonicalStoreBuildPlan {
 /// Invalid source-chain range for canonical construction.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum CanonicalStoreBuildPlanError {
+    /// History proofs need the complete chain of upgrades from Heartwood.
+    #[error("light-client proofs require complete history, remove the starting checkpoint")]
+    ProofsRequireCompleteHistory,
     /// Canonical replacement must retain at least one displaced block.
     #[error("canonical build reorg window must be greater than zero")]
     ZeroReorgWindowBlocks,
@@ -1627,6 +1660,7 @@ mod tests {
         let network = zinder_core::Network::ZcashTestnet;
         let activations = test_network_upgrade_activations(network)?;
         let error = CanonicalStoreBuildPlan {
+            light_client_proofs: false,
             network,
             network_upgrade_activations_fingerprint: activations
                 .fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1),

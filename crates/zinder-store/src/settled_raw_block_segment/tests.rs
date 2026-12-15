@@ -1,3 +1,5 @@
+mod consensus_header;
+
 use std::{
     fs::{self, OpenOptions},
     io::{Seek, SeekFrom, Write},

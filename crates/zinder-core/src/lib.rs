@@ -19,11 +19,14 @@ mod chain_freshness;
 mod chain_value_pools;
 #[cfg(feature = "commitment-tree-codec")]
 mod commitment_tree_codec;
+#[cfg(feature = "commitment-tree-frontier")]
+mod commitment_tree_frontier;
 mod compact_scan;
 mod data_coverage;
 mod displaced_block;
 pub mod explorer_reasons;
 pub mod explorer_search;
+pub mod history;
 mod lthash16;
 mod mempool;
 mod network_upgrade_activations;
@@ -81,8 +84,12 @@ pub use chain_value_pools::{
 pub use commitment_tree_codec::{
     BatchAppendBlocksOutcome, BatchAppendedBlock, BatchPoolAppendDurations,
     BlockCommitmentBatchInput, CommitmentTreeAccumulator, CommitmentTreeAccumulatorError,
-    CommitmentTreeCheckpoint, CommitmentTreeFrontier, CommitmentTreeFrontierValidationError,
-    CommitmentTreeFrontiers, CommitmentTreeFrontiersError, CommitmentTreeSnapshot,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CommitmentTreeFrontiersError,
+    CommitmentTreeSnapshot,
+};
+#[cfg(feature = "commitment-tree-frontier")]
+pub use commitment_tree_frontier::{
+    CommitmentTreeFrontier, CommitmentTreeFrontierValidationError,
     MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
 };
 pub use compact_scan::{CompactBlockNullifiers, CompactPool, CompactTransactionNullifiers};

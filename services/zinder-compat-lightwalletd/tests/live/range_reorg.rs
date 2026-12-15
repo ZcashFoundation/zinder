@@ -102,6 +102,7 @@ fn writer_config(
         },
         checkpoint_height: None,
         raw_blob_retention: RawBlobRetention::None,
+        light_client_proofs: false,
         reorg_window_blocks: DEFAULT_REORG_WINDOW_BLOCKS,
         tree_state_checkpoint_selection: None,
         follow: CanonicalFollowConfig {
@@ -322,5 +323,8 @@ async fn tree_range_and_subtree_answers_follow_a_node_replacement() -> Result<()
     let old_root = completing_root(&source, original, index).await?;
     let paths = tempfile::tempdir()?;
     let config = writer_config(&env, &paths.path().join("canonical"), activations);
-    exercise_replacement(&env, &source, config, original, &old_root).await
+    Box::pin(exercise_replacement(
+        &env, &source, config, original, &old_root,
+    ))
+    .await
 }

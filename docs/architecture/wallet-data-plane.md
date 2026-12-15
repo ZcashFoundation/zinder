@@ -111,7 +111,7 @@ The same three reads with `at_epoch_id: 1` still return exactly the responses th
 
 An id the server never served fails the same way. A `CompactBlocksInRange` stream that ends with this reason also carries the settled tip in its metadata, as [Error vocabulary](../reference/error-vocabulary.md) describes.
 
-The server is trusted for this consistency. A client can still check what the responses show: compare `height` and `block_hash` across the reads, link each block to its parent through `previous_block_hash`, and keep reads that must agree under one `chain_epoch_id`. `BlockHeaderBySelector` does not yet return consensus header bytes, and no method returns inclusion proofs, so a light client cannot check a tree state against consensus headers through this API. [Issue #705](https://github.com/ZcashFoundation/zinder/issues/705) tracks both. Lightwalletd-protocol clients have no epoch to pin; [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate) describes how they bind a tree state to a block.
+An epoch pin makes the server answer related reads from the same view. The client can compare the returned heights and block hashes and follow each parent link. To [verify a historical tree state](#verify-a-historical-tree-state) independently, use a proof under a later block whose hash you trust. Lightwalletd clients have no epoch pin or proof call. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#gettreestate-and-getlatesttreestate) describes the checks they can make.
 
 `TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs`, `CompactNullifiersInRange`, and `FullBlocksInRange` hold their epoch across many storage reads. If one of these streams is still running 30 seconds after its epoch leaves retention, the server ends it with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the items it already sent. Those items are not a complete answer. Discard them and read again at a newer epoch, or for a nullifier range [resume it](#resume-a-range-on-one-branch). `CompactBlocksInRange` holds no epoch between its reads, so retention never ends it; [Compact blocks](#compact-blocks) describes how it stays on its header epoch. Every other read is one bounded storage read and finishes on its own.
 
@@ -169,7 +169,9 @@ The listener advertises a method's capability string only when this deployment c
 | --- | --- | --- |
 | `VisibleTipBlock`, `SettledTipBlock` | Block identity at the visible or settled tip | Always |
 | `BlockIdBySelector` | Height and hash for a height or hash selector | Always |
-| `BlockHeaderBySelector` | Typed header at a height or hash | Always |
+| `BlockHeaderBySelector` | Typed header at a height or hash | Always. Consensus bytes require `chain.read.consensus_header_v1`. |
+| `CompactBlockWitnesses` | Pinned evidence for an ascending shielded compact range | `chain.read.compact_block_witnesses_v1` |
+| `HistoryProof` | History paths for one to eight blocks below a trusted anchor | `chain.read.history_proof_v1` |
 | `CompactBlock`, `CompactBlocksInRange` | Compact blocks | Always |
 | `CompactNullifiersInRange` | Shielded nullifiers per block | Always |
 | `FollowBlocks` | Compact blocks, rewinds, and settlement from a height or checkpoint | Always |
@@ -258,7 +260,103 @@ On every pass, the server checks the caller's last block against the current cha
 
 The `SETTLED` family sends only blocks at or below the settled tip and never rewinds. If a block it sent leaves the chain, it ends with `RESNAPSHOT_REQUIRED`. `zinder-client` exposes the stream as `RemoteChainIndex::follow_blocks`, which also fails with `IndexerError::MalformedResponse` when the server sends a block that does not extend the last one, a rewind that does not go below it or goes below a settled tip, or a settled tip that is above the last block, another block at the last block's height, below an earlier settled tip, or, once the stream's first height is known, before its first block or below that height. Only the first block after a rewind below the caller's first height may skip ahead, and only to that height.
 
+An upgrade hold lets `FollowBlocks` continue on the last decodable chain. A reorg halt ends an open stream with `REORG_WINDOW_EXCEEDED`. After recovery, reopen the stream from the last saved checkpoint.
+
 A stream holds one of the process's compact-block stream places, described under [compact blocks](#compact-blocks), while it reads blocks and until the client has read every step it queued, including the failure that ends it. A caught-up stream holds none and reads again when its reader publishes a new chain epoch. A stream that opens while every place is taken fails with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`. A later pass waits for a place and keeps sending `Idle` steps while it waits. An open stream also counts against its client's block-range quota until it closes, and an excess stream fails with `UNAVAILABLE` and `BLOCK_RANGE_ADMISSION_REFUSED`.
+
+## Authenticate a shielded scan
+
+A server can leave a note commitment unchanged while altering the ciphertext
+a wallet needs to recognize the payment. Checking the tree state alone
+would miss that change. With the `history-proofs` SDK feature, call
+`index.authenticated_scan(range, &anchor, pin)` to check the shielded scan
+fields before passing any compact block to the wallet.
+
+Choose a later height and hash independently of the server. Request 1 to
+1,000 ascending blocks, inclusive. The first block's parent must be at or
+after Heartwood and the last block must be below the anchor. Use a wallet
+checkpoint to establish the starting tree sizes. ZIP 221 commits to roots
+without separately committing to absolute tree sizes.
+
+`AuthenticatedScan` returns the verified prior state, shielded compact
+blocks, and verified end state. Each block carries its height, hash, parent,
+time, and running tree sizes. The SDK checks transaction positions and IDs,
+nullifiers, note commitments, ephemeral keys, and the first 52 bytes of each
+encrypted note. It checks the size increments from the starting frontiers
+through the final state. A wallet should compare its own final roots and
+sizes before committing scan progress.
+
+The result excludes transparent data, fees, memos, and transaction
+authorization. The caller still chooses the chain and the anchor. A valid
+scan gives no assurance that the anchor is current or on the most-work
+chain. Ordinary compact reads and lightwalletd keep their existing behavior.
+
+### How the range is checked
+
+1. Request one `HistoryProof` for the parent of the first block and the
+   final block. Pin both tree states, the shielded stream, and every witness
+   page to the same visible tip. Check both paths against the trusted anchor.
+2. Count the transactions that touch each shielded pool in each block. Use
+   those counts, block identity, time, target, and final roots to reconstruct
+   the history leaves. The boundary paths, peaks, and upgrade bridges cover
+   the range with complete subtrees. Fold the leaves and compare every
+   subtree with the authenticated node in the proof.
+3. For each block with activity, check the header against its proven hash
+   and rebuild every transaction ID in order, including transactions without
+   shielded fields. Compare the resulting Merkle root with the header.
+   Check the disclosed version 4 transactions against the compact fields
+   only after their IDs match the authenticated root.
+4. Bind both states to their proven leaves. Reject a gap, duplicate,
+   changed field, invalid witness, or inconsistent tree size before returning
+   any part of the range.
+
+### Compact witness encoding
+
+`CompactBlockWitnesses` requires `at_visible_tip` and 1 to 128 consecutive
+heights. It returns a nonempty prefix of the range, up to 3.5 MiB. Resume
+at the first omitted height with the same pin. One block's transaction
+evidence can occupy up to 3 MiB.
+
+Each witness carries the height and `bits`. `final_roots` concatenates the
+32-byte roots in history-node byte order for Sapling, Orchard, and Ironwood,
+in that order. On upgrade activation it includes all active pools. At other
+heights it includes only pools with at least one transaction. The wallet
+counts each pool's transactions from the compact fields and carries the
+previous root forward for every omitted pool. A block with no shielded
+transactions has empty `transactions`. Hiding an active pool would change
+the authenticated history leaf.
+
+For an active block, `transactions` starts with the consensus header, the
+CompactSize transaction count, and one opening per transaction in block
+order. Compact transaction indices identify which slots have scan fields.
+The wallet rejects unused bytes, duplicate IDs, and a 64-byte legacy
+preimage that could stand for a Merkle branch. All integers in the
+transaction format use consensus little-endian encoding.
+
+| Version | Opening |
+| --- | --- |
+| 4 | Byte `04`, CompactSize byte length, and the serialized transaction. |
+| 5 or 6 | First 20 header bytes of the transaction, 32-byte transparent digest, then the complementary fields of the nonempty shielded bundles in pool order. The header includes the version and branch ID. |
+
+A nonempty Sapling bundle adds its eight-byte balance, the 32-byte
+noncompact spend digest if it has spends, and the memo and noncompact
+output digests if it has outputs. Each action bundle adds its memo and
+noncompact digests, one flags byte, and its eight-byte balance. A version
+5 Orchard bundle also adds its 32-byte anchor. Version 6 permits Ironwood.
+A block requiring an unsupported transaction opening fails the scan.
+
+### Range limits and recovery
+
+The SDK buffers at most 64 MiB of decoded transaction fields and 64 MiB of
+witness payload per call. On `IndexerError::AuthenticatedScanTooLarge`,
+request a shorter range from the same start. If a caller pin expires, discard
+the range. Without a caller pin the SDK can repeat the entire attempt once.
+A displaced anchor requires a decision by the caller. No failure switches
+the wallet to an unchecked stream.
+
+The method needs `storage.full_blocks` and `storage.light_client_proofs`.
+See [canonical read costs](storage-backend.md#compact-witness-reads) and
+[shared proof admission](#reorgs-and-limits).
 
 ## Full blocks
 
@@ -289,7 +387,9 @@ Every native `ChainView`, every chain event, and every `Idle` step of `FollowBlo
 
 Only `CURRENT` and `CATCHING_UP` carry the confirmed block. When conditions overlap, `PARKED` comes first, then `DISCONNECTED`, then `AWAITING_REPLACEMENT`. A node that only reports an old tip does not make the writer `CATCHING_UP`, because a quiet chain reports the same.
 
-Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. The reader reuses one read of the table for 500 milliseconds and ages it in between. The reader counts an attestation only while its lease term is the current one, so a writer that takes the lease, including a release that publishes no attestation, never inherits its predecessor's. A `postgres` writer exits on a reorg deeper than its window instead of parking, so its readers report `UNKNOWN` once the last attestation expires. Native reads never refuse a stale tip; the client decides from the state.
+Over `rocksdb` storage, the reader takes the attestation from the writer's ingest-control `WriterStatus`. Over `postgres` storage, the writer publishes it to the `writer_freshness` table every second while it holds the writer lease, and the reader measures its age with the database clock, so the two hosts' clocks do not need to agree. The reader reuses one read of the table for 500 milliseconds and ages it in between. The reader counts an attestation only while its lease term is the current one, so a writer that takes the lease, including a release that publishes no attestation, never inherits its predecessor's. Clients decide whether to accept a stale tip from its freshness state.
+
+A reorg deeper than the writer's window closes the traffic gate. A PostgreSQL writer records the halt before it releases the lease. Once a reader sees the halt, it refuses requests with `REORG_WINDOW_EXCEEDED` even after the freshness attestation expires. [Readiness](../reference/readiness.md) describes recovery.
 
 ### Confirm a tip before publishing
 
@@ -304,6 +404,141 @@ A plugin publishes output built through a tip only after `zinder-client`'s `Remo
 | `Current` | The served chain holds the candidate, and the writer confirmed the candidate or a block above it on the same chain. |
 
 When the confirmed block is above the candidate and below the served tip, the client reads the confirmed block's height a second time, pinned to the first read's epoch, so both reads see one chain. A reader that no longer retains that epoch leaves the candidate `Unconfirmed`. The pinned reply carries the writer's latest attestation: one that confirms no block returns `StaleWriter`, and one that confirms another block returns `Unconfirmed`. When the first read finds no block at the candidate's height, the client reads the visible tip and its attestation, and reads the block once more if the tip has reached the candidate. A `Current` confirmation expires when the attestation turns 20 seconds old, the age at which a reader stops vouching for it, counted from when the first read was sent. A check whose first read ends after that returns `StaleWriter`, and so does one whose second read has not answered by then, without waiting for it. The client checks the attestation before the served block, so a lagging replica never reports a block its writer abandoned as the replacement. Publish before its `valid_until`, or confirm again.
+
+## Verify a historical tree state
+
+To verify the state after Mainnet block 903,000, a wallet needs an
+independently trusted block at height 903,001 or later. Each header commits
+to history through its parent. Heartwood activation at 903,000 is the first
+provable Mainnet height.
+
+Use `ChainIndex::verified_tree_state_at(height, &anchor, None)` with the Rust SDK's
+`history-proofs` feature. The SDK pins `HistoryProof` and `TreeStateAtHeight`
+to one view. It checks the returned height, block hash, and time, then
+recomputes the final Sapling, Orchard, and Ironwood roots from the frontiers
+for the pools active at that height. It returns a `VerifiedTreeState` only if
+they match the authenticated history leaf. The anchor must come from a source
+your wallet already trusts, such as a locally validated chain or a checkpoint.
+An endpoint can otherwise prove a consistent fork of its own choosing.
+
+For a scan from height B through E, pass B minus one and E to
+`ChainIndex::verified_tree_states_at` with the same anchor. The SDK requests
+one proof, reads the tree states under the same pin, and returns both in the
+requested order. If a read loses an implicit pin, the SDK discards every
+state and can retry the whole batch once. With an explicit pin, the caller
+decides when to restart. Zally compares the scan's final block, roots, and
+tree sizes with the returned end state before committing. The size check
+establishes agreement with the downloaded frontiers. ZIP 221 commits to
+the roots without separately authenticating the number of leaves.
+
+A reader that advertises `chain.read.data_coverage_v1` reports the pinned
+epoch's coverage on proof and header responses. `BLOCK_HEADERS` and
+`TREE_STATES` describe the retained data. Check
+`chain.read.history_proof_v1` separately to discover whether the reader can
+prove a historical block. Neither the sealed tip nor the visible tip serves
+as a trusted anchor by itself.
+
+### Read both responses in the same view
+
+For example, the [Mainnet birthday proof](../../crates/zinder-client/tests/fixtures/history-proof/mainnet-birthday.bin)
+authenticates block 1,687,103 under block 1,687,120. Pass the proof response's
+`chainView.chainEpoch.visibleTip` to `TreeStateAtHeight` as `atVisibleTip`.
+The following excerpt shows the tree-state response in the
+[SDK replay](../../crates/zinder-client/tests/integration/history_proof/replay.rs).
+The visible tip happens to equal the anchor in this example. In a newer view,
+the tip can be later than the anchor.
+
+```json
+{
+  "chainView": {
+    "chainEpoch": {
+      "visibleTip": {
+        "height": 1687120,
+        "hash": "0000000000cfe1f0e40f455a959238fa0d067f0105abe278fb6c6fe69edf0576"
+      }
+    }
+  },
+  "height": 1687103,
+  "blockHash": "000000000162bdf56998ca7703adad22cdce21252f6354c077e82ccf434e761f",
+  "blockTimeSeconds": 1654019287
+}
+```
+
+The excerpt omits `payloadBytes` and unrelated view metadata. The
+[decoded payload](../../crates/zinder-client/tests/fixtures/history-proof/mainnet-birthday.json)
+contains the Sapling frontier. To verify it, derive its root and compare it
+with the root proven for 1,687,103. Checking the visible tip alone only
+establishes which view answered.
+
+### Example across NU7
+
+A Mainnet wallet with an anchor at 3,593,347 can request two blocks together.
+The hash uses RPC display order. A caller that also reads tree states should
+include the same `at_visible_tip` pin on each call.
+
+```json
+{
+  "anchor": {
+    "height": 3593347,
+    "blockHash": "00000000012407f887b96d34c09ec5982db59a81d5a527de3c27bea41496ed70"
+  },
+  "leafHeights": [3543404, 3593346]
+}
+```
+
+The response contains the serving `chain_view` and two `epochs`, oldest
+first. The [complete Mainnet fixture](../../crates/zinder-core/tests/fixtures/history-proof/mainnet-nu7-crossing.json)
+encodes proof bytes in hex for offline verification. Its hash fields are in
+consensus byte order.
+
+| Tree | Committing header | Paths | Shared peaks |
+| --- | --- | --- | --- |
+| NU6.3 | 3,543,405 | 3,543,404 | 9 |
+| NU7 | 3,593,347 | 3,543,405 and 3,593,346 | 7 |
+
+Header 3,543,405 closes the NU6.3 tree. The first path in the NU7 tree proves
+that activation block under the trusted anchor. A verifier uses the trusted
+network schedule to derive the branch IDs, node versions, spans, and left or
+right positions. It checks each leaf and sibling path against the shared
+peaks and the resulting root against the committing header. From NU5 the
+header commitment also covers that block's authorization root and the fixed
+zero terminator. The SDK checks each committing header's declared target,
+network limit, and Equihash solution. This does not establish contextual
+difficulty, most-work chain selection, or the completeness of compact blocks.
+
+### Reorgs and limits
+
+A retained view can still prove its original branch. If the view is gone,
+`CHAIN_EPOCH_PIN_UNAVAILABLE` means the wallet must restart the read in a fresh
+view. On PostgreSQL a reorg can displace the pin before the next reader
+refresh. A request using that pin returns the pin error even if the requested
+header or anchor is above the cached tip or the anchor names a replacement
+block at that tip. If a fresh view no longer contains the named anchor,
+`HISTORY_ANCHOR_UNAVAILABLE` means the wallet should check its trusted source
+and the server's sync progress. Never switch to a server-supplied replacement
+hash automatically. A proof failure never returns an unchecked tree state.
+
+The request accepts one to eight distinct heights from Heartwood through
+the anchor's parent. The response has at most 16 committing headers, 512
+encoded nodes including repeated siblings, and 256 KiB. The server combines
+lookups for the same height, so it reads at most 528 distinct proof rows.
+Reduce the batch on `HISTORY_PROOF_TOO_LARGE`.
+
+Proof, compact witness, and consensus-header reads share a limit across published views of
+one reader. Each reader accepts up to six requests including waiters.
+At most two storage reads run at once. Cancelling a waiting request frees
+its place immediately. Once admitted, a read keeps its slot until the
+storage operation finishes, even if the client disconnects.
+
+A reader shares 16 credits across those requests and recovers one every 5 ms.
+A consensus header costs one credit. A witness page costs four credits.
+A proof costs one per 32 distinct
+rows, rounded up and capped at four. Nearby heights can share most of
+their rows. Under sustained load this allows up to 200 small reads or
+50 large proofs per second, subject to storage latency. The 150 ms
+admission deadline includes both the queue and pacing. Retry with backoff on
+`HISTORY_PROOF_LIMIT_REACHED`. Ordinary header and tree-state reads use
+their own limits.
 
 ## Tree states and subtree roots
 

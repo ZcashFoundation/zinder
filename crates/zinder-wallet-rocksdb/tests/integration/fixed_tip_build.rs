@@ -2491,6 +2491,7 @@ fn canonical_build_block_inner(
         CanonicalBlockFactsDigestVersion::CURRENT,
     )?;
     Ok(CanonicalBuildBlock {
+        proof_input: None,
         facts,
         replay_envelope,
         compact_block,

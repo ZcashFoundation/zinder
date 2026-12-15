@@ -1313,6 +1313,49 @@ fn postgres_test_base_env() -> Vec<(String, String)> {
 }
 
 #[test]
+fn only_the_ingest_role_takes_proof_retention_from_configuration() -> eyre::Result<()> {
+    use zinder::{
+        cli::{ConfigScopeArgs, Preset},
+        config::{ConfigScope, prepare_supervision_plan_with_env},
+        roles::ServiceRole,
+    };
+
+    let directory = TempDir::new()?;
+    for preset in [Preset::LightWallet, Preset::Wallet, Preset::Explorer] {
+        let scope = ConfigScope::serve(ConfigScopeArgs {
+            preset: Some(preset),
+            readers_only: false,
+            full_blocks: false,
+            data_dir: Some(directory.path().to_path_buf()),
+            config_path: None,
+        });
+        let plan = prepare_supervision_plan_with_env(
+            &scope,
+            [
+                ("ZINDER_NETWORK__NAME", "zcash-regtest"),
+                ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
+                ("ZINDER_STORAGE__LIGHT_CLIENT_PROOFS", "true"),
+            ]
+            .map(|(key, setting)| (key.to_owned(), setting.to_owned())),
+        )?;
+        assert!(
+            plan.roles
+                .iter()
+                .any(|role| role.role == ServiceRole::Ingest)
+        );
+        for role in &plan.roles {
+            let config: toml::Table = toml::from_str(&role.non_secret_toml)?;
+            let retained = config
+                .get("storage")
+                .and_then(|s| s.get("light_client_proofs"));
+            let expected = (role.role == ServiceRole::Ingest).then_some(toml::Value::Boolean(true));
+            assert_eq!(retained, expected.as_ref(), "{:?}", role.role);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn postgres_index_preset_keeps_the_write_url_secret() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{

@@ -322,7 +322,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |
 | `node_capability_missing` | At startup, the node lacks a required method, or it prunes and no READY store exists to follow. Ingest exits. |
 | `node_retained_history_insufficient` | At startup, the only configured node prunes past the store's recovery floor or reports no verifiable horizon, and ingest exits. While following, the active node's horizon passes the floor, becomes unverifiable, or stops being reported. Ingest checks it once `[node.health].poll_interval` (30 seconds by default) has passed and work in flight finishes, after every endpoint switch and failed read, and right before every commit of a pruned node; a commit from an archive node reuses an answer sent less than one interval ago. During the hold it commits no chain updates, keeps applying control-plane commands, mempool and maintenance writes included, and resumes when a sample finds the floor covered, as [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) decision 11 records. Its readers keep serving the frozen view; after a restart they refuse traffic with `canonical_tip_unconfirmed` until the follower confirms the fence on a qualifying node. |
-| `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. |
+| `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. PostgreSQL keeps the record across writer restarts and lease terms until a writer confirms the stored tip or commits a valid replacement within the window. See [Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window). |
 | `upgrade_not_decodable` | Ingest holds below the first block of a network upgrade this release cannot decode. `/readyz` stays 200 while this is the cause. The held block stays in writer status during a node outage or sync wait. PostgreSQL keeps the record across writer restarts and lease terms. See [Chain ingestion](../architecture/chain-ingestion.md#blocks-this-release-cannot-decode) for when the writer clears it. |
 | `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `CanonicalControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. On PostgreSQL, readers learn the damage from the store's verification record instead of writer status. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
 
@@ -524,6 +524,21 @@ wallet-serving readers do. A PostgreSQL reader whose writer recorded the hold
 with an unconfirmed tip reports `canonical_tip_unconfirmed` and refuses
 traffic, as a RocksDB reader does.
 
+PostgreSQL light-wallet and native `ChainIndex` readers check for a recorded
+reorg halt when they open the store and at each refresh. During a halt, new
+requests fail with `FAILED_PRECONDITION` and `REORG_WINDOW_EXCEEDED`.
+Open `ChainEvents`, `TransparentAddressChainEvents`, `FollowBlocks`,
+`MempoolEvents`, and `GetMempoolStream` calls end with that reason, even
+if the halt clears during the opening read or between two polls.
+A failed refresh, an expired lease, or a switch to an older replica leaves
+the refusal in place. A reader opening for the first time on a standby can
+only see a halt once the standby has replayed it.
+
+A writer clears the halt after its node confirms the stored tip or the writer
+commits a valid replacement within the reorg window. Readers can resume
+serving on the first accepted refresh that observes the cleared record.
+See [Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window).
+
 See [During a node outage](#during-a-node-outage) for how the `node_source`
 dependency affects calls.
 
@@ -603,6 +618,7 @@ probe.
 | `storage_unavailable` | Any other canonical catch-up failure. |
 | `upgrade_not_decodable` | The canonical writer holds below a block this release cannot decode. A RocksDB Explorer learns it from the `ChainIndex` it calls, which it asks every five seconds; a PostgreSQL Explorer reads it from the store at each catch-up. Traffic stays admitted. |
 | `canonical_tip_unconfirmed` | A PostgreSQL writer recorded its hold with an unconfirmed tip, or the `ChainIndex` a RocksDB Explorer calls refuses with `canonical_tip_unconfirmed`. The hold stays recorded. |
+| `reorg_window_exceeded` | PostgreSQL Explorer checks for a recorded reorg halt at each catch-up. Every `ExplorerQuery` call fails with `REORG_WINDOW_EXCEEDED` until a successful catch-up observes that the writer cleared the halt. |
 
 With a canonical store, the canonical catch-up is a required readiness input
 of the Explorer, named `canonical_catchup`. On a canonical catch-up failure,

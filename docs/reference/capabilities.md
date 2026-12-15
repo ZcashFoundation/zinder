@@ -117,6 +117,9 @@ chain.read.visible_tip_block_v1
 chain.read.settled_tip_block_v1
 chain.read.block_id_by_selector_v1
 chain.read.block_header_by_selector_v1
+chain.read.consensus_header_v1
+chain.read.history_proof_v1
+chain.read.compact_block_witnesses_v1
 chain.read.compact_block_at_v2
 chain.read.compact_block_range_v2
 chain.read.compact_block_range_v3
@@ -226,6 +229,9 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.settled_tip_block_v1` | `SettledTipBlock` | Always |
 | `chain.read.block_id_by_selector_v1` | `BlockIdBySelector` | Always |
 | `chain.read.block_header_by_selector_v1` | `BlockHeaderBySelector` | Always |
+| `chain.read.consensus_header_v1` | `BlockHeaderBySelector` with `include_consensus_header` | Canonical store built with `storage.light_client_proofs` |
+| `chain.read.compact_block_witnesses_v1` | `CompactBlockWitnesses` | Canonical store built with both `storage.light_client_proofs` and `storage.full_blocks` |
+| `chain.read.history_proof_v1` | `HistoryProof` | Canonical store built with `storage.light_client_proofs` |
 | `chain.read.compact_block_at_v2` | `CompactBlock` | Always |
 | `chain.read.compact_block_range_v2` | `CompactBlocksInRange` | Always |
 | `chain.read.compact_block_range_v3` | Descending ranges and pool filters on `CompactBlocksInRange` | Always |
@@ -294,9 +300,25 @@ for verification.
 `BlockHeaderBySelector` returns the block identity, previous block hash,
 transaction Merkle root, raw commitment bytes, block time in Unix seconds,
 compact difficulty target, nonce, and version. Hashes and the Merkle root use
-lowercase hex in RPC byte order. The header omits the Equihash solution. For
-the consensus-serialized header, decode it from a `FullBlock` response on a
-store that retains all raw block blobs.
+lowercase hex in RPC byte order. Ordinary reads omit the Equihash solution.
+With `chain.read.consensus_header_v1`, set `include_consensus_header = true`
+to receive the complete consensus serialization, including the solution, in
+`block_header.consensus_header`. The SDK exposes `consensus_header_by_selector`.
+
+With `chain.read.history_proof_v1`, [verify a tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state)
+against a later block whose hash you trust. The proof includes all required
+headers. You do not need a separate header lookup or a wallet projection.
+The `BLOCK_HEADERS` and `TREE_STATES` coverage classes alone do not imply
+proof support. The proof and both kinds of header response carry the
+coverage of their own epoch when the reader can state it.
+
+`chain.read.compact_block_witnesses_v1` adds evidence for an
+[authenticated shielded scan](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan).
+Use `ChainIndex::authenticated_scan` with the `history-proofs` SDK feature.
+The endpoint must support visible-tip pins, history proofs, tree states,
+and shielded compact range filters. A store retaining only proofs still
+serves verified tree states. A wallet that opts into authenticated scans
+must stop if the witness capability is missing.
 
 ## Explorer capabilities
 

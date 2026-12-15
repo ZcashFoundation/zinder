@@ -15,12 +15,12 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
-    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
-    TransparentOutpointSpendStatus,
+    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
+    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
+    SubtreeRootIndex, SubtreeRootRange, TransactionId, TransactionLocation, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode, PostgresStoreError,
@@ -206,6 +206,42 @@ impl CanonicalReader for PostgresCanonicalReader {
 
     fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
         Some(self.snapshot.stream_token_authenticator())
+    }
+
+    fn history_read_mode(&self) -> Option<crate::HistoryReadMode> {
+        self.snapshot
+            .light_client_proofs()
+            .then_some(crate::HistoryReadMode::Async)
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+    ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, StorageReadError> {
+        self.snapshot
+            .consensus_header_by_selector(selector)
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn history_proof(
+        &self,
+        plan: &zinder_store::light_client_proofs::HistoryProofPlan,
+    ) -> Result<Option<zinder_core::history::HistoryProof>, StorageReadError> {
+        self.snapshot
+            .history_proof(plan)
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        self.snapshot
+            .history_leaves(range)
+            .await
+            .map_err(map_postgres_store_error)
     }
 
     async fn block_header_at(

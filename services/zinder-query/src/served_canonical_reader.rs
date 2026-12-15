@@ -9,11 +9,11 @@ use std::{
 use async_trait::async_trait;
 use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
-    BlockHeightRange, BlockId, BlockSpentOutputValues, BlockSpentOutputsWithinBudget,
-    CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
-    DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation,
+    BlockHeightRange, BlockId, BlockSelector, BlockSpentOutputValues,
+    BlockSpentOutputsWithinBudget, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, CompactBlock, DisplacedBlock, DisplacedBlockArchiveCoverage,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionId, TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
@@ -268,6 +268,31 @@ impl CanonicalReader for ServedCanonicalReader {
 
     fn stream_token_authenticator(&self) -> Option<zinder_store::StreamTokenAuthenticator> {
         delegate_served_reader!(self, stream_token_authenticator())
+    }
+
+    fn history_read_mode(&self) -> Option<crate::HistoryReadMode> {
+        delegate_served_reader!(self, history_read_mode())
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+    ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, StorageReadError> {
+        delegate_served_reader!(self, consensus_header_by_selector(selector)).await
+    }
+
+    async fn history_proof(
+        &self,
+        plan: &zinder_store::light_client_proofs::HistoryProofPlan,
+    ) -> Result<Option<zinder_core::history::HistoryProof>, StorageReadError> {
+        delegate_served_reader!(self, history_proof(plan)).await
+    }
+
+    async fn history_leaves(
+        &self,
+        range: zinder_core::BlockHeightRange,
+    ) -> Result<Option<Vec<Vec<u8>>>, StorageReadError> {
+        delegate_served_reader!(self, history_leaves(range)).await
     }
 
     async fn block_header_at(

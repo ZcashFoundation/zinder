@@ -1208,6 +1208,14 @@ pub fn build_block_based_table_factory(cache: &Cache) -> BlockBasedOptions {
     bbt
 }
 
+/// Bounds the size of each cached index block even when a file spans many heights.
+pub(crate) fn build_partitioned_block_based_table_factory(cache: &Cache) -> BlockBasedOptions {
+    let mut bbt = build_block_based_table_factory(cache);
+    bbt.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+    bbt.set_pin_top_level_index_and_filter(true);
+    bbt
+}
+
 /// Builds `BlockBasedOptions` for point-lookup column families with a
 /// partitioned hybrid Ribbon filter and two-level index.
 ///
@@ -1220,16 +1228,12 @@ pub fn build_block_based_table_factory(cache: &Cache) -> BlockBasedOptions {
 /// `cache`.
 #[must_use]
 pub fn build_point_lookup_block_based_table_factory(cache: &Cache) -> BlockBasedOptions {
-    let mut bbt = build_block_based_table_factory(cache);
+    let mut bbt = build_partitioned_block_based_table_factory(cache);
     bbt.set_hybrid_ribbon_filter(
         POINT_LOOKUP_FILTER_BITS_PER_KEY,
         POINT_LOOKUP_FILTER_BLOOM_BEFORE_LEVEL,
     );
-    // Partitioned filters require the two-level index. Together they cache
-    // filter and index data in small partitions instead of one block per file.
-    bbt.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
     bbt.set_partition_filters(true);
-    bbt.set_pin_top_level_index_and_filter(true);
     bbt
 }
 

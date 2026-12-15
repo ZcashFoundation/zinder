@@ -461,6 +461,7 @@ async fn publish_replaced_tip(chain: &Nu8RegtestChain) -> Result<WalletServingSt
     let prepared = prepare_canonical_block(&replacement, activations, RawBlobPolicy::All)?;
     let positioned = position_canonical_block(prepared, &mut sizes)?;
     let block = CanonicalBuildBlock {
+        proof_input: None,
         facts: positioned.facts,
         replay_envelope: positioned.replay_envelope,
         compact_block: positioned.compact_block,

@@ -206,6 +206,53 @@ macro_rules! impl_canonical_typed_reads {
                 read_block_headers_at(self, heights)
             }
 
+            /// Reports whether every retained height carries a consensus
+            /// header and a ZIP 221 history proof row.
+            ///
+            /// Proof retention is fixed when the store is built. Without it,
+            /// [`Self::consensus_header_at`] and [`Self::history_proof`]
+            /// return `Ok(None)`.
+            #[must_use]
+            pub fn light_client_proofs(&self) -> bool {
+                self.serving_stored_set().light_client_proofs()
+            }
+
+            /// Reads the typed header and its exact consensus bytes, checked
+            /// against the stored block hash in the same view.
+            ///
+            /// Returns `Ok(None)` when the store does not retain light-client
+            /// proofs or `height` is outside retained history through the
+            /// visible tip.
+            pub fn consensus_header_at(
+                &self,
+                height: BlockHeight,
+            ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, CanonicalStoreError> {
+                super::light_client_proof_rows::read_consensus_header_at(self, height)
+            }
+
+            /// Assembles a ZIP 221 history proof for `plan` from this view.
+            ///
+            /// Returns `Ok(None)` when the store does not retain light-client
+            /// proofs, or when the plan's anchor is outside retained history
+            /// or is not the canonical block at its height. Once the anchor
+            /// matches, a missing or malformed row is store damage and fails.
+            /// Each column family is read in one cache-bypassing batch.
+            pub fn history_proof(
+                &self,
+                plan: &crate::light_client_proofs::HistoryProofPlan,
+            ) -> Result<Option<zinder_core::history::HistoryProof>, CanonicalStoreError> {
+                super::light_client_proof_rows::read_history_proof(self, plan)
+            }
+
+            /// Reads the ordered history leaves for one bounded witness page.
+            /// Returns no page for an unsupported or unretained range.
+            pub fn history_leaves(
+                &self,
+                range: BlockHeightRange,
+            ) -> Result<Option<Vec<Vec<u8>>>, CanonicalStoreError> {
+                super::light_client_proof_rows::read_history_leaves(self, range)
+            }
+
             /// Resolves a block hash through the canonical best-chain index.
             pub fn block_hash_lookup(
                 &self,
@@ -734,10 +781,9 @@ macro_rules! impl_canonical_typed_reads {
             ///
             /// `range` spans at most
             /// [`MAX_SPENT_OUTPUT_RUN_BLOCKS`](super::MAX_SPENT_OUTPUT_RUN_BLOCKS)
-            /// connected blocks. The run ends early after the block that
-            /// reaches the resolver's run size, so it covers a prefix of
-            /// `range` that holds at least its first block. The primary
-            /// records the returned run with
+            /// connected blocks. The resolver can return a shorter prefix
+            /// to bound spending inputs and bytes or stop on cancellation.
+            /// The primary records the returned run with
             /// [`RocksDbCanonicalStore::commit_spent_outputs`].
             pub fn resolve_spent_outputs(
                 &self,
@@ -897,6 +943,10 @@ impl<Row, F> BoundedCompactReadState<'_, Row, F>
 where
     F: Fn(CompactBlock, usize) -> Row,
 {
+    const fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.kept_bytes)
+    }
+
     fn is_budget_spent(&self) -> bool {
         !self.blocks.is_empty() && self.kept_bytes >= self.max_bytes
     }
@@ -947,10 +997,7 @@ fn read_compact_blocks_up_to<Row>(
         let batch_len = if state.largest_row_bytes == 0 {
             1
         } else {
-            bounded_batch_len(
-                max_bytes.saturating_sub(state.kept_bytes),
-                state.largest_row_bytes,
-            )
+            bounded_batch_len(state.remaining_bytes(), state.largest_row_bytes)
         };
         let batch = std::iter::from_fn(&mut next_height)
             .take(batch_len)
@@ -975,6 +1022,11 @@ fn is_next_in_order(order: HeightOrder, previous: BlockHeight, next: BlockHeight
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SETTLED_BLOCKS_RECONSTRUCTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn append_bounded_compact_batch<Row, F>(
     ctx: SegmentStoreContext<'_>,
     order: HeightOrder,
@@ -997,29 +1049,9 @@ where
             {
                 run_end += 1;
             }
-            let end_in_order = heights[run_end - 1];
-            let range = match order {
-                HeightOrder::Ascending => BlockHeightRange::inclusive(start, end_in_order),
-                HeightOrder::Descending => BlockHeightRange::inclusive(end_in_order, start),
-            };
             let readers = open_replay_segment_readers(ctx.db, ctx.segment_cache, &entry)?;
-            let mut blocks = reconstruct_segment_compact_range(&readers, range)?;
-            if order == HeightOrder::Descending {
-                blocks.reverse();
-            }
-            for compact_block in blocks {
-                let row_len = if readers.supplement.is_some() {
-                    readers
-                        .shielded
-                        .native_bytes_at(compact_block.height())
-                        .map_err(map_shielded_read_error)? as usize
-                } else {
-                    // A shielded-only segment can omit fields counted at write time.
-                    crate::proto_codec::encoded_compact_block_artifact_len(&compact_block)
-                };
-                if !state.try_push(compact_block, row_len) {
-                    return Ok(false);
-                }
+            if !append_settled_compact_bounded(&readers, order, &heights[cursor..run_end], state)? {
+                return Ok(false);
             }
         } else {
             while run_end < heights.len() {
@@ -1042,6 +1074,70 @@ where
         cursor = run_end;
     }
     Ok(!state.is_budget_spent())
+}
+
+fn append_settled_compact_bounded<Row, F>(
+    readers: &store_access::SegmentReplayReaders,
+    order: HeightOrder,
+    heights: &[BlockHeight],
+    state: &mut BoundedCompactReadState<'_, Row, F>,
+) -> Result<bool, CanonicalStoreError>
+where
+    F: Fn(CompactBlock, usize) -> Row,
+{
+    // Shielded-only artifacts can omit fields counted at write time. Measure them
+    // one at a time so an overestimate cannot exclude a block that fits.
+    if readers.supplement.is_none() {
+        for &height in heights {
+            let range = BlockHeightRange::inclusive(height, height);
+            for block in reconstruct_segment_compact_range(readers, range)? {
+                #[cfg(test)]
+                SETTLED_BLOCKS_RECONSTRUCTED.with(|count| count.set(count.get() + 1));
+                let bytes = crate::proto_codec::encoded_compact_block_artifact_len(&block);
+                if !state.try_push(block, bytes) || state.is_budget_spent() {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    let mut remaining = state.remaining_bytes();
+    let mut sizes = [0; BOUNDED_COMPACT_BLOCK_BATCH_SIZE];
+    let mut kept = 0;
+    for &height in heights {
+        let bytes = readers
+            .shielded
+            .native_bytes_at(height)
+            .map_err(map_shielded_read_error)? as usize;
+        if bytes > remaining && (kept != 0 || !state.blocks.is_empty()) {
+            break;
+        }
+        sizes[kept] = bytes;
+        kept += 1;
+        remaining = remaining.saturating_sub(bytes);
+        if remaining == 0 {
+            break;
+        }
+    }
+    if kept == 0 {
+        return Ok(false);
+    }
+    let first = heights[0];
+    let last = heights[kept - 1];
+    let range = BlockHeightRange::inclusive(first.min(last), first.max(last));
+    let mut blocks = reconstruct_segment_compact_range(readers, range)?;
+    #[cfg(test)]
+    SETTLED_BLOCKS_RECONSTRUCTED.with(|count| count.set(count.get() + blocks.len()));
+    if order == HeightOrder::Descending {
+        blocks.reverse();
+    }
+    for (block, bytes) in blocks.into_iter().zip(sizes) {
+        if !state.try_push(block, bytes) {
+            return Ok(false);
+        }
+    }
+    Ok(kept == heights.len() && !state.is_budget_spent())
 }
 
 fn append_live_tail_compact_bounded<Row, F>(
@@ -1515,6 +1611,13 @@ pub(super) fn read_tree_state_checkpoint_row_at_or_before(
     store: &impl CanonicalServingRead,
     height: BlockHeight,
 ) -> Result<Option<TreeStateCheckpointRow>, CanonicalStoreError> {
+    if let Some(encoded) = read_tree_state_row_at(store, height)? {
+        return Ok(Some(TreeStateCheckpointRow {
+            height,
+            encoded: encoded.into_boxed_slice(),
+        }));
+    }
+
     let family = column_family(
         &store.serving_open().db,
         TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
@@ -1939,13 +2042,84 @@ fn read_array<const LENGTH: usize>(
 
 #[cfg(test)]
 mod tests {
+    use rust_rocksdb::statistics::Ticker;
     use tempfile::TempDir;
-    use zinder_core::BlockHeight;
+    use zinder_core::{BlockHeight, Network};
 
-    use super::{BOUNDED_COMPACT_BLOCK_BATCH_SIZE, bounded_batch_len};
-    use crate::{
-        CURRENT_ARTIFACT_SCHEMA_VERSION, canonical_store::live_replacement_tests::published_store,
+    use super::{
+        BOUNDED_COMPACT_BLOCK_BATCH_SIZE, TREE_STATE_CHECKPOINT_COLUMN_FAMILY, bounded_batch_len,
+        column_family, encode_block_position, read_tree_state_checkpoint_row_at_or_before,
+        read_tree_state_row_at,
     };
+    use crate::{
+        CURRENT_ARTIFACT_SCHEMA_VERSION, CanonicalStoreError,
+        canonical_store::{
+            live_replacement_tests::{published_note_commitment_store, published_store},
+            test_network_upgrade_activations,
+        },
+    };
+
+    #[test]
+    fn tree_state_checkpoint_seeks_only_when_the_exact_row_is_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let tip = BlockHeight::new(102);
+        let store = published_store(&temporary.path().join("canonical"), 2, tip, tip)?;
+        let height = BlockHeight::new(100);
+        let expected = read_tree_state_row_at(&store, height)?.ok_or("missing checkpoint")?;
+        let reads = || store.rocksdb_ticker_count(Ticker::NumberKeysRead);
+        let seeks = || store.rocksdb_ticker_count(Ticker::NumberDbSeek);
+        let initial_reads = reads();
+        let initial_seeks = seeks();
+
+        let exact = read_tree_state_checkpoint_row_at_or_before(&store, height)?
+            .ok_or("missing exact row")?;
+        assert_eq!(exact.height, height);
+        assert_eq!(exact.encoded.as_ref(), expected.as_slice());
+        assert_eq!(reads(), initial_reads + 1);
+        assert_eq!(seeks(), initial_seeks);
+
+        let gap = BlockHeight::new(101);
+        let predecessor = read_tree_state_checkpoint_row_at_or_before(&store, gap)?
+            .ok_or("missing predecessor")?;
+        assert_eq!(predecessor.height, height);
+        assert_eq!(predecessor.encoded, exact.encoded);
+        assert_eq!(reads(), initial_reads + 2);
+        assert_eq!(seeks(), initial_seeks + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tree_state_lookup_ignores_rows_below_history_and_refuses_corrupt_exact_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let tip = BlockHeight::new(4);
+        let store = published_note_commitment_store(
+            &temporary.path().join("canonical"),
+            2,
+            tip,
+            tip,
+            Some(BlockHeight::new(2)),
+        )?;
+        let activations = test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let below = BlockHeight::new(1);
+        let db = &store.bounded_open.db;
+        let family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?;
+        for height in [below, tip] {
+            db.put_cf(&family, encode_block_position(height), b"damaged")?;
+        }
+
+        let reads = store.rocksdb_ticker_count(Ticker::NumberKeysRead);
+        let seeks = store.rocksdb_ticker_count(Ticker::NumberDbSeek);
+        assert_eq!(store.tree_state_lookup(below, &activations)?, None);
+        assert_eq!(store.rocksdb_ticker_count(Ticker::NumberKeysRead), reads);
+        assert!(matches!(
+            store.tree_state_lookup(tip, &activations),
+            Err(CanonicalStoreError::PublicationRefused { .. })
+        ));
+        assert_eq!(store.rocksdb_ticker_count(Ticker::NumberDbSeek), seeks);
+        Ok(())
+    }
 
     /// A canonical epoch names the artifact schema its artifacts use, the
     /// version `ServerInfo` reports, not the store's own layout version.

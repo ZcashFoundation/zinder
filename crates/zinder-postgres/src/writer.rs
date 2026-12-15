@@ -7,6 +7,7 @@ use std::{
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
+use zinder_core::history::HistoryTree;
 use zinder_core::{
     ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigest,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
@@ -32,6 +33,7 @@ use crate::encoding::{
     slice_to_array32, u32_to_i32, u64_to_i64, validate_admitted_sequence_digest_counts,
 };
 use crate::reader::PostgresWriterUpgradePark;
+use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
 use crate::schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, require_empty_store,
     validate_schema_name,
@@ -48,8 +50,10 @@ use crate::writer_sql::{
 };
 
 mod construction_seal;
+mod light_client_proofs;
 
 use construction_seal::{ConstructionLease, ConstructionStageTimers, InFlightSeal, MemorySealJob};
+use light_client_proofs::{ConstructionHistory, refuse_proof_inputs};
 
 const CURRENT_ARTIFACT_SCHEMA: ArtifactSchemaVersion = ArtifactSchemaVersion::new(1);
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -65,10 +69,11 @@ const DELETE_SEALED_LIVE_TAIL: &str = "pruning sealed live_tail_block";
 // server-side statement timeout ends.
 const WRITER_LEASE_RELEASE_TIMEOUT: Duration =
     MAX_PRUNE_STATEMENT_TIME.saturating_add(Duration::from_secs(1));
-const CONSTRUCTION_RESET_TABLES: [&str; 13] = [
+const CONSTRUCTION_RESET_TABLES: [&str; 14] = [
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
+    "light_client_proof",
     "live_tail_block",
     "transaction_location",
     "subtree_root",
@@ -98,6 +103,8 @@ pub struct PostgresWriterConfig {
     pub segment_blocks: u32,
     /// Maximum byte size per `.zseg` blob before splitting.
     pub max_segment_bytes: u64,
+    /// Construction schedule of a store that keeps light-client proofs.
+    light_client_proofs: Option<NetworkUpgradeActivations>,
 }
 
 impl PostgresWriterConfig {
@@ -119,7 +126,19 @@ impl PostgresWriterConfig {
             lease_ttl: DEFAULT_LEASE_TTL,
             segment_blocks: DEFAULT_SETTLED_SEGMENT_BLOCKS,
             max_segment_bytes: DEFAULT_MAX_SETTLED_SEGMENT_BYTES,
+            light_client_proofs: None,
         }
+    }
+
+    /// Keeps consensus headers and ZIP 221 history proofs, built under `activations`.
+    ///
+    /// Construction requires a build plan that selects light-client proofs
+    /// under the same schedule. A ready store opens only with the selection it
+    /// was built with.
+    #[must_use]
+    pub fn with_light_client_proofs(mut self, activations: &NetworkUpgradeActivations) -> Self {
+        self.light_client_proofs = Some(activations.clone());
+        self
     }
 
     async fn acquire(&self) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
@@ -267,6 +286,8 @@ pub struct PostgresCanonicalBuilder {
     in_flight_seal: Option<InFlightSeal>,
     seal_failed: bool,
     stage_timers: ConstructionStageTimers,
+    /// History rows of a build that keeps light-client proofs.
+    light_client_history: Option<ConstructionHistory>,
 }
 
 /// Lets a construction transaction commit before its WAL reaches disk.
@@ -300,13 +321,50 @@ fn memory_seal_limit_for(
     ))
 }
 
+/// Admits the writer's light-client proof selection against the build plan.
+///
+/// The plan records the selection and the schedule's fingerprint, so a writer
+/// must select proofs exactly when the plan does, under the plan's schedule.
+fn construction_history(
+    proof_schedule: Option<NetworkUpgradeActivations>,
+    plan: &CanonicalStoreBuildPlan,
+) -> Result<Option<ConstructionHistory>, PostgresStoreError> {
+    match (proof_schedule, plan.light_client_proofs()) {
+        (None, false) => Ok(None),
+        (Some(activations), true) => {
+            let planned = plan.network_upgrade_activations_fingerprint();
+            if activations.fingerprint(planned.version()) != planned {
+                return Err(PostgresStoreError::InvalidRequest {
+                    reason: "the light-client proof schedule differs from the build plan's activation schedule".to_owned(),
+                });
+            }
+            Ok(Some(ConstructionHistory {
+                activations,
+                tree: HistoryTree::default(),
+                through: plan.history_predecessor().block_id.height,
+            }))
+        }
+        (configured, planned) => Err(PostgresStoreError::InvalidRequest {
+            reason: format!(
+                "writer light-client proofs ({}) disagree with the build plan ({planned})",
+                configured.is_some()
+            ),
+        }),
+    }
+}
+
 impl PostgresCanonicalBuilder {
     /// Initializes schema and acquires an exclusive writer fence for cold baseline construction.
+    ///
+    /// The writer's light-client proof selection must match the build plan's,
+    /// which this checks before connecting.
     pub async fn begin_construction(
         config: PostgresWriterConfig,
         build_plan: CanonicalStoreBuildPlan,
         cursor_auth_key: [u8; 32],
     ) -> Result<Self, PostgresStoreError> {
+        let light_client_history =
+            construction_history(config.light_client_proofs.clone(), &build_plan)?;
         let (pool, lease_term) = config.acquire().await?;
         let reset = reset_for_fresh_construction(
             &pool,
@@ -370,6 +428,7 @@ impl PostgresCanonicalBuilder {
             in_flight_seal: None,
             seal_failed: false,
             stage_timers: ConstructionStageTimers::register(),
+            light_client_history,
         })
     }
 
@@ -414,7 +473,16 @@ impl PostgresCanonicalBuilder {
         }
 
         let started_at = Instant::now();
-        let prepared = self.prepare_block_batch(&blocks)?;
+        let mut staged_history = if let Some(history) = &self.light_client_history {
+            history.stage(self.build_plan.raw_blob_retention(), &blocks)?
+        } else {
+            refuse_proof_inputs(&blocks)?;
+            None
+        };
+        let mut prepared = self.prepare_block_batch(&blocks)?;
+        if let Some(staged) = staged_history.as_mut() {
+            staged.attach(&mut prepared)?;
+        }
         self.stage_timers.prepare.record(started_at.elapsed());
 
         let started_at = Instant::now();
@@ -424,6 +492,10 @@ impl PostgresCanonicalBuilder {
             self.visible_sequence_digest,
             prepared.iter().map(|row| row.settled_block.block_digest),
         )?;
+        if let (Some(history), Some(staged)) = (self.light_client_history.as_mut(), staged_history)
+        {
+            history.commit(staged);
+        }
 
         if let Some(limit) = self.memory_seal_limit {
             self.pending_seal.extend(
@@ -781,6 +853,7 @@ impl PostgresCanonicalBuilder {
                 ),
             });
         }
+        self.require_history_coverage(visible_tip.height, activations)?;
         self.validate_baseline_settled_tip(visible_tip, settled_tip)
             .await?;
         self.seal_through_settled_tip(settled_tip.height).await?;
@@ -818,9 +891,20 @@ impl PostgresCanonicalBuilder {
             visible_tip,
             self.visible_sequence_digest,
         );
-        let tip_frontiers_typed =
-            decode_frontiers_bytes(&tip_frontiers, ArtifactFamily::TreeState)?;
-        let writer = PostgresCanonicalWriter {
+        let writer = self.into_ready_writer(visible_epoch, &tip_frontiers, journal, schedule)?;
+        Ok((writer, fence))
+    }
+
+    fn into_ready_writer(
+        self,
+        visible_epoch: ChainEpoch,
+        tip_frontiers: &[u8],
+        journal: PersistedActivationJournal,
+        schedule: CanonicalActivationSchedule,
+    ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
+        let visible_tip_frontiers =
+            decode_frontiers_bytes(tip_frontiers, ArtifactFamily::TreeState)?;
+        Ok(PostgresCanonicalWriter {
             pool: self.pool,
             blob_store: self.blob_store,
             owner_id: self.owner_id,
@@ -836,15 +920,45 @@ impl PostgresCanonicalBuilder {
             schedule,
             cursor_auth_key: self.cursor_auth_key,
             visible_epoch,
-            visible_tip_frontiers: tip_frontiers_typed,
+            visible_tip_frontiers,
             sealed_tip_height: self.sealed_tip_height,
             live_tail_prune: LiveTailPrune::default(),
             sequence_digest: self.sequence_digest,
             visible_sequence_digest: self.visible_sequence_digest,
             visible_event_sequence: 1,
             oldest_retained_event_sequence: 1,
+            light_client_proofs: self.light_client_history.is_some(),
+            history_tree: self.light_client_history.map(|history| history.tree),
+        })
+    }
+
+    /// Requires stored history rows for every loaded block under the published schedule.
+    ///
+    /// Each committed batch stored one row per block and continued the previous
+    /// batch, so rows through the tip mean contiguous coverage without a scan.
+    fn require_history_coverage(
+        &self,
+        tip: BlockHeight,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<(), PostgresStoreError> {
+        let Some(history) = &self.light_client_history else {
+            return Ok(());
         };
-        Ok((writer, fence))
+        if history.through != tip {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "light-client history rows end at height {}, below the loaded tip {}",
+                    history.through.value(),
+                    tip.value()
+                ),
+            });
+        }
+        if !activations.preserves_through(&history.activations, tip) {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "the published activation schedule changes upgrades the light-client history was built under".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn prepare_baseline_epoch(
@@ -1079,6 +1193,10 @@ pub struct PostgresCanonicalWriter {
     visible_sequence_digest: CanonicalBlockFactsSequenceDigest,
     visible_event_sequence: u64,
     oldest_retained_event_sequence: u64,
+    /// Whether the store keeps light-client proofs, fixed at construction.
+    light_client_proofs: bool,
+    /// History tree through the visible tip, restored from stored peaks when absent.
+    history_tree: Option<HistoryTree>,
 }
 
 impl PostgresCanonicalWriter {
@@ -1102,6 +1220,7 @@ impl PostgresCanonicalWriter {
                 max_segment_bytes: config.max_segment_bytes.max(1024),
                 expected_network: network,
                 expected_retention: expected_raw_retention,
+                expected_light_client_proofs: config.light_client_proofs.is_some(),
                 expected_reorg: expected_reorg_policy,
             })
             .await?;
@@ -1193,6 +1312,12 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub const fn raw_blob_retention(&self) -> RawBlobRetention {
         self.raw_blob_retention
+    }
+
+    /// Returns whether the store keeps consensus headers and ZIP 221 history proofs.
+    #[must_use]
+    pub const fn light_client_proofs(&self) -> bool {
+        self.light_client_proofs
     }
 
     /// Returns the bounded live reorg window depth enforced by this writer.
@@ -1417,6 +1542,47 @@ impl PostgresCanonicalWriter {
             .await
     }
 
+    /// Returns the reorg halt recorded in the store, whatever lease term
+    /// recorded it, so a writer that takes the fence keeps a predecessor's
+    /// halt until its own node confirms the stored tip.
+    pub async fn reorg_halt(&self) -> Result<Option<PostgresWriterReorgHalt>, PostgresStoreError> {
+        crate::reorg_halt::read_reorg_halt(&self.pool).await
+    }
+
+    /// Records that this writer stopped on a node fork deeper than its reorg
+    /// window, so that readers refuse traffic over it after this writer
+    /// releases its lease.
+    ///
+    /// The write runs in one transaction with the writer-fence check, so only
+    /// the writer that holds a live lease records it, and it fails unless it
+    /// wrote the row. The halt stays until a writer clears it.
+    pub async fn record_reorg_halt(
+        &self,
+        halt: PostgresWriterReorgHalt,
+    ) -> Result<(), PostgresStoreError> {
+        crate::reorg_halt::record_reorg_halt(&self.pool, &self.reorg_halt_fence(), halt).await
+    }
+
+    /// Clears the reorg halt, whatever lease term recorded it, and returns
+    /// whether the store held one.
+    ///
+    /// Call it only once this writer's node confirmed the store's visible tip
+    /// or the writer committed a replacement its node serves; taking the
+    /// fence alone confirms nothing. The write runs in one transaction with
+    /// the writer-fence check, so only the writer that holds a live lease
+    /// clears it.
+    pub async fn clear_reorg_halt(&self) -> Result<bool, PostgresStoreError> {
+        crate::reorg_halt::clear_reorg_halt(&self.pool, &self.reorg_halt_fence()).await
+    }
+
+    fn reorg_halt_fence(&self) -> ReorgHaltFence<'_> {
+        ReorgHaltFence {
+            owner_id: &self.owner_id,
+            lease_term: self.lease_term,
+            lease_ttl: self.lease_ttl,
+        }
+    }
+
     /// Monotonically admits a newer `NetworkUpgradeActivations` revision if changed above visible tip.
     pub async fn admit_network_upgrade_schedule(
         &mut self,
@@ -1482,12 +1648,15 @@ impl PostgresCanonicalWriter {
         activations: &NetworkUpgradeActivations,
     ) -> Result<CanonicalEventFence, PostgresStoreError> {
         self.admit_network_upgrade_schedule(activations).await?;
-        let prepared = prepare_build_block(
+        let mut prepared = prepare_build_block(
             &commit.block,
             self.raw_blob_retention,
             LiveTailEncoding::Encode,
         )?;
         self.validate_live_append_target(&prepared, commit.settled_tip)?;
+        let history_tree = self
+            .stage_appended_history(&commit.block, &mut prepared)
+            .await?;
         let canonical_settled_hash = if commit.settled_tip.height == prepared.height {
             Some(prepared.block_hash)
         } else if commit.settled_tip.height == self.visible_epoch.settled_tip_height {
@@ -1545,6 +1714,7 @@ impl PostgresCanonicalWriter {
         self.visible_epoch = next_epoch;
         self.visible_tip_frontiers = next_frontiers;
         self.visible_event_sequence = next_event_seq;
+        self.history_tree = history_tree;
         if let Some(end_h) = sealed_end {
             self.sealed_tip_height = end_h;
             self.live_tail_prune.pending = true;
@@ -1773,10 +1943,17 @@ impl PostgresCanonicalWriter {
     ) -> Result<CanonicalEventFence, PostgresStoreError> {
         self.admit_network_upgrade_schedule(activations).await?;
         self.validate_replacement_bounds(first_replaced_height, &replacement)?;
-        let (first_parent_hash, prepared_blocks, all_roots, next_epoch, next_frontiers) =
+        let (first_parent_hash, mut prepared_blocks, all_roots, next_epoch, next_frontiers) =
             self.prepare_replacement_state(first_replaced_height, &replacement, created_at)?;
         let next_visible_seq_digest = self
             .compute_replacement_visible_digest(first_replaced_height, &prepared_blocks)
+            .await?;
+        let history_tree = self
+            .stage_replacement_history(
+                (first_replaced_height, first_parent_hash),
+                replacement.iter().map(|(block, _)| block),
+                &mut prepared_blocks,
+            )
             .await?;
         let next_event_seq = self.visible_event_sequence.saturating_add(1);
         let next_frontiers_bytes = encode_frontiers_bytes(&next_frontiers);
@@ -1800,6 +1977,7 @@ impl PostgresCanonicalWriter {
         self.visible_tip_frontiers = next_frontiers;
         self.visible_sequence_digest = next_visible_seq_digest;
         self.visible_event_sequence = next_event_seq;
+        self.history_tree = history_tree;
         Ok(self.event_fence())
     }
 
@@ -1854,6 +2032,7 @@ impl PostgresCanonicalWriter {
         let ttl = self.lease_ttl;
         let first_h = input.first_replaced_height;
         let first_parent_hash = input.first_parent_hash;
+        let light_client_proofs = self.light_client_proofs;
         let first_i64 = i64::from(first_h.value());
         let evt_seq_i64 = u64_to_i64(input.next_event_seq, "displacement_event_sequence")?;
         let epoch_i64 = u64_to_i64(input.next_epoch.id.value(), "epoch_id")?;
@@ -1863,8 +2042,25 @@ impl PostgresCanonicalWriter {
         let next_epoch = input.next_epoch;
         let prepared_blocks = input.prepared_blocks;
         let all_roots = input.all_roots;
-        let next_frontiers_bytes = input.next_frontiers_bytes;
-        let event_payload = input.event_payload;
+        let epoch_event = EpochEventTxnRow {
+            epoch_i64,
+            visible_h_i64: i64::from(next_epoch.visible_tip_height.value()),
+            visible_hash: next_epoch.visible_tip_hash.as_bytes(),
+            settled_i64: i64::from(next_epoch.settled_tip_height.value()),
+            settled_hash: next_epoch.settled_tip_hash.as_bytes(),
+            evt_seq_i64,
+            created_ms,
+            event_kind: EVENT_KIND_REVERTED,
+            frontiers_bytes: input.next_frontiers_bytes,
+            meta_sizes: encode_chain_tip_metadata_bytes(next_epoch.tip_metadata),
+            event_payload: input.event_payload,
+            seq_ver: i32::from(seq_digest.version().value()),
+            seq_cnt: u64_to_i64(seq_digest.block_count(), "sequence_block_count")?,
+            seq_bytes: seq_digest.as_bytes(),
+            vis_seq_ver: i32::from(vis_seq_digest.version().value()),
+            vis_seq_cnt: u64_to_i64(vis_seq_digest.block_count(), "visible_sequence_block_count")?,
+            vis_seq_bytes: vis_seq_digest.as_bytes(),
+        };
 
         self.pool
             .with_write_transaction(
@@ -1885,41 +2081,16 @@ impl PostgresCanonicalWriter {
                             },
                         )
                         .await?;
-                        delete_suffix_from_height_txn(&txn, &schema, first_i64).await?;
-                        insert_prepared_block_batches(&txn, &schema, &prepared_blocks, &all_roots)
-                            .await?;
-                        insert_epoch_and_event_txn(
+                        delete_suffix_from_height_txn(
                             &txn,
                             &schema,
-                            EpochEventTxnRow {
-                                epoch_i64,
-                                visible_h_i64: i64::from(next_epoch.visible_tip_height.value()),
-                                visible_hash: next_epoch.visible_tip_hash.as_bytes(),
-                                settled_i64: i64::from(next_epoch.settled_tip_height.value()),
-                                settled_hash: next_epoch.settled_tip_hash.as_bytes(),
-                                evt_seq_i64,
-                                created_ms,
-                                event_kind: EVENT_KIND_REVERTED,
-                                frontiers_bytes: next_frontiers_bytes,
-                                meta_sizes: encode_chain_tip_metadata_bytes(
-                                    next_epoch.tip_metadata,
-                                ),
-                                event_payload,
-                                seq_ver: i32::from(seq_digest.version().value()),
-                                seq_cnt: u64_to_i64(
-                                    seq_digest.block_count(),
-                                    "sequence_block_count",
-                                )?,
-                                seq_bytes: seq_digest.as_bytes(),
-                                vis_seq_ver: i32::from(vis_seq_digest.version().value()),
-                                vis_seq_cnt: u64_to_i64(
-                                    vis_seq_digest.block_count(),
-                                    "visible_sequence_block_count",
-                                )?,
-                                vis_seq_bytes: vis_seq_digest.as_bytes(),
-                            },
+                            first_i64,
+                            light_client_proofs,
                         )
                         .await?;
+                        insert_prepared_block_batches(&txn, &schema, &prepared_blocks, &all_roots)
+                            .await?;
+                        insert_epoch_and_event_txn(&txn, &schema, epoch_event).await?;
                         Ok((txn, ()))
                     })
                 },
@@ -2553,7 +2724,9 @@ async fn delete_suffix_from_height_txn(
     txn: &Transaction<'_>,
     schema: &str,
     from_height: i64,
+    light_client_proofs: bool,
 ) -> Result<(), PostgresStoreError> {
+    let proof_table = light_client_proofs.then_some("light_client_proof");
     for table in [
         "live_tail_block",
         "block_header",
@@ -2561,7 +2734,10 @@ async fn delete_suffix_from_height_txn(
         "tree_state_checkpoint",
         "block_spent_output",
         "block_spent_output_script",
-    ] {
+    ]
+    .into_iter()
+    .chain(proof_table)
+    {
         let col = if table == "transaction_location" {
             "block_height"
         } else {
@@ -3115,6 +3291,7 @@ async fn reset_for_fresh_construction(
     let net_name =
         zinder_core::wire::encode_zinder_native_chain_name(init.plan.network()).to_owned();
     let ret_str = encode_raw_blob_retention(init.plan.raw_blob_retention()).to_owned();
+    let light_client_proofs = init.plan.light_client_proofs();
     let reorg_i32 = u32_to_i32(
         init.plan.reorg_policy().reorg_window_blocks(),
         "reorg_window_blocks",
@@ -3162,6 +3339,7 @@ async fn reset_for_fresh_construction(
                 InitialMetadataRow {
                     net_name,
                     ret_str,
+                    light_client_proofs,
                     reorg_i32,
                     first_h,
                     pred_h,
@@ -3184,6 +3362,7 @@ async fn reset_for_fresh_construction(
 struct InitialMetadataRow {
     net_name: String,
     ret_str: String,
+    light_client_proofs: bool,
     reorg_i32: i32,
     first_h: i64,
     pred_h: i64,
@@ -3287,13 +3466,14 @@ async fn upsert_initial_metadata_txn(
              visible_event_sequence, settled_tip_height, settled_tip_hash, \
              sequence_digest_version, sequence_block_count, sequence_digest, \
              visible_sequence_digest_version, visible_sequence_block_count, visible_sequence_digest, \
-             oldest_retained_event_sequence, epoch_created_at_ms \
+             oldest_retained_event_sequence, epoch_created_at_ms, light_client_proofs \
          ) VALUES ( \
-             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,$16,0,$17,1,0 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,$16,0,$17,1,0,$18 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
              schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
+             light_client_proofs = EXCLUDED.light_client_proofs, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \
              history_first_height = EXCLUDED.history_first_height, \
              history_predecessor_height = EXCLUDED.history_predecessor_height, \
@@ -3325,6 +3505,7 @@ async fn upsert_initial_metadata_txn(
             (&zero_sizes.as_slice(), Type::BYTEA),
             (&seq_ver, Type::INT4),
             (&seq_bytes.as_slice(), Type::BYTEA),
+            (&row.light_client_proofs, Type::BOOL),
         ],
     )
     .await
@@ -3465,6 +3646,7 @@ struct ReadyWriterOpenParams {
     max_segment_bytes: u64,
     expected_network: Network,
     expected_retention: RawBlobRetention,
+    expected_light_client_proofs: bool,
     expected_reorg: CanonicalReorgPolicy,
 }
 
@@ -3491,7 +3673,8 @@ async fn load_ready_writer(
                         visible_event_sequence, settled_tip_height, settled_tip_hash, \
                         sequence_digest_version, sequence_block_count, sequence_digest, \
                         visible_sequence_digest_version, visible_sequence_block_count, \
-                        visible_sequence_digest, oldest_retained_event_sequence, epoch_created_at_ms \
+                        visible_sequence_digest, oldest_retained_event_sequence, \
+                        epoch_created_at_ms, light_client_proofs \
                  FROM {schema}.store_metadata WHERE id = 1"
             ),
             &[],
@@ -3616,6 +3799,19 @@ fn admit_ready_metadata_policy(
         return Err(PostgresStoreError::admission(format!(
             "stored raw_blob_retention {stored_retention:?} != {:?}",
             params.expected_retention
+        )));
+    }
+    let stored_proofs: bool = row.get(25);
+    if stored_proofs != params.expected_light_client_proofs {
+        return Err(PostgresStoreError::admission(format!(
+            "stored light_client_proofs {stored_proofs} != configured {}; changing it requires a rebuild",
+            params.expected_light_client_proofs
+        )));
+    }
+    let stored_predecessor: i64 = row.get(4);
+    if stored_proofs && stored_predecessor != 0 {
+        return Err(PostgresStoreError::admission(format!(
+            "store_metadata keeps light-client proofs for a history that starts after checkpoint {stored_predecessor}"
         )));
     }
     let stored_reorg_u32 = i64_to_u32(
@@ -3770,6 +3966,8 @@ fn decode_ready_writer_from_row(
         visible_sequence_digest,
         visible_event_sequence,
         oldest_retained_event_sequence,
+        light_client_proofs: params.expected_light_client_proofs,
+        history_tree: None,
     })
 }
 

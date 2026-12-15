@@ -176,7 +176,9 @@ pub struct PostgresCanonicalRefresh {
 ///
 /// Storage readiness follows each refresh: a lagging or conflicting epoch,
 /// an unready store, and a writer whose lease has lapsed past the staleness
-/// ceiling each refuse or degrade the role without publishing.
+/// ceiling each refuse or degrade the role without publishing. A recorded
+/// writer reorg halt refuses traffic from every refresh, including one that
+/// keeps the served epoch, until a refresh reads the writer's clear.
 ///
 /// # Errors
 ///
@@ -214,6 +216,7 @@ where
             };
             match refreshed {
                 Ok((snapshot, fence)) => {
+                    publish_observed_halt(&readiness, &fence);
                     let epoch = snapshot.chain_epoch();
                     let schedule = snapshot.network_upgrade_schedule();
                     match params.epoch_floor.advance(epoch) {
@@ -274,6 +277,11 @@ where
 /// Publishes the storage admission and writer dependency that `fence`
 /// carries. With `mempool_reader`, the dependency also requires the
 /// writer's mempool heartbeat to be live.
+///
+/// A writer reorg halt that `fence` records becomes the typed
+/// `reorg_window_exceeded` cause of both, whatever the writer's lease says,
+/// so the halt outranks the refusals of later failed refreshes and the
+/// staleness allowance never admits traffic over it.
 pub async fn publish_postgres_storage_readiness(
     readiness: &WalletServingReadiness,
     fence: &PostgresWriterFenceStatus,
@@ -349,7 +357,10 @@ impl RefreshTaskParams {
             () = tokio::time::sleep_until(deadline) => {
                 self.last_active_lease_at = None;
                 let canonical = readiness.canonical_admission();
-                canonical.publish_input(ReadinessInput::IngestControl, ReadinessCause::WriterStatusUnavailable);
+                canonical.publish_input_unless_writer_halted(
+                    ReadinessInput::IngestControl,
+                    ReadinessCause::WriterStatusUnavailable,
+                );
                 let mut storage = canonical.admission_state();
                 if matches!(storage.cause, ReadinessCause::ServingPairStale { .. }) {
                     storage.cause = ReadinessCause::Ready;
@@ -385,6 +396,17 @@ impl EpochFloor {
     }
 }
 
+/// Halt revisions advance independently of chain epochs. Even a lagging
+/// replica can report a halt. Only an admitted refresh can lift it.
+fn publish_observed_halt(readiness: &WalletServingReadiness, fence: &PostgresWriterFenceStatus) {
+    if let Some(halt) = fence.reorg_window_exceeded {
+        readiness.canonical_admission().publish_input(
+            ReadinessInput::IngestControl,
+            ReadinessCause::from(halt.readiness_detail()),
+        );
+    }
+}
+
 /// Publishes the admission and the writer's upgrade hold that `fence`
 /// carries in one publication, then the ingest-control dependency once
 /// `mempool_live` answers whether the mempool heartbeat is live.
@@ -392,7 +414,8 @@ impl EpochFloor {
 /// The fence alone decides whether traffic is admitted, so a refusal it
 /// carries, such as a hold recorded with an unconfirmed tip, reaches request
 /// gates while a slow heartbeat probe is still running. The dependency never
-/// closes the traffic gate, so it can follow.
+/// closes the traffic gate, so it can follow, except a reorg halt, which the
+/// admission already refuses with and which skips the probe.
 async fn publish_pg_readiness(
     readiness: &WalletServingReadiness,
     fence: &PostgresWriterFenceStatus,
@@ -408,6 +431,20 @@ async fn publish_pg_readiness(
             .upgrade_not_decodable
             .map(PostgresWriterUpgradePark::readiness_detail),
     );
+    if fence.reorg_window_exceeded.is_some() {
+        publish_observed_halt(readiness, fence);
+        return;
+    }
+    // A clear is authoritative even when the heartbeat probe times out.
+    if matches!(
+        canonical_admission.input_cause(ReadinessInput::IngestControl),
+        Some(ReadinessCause::ReorgWindowExceeded { .. })
+    ) {
+        canonical_admission.publish_input(
+            ReadinessInput::IngestControl,
+            ReadinessCause::IngestControlUnavailable,
+        );
+    }
     let dependency = if !fence.lease_active && !within_ceiling {
         ReadinessCause::WriterStatusUnavailable
     } else if mempool_live.await {
@@ -424,8 +461,18 @@ fn pg_admission(
     within_ceiling: bool,
 ) -> ReadinessState {
     let visible_height = Some(fence.epoch.visible_tip_height.value());
+    if let Some(halt) = fence.reorg_window_exceeded {
+        // The writer stopped on a confirmed fork, so nothing vouches for the
+        // stored chain. The halt outranks damage, as it does on a RocksDB
+        // reader, and has no staleness allowance.
+        return ReadinessState {
+            current_height: visible_height,
+            ..ReadinessState::not_ready(ReadinessCause::from(halt.readiness_detail()))
+        };
+    }
     if let Some(damage) = fence.canonical_store_damaged {
-        // Damage refuses traffic first and has no staleness allowance.
+        // Damage refuses traffic whatever the lease says and has no
+        // staleness allowance.
         return ReadinessState {
             current_height: visible_height,
             ..ReadinessState::not_ready(ReadinessCause::canonical_store_damaged(

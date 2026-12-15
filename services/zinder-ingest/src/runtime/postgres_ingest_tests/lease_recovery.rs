@@ -76,7 +76,7 @@ async fn run_child(schema: String) -> eyre::Result<()> {
     super::run_fixture_writer(
         &config,
         &nodes,
-        SlowNodeFollower::activations()?,
+        super::pre_upgrade_activations()?,
         None,
         (&readiness, &tokio_util::sync::CancellationToken::new()),
     )

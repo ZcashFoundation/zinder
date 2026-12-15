@@ -1530,6 +1530,14 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         description: "Opts any deployment preset (`light-wallet`, `wallet`, or `explorer`) or manual storage configuration into retaining full serialized blocks (`storage.raw_blob_policy = \"all\"`).",
     },
     EnvVarDoc {
+        name: "ZINDER_STORAGE__LIGHT_CLIENT_PROOFS",
+        toml_path: "storage.light_client_proofs",
+        used_by: &["zinder-ingest"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Opts the canonical writer into retaining consensus headers and ZIP 221 history proofs for light clients. Defaults to `false`. Requires a store built from genesis, so it refuses `ingest.run_overrides.checkpoint_height` above zero, and an edge snapshot bootstraps only from a store with the same setting. Changing it for an existing canonical store requires a rebuild.",
+    },
+    EnvVarDoc {
         name: "ZINDER_STORAGE__RAW_BLOB_POLICY",
         toml_path: "storage.raw_blob_policy",
         used_by: &[

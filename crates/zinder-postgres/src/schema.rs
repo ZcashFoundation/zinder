@@ -7,7 +7,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 10;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 13;
 
 /// [`CANONICAL_SCHEMA_FORMAT_VERSION`] as `u16` for engine fence construction.
 #[allow(
@@ -31,7 +31,7 @@ pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract
     zinder_core::CanonicalReplayContract::new(zinder_core::CANONICAL_CONTRACT_IDENTITY, 5, 5, 1);
 
 const _: () = {
-    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 10);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 13);
     assert!(
         CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
             == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
@@ -52,6 +52,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
+    "light_client_proof",
     "live_tail_block",
     "transaction_location",
     "subtree_root",
@@ -64,6 +65,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "mempool_event",
     "canonical_standard_fee",
     "canonical_writer_park",
+    "canonical_writer_reorg_halt",
     "tree_state_verification",
     "block_spent_output",
     "block_spent_output_script",
@@ -122,7 +124,11 @@ pub(crate) async fn ensure_schema_initialized(
                 "unsupported schema_version {version}"
             )));
         }
-        add_writer_freshness_table(pool, schema).await?;
+        // Only a matching layout may receive an additive upgrade. A missing
+        // metadata row can also mean a populated store lost its identity.
+        if version.is_some() {
+            add_writer_freshness_table(pool, schema).await?;
+        }
         verify_required_tables_present(pool, schema).await?;
         if version.is_none() {
             initialize_empty_schema(pool, schema, None).await?;
@@ -209,7 +215,7 @@ pub(crate) async fn require_empty_store(
     Ok(())
 }
 
-async fn verify_required_tables_present(
+pub(crate) async fn verify_required_tables_present(
     pool: &PostgresClientPool,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
@@ -358,12 +364,13 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
         render_standard_fee_ddl(schema),
         render_writer_park_ddl(schema),
+        render_writer_reorg_halt_ddl(schema),
         render_tree_state_verification_ddl(schema),
         render_spent_output_ddl(schema),
         render_writer_freshness_ddl(schema),
@@ -408,6 +415,30 @@ fn render_writer_park_ddl(schema: &str) -> String {
             tip_unconfirmed BOOLEAN NOT NULL,
             lease_term INT8 NOT NULL,
             observed_at TIMESTAMPTZ NOT NULL
+        );"
+    )
+}
+
+/// The writer's halt on a node fork deeper than its reorg window, which
+/// readers read with the writer fence.
+///
+/// The detail columns are all set while the writer is halted and all `NULL`
+/// once a writer cleared the halt. The row outlives the lease term that wrote
+/// it, and every write raises `revision`, so a reader can tell an older copy
+/// of the row from a clear.
+fn render_writer_reorg_halt_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_reorg_halt (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            required_depth INT8 NULL CHECK (required_depth BETWEEN 0 AND 4294967295),
+            configured_window_blocks INT8 NULL
+                CHECK (configured_window_blocks BETWEEN 0 AND 4294967295),
+            covered_depth_blocks INT8 NULL CHECK (covered_depth_blocks BETWEEN 0 AND 4294967295),
+            lease_term INT8 NOT NULL,
+            revision INT8 NOT NULL CHECK (revision >= 1),
+            recorded_at TIMESTAMPTZ NOT NULL,
+            CHECK ((required_depth IS NULL) = (configured_window_blocks IS NULL)),
+            CHECK ((required_depth IS NULL) = (covered_depth_blocks IS NULL))
         );"
     )
 }
@@ -483,6 +514,7 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     schema_version INT4 NOT NULL,
     network TEXT NOT NULL,
     raw_blob_retention TEXT NOT NULL,
+    light_client_proofs BOOLEAN NOT NULL,
     reorg_window_blocks INT4 NOT NULL,
     history_first_height INT8 NOT NULL,
     history_predecessor_height INT8 NOT NULL,
@@ -514,7 +546,9 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     oldest_retained_event_sequence INT8 NOT NULL,
     epoch_created_at_ms INT8 NOT NULL,
     visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT light_client_proofs_need_complete_history
+        CHECK (NOT light_client_proofs OR history_predecessor_height = 0)
 );
 
 CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_fence (
@@ -578,6 +612,11 @@ CREATE TABLE IF NOT EXISTS {schema}.block_header (
     previous_block_hash BYTEA NOT NULL,
     block_time INT8 NOT NULL,
     header_bytes BYTEA NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.light_client_proof (
+    height INT8 PRIMARY KEY,
+    proof_row BYTEA NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS {schema}.live_tail_block (

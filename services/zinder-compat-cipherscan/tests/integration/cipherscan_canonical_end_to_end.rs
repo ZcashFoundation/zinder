@@ -234,6 +234,20 @@ impl ChainIndex for TestWalletQuery {
         }))
     }
 
+    async fn history_proof(
+        &self,
+        request: Request<chain::HistoryProofRequest>,
+    ) -> std::result::Result<Response<chain::HistoryProofResponse>, Status> {
+        self.inner.history_proof(request).await
+    }
+
+    async fn compact_block_witnesses(
+        &self,
+        request: Request<chain::CompactBlockWitnessesRequest>,
+    ) -> std::result::Result<Response<chain::CompactBlockWitnessesResponse>, Status> {
+        self.inner.compact_block_witnesses(request).await
+    }
+
     async fn tree_state_at_height(
         &self,
         request: Request<chain::TreeStateAtHeightRequest>,
@@ -826,6 +840,7 @@ fn assemble_block(
     )?;
     let final_roots = build_final_note_roots(height, block_hash, &committed.frontiers);
     let build_block = CanonicalBuildBlock {
+        proof_input: None,
         facts,
         replay_envelope,
         compact_block,

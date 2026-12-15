@@ -14,15 +14,15 @@ use super::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY,
         BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
         CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY, DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
-        LIVE_TAIL_BLOCK_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
-        MEMPOOL_EVENT_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
-        SUBTREE_ROOT_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
-        TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+        LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, MEMPOOL_EVENT_COLUMN_FAMILY,
+        SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, SUBTREE_ROOT_COLUMN_FAMILY,
+        TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
 };
 use crate::RawBlobRetention;
 
-pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 14] = [
+pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 15] = [
     BLOCK_HEADER_COLUMN_FAMILY,
     BLOCK_HASH_INDEX_COLUMN_FAMILY,
     TRANSACTION_LOCATION_COLUMN_FAMILY,
@@ -37,11 +37,13 @@ pub(super) const CANONICAL_DATA_COLUMN_FAMILIES: [&str; 14] = [
     DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
     BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
     BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
+    LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
 ];
 
-pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 7] = [
+pub(super) const CANONICAL_STAGED_SST_FAMILIES: [&str; 8] = [
     BLOCK_HASH_INDEX_COLUMN_FAMILY,
     BLOCK_HEADER_COLUMN_FAMILY,
+    LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
     LIVE_TAIL_BLOCK_COLUMN_FAMILY,
     LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
     SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
@@ -151,6 +153,7 @@ impl CanonicalStoreBuildPlan {
     #[must_use]
     pub const fn stored_set(&self) -> CanonicalStoredSet {
         CanonicalStoredSet::for_history(self.raw_blob_retention(), self.history_bounds())
+            .with_light_client_proofs(self.light_client_proofs())
     }
 
     pub(super) const fn first_retained_height(&self) -> BlockHeight {
@@ -202,6 +205,7 @@ const SHIELDED_PROTOCOLS: [ShieldedProtocol; 3] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CanonicalStoredSet {
     retention: RawBlobRetention,
+    light_client_proofs: bool,
     first_height: BlockHeight,
     subtree_root_coverage: Option<CanonicalSubtreeRootLoadCoverage>,
     first_subtree_root_indices: [u32; 3],
@@ -219,10 +223,25 @@ impl CanonicalStoredSet {
     pub(super) const fn new(retention: RawBlobRetention, first_height: BlockHeight) -> Self {
         Self {
             retention,
+            light_client_proofs: false,
             first_height,
             subtree_root_coverage: None,
             first_subtree_root_indices: [0; 3],
         }
+    }
+
+    /// Selects whether every retained height also carries a ZIP 221 history proof row.
+    #[must_use]
+    pub const fn with_light_client_proofs(mut self, enabled: bool) -> Self {
+        self.light_client_proofs = enabled;
+        self
+    }
+
+    /// Reports whether every retained height carries a consensus header and
+    /// ZIP 221 history proof row.
+    #[must_use]
+    pub const fn light_client_proofs(self) -> bool {
+        self.light_client_proofs
     }
 
     pub(super) const fn history_floor(bounds: CanonicalHistoryBounds) -> BlockHeight {
@@ -299,6 +318,7 @@ impl CanonicalStoredSet {
     pub(super) fn permits_construction_rows(self, family: &str) -> bool {
         match family {
             LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY => self.contains(CanonicalStoredData::BlockBodies),
+            LIGHT_CLIENT_PROOF_COLUMN_FAMILY => self.light_client_proofs,
             _ => !CANONICAL_PRE_PUBLICATION_EMPTY_FAMILIES.contains(&family),
         }
     }

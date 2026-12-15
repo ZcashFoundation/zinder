@@ -461,6 +461,7 @@ fn build_block_from_facts(
         )),
         transaction_blobs: Vec::new(),
         block_blob: None,
+        proof_input: None,
         facts,
     })
 }

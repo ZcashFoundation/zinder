@@ -4,7 +4,7 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalReplayContract, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
     NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionLocation,
-    UnixTimestampMillis,
+    UnixTimestampMillis, history::HistoryTree,
 };
 
 use crate::StoreRole;
@@ -19,6 +19,7 @@ use super::{
     },
     block_replay::resume_persisted_sequence_checkpoint,
     control::encode_ready_store_control_with_revisions,
+    light_client_proof_rows::{encode_live_proof_row, resume_at_visible_tip},
     publication::{
         advance_ready_replay_tail, column_family, encode_live_append_event,
         encode_live_chain_epoch, read_chain_epoch_tips, validate_live_append_publication,
@@ -27,7 +28,7 @@ use super::{
     replay_tail::AuthenticatedReplayTail,
     rocksdb::{
         BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, CHAIN_EPOCH_COLUMN_FAMILY,
-        CHAIN_EVENT_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        CHAIN_EVENT_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
         LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, STORE_CONTROL_KEY,
         TRANSACTION_LOCATION_COLUMN_FAMILY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
     },
@@ -122,12 +123,11 @@ impl CanonicalEventFence {
 
     /// Overrides the engine-neutral canonical replay contract carried by this
     /// fence.
-    #[must_use]
-    /// Overrides the replay contract carried by this fence.
     ///
     /// This is an advanced override for tests and diagnostics. Production
     /// callers must keep the contract the admitted store reports, because a
     /// different contract makes the fence disagree with the stored rows.
+    #[must_use]
     pub const fn with_replay_contract(mut self, replay_contract: CanonicalReplayContract) -> Self {
         self.replay_contract = replay_contract;
         self
@@ -287,6 +287,9 @@ impl RocksDbCanonicalStore {
                 },
             )?;
         self.ready_evidence = prepared.ready_evidence;
+        self.light_client_history = prepared
+            .history_tree
+            .map(|tree| (self.ready_evidence.visible_tip, tree));
         self.announce_canonical_event_head();
         self.sealed_segments = candidate_sealed_segments;
         if let Some(growth) = corpus_growth {
@@ -345,9 +348,15 @@ struct PreparedLiveAppendCommit {
     ready_evidence: CanonicalStoreReadyEvidence,
     previous_epoch_id: ChainEpochId,
     outcome: CanonicalEventFence,
+    /// The history tree through the appended block, kept once the commit is verified.
+    history_tree: Option<HistoryTree>,
 }
 
 impl PreparedLiveAppendCommit {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one preparation pass binds every row, proof, control, epoch, and event of the atomic append batch"
+    )]
     fn new(
         store: &RocksDbCanonicalStore,
         append: CanonicalLiveAppend,
@@ -402,7 +411,14 @@ impl PreparedLiveAppendCommit {
             store.control_revisions(),
         )
         .map_err(|source| CanonicalStoreError::live_commit(source.to_string()))?;
-        let (block_rows, newly_sealed_entries, deleted_live_tail_heights) =
+        let mut history_tree = resume_at_visible_tip(store, network_upgrade_activations)?;
+        let light_client_proof = encode_live_proof_row(
+            history_tree.as_mut(),
+            network_upgrade_activations,
+            &append.block,
+            store.stored_set,
+        )?;
+        let (mut block_rows, newly_sealed_entries, deleted_live_tail_heights) =
             prepare_live_rows_and_staging(
                 store,
                 append.block,
@@ -410,7 +426,11 @@ impl PreparedLiveAppendCommit {
                 append.subtree_roots,
                 append.settled_tip.height,
             )?;
+        if let Some(encoded) = light_client_proof {
+            block_rows.push_light_client_proof(visible_tip.height, encoded);
+        }
         Ok(Self {
+            history_tree,
             block_rows,
             newly_sealed_entries,
             deleted_live_tail_heights,
@@ -1010,6 +1030,15 @@ impl PreparedLiveBlockRows {
         }
         .append_to(&mut rows)?;
         Ok(Self { rows })
+    }
+
+    /// Adds the block's proof row, committed and read back with its other rows.
+    pub(super) fn push_light_client_proof(&mut self, height: BlockHeight, encoded: Vec<u8>) {
+        self.rows.push(PreparedLiveRow::new(
+            LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+            encode_block_position(height).to_vec(),
+            encoded,
+        ));
     }
 
     pub(super) fn put_into(

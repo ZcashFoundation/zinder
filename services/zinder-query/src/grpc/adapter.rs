@@ -17,7 +17,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, ChainCoverage, ChainEpoch, ChainEpochId,
-    CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
+    ChainEpochPin, CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
     ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
 };
 use zinder_proto::{
@@ -35,8 +35,7 @@ use zinder_proto::{
     },
 };
 use zinder_runtime::{
-    Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer,
-    end_chain_tip_stream_on_upgrade_hold,
+    Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer, WriterParkWatch,
 };
 
 use crate::record_proxy_outcome;
@@ -259,9 +258,11 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     /// Shares the readiness behind the traffic gate with open event streams.
     ///
     /// The gate only rejects new requests. With this readiness, an open
-    /// `ChainEvents` stream ends with the same typed `REORG_WINDOW_EXCEEDED`
-    /// status once the canonical writer parks, instead of idling on a chain
-    /// that no longer advances. An open `MempoolEvents` stream ends with the
+    /// `ChainEvents` or `FollowBlocks` stream ends with the same typed
+    /// `REORG_WINDOW_EXCEEDED` status once the canonical writer halts, instead
+    /// of idling on a chain that no longer advances. Both keep following the
+    /// last decodable chain through an upgrade hold. An open `MempoolEvents`
+    /// stream ends with the same `REORG_WINDOW_EXCEEDED` status, and with the
     /// gate's `upgrade_not_decodable` refusal once the writer holds at an
     /// upgrade, because the mempool builds on a tip the held view no longer
     /// reaches.
@@ -281,6 +282,14 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);
         self
+    }
+
+    fn watch_writer_park(&self, method: &'static str) -> WriterParkWatch {
+        WriterParkWatch::new(
+            self.traffic_readiness.as_ref(),
+            WalletRpcMetricsLayer::NativeIndex,
+            method,
+        )
     }
 
     fn server_stream<Message: Send + 'static>(
@@ -325,6 +334,7 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         );
         NativeIndexServers {
             chain: RepeatedFieldGuard::new(chain, super::CHAIN_INDEX_FIELD_LIMITS)
+                .with_limit_status(super::request_limits::chain_limit_status)
                 .with_request_compression(),
             wallet: RepeatedFieldGuard::new(wallet, super::WALLET_INDEX_FIELD_LIMITS)
                 .with_request_compression(),
@@ -396,9 +406,16 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         };
         let pin = chain_epoch_pin_from_message(&visible_tip)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.resolve_visible_tip(pin, at_epoch_id).map(Some)
+    }
+
+    fn resolve_visible_tip(
+        &self,
+        pin: ChainEpochPin,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<ChainEpochId, Status> {
         self.query_api
             .chain_epoch_id_for_pin(pin, at_epoch_id)
-            .map(Some)
             .ok_or_else(|| query_status(QueryError::VisibleTipPinUnavailable { pin }))
     }
 
@@ -592,15 +609,140 @@ where
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
-        self.view_response(
-            self.query_api
-                .block_header_by_selector(selector, at_epoch)
-                .await
-                .map(|response| {
-                    build_block_header_response(self.coverage(&response.chain_epoch), &response)
-                }),
-        )
-        .await
+        if request.include_consensus_header {
+            self.require_endpoint_capability(capabilities::CHAIN_READ_CONSENSUS_HEADER_V1)?;
+            self.view_response(
+                self.query_api
+                    .consensus_header_by_selector(selector, at_epoch)
+                    .await
+                    .map(|(header, bytes)| {
+                        build_block_header_response(
+                            self.coverage(&header.chain_epoch),
+                            &header,
+                            Some(bytes),
+                        )
+                    }),
+            )
+            .await
+        } else {
+            self.view_response(
+                self.query_api
+                    .block_header_by_selector(selector, at_epoch)
+                    .await
+                    .map(|header| {
+                        build_block_header_response(
+                            self.coverage(&header.chain_epoch),
+                            &header,
+                            None,
+                        )
+                    }),
+            )
+            .await
+        }
+    }
+
+    async fn compact_block_witnesses(
+        &self,
+        request: Request<chain::CompactBlockWitnessesRequest>,
+    ) -> Result<Response<chain::CompactBlockWitnessesResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1)?;
+        let request = request.into_inner();
+        let range = BlockHeightRange::inclusive(
+            BlockHeight::new(request.start_height),
+            BlockHeight::new(request.end_height),
+        );
+        let invalid_start =
+            || invalid_witness_field("start_height", "must be nonzero and at or after Heartwood");
+        if !zinder_proto::valid_compact_witness_range(range) {
+            return Err(if request.start_height == 0 {
+                invalid_start()
+            } else if request.end_height < request.start_height {
+                invalid_witness_field("end_height", "must be at least start_height")
+            } else {
+                invalid_witness_field(
+                    "end_height",
+                    &format!(
+                        "must limit the inclusive range to at most {} blocks",
+                        zinder_proto::MAX_COMPACT_WITNESS_PAGE_BLOCKS
+                    ),
+                )
+            });
+        }
+        let pin = request
+            .at_visible_tip
+            .as_ref()
+            .and_then(|tip| chain_epoch_pin_from_message(tip).ok())
+            .ok_or_else(|| {
+                invalid_witness_field(
+                    "at_visible_tip",
+                    "must include a height and valid block hash",
+                )
+            })?;
+        let epoch_id = self.resolve_visible_tip(pin, None)?;
+        let (epoch, page) = self
+            .query_api
+            .compact_block_witnesses(range, epoch_id)
+            .await
+            .map_err(|error| {
+                if matches!(error, QueryError::InvalidHistoryProofRequest) {
+                    invalid_start()
+                } else if matches!(error, QueryError::HistoryProofTooLarge) {
+                    witness_page_too_large()
+                } else {
+                    query_status(error)
+                }
+            })?;
+        let response = self
+            .stamped(chain::CompactBlockWitnessesResponse {
+                chain_view: Some(self.chain_view(epoch)),
+                witnesses: page
+                    .into_iter()
+                    .map(zinder_proto::wire::encode_compact_witness)
+                    .collect(),
+            })
+            .await;
+        if prost::Message::encoded_len(&response) > zinder_proto::MAX_COMPACT_WITNESS_PAGE_BYTES {
+            return Err(witness_page_too_large());
+        }
+        Ok(Response::new(response))
+    }
+
+    async fn history_proof(
+        &self,
+        request: Request<chain::HistoryProofRequest>,
+    ) -> Result<Response<chain::HistoryProofResponse>, Status> {
+        self.require_endpoint_capability(capabilities::CHAIN_READ_HISTORY_PROOF_V1)?;
+        let request = request.into_inner();
+        if request.leaf_heights.len() > zinder_proto::MAX_HISTORY_PROOF_LEAVES {
+            return Err(query_status(QueryError::HistoryProofTooLarge));
+        }
+        let invalid = || query_status(QueryError::InvalidHistoryProofRequest);
+        let anchor = request.anchor.ok_or_else(invalid)?;
+        let anchor = zinder_core::BlockId::new(
+            BlockHeight::new(anchor.height),
+            decode_rpc_block_hash_hex(&anchor.block_hash).map_err(|_| invalid())?,
+        );
+        let heights = request
+            .leaf_heights
+            .into_iter()
+            .map(BlockHeight::new)
+            .collect();
+        let at_epoch = self.epoch_pin(request.at_epoch_id, request.at_visible_tip)?;
+        let (epoch, proof) = self
+            .query_api
+            .history_proof(anchor, heights, at_epoch)
+            .await
+            .map_err(query_status)?;
+        let response = self
+            .stamped(chain::HistoryProofResponse {
+                chain_view: Some(self.chain_view(epoch)),
+                epochs: zinder_proto::wire::encode_history_proof(proof),
+            })
+            .await;
+        if prost::Message::encoded_len(&response) > zinder_proto::MAX_HISTORY_PROOF_RESPONSE_BYTES {
+            return Err(query_status(QueryError::HistoryProofTooLarge));
+        }
+        Ok(Response::new(response))
     }
 
     async fn transaction(
@@ -877,7 +1019,7 @@ where
     ) -> Result<Response<Self::ChainEventsStream>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_EVENTS_CHAIN_V1)?;
         let request = request.into_inner();
-        self.open_chain_events("chain_events", request.start, request.family, Vec::new())
+        self.open_chain_events(request.start, request.family, Vec::new())
             .await
     }
 
@@ -916,6 +1058,7 @@ where
             None => return Err(Status::invalid_argument("start must be set")),
         };
         let started_at = Instant::now();
+        let watch = self.watch_writer_park("FollowBlocks");
         let outcome = open_follow_blocks(
             self.query_api.clone(),
             FollowRequest {
@@ -927,7 +1070,7 @@ where
             self.compact_block_streams.clone(),
         )
         .await
-        .map(|steps| self.server_stream(Box::pin(steps) as FollowBlocksStream))
+        .map(|steps| self.server_stream(watch.guard(Box::pin(steps))))
         .map_err(query_status);
         record_proxy_outcome("follow_blocks", started_at, &outcome);
         outcome
@@ -957,13 +1100,9 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_EVENTS_MEMPOOL_V3)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
+            let watch = self.watch_writer_park("MempoolEvents");
             let events = self.query_api.mempool_events(request.into_inner()).await?;
-            Ok(self.server_stream(end_chain_tip_stream_on_upgrade_hold(
-                events,
-                self.traffic_readiness.as_ref(),
-                WalletRpcMetricsLayer::NativeIndex,
-                "MempoolEvents",
-            )))
+            Ok(self.server_stream(watch.guard(events)))
         }
         .await;
         record_proxy_outcome("mempool_events", started_at, &outcome);
@@ -1196,13 +1335,8 @@ where
         let request = request.into_inner();
         let address_filter = decode_address_filter(request.addresses, self.server_info_network()?)
             .map_err(query_status)?;
-        self.open_chain_events(
-            "transparent_address_chain_events",
-            request.start,
-            request.family,
-            address_filter,
-        )
-        .await
+        self.open_chain_events(request.start, request.family, address_filter)
+            .await
     }
 }
 
@@ -1213,6 +1347,25 @@ where
 )]
 fn query_status(error: QueryError) -> Status {
     status_from_query_error(&error)
+}
+
+fn invalid_witness_field(field: &str, requirement: &str) -> Status {
+    status_with_reason(
+        ErrorReason::InvalidHistoryProofRequest,
+        format!("compact witness {field} {requirement}"),
+        ErrorDetails::with_bad_request_violation(field, requirement),
+    )
+}
+
+fn witness_page_too_large() -> Status {
+    status_with_reason(
+        ErrorReason::HistoryProofTooLarge,
+        "compact witness page exceeds the byte limit",
+        ErrorDetails::with_bad_request_violation(
+            "end_height",
+            "request a shorter range if possible. A single oversized witness cannot be served",
+        ),
+    )
 }
 
 /// Wraps an encoded query answer as a unary gRPC response.
@@ -1290,7 +1443,6 @@ where
     /// `address_filter` admits, or every envelope when it is empty.
     async fn open_chain_events(
         &self,
-        operation: &'static str,
         start: Option<chain::EventStreamStart>,
         family: i32,
         address_filter: Vec<TransparentLockHash>,
@@ -1299,9 +1451,18 @@ where
         QueryApi: WriterReads,
     {
         let started_at = Instant::now();
+        let (operation, method) = if address_filter.is_empty() {
+            ("chain_events", "ChainEvents")
+        } else {
+            (
+                "transparent_address_chain_events",
+                "TransparentAddressChainEvents",
+            )
+        };
         let outcome: Result<Response<ChainEventsStream>, Status> = async {
             let start = event_stream_start_from_request(start)?;
             let requested_family = chain_event_stream_family_from_request(family)?;
+            let watch = self.watch_writer_park(method);
             let resume = self
                 .query_api
                 .resolve_chain_events_start(start, requested_family)
@@ -1328,7 +1489,7 @@ where
                     }
                 },
             );
-            let mut response = self.server_stream(Box::pin(stream));
+            let mut response = self.server_stream(watch.guard(Box::pin(stream)));
             if family == ChainEventStreamFamily::Settled {
                 response.metadata_mut().insert(
                     CHAIN_EVENT_FAMILY_HEADER,

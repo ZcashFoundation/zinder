@@ -102,6 +102,10 @@ define_error_reasons! {
     FollowCheckpointInvalid => "FOLLOW_CHECKPOINT_INVALID",
     ResnapshotRequired => "RESNAPSHOT_REQUIRED",
     StoreReplaced => "STORE_REPLACED",
+    HistoryAnchorUnavailable => "HISTORY_ANCHOR_UNAVAILABLE",
+    InvalidHistoryProofRequest => "INVALID_HISTORY_PROOF_REQUEST",
+    HistoryProofTooLarge => "HISTORY_PROOF_TOO_LARGE",
+    HistoryProofLimitReached => "HISTORY_PROOF_LIMIT_REACHED",
 }
 
 #[cfg(all(test, feature = "remote"))]
@@ -175,6 +179,10 @@ mod tests {
             WireErrorReason::FollowCheckpointInvalid,
             WireErrorReason::ResnapshotRequired,
             WireErrorReason::StoreReplaced,
+            WireErrorReason::HistoryAnchorUnavailable,
+            WireErrorReason::InvalidHistoryProofRequest,
+            WireErrorReason::HistoryProofTooLarge,
+            WireErrorReason::HistoryProofLimitReached,
         ];
 
         for generated in generated_reasons {

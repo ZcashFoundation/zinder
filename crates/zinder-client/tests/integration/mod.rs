@@ -2,6 +2,8 @@ mod address_lock_hash;
 mod capability_coverage;
 mod chain_event_resume;
 mod error_reason_roundtrip;
+#[cfg(feature = "history-proofs")]
+mod history_proof;
 mod public_vocabulary;
 mod remote_chain_index;
 mod remote_transport;

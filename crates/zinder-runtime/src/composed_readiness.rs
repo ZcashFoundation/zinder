@@ -329,6 +329,20 @@ impl ComposedReadiness {
         self.publish_with(|composition| composition.record_input(input, cause));
     }
 
+    /// Reports a failed writer observation without clearing a recorded reorg halt.
+    ///
+    /// Only a successful refresh can establish that the writer cleared the halt.
+    pub fn publish_input_unless_writer_halted(&self, input: ReadinessInput, cause: ReadinessCause) {
+        self.publish_with(|composition| {
+            if !matches!(
+                composition.inputs.get(&input),
+                Some(ReadinessCause::ReorgWindowExceeded { .. })
+            ) {
+                composition.record_input(input, cause);
+            }
+        });
+    }
+
     /// Irreversibly drains readiness before graceful task and server shutdown.
     pub fn publish_shutting_down(&self) {
         self.publish_with(|composition| composition.is_shutting_down = true);
