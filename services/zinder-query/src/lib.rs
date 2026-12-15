@@ -387,6 +387,11 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// directly from canonical `ZSHRNG02` settled segments and `live_tail_block`,
     /// bounded by `request.max_bytes` while always keeping at least one block.
     ///
+    /// The read and its reach check run at one chain epoch, which the answer
+    /// names: an epoch whose visible tip is below `request.range` answers
+    /// [`EncodedCompactBlockRangeRead::TipBelowRange`] without reading, so a
+    /// tip lowered after the caller last looked never reads as missing rows.
+    ///
     /// Implementations without direct canonical segment access keep the default
     /// `Ok(None)` so callers can fall back to [`Self::compact_blocks_in_range_up_to`].
     async fn encoded_compact_block_range_up_to(
@@ -394,7 +399,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         _request: EncodedCompactBlockRangeRequest,
         _at_epoch_id: Option<ChainEpochId>,
         _cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<EncodedCompactBlockRange>, QueryError> {
+    ) -> Result<Option<EncodedCompactBlockRangeRead>, QueryError> {
         Ok(None)
     }
 
@@ -1052,6 +1057,24 @@ pub struct EncodedCompactBlock {
     pub chain_epoch: ChainEpoch,
     /// Length-delimited gRPC-framed protobuf `CompactBlock` payload.
     pub compact_block: EncodedBlock,
+}
+
+/// Pre-encoded compact block range answer bound to one chain epoch.
+#[derive(Clone, Debug)]
+pub enum EncodedCompactBlockRangeRead {
+    /// Blocks read at `chain_epoch`.
+    Read {
+        /// Chain epoch used to answer the query.
+        chain_epoch: ChainEpoch,
+        /// Encoded blocks or frames from the start of the request in its order.
+        range: EncodedCompactBlockRange,
+    },
+    /// The visible tip of `chain_epoch` is below the requested range, so
+    /// nothing was read.
+    TipBelowRange {
+        /// Chain epoch whose visible tip the requested range passes.
+        chain_epoch: ChainEpoch,
+    },
 }
 
 /// Compact block range response bound to one chain epoch.
