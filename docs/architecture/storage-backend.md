@@ -994,6 +994,13 @@ Compact point and range reads use the overlap when it contains every requested
 height in the newest segment. Older heights and incomplete overlaps use the
 immutable segments. A read that crosses the boundary visits each height once.
 
+Decoded and encoded compact block pages check consecutive heights in request
+order and verify parent links at segment boundaries and in the live tail.
+A page that reaches a missing settled segment fails with `ARTIFACT_CORRUPT`
+at the first missing height. A missing live row within retained history
+fails with `STORAGE_UNAVAILABLE`. Neither case can send blocks past the gap.
+A page that fills before the gap still succeeds.
+
 The reader appends newly sealed descriptors to its cached catalog when the
 sealed tip advances. It reloads the catalog on an epoch regression or a
 discontinuity at the append boundary within the admitted generation. Compact

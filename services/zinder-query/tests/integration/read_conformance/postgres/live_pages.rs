@@ -6,7 +6,7 @@ use zinder_core::{
     CompactTransactionData, TransactionId,
 };
 use zinder_query::{CanonicalReader, StorageReadError};
-use zinder_store::{ArtifactFamily, HeightOrder, RawBlobRetention, encode_compact_block_artifact};
+use zinder_store::{HeightOrder, RawBlobRetention, encode_compact_block_artifact};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, FixtureTransactionRows, sample_regtest_upgrade_activations,
 };
@@ -96,13 +96,7 @@ async fn live_tail_pages_keep_the_blocks_their_budget_fits() -> eyre::Result<()>
             .compact_blocks_in_range_up_to(whole, order, budget + 1)
             .await;
         ensure!(
-            matches!(
-                through,
-                Err(StorageReadError::ArtifactCorrupt {
-                    family: ArtifactFamily::CompactBlock,
-                    ..
-                })
-            ),
+            matches!(through, Err(StorageReadError::Unavailable { .. })),
             "a {order:?} page that reaches the gap reads damage, got {through:?}"
         );
     }

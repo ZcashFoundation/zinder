@@ -4223,9 +4223,10 @@ async fn a_bounded_compact_page_reads_only_the_segments_it_keeps() -> Result<()>
     Ok(())
 }
 
-/// A bounded compact page that reaches a height no settled segment holds
-/// fails as corrupt in either order rather than skip it, while a page that
-/// closes before the gap still answers.
+/// Decoded and encoded pages stop at the same hole in the settled catalog.
+///
+/// `RocksDB` rejects a non-contiguous index on open and catch-up. `PostgreSQL`
+/// can open this catalog, so the reader must check the heights it reaches.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_bounded_compact_page_refuses_a_missing_settled_segment() -> Result<()> {
@@ -4248,34 +4249,91 @@ async fn a_bounded_compact_page_refuses_a_missing_settled_segment() -> Result<()
     assert_eq!(deleted, 1);
     let (_reader, snap, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
-    let range = heights(1, 6);
-    for (order, missing, kept_height) in [
-        (HeightOrder::Ascending, 3, 1),
-        (HeightOrder::Descending, 4, 6),
+    for (order, missing, before_gap) in [
+        (HeightOrder::Ascending, 3, [1, 2]),
+        (HeightOrder::Descending, 4, [6, 5]),
     ] {
-        let refusal = snap
-            .compact_blocks_in_range_up_to(range, order, usize::MAX)
-            .await;
-        assert!(
-            matches!(
-                &refusal,
-                Err(PostgresStoreError::ArtifactCorrupt {
-                    family: ArtifactFamily::CompactBlock,
-                    reason,
-                }) if reason.starts_with(&format!("settled compact block {missing} "))
-            ),
-            "{order:?}: {refusal:?}"
-        );
-        let page = snap.compact_blocks_in_range_up_to(range, order, 1).await?;
-        assert_eq!(
-            page.iter()
-                .map(|block| block.height().value())
-                .collect::<Vec<_>>(),
-            [kept_height],
-            "{order:?}"
-        );
+        for range in [heights(1, 6), heights(3, 6), heights(1, 4), heights(3, 4)] {
+            let decoded = snap
+                .compact_blocks_in_range_up_to(range, order, usize::MAX)
+                .await;
+            assert_settled_gap(&decoded, missing);
+            let request = EncodedCompactBlockRangeRequest {
+                range,
+                ..encoded_range_request(6, order)
+            };
+            assert_settled_gap(
+                &snap.encoded_compact_block_range_up_to(request, None).await,
+                missing,
+            );
+        }
+        check_page_before_gap(&snap, order, before_gap, missing).await?;
     }
     env.cleanup().await
+}
+
+fn assert_settled_gap<T: std::fmt::Debug>(outcome: &Result<T, PostgresStoreError>, missing: u32) {
+    assert!(
+        matches!(
+            outcome,
+            Err(PostgresStoreError::ArtifactCorrupt {
+                family: ArtifactFamily::CompactBlock,
+                reason,
+            }) if *reason == format!("settled compact block {missing} is in no settled segment below the sealed tip")
+        ),
+        "expected the first missing settled height {missing}, got {outcome:?}"
+    );
+}
+
+async fn check_page_before_gap(
+    snap: &zinder_postgres::PostgresCanonicalSnapshot,
+    order: HeightOrder,
+    before_gap: [u32; 2],
+    missing: u32,
+) -> Result<()> {
+    let request = encoded_range_request(6, order);
+    let adjacent = heights(
+        before_gap[0].min(before_gap[1]),
+        before_gap[0].max(before_gap[1]),
+    );
+    let blocks = snap.compact_blocks_in_range(adjacent).await?;
+    let exact = blocks
+        .iter()
+        .map(|block| encode_compact_block_artifact(block).len())
+        .sum::<usize>();
+    for (max_bytes, expected) in [(1, &before_gap[..1]), (exact, &before_gap[..])] {
+        let decoded = snap
+            .compact_blocks_in_range_up_to(request.range, order, max_bytes)
+            .await?;
+        let mut ids = decoded
+            .iter()
+            .map(|block| block.height().value())
+            .collect::<Vec<_>>();
+        if order == HeightOrder::Descending {
+            ids.reverse();
+        }
+        assert_eq!(ids, expected);
+        let page = snap
+            .encoded_compact_block_range_up_to(
+                EncodedCompactBlockRangeRequest {
+                    max_bytes,
+                    ..request
+                },
+                None,
+            )
+            .await?
+            .ok_or_else(|| eyre!("missing page before settled gap"))?;
+        assert_eq!(encoded_heights(page)?, expected);
+    }
+    let next = EncodedCompactBlockRangeRequest {
+        max_bytes: exact + 1,
+        ..request
+    };
+    assert_settled_gap(
+        &snap.encoded_compact_block_range_up_to(next, None).await,
+        missing,
+    );
+    Ok(())
 }
 
 /// A page whose live rows the writer seals and prunes after planning reads

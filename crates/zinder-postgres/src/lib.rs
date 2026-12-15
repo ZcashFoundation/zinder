@@ -10,6 +10,7 @@ mod connection;
 mod encoding;
 mod error;
 mod mempool;
+mod range_continuity;
 mod reader;
 mod reader_archive;
 mod reader_segments;

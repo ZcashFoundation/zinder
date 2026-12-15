@@ -42,6 +42,7 @@ use zinder_store::{
 
 use crate::PostgresStoreError;
 use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT, slice_to_array32};
+use crate::range_continuity::{RangeContinuity, compact_block_link, leading_height};
 
 const HEADER_SCHEMA_V1: u16 = 1;
 const COALESCE_GAP_BYTES: u64 = 64 * 1024;
@@ -970,8 +971,8 @@ pub(crate) struct BoundedSettledCompactBlocks {
     pub(crate) blocks: Vec<CompactBlock>,
     /// The encoded `CompactBlock` bytes the kept blocks take.
     pub(crate) encoded_bytes: usize,
-    /// Whether the budget kept every block of the section.
-    pub(crate) complete: bool,
+    /// The contiguous heights selected by the segment index.
+    pub(crate) range: BlockHeightRange,
 }
 
 /// Decodes the blocks of `section` that fit `budget`, from the end `order`
@@ -1013,7 +1014,7 @@ pub(crate) async fn read_settled_compact_blocks_bounded(
     Ok(Some(BoundedSettledCompactBlocks {
         blocks,
         encoded_bytes: bounded.kept_native_bytes,
-        complete: kept.start == section.start && kept.end == section.end,
+        range: kept,
     }))
 }
 
@@ -1163,16 +1164,19 @@ pub(crate) async fn read_settled_encoded_compact_block(
     selection: CompactBlockSpliceSelection,
 ) -> Result<EncodedBlock, PostgresStoreError> {
     let range = BlockHeightRange::inclusive(height, height);
-    let mut acc = EncodedRangeAccumulator::new(EncodedCompactBlockRangeRequest {
-        range,
-        order: HeightOrder::Ascending,
-        selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
-        include_transparent: selection.include_transparent,
-        include_pq_transparent: selection.include_pq_transparent,
-        output: EncodedCompactBlockOutput::Blocks,
-        max_bytes: usize::MAX,
-        enforce_wire_fee_limit: true,
-    });
+    let mut acc = EncodedRangeAccumulator::new(
+        EncodedCompactBlockRangeRequest {
+            range,
+            order: HeightOrder::Ascending,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: selection.include_transparent,
+            include_pq_transparent: selection.include_pq_transparent,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes: usize::MAX,
+            enforce_wire_fee_limit: true,
+        },
+        range.end,
+    );
     let _complete =
         read_settled_encoded_section_with_splice(target, range, selection, &mut acc).await?;
     let finished = acc.finish().ok_or_else(|| {
@@ -1235,9 +1239,19 @@ impl<'a> PlannedEncodedSection<'a> {
         }))
     }
 
-    pub(crate) fn following_budget(&self, remaining: usize) -> Option<ShieldedRangeByteBudget> {
+    pub(crate) fn following_budget(
+        &self,
+        remaining: usize,
+        next: BlockHeightRange,
+    ) -> Option<ShieldedRangeByteBudget> {
         let remaining = remaining.checked_sub(self.bounded.kept_native_bytes)?;
-        (self.complete() && remaining > 0).then_some(ShieldedRangeByteBudget {
+        // Do not start a speculative blob read across a catalog gap. The
+        // accumulator reports the gap once it has accepted this section.
+        let adjacent = match self.request.order {
+            HeightOrder::Ascending => self.bounded.highest_height.next() == Some(next.start),
+            HeightOrder::Descending => next.end.next() == Some(self.bounded.lowest_height),
+        };
+        (adjacent && remaining > 0).then_some(ShieldedRangeByteBudget {
             max_bytes: remaining,
             allow_oversized_first: false,
             enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
@@ -1311,7 +1325,7 @@ impl<'a> PlannedEncodedSection<'a> {
             HeightOrder::Ascending => (fetched.low_link, fetched.high_link),
             HeightOrder::Descending => (fetched.high_link, fetched.low_link),
         };
-        acc.push_settled_blocks(decoded_blocks, first_link, last_link, kept_native_bytes);
+        acc.push_settled_blocks(decoded_blocks, first_link, last_link, kept_native_bytes)?;
         Ok(complete)
     }
 }
@@ -1836,7 +1850,7 @@ pub(crate) async fn read_settled_tx_blob(
 pub(crate) struct EncodedRangeAccumulator {
     pub(crate) request: EncodedCompactBlockRangeRequest,
     first_link: Option<EncodedCompactBlockLink>,
-    last_link: Option<EncodedCompactBlockLink>,
+    continuity: RangeContinuity,
     pub(crate) block_count: usize,
     kept_bytes: usize,
     blocks_out: Vec<EncodedBlock>,
@@ -1844,7 +1858,10 @@ pub(crate) struct EncodedRangeAccumulator {
 }
 
 impl EncodedRangeAccumulator {
-    pub(crate) fn new(request: EncodedCompactBlockRangeRequest) -> Self {
+    pub(crate) fn new(
+        request: EncodedCompactBlockRangeRequest,
+        settled_read_end: BlockHeight,
+    ) -> Self {
         let batcher = match request.output {
             EncodedCompactBlockOutput::Blocks => None,
             EncodedCompactBlockOutput::BatchedFrames { opening_frame } => {
@@ -1854,7 +1871,7 @@ impl EncodedRangeAccumulator {
         Self {
             request,
             first_link: None,
-            last_link: None,
+            continuity: RangeContinuity::new(request.range, request.order, settled_read_end),
             block_count: 0,
             kept_bytes: 0,
             blocks_out: Vec::new(),
@@ -1864,7 +1881,7 @@ impl EncodedRangeAccumulator {
 
     pub(crate) fn segment_budget(&self) -> ShieldedRangeByteBudget {
         ShieldedRangeByteBudget {
-            max_bytes: self.remaining_bytes().max(1),
+            max_bytes: self.remaining_bytes(),
             allow_oversized_first: self.block_count == 0,
             enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
         }
@@ -1884,20 +1901,54 @@ impl EncodedRangeAccumulator {
                 || self.kept_bytes.saturating_add(incoming_bytes) > self.request.max_bytes)
     }
 
+    /// Returns whether the read goes on to the stored blocks at `range`.
+    ///
+    /// It stops once the budget is spent. Otherwise `range` must start at the
+    /// next height in request order, so a later start names that height as
+    /// absent.
+    pub(crate) fn reaches(&self, range: BlockHeightRange) -> Result<bool, PostgresStoreError> {
+        if self.is_budget_spent() {
+            return Ok(false);
+        }
+        self.continuity
+            .require_next(leading_height(self.request.order, range))?;
+        Ok(true)
+    }
+
+    /// Fails when the stored blocks ran out before the far end of the range
+    /// while budget remained, naming the first height missing from the store.
+    pub(crate) fn require_reached_end(&self) -> Result<(), PostgresStoreError> {
+        if self.is_budget_spent() {
+            return Ok(());
+        }
+        self.continuity.require_complete()
+    }
+
     pub(crate) fn push_settled_blocks(
         &mut self,
         blocks: Vec<EncodedBlock>,
         first_link: EncodedCompactBlockLink,
         last_link: EncodedCompactBlockLink,
         kept_native_bytes: usize,
-    ) {
-        if blocks.is_empty() {
-            return;
+    ) -> Result<(), PostgresStoreError> {
+        let span = match self.request.order {
+            HeightOrder::Ascending => {
+                BlockHeightRange::inclusive(first_link.height, last_link.height)
+            }
+            HeightOrder::Descending => {
+                BlockHeightRange::inclusive(last_link.height, first_link.height)
+            }
+        };
+        if blocks.is_empty() || blocks.len() != span.into_iter().len() {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::CompactBlock,
+                "settled compact block count differs from the encoded span",
+            ));
         }
+        self.continuity.push(first_link, last_link)?;
         if self.first_link.is_none() {
             self.first_link = Some(first_link);
         }
-        self.last_link = Some(last_link);
         self.block_count = self.block_count.saturating_add(blocks.len());
         self.kept_bytes = self.kept_bytes.saturating_add(kept_native_bytes);
         match &mut self.batcher {
@@ -1908,21 +1959,31 @@ impl EncodedRangeAccumulator {
             }
             None => self.blocks_out.extend(blocks),
         }
+        Ok(())
     }
 
+    /// Appends the live-tail row stored at `height` unless the budget stops
+    /// the read first. Once the budget is spent, the read does not look at
+    /// the row, so a missing height past that point fails the next read.
     pub(crate) fn push_live_tail_row(
         &mut self,
+        height: BlockHeight,
         compact_block_bytes: &[u8],
         compact_block_proto: &[u8],
     ) -> Result<bool, PostgresStoreError> {
-        let cb =
-            zinder_store::decode_compact_block_artifact(compact_block_bytes).map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-            })?;
+        if !self.reaches(BlockHeightRange::inclusive(height, height))? {
+            return Ok(false);
+        }
         let approx_bytes = compact_block_bytes.len();
         if self.would_exceed_budget(approx_bytes) {
             return Ok(false);
         }
+        let cb =
+            zinder_store::decode_compact_block_artifact(compact_block_bytes).map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        let link = compact_block_link(&cb);
+        self.continuity.push(link, link)?;
         let encoded = encode_live_compact_block(
             &cb,
             compact_block_proto,
@@ -1933,15 +1994,9 @@ impl EncodedRangeAccumulator {
             ),
             self.request.enforce_wire_fee_limit,
         )?;
-        let link = EncodedCompactBlockLink {
-            height: cb.height(),
-            block_hash: cb.block_hash(),
-            previous_block_hash: cb.previous_block_hash(),
-        };
         if self.first_link.is_none() {
             self.first_link = Some(link);
         }
-        self.last_link = Some(link);
         self.block_count = self.block_count.saturating_add(1);
         self.kept_bytes = self.kept_bytes.saturating_add(approx_bytes);
         match &mut self.batcher {
@@ -1953,7 +2008,7 @@ impl EncodedRangeAccumulator {
 
     pub(crate) fn finish(self) -> Option<EncodedCompactBlockRange> {
         let first_link = self.first_link?;
-        let last_link = self.last_link?;
+        let last_link = self.continuity.last()?;
         let low = first_link.height.min(last_link.height);
         let high = first_link.height.max(last_link.height);
         let covered = BlockHeightRange::inclusive(low, high);
@@ -2084,15 +2139,17 @@ mod tests {
     use zinder_segments::supplement::transparent_supplement_from_compact;
     use zinder_segments::{ShieldedProjectionSelection, splice_compact_block_wire};
     use zinder_store::{
-        CompactBlockSpliceSelection, EncodedCompactBlockOutput, EncodedCompactBlockPayload,
-        EncodedCompactBlockRangeRequest, HeightOrder, RawBlobRetention,
+        CompactBlockSpliceSelection, EncodedCompactBlockLink, EncodedCompactBlockOutput,
+        EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
+        HeightOrder, RawBlobRetention,
     };
 
     use super::{
-        EncodedRangeAccumulator, SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor,
-        encode_live_compact_block, read_settled_encoded_compact_block,
+        EncodedRangeAccumulator, RangeContinuity, SegmentIndexCache, SegmentReadTarget,
+        SettledSegmentDescriptor, encode_live_compact_block, read_settled_encoded_compact_block,
         read_settled_encoded_section,
     };
+    use crate::PostgresStoreError;
     use crate::segment_sealer::{
         SealBatchParams, SettledSegmentBlock, seal_settled_segments, upload_sealed_bundles,
     };
@@ -2568,16 +2625,19 @@ mod tests {
         }
 
         let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
-        let mut acc = EncodedRangeAccumulator::new(EncodedCompactBlockRangeRequest {
-            range,
-            order: HeightOrder::Ascending,
-            selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-            include_transparent: false,
-            include_pq_transparent: false,
-            output: EncodedCompactBlockOutput::Blocks,
-            max_bytes: usize::MAX,
-            enforce_wire_fee_limit: true,
-        });
+        let mut acc = EncodedRangeAccumulator::new(
+            EncodedCompactBlockRangeRequest {
+                range,
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+                include_transparent: false,
+                include_pq_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: true,
+            },
+            range.end,
+        );
         assert!(read_settled_encoded_section(target, range, &mut acc).await?);
         let finished = acc.finish().ok_or("missing finished range")?;
         let EncodedCompactBlockPayload::Blocks(blocks) = finished.payload else {
@@ -2590,6 +2650,148 @@ mod tests {
             let actual_indices: Vec<u64> = decoded.transactions.iter().map(|t| t.index).collect();
             assert_eq!(actual_indices, expected_indices);
         }
+        Ok(())
+    }
+
+    /// Stored live-tail columns of one fixture block: its height, compact
+    /// artifact bytes, and shielded wire payload.
+    type LiveRow = (BlockHeight, Vec<u8>, Vec<u8>);
+
+    const BOTH_ORDERS: [HeightOrder; 2] = [HeightOrder::Ascending, HeightOrder::Descending];
+
+    fn live_rows(heights: &[u32]) -> TestOutcome<Vec<LiveRow>> {
+        heights
+            .iter()
+            .map(|&height| -> TestOutcome<LiveRow> {
+                let (block, _) = shielded_block_fixture(height, true)?;
+                let proto = encode_default_shielded_block_with_options(&block, true)?.payload;
+                Ok((
+                    BlockHeight::new(height),
+                    zinder_store::encode_compact_block_artifact(&block),
+                    proto,
+                ))
+            })
+            .collect()
+    }
+
+    /// Requests heights 2 through 4 as wire blocks with every shielded field.
+    fn live_request(order: HeightOrder, max_bytes: usize) -> EncodedCompactBlockRangeRequest {
+        EncodedCompactBlockRangeRequest {
+            range: BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(4)),
+            order,
+            selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            include_transparent: true,
+            include_pq_transparent: true,
+            output: EncodedCompactBlockOutput::Blocks,
+            max_bytes,
+            enforce_wire_fee_limit: true,
+        }
+    }
+
+    /// Appends `rows` in request order, as a read served by the live tail
+    /// alone does.
+    fn read_live_rows(
+        rows: &[LiveRow],
+        request: EncodedCompactBlockRangeRequest,
+    ) -> Result<Option<EncodedCompactBlockRange>, PostgresStoreError> {
+        let mut acc = EncodedRangeAccumulator::new(request, BlockHeight::new(0));
+        let mut ordered: Vec<&LiveRow> = rows.iter().collect();
+        if request.order == HeightOrder::Descending {
+            ordered.reverse();
+        }
+        for (height, compact, proto) in ordered {
+            if !acc.push_live_tail_row(*height, compact, proto)? {
+                return Ok(acc.finish());
+            }
+        }
+        acc.require_reached_end()?;
+        Ok(acc.finish())
+    }
+
+    #[test]
+    fn live_tail_range_names_the_first_missing_height() -> TestOutcome {
+        let healthy = live_rows(&[2, 3, 4])?;
+        for order in BOTH_ORDERS {
+            let nullifier_frames = EncodedCompactBlockRangeRequest {
+                selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+                output: EncodedCompactBlockOutput::BatchedFrames {
+                    opening_frame: true,
+                },
+                ..live_request(order, usize::MAX)
+            };
+            for request in [live_request(order, usize::MAX), nullifier_frames] {
+                let read = read_live_rows(&healthy, request)?.ok_or("a complete range")?;
+                assert_eq!(read.block_count, 3);
+                assert_eq!(read.covered, request.range);
+                for (stored, missing) in [(&[3, 4], 2), (&[2, 4], 3), (&[2, 3], 4)] {
+                    let outcome = read_live_rows(&live_rows(stored)?, request);
+                    assert!(
+                        matches!(
+                            &outcome,
+                            Err(PostgresStoreError::PublicationRefused { reason })
+                                if *reason == format!("compact block at height {missing} is absent")
+                        ),
+                        "{order:?} read of {stored:?} returned {outcome:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_tail_gap_past_the_spent_budget_leaves_the_earlier_page_intact() -> TestOutcome {
+        let rows = live_rows(&[2, 4])?;
+        for (order, kept) in [(HeightOrder::Ascending, 2), (HeightOrder::Descending, 4)] {
+            let read = read_live_rows(&rows, live_request(order, 1))?.ok_or("the first block")?;
+            assert_eq!(read.block_count, 1);
+            assert_eq!(read.first_link.height, BlockHeight::new(kept));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_tail_row_holding_another_block_is_corrupt() -> TestOutcome {
+        // The row stored at height 3 holds block 4.
+        let mut rows = live_rows(&[2, 4, 4])?;
+        rows[1].0 = BlockHeight::new(3);
+        for order in BOTH_ORDERS {
+            assert!(matches!(
+                read_live_rows(&rows, live_request(order, usize::MAX)),
+                Err(PostgresStoreError::ArtifactCorrupt { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settled_runs_link_across_segment_boundaries() -> TestOutcome {
+        let link = |height: u32| EncodedCompactBlockLink {
+            height: BlockHeight::new(height),
+            block_hash: hash_with_tag(height),
+            previous_block_hash: hash_with_tag(height - 1),
+        };
+        let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(9));
+        let mut ascending = RangeContinuity::new(range, HeightOrder::Ascending, range.end);
+        ascending.push(link(2), link(5))?;
+        assert!(matches!(
+            ascending.require_next(BlockHeight::new(7)),
+            Err(PostgresStoreError::ArtifactCorrupt { .. })
+        ));
+        ascending.require_next(BlockHeight::new(6))?;
+        ascending.push(link(6), link(9))?;
+        ascending.require_complete()?;
+
+        let mut descending = RangeContinuity::new(range, HeightOrder::Descending, range.end);
+        descending.push(link(9), link(6))?;
+        assert!(matches!(
+            descending.push(link(4), link(2)),
+            Err(PostgresStoreError::ArtifactCorrupt { .. })
+        ));
+        assert!(matches!(
+            descending.require_complete(),
+            Err(PostgresStoreError::ArtifactCorrupt { .. })
+        ));
         Ok(())
     }
 }

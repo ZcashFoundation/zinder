@@ -277,15 +277,29 @@ impl UnbuiltStore {
         baseline: &CanonicalBaseline<'_>,
         activations: &NetworkUpgradeActivations,
     ) -> eyre::Result<PostgresReaderHarness> {
+        self.build_with_segment_blocks(
+            baseline,
+            activations,
+            zinder_store::DEFAULT_SETTLED_SEGMENT_BLOCKS,
+        )
+    }
+
+    fn build_with_segment_blocks(
+        self,
+        baseline: &CanonicalBaseline<'_>,
+        activations: &NetworkUpgradeActivations,
+        segment_blocks: u32,
+    ) -> eyre::Result<PostgresReaderHarness> {
         let Self { segments, schema } = self;
         let inputs = baseline.writer_inputs(activations)?;
         let blob_store: Arc<dyn SegmentBlobStore> =
             Arc::new(FsSegmentBlobStore::open(segments.path())?);
-        let config = PostgresWriterConfig::new(
+        let mut config = PostgresWriterConfig::new(
             schema.pool_config(),
             Arc::clone(&blob_store),
             "read-conformance",
         );
+        config.segment_blocks = segment_blocks;
         let writer = block_on(async {
             let mut builder = PostgresCanonicalBuilder::begin_construction(
                 config,
@@ -538,6 +552,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod chain_index_mempool;
+mod compact_block_ranges;
 mod cursor_history;
 mod live_pages;
 mod served_runtime;
