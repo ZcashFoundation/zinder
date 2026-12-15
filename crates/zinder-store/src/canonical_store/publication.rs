@@ -1135,6 +1135,15 @@ pub(super) fn authenticate_ready_replay_tail(
     Ok(replay_tail)
 }
 
+/// How [`advance_ready_replay_tail`] brought a replay tail to new READY evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplayTailAdvance {
+    /// Only the rows above the retained height were derived.
+    Incremental,
+    /// The periodic full authentication derived the whole unsettled suffix.
+    FullAuthentication,
+}
+
 /// Brings `replay_tail` to the READY evidence a transition just published,
 /// re-deriving only the rows above `retained_height`.
 ///
@@ -1147,11 +1156,11 @@ pub(super) fn advance_ready_replay_tail(
     ready_evidence: &CanonicalStoreReadyEvidence,
     retained_height: BlockHeight,
     replay_tail: &mut AuthenticatedReplayTail,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<ReplayTailAdvance, CanonicalStoreError> {
     let window = reorg_policy.reorg_window_blocks();
     if replay_tail.full_authentication_due(window) {
         *replay_tail = authenticate_ready_replay_tail(ctx, reorg_policy, ready_evidence)?;
-        return Ok(());
+        return Ok(ReplayTailAdvance::FullAuthentication);
     }
     validate_ready_settlement_window(ctx.db, reorg_policy, ready_evidence)?;
     replay_tail.reauthenticate_above(
@@ -1161,7 +1170,8 @@ pub(super) fn advance_ready_replay_tail(
         window,
     )?;
     replay_tail.settle(ready_evidence.sequence_checkpoint)?;
-    validate_replay_tail_matches_ready(replay_tail, ready_evidence)
+    validate_replay_tail_matches_ready(replay_tail, ready_evidence)?;
+    Ok(ReplayTailAdvance::Incremental)
 }
 
 /// Brings a reader's `replay_tail` from `previous` to `ready_evidence`,
@@ -1170,55 +1180,108 @@ pub(super) fn advance_ready_replay_tail(
 /// A reader that cannot read every intervening event, for example because
 /// retention pruned them while it lagged, or whose incremental check fails,
 /// re-derives the whole unsettled suffix, so it accepts exactly the READY
-/// evidence a complete derivation accepts.
+/// evidence a complete derivation accepts. A reader whose periodic full
+/// authentication is due re-derives it without reading the events.
+///
+/// Returns whether the incremental path read every intervening event and
+/// each committed blocks directly above the tip before it without reverting
+/// any. A replacement, even of a block appended since `previous`, and any
+/// full re-derivation, including the periodic one, return `false` even when
+/// the chain only grew.
 pub(super) fn follow_ready_replay_tail(
     ctx: SegmentStoreContext<'_>,
     reorg_policy: super::CanonicalReorgPolicy,
     previous: &CanonicalStoreReadyEvidence,
     ready_evidence: &CanonicalStoreReadyEvidence,
     replay_tail: &mut AuthenticatedReplayTail,
-) -> Result<(), CanonicalStoreError> {
-    if let Some(retained_height) = lowest_retained_height_since(
-        ctx.db,
-        reorg_policy.reorg_window_blocks(),
-        previous,
-        ready_evidence,
-    )? {
+) -> Result<bool, CanonicalStoreError> {
+    let window = reorg_policy.reorg_window_blocks();
+    if !replay_tail.full_authentication_due(window)
+        && let Some(events) = chain_events_since(ctx.db, window, previous, ready_evidence)?
+    {
         let mut followed = replay_tail.clone();
-        if advance_ready_replay_tail(
+        if let Ok(advance) = advance_ready_replay_tail(
             ctx,
             reorg_policy,
             ready_evidence,
-            retained_height,
+            events.retained_height,
             &mut followed,
-        )
-        .is_ok()
-        {
+        ) {
             *replay_tail = followed;
-            return Ok(());
+            return Ok(advance == ReplayTailAdvance::Incremental
+                && events.appended_through == Some(ready_evidence.visible_tip.height));
         }
     }
     *replay_tail = authenticate_ready_replay_tail(ctx, reorg_policy, ready_evidence)?;
-    Ok(())
+    Ok(false)
 }
 
-/// Returns the highest height every chain event after `previous` left
-/// unchanged, or `None` when an intervening event is unavailable.
+/// What the chain events after one READY view changed.
+#[derive(Clone, Copy, Debug)]
+struct ChainEventsSince {
+    /// Highest height no intervening event changed, above which the replay
+    /// tail is derived again.
+    retained_height: BlockHeight,
+    /// Tip the events reached while each committed blocks directly above the
+    /// tip before it, replacing none, or `None` once one did not.
+    appended_through: Option<BlockHeight>,
+}
+
+impl ChainEventsSince {
+    const fn new(previous_tip: BlockHeight) -> Self {
+        Self {
+            retained_height: previous_tip,
+            appended_through: Some(previous_tip),
+        }
+    }
+
+    fn through_event(self, sequence: u64, event: &DecodedChainEvent) -> Option<Self> {
+        if event.resulting_epoch_id.value() != sequence {
+            return None;
+        }
+        let first_changed = event
+            .reverted_range
+            .map_or(event.committed_range.start, |reverted| {
+                reverted.start.min(event.committed_range.start)
+            });
+        let unchanged_through = first_changed.value().checked_sub(1)?;
+        let appended_through = self.appended_through.filter(|&tip| {
+            event.kind == COMMITTED_EVENT
+                && event.reverted_range.is_none()
+                && sequence.checked_sub(1) == Some(event.previous_epoch_id)
+                && tip.next() == Some(event.committed_range.start)
+                && event.committed_range.start <= event.committed_range.end
+                && event.visible_tip.height == event.committed_range.end
+        });
+        Some(Self {
+            retained_height: self
+                .retained_height
+                .min(BlockHeight::new(unchanged_through)),
+            appended_through: appended_through.map(|_| event.committed_range.end),
+        })
+    }
+}
+
+/// Returns what every chain event after `previous` changed, or `None` when
+/// an intervening event is unavailable.
 ///
 /// The incremental path re-derives at least every block the visible tip
 /// advanced, so it cannot succeed once the tip advanced by more than one
 /// reorg window; that case returns `None` before reading the events between.
-fn lowest_retained_height_since(
+/// No event lies between equal sequences, so nothing is reported appended.
+fn chain_events_since(
     db: &DB,
     reorg_window_blocks: u32,
     previous: &CanonicalStoreReadyEvidence,
     ready_evidence: &CanonicalStoreReadyEvidence,
-) -> Result<Option<BlockHeight>, CanonicalStoreError> {
+) -> Result<Option<ChainEventsSince>, CanonicalStoreError> {
     if ready_evidence.visible_event_sequence < previous.visible_event_sequence {
         return Ok(None);
     }
+    let mut events = ChainEventsSince::new(previous.visible_tip.height);
     if ready_evidence.visible_event_sequence == previous.visible_event_sequence {
-        return Ok(Some(previous.visible_tip.height));
+        events.appended_through = None;
+        return Ok(Some(events));
     }
     let tip_advance = ready_evidence
         .visible_tip
@@ -1248,45 +1311,22 @@ fn lowest_retained_height_since(
         let Ok(event) = decode_chain_event(&encoded_event) else {
             return Ok(None);
         };
-        return Ok(unchanged_height_through_event(
-            previous.visible_tip.height,
-            first_sequence,
-            &event,
-        ));
+        return Ok(events.through_event(first_sequence, &event));
     }
     let mut event_cursor =
         CachedSequenceCursor::open_from_sequence(db, CHAIN_EVENT_COLUMN_FAMILY, first_sequence)?;
-    let mut retained_height = previous.visible_tip.height;
     for sequence in first_sequence..=ready_evidence.visible_event_sequence {
         let event = match event_cursor.read_expected_and_advance(sequence, decode_chain_event) {
             Ok(decoded) => decoded,
             Err(CanonicalStoreError::PublicationRefused { .. }) => return Ok(None),
             Err(other_error) => return Err(other_error),
         };
-        let Some(next_retained) = unchanged_height_through_event(retained_height, sequence, &event)
-        else {
+        let Some(next_events) = events.through_event(sequence, &event) else {
             return Ok(None);
         };
-        retained_height = next_retained;
+        events = next_events;
     }
-    Ok(Some(retained_height))
-}
-
-fn unchanged_height_through_event(
-    retained_height: BlockHeight,
-    expected_sequence: u64,
-    event: &DecodedChainEvent,
-) -> Option<BlockHeight> {
-    if event.resulting_epoch_id.value() != expected_sequence {
-        return None;
-    }
-    let first_changed = event
-        .reverted_range
-        .map_or(event.committed_range.start, |reverted| {
-            reverted.start.min(event.committed_range.start)
-        });
-    let unchanged_through = first_changed.value().checked_sub(1)?;
-    Some(retained_height.min(BlockHeight::new(unchanged_through)))
+    Ok(Some(events))
 }
 
 fn validate_ready_settlement_window(
@@ -2621,6 +2661,181 @@ mod tests {
         assert!(scan_start.as_slice() > 4_u64.to_be_bytes().as_slice());
         assert!(scan_start.as_slice() < 5_u64.to_be_bytes().as_slice());
         Ok(())
+    }
+
+    /// A committed event at `sequence` chained to `sequence - 1` that appends
+    /// `start..=end` and makes `end` the visible tip.
+    fn appended_event(sequence: u64, start: u32, end: u32) -> DecodedChainEvent {
+        DecodedChainEvent {
+            kind: COMMITTED_EVENT,
+            resulting_epoch_id: ChainEpochId::new(sequence),
+            previous_epoch_id: sequence.wrapping_sub(1),
+            reverted_range: None,
+            committed_range: BlockHeightRange::inclusive(
+                BlockHeight::new(start),
+                BlockHeight::new(end),
+            ),
+            visible_tip: BlockId::new(BlockHeight::new(end), BlockHash::from_bytes([9; 32])),
+            visible_block_count: 1,
+            visible_sequence_digest: [9; 32],
+        }
+    }
+
+    /// Folds `events` from `previous_tip`, returning `(retained_height,
+    /// appended_through)`, or `None` when a step requires full re-derivation.
+    fn fold_events(
+        previous_tip: u32,
+        events: &[(u64, DecodedChainEvent)],
+    ) -> Option<(u32, Option<u32>)> {
+        let mut since = ChainEventsSince::new(BlockHeight::new(previous_tip));
+        for (sequence, event) in events {
+            since = since.through_event(*sequence, event)?;
+        }
+        Some((
+            since.retained_height.value(),
+            since.appended_through.map(BlockHeight::value),
+        ))
+    }
+
+    #[test]
+    fn chained_appends_advance_appended_through_and_keep_retained_height() {
+        assert_eq!(
+            fold_events(20, &[(2, appended_event(2, 21, 21))]),
+            Some((20, Some(21)))
+        );
+        assert_eq!(
+            fold_events(20, &[(2, appended_event(2, 21, 24))]),
+            Some((20, Some(24)))
+        );
+        assert_eq!(
+            fold_events(
+                20,
+                &[
+                    (2, appended_event(2, 21, 21)),
+                    (3, appended_event(3, 22, 25))
+                ]
+            ),
+            Some((20, Some(25)))
+        );
+    }
+
+    #[test]
+    fn mismatched_resulting_epoch_requires_full_rederivation() {
+        let event = DecodedChainEvent {
+            resulting_epoch_id: ChainEpochId::new(3),
+            ..appended_event(2, 21, 21)
+        };
+        assert_eq!(fold_events(20, &[(2, event)]), None);
+    }
+
+    #[test]
+    fn unchained_or_noncontiguous_events_clear_appended_through() {
+        let wrong_previous = DecodedChainEvent {
+            previous_epoch_id: 0,
+            ..appended_event(2, 21, 21)
+        };
+        let first_sequence = appended_event(0, 21, 21);
+        let gap = appended_event(2, 23, 23);
+        let overlap = appended_event(2, 20, 20);
+        let empty = DecodedChainEvent {
+            committed_range: BlockHeightRange::empty_at(BlockHeight::new(20)),
+            visible_tip: BlockId::new(BlockHeight::new(20), BlockHash::from_bytes([9; 32])),
+            ..appended_event(2, 21, 21)
+        };
+        let tip_off_range_end = DecodedChainEvent {
+            visible_tip: BlockId::new(BlockHeight::new(22), BlockHash::from_bytes([9; 32])),
+            ..appended_event(2, 21, 21)
+        };
+        for (name, sequence, event, expected) in [
+            ("wrong previous epoch", 2, wrong_previous, (20, None)),
+            ("sequence zero", 0, first_sequence, (20, None)),
+            ("gap above the tip", 2, gap, (20, None)),
+            ("overlap at the tip", 2, overlap, (19, None)),
+            ("empty committed range", 2, empty, (20, None)),
+            (
+                "visible tip off range end",
+                2,
+                tip_off_range_end,
+                (20, None),
+            ),
+        ] {
+            assert_eq!(
+                fold_events(20, &[(sequence, event)]),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_events_clear_appended_through_for_the_rest_of_the_run() {
+        let reverted = |start, end| {
+            Some(BlockHeightRange::inclusive(
+                BlockHeight::new(start),
+                BlockHeight::new(end),
+            ))
+        };
+        let reorg = DecodedChainEvent {
+            kind: REORG_EVENT,
+            reverted_range: reverted(19, 20),
+            ..appended_event(2, 19, 21)
+        };
+        let reorg_without_reverted = DecodedChainEvent {
+            kind: REORG_EVENT,
+            ..appended_event(2, 21, 21)
+        };
+        let committed_with_reverted = DecodedChainEvent {
+            reverted_range: reverted(21, 21),
+            ..appended_event(2, 21, 21)
+        };
+        for (name, event, retained) in [
+            ("reorg with reverted range", reorg, 18),
+            ("reorg without reverted range", reorg_without_reverted, 20),
+            ("committed with reverted range", committed_with_reverted, 20),
+        ] {
+            assert_eq!(
+                fold_events(20, &[(2, event)]),
+                Some((retained, None)),
+                "{name}"
+            );
+            assert_eq!(
+                fold_events(20, &[(2, event), (3, appended_event(3, 22, 22))]),
+                Some((retained, None)),
+                "{name} then append"
+            );
+        }
+    }
+
+    #[test]
+    fn height_boundaries_fail_closed_without_panicking() {
+        assert_eq!(fold_events(0, &[(2, appended_event(2, 0, 0))]), None);
+        let reverted_from_genesis = DecodedChainEvent {
+            kind: REORG_EVENT,
+            reverted_range: Some(BlockHeightRange::inclusive(
+                BlockHeight::new(0),
+                BlockHeight::new(1),
+            )),
+            ..appended_event(2, 1, 2)
+        };
+        assert_eq!(fold_events(1, &[(2, reverted_from_genesis)]), None);
+
+        let max = u32::MAX;
+        assert_eq!(
+            fold_events(max - 1, &[(2, appended_event(2, max, max))]),
+            Some((max - 1, Some(max)))
+        );
+        let at_max = DecodedChainEvent {
+            committed_range: BlockHeightRange::empty_at(BlockHeight::new(max)),
+            ..appended_event(3, max, max)
+        };
+        assert_eq!(
+            fold_events(max - 1, &[(2, appended_event(2, max, max)), (3, at_max)]),
+            Some((max - 1, None))
+        );
+        assert_eq!(
+            fold_events(max, &[(2, appended_event(2, max, max))]),
+            Some((max - 1, None))
+        );
     }
 
     #[derive(Clone, Copy)]

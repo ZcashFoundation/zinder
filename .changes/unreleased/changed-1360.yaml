@@ -1,0 +1,7 @@
+kind: changed
+body: The live-tail shielded cache now keeps settled-but-unsealed frames across tip-only catch-ups within its existing 5 MiB cap, evicting the lowest settled frames first. Repeated wallet range reads over that window avoid RocksDB MultiGets and row hashing.
+time: 2026-12-15T21:15:16Z
+custom:
+    Bump: patch
+    PR: "1360"
+    Upgrade: compatible
