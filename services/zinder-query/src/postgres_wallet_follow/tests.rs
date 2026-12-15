@@ -74,6 +74,7 @@ fn active_fence(ep: ChainEpoch) -> PostgresWriterFenceStatus {
         activation_schedule: None,
         canonical_store_damaged: None,
         upgrade_not_decodable: None,
+        reorg_window_exceeded: None,
     }
 }
 

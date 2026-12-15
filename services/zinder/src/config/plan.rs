@@ -174,17 +174,11 @@ fn load_combined_config(
 
 fn validate_storage_engine_topology(
     scope: &ConfigScope,
-    profile: DeploymentProfile,
+    _profile: DeploymentProfile,
     storage_engine: StorageEngine,
 ) -> Result<(), UnifiedConfigError> {
     if storage_engine != StorageEngine::Postgres {
         return Ok(());
-    }
-    if profile == DeploymentProfile::Wallet {
-        return Err(UnifiedConfigError::Invalid(
-            "storage.engine = \"postgres\" supports presets `light-wallet` and `explorer`; wallet projections require `rocksdb`"
-                .to_owned(),
-        ));
     }
     if scope.mode == SupervisorMode::Serve && !scope.readers_only {
         return Err(UnifiedConfigError::Invalid(

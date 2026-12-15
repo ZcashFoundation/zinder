@@ -622,15 +622,6 @@ pub fn resolve_ingest_config_from_raw(
 ) -> Result<IngestCommandConfig, IngestConfigError> {
     let storage_engine = config.storage.engine.unwrap_or_default();
     apply_deployment_profile(&mut config)?;
-    if storage_engine == StorageEngine::Postgres
-        && let Some(profile @ DeploymentProfile::Wallet) = config.deployment.profile
-    {
-        return Err(ConfigError::invalid(format!(
-            "storage.engine = \"postgres\" does not support deployment.profile = \"{}\"; select `light-wallet` or `explorer`",
-            profile.as_str(),
-        ))
-        .into());
-    }
     let network = config.network.resolve()?;
     let node_target = NodeTarget::resolve(network, config.node).map_err(ConfigError::from)?;
     let node_fallbacks =
@@ -1573,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn postgres_storage_rejects_wallet_profile() {
+    fn postgres_storage_serves_wallet_profile() {
         let wallet_env = [
             ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), "wallet".to_owned()),
             (
@@ -1598,11 +1589,9 @@ mod tests {
                 "/tmp/segments".to_owned(),
             ),
         ];
-        let wallet_err =
-            load_ingest_config_with_env(None, IngestConfigOverrides::default(), wallet_env)
-                .err()
-                .map_or_default(|err| err.to_string());
-        assert!(wallet_err.contains("light-wallet"), "{wallet_err}");
+        let wallet =
+            load_ingest_config_with_env(None, IngestConfigOverrides::default(), wallet_env);
+        assert!(wallet.is_ok(), "{:?}", wallet.as_ref().err());
     }
 
     #[test]

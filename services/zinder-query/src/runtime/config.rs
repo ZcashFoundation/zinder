@@ -22,8 +22,9 @@ use zinder_runtime::{
     parse_socket_addr, require_field, resolve_allow_public_bind,
     resolve_canonical_secondary_storage, resolve_engine_ingest_control_reader,
     resolve_ops_listen_addr, resolve_postgres_reader_storage, resolve_postgres_reader_timing,
-    resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
+    resolve_postgres_wallet_reader_storage, resolve_segment_store_settings,
+    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -405,9 +406,9 @@ fn apply_deployment_profile(
                     "the light-wallet profile has no native query on storage.engine = \"rocksdb\"",
                 ));
             }
-            (StorageEngine::Postgres, DeploymentProfile::Wallet | DeploymentProfile::Explorer) => {
+            (StorageEngine::Postgres, DeploymentProfile::Explorer) => {
                 return Err(ConfigError::invalid(format!(
-                    "storage.engine = \"postgres\" serves ChainIndex only and supports the light-wallet profile, not `{}`",
+                    "storage.engine = \"postgres\" does not serve the query role under the `{}` profile",
                     profile.as_str(),
                 )));
             }
@@ -620,19 +621,33 @@ fn resolve_query_stores(
     let wallet_rocksdb_budget =
         resolve_wallet_projection_reader_rocksdb_budget(config.wallet.rocksdb.clone())?;
     if storage_engine == StorageEngine::Postgres {
-        if !config.wallet.is_empty() {
+        if config.wallet.path.is_some()
+            || config.wallet.secondary_path.is_some()
+            || !config.wallet.rocksdb.is_empty()
+        {
             return Err(ConfigError::invalid(
-                "storage.engine = \"postgres\" serves no WalletIndex; remove the [wallet] section",
+                "storage.engine = \"postgres\" reads the wallet from [wallet.postgres]; remove wallet.path, wallet.secondary_path, and [wallet.rocksdb]",
             )
             .into());
         }
+        let wallet_configured = config.deployment.profile == Some(DeploymentProfile::Wallet)
+            || !config.wallet.is_empty();
+        let wallet_section = std::mem::take(&mut config.wallet.postgres);
         let postgres_section = std::mem::take(&mut config.storage.postgres);
         let segment_store_section = std::mem::take(&mut config.storage.segment_store);
+        let wallet_reader = if wallet_configured {
+            Some(resolve_postgres_wallet_reader_storage(
+                &postgres_section,
+                &wallet_section,
+            )?)
+        } else {
+            None
+        };
         return Ok(ResolvedQueryStores {
             storage: resolve_postgres_reader_timing(&config.storage)?,
             postgres: Some(Box::new(QueryPostgresStorage {
                 reader: resolve_postgres_reader_storage(&postgres_section)?,
-                wallet_reader: None,
+                wallet_reader,
                 segment_store: resolve_segment_store_settings(&segment_store_section, false)?,
                 postgres_section,
                 segment_store_section,
