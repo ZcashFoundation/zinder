@@ -86,7 +86,7 @@ async fn broadcasting_signed_transparent_spend_surfaces_through_polling_mempool_
         .map_err(|error| eyre!("could not fetch node-advertised upgrade schedule: {error}"))?;
     let test_key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&schedule),
+        local_network_from_activations(&schedule)?,
     )
     .map_err(|error| eyre!("could not derive test key: {error}"))?;
     let test_address = test_key.address_base58();
@@ -294,7 +294,7 @@ async fn broadcast_ironwood_shielding_spend(
     }
     let test_key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(activations),
+        local_network_from_activations(activations)?,
     )
     .map_err(|error| eyre!("could not derive test key: {error}"))?;
     let coinbase =
@@ -628,7 +628,7 @@ async fn invalidating_block_drops_canonical_tip_and_rebroadcast_resurfaces_mempo
         .map_err(|error| eyre!("could not fetch node-advertised upgrade schedule: {error}"))?;
     let test_key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&schedule),
+        local_network_from_activations(&schedule)?,
     )
     .map_err(|error| eyre!("could not derive test key: {error}"))?;
     let test_address = test_key.address_base58();

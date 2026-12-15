@@ -212,7 +212,7 @@ async fn fixture_transactions(
 ) -> Result<(Vec<Submission>, RawTransaction)> {
     let key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(activations),
+        local_network_from_activations(activations)?,
     )?;
     let recipient = key.scratch_recipient_address(879);
     let outputs: Vec<Output> = serde_json::from_value(

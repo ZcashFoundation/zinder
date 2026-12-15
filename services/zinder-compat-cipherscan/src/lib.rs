@@ -21412,6 +21412,28 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_nu8_transitions_active_upgrade_and_moves_funding_streams_to_lockbox()
+    -> Result<(), CipherscanRestError> {
+        let before_nu8 = derive_chain_subsidy_summary(Network::ZcashMainnet, 3_684_999)?;
+        let from_nu8 = derive_chain_subsidy_summary(Network::ZcashMainnet, 3_685_000)?;
+
+        assert_eq!(before_nu8.active_upgrade, NetworkUpgrade::Nu7);
+        assert_eq!(cipherscan_upgrade_name(before_nu8.active_upgrade), "NU7");
+        assert_eq!(halving_json(&before_nu8)["fundingStreams"], json!(0.04166666));
+        assert_eq!(halving_json(&before_nu8)["lockbox"], json!(0.06249999));
+
+        assert_eq!(from_nu8.active_upgrade, NetworkUpgrade::Nu8);
+        assert_eq!(cipherscan_upgrade_name(from_nu8.active_upgrade), "NU8");
+        assert_eq!(halving_json(&from_nu8)["fundingStreams"], json!(0.0));
+        assert_eq!(halving_json(&from_nu8)["lockbox"], json!(0.10416665));
+        assert_eq!(
+            halving_json(&from_nu8)["minerReward"],
+            halving_json(&before_nu8)["minerReward"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn current_chain_supply_ignores_a_zero_unknown_pool() -> Result<(), CipherscanRestError> {
         let pools = value_pools_with_unknown_pool(0);
 

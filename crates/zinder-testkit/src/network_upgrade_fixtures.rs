@@ -27,7 +27,7 @@
 //!   mempool.
 
 use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
-use zcash_protocol::local_consensus::LocalNetwork;
+use zcash_protocol::local_consensus::{ActivationOrderError, LocalNetwork};
 use zinder_core::{
     BlockHeight as CoreBlockHeight, ConsensusBranchId, NetworkUpgradeActivation,
     NetworkUpgradeActivations,
@@ -122,16 +122,13 @@ pub fn sample_regtest_upgrade_activations() -> NetworkUpgradeActivations {
 /// `NodeSource::fetch_network_upgrade_activations()` and reflect the
 /// node's `getblockchaininfo.upgrades` advertisement.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the advertised activation heights are not monotonically
-/// non-decreasing in canonical upgrade order.
-#[must_use]
-#[allow(
-    clippy::expect_used,
-    reason = "The caller contract requires a LocalNetwork directly, and a non-monotonic activation table is a test-fixture or node-configuration error."
-)]
-pub fn local_network_from_activations(activations: &NetworkUpgradeActivations) -> LocalNetwork {
+/// Returns [`ActivationOrderError`] if the advertised activation heights are
+/// not monotonically non-decreasing in canonical upgrade order.
+pub fn local_network_from_activations(
+    activations: &NetworkUpgradeActivations,
+) -> Result<LocalNetwork, ActivationOrderError> {
     const UPGRADES: [(&str, NetworkUpgrade); 12] = [
         ("Overwinter", NetworkUpgrade::Overwinter),
         ("Sapling", NetworkUpgrade::Sapling),
@@ -157,12 +154,12 @@ pub fn local_network_from_activations(activations: &NetworkUpgradeActivations) -
         .collect();
 
     LocalNetwork::new(&steps)
-        .expect("network upgrade activation heights must be monotonic in upgrade order")
 }
 
 #[cfg(test)]
 mod tests {
     use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters as _};
+    use zcash_protocol::local_consensus::ActivationOrderError;
 
     use super::{local_network_from_activations, sample_regtest_upgrade_activations};
     use zinder_core::{
@@ -171,8 +168,9 @@ mod tests {
     };
 
     #[test]
-    fn local_network_from_activations_preserves_sample_regtest_heights() {
-        let local = local_network_from_activations(&sample_regtest_upgrade_activations());
+    fn local_network_from_activations_preserves_sample_regtest_heights()
+    -> Result<(), ActivationOrderError> {
+        let local = local_network_from_activations(&sample_regtest_upgrade_activations())?;
         assert_eq!(
             local.activation_height(NetworkUpgrade::Overwinter),
             Some(BlockHeight::from_u32(1))
@@ -206,10 +204,10 @@ mod tests {
             Some(BlockHeight::from_u32(703))
         );
         assert_eq!(local.activation_height(NetworkUpgrade::Nu8), None);
+        Ok(())
     }
 
     #[test]
-    #[should_panic(expected = "network upgrade activation heights must be monotonic")]
     #[allow(
         clippy::expect_used,
         reason = "Constructing a fixture activation table with unique branch IDs to test non-monotonic rejection."
@@ -231,6 +229,13 @@ mod tests {
             ],
         )
         .expect("unique branch IDs");
-        let _ = local_network_from_activations(&activations);
+        assert!(matches!(
+            local_network_from_activations(&activations),
+            Err(ActivationOrderError::HeightBelowEarlierUpgrade {
+                upgrade: NetworkUpgrade::Nu6,
+                earlier_upgrade: NetworkUpgrade::Nu5,
+                ..
+            })
+        ));
     }
 }

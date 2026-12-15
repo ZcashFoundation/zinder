@@ -541,10 +541,15 @@ impl std::fmt::Debug for TransparentTestKey {
 /// derive the [`LocalNetwork`] from the running node, via
 /// [`crate::network_upgrade_fixtures::local_network_from_activations`].
 #[must_use]
+#[allow(
+    clippy::expect_used,
+    reason = "sample_regtest_upgrade_activations is a hand-built monotonic fixture."
+)]
 pub fn regtest_local_network() -> LocalNetwork {
     crate::network_upgrade_fixtures::local_network_from_activations(
         &crate::network_upgrade_fixtures::sample_regtest_upgrade_activations(),
     )
+    .expect("sample_regtest_upgrade_activations schedule must be monotonic")
 }
 
 fn zatoshis_from_u64(zats: u64) -> Result<Zatoshis, TransparentSignerError> {
