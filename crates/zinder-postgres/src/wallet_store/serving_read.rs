@@ -9,6 +9,7 @@ use tokio_postgres::types::{ToSql, Type};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, TransactionId, TransparentLockHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
+    wire::{encode_internal_transaction_id, encode_transparent_lock_hash},
 };
 use zinder_wallet_projection::{
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -687,7 +688,7 @@ pub(super) async fn read_address_balances_in_txn(
     let unique: BTreeSet<TransparentLockHash> = addresses.iter().copied().collect();
     let lock_params: Vec<Vec<u8>> = unique
         .iter()
-        .map(|lock_hash| lock_hash.as_bytes().to_vec())
+        .map(|lock_hash| encode_transparent_lock_hash(*lock_hash).to_vec())
         .collect();
     let sql = format!(
         "{} SELECT
@@ -760,7 +761,7 @@ pub(super) async fn read_outpoint_spend_statuses_in_txn(
     }
     let txid_params: Vec<Vec<u8>> = unique
         .iter()
-        .map(|outpoint| outpoint.transaction_id.as_bytes().to_vec())
+        .map(|outpoint| encode_internal_transaction_id(outpoint.transaction_id).to_vec())
         .collect();
     let idx_params: Vec<i64> = unique
         .iter()

@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use zinder_core::{BlockHeight, TransactionId, TransparentLockHash};
+use zinder_core::{
+    BlockHeight, TransactionId, TransparentLockHash,
+    wire::{encode_internal_transaction_id, encode_transparent_lock_hash},
+};
 
 use crate::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
@@ -107,14 +110,14 @@ impl WalletTransitionBatch {
                     WalletProjectionRowFamily::TransparentAddressTransaction,
                     key.as_bytes().to_vec(),
                 ),
-                maybe_txid.map(|txid| txid.as_bytes().to_vec()),
+                maybe_txid.map(|txid| encode_internal_transaction_id(txid).to_vec()),
             );
         }
         for (lock_hash, maybe_balance) in &self.address_balances {
             rows.insert(
                 (
                     WalletProjectionRowFamily::TransparentAddressBalance,
-                    lock_hash.as_bytes().to_vec(),
+                    encode_transparent_lock_hash(*lock_hash).to_vec(),
                 ),
                 maybe_balance.map(|balance| balance.encode_value().to_vec()),
             );
@@ -396,7 +399,7 @@ fn read_encoded_via_typed_reads<R: WalletTransitionRead + ?Sized>(
             Ok(reader
                 .read_address_transaction(tx_key)
                 .map_err(WalletTransitionError::Store)?
-                .map(|txid| txid.as_bytes().to_vec()))
+                .map(|txid| encode_internal_transaction_id(txid).to_vec()))
         }
         WalletProjectionRowFamily::TransparentAddressBalance => {
             let lock_hash = decode_lock_hash_key(key, "transparent_address_balance key")?;
