@@ -1,5 +1,5 @@
 {
-  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). Unified Address validity (ua_valid) is derived from zcash_address 0.15.0 parsing rules and tests; lookup eligibility (lookup_eligible) follows lightwallet-protocol v0.7.0 / zcash/zips#1530 (single 0x04 receiver plus optional valid metadata).",
+  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). The original 74 address strings were written by an independent encoder from the specifications, not by this crate, and the 2 added strings (pq_and_unknown_receiver_revision_0, excess_padding_bits) were generated directly from raw ZIP 316 / Bech32m encoding rules using `f4jumble` and `bech32`. Unified Address validity (ua_valid) is derived per `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with the expected network; lookup eligibility (lookup_eligible) follows lightwallet-protocol v0.7.0 / zcash/zips#1530 (single 0x04 receiver plus optional valid metadata).",
   "max_lookup_length": 256,
   "probe": {
     "main": "tu1jkjhp9mzx0r5t78qpljzgr3s20uyhzdhnthx9mq9xh872zk30fds4tne43ftp89ac3z5cw2yxllvq27pnv7q9kax",

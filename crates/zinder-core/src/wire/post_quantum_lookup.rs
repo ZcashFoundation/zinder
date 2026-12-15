@@ -263,6 +263,11 @@ pub fn parse_post_quantum_lookup(
     if !transparent_including {
         return Err(PostQuantumLookupError::NotTransparentRevision2);
     }
+    // Explicit padding-bit check required while the workspace `zebra-chain`
+    // cohort pins `zcash_address` 0.15.0-pre.1; once it advances to
+    // `zcash_address` 0.15.0 final, `UnifiedAddress::decode` enforces this
+    // check and this call becomes redundant (though retaining it preserves the
+    // distinct `InvalidPadding` error variant).
     checked
         .validate_segwit_padding()
         .map_err(|_| PostQuantumLookupError::InvalidPadding)?;

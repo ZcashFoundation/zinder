@@ -1,14 +1,27 @@
 //! Post-quantum lookup strings against the shared lookup vectors.
 //!
 //! Upstream `zcash_address` 0.15.0 (`zcash/librustzcash`) no longer ships a
-//! standalone `pq_ua_lookup_vectors.json` file; `tests/fixtures/pq_ua_lookup_vectors.json`
-//! derives its Unified Address parsing verdicts (`ua_valid`) from `zcash_address`
-//! 0.15.0's own parsing rules and tests, and its lookup eligibility
-//! (`lookup_eligible`) from `lightwallet-protocol` v0.7.0 / [zcash/zips#1530]'s
-//! strict single-receiver lookup rule: a lookup string contains only a single
-//! post-quantum receiver (`0x04`) plus valid metadata. Companion Orchard or
-//! unrecognized data receivers are refused alongside P2PKH, P2SH, and Sapling
-//! receivers.
+//! standalone `pq_ua_lookup_vectors.json` file. In
+//! `tests/fixtures/pq_ua_lookup_vectors.json`, the original 74 address strings
+//! were written by an independent encoder from the specifications (not by this
+//! crate), and the 2 added strings (`pq_and_unknown_receiver_revision_0`,
+//! `excess_padding_bits`) were generated directly from ZIP 316 / Bech32m rules
+//! using `f4jumble` and `bech32`. Each case's `ua_valid` verdict is derived per
+//! `zcash_address::unified::Address::decode` (0.15.0) on the exact string, with
+//! the expected network (unlike `ZcashAddress::from_str`, which trims
+//! whitespace and does not enforce an expected network on decode). Each case's
+//! `lookup_eligible` verdict follows `lightwallet-protocol` v0.7.0 /
+//! [zcash/zips#1530]'s strict single-receiver lookup rule: a lookup string
+//! contains only a single post-quantum receiver (`0x04`) plus valid metadata,
+//! and companion Orchard or unrecognized data receivers are refused alongside
+//! P2PKH, P2SH, and Sapling receivers.
+//!
+//! Follow-up coverage gap: these tests exercise `lookup_eligible` across all
+//! 76 cases, while `ua_valid` is not currently asserted here. Asserting
+//! `ua_valid` via `zcash_address::unified::Address::decode` is deferred until
+//! the workspace `zebra-chain` cohort moves from `zcash_address` `0.15.0-pre.1`
+//! to `0.15.0` final, because `0.15.0-pre.1` omits Bech32m padding-bit
+//! validation on `nonzero_padding_bits` and `excess_padding_bits`.
 //!
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
