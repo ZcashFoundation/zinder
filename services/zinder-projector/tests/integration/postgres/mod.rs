@@ -50,6 +50,7 @@ use zinder_wallet_projection::{
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
 mod follow;
+mod runtime;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 

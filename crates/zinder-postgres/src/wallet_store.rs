@@ -1510,6 +1510,31 @@ impl PostgresWalletStore {
         write::renew_wallet_writer_fence(&pool, fence, lease_ttl).await
     }
 
+    /// Ensures the PostgreSQL wallet schema and required tables exist, creating
+    /// them when absent and verifying schema compatibility without DDL when
+    /// pre-provisioned.
+    pub async fn ensure_schema_initialized(
+        pool_config: &PostgresPoolConfig,
+        canonical_schema: &str,
+    ) -> Result<(), PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        crate::wallet_schema::ensure_wallet_schema_initialized(&pool, canonical_schema).await
+    }
+
+    /// Inspects `wallet_control` row 1 without requiring `BUILD_STATE_READY`.
+    ///
+    /// Returns `Ok(None)` when the wallet schema or `wallet_control` row 1 does
+    /// not exist yet, and `Ok(Some(control))` for `Building` or `Ready` states.
+    pub async fn inspect_control_state(
+        pool_config: &PostgresPoolConfig,
+        expected_network: Network,
+    ) -> Result<Option<WalletStoreControlRecord>, PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        read::inspect_wallet_control_state(&pool, expected_network).await
+    }
+
     /// Releases `wallet.wallet_writer_fence` if it is still held by `fence`.
     pub async fn release_writer_fence(
         pool_config: &PostgresPoolConfig,
@@ -2001,6 +2026,27 @@ async fn read_encoded_in_txn(
                 .map(|block_hash| block_hash.encode_value().to_vec()))
         }
     }
+}
+
+/// Probes whether `pool_config`'s wallet schema exists and holds a READY
+/// wallet projection for `expected_network`.
+///
+/// An absent schema, missing `wallet_control` row, or `BUILD_STATE_BUILDING`
+/// state reads as `Ok(false)`. A wallet built for another network, schema
+/// version, or encoding version is refused.
+pub async fn probe_ready_wallet_store(
+    pool_config: &PostgresPoolConfig,
+    expected_network: Network,
+) -> Result<bool, PostgresStoreError> {
+    let Some(control) =
+        PostgresWalletStore::inspect_control_state(pool_config, expected_network).await?
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        control.build_state,
+        WalletProjectionBuildState::Ready(_)
+    ))
 }
 
 fn map_postgres_or_contract_error(

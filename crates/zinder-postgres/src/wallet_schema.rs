@@ -56,7 +56,7 @@
 //! `WalletProjectionAccumulator::display_digest()`, preventing unverified
 //! split-brain divergence between a stored digest and `projection_accumulator`.
 
-use tokio_postgres::Transaction;
+use tokio_postgres::{Transaction, types::Type};
 use zinder_core::{Network, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme};
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
@@ -67,6 +67,7 @@ use zinder_wallet_projection::{
 };
 
 use crate::PostgresStoreError;
+use crate::connection::PostgresClientPool;
 use crate::schema::{schema_has_non_fence_rows, validate_schema_name};
 
 /// Durable PostgreSQL physical wallet schema version identifier.
@@ -366,13 +367,124 @@ pub fn render_wallet_schema_ddl(
     Ok(format!(
         "CREATE SCHEMA IF NOT EXISTS {wallet};\n\
          COMMENT ON SCHEMA {wallet} IS 'Zinder wallet projection schema v{WALLET_SCHEMA_FORMAT_VERSION} bound to canonical schema {canonical}';\n\
-         {}\n\
+         {}",
+        render_wallet_tables_ddl(wallet),
+    ))
+}
+
+fn render_wallet_tables_ddl(wallet: &str) -> String {
+    format!(
+        "{}\n\
          {}\n\
          {}",
         render_control_and_fence_ddl(wallet),
         render_settled_tables_ddl(wallet),
         render_live_window_ddl(wallet),
-    ))
+    )
+}
+
+/// Verifies all required wallet projection tables exist or creates them when absent.
+///
+/// Pre-provisioned least-privilege schemas owned by a separate role (where the
+/// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
+pub(crate) async fn ensure_wallet_schema_initialized(
+    pool: &PostgresClientPool,
+    canonical_schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let wallet = validate_postgres_identifier(pool.schema_name(), "wallet schema name")?;
+    let canonical = validate_postgres_identifier(canonical_schema, "canonical schema name")?;
+    if wallet == canonical {
+        return Err(PostgresStoreError::config(format!(
+            "wallet schema '{wallet}' must not match canonical schema '{canonical}'"
+        )));
+    }
+    let probe_name = format!("{wallet}.wallet_control");
+    let exists: Option<String> = pool
+        .query_typed_opt(
+            "checking postgres wallet schema existence",
+            "SELECT to_regclass($1)::text",
+            &[(&probe_name, Type::TEXT)],
+        )
+        .await?
+        .and_then(|row| row.get(0));
+
+    if exists.is_some() {
+        verify_required_wallet_tables_present(pool, wallet).await?;
+        let versions = pool
+            .query_typed_opt(
+                "checking existing wallet schema version",
+                &format!(
+                    "SELECT schema_version, value_encoding_version \
+                     FROM {wallet}.wallet_control WHERE id = 1"
+                ),
+                &[],
+            )
+            .await?;
+        if let Some(row) = versions {
+            let schema_version: i32 = row.get(0);
+            let encoding_version: i32 = row.get(1);
+            if schema_version != WALLET_SCHEMA_FORMAT_VERSION {
+                return Err(PostgresStoreError::admission(format!(
+                    "unsupported wallet schema_version {schema_version}"
+                )));
+            }
+            if encoding_version != i32::from(WALLET_VALUE_ENCODING_VERSION) {
+                return Err(PostgresStoreError::admission(format!(
+                    "unsupported wallet value_encoding_version {encoding_version}"
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    let schema_exists: bool = pool
+        .query_typed_opt(
+            "checking postgres wallet schema namespace existence",
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[(&wallet, Type::TEXT)],
+        )
+        .await?
+        .is_some_and(|row| row.get(0));
+
+    let ddl = if schema_exists {
+        render_wallet_tables_ddl(wallet)
+    } else {
+        render_wallet_schema_ddl(wallet, canonical)?
+    };
+    let wallet_owned = wallet.to_owned();
+    pool.with_write_transaction("initializing postgres wallet schema", move |txn| {
+        Box::pin(async move {
+            txn.batch_execute(&ddl).await.map_err(|err| {
+                PostgresStoreError::sql("initializing postgres wallet schema DDL", &err)
+            })?;
+            require_empty_wallet_store(&txn, &wallet_owned).await?;
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+async fn verify_required_wallet_tables_present(
+    pool: &PostgresClientPool,
+    wallet: &str,
+) -> Result<(), PostgresStoreError> {
+    for table in WALLET_REQUIRED_TABLES {
+        let qualified = format!("{wallet}.{table}");
+        let exists: Option<String> = pool
+            .query_typed_opt(
+                "verifying required postgres wallet table",
+                "SELECT to_regclass($1)::text",
+                &[(&qualified, Type::TEXT)],
+            )
+            .await?
+            .and_then(|row| row.get(0));
+        if exists.is_none() {
+            return Err(PostgresStoreError::admission(format!(
+                "postgres wallet schema '{wallet}' is missing required table '{table}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Renders least-privilege `GRANT`, ownership, and `ALTER DEFAULT PRIVILEGES`

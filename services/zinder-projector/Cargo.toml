@@ -34,6 +34,7 @@ zinder-core.workspace = true
 zinder-postgres.workspace = true
 zinder-rocksdb-bulk-load.workspace = true
 zinder-runtime.workspace = true
+zinder-segment-store.workspace = true
 zinder-store.workspace = true
 zinder-wallet-projection.workspace = true
 zinder-wallet-rocksdb.workspace = true
@@ -48,7 +49,6 @@ secrecy.workspace = true
 tokio = { workspace = true, features = ["process", "test-util"] }
 tokio-postgres.workspace = true
 zinder-ingest.workspace = true
-zinder-segment-store.workspace = true
 zinder-source.workspace = true
 zinder-testkit.workspace = true
 

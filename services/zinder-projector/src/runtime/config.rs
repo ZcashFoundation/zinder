@@ -12,13 +12,17 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile,
     DeploymentSection, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
-    ProjectorBuildSection, ProjectorControlSection, ProjectorFollowSection, ProjectorSection,
-    ResolvedIngestControlReader, SecuritySection, StorageRoleSection, StorageSection,
-    WalletSection, ZinderConfig, derive_canonical_path, derive_canonical_secondary_path,
-    derive_wallet_path, guard_optional_serving_bind, require_field, resolve_allow_public_bind,
-    resolve_canonical_reader_rocksdb_budget, resolve_ingest_control_reader,
-    resolve_manual_raw_blob_retention, resolve_ops_listen_addr,
-    resolve_projector_control_with_data_dir, resolve_wallet_projection_writer_rocksdb_budget,
+    PostgresStorageSection, ProjectorBuildSection, ProjectorControlSection, ProjectorFollowSection,
+    ProjectorSection, ResolvedIngestControlReader, ResolvedPostgresPoolSettings,
+    ResolvedSegmentStoreSettings, SecuritySection, SegmentStoreSection, StorageEngine,
+    StorageRoleSection, StorageSection, WalletPostgresSection, WalletSection, ZinderConfig,
+    derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
+    guard_optional_serving_bind, require_field, resolve_allow_public_bind,
+    resolve_canonical_reader_rocksdb_budget, resolve_engine_ingest_control_reader,
+    resolve_ingest_control_reader, resolve_manual_raw_blob_retention, resolve_ops_listen_addr,
+    resolve_postgres_projector_canonical_reader_storage, resolve_postgres_reader_timing,
+    resolve_postgres_wallet_writer_storage, resolve_projector_control_with_data_dir,
+    resolve_segment_store_settings, resolve_wallet_projection_writer_rocksdb_budget,
     section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_store::{RawBlobRetention, RocksDbResourceBudget};
@@ -47,6 +51,10 @@ pub(crate) const DEFAULT_PARKED_RETENTION_LEASE_DURATION: Duration = Duration::f
 /// Resolved release projector configuration.
 #[derive(Clone, Debug)]
 pub struct ProjectorConfig {
+    /// Selected canonical and wallet storage engine (`rocksdb` or `postgres`).
+    pub storage_engine: StorageEngine,
+    /// Resolved PostgreSQL settings when `storage_engine == StorageEngine::Postgres`.
+    pub postgres: Option<Box<ProjectorPostgresConfig>>,
     /// Coordinated deployment profile, when selected.
     pub profile: Option<DeploymentProfile>,
     /// Target Zcash network.
@@ -101,6 +109,27 @@ impl ProjectorConfig {
         );
         requirements.with_blob_retention(self.expected_canonical_raw_blob_retention)
     }
+}
+
+/// Resolved PostgreSQL and segment-store settings for `zinder-projector`.
+#[derive(Clone, Debug)]
+pub struct ProjectorPostgresConfig {
+    /// Canonical PostgreSQL read pool settings (`[storage.postgres]`).
+    pub canonical_reader: ResolvedPostgresPoolSettings,
+    /// Wallet PostgreSQL write pool settings (`[wallet.postgres]` / `[storage.postgres]`).
+    pub wallet_writer: ResolvedPostgresPoolSettings,
+    /// External immutable settled-segment store settings (`[storage.segment_store]`).
+    pub segment_store: ResolvedSegmentStoreSettings,
+    /// Optional stable wallet writer-fence owner identifier (`wallet.postgres.writer_id`).
+    pub writer_id: Option<String>,
+    /// Canonical poll cadence (`storage.secondary_catchup_interval_ms`, default 250 ms).
+    pub secondary_catchup_interval: Duration,
+    /// Raw `[storage.postgres]` preserved for redacted `--print-config`.
+    pub postgres_section: PostgresStorageSection,
+    /// Raw `[wallet.postgres]` preserved for redacted `--print-config`.
+    pub wallet_postgres_section: WalletPostgresSection,
+    /// Raw `[storage.segment_store]` preserved for redacted `--print-config`.
+    pub segment_store_section: SegmentStoreSection,
 }
 
 /// Bounded resources for one fixed-tip wallet construction.
@@ -322,6 +351,22 @@ pub enum ProjectorError {
         "wallet and current canonical history have no verified common ancestor in the retained undo suffix"
     )]
     CanonicalCommonAncestorUnavailable,
+
+    /// PostgreSQL canonical or wallet store operation failed.
+    #[error(transparent)]
+    PostgresStore(#[from] zinder_postgres::PostgresStoreError),
+
+    /// PostgreSQL wallet cold build failed.
+    #[error(transparent)]
+    PostgresBuild(#[from] crate::postgres_build::PostgresWalletBuildError),
+
+    /// PostgreSQL wallet follow session failed.
+    #[error(transparent)]
+    PostgresFollow(#[from] crate::postgres_follow::PostgresWalletFollowError),
+
+    /// External settled-segment blob store initialization failed.
+    #[error(transparent)]
+    SegmentStore(#[from] zinder_segment_store::SegmentBlobError),
 }
 
 impl From<zinder_wallet_rocksdb::RocksDbWalletError> for ProjectorError {
@@ -480,25 +525,16 @@ fn load_raw_projector_config_from_loader(
 
 /// Renders the complete accepted config shape without exposing auth material.
 pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, ProjectorError> {
+    let (storage, wallet, ingest_control, projector_control) =
+        match (config.storage_engine, config.postgres.as_deref()) {
+            (StorageEngine::Postgres, Some(pg)) => render_postgres_sections(config, pg),
+            _ => render_rocksdb_sections(config),
+        };
     let toml_config = ZinderConfig {
         deployment: DeploymentSection::from_resolved(config.profile),
         network: NetworkSection::from_network(config.network),
-        storage: StorageSection {
-            data_dir: config.storage_data_dir.clone(),
-            path: Some(config.canonical_path.clone()),
-            secondary_path: Some(config.canonical_secondary_path.clone()),
-            full_blocks: config.storage_full_blocks,
-            raw_blob_policy: config
-                .profile
-                .is_none()
-                .then_some(config.expected_canonical_raw_blob_retention),
-            canonical: StorageRoleSection::from_resolved(config.canonical_rocksdb_budget),
-            ..StorageSection::default()
-        },
-        wallet: WalletSection::from_resolved_writer(
-            config.wallet_path.clone(),
-            config.wallet_rocksdb_budget,
-        ),
+        storage,
+        wallet,
         projector: ProjectorSection {
             reorg_window_blocks: Some(config.reorg_window_blocks),
             fence_convergence_timeout_seconds: Some(config.fence_convergence_timeout.as_secs()),
@@ -520,12 +556,8 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
                 ),
             },
         },
-        ingest_control: IngestControlSection::from_reader(&ResolvedIngestControlReader {
-            addr: config.ingest_control_addr.clone(),
-            bearer_token_path: config.ingest_control_bearer_token_path.clone(),
-            bearer_token: config.ingest_control_bearer_token.clone(),
-        }),
-        projector_control: ProjectorControlSection::from_control(&config.projector_control),
+        ingest_control,
+        projector_control,
         ops: OpsSection::from_resolved(config.ops_listen_addr),
         observability: config.observability.clone(),
         security: SecuritySection::from_resolved(config.allow_public_bind),
@@ -534,6 +566,89 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
     toml::to_string(&toml_config)
         .map_err(|source| ConfigError::Render { source })
         .map_err(ProjectorError::from)
+}
+
+fn render_postgres_sections(
+    config: &ProjectorConfig,
+    pg: &ProjectorPostgresConfig,
+) -> (
+    StorageSection,
+    WalletSection,
+    IngestControlSection,
+    ProjectorControlSection,
+) {
+    let has_write_url =
+        pg.postgres_section.write_url.is_some() || pg.postgres_section.write_url_path.is_some();
+    (
+        StorageSection {
+            data_dir: config.storage_data_dir.clone(),
+            full_blocks: config.storage_full_blocks,
+            raw_blob_policy: config
+                .profile
+                .is_none()
+                .then_some(config.expected_canonical_raw_blob_retention),
+            secondary_catchup_interval_ms: Some(
+                u64::try_from(pg.secondary_catchup_interval.as_millis()).unwrap_or(u64::MAX),
+            ),
+            engine: Some(StorageEngine::Postgres),
+            postgres: PostgresStorageSection::from_resolved_redacted(
+                &pg.canonical_reader,
+                &pg.postgres_section,
+                has_write_url,
+            ),
+            segment_store: SegmentStoreSection::from_resolved_redacted(
+                &pg.segment_store,
+                &pg.segment_store_section,
+            ),
+            ..StorageSection::default()
+        },
+        WalletSection {
+            path: None,
+            secondary_path: None,
+            rocksdb: WalletSection::default().rocksdb,
+            postgres: WalletPostgresSection::from_resolved_redacted(
+                &pg.wallet_writer,
+                &pg.wallet_postgres_section,
+                true,
+            ),
+        },
+        IngestControlSection::default(),
+        ProjectorControlSection::default(),
+    )
+}
+
+fn render_rocksdb_sections(
+    config: &ProjectorConfig,
+) -> (
+    StorageSection,
+    WalletSection,
+    IngestControlSection,
+    ProjectorControlSection,
+) {
+    (
+        StorageSection {
+            data_dir: config.storage_data_dir.clone(),
+            path: Some(config.canonical_path.clone()),
+            secondary_path: Some(config.canonical_secondary_path.clone()),
+            full_blocks: config.storage_full_blocks,
+            raw_blob_policy: config
+                .profile
+                .is_none()
+                .then_some(config.expected_canonical_raw_blob_retention),
+            canonical: StorageRoleSection::from_resolved(config.canonical_rocksdb_budget),
+            ..StorageSection::default()
+        },
+        WalletSection::from_resolved_writer(
+            config.wallet_path.clone(),
+            config.wallet_rocksdb_budget,
+        ),
+        IngestControlSection::from_reader(&ResolvedIngestControlReader {
+            addr: config.ingest_control_addr.clone(),
+            bearer_token_path: config.ingest_control_bearer_token_path.clone(),
+            bearer_token: config.ingest_control_bearer_token.clone(),
+        }),
+        ProjectorControlSection::from_control(&config.projector_control),
+    )
 }
 
 fn resolve_projector_paths(
@@ -564,11 +679,9 @@ fn resolve_projector_paths(
 pub fn resolve_projector_config_from_raw(
     mut raw: ZinderConfig,
 ) -> Result<ProjectorConfig, ProjectorError> {
+    let storage_engine = raw.storage.engine.unwrap_or_default();
     let profile = raw.deployment.profile;
-    let network = raw.network.resolve()?;
-    let (canonical_path, canonical_secondary_path, wallet_path) =
-        resolve_projector_paths(&mut raw.storage, raw.wallet.path)?;
-    let storage_data_dir = raw.storage.data_dir;
+    let network = std::mem::take(&mut raw.network).resolve()?;
     let storage_full_blocks = raw.storage.full_blocks;
     let expected_canonical_raw_blob_retention = resolve_expected_raw_blob_retention(
         profile,
@@ -576,9 +689,14 @@ pub fn resolve_projector_config_from_raw(
         raw.storage.raw_blob_policy,
     )?;
     let canonical_rocksdb_budget =
-        resolve_canonical_reader_rocksdb_budget(raw.storage.canonical.rocksdb)?;
+        resolve_canonical_reader_rocksdb_budget(raw.storage.canonical.rocksdb.clone())?;
     let wallet_rocksdb_budget =
-        resolve_wallet_projection_writer_rocksdb_budget(raw.wallet.rocksdb)?;
+        resolve_wallet_projection_writer_rocksdb_budget(raw.wallet.rocksdb.clone())?;
+    let resolved_backend = if storage_engine == StorageEngine::Postgres {
+        resolve_postgres_backend_config(&mut raw, storage_engine)?
+    } else {
+        resolve_rocksdb_backend_config(&mut raw)?
+    };
     let reorg_window_blocks = require_nonzero_u32(
         raw.projector
             .reorg_window_blocks
@@ -593,11 +711,6 @@ pub fn resolve_projector_config_from_raw(
     )?;
     let build = resolve_build_config(&raw.projector.build)?;
     let follow = resolve_follow_config(&raw.projector.follow)?;
-    let ingest_control = resolve_ingest_control_reader(raw.ingest_control)?;
-    let projector_control = resolve_projector_control_with_data_dir(
-        raw.projector_control,
-        storage_data_dir.as_deref(),
-    )?;
     let ops_listen_addr = resolve_ops_listen_addr(raw.ops)?;
     let allow_public_bind = resolve_allow_public_bind(SecuritySection {
         allow_public_bind: Some(
@@ -609,27 +722,118 @@ pub fn resolve_projector_config_from_raw(
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
 
     Ok(ProjectorConfig {
+        storage_engine,
+        postgres: resolved_backend.postgres,
         profile,
         network,
-        storage_data_dir,
-        canonical_path,
-        canonical_secondary_path,
+        storage_data_dir: resolved_backend.storage_data_dir,
+        canonical_path: resolved_backend.canonical_path,
+        canonical_secondary_path: resolved_backend.canonical_secondary_path,
         storage_full_blocks,
         expected_canonical_raw_blob_retention,
-        wallet_path,
+        wallet_path: resolved_backend.wallet_path,
         canonical_rocksdb_budget,
         wallet_rocksdb_budget,
         reorg_window_blocks,
         fence_convergence_timeout: Duration::from_secs(fence_convergence_timeout_seconds),
         build,
         follow,
-        ingest_control_addr: ingest_control.addr,
-        ingest_control_bearer_token_path: ingest_control.bearer_token_path,
-        ingest_control_bearer_token: ingest_control.bearer_token,
-        projector_control,
+        ingest_control_addr: resolved_backend.ingest_control.addr,
+        ingest_control_bearer_token_path: resolved_backend.ingest_control.bearer_token_path,
+        ingest_control_bearer_token: resolved_backend.ingest_control.bearer_token,
+        projector_control: resolved_backend.projector_control,
         ops_listen_addr,
         observability: raw.observability,
         allow_public_bind,
+    })
+}
+
+struct ResolvedProjectorBackend {
+    storage_data_dir: Option<PathBuf>,
+    canonical_path: PathBuf,
+    canonical_secondary_path: PathBuf,
+    wallet_path: PathBuf,
+    postgres: Option<Box<ProjectorPostgresConfig>>,
+    ingest_control: ResolvedIngestControlReader,
+    projector_control: zinder_runtime::ResolvedProjectorControl,
+}
+
+fn resolve_postgres_backend_config(
+    raw: &mut ZinderConfig,
+    storage_engine: StorageEngine,
+) -> Result<ResolvedProjectorBackend, ProjectorError> {
+    let _ignored_ingest_control = resolve_engine_ingest_control_reader(
+        storage_engine,
+        std::mem::take(&mut raw.ingest_control),
+    )?;
+    if matches!(
+        raw.projector_control.listen_addr,
+        zinder_runtime::Toggle::Enabled(_)
+    ) {
+        return Err(ConfigError::invalid(
+            "projector_control is not supported with storage.engine = \"postgres\"",
+        )
+        .into());
+    }
+    let storage_data_dir = validate_optional_data_dir(raw.storage.data_dir.take())?;
+    let timing = resolve_postgres_reader_timing(&raw.storage)?;
+    let postgres_section = std::mem::take(&mut raw.storage.postgres);
+    let wallet_postgres_section = std::mem::take(&mut raw.wallet.postgres);
+    let segment_store_section = std::mem::take(&mut raw.storage.segment_store);
+    let canonical_reader = resolve_postgres_projector_canonical_reader_storage(&postgres_section)?;
+    let wallet_writer =
+        resolve_postgres_wallet_writer_storage(&postgres_section, &wallet_postgres_section)?;
+    let segment_store = resolve_segment_store_settings(&segment_store_section, false)?;
+    let writer_id = wallet_postgres_section.writer_id.clone();
+    let postgres = ProjectorPostgresConfig {
+        canonical_reader,
+        wallet_writer,
+        segment_store,
+        writer_id,
+        secondary_catchup_interval: timing.secondary_catchup_interval,
+        postgres_section,
+        wallet_postgres_section,
+        segment_store_section,
+    };
+    let ingest_control = ResolvedIngestControlReader {
+        addr: String::new(),
+        bearer_token_path: None,
+        bearer_token: None,
+    };
+    let projector_control = resolve_projector_control_with_data_dir(
+        ProjectorControlSection::default(),
+        storage_data_dir.as_deref(),
+    )?;
+    Ok(ResolvedProjectorBackend {
+        storage_data_dir,
+        canonical_path: PathBuf::new(),
+        canonical_secondary_path: PathBuf::new(),
+        wallet_path: PathBuf::new(),
+        postgres: Some(Box::new(postgres)),
+        ingest_control,
+        projector_control,
+    })
+}
+
+fn resolve_rocksdb_backend_config(
+    raw: &mut ZinderConfig,
+) -> Result<ResolvedProjectorBackend, ProjectorError> {
+    let (canonical_path, canonical_secondary_path, wallet_path) =
+        resolve_projector_paths(&mut raw.storage, raw.wallet.path.take())?;
+    let storage_data_dir = raw.storage.data_dir.take();
+    let ingest_control = resolve_ingest_control_reader(std::mem::take(&mut raw.ingest_control))?;
+    let projector_control = resolve_projector_control_with_data_dir(
+        std::mem::take(&mut raw.projector_control),
+        storage_data_dir.as_deref(),
+    )?;
+    Ok(ResolvedProjectorBackend {
+        storage_data_dir,
+        canonical_path,
+        canonical_secondary_path,
+        wallet_path,
+        postgres: None,
+        ingest_control,
+        projector_control,
     })
 }
 
@@ -1041,6 +1245,137 @@ mod tests {
             .and_then(std::error::Error::source)
             .ok_or("canonical secondary open failure should preserve nested RocksDB source")?;
         assert_eq!(nested_source.to_string(), rocks_message);
+        Ok(())
+    }
+
+    fn base_postgres_projector_env() -> Vec<(String, String)> {
+        vec![
+            (
+                "ZINDER_NETWORK__NAME".to_owned(),
+                "zcash-regtest".to_owned(),
+            ),
+            ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
+            (
+                "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
+                "postgres://canon_ro:secret-ro@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__POSTGRES__WRITE_URL".to_owned(),
+                "postgres://canon_rw:secret-rw@127.0.0.1:5432/zinder".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__BACKEND".to_owned(),
+                "fs".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SEGMENT_STORE__PATH".to_owned(),
+                "/tmp/zinder-segments".to_owned(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn postgres_config_reuses_storage_urls_and_redacts_rendered_toml()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use secrecy::ExposeSecret as _;
+
+        let loaded = super::load_projector_config_with_env(
+            None,
+            super::ProjectorConfigOverrides::default(),
+            base_postgres_projector_env(),
+        )?;
+        assert_eq!(
+            loaded.storage_engine,
+            zinder_runtime::StorageEngine::Postgres
+        );
+        let pg = loaded
+            .postgres
+            .as_deref()
+            .ok_or("expected resolved postgres projector config")?;
+        assert_eq!(
+            pg.canonical_reader.schema_name,
+            zinder_runtime::DEFAULT_POSTGRES_SCHEMA
+        );
+        assert_eq!(
+            pg.wallet_writer.schema_name,
+            zinder_runtime::DEFAULT_WALLET_POSTGRES_SCHEMA
+        );
+        assert_eq!(
+            pg.canonical_reader.database_url.expose_secret(),
+            "postgres://canon_ro:secret-ro@127.0.0.1:5432/zinder"
+        );
+        assert_eq!(
+            pg.wallet_writer.database_url.expose_secret(),
+            "postgres://canon_rw:secret-rw@127.0.0.1:5432/zinder"
+        );
+
+        let rendered = super::projector_config_toml(&loaded)?;
+        assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        assert!(rendered.contains("schema = \"wallet\""), "{rendered}");
+        assert!(!rendered.contains("secret-ro"), "{rendered}");
+        assert!(!rendered.contains("secret-rw"), "{rendered}");
+        assert!(!rendered.contains("ingest_control"), "{rendered}");
+        assert!(!rendered.contains("wallet_rocksdb"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_config_rejects_same_wallet_and_canonical_schema_or_ingest_control() {
+        let mut same_schema = base_postgres_projector_env();
+        same_schema.push((
+            "ZINDER_WALLET__POSTGRES__SCHEMA".to_owned(),
+            "zinder_canonical".to_owned(),
+        ));
+        let same_err = super::load_projector_config_with_env(
+            None,
+            super::ProjectorConfigOverrides::default(),
+            same_schema,
+        )
+        .err()
+        .map_or_default(|err| err.to_string());
+        assert!(same_err.contains("must not reuse"), "{same_err}");
+
+        let mut with_ingest_control = base_postgres_projector_env();
+        with_ingest_control.push((
+            "ZINDER_INGEST_CONTROL__ADDR".to_owned(),
+            "http://127.0.0.1:9100".to_owned(),
+        ));
+        assert!(
+            super::load_projector_config_with_env(
+                None,
+                super::ProjectorConfigOverrides::default(),
+                with_ingest_control,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rocksdb_config_resolution_keeps_local_paths_and_leaves_postgres_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let data_dir = scratch.path().join("zinder-data");
+        let loaded = super::load_projector_config_with_env(
+            None,
+            super::ProjectorConfigOverrides::default(),
+            [
+                (
+                    "ZINDER_NETWORK__NAME".to_owned(),
+                    "zcash-regtest".to_owned(),
+                ),
+                (
+                    "ZINDER_STORAGE__DATA_DIR".to_owned(),
+                    data_dir.display().to_string(),
+                ),
+            ],
+        )?;
+        assert_eq!(
+            loaded.storage_engine,
+            zinder_runtime::StorageEngine::Rocksdb
+        );
+        assert!(loaded.postgres.is_none());
+        assert_eq!(loaded.canonical_path, data_dir.join("canonical"));
+        assert_eq!(loaded.wallet_path, data_dir.join("wallet"));
         Ok(())
     }
 }

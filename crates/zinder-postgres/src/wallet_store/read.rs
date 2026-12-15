@@ -386,6 +386,49 @@ fn validate_fork_row(
     Ok(settled_height)
 }
 
+pub(crate) async fn inspect_wallet_control_state(
+    pool: &PostgresClientPool,
+    expected_network: Network,
+) -> Result<Option<WalletStoreControlRecord>, PostgresStoreError> {
+    let schema = pool.schema_name().to_owned();
+    pool.with_read_transaction("inspecting postgres wallet control state", move |txn| {
+        Box::pin(async move {
+            let control = read_wallet_control_opt_in_txn(&txn, &schema, expected_network).await?;
+            Ok((txn, control))
+        })
+    })
+    .await
+}
+
+async fn read_wallet_control_opt_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    expected_network: Network,
+) -> Result<Option<WalletStoreControlRecord>, PostgresStoreError> {
+    let table_name = format!("{schema}.wallet_control");
+    let exists: Option<String> = txn
+        .query_typed_one("SELECT to_regclass($1)::text", &[(&table_name, Type::TEXT)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("probing wallet_control existence", &err))?
+        .get(0);
+    if exists.is_none() {
+        return Ok(None);
+    }
+
+    let Some(row) = txn
+        .query_typed_opt(
+            &format!("SELECT * FROM {schema}.wallet_control WHERE id = 1"),
+            &[],
+        )
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading wallet_control row", &err))?
+    else {
+        return Ok(None);
+    };
+
+    decode_control_row(&row, expected_network).map(Some)
+}
+
 pub(crate) async fn admit_wallet_snapshot(
     pool: &PostgresClientPool,
     expected_network: Network,
@@ -394,28 +437,11 @@ pub(crate) async fn admit_wallet_snapshot(
     let schema = pool.schema_name().to_owned();
     pool.with_read_transaction("admitting postgres wallet snapshot", move |txn| {
         Box::pin(async move {
-            let table_name = format!("{schema}.wallet_control");
-            let exists: Option<String> = txn
-                .query_typed_one("SELECT to_regclass($1)::text", &[(&table_name, Type::TEXT)])
-                .await
-                .map_err(|err| PostgresStoreError::sql("probing wallet_control existence", &err))?
-                .get(0);
-            if exists.is_none() {
-                return Err(PostgresStoreError::StoreNotReady { schema });
-            }
-
-            let row = txn
-                .query_typed_opt(
-                    &format!("SELECT * FROM {schema}.wallet_control WHERE id = 1"),
-                    &[],
-                )
-                .await
-                .map_err(|err| PostgresStoreError::sql("reading wallet_control row", &err))?
+            let control = read_wallet_control_opt_in_txn(&txn, &schema, expected_network)
+                .await?
                 .ok_or_else(|| PostgresStoreError::StoreNotReady {
                     schema: schema.clone(),
                 })?;
-
-            let control = decode_control_row(&row, expected_network)?;
             let WalletProjectionBuildState::Ready(ready) = &control.build_state else {
                 return Err(PostgresStoreError::StoreNotReady { schema });
             };

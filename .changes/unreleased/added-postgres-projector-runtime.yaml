@@ -1,0 +1,6 @@
+kind: added
+body: The `zinder-projector` runtime and `zinder` supervisor now support PostgreSQL storage via `[wallet.postgres]` settings (`schema`, `read_url`/`read_url_path`, `write_url`/`write_url_path`, and `writer_id`). When `storage.engine = "postgres"`, `zinder-projector` builds empty or interrupted `BUILDING` schemas, runs continuous following on `READY` schemas while heartbeating the wallet writer fence, publishes readiness, releases the fence on exit, and launches as part of PostgreSQL `wallet` index planning ahead of wallet readers.
+time: 2026-12-15T21:05:00Z
+custom:
+    Bump: minor
+    Upgrade: compatible

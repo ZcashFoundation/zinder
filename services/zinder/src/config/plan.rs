@@ -9,7 +9,8 @@ use zinder_runtime::{
     ResolvedPostgresPoolSettings, StorageEngine, StorageSection, Toggle, WalletSection,
     ZinderConfig, derive_canonical_path, derive_checkpoints_path, derive_wallet_path,
     guard_optional_serving_bind, parse_socket_addr, resolve_allow_public_bind,
-    resolve_ops_listen_addr, resolve_postgres_reader_storage, section_defaults::DEFAULT_DATA_DIR,
+    resolve_ops_listen_addr, resolve_postgres_reader_storage,
+    resolve_postgres_wallet_reader_storage, section_defaults::DEFAULT_DATA_DIR,
     validate_optional_data_dir,
 };
 
@@ -86,6 +87,7 @@ pub(super) fn build_supervision_plan(
         network: wiring.network,
         storage_engine: wiring.storage_engine,
         postgres_reader_pool: wiring.postgres_reader_pool,
+        postgres_wallet_reader_pool: wiring.postgres_wallet_reader_pool,
         ops_listen_addr: wiring.ops_listen_addr,
         full_blocks: wiring.full_blocks,
         canonical_path: wiring.canonical_path,
@@ -205,9 +207,10 @@ fn active_roles_for(
                 SupervisorMode::Index,
                 DeploymentProfile::LightWallet | DeploymentProfile::Explorer,
             ) => Ok(vec![ServiceRole::Ingest]),
-            // `PostgreSQL` holds no wallet projection, so its query serves
-            // `ChainIndex` alone.
-            (SupervisorMode::Serve, DeploymentProfile::LightWallet) => {
+            (SupervisorMode::Index, DeploymentProfile::Wallet) => {
+                Ok(vec![ServiceRole::Ingest, ServiceRole::Projector])
+            }
+            (SupervisorMode::Serve, DeploymentProfile::LightWallet | DeploymentProfile::Wallet) => {
                 Ok(vec![ServiceRole::Query, ServiceRole::CompatLightwalletd])
             }
             (SupervisorMode::Serve, DeploymentProfile::Explorer) => Ok(vec![ServiceRole::Explorer]),
@@ -273,6 +276,7 @@ fn active_roles_for(
 
 struct StorageControlWiring {
     postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    postgres_wallet_reader_pool: Option<ResolvedPostgresPoolSettings>,
     canonical_path: PathBuf,
     wallet_path: Option<PathBuf>,
     secondary_base: Option<PathBuf>,
@@ -294,8 +298,18 @@ fn derive_storage_control_wiring(
         let postgres_reader_pool = (scope.mode == SupervisorMode::Serve)
             .then(|| resolve_postgres_reader_storage(&base.storage.postgres))
             .transpose()?;
+        let postgres_wallet_reader_pool = (scope.mode == SupervisorMode::Serve
+            && profile == DeploymentProfile::Wallet)
+            .then(|| {
+                resolve_postgres_wallet_reader_storage(
+                    &base.storage.postgres,
+                    &base.wallet.postgres,
+                )
+            })
+            .transpose()?;
         return Ok(StorageControlWiring {
             postgres_reader_pool,
+            postgres_wallet_reader_pool,
             canonical_path: PathBuf::new(),
             wallet_path: None,
             secondary_base: None,
@@ -316,6 +330,7 @@ fn derive_storage_control_wiring(
         generate_internal_tokens(base, co_supervised)?;
     Ok(StorageControlWiring {
         postgres_reader_pool: None,
+        postgres_wallet_reader_pool: None,
         canonical_path,
         wallet_path,
         secondary_base,
@@ -349,7 +364,8 @@ fn derive_wiring(
     )?;
     let generated_projector_token = generate_projector_control_token(
         base,
-        reads_section(active_roles, RoleSection::ProjectorControl),
+        storage_engine != StorageEngine::Postgres
+            && reads_section(active_roles, RoleSection::ProjectorControl),
     )?;
     let (query_listen_addr, explorer_listen_addr) = resolve_explorer_endpoints(base, active_roles)?;
 
@@ -358,6 +374,7 @@ fn derive_wiring(
         network,
         storage_engine,
         postgres_reader_pool: sc.postgres_reader_pool,
+        postgres_wallet_reader_pool: sc.postgres_wallet_reader_pool,
         ops_listen_addr,
         full_blocks,
         effective_data_dir,
@@ -565,4 +582,36 @@ fn prune_empty_tables(table: &mut toml::Table) {
             true
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_active_roles_launch_projector_in_index_and_readers_in_serve()
+    -> Result<(), UnifiedConfigError> {
+        let index_roles = active_roles_for(
+            SupervisorMode::Index,
+            DeploymentProfile::Wallet,
+            false,
+            StorageEngine::Postgres,
+        )?;
+        assert_eq!(
+            index_roles,
+            vec![ServiceRole::Ingest, ServiceRole::Projector]
+        );
+
+        let serve_roles = active_roles_for(
+            SupervisorMode::Serve,
+            DeploymentProfile::Wallet,
+            true,
+            StorageEngine::Postgres,
+        )?;
+        assert_eq!(
+            serve_roles,
+            vec![ServiceRole::Query, ServiceRole::CompatLightwalletd]
+        );
+        Ok(())
+    }
 }

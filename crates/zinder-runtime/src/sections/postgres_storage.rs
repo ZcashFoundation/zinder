@@ -22,6 +22,8 @@ use crate::{ConfigError, RedactedUrl, SecretInput, validate_optional_path};
 
 /// Default PostgreSQL schema hosting Zinder canonical tables.
 pub const DEFAULT_POSTGRES_SCHEMA: &str = "zinder_canonical";
+/// Default PostgreSQL schema hosting Zinder wallet projection tables.
+pub const DEFAULT_WALLET_POSTGRES_SCHEMA: &str = "wallet";
 /// Default PostgreSQL connection pool size per process.
 pub const DEFAULT_POSTGRES_MAX_CONNECTIONS: u16 = 8;
 /// Default PostgreSQL TCP/TLS dial timeout in milliseconds.
@@ -250,6 +252,75 @@ impl PostgresStorageSection {
     }
 }
 
+/// `[wallet.postgres]` configuration section for PostgreSQL wallet projection
+/// construction, following, and serving reads.
+///
+/// Unset connection URLs reuse `[storage.postgres]` URLs, while
+/// [`Self::schema`] defaults to `"wallet"` and must stay distinct from
+/// `[storage.postgres].schema`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WalletPostgresSection {
+    /// Read-only PostgreSQL URL (`postgres://...`) override for wallet readers. Mutually exclusive with `read_url_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_url: Option<SecretInput>,
+    /// File path containing the read-only PostgreSQL URL override for wallet readers. Mutually exclusive with `read_url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_url_path: Option<PathBuf>,
+    /// Read-write PostgreSQL URL (`postgres://...`) override for `zinder-projector`. Mutually exclusive with `write_url_path` and rejected in `--readers-only`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_url: Option<SecretInput>,
+    /// File path containing the read-write PostgreSQL URL override for `zinder-projector`. Mutually exclusive with `write_url` and rejected in `--readers-only`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_url_path: Option<PathBuf>,
+    /// Stable identifier for one wallet projector writer slot across restarts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<String>,
+    /// PostgreSQL schema owning `zinder` wallet projection tables. Defaults to `wallet`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+impl WalletPostgresSection {
+    /// Reports whether every field in `[wallet.postgres]` is unset.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.read_url.is_none()
+            && self.read_url_path.is_none()
+            && self.write_url.is_none()
+            && self.write_url_path.is_none()
+            && self.writer_id.is_none()
+            && self.schema.is_none()
+    }
+
+    /// Builds a redacted `[wallet.postgres]` view for `--print-config` output.
+    #[must_use]
+    pub fn from_resolved_redacted(
+        resolved: &ResolvedPostgresPoolSettings,
+        source: &Self,
+        is_writer: bool,
+    ) -> Self {
+        let mut rendered = Self {
+            schema: Some(resolved.schema_name.clone()),
+            ..Self::default()
+        };
+        if is_writer {
+            rendered.writer_id.clone_from(&source.writer_id);
+            if source.write_url.is_some() {
+                rendered.write_url = Some(SecretInput::redacted_placeholder());
+            } else {
+                rendered.write_url_path.clone_from(&source.write_url_path);
+            }
+        }
+        if source.read_url.is_some() {
+            rendered.read_url = Some(SecretInput::redacted_placeholder());
+        } else {
+            rendered.read_url_path.clone_from(&source.read_url_path);
+        }
+        rendered
+    }
+}
+
 /// `[storage.segment_store]` configuration section selecting external immutable
 /// settled-segment object storage (`fs`, `s3`, or `http`).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -432,13 +503,7 @@ pub enum ResolvedSegmentStoreSettings {
 pub fn resolve_postgres_writer_storage(
     section: &PostgresStorageSection,
 ) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
-    if let Some(id) = &section.writer_id
-        && (id.is_empty() || id.trim() != id || id.contains(char::is_control))
-    {
-        return Err(ConfigError::invalid(
-            "storage.postgres.writer_id must be nonempty and contain no control characters or surrounding whitespace",
-        ));
-    }
+    validate_optional_writer_id(section.writer_id.as_deref(), "storage.postgres.writer_id")?;
     let database_url = resolve_required_secret(
         section.write_url.as_ref(),
         section.write_url_path.as_deref(),
@@ -459,6 +524,154 @@ pub fn resolve_postgres_reader_storage(
         "storage.postgres.read_url_path",
     )?;
     resolve_postgres_common(section, database_url)
+}
+
+/// Resolves canonical reader-role PostgreSQL pool settings for `zinder-projector`.
+///
+/// Uses `storage.postgres.read_url*` when configured, falling back to
+/// `storage.postgres.write_url*` when `read_url*` is omitted so single-credential
+/// writer topologies do not need to duplicate the URL.
+pub fn resolve_postgres_projector_canonical_reader_storage(
+    section: &PostgresStorageSection,
+) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    let read_override = resolve_optional_secret(
+        section.read_url.as_ref(),
+        section.read_url_path.as_deref(),
+        "storage.postgres.read_url",
+        "storage.postgres.read_url_path",
+    )?;
+    let database_url = match read_override {
+        Some(url) => url,
+        None => resolve_required_secret(
+            section.write_url.as_ref(),
+            section.write_url_path.as_deref(),
+            "storage.postgres.read_url",
+            "storage.postgres.write_url_path",
+        )?,
+    };
+    resolve_postgres_common(section, database_url)
+}
+
+/// Resolves wallet writer-role PostgreSQL pool settings (`wallet.postgres.*`
+/// overriding `storage.postgres.*`, with a distinct wallet schema).
+pub fn resolve_postgres_wallet_writer_storage(
+    storage: &PostgresStorageSection,
+    wallet: &WalletPostgresSection,
+) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    validate_optional_writer_id(wallet.writer_id.as_deref(), "wallet.postgres.writer_id")?;
+    let wallet_schema = resolve_postgres_wallet_schema(storage, wallet)?;
+    let override_url = resolve_optional_secret(
+        wallet.write_url.as_ref(),
+        wallet.write_url_path.as_deref(),
+        "wallet.postgres.write_url",
+        "wallet.postgres.write_url_path",
+    )?;
+    let database_url = match override_url {
+        Some(url) => url,
+        None => resolve_required_secret(
+            storage.write_url.as_ref(),
+            storage.write_url_path.as_deref(),
+            "wallet.postgres.write_url",
+            "storage.postgres.write_url_path",
+        )?,
+    };
+    let mut resolved = resolve_postgres_common(storage, database_url)?;
+    resolved.schema_name = wallet_schema;
+    Ok(resolved)
+}
+
+/// Resolves wallet reader-role PostgreSQL pool settings (`wallet.postgres.*`
+/// overriding `storage.postgres.*`, with a distinct wallet schema).
+pub fn resolve_postgres_wallet_reader_storage(
+    storage: &PostgresStorageSection,
+    wallet: &WalletPostgresSection,
+) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    let wallet_schema = resolve_postgres_wallet_schema(storage, wallet)?;
+    let override_url = resolve_optional_secret(
+        wallet.read_url.as_ref(),
+        wallet.read_url_path.as_deref(),
+        "wallet.postgres.read_url",
+        "wallet.postgres.read_url_path",
+    )?;
+    let database_url = match override_url {
+        Some(url) => url,
+        None => resolve_required_secret(
+            storage.read_url.as_ref(),
+            storage.read_url_path.as_deref(),
+            "wallet.postgres.read_url",
+            "storage.postgres.read_url_path",
+        )?,
+    };
+    let mut resolved = resolve_postgres_common(storage, database_url)?;
+    resolved.schema_name = wallet_schema;
+    Ok(resolved)
+}
+
+fn resolve_postgres_wallet_schema(
+    storage: &PostgresStorageSection,
+    wallet: &WalletPostgresSection,
+) -> Result<String, ConfigError> {
+    let canonical_schema = storage
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(DEFAULT_POSTGRES_SCHEMA);
+    let wallet_schema = match wallet.schema.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::invalid(
+                    "wallet.postgres.schema must not be empty",
+                ));
+            }
+            trimmed
+        }
+        None => DEFAULT_WALLET_POSTGRES_SCHEMA,
+    };
+    validate_postgres_schema_name(wallet_schema, "wallet.postgres.schema")?;
+    if wallet_schema == canonical_schema {
+        return Err(ConfigError::invalid(format!(
+            "wallet.postgres.schema ({wallet_schema:?}) must not reuse the canonical schema ({canonical_schema:?})"
+        )));
+    }
+    Ok(wallet_schema.to_owned())
+}
+
+fn validate_postgres_schema_name(raw: &str, field: &'static str) -> Result<(), ConfigError> {
+    let valid_len = (1..=63).contains(&raw.len());
+    let valid_first = raw
+        .bytes()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_lowercase() || ch == b'_');
+    let valid_rest = raw
+        .bytes()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'_');
+    if !valid_len || !valid_first || !valid_rest {
+        return Err(ConfigError::invalid(format!(
+            "{field} '{raw}' must be a lowercase ASCII PostgreSQL identifier ^[a-z_][a-z0-9_]{{0,62}}$"
+        )));
+    }
+    if raw.starts_with("pg_") || raw == "information_schema" {
+        return Err(ConfigError::invalid(format!(
+            "{field} '{raw}' targets a reserved PostgreSQL namespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_writer_id(
+    writer_id: Option<&str>,
+    field: &'static str,
+) -> Result<(), ConfigError> {
+    if let Some(id) = writer_id
+        && (id.is_empty() || id.trim() != id || id.contains(char::is_control))
+    {
+        return Err(ConfigError::invalid(format!(
+            "{field} must be nonempty and contain no control characters or surrounding whitespace"
+        )));
+    }
+    Ok(())
 }
 
 /// Resolves external settled-segment store settings from [`SegmentStoreSection`].
@@ -693,5 +906,128 @@ fn resolve_optional_secret(
             Ok(Some(SecretString::from(trimmed.to_owned())))
         }
         (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::ExposeSecret as _;
+
+    use super::*;
+
+    fn base_storage_section() -> Result<PostgresStorageSection, ConfigError> {
+        Ok(PostgresStorageSection {
+            read_url: Some(
+                SecretInput::new("postgres://canon_ro@127.0.0.1:5432/zinder")
+                    .map_err(ConfigError::invalid)?,
+            ),
+            write_url: Some(
+                SecretInput::new("postgres://canon_rw@127.0.0.1:5432/zinder")
+                    .map_err(ConfigError::invalid)?,
+            ),
+            ..PostgresStorageSection::default()
+        })
+    }
+
+    #[test]
+    fn wallet_postgres_reuses_storage_urls_and_defaults_schema_to_wallet() -> Result<(), ConfigError>
+    {
+        let storage = base_storage_section()?;
+        let wallet = WalletPostgresSection::default();
+
+        let writer = resolve_postgres_wallet_writer_storage(&storage, &wallet)?;
+        assert_eq!(writer.schema_name, DEFAULT_WALLET_POSTGRES_SCHEMA);
+        assert_eq!(
+            writer.database_url.expose_secret(),
+            "postgres://canon_rw@127.0.0.1:5432/zinder"
+        );
+
+        let reader = resolve_postgres_wallet_reader_storage(&storage, &wallet)?;
+        assert_eq!(reader.schema_name, DEFAULT_WALLET_POSTGRES_SCHEMA);
+        assert_eq!(
+            reader.database_url.expose_secret(),
+            "postgres://canon_ro@127.0.0.1:5432/zinder"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_postgres_url_overrides_take_precedence() -> Result<(), ConfigError> {
+        let storage = base_storage_section()?;
+        let wallet = WalletPostgresSection {
+            read_url: Some(
+                SecretInput::new("postgres://wallet_ro@127.0.0.1:5433/wallet_db")
+                    .map_err(ConfigError::invalid)?,
+            ),
+            write_url: Some(
+                SecretInput::new("postgres://wallet_rw@127.0.0.1:5433/wallet_db")
+                    .map_err(ConfigError::invalid)?,
+            ),
+            schema: Some("custom_wallet".to_owned()),
+            writer_id: Some("wallet-slot-1".to_owned()),
+            ..WalletPostgresSection::default()
+        };
+
+        let writer = resolve_postgres_wallet_writer_storage(&storage, &wallet)?;
+        assert_eq!(writer.schema_name, "custom_wallet");
+        assert_eq!(
+            writer.database_url.expose_secret(),
+            "postgres://wallet_rw@127.0.0.1:5433/wallet_db"
+        );
+
+        let reader = resolve_postgres_wallet_reader_storage(&storage, &wallet)?;
+        assert_eq!(reader.schema_name, "custom_wallet");
+        assert_eq!(
+            reader.database_url.expose_secret(),
+            "postgres://wallet_ro@127.0.0.1:5433/wallet_db"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_postgres_rejects_reusing_canonical_schema_or_invalid_identifiers()
+    -> Result<(), ConfigError> {
+        let mut storage = base_storage_section()?;
+        let same_as_default = WalletPostgresSection {
+            schema: Some(DEFAULT_POSTGRES_SCHEMA.to_owned()),
+            ..WalletPostgresSection::default()
+        };
+        assert!(resolve_postgres_wallet_writer_storage(&storage, &same_as_default).is_err());
+
+        storage.schema = Some("wallet".to_owned());
+        let defaulted_wallet = WalletPostgresSection::default();
+        assert!(resolve_postgres_wallet_writer_storage(&storage, &defaulted_wallet).is_err());
+
+        let invalid_schema = WalletPostgresSection {
+            schema: Some("pg_catalog_bad".to_owned()),
+            ..WalletPostgresSection::default()
+        };
+        assert!(resolve_postgres_wallet_writer_storage(&storage, &invalid_schema).is_err());
+
+        let invalid_writer_id = WalletPostgresSection {
+            writer_id: Some(" leading-space".to_owned()),
+            ..WalletPostgresSection::default()
+        };
+        assert!(resolve_postgres_wallet_writer_storage(&storage, &invalid_writer_id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn projector_canonical_reader_falls_back_to_write_url_when_read_url_unset()
+    -> Result<(), ConfigError> {
+        let storage = PostgresStorageSection {
+            write_url: Some(
+                SecretInput::new("postgres://canon_rw@127.0.0.1:5432/zinder")
+                    .map_err(ConfigError::invalid)?,
+            ),
+            ..PostgresStorageSection::default()
+        };
+        let resolved = resolve_postgres_projector_canonical_reader_storage(&storage)?;
+        assert_eq!(resolved.schema_name, DEFAULT_POSTGRES_SCHEMA);
+        assert_eq!(
+            resolved.database_url.expose_secret(),
+            "postgres://canon_rw@127.0.0.1:5432/zinder"
+        );
+        Ok(())
     }
 }

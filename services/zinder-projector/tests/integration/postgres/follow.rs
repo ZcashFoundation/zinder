@@ -101,11 +101,11 @@ async fn setup_baseline_and_wallet(
     Ok((env, activations, fixture, writer))
 }
 
-fn block_id_of(facts: &CanonicalBlockFacts) -> BlockId {
+pub(super) fn block_id_of(facts: &CanonicalBlockFacts) -> BlockId {
     BlockId::new(facts.block_header.height, facts.block_header.block_hash)
 }
 
-async fn append_canonical_block(
+pub(super) async fn append_canonical_block(
     writer: &mut PostgresCanonicalWriter,
     activations: &NetworkUpgradeActivations,
     facts: &CanonicalBlockFacts,

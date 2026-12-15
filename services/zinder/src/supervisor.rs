@@ -271,6 +271,10 @@ enum StartupGate {
         wallet_path: PathBuf,
         network: zinder_core::Network,
     },
+    PostgresWalletReady {
+        pool_config: zinder_postgres::PostgresPoolConfig,
+        network: zinder_core::Network,
+    },
     TcpEndpoint {
         addr: SocketAddr,
     },
@@ -296,12 +300,17 @@ impl StartupGate {
                 })
             }
             StartupGateRule::WalletPrimaryReady => {
-                plan.wallet_path.clone().map_or(Self::None, |wallet_path| {
-                    Self::WalletPrimaryReady {
-                        wallet_path,
+                match (&plan.wallet_path, &plan.postgres_wallet_reader_pool) {
+                    (Some(wallet_path), _) => Self::WalletPrimaryReady {
+                        wallet_path: wallet_path.clone(),
                         network: plan.network,
-                    }
-                })
+                    },
+                    (None, Some(wallet_pool)) => Self::PostgresWalletReady {
+                        pool_config: zinder_query::build_postgres_pool_config(wallet_pool),
+                        network: plan.network,
+                    },
+                    (None, None) => Self::None,
+                }
             }
             StartupGateRule::WalletQueryListening => listening(plan.query_listen_addr),
             StartupGateRule::ExplorerQueryListening => listening(plan.explorer_listen_addr),
@@ -312,7 +321,9 @@ impl StartupGate {
     /// `RocksDB` read-only, so it runs at the store poll interval.
     const fn poll_interval(&self) -> Duration {
         match self {
-            Self::WalletPrimaryReady { .. } => STORE_POLL_INTERVAL,
+            Self::WalletPrimaryReady { .. } | Self::PostgresWalletReady { .. } => {
+                STORE_POLL_INTERVAL
+            }
             Self::None | Self::CanonicalPrimaryAndControl { .. } | Self::TcpEndpoint { .. } => {
                 STARTUP_POLL_INTERVAL
             }
@@ -590,7 +601,7 @@ async fn wait_for_reader_stores(
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
     if plan.storage_engine == zinder_runtime::StorageEngine::Postgres {
-        return wait_for_postgres_store_ready(plan, cancel).await;
+        return wait_for_postgres_store_ready(plan, shared_ops, cancel).await;
     }
     let canonical_path = plan.canonical_path.clone();
     wait_for_store_ready(cancel, move || {
@@ -617,6 +628,7 @@ async fn wait_for_reader_stores(
 
 async fn wait_for_postgres_store_ready(
     plan: &SupervisionPlan,
+    shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
     let pool_settings = plan.postgres_reader_pool.as_ref().ok_or_else(|| {
@@ -625,7 +637,19 @@ async fn wait_for_postgres_store_ready(
         ))
     })?;
     let pool_config = zinder_query::build_postgres_pool_config(pool_settings);
-    wait_for_postgres_probe(&pool_config, plan.network, cancel).await
+    wait_for_postgres_probe(&pool_config, plan.network, cancel).await?;
+
+    if let Some(wallet_pool_settings) = &plan.postgres_wallet_reader_pool
+        && !cancel.is_cancelled()
+    {
+        shared_ops.set_stage(StartupStage::CatchingUpWalletProjection);
+        let wallet_pool_config = zinder_query::build_postgres_pool_config(wallet_pool_settings);
+        wait_for_postgres_probe_with(cancel, || {
+            zinder_postgres::probe_ready_wallet_store(&wallet_pool_config, plan.network)
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 async fn wait_for_postgres_probe(
@@ -633,11 +657,25 @@ async fn wait_for_postgres_probe(
     network: zinder_core::Network,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    wait_for_postgres_probe_with(cancel, || {
+        zinder_postgres::probe_ready_store(pool_config, network)
+    })
+    .await
+}
+
+async fn wait_for_postgres_probe_with<F, Fut>(
+    cancel: &CancellationToken,
+    mut probe_fn: F,
+) -> Result<(), SupervisorError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, zinder_postgres::PostgresStoreError>>,
+{
     loop {
         let probe = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(()),
-            probe = zinder_postgres::probe_ready_store(pool_config, network) => probe,
+            probe = probe_fn() => probe,
         };
         match probe {
             Ok(true) => return Ok(()),
@@ -760,6 +798,21 @@ async fn gate_satisfied(gate: &StartupGate) -> Result<bool, SupervisorError> {
                 false
             }))
         }
+        StartupGate::PostgresWalletReady {
+            pool_config,
+            network,
+        } => Ok(
+            zinder_postgres::probe_ready_wallet_store(pool_config, *network)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::debug!(
+                        target: "zinder::supervisor",
+                        error = %error,
+                        "postgres wallet readiness probe failed; retrying"
+                    );
+                    false
+                }),
+        ),
         StartupGate::TcpEndpoint { addr } => Ok(TcpStream::connect(*addr).await.is_ok()),
     }
 }

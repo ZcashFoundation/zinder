@@ -926,6 +926,8 @@ fn park_config(
     projector_control_addr: SocketAddr,
 ) -> TestResult<ProjectorConfig> {
     Ok(ProjectorConfig {
+        storage_engine: zinder_runtime::StorageEngine::Rocksdb,
+        postgres: None,
         profile: None,
         network: Network::ZcashRegtest,
         storage_data_dir: None,
