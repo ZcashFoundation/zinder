@@ -26,6 +26,9 @@
 //! every script. A reader of values never reads a script, and a reader with
 //! a script budget reads only the chunks the budget reaches.
 
+#[cfg(target_os = "linux")]
+mod pacing;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::ControlFlow,
@@ -236,6 +239,8 @@ pub struct SpentOutputResolver {
     kept_per_height: BTreeMap<BlockHeight, KeptAtHeight>,
     walked_through: Option<BlockId>,
     stop: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    pacing: Option<pacing::BackgroundPacing>,
 }
 
 /// The outputs a resolver keeps that one height created.
@@ -264,6 +269,8 @@ impl SpentOutputResolver {
             kept_per_height: BTreeMap::new(),
             walked_through: None,
             stop: None,
+            #[cfg(target_os = "linux")]
+            pacing: None,
         }
     }
 
@@ -278,6 +285,26 @@ impl SpentOutputResolver {
     pub fn with_stop_signal(mut self, stop: Arc<AtomicBool>) -> Self {
         self.stop = Some(stop);
         self
+    }
+
+    /// Yields between reads when the Linux worker competes for CPU.
+    /// If its scheduler counters are unavailable, resolution continues
+    /// without extra waits.
+    ///
+    /// Use only for background recording outside a transaction or writer lock.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn with_background_pacing(mut self) -> Self {
+        self.pacing = Some(pacing::BackgroundPacing::default());
+        self
+    }
+
+    fn stop_at_checkpoint(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(pacing) = &self.pacing {
+            pacing.yield_if_contended(|| self.stop_requested());
+        }
+        self.stop_requested()
     }
 
     fn stop_requested(&self) -> bool {
@@ -313,6 +340,10 @@ impl SpentOutputResolver {
         source: &S,
         range: BlockHeightRange,
     ) -> Result<SpentOutputRun, S::Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(pacing) = &mut self.pacing {
+            pacing.begin_run();
+        }
         resolve_spent_output_run(source, self, range)
     }
 
@@ -622,7 +653,10 @@ fn resolve_spent_output_run<S: SpentOutputSource>(
         transaction_bytes = transaction_bytes.saturating_add(block_transaction_bytes(&block));
         inputs = inputs.saturating_add(block_spent_outpoints(&block).count());
         blocks.push(block);
-        if inputs >= RUN_INPUTS || transaction_bytes >= max_run_bytes || stopping.stop_requested() {
+        if inputs >= RUN_INPUTS
+            || transaction_bytes >= max_run_bytes
+            || stopping.stop_at_checkpoint()
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -712,7 +746,7 @@ fn encode_run_records<E: From<CanonicalStoreError>>(
     let mut run_bytes = 0_u64;
     let mut rest = blocks;
     while !rest.is_empty() {
-        if !records.is_empty() && resolver.stop_requested() {
+        if !records.is_empty() && resolver.stop_at_checkpoint() {
             break;
         }
         let (batch, after) = rest.split_at(resolve_batch_len(rest).clamp(1, rest.len()));
@@ -964,7 +998,7 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
             .chunks(CREATING_BLOCK_READ_HEIGHTS)
             .zip(by_height.chunks(CREATING_BLOCK_READ_HEIGHTS))
         {
-            if self.stopping.stop_requested() {
+            if self.stopping.stop_at_checkpoint() {
                 return Ok(ControlFlow::Break(()));
             }
             counts.creating_block_reads += heights.len() as u64;

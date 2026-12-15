@@ -629,6 +629,17 @@ even when scripts are short. The pass plans the next range from the previous
 run's bytes and inputs per block and reads ahead by at most eight blocks.
 A RocksDB writer serves its queue even without `ingest_control.listen_addr`.
 
+On Linux, the RocksDB pass samples the blocking thread's CPU time and
+time waiting for CPU. Two delays of at least 150 microseconds within
+80 ms cause the pass to yield between reads, aiming for one eighth of a
+core. Under contention it samples at the first opportunity after 500
+microseconds of work. It checks between scan blocks, batches, and groups
+of up to 32 creating heights. It requests up to 16 ms of sleep at a
+time and checks cancellation every 2 ms. After 80 ms without renewed
+contention the pass resumes at full speed. It skips these waits if
+scheduler counters are unavailable. The writer and PostgreSQL recording
+pass never wait on this pacing rule.
+
 The pass resolves each batch through the block that brings it to 4,096
 inputs. It looks for each spent output in the run itself, then among unspent
 outputs of earlier runs, and finally in the block that created it. When it
