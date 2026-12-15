@@ -1,0 +1,7 @@
+kind: changed
+body: Live following reads the node's tip block and that block's tree-state checkpoint at the same time when the next height is the observed tip, instead of the checkpoint only after the block arrived. The checkpoint read is keyed by the observed tip's hash and used only when the block read has that hash; otherwise the writer reads the checkpoint of the block it read, as before.
+time: 2026-12-15T12:56:30Z
+custom:
+    Bump: patch
+    PR: "1342"
+    Upgrade: compatible
