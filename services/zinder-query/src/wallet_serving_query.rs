@@ -2038,13 +2038,15 @@ where
             );
             serving_read::read_at(pin, move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let history_bounds = pair.canonical().history_bounds();
-                if request.start_height <= request.end_height
-                    && history_bounds.intentionally_excludes(request.start_height)
-                {
-                    return Err(QueryError::CanonicalHistoryUnavailable {
-                        first_available_height: history_bounds.first_available_height(),
-                    });
+                if cursor.is_none() {
+                    let history_bounds = pair.canonical().history_bounds();
+                    if request.start_height <= request.end_height
+                        && history_bounds.intentionally_excludes(request.start_height)
+                    {
+                        return Err(QueryError::CanonicalHistoryUnavailable {
+                            first_available_height: history_bounds.first_available_height(),
+                        });
+                    }
                 }
                 let after = cursor
                     .map(|cursor| cursor.resume_on(pair.wallet_source()))
