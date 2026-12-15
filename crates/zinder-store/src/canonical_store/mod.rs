@@ -23,6 +23,8 @@ mod live_replacement;
 mod live_replacement_tests;
 pub(crate) mod live_tail;
 mod live_tail_cache;
+#[cfg(test)]
+mod live_tail_cache_seal_tests;
 mod mempool_lifecycle;
 #[cfg(test)]
 mod mempool_lifecycle_tests;

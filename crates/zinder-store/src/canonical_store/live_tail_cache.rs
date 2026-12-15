@@ -215,6 +215,24 @@ impl LiveTailShieldedCache {
         }
     }
 
+    /// The cached heights, lowest first.
+    #[cfg(test)]
+    pub(super) fn cached_heights(&self) -> Vec<BlockHeight> {
+        self.entries.read().blocks.keys().copied().collect()
+    }
+
+    /// Checks the frame accounting against the entries and the cap.
+    #[cfg(test)]
+    pub(super) fn holds_exact_accounting_within_cap(&self) -> bool {
+        let entries = self.entries.read();
+        let charges = entries
+            .blocks
+            .values()
+            .map(CachedLiveTailBlock::charge)
+            .sum::<usize>();
+        entries.frame_bytes == charges && entries.total_bytes() <= MAX_CACHE_BYTES
+    }
+
     pub(super) fn lookup(&self, heights: &[BlockHeight]) -> Vec<Option<CachedLiveTailBlock>> {
         let entries = self.entries.read();
         heights

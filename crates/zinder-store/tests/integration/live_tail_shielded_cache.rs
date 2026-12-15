@@ -257,7 +257,15 @@ fn assert_settled_frames_retained(
     reader: &RocksDbCanonicalSecondary,
     cold: &[zinder_proto::compat::lightwalletd::EncodedBlock],
 ) -> TestOutcome {
-    let (kept, multigets) = read_frames(reader, settled_range())?;
+    assert_frames_retained(reader, settled_range(), cold)
+}
+
+fn assert_frames_retained(
+    reader: &RocksDbCanonicalSecondary,
+    range: BlockHeightRange,
+    cold: &[zinder_proto::compat::lightwalletd::EncodedBlock],
+) -> TestOutcome {
+    let (kept, multigets) = read_frames(reader, range)?;
     assert_eq!(kept, cold);
     assert_eq!(multigets, 0, "catch-up retains immutable settled frames");
     for (cold_frame, kept_frame) in cold.iter().zip(&kept) {
@@ -334,4 +342,31 @@ fn periodic_full_authentication_catch_up_discards_settled_frames() -> TestOutcom
     fixture.append_settling(42)?;
     fixture.reader.try_catch_up()?;
     assert_settled_frames_cleared(&fixture.reader, &cold, cold_multigets)
+}
+
+#[test]
+fn settled_frames_survive_catch_ups_over_several_contiguous_appends() -> TestOutcome {
+    let mut fixture = SettledFixture::open(46, 100)?;
+    let (cold, _) = read_settled_cold_then_warm(&fixture.reader)?;
+
+    // Each catch-up spans several appends, so `appended_through` chains
+    // from one event to the next before the cache follows the new view.
+    fixture.append_settling(40)?;
+    fixture.append_settling(41)?;
+    let caught_up = fixture.reader.try_catch_up()?;
+    assert_eq!(caught_up.after().visible_tip().height, BlockHeight::new(43));
+    assert_settled_frames_retained(&fixture.reader, &cold)?;
+
+    // Warm the newly settled heights too, then follow three more appends.
+    let widened = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(41));
+    let (widened_cold, widened_multigets) = read_frames(&fixture.reader, widened)?;
+    assert!(widened_multigets > 0, "heights 40 and 41 start cold");
+    assert_frames_retained(&fixture.reader, widened, &widened_cold)?;
+    for settled_height in [42, 43, 44] {
+        fixture.append_settling(settled_height)?;
+    }
+    let caught_up = fixture.reader.try_catch_up()?;
+    assert_eq!(caught_up.after().visible_tip().height, BlockHeight::new(46));
+    assert_frames_retained(&fixture.reader, widened, &widened_cold)?;
+    assert_settled_frames_retained(&fixture.reader, &cold)
 }
