@@ -398,7 +398,7 @@ pub(super) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 mod tests {
     use super::{DecodeError, NewerProtocol, admits_transaction_version, decodes_consensus_branch};
 
-    /// The draft NU8 consensus branch.
+    /// The NU8 consensus branch.
     const NU8_BRANCH_ID: u32 = 0x42E1_3092;
 
     fn header_bytes(fields: &[u32]) -> Vec<u8> {

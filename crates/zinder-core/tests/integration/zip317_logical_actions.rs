@@ -1234,7 +1234,7 @@ fn zcash_primitives_standard_fee_rule_matches_pre_nu8_vectors() -> eyre::Result<
             continue;
         }
         let facts = public_facts_for_counts(vector.counts, TransactionVersion::V5);
-        let inputs = [InputSize::Known(usize::try_from(
+        let inputs = [InputSize::Legacy(usize::try_from(
             vector.counts.transparent_legacy_input_size_bytes,
         )?)];
         let outputs = [usize::try_from(

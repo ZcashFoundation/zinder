@@ -1,0 +1,7 @@
+kind: changed
+body: Advance the consensus decoder and test cohort from `zebra-chain` 19.0.0 and `librustzcash` pre-releases to `zebra-chain` 20.0.0 (matching Zebra 8.0.0) and the released `librustzcash` stack (`orchard` 0.17.0, `sapling-crypto` 0.10.0, `zcash_address` 0.15.0, `zcash_keys` 0.18.0, `zcash_primitives` 0.32.0, `zcash_protocol` 0.12.0, `zcash_transparent` 0.13.0). `zebra-chain` 20.0.0 sets the Mainnet NU8 activation height (`3,685,000`) and updates Mainnet funding streams at NU8 (ending the ZCG stream at 13 periods before NU8 and paying only the `Deferred` and `FutureDevAndLegalDefenseFund` lockbox receivers from NU8), so `zinder-compat-cipherscan` updates its `fundingStreams` and active-upgrade responses from Mainnet height `3,685,000`. Upgrade deployments before Mainnet NU8 (`3,685,000`). Decoder output, canonical store bytes, wallet projections, and Explorer materialized views are unchanged for existing data, so rolling back to `0.40.x` against the same stores only reverts Cipherscan's Mainnet NU8 economics and active-upgrade responses.
+time: 2026-12-15T11:32:00Z
+custom:
+    Bump: minor
+    Upgrade: compatible
+    PR: 1340

@@ -928,7 +928,7 @@ async fn postgres_ingest_holds_below_an_undefined_post_quantum_scheme() -> eyre:
     drop_fixture_schema(&config.pool).await
 }
 
-/// The draft NU8 consensus branch, which this build decodes.
+/// The NU8 consensus branch, which this build decodes.
 const NU8_TEST_BRANCH: u32 = 0x42E1_3092;
 
 /// A PostgreSQL writer rechecks a hold that an earlier build recorded on a

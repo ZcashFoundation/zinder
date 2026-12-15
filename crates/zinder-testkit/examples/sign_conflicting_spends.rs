@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
         Duration::from_secs(30),
     )?;
     let activations = source.fetch_network_upgrade_activations().await?;
-    let params = local_network_from_activations(&activations);
+    let params = local_network_from_activations(&activations)?;
     let next = source
         .tip_id()
         .await?

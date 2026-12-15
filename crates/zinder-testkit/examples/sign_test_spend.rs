@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
     let target_height = source.tip_id().await?.height.value().saturating_add(1);
     let key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&activations),
+        local_network_from_activations(&activations)?,
     )?;
 
     let raw_transaction = if let Some(pool) = pool {

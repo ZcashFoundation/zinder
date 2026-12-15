@@ -2154,7 +2154,7 @@ async fn transparent_broadcast_test_key(env: &LiveTestEnv) -> Result<Transparent
         .map_err(|error| eyre!("could not fetch node-advertised upgrade schedule: {error}"))?;
     TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&schedule),
+        local_network_from_activations(&schedule)?,
     )
     .map_err(|error| eyre!("could not derive transparent broadcast test key: {error}"))
 }

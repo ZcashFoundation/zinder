@@ -831,7 +831,7 @@ fn nu7_fixture_transaction(
 ) -> Result<Vec<u8>> {
     let key = TransparentTestKey::from_seed_with_local_network(
         &[0x67; 32],
-        local_network_from_activations(schedule),
+        local_network_from_activations(schedule)?,
     )?;
     Ok(key.build_p2pkh_spend(&P2pkhSpendArgs {
         coinbase_txid_be: [0x12; 32],

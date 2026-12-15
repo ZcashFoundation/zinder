@@ -26,8 +26,8 @@
 //!   produce an `incorrect consensus branch id` rejection from Zebra's
 //!   mempool.
 
-use zcash_protocol::consensus::BlockHeight;
-use zcash_protocol::local_consensus::LocalNetwork;
+use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
+use zcash_protocol::local_consensus::{ActivationOrderError, LocalNetwork};
 use zinder_core::{
     BlockHeight as CoreBlockHeight, ConsensusBranchId, NetworkUpgradeActivation,
     NetworkUpgradeActivations,
@@ -121,25 +121,121 @@ pub fn sample_regtest_upgrade_activations() -> NetworkUpgradeActivations {
 /// consensus rules. The activations come from
 /// `NodeSource::fetch_network_upgrade_activations()` and reflect the
 /// node's `getblockchaininfo.upgrades` advertisement.
-#[must_use]
-pub fn local_network_from_activations(activations: &NetworkUpgradeActivations) -> LocalNetwork {
-    let lookup = |name: &str| {
-        activations
-            .activation_height_by_name(name)
-            .map(|height| BlockHeight::from_u32(height.value()))
+///
+/// # Errors
+///
+/// Returns [`ActivationOrderError`] if the advertised activation heights are
+/// not monotonically non-decreasing in canonical upgrade order.
+pub fn local_network_from_activations(
+    activations: &NetworkUpgradeActivations,
+) -> Result<LocalNetwork, ActivationOrderError> {
+    const UPGRADES: [(&str, NetworkUpgrade); 12] = [
+        ("Overwinter", NetworkUpgrade::Overwinter),
+        ("Sapling", NetworkUpgrade::Sapling),
+        ("Blossom", NetworkUpgrade::Blossom),
+        ("Heartwood", NetworkUpgrade::Heartwood),
+        ("Canopy", NetworkUpgrade::Canopy),
+        ("NU5", NetworkUpgrade::Nu5),
+        ("NU6", NetworkUpgrade::Nu6),
+        ("NU6.1", NetworkUpgrade::Nu6_1),
+        ("NU6.2", NetworkUpgrade::Nu6_2),
+        ("NU6.3", NetworkUpgrade::Nu6_3),
+        ("NU7", NetworkUpgrade::Nu7),
+        ("NU8", NetworkUpgrade::Nu8),
+    ];
+
+    let steps: Vec<(NetworkUpgrade, BlockHeight)> = UPGRADES
+        .into_iter()
+        .filter_map(|(name, upgrade)| {
+            activations
+                .activation_height_by_name(name)
+                .map(|height| (upgrade, BlockHeight::from_u32(height.value())))
+        })
+        .collect();
+
+    LocalNetwork::new(&steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters as _};
+    use zcash_protocol::local_consensus::ActivationOrderError;
+
+    use super::{local_network_from_activations, sample_regtest_upgrade_activations};
+    use zinder_core::{
+        BlockHeight as CoreBlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation,
+        NetworkUpgradeActivations,
     };
-    LocalNetwork {
-        overwinter: lookup("Overwinter"),
-        sapling: lookup("Sapling"),
-        blossom: lookup("Blossom"),
-        heartwood: lookup("Heartwood"),
-        canopy: lookup("Canopy"),
-        nu5: lookup("NU5"),
-        nu6: lookup("NU6"),
-        nu6_1: lookup("NU6.1"),
-        nu6_2: lookup("NU6.2"),
-        nu6_3: lookup("NU6.3"),
-        nu7: lookup("NU7"),
-        nu8: lookup("NU8"),
+
+    #[test]
+    fn local_network_from_activations_preserves_sample_regtest_heights()
+    -> Result<(), ActivationOrderError> {
+        let local = local_network_from_activations(&sample_regtest_upgrade_activations())?;
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Overwinter),
+            Some(BlockHeight::from_u32(1))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Canopy),
+            Some(BlockHeight::from_u32(1))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Nu5),
+            Some(BlockHeight::from_u32(2))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Nu6),
+            Some(BlockHeight::from_u32(2))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Nu6_1),
+            Some(BlockHeight::from_u32(3))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Nu6_2),
+            Some(BlockHeight::from_u32(3))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Nu6_3),
+            Some(BlockHeight::from_u32(603))
+        );
+        assert_eq!(
+            local.activation_height(NetworkUpgrade::Nu7),
+            Some(BlockHeight::from_u32(703))
+        );
+        assert_eq!(local.activation_height(NetworkUpgrade::Nu8), None);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::expect_used,
+        reason = "Constructing a fixture activation table with unique branch IDs to test non-monotonic rejection."
+    )]
+    fn local_network_from_activations_rejects_non_monotonic_schedule() {
+        let activations = NetworkUpgradeActivations::new(
+            Network::ZcashRegtest,
+            vec![
+                NetworkUpgradeActivation {
+                    branch_id: ConsensusBranchId::new(0xc2d6_d0b4),
+                    activation_height: CoreBlockHeight::new(10),
+                    name: "NU5".to_owned(),
+                },
+                NetworkUpgradeActivation {
+                    branch_id: ConsensusBranchId::new(0xc8e7_1055),
+                    activation_height: CoreBlockHeight::new(5),
+                    name: "NU6".to_owned(),
+                },
+            ],
+        )
+        .expect("unique branch IDs");
+        assert!(matches!(
+            local_network_from_activations(&activations),
+            Err(ActivationOrderError::HeightBelowEarlierUpgrade {
+                upgrade: NetworkUpgrade::Nu6,
+                earlier_upgrade: NetworkUpgrade::Nu5,
+                ..
+            })
+        ));
     }
 }

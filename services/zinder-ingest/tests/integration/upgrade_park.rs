@@ -41,7 +41,7 @@ use super::canonical_follow::{
 
 /// A consensus branch no build knows.
 pub(super) const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
-/// The draft NU8 consensus branch, which this build decodes.
+/// The NU8 consensus branch, which this build decodes.
 const NU8_BRANCH: u32 = 0x42E1_3092;
 /// The header field of an overwintered version 7 transaction.
 const VERSION_7_HEADER: u32 = 0x8000_0007;
