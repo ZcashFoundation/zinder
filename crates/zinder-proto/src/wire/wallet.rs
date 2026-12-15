@@ -472,9 +472,11 @@ pub fn mempool_entry_message(entry: &MempoolEntry) -> chain::MempoolEntry {
 /// Decodes a canonical mempool entry and rejects contradictory derived indexes.
 ///
 /// The script outputs and spends must match `compact_transaction_data`, and
-/// the post-quantum ones must follow them. A message without
-/// `compact_transaction_data` decodes as an opaque entry and must carry no
-/// transparent outputs or spends.
+/// the post-quantum ones must follow them. When `compact_transaction_data`
+/// populates `post_quantum_inputs` or `post_quantum_outputs`, those fields must
+/// also agree with the indexed post-quantum spends and outputs. A message
+/// without `compact_transaction_data` decodes as an opaque entry and must carry
+/// no transparent outputs or spends.
 pub fn mempool_entry_from_message(
     message: chain::MempoolEntry,
 ) -> Result<MempoolEntry, WalletWireDecodeError> {
@@ -499,22 +501,27 @@ pub fn mempool_entry_from_message(
     };
     let raw_transaction_bytes = RawTransactionBytes::new(message.raw_transaction_bytes);
     let entry = match message.compact_transaction_data {
-        Some(compact_transaction_data) => MempoolEntry::new(
-            transaction_id,
-            auth_digest,
-            raw_transaction_bytes,
-            MempoolTransactionData {
-                compact_transaction_data: compact_transaction_data_from_message(
+        Some(compact_transaction_data) => {
+            let compact_transaction_data =
+                compact_transaction_data_from_message(compact_transaction_data)?;
+            if !compact_pq_matches_facts(&compact_transaction_data, &post_quantum) {
+                return Err(WalletWireDecodeError::InconsistentMempoolIndexes);
+            }
+            MempoolEntry::new(
+                transaction_id,
+                auth_digest,
+                raw_transaction_bytes,
+                MempoolTransactionData {
                     compact_transaction_data,
-                )?,
-                post_quantum,
-            },
-            observation,
-        )
-        .map_err(|_| WalletWireDecodeError::Overflow {
-            field: "mempool_entry.compact_transaction_data.transparent_outputs",
-            target: "u32 output index",
-        })?,
+                    post_quantum,
+                },
+                observation,
+            )
+            .map_err(|_| WalletWireDecodeError::Overflow {
+                field: "mempool_entry.compact_transaction_data.transparent_outputs",
+                target: "u32 output index",
+            })?
+        }
         None => MempoolEntry::opaque(
             transaction_id,
             auth_digest,
@@ -529,6 +536,33 @@ pub fn mempool_entry_from_message(
         return Err(WalletWireDecodeError::InconsistentMempoolIndexes);
     }
     Ok(entry)
+}
+
+fn compact_pq_matches_facts(
+    compact: &CompactTransactionData,
+    facts: &PostQuantumTransparentFacts,
+) -> bool {
+    let inputs_match = compact.post_quantum_inputs.is_empty()
+        || (compact.post_quantum_inputs.len() == facts.spent_outpoints.len()
+            && compact
+                .post_quantum_inputs
+                .iter()
+                .zip(&facts.spent_outpoints)
+                .all(|(input, outpoint)| {
+                    input.previous_transaction_id == outpoint.transaction_id
+                        && input.previous_output_index == outpoint.output_index
+                }));
+    let outputs_match = compact.post_quantum_outputs.is_empty()
+        || (compact.post_quantum_outputs.len() == facts.outputs.len()
+            && compact.post_quantum_outputs.iter().zip(&facts.outputs).all(
+                |(compact_out, fact_out)| {
+                    compact_out.value_zat == fact_out.value_zat
+                        && compact_out.format == fact_out.format
+                        && compact_out.scheme == fact_out.scheme
+                        && compact_out.commitment == fact_out.commitment
+                },
+            ));
+    inputs_match && outputs_match
 }
 
 /// Reads the post-quantum outputs and spends a mempool entry message lists,
