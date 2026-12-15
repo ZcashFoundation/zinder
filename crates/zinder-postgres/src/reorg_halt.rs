@@ -306,12 +306,7 @@ mod tests {
         let cleared = observed(4, None);
         let halted_again = observed(5, Some(HALT));
         assert_eq!(cleared.newer(halted_again), halted_again);
-        assert_eq!(
-            observed(5, None)
-                .newer(halted_again)
-                .reported_with(halted_again),
-            Some(HALT)
-        );
+        assert_eq!(observed(5, None).newer(halted_again), halted_again);
         assert_eq!(halted_again.newer(observed(5, None)).halt, Some(HALT));
     }
 
