@@ -187,6 +187,8 @@ const _: () = {
 pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
     "store_metadata",
     "canonical_writer_fence",
+    "canonical_writer_park",
+    "tree_state_verification",
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
@@ -201,6 +203,8 @@ pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
 pub const WALLET_READER_CANONICAL_READ_TABLES: &[&str] = &[
     "store_metadata",
     "canonical_writer_fence",
+    "canonical_writer_park",
+    "tree_state_verification",
     "chain_epoch",
     "block_header",
 ];
@@ -399,10 +403,18 @@ pub fn render_wallet_role_grants_ddl(
     );
     let writer_canonical = join_qualified_tables(canonical, WALLET_WRITER_CANONICAL_READ_TABLES);
     let reader_canonical = join_qualified_tables(canonical, WALLET_READER_CANONICAL_READ_TABLES);
+    // Ownership of the schema does not transfer the tables already created
+    // by a provisioning administrator, so the owner takes each of them too.
+    let wallet_ownership = WALLET_REQUIRED_TABLES
+        .iter()
+        .map(|table| format!("ALTER TABLE {wallet}.{table} OWNER TO {owner};"))
+        .collect::<Vec<_>>()
+        .join("\n         ");
 
     Ok(format!(
         "REVOKE ALL ON SCHEMA {wallet} FROM PUBLIC;\n\
          ALTER SCHEMA {wallet} OWNER TO {owner};\n\
+         {wallet_ownership}\n\
          GRANT ALL PRIVILEGES ON SCHEMA {wallet} TO {owner};\n\
          GRANT USAGE ON SCHEMA {wallet} TO {writer}, {reader};\n\
          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON {wallet_tables} TO {writer};\n\
@@ -1380,6 +1392,7 @@ mod tests {
         assert_eq!(role_kinds.len(), 3);
 
         assert!(grants.contains("ALTER SCHEMA proj_s OWNER TO w_owner;"));
+        assert!(grants.contains("ALTER TABLE proj_s.wallet_control OWNER TO w_owner;"));
         assert!(grants.contains("GRANT ALL PRIVILEGES ON SCHEMA proj_s TO w_owner;"));
         assert!(grants.contains("GRANT USAGE ON SCHEMA proj_s TO w_writer, w_reader;"));
         assert!(grants.contains("GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON"));
