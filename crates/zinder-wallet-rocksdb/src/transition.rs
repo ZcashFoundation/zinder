@@ -5,6 +5,7 @@
 //! and storage seam in `zinder_wallet_projection`.
 
 use std::{
+    cell::Cell,
     num::NonZeroU64,
     time::{Duration, Instant},
 };
@@ -30,10 +31,9 @@ use zinder_wallet_projection::{
     WalletProjectionEventCursor, WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
     WalletProjectionRowFamily, WalletProjectionSourcePosition, WalletReorgUndo,
     WalletStoreControlRecord, WalletTransitionByteAccounting, WalletTransitionError,
-    WalletTransitionPlanLimits, WalletTransitionPlanner, WalletTransitionPublication,
-    WalletTransitionRead, WalletTransitionStore, WalletUndoSuffixCheck, WalletUtxoSetSummary,
-    checked_transition_bytes, logical_entry_bytes, validate_resulting_settled_tip,
-    validate_transition_logical_byte_limit,
+    WalletTransitionPlanLimits, WalletTransitionPlanner, WalletTransitionRead,
+    WalletUndoSuffixCheck, WalletUtxoSetSummary, checked_transition_bytes, logical_entry_bytes,
+    plan_wallet_transition, validate_resulting_settled_tip, validate_transition_logical_byte_limit,
 };
 
 use crate::store::{
@@ -192,27 +192,27 @@ pub struct WalletTransitionFootprint {
 }
 
 /// Replay rows that add the time spent producing each row to a total.
-struct TimedReplayRows<I> {
+struct TimedReplayRows<'timer, I> {
     rows: I,
-    elapsed: Duration,
+    elapsed: &'timer Cell<Duration>,
 }
 
-impl<I: Iterator> TimedReplayRows<I> {
-    fn new(rows: impl IntoIterator<IntoIter = I>) -> Self {
+impl<'timer, I: Iterator> TimedReplayRows<'timer, I> {
+    fn new(rows: impl IntoIterator<IntoIter = I>, elapsed: &'timer Cell<Duration>) -> Self {
         Self {
             rows: rows.into_iter(),
-            elapsed: Duration::ZERO,
+            elapsed,
         }
     }
 }
 
-impl<I: Iterator> Iterator for TimedReplayRows<I> {
+impl<I: Iterator> Iterator for TimedReplayRows<'_, I> {
     type Item = I::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
         let started = Instant::now();
         let row = self.rows.next();
-        self.elapsed += started.elapsed();
+        self.elapsed.set(self.elapsed.get() + started.elapsed());
         row
     }
 }
@@ -340,6 +340,29 @@ impl WalletTransitionRead for RocksDbTransitionStoreView<'_> {
             .transpose()
     }
 
+    fn read_encoded(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        let family_name = column_family_name(family);
+        let cf =
+            column_family(self.bounded_open, family_name).map_err(WalletTransitionError::Store)?;
+        if family == WalletProjectionRowFamily::ReorgUndo {
+            count_undo_row_work(REORG_UNDO_COLUMN_FAMILY, UndoRowWork::DurableRead);
+        }
+        let encoded = self.bounded_open.db.get_cf(&cf, key).map_err(|source| {
+            WalletTransitionError::Store(RocksDbWalletError::rocksdb(
+                "wallet transition point read",
+                source,
+            ))
+        })?;
+        if family == WalletProjectionRowFamily::ReorgUndo && encoded.is_some() {
+            count_undo_row_work(REORG_UNDO_COLUMN_FAMILY, UndoRowWork::ValueCopy);
+        }
+        Ok(encoded)
+    }
+
     fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
         durable_undo_logical_bytes(self.bounded_open)
     }
@@ -360,21 +383,31 @@ impl WalletTransitionRead for RocksDbTransitionStoreView<'_> {
     }
 }
 
-impl WalletTransitionRead for RocksDbWalletStore {
+/// Test-only [`zinder_wallet_projection::WalletTransitionStore`] adapter over
+/// [`RocksDbWalletStore`].
+///
+/// Gated behind `cfg(test)` so production callers cannot bypass canonical fence
+/// validation, cancellation, footprint instrumentation, or deferred WAL sync.
+#[cfg(test)]
+struct SeamWalletTransitionStore<'store>(&'store mut RocksDbWalletStore);
+
+#[cfg(test)]
+impl WalletTransitionRead for SeamWalletTransitionStore<'_> {
     type Error = RocksDbWalletError;
 
     fn read_unspent_output(
         &self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error> {
-        self.transition_store_view().read_unspent_output(key)
+        self.0.transition_store_view().read_unspent_output(key)
     }
 
     fn read_unspent_output_by_address(
         &self,
         key: WalletAddressUnspentOutputKey,
     ) -> Result<bool, Self::Error> {
-        self.transition_store_view()
+        self.0
+            .transition_store_view()
             .read_unspent_output_by_address(key)
     }
 
@@ -382,64 +415,78 @@ impl WalletTransitionRead for RocksDbWalletStore {
         &self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletSpentOutput>, Self::Error> {
-        self.transition_store_view().read_spent_output(key)
+        self.0.transition_store_view().read_spent_output(key)
     }
 
     fn read_address_transaction(
         &self,
         key: WalletAddressTransactionKey,
     ) -> Result<Option<TransactionId>, Self::Error> {
-        self.transition_store_view().read_address_transaction(key)
+        self.0.transition_store_view().read_address_transaction(key)
     }
 
     fn read_address_balance(
         &self,
         address: TransparentLockHash,
     ) -> Result<Option<WalletAddressBalance>, Self::Error> {
-        self.transition_store_view().read_address_balance(address)
+        self.0.transition_store_view().read_address_balance(address)
     }
 
     fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
-        self.transition_store_view().read_reorg_undo(height)
+        self.0.transition_store_view().read_reorg_undo(height)
     }
 
     fn inspect_reorg_undo(
         &self,
         height: BlockHeight,
     ) -> Result<Option<WalletReorgUndo>, Self::Error> {
-        self.transition_store_view().inspect_reorg_undo(height)
+        self.0.transition_store_view().inspect_reorg_undo(height)
+    }
+
+    fn read_encoded(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        self.0.transition_store_view().read_encoded(family, key)
     }
 
     fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
-        self.transition_store_view().reorg_undo_logical_bytes()
+        self.0.transition_store_view().reorg_undo_logical_bytes()
     }
 
     fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error> {
-        self.transition_store_view().read_block_hash(height)
+        self.0.transition_store_view().read_block_hash(height)
     }
 
     fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {
-        self.transition_store_view().read_control()
+        self.0.transition_store_view().read_control()
     }
 }
 
-impl WalletTransitionStore for RocksDbWalletStore {
+#[cfg(test)]
+impl zinder_wallet_projection::WalletTransitionStore for SeamWalletTransitionStore<'_> {
     fn apply_transition_batch(
         &mut self,
-        publication: WalletTransitionPublication,
+        publication: zinder_wallet_projection::WalletTransitionPublication,
     ) -> Result<(), Self::Error> {
-        self.sync_published_transitions()?;
-        self.require_current_ready_control()?;
+        self.0.sync_published_transitions()?;
+        self.0.require_current_ready_control()?;
 
-        let WalletTransitionPublication { rows, control } = publication;
+        let zinder_wallet_projection::WalletTransitionPublication {
+            expected_previous_writer_generation,
+            rows,
+            control,
+        } = publication;
         let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "wallet transition publication requires READY control state",
             });
         };
-        if control.network != self.control.network
-            || control.supported_reorg_depth != self.control.supported_reorg_depth
-            || control.writer_generation <= self.control.writer_generation
+        if self.0.control.writer_generation != expected_previous_writer_generation
+            || Some(control.writer_generation) != expected_previous_writer_generation.checked_add(1)
+            || control.network != self.0.control.network
+            || control.supported_reorg_depth != self.0.control.supported_reorg_depth
         {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "wallet transition publication control metadata is incompatible",
@@ -449,27 +496,29 @@ impl WalletTransitionStore for RocksDbWalletStore {
         let planned_rows = rows.encode_rows()?;
         let encoded_control = control.encode()?;
         let batch = coalesced_write_batch(
-            &self.bounded_open,
+            &self.0.bounded_open,
             planned_rows,
             WALLET_STORE_CONTROL_KEY,
             &encoded_control,
         )?;
-        self.require_current_ready_control()?;
+        self.0.require_current_ready_control()?;
         let mut write_options = WriteOptions::default();
         write_options.set_sync(true);
-        self.verified_undo_suffix_generation = None;
-        self.bounded_open
+        self.0.verified_undo_suffix_generation = None;
+        self.0
+            .bounded_open
             .db
             .write_opt(&batch, &write_options)
             .map_err(|source| {
                 RocksDbWalletError::rocksdb("atomic wallet projection transition", source)
             })?;
-        self.control = control;
-        self.block_hash_cache
-            .invalidate_from(self.ready_evidence.settled_tip.height);
-        self.ready_evidence = ready_evidence;
-        let persisted = decode_only_control(&self.bounded_open)?;
-        if persisted != self.control {
+        self.0.control = control;
+        self.0
+            .block_hash_cache
+            .invalidate_from(self.0.ready_evidence.settled_tip.height);
+        self.0.ready_evidence = ready_evidence;
+        let persisted = decode_only_control(&self.0.bounded_open)?;
+        if persisted != self.0.control {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "READY control differs after atomic wallet transition",
             });
@@ -577,19 +626,10 @@ impl RocksDbWalletStore {
             }
         };
 
-        let store_view = self.transition_store_view();
-        let limits = WalletTransitionPlanLimits::new(max_logical_bytes)
-            .with_durable_read_memo(durable_read_memo_enabled());
-        let mut planner = WalletTransitionPlanner::from_ready_evidence(
-            &store_view,
-            &self.control,
-            &self.ready_evidence,
-            limits,
-        )
-        .map_err(map_transition_error)?;
-        match event.kind() {
+        let rollback_range = match event.kind() {
             CanonicalEventKind::Committed => {
-                validate_committed_event_shape(&planner, event, resulting_fence)?;
+                validate_committed_event_shape(&self.ready_evidence, event, resulting_fence)?;
+                None
             }
             CanonicalEventKind::Reorged => {
                 let reverted = event.reverted_range().ok_or(
@@ -597,40 +637,18 @@ impl RocksDbWalletStore {
                         reason: "reorg event lacks a reverted canonical range",
                     },
                 )?;
-                validate_reorg_event_shape(&planner, event, resulting_fence, reverted)?;
-                planner
-                    .rollback_range(reverted)
-                    .map_err(map_transition_error)?;
+                validate_reorg_event_shape(
+                    &self.ready_evidence,
+                    self.control.supported_reorg_depth,
+                    event,
+                    resulting_fence,
+                    reverted,
+                )?;
+                Some(reverted)
             }
-        }
+        };
 
         validate_incremental_replay_range(event.committed_range())?;
-        let mut replay_rows = TimedReplayRows::new(replay_rows);
-        planner
-            .apply_replay_range(
-                event.committed_range(),
-                (&mut replay_rows).map(|entry| {
-                    entry.map_err(|source| RocksDbWalletError::CanonicalReplay { source })
-                }),
-            )
-            .map_err(map_transition_error)?;
-        if planner.current_tip() != resulting_fence.visible_tip() {
-            return Err(RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "applied replay tip differs from the resulting canonical fence",
-            });
-        }
-        if planner.source_sequence_digest() != resulting_fence.sequence_digest() {
-            return Err(RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "applied replay digest differs from the resulting canonical fence",
-            });
-        }
-        planner
-            .advance_settled_tip(resulting_settled_tip)
-            .map_err(map_transition_error)?;
-        planner
-            .require_publishable_undo_suffix(undo_suffix_check)
-            .map_err(map_transition_error)?;
-
         let event_cursor = WalletProjectionEventCursor::from_bytes(event.cursor().as_bytes())?;
         let source_position = WalletProjectionSourcePosition::with_event_cursor(
             resulting_fence.chain_epoch_id(),
@@ -638,15 +656,37 @@ impl RocksDbWalletStore {
             resulting_fence.chain_event_sequence(),
             event_cursor,
         )?;
-        let transition = planner
-            .finish(source_position)
-            .map_err(map_transition_error)?;
-        record_overlay_undo_decodes(transition.overlay_undo_decodes);
+        let store_view = self.transition_store_view();
+        let limits = WalletTransitionPlanLimits::new(max_logical_bytes)
+            .with_durable_read_memo(durable_read_memo_enabled());
+        let replay_elapsed = Cell::new(Duration::ZERO);
+        let transition = plan_wallet_transition(
+            &store_view,
+            &self.control,
+            &self.ready_evidence,
+            zinder_wallet_projection::WalletTransitionRequest {
+                rollback_range,
+                replay_range: event.committed_range(),
+                replay_rows: TimedReplayRows::new(replay_rows, &replay_elapsed).map(|entry| {
+                    entry.map_err(|source| RocksDbWalletError::CanonicalReplay { source })
+                }),
+                expected_tip: resulting_fence.visible_tip(),
+                expected_sequence_digest: resulting_fence.sequence_digest(),
+                resulting_settled_tip,
+                resulting_source_position: source_position,
+                undo_suffix_check,
+                limits,
+            },
+        )
+        .map_err(map_transition_error)?;
+        record_overlay_undo_decodes(
+            transition.overlay_undo_decodes + transition.durable_undo_decodes,
+        );
         self.publish_planned_transition(
             transition,
             PlanningTime {
                 started: planning_started,
-                replay_read: replay_rows.elapsed,
+                replay_read: replay_elapsed.get(),
             },
             cancelled_before_write,
         )
@@ -746,56 +786,28 @@ impl RocksDbWalletStore {
         )
         .map_err(map_transition_error)?;
 
-        let store_view = self.transition_store_view();
-        let limits = WalletTransitionPlanLimits::new(max_logical_bytes)
-            .with_durable_read_memo(durable_read_memo_enabled());
-        let mut planner = WalletTransitionPlanner::from_ready_evidence(
-            &store_view,
-            &self.control,
-            &self.ready_evidence,
-            limits,
-        )
-        .map_err(map_transition_error)?;
-        if let Some(rollback_range) = rollback_range {
-            validate_reconciliation_rollback_range(&planner, rollback_range)?;
-            planner
-                .rollback_range(rollback_range)
-                .map_err(map_transition_error)?;
-        }
-
-        let expected_replay_range =
-            replay_range_from_ancestor(planner.current_tip(), target_fence)?;
+        let ancestor_height = if let Some(rollback_range) = rollback_range {
+            validate_reconciliation_rollback_range(
+                &self.ready_evidence,
+                self.control.supported_reorg_depth,
+                rollback_range,
+            )?;
+            let parent_height = rollback_range.start.value().checked_sub(1).ok_or(
+                RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "wallet undo attempts to roll back below height zero",
+                },
+            )?;
+            BlockHeight::new(parent_height)
+        } else {
+            self.ready_evidence.source_position.tip.height
+        };
+        let expected_replay_range = replay_range_from_ancestor(ancestor_height, target_fence)?;
         if replay_range != expected_replay_range {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "current canonical replay range is not the exact suffix from the verified ancestor",
             });
         }
         validate_incremental_replay_range(replay_range)?;
-        let mut replay_rows = TimedReplayRows::new(replay_rows);
-        planner
-            .apply_replay_range(
-                replay_range,
-                (&mut replay_rows).map(|entry| {
-                    entry.map_err(|source| RocksDbWalletError::CanonicalReplay { source })
-                }),
-            )
-            .map_err(map_transition_error)?;
-        if planner.current_tip() != target_fence.visible_tip() {
-            return Err(RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "reconciled replay tip differs from the target canonical fence",
-            });
-        }
-        if planner.source_sequence_digest() != target_fence.sequence_digest() {
-            return Err(RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "reconciled replay digest differs from the target canonical fence",
-            });
-        }
-        planner
-            .advance_settled_tip(target_settled_tip)
-            .map_err(map_transition_error)?;
-        planner
-            .require_publishable_undo_suffix(WalletUndoSuffixCheck::Full)
-            .map_err(map_transition_error)?;
 
         let final_event =
             retained_events
@@ -811,15 +823,37 @@ impl RocksDbWalletStore {
             target_fence.chain_event_sequence(),
             event_cursor,
         )?;
-        let transition = planner
-            .finish(source_position)
-            .map_err(map_transition_error)?;
-        record_overlay_undo_decodes(transition.overlay_undo_decodes);
+        let store_view = self.transition_store_view();
+        let limits = WalletTransitionPlanLimits::new(max_logical_bytes)
+            .with_durable_read_memo(durable_read_memo_enabled());
+        let replay_elapsed = Cell::new(Duration::ZERO);
+        let transition = plan_wallet_transition(
+            &store_view,
+            &self.control,
+            &self.ready_evidence,
+            zinder_wallet_projection::WalletTransitionRequest {
+                rollback_range,
+                replay_range,
+                replay_rows: TimedReplayRows::new(replay_rows, &replay_elapsed).map(|entry| {
+                    entry.map_err(|source| RocksDbWalletError::CanonicalReplay { source })
+                }),
+                expected_tip: target_fence.visible_tip(),
+                expected_sequence_digest: target_fence.sequence_digest(),
+                resulting_settled_tip: target_settled_tip,
+                resulting_source_position: source_position,
+                undo_suffix_check: WalletUndoSuffixCheck::Full,
+                limits,
+            },
+        )
+        .map_err(map_transition_error)?;
+        record_overlay_undo_decodes(
+            transition.overlay_undo_decodes + transition.durable_undo_decodes,
+        );
         self.publish_planned_transition(
             transition,
             PlanningTime {
                 started: planning_started,
-                replay_read: replay_rows.elapsed,
+                replay_read: replay_elapsed.get(),
             },
             cancelled_before_write,
         )
@@ -1219,10 +1253,6 @@ fn source_identity_from_fence(fence: CanonicalEventFence) -> WalletCanonicalSour
     )
 }
 
-#[allow(
-    clippy::wildcard_enum_match_arm,
-    reason = "WalletTransitionError is #[non_exhaustive] across crate boundaries"
-)]
 fn map_transition_error(error: WalletTransitionError<RocksDbWalletError>) -> RocksDbWalletError {
     match error {
         WalletTransitionError::Contract(contract) => RocksDbWalletError::Contract(contract),
@@ -1260,12 +1290,6 @@ fn map_transition_error(error: WalletTransitionError<RocksDbWalletError>) -> Roc
             RocksDbWalletError::ProjectionTransitionGenerationOverflow
         }
         WalletTransitionError::Store(source) => source,
-        other => {
-            debug_assert!(false, "unhandled WalletTransitionError variant: {other:?}");
-            RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "unrecognized wallet transition planner failure",
-            }
-        }
     }
 }
 
@@ -1428,18 +1452,19 @@ fn validate_reconciliation_event_shape(
     Ok(())
 }
 
-fn validate_reconciliation_rollback_range<S: WalletTransitionRead>(
-    planner: &WalletTransitionPlanner<'_, S>,
+fn validate_reconciliation_rollback_range(
+    base: &WalletProjectionReadyEvidence,
+    supported_reorg_depth: u32,
     rollback_range: BlockHeightRange,
 ) -> Result<(), RocksDbWalletError> {
     validate_event_range(rollback_range, false)?;
-    if rollback_range.end != planner.current_tip().height {
+    if rollback_range.end != base.source_position.tip.height {
         return Err(RocksDbWalletError::ProjectionTransitionRejected {
             reason: "reconciliation rollback is not the exact persisted wallet tip suffix",
         });
     }
     let rollback_count = inclusive_range_len(rollback_range)?;
-    if rollback_count > u64::from(planner.supported_reorg_depth()) {
+    if rollback_count > u64::from(supported_reorg_depth) {
         return Err(RocksDbWalletError::WalletProjectionRebuildRequired {
             reason: "requested reconciliation rollback exceeds the wallet's retained undo capacity",
         });
@@ -1448,20 +1473,19 @@ fn validate_reconciliation_rollback_range<S: WalletTransitionRead>(
 }
 
 fn replay_range_from_ancestor(
-    ancestor: BlockId,
+    ancestor_height: BlockHeight,
     target_fence: CanonicalEventFence,
 ) -> Result<BlockHeightRange, RocksDbWalletError> {
     let target_tip = target_fence.visible_tip();
-    if target_tip.height < ancestor.height {
+    if target_tip.height < ancestor_height {
         return Err(RocksDbWalletError::ProjectionTransitionRejected {
             reason: "reconciliation target precedes the verified common ancestor",
         });
     }
-    if target_tip.height == ancestor.height {
-        return Ok(BlockHeightRange::empty_at(ancestor.height));
+    if target_tip.height == ancestor_height {
+        return Ok(BlockHeightRange::empty_at(ancestor_height));
     }
-    let start = ancestor
-        .height
+    let start = ancestor_height
         .next()
         .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
             reason: "reconciliation replay starts beyond the height domain",
@@ -1510,8 +1534,8 @@ fn inclusive_range_len(range: BlockHeightRange) -> Result<u64, RocksDbWalletErro
         })
 }
 
-fn validate_committed_event_shape<S: WalletTransitionRead>(
-    planner: &WalletTransitionPlanner<'_, S>,
+fn validate_committed_event_shape(
+    base: &WalletProjectionReadyEvidence,
     event: CanonicalRetainedEvent,
     resulting: CanonicalEventFence,
 ) -> Result<(), RocksDbWalletError> {
@@ -1522,8 +1546,8 @@ fn validate_committed_event_shape<S: WalletTransitionRead>(
     }
     let range = event.committed_range();
     if range.start > range.end {
-        if resulting.visible_tip() != planner.current_tip()
-            || resulting.sequence_digest() != planner.source_sequence_digest()
+        if resulting.visible_tip() != base.source_position.tip
+            || resulting.sequence_digest() != base.source_sequence_digest
         {
             return Err(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "empty committed event changes wallet block state",
@@ -1531,7 +1555,7 @@ fn validate_committed_event_shape<S: WalletTransitionRead>(
         }
         return Ok(());
     }
-    let expected_start = planner.current_tip().height.next().ok_or(
+    let expected_start = base.source_position.tip.height.next().ok_or(
         RocksDbWalletError::ProjectionTransitionRejected {
             reason: "wallet tip cannot be extended beyond the height domain",
         },
@@ -1544,14 +1568,15 @@ fn validate_committed_event_shape<S: WalletTransitionRead>(
     Ok(())
 }
 
-fn validate_reorg_event_shape<S: WalletTransitionRead>(
-    planner: &WalletTransitionPlanner<'_, S>,
+fn validate_reorg_event_shape(
+    base: &WalletProjectionReadyEvidence,
+    supported_reorg_depth: u32,
     event: CanonicalRetainedEvent,
     resulting: CanonicalEventFence,
     reverted: BlockHeightRange,
 ) -> Result<(), RocksDbWalletError> {
     if reverted.start > reverted.end
-        || reverted.end != planner.current_tip().height
+        || reverted.end != base.source_position.tip.height
         || event.committed_range().start != reverted.start
         || event.committed_range().start > event.committed_range().end
         || event.committed_range().end != resulting.visible_tip().height
@@ -1568,7 +1593,7 @@ fn validate_reorg_event_shape<S: WalletTransitionRead>(
         .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
             reason: "reorg range has no positive bounded depth",
         })?;
-    if depth > planner.supported_reorg_depth() {
+    if depth > supported_reorg_depth {
         return Err(RocksDbWalletError::WalletProjectionRebuildRequired {
             reason: "requested canonical reorg exceeds the wallet's retained undo capacity",
         });
@@ -2990,9 +3015,9 @@ mod tests {
     /// Point reads of the read-gate transition for a plan that remembers no
     /// durable read.
     ///
-    /// A spend of a durable output reads its unspent row, rereads it to
-    /// remove it, reads its address-index row, reads its balance once to
-    /// check the new total, once to compute it, and once to remove the old
+    /// A spend of a durable output reads its unspent row, reads its
+    /// address-index row, reads its balance once to check the new total, once
+    /// to compute it, and once to remove the old
     /// row, and proves its spent row absent: 7 reads. A created output proves
     /// its unspent, spent, and address-index rows absent, and proves its
     /// balance absent to check, compute, and insert the new total: 6 reads.
@@ -3002,7 +3027,7 @@ mod tests {
         let spends = READ_GATE_SPENDS as u64;
         let created_outputs = READ_GATE_CREATED_OUTPUTS as u64;
         let touched_addresses = spends + created_outputs + 1;
-        7 * spends + 6 * created_outputs + 1 + touched_addresses + 3
+        6 * spends + 6 * created_outputs + 1 + touched_addresses + 3
     }
 
     /// Which input of the spending block names which coin of the funding
@@ -3585,11 +3610,10 @@ mod tests {
         // created output then costs its unspent row, the absence of its spent
         // row, its address-index row, and its balance, which the rollback
         // removes. The empty replacement reads nothing durable. Without the
-        // memo, each output rereads its unspent row once and its balance twice
-        // more.
+        // memo, each output rereads its balance twice more.
         let outputs = u64::from(ROLLED_BACK_OUTPUTS);
         let remembered = 5 * outputs + 2;
-        let unremembered = 8 * outputs + 2;
+        let unremembered = 7 * outputs + 2;
         let generous = test_transition_logical_byte_limit();
         assert_eq!(plan(&mut wallet, generous)??, remembered);
         assert_eq!(
@@ -5555,8 +5579,9 @@ mod tests {
             .scan_canonical_replay_range(event.committed_range())?
             .map(|entry| entry.map_err(|source| RocksDbWalletError::CanonicalReplay { source }))
             .collect::<Vec<_>>();
+        let mut seam_store = super::SeamWalletTransitionStore(wallet);
         zinder_wallet_projection::apply_wallet_transition(
-            wallet,
+            &mut seam_store,
             zinder_wallet_projection::WalletTransitionRequest {
                 rollback_range,
                 replay_range: event.committed_range(),
@@ -5603,7 +5628,7 @@ mod tests {
         seam_wallet: RocksDbWalletStore,
         checkpoint_tip: BlockId,
         fence: CanonicalEventFence,
-        _temporary: TempDir,
+        temporary: TempDir,
     }
 
     fn start_seam_equivalence_harness() -> Result<SeamEquivalenceHarness, Box<dyn std::error::Error>>
@@ -5643,12 +5668,17 @@ mod tests {
             seam_wallet,
             checkpoint_tip,
             fence: published.initial_fence,
-            _temporary: temporary,
+            temporary,
         })
     }
 
+    /// Verifies write-path equivalence across append, reorg, and settlement.
+    ///
+    /// Compares production `RocksDbWalletStore::apply_canonical_event_range`
+    /// against the test-only `SeamWalletTransitionStore`
+    /// (`apply_wallet_transition`).
     #[test]
-    fn shared_seam_transition_matches_rocksdb_across_append_reorg_and_settlement()
+    fn write_path_equivalence_matches_production_and_seam_across_append_reorg_and_settlement()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut harness = start_seam_equivalence_harness()?;
         let mut accumulator_101 = checkpoint_accumulator(&harness.activations, harness.fence)?;
@@ -5827,6 +5857,44 @@ mod tests {
                 .row_counts
                 .reorg_undo_count,
             2
+        );
+        assert_seam_wallet_matches_cold_build(
+            &mut harness.secondary,
+            &harness.seam_wallet,
+            harness.temporary.path(),
+        )
+    }
+
+    fn assert_seam_wallet_matches_cold_build(
+        secondary: &mut RocksDbCanonicalSecondary,
+        seam_wallet: &RocksDbWalletStore,
+        temp_root: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        secondary.try_catch_up()?;
+        let cold = build_wallet_from_canonical(
+            secondary,
+            temp_root.join("wallet_cold"),
+            RocksDbWalletBuildOptions {
+                supported_reorg_depth: 2,
+                ..RocksDbWalletBuildOptions::for_local_tests()
+            },
+        )?;
+        assert_eq!(wallet_rows(&cold.store)?, wallet_rows(seam_wallet)?);
+        assert_eq!(
+            cold.store.ready_evidence().projection_digest,
+            seam_wallet.ready_evidence().projection_digest
+        );
+        assert_eq!(
+            cold.store.ready_evidence().projection_accumulator,
+            seam_wallet.ready_evidence().projection_accumulator
+        );
+        assert_eq!(
+            cold.store.ready_evidence().row_counts,
+            seam_wallet.ready_evidence().row_counts
+        );
+        assert_eq!(
+            cold.store.ready_evidence().utxo_summary,
+            seam_wallet.ready_evidence().utxo_summary
         );
         Ok(())
     }

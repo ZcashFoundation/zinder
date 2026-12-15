@@ -12,8 +12,8 @@ pub use accounting::{
 pub use planner::{
     PlannedWalletTransition, WalletTransitionError, WalletTransitionPlanLimits,
     WalletTransitionPlanner, WalletTransitionRequest, WalletUndoSuffixCheck,
-    apply_wallet_transition, extend_source_sequence_digest, spending_inputs,
-    validate_resulting_settled_tip,
+    apply_wallet_transition, extend_source_sequence_digest, plan_wallet_transition,
+    spending_inputs, validate_resulting_settled_tip,
 };
 pub use store::{
     WalletPlannedRows, WalletTransitionBatch, WalletTransitionPublication, WalletTransitionRead,
@@ -25,6 +25,7 @@ mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet},
         convert::Infallible,
+        fmt,
         num::NonZeroU64,
     };
 
@@ -49,6 +50,53 @@ mod tests {
         WalletProjectionSourcePosition, WalletReorgUndo, WalletStoreControlRecord,
         WalletStoredTransactionPosition, WalletUtxoSetSummary,
     };
+
+    #[derive(Debug)]
+    enum InMemoryStoreError {
+        Contract(WalletProjectionContractError),
+        AccountingOverflow,
+        CompareAndSwapGenerationMismatch { expected: u64, observed: u64 },
+        InvalidNextGeneration { expected_previous: u64, next: u64 },
+    }
+
+    impl fmt::Display for InMemoryStoreError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Contract(err) => err.fmt(formatter),
+                Self::AccountingOverflow => {
+                    formatter.write_str("in-memory wallet byte accounting overflow")
+                }
+                Self::CompareAndSwapGenerationMismatch { expected, observed } => write!(
+                    formatter,
+                    "writer generation CAS mismatch: expected {expected}, observed {observed}"
+                ),
+                Self::InvalidNextGeneration {
+                    expected_previous,
+                    next,
+                } => write!(
+                    formatter,
+                    "invalid next writer generation {next} after {expected_previous}"
+                ),
+            }
+        }
+    }
+
+    impl std::error::Error for InMemoryStoreError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::Contract(err) => Some(err),
+                Self::AccountingOverflow
+                | Self::CompareAndSwapGenerationMismatch { .. }
+                | Self::InvalidNextGeneration { .. } => None,
+            }
+        }
+    }
+
+    impl From<WalletProjectionContractError> for InMemoryStoreError {
+        fn from(err: WalletProjectionContractError) -> Self {
+            Self::Contract(err)
+        }
+    }
 
     struct InMemoryWalletTransitionStore {
         unspent_outputs: BTreeMap<WalletOutpointKey, StoredWalletUnspentOutput>,
@@ -185,18 +233,53 @@ mod tests {
             Ok((digest, accumulator, counts))
         }
 
+        fn recompute_utxo_summary(&self) -> Result<WalletUtxoSetSummary, InMemoryStoreError> {
+            let mut utxo_count = 0_u64;
+            let mut total_value_zat = 0_u64;
+            let mut commitment = TransparentUtxoSetCommitment::empty();
+            for output in self.unspent_outputs.values() {
+                utxo_count = utxo_count
+                    .checked_add(1)
+                    .ok_or(WalletProjectionContractError::UtxoCountOverflow)?;
+                total_value_zat = total_value_zat
+                    .checked_add(output.value_zat)
+                    .ok_or(WalletProjectionContractError::UtxoValueOverflow)?;
+                commitment.insert(&output.commitment_element(self.control.network));
+            }
+            Ok(WalletUtxoSetSummary {
+                utxo_count,
+                total_value_zat,
+                commitment,
+            })
+        }
+
         fn assert_digest_matches_evidence(&self) -> Result<(), Box<dyn std::error::Error>> {
             let (digest, accumulator, counts) = self.recompute_digest()?;
+            let utxo_summary = self.recompute_utxo_summary()?;
             let evidence = self.ready_evidence()?;
             assert_eq!(digest, evidence.projection_digest);
             assert_eq!(accumulator, evidence.projection_accumulator);
             assert_eq!(counts, evidence.row_counts);
+            assert_eq!(utxo_summary, evidence.utxo_summary);
             Ok(())
+        }
+
+        fn assert_all_families_equal(&self, other: &Self) {
+            assert_eq!(self.unspent_outputs, other.unspent_outputs);
+            assert_eq!(
+                self.unspent_outputs_by_address,
+                other.unspent_outputs_by_address
+            );
+            assert_eq!(self.spent_outputs, other.spent_outputs);
+            assert_eq!(self.address_transactions, other.address_transactions);
+            assert_eq!(self.address_balances, other.address_balances);
+            assert_eq!(self.reorg_undo, other.reorg_undo);
+            assert_eq!(self.block_hashes, other.block_hashes);
         }
     }
 
     impl WalletTransitionRead for InMemoryWalletTransitionStore {
-        type Error = Infallible;
+        type Error = InMemoryStoreError;
 
         fn read_unspent_output(
             &self,
@@ -243,15 +326,15 @@ mod tests {
         fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
             let mut total = 0_u64;
             for (height, undo) in &self.reorg_undo {
-                if let Ok(encoded) = undo.encode_value() {
-                    total = total.saturating_add(
-                        logical_entry_bytes::<Infallible>(
-                            &height.value().to_be_bytes(),
-                            Some(&encoded),
-                        )
-                        .unwrap_or(u64::MAX),
-                    );
-                }
+                let encoded = undo.encode_value()?;
+                let entry_bytes = logical_entry_bytes::<Infallible>(
+                    &height.value().to_be_bytes(),
+                    Some(&encoded),
+                )
+                .map_err(|_| InMemoryStoreError::AccountingOverflow)?;
+                total = total
+                    .checked_add(entry_bytes)
+                    .ok_or(InMemoryStoreError::AccountingOverflow)?;
             }
             Ok(total)
         }
@@ -273,6 +356,22 @@ mod tests {
             &mut self,
             publication: WalletTransitionPublication,
         ) -> Result<(), Self::Error> {
+            if self.control.writer_generation != publication.expected_previous_writer_generation {
+                return Err(InMemoryStoreError::CompareAndSwapGenerationMismatch {
+                    expected: publication.expected_previous_writer_generation,
+                    observed: self.control.writer_generation,
+                });
+            }
+            if Some(publication.control.writer_generation)
+                != publication
+                    .expected_previous_writer_generation
+                    .checked_add(1)
+            {
+                return Err(InMemoryStoreError::InvalidNextGeneration {
+                    expected_previous: publication.expected_previous_writer_generation,
+                    next: publication.control.writer_generation,
+                });
+            }
             let batch = publication.rows;
             apply_opt_map(&mut self.unspent_outputs, batch.unspent_outputs);
             for (key, present) in batch.unspent_outputs_by_address {
@@ -625,7 +724,303 @@ mod tests {
         );
 
         reorg_sample_block_102(&mut store, epoch_id, &sample, limits)?;
-        settle_sample_through_104(&mut store, epoch_id, &sample, limits)
+        let (block_103, block_104) =
+            settle_sample_through_104(&mut store, epoch_id, &sample, limits)?;
+
+        let tip_102_reorg = replay_block_id(&sample.block_102_reorg);
+        let rebuilt = rebuild_store_from_winning_blocks(
+            epoch_id,
+            checkpoint_tip,
+            sequence_digest_of(&[&sample.checkpoint])?,
+            &[
+                &sample.block_101,
+                &sample.block_102_reorg,
+                &block_103,
+                &block_104,
+            ],
+            tip_102_reorg,
+            4,
+            2,
+        )?;
+        assert_eq!(store.ready_evidence()?, rebuilt.ready_evidence()?);
+        store.assert_all_families_equal(&rebuilt);
+        let final_evidence = store.ready_evidence()?;
+        assert_eq!(
+            (
+                final_evidence.utxo_summary.utxo_count,
+                final_evidence.utxo_summary.total_value_zat,
+                hex::encode(final_evidence.utxo_summary.commitment.display_digest()),
+                hex::encode(final_evidence.projection_digest.as_bytes()),
+            ),
+            (
+                3,
+                1_150,
+                "46b5f8287193a5c7adc3793069bf0b6340867de7681740fbb4eb6b53791d13eb".to_owned(),
+                "8334b20503c214205555f9b33ab8a3fca872d0ea7d584c14d24526c71b352518".to_owned(),
+            ),
+        );
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "independent full-rebuild oracle takes explicit fixture chain and settlement parameters"
+    )]
+    fn rebuild_store_from_winning_blocks(
+        epoch_id: ChainEpochId,
+        checkpoint_tip: BlockId,
+        checkpoint_sequence_digest: CanonicalBlockFactsSequenceDigest,
+        winning_blocks: &[&ValidatedCanonicalBlockReplay],
+        settled_tip: BlockId,
+        resulting_event_sequence: u64,
+        supported_reorg_depth: u32,
+    ) -> Result<InMemoryWalletTransitionStore, Box<dyn std::error::Error>> {
+        let mut rebuilt = InMemoryWalletTransitionStore::new_checkpointed(
+            epoch_id,
+            checkpoint_tip,
+            checkpoint_sequence_digest,
+            supported_reorg_depth,
+        )?;
+        let mut sequence_digest = checkpoint_sequence_digest;
+        let mut tip = checkpoint_tip;
+
+        for replay in winning_blocks {
+            (tip, sequence_digest) =
+                rebuild_apply_block(&mut rebuilt, replay, settled_tip, sequence_digest)?;
+        }
+
+        let (projection_digest, projection_accumulator, row_counts) = rebuilt.recompute_digest()?;
+        let utxo_summary = rebuilt.recompute_utxo_summary()?;
+        rebuilt.control = WalletStoreControlRecord {
+            network: Network::ZcashRegtest,
+            supported_reorg_depth,
+            writer_generation: 2,
+            build_state: WalletProjectionBuildState::Ready(WalletProjectionReadyEvidence {
+                source_position: WalletProjectionSourcePosition::new(
+                    epoch_id,
+                    tip,
+                    resulting_event_sequence,
+                ),
+                source_sequence_digest: sequence_digest,
+                settled_tip,
+                projection_digest,
+                projection_accumulator,
+                row_counts,
+                utxo_summary,
+            }),
+        };
+        Ok(rebuilt)
+    }
+
+    fn rebuild_apply_block(
+        rebuilt: &mut InMemoryWalletTransitionStore,
+        replay: &ValidatedCanonicalBlockReplay,
+        settled_tip: BlockId,
+        sequence_digest_before: CanonicalBlockFactsSequenceDigest,
+    ) -> Result<(BlockId, CanonicalBlockFactsSequenceDigest), Box<dyn std::error::Error>> {
+        let facts = replay.facts();
+        let block = replay_block_id(replay);
+        rebuilt
+            .block_hashes
+            .insert(block.height, WalletBlockHash::new(block));
+
+        let mut seq_builder =
+            CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(sequence_digest_before);
+        seq_builder.try_append(replay.reference_digest())?;
+        let sequence_digest_after = seq_builder.finish();
+
+        let retains_undo = block.height > settled_tip.height;
+        let mut created_outpoints = Vec::new();
+        let mut created_outpoint_keys = BTreeSet::new();
+        let mut displaced_outputs = Vec::new();
+        let mut address_transaction_keys = Vec::new();
+
+        for (tx_index, tx) in facts.transactions.iter().enumerate() {
+            let tx_index_in_block = u32::try_from(tx_index)?;
+            rebuild_apply_transaction(
+                rebuilt,
+                block.height,
+                tx_index_in_block,
+                tx,
+                retains_undo,
+                &mut created_outpoints,
+                &mut created_outpoint_keys,
+                &mut displaced_outputs,
+                &mut address_transaction_keys,
+            )?;
+        }
+
+        if retains_undo {
+            created_outpoints.sort_unstable();
+            displaced_outputs
+                .sort_unstable_by_key(|output| WalletOutpointKey::new(output.outpoint));
+            address_transaction_keys.sort_unstable();
+            rebuilt.reorg_undo.insert(
+                block.height,
+                WalletReorgUndo {
+                    block,
+                    parent_hash: facts.block_header.parent_hash,
+                    source_sequence_digest_before: sequence_digest_before,
+                    source_sequence_digest_after: sequence_digest_after,
+                    created_outpoints,
+                    displaced_outputs,
+                    address_transaction_keys,
+                },
+            );
+        }
+        Ok((block, sequence_digest_after))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "transaction-level oracle fold updates the block undo lists alongside store maps"
+    )]
+    fn rebuild_apply_transaction(
+        rebuilt: &mut InMemoryWalletTransitionStore,
+        block_height: BlockHeight,
+        tx_index_in_block: u32,
+        tx: &CanonicalTransactionFacts,
+        retains_undo: bool,
+        created_outpoints: &mut Vec<WalletOutpointKey>,
+        created_outpoint_keys: &mut BTreeSet<WalletOutpointKey>,
+        displaced_outputs: &mut Vec<StoredWalletUnspentOutput>,
+        address_transaction_keys: &mut Vec<WalletAddressTransactionKey>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let txid = tx.public_facts.transaction_id;
+        let tx_pos = WalletStoredTransactionPosition::new(txid, tx_index_in_block, block_height);
+        let mut touched_addresses = BTreeSet::new();
+
+        for spending in spending_inputs(tx) {
+            let (input_kind, input) = spending?;
+            rebuild_apply_spend(
+                rebuilt,
+                tx_pos,
+                input_kind,
+                input,
+                retains_undo,
+                created_outpoint_keys,
+                displaced_outputs,
+                &mut touched_addresses,
+            )?;
+        }
+
+        for output in &tx.transparent_outputs {
+            let outpoint = TransparentOutPoint::new(txid, output.output_index);
+            let key = WalletOutpointKey::new(outpoint);
+            let unspent = StoredWalletUnspentOutput::new(
+                outpoint,
+                output.lock.clone(),
+                output.value_zat,
+                tx_pos,
+            )?;
+            let lock_hash = unspent.lock_hash();
+            rebuilt.unspent_outputs.insert(key, unspent);
+            rebuilt
+                .unspent_outputs_by_address
+                .insert(WalletAddressUnspentOutputKey::from_parts(
+                    lock_hash,
+                    block_height,
+                    outpoint,
+                ));
+            rebuild_adjust_balance(
+                &mut rebuilt.address_balances,
+                lock_hash,
+                output.value_zat,
+                true,
+            )?;
+            touched_addresses.insert(lock_hash);
+            if retains_undo {
+                created_outpoints.push(key);
+                created_outpoint_keys.insert(key);
+            }
+        }
+
+        for lock_hash in touched_addresses {
+            let key = WalletAddressTransactionKey::new(lock_hash, block_height, tx_index_in_block);
+            rebuilt.address_transactions.insert(key, txid);
+            if retains_undo {
+                address_transaction_keys.push(key);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "spend-level oracle helper updates outputs, balances, touched addresses, and undo"
+    )]
+    fn rebuild_apply_spend(
+        rebuilt: &mut InMemoryWalletTransitionStore,
+        tx_pos: WalletStoredTransactionPosition,
+        input_kind: TransparentInputKind,
+        input: &TransparentInputFact,
+        retains_undo: bool,
+        created_outpoint_keys: &BTreeSet<WalletOutpointKey>,
+        displaced_outputs: &mut Vec<StoredWalletUnspentOutput>,
+        touched_addresses: &mut BTreeSet<TransparentLockHash>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let key = WalletOutpointKey::new(input.spent_outpoint);
+        let output = rebuilt
+            .unspent_outputs
+            .remove(&key)
+            .ok_or("rebuild oracle missing unspent output")?;
+        output.check_spending_input_kind(input_kind)?;
+        let lock_hash = output.lock_hash();
+        rebuilt
+            .unspent_outputs_by_address
+            .remove(&WalletAddressUnspentOutputKey::from_parts(
+                lock_hash,
+                output.created_at.block_height,
+                output.outpoint,
+            ));
+        rebuild_adjust_balance(
+            &mut rebuilt.address_balances,
+            lock_hash,
+            output.value_zat,
+            false,
+        )?;
+        rebuilt.spent_outputs.insert(
+            key,
+            StoredWalletSpentOutput::new(tx_pos, input_kind, input.input_index),
+        );
+        touched_addresses.insert(lock_hash);
+        if retains_undo && !created_outpoint_keys.contains(&key) {
+            displaced_outputs.push(output);
+        }
+        Ok(())
+    }
+
+    fn rebuild_adjust_balance(
+        balances: &mut BTreeMap<TransparentLockHash, WalletAddressBalance>,
+        lock_hash: TransparentLockHash,
+        amount_zat: u64,
+        credit: bool,
+    ) -> Result<(), &'static str> {
+        if amount_zat == 0 {
+            return Ok(());
+        }
+        let current = balances.get(&lock_hash).map_or(0, |b| b.balance_zat);
+        let next = if credit {
+            current
+                .checked_add(amount_zat)
+                .ok_or("rebuild oracle balance overflow")?
+        } else {
+            current
+                .checked_sub(amount_zat)
+                .ok_or("rebuild oracle balance underflow")?
+        };
+        if next == 0 {
+            balances.remove(&lock_hash);
+        } else {
+            balances.insert(
+                lock_hash,
+                WalletAddressBalance {
+                    lock_hash,
+                    balance_zat: next,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn reorg_sample_block_102(
@@ -690,8 +1085,24 @@ mod tests {
         epoch_id: ChainEpochId,
         sample: &SampleChainBlocks,
         limits: WalletTransitionPlanLimits,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let block_103 = test_replay_block(103, [0xb2; 32], [0xb3; 32], Vec::new());
+    ) -> Result<
+        (ValidatedCanonicalBlockReplay, ValidatedCanonicalBlockReplay),
+        Box<dyn std::error::Error>,
+    > {
+        let block_103 = test_replay_block(
+            103,
+            [0xb2; 32],
+            [0xb3; 32],
+            vec![test_tx(
+                TransactionId::from_bytes([0x30; 32]),
+                true,
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::COINBASE_SENTINEL,
+                )],
+                vec![TransparentOutputFact::script(0, 250, [0x76, 0x02])],
+            )],
+        );
         let block_104 = test_replay_block(104, [0xb3; 32], [0xb4; 32], Vec::new());
         let tip_104 = replay_block_id(&block_104);
         let tip_102_reorg = replay_block_id(&sample.block_102_reorg);
@@ -710,7 +1121,7 @@ mod tests {
                     BlockHeight::new(103),
                     BlockHeight::new(104),
                 ),
-                replay_rows: [Ok(block_103), Ok(block_104)],
+                replay_rows: [Ok(block_103.clone()), Ok(block_104.clone())],
                 expected_tip: tip_104,
                 expected_sequence_digest: seq_104,
                 resulting_settled_tip: tip_102_reorg,
@@ -726,6 +1137,116 @@ mod tests {
         assert!(store.read_reorg_undo(BlockHeight::new(102))?.is_none());
         assert!(store.read_reorg_undo(BlockHeight::new(103))?.is_some());
         assert!(store.read_reorg_undo(BlockHeight::new(104))?.is_some());
+        Ok((block_103, block_104))
+    }
+
+    #[test]
+    fn read_encoded_typed_default_matches_encode_rows_for_all_seven_families()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let checkpoint_tip = BlockId::new(BlockHeight::new(100), BlockHash::from_bytes([0xa0; 32]));
+        let seq = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            1,
+            [0x11; 32],
+        );
+        let mut store = InMemoryWalletTransitionStore::new_checkpointed(
+            ChainEpochId::new(1),
+            checkpoint_tip,
+            seq,
+            2,
+        )?;
+        let batch = sample_round_trip_batch()?;
+        let expected_rows = batch.encode_rows()?;
+        let next_control = WalletStoreControlRecord {
+            writer_generation: 2,
+            ..store.control.clone()
+        };
+        store.apply_transition_batch(WalletTransitionPublication {
+            expected_previous_writer_generation: 1,
+            rows: batch,
+            control: next_control,
+        })?;
+
+        for ((family, key), expected_value) in &expected_rows {
+            assert_eq!(store.read_encoded(*family, key)?, *expected_value);
+        }
+        assert!(matches!(
+            store.read_encoded(WalletProjectionRowFamily::BlockHashByHeight, &[1, 2]),
+            Err(WalletTransitionError::Contract(
+                WalletProjectionContractError::DurableFieldLengthMismatch { .. }
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_store_propagates_reorg_undo_encode_error() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let checkpoint_tip = BlockId::new(BlockHeight::new(100), BlockHash::from_bytes([0xa0; 32]));
+        let seq = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            1,
+            [0x11; 32],
+        );
+        let mut store = InMemoryWalletTransitionStore::new_checkpointed(
+            ChainEpochId::new(1),
+            checkpoint_tip,
+            seq,
+            2,
+        )?;
+        // Equal before/after sequence counts violate WalletReorgUndo encoding.
+        store.reorg_undo.insert(
+            BlockHeight::new(101),
+            WalletReorgUndo {
+                block: BlockId::new(BlockHeight::new(101), BlockHash::from_bytes([0xa1; 32])),
+                parent_hash: checkpoint_tip.hash,
+                source_sequence_digest_before: seq,
+                source_sequence_digest_after: seq,
+                created_outpoints: Vec::new(),
+                displaced_outputs: Vec::new(),
+                address_transaction_keys: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            store.reorg_undo_logical_bytes(),
+            Err(InMemoryStoreError::Contract(
+                WalletProjectionContractError::ReorgUndoSourceSequenceLengthMismatch
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_store_rejects_stale_writer_generation_cas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let checkpoint_tip = BlockId::new(BlockHeight::new(100), BlockHash::from_bytes([0xa0; 32]));
+        let seq = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            1,
+            [0x11; 32],
+        );
+        let mut store = InMemoryWalletTransitionStore::new_checkpointed(
+            ChainEpochId::new(1),
+            checkpoint_tip,
+            seq,
+            2,
+        )?;
+        let next_control = WalletStoreControlRecord {
+            writer_generation: 2,
+            ..store.control.clone()
+        };
+        let outcome = store.apply_transition_batch(WalletTransitionPublication {
+            expected_previous_writer_generation: 99,
+            rows: WalletTransitionBatch::default(),
+            control: next_control,
+        });
+        assert!(matches!(
+            outcome,
+            Err(InMemoryStoreError::CompareAndSwapGenerationMismatch {
+                expected: 99,
+                observed: 1,
+            })
+        ));
         Ok(())
     }
 }

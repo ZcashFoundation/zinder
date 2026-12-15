@@ -37,8 +37,9 @@ pub use transition::{
     WalletTransitionError, WalletTransitionPlanLimits, WalletTransitionPlanner,
     WalletTransitionPublication, WalletTransitionRead, WalletTransitionRequest,
     WalletTransitionStore, WalletUndoSuffixCheck, apply_wallet_transition,
-    checked_transition_bytes, extend_source_sequence_digest, logical_entry_bytes, spending_inputs,
-    validate_resulting_settled_tip, validate_transition_logical_byte_limit,
+    checked_transition_bytes, extend_source_sequence_digest, logical_entry_bytes,
+    plan_wallet_transition, spending_inputs, validate_resulting_settled_tip,
+    validate_transition_logical_byte_limit,
 };
 
 /// Physical wallet schema version under the clean `wallet` identity.

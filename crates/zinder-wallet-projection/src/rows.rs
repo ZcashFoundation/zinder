@@ -2022,4 +2022,339 @@ mod tests {
         );
         Ok(())
     }
+
+    mod round_trip_properties {
+        use std::collections::BTreeSet;
+
+        use proptest::{
+            arbitrary::any,
+            collection::vec,
+            prop_oneof,
+            strategy::{Just, Strategy},
+            test_runner::{Config, TestCaseError, TestRng, TestRunner},
+        };
+
+        use super::*;
+
+        fn lock_strategy() -> impl Strategy<Value = TransparentLock> {
+            prop_oneof![
+                any::<[u8; SCRIPT_HASH160_LEN]>()
+                    .prop_map(|hash160| { TransparentLock::script(expand_p2pkh(&hash160)) }),
+                any::<[u8; SCRIPT_HASH160_LEN]>()
+                    .prop_map(|hash160| { TransparentLock::script(expand_p2sh(&hash160)) }),
+                vec(any::<u8>(), 0..=96).prop_map(TransparentLock::script),
+                (any::<u8>(), any::<u8>(), any::<[u8; 32]>()).prop_map(
+                    |(format, scheme, commitment)| TransparentLock::PostQuantum {
+                        format,
+                        scheme,
+                        commitment,
+                    }
+                ),
+            ]
+        }
+
+        fn outpoint_strategy() -> impl Strategy<Value = TransparentOutPoint> {
+            (any::<[u8; 32]>(), any::<u32>()).prop_map(|(tx_bytes, output_index)| {
+                TransparentOutPoint::new(TransactionId::from_bytes(tx_bytes), output_index)
+            })
+        }
+
+        fn unspent_output_strategy(
+            max_height: u32,
+        ) -> impl Strategy<Value = StoredWalletUnspentOutput> {
+            (
+                outpoint_strategy(),
+                lock_strategy(),
+                any::<u64>(),
+                0..=max_height,
+                any::<u32>(),
+            )
+                .prop_filter_map(
+                    "valid stored unspent output",
+                    |(outpoint, lock, amount_zat, height, tx_index)| {
+                        StoredWalletUnspentOutput::new(
+                            outpoint,
+                            lock,
+                            amount_zat,
+                            WalletStoredTransactionPosition::new(
+                                outpoint.transaction_id,
+                                tx_index,
+                                BlockHeight::new(height),
+                            ),
+                        )
+                        .ok()
+                    },
+                )
+        }
+
+        fn spent_output_strategy() -> impl Strategy<Value = StoredWalletSpentOutput> {
+            (
+                any::<[u8; 32]>(),
+                any::<u32>(),
+                any::<u32>(),
+                prop_oneof![
+                    Just(TransparentInputKind::Script),
+                    Just(TransparentInputKind::PostQuantum),
+                ],
+                any::<u32>(),
+            )
+                .prop_map(
+                    |(tx_bytes, block_height, tx_index, input_kind, input_index)| {
+                        StoredWalletSpentOutput::new(
+                            WalletStoredTransactionPosition::new(
+                                TransactionId::from_bytes(tx_bytes),
+                                tx_index,
+                                BlockHeight::new(block_height),
+                            ),
+                            input_kind,
+                            input_index,
+                        )
+                    },
+                )
+        }
+
+        fn address_transaction_strategy() -> impl Strategy<Value = WalletAddressTransaction> {
+            (
+                any::<[u8; 32]>(),
+                any::<u32>(),
+                any::<u32>(),
+                any::<[u8; 32]>(),
+                any::<[u8; 32]>(),
+            )
+                .prop_map(|(lock_bytes, height, tx_index, tx_bytes, block_bytes)| {
+                    let key = WalletAddressTransactionKey::new(
+                        TransparentLockHash::from_bytes(lock_bytes),
+                        BlockHeight::new(height),
+                        tx_index,
+                    );
+                    WalletAddressTransaction::new(
+                        key,
+                        TransactionId::from_bytes(tx_bytes),
+                        BlockHash::from_bytes(block_bytes),
+                    )
+                })
+        }
+
+        fn reorg_undo_strategy() -> impl Strategy<Value = WalletReorgUndo> {
+            (
+                1_u32..=1_000_000_u32,
+                any::<[u8; 32]>(),
+                any::<[u8; 32]>(),
+                any::<u64>(),
+                any::<[u8; 32]>(),
+                any::<[u8; 32]>(),
+                vec(outpoint_strategy(), 0..=4),
+                vec(unspent_output_strategy(999_999), 0..=4),
+                vec((any::<[u8; 32]>(), any::<u32>()), 0..=4),
+            )
+                .prop_map(
+                    |(
+                        height,
+                        block_hash_bytes,
+                        parent_hash_bytes,
+                        before_count_raw,
+                        before_digest_bytes,
+                        after_digest_bytes,
+                        created_raw,
+                        displaced_raw,
+                        addr_tx_raw,
+                    )| {
+                        let block_height = BlockHeight::new(height);
+                        let before_count = before_count_raw % u64::MAX;
+                        let created_set: BTreeSet<WalletOutpointKey> = created_raw
+                            .into_iter()
+                            .map(WalletOutpointKey::new)
+                            .collect();
+                        let mut displaced_by_key = std::collections::BTreeMap::new();
+                        for output in displaced_raw {
+                            let key = WalletOutpointKey::new(output.outpoint);
+                            if output.created_at.block_height < block_height
+                                && !created_set.contains(&key)
+                            {
+                                displaced_by_key.insert(key, output);
+                            }
+                        }
+                        let addr_tx_set: BTreeSet<WalletAddressTransactionKey> = addr_tx_raw
+                            .into_iter()
+                            .map(|(lock_bytes, tx_index)| {
+                                WalletAddressTransactionKey::new(
+                                    TransparentLockHash::from_bytes(lock_bytes),
+                                    block_height,
+                                    tx_index,
+                                )
+                            })
+                            .collect();
+                        WalletReorgUndo {
+                            block: BlockId::new(
+                                block_height,
+                                BlockHash::from_bytes(block_hash_bytes),
+                            ),
+                            parent_hash: BlockHash::from_bytes(parent_hash_bytes),
+                            source_sequence_digest_before:
+                                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                                    before_count,
+                                    before_digest_bytes,
+                                ),
+                            source_sequence_digest_after:
+                                CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                                    before_count.saturating_add(1),
+                                    after_digest_bytes,
+                                ),
+                            created_outpoints: created_set.into_iter().collect(),
+                            displaced_outputs: displaced_by_key.into_values().collect(),
+                            address_transaction_keys: addr_tx_set.into_iter().collect(),
+                        }
+                    },
+                )
+        }
+
+        fn run_property<S: Strategy>(
+            cases: u32,
+            strategy: &S,
+            check: impl Fn(S::Value) -> Result<(), WalletProjectionContractError>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let config = Config {
+                cases,
+                failure_persistence: None,
+                ..Config::default()
+            };
+            let rng = TestRng::deterministic_rng(config.rng_algorithm);
+            let mut runner = TestRunner::new_with_rng(config, rng);
+            runner
+                .run(strategy, |case| {
+                    check(case).map_err(|err| TestCaseError::fail(err.to_string()))
+                })
+                .map_err(|err| format!("{err:?}").into())
+        }
+
+        #[test]
+        fn unspent_output_round_trip_property() -> Result<(), Box<dyn std::error::Error>> {
+            run_property(128, &unspent_output_strategy(u32::MAX), |row| {
+                let key = WalletOutpointKey::new(row.outpoint);
+                let decoded_key = WalletOutpointKey::decode(key.as_bytes())?;
+                if decoded_key != key {
+                    return Err(WalletProjectionContractError::DurableNonCanonicalEncoding {
+                        field: "wallet outpoint key",
+                    });
+                }
+                let encoded = row.encode_value()?;
+                let decoded = StoredWalletUnspentOutput::decode_value(decoded_key, &encoded)?;
+                assert_eq!(decoded, row);
+                assert_eq!(decoded.encode_value()?, encoded);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn address_unspent_output_key_round_trip_property() -> Result<(), Box<dyn std::error::Error>>
+        {
+            let strategy = (any::<[u8; 32]>(), any::<u32>(), outpoint_strategy()).prop_map(
+                |(lock_bytes, height, outpoint)| {
+                    WalletAddressUnspentOutputKey::from_parts(
+                        TransparentLockHash::from_bytes(lock_bytes),
+                        BlockHeight::new(height),
+                        outpoint,
+                    )
+                },
+            );
+            run_property(128, &strategy, |key| {
+                let decoded = WalletAddressUnspentOutputKey::decode(key.as_bytes())?;
+                assert_eq!(decoded, key);
+                assert_eq!(
+                    WalletAddressUnspentOutputKey::from_parts(
+                        decoded.lock_hash(),
+                        decoded.creation_height(),
+                        decoded.outpoint(),
+                    ),
+                    key
+                );
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn spent_output_round_trip_property() -> Result<(), Box<dyn std::error::Error>> {
+            run_property(128, &spent_output_strategy(), |row| {
+                let encoded = row.encode_value();
+                let decoded = StoredWalletSpentOutput::decode_value(&encoded)?;
+                assert_eq!(decoded, row);
+                assert_eq!(decoded.encode_value(), encoded);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn address_transaction_round_trip_property() -> Result<(), Box<dyn std::error::Error>> {
+            run_property(128, &address_transaction_strategy(), |row| {
+                let decoded_key = WalletAddressTransactionKey::decode(row.key.as_bytes())?;
+                assert_eq!(decoded_key, row.key);
+                let encoded = row.encode_value();
+                assert_eq!(
+                    WalletAddressTransaction::decode_stored_value(decoded_key, &encoded)?,
+                    row.transaction_id
+                );
+                let decoded = WalletAddressTransaction::decode_value_with_block_hash(
+                    decoded_key,
+                    &encoded,
+                    row.block_hash,
+                )?;
+                assert_eq!(decoded, row);
+                assert_eq!(decoded.encode_value(), encoded);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn address_balance_round_trip_property() -> Result<(), Box<dyn std::error::Error>> {
+            let strategy = (any::<[u8; 32]>(), any::<u64>()).prop_map(|(lock_bytes, amount)| {
+                WalletAddressBalance {
+                    lock_hash: TransparentLockHash::from_bytes(lock_bytes),
+                    balance_zat: amount,
+                }
+            });
+            run_property(128, &strategy, |row| {
+                let key = row.encode_key();
+                let encoded = row.encode_value();
+                let decoded = WalletAddressBalance::decode(&key, &encoded)?;
+                assert_eq!(decoded, row);
+                assert_eq!(decoded.encode_key(), key);
+                assert_eq!(decoded.encode_value(), encoded);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn reorg_undo_round_trip_property() -> Result<(), Box<dyn std::error::Error>> {
+            run_property(96, &reorg_undo_strategy(), |row| {
+                let key = row.encode_key();
+                let encoded = row.encode_value()?;
+                let decoded = WalletReorgUndo::decode(&key, &encoded)?;
+                assert_eq!(decoded, row);
+                assert_eq!(decoded.encode_key(), key);
+                assert_eq!(decoded.encode_value()?, encoded);
+                Ok(())
+            })
+        }
+
+        #[test]
+        fn block_hash_round_trip_property() -> Result<(), Box<dyn std::error::Error>> {
+            let strategy = (any::<u32>(), any::<[u8; 32]>()).prop_map(|(height, hash_bytes)| {
+                WalletBlockHash::new(BlockId::new(
+                    BlockHeight::new(height),
+                    BlockHash::from_bytes(hash_bytes),
+                ))
+            });
+            run_property(128, &strategy, |row| {
+                let key = row.encode_key();
+                let encoded = row.encode_value();
+                let decoded = WalletBlockHash::decode(&key, &encoded)?;
+                assert_eq!(decoded, row);
+                assert_eq!(decoded.encode_key(), key);
+                assert_eq!(decoded.encode_value(), encoded);
+                Ok(())
+            })
+        }
+    }
 }

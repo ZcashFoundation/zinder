@@ -35,7 +35,6 @@ use crate::{
 /// Failure while planning or applying a wallet projection transition across a
 /// [`WalletTransitionRead`] or [`WalletTransitionStore`] seam.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum WalletTransitionError<E> {
     /// Durable wallet bytes or canonical transaction facts violated the
     /// projection contract.
@@ -168,6 +167,8 @@ pub struct PlannedWalletTransition {
     pub durable_point_reads: u64,
     /// Number of `reorg_undo` decodes served directly from the planner overlay.
     pub overlay_undo_decodes: u64,
+    /// Number of `reorg_undo` decodes served from durable encoded reads.
+    pub durable_undo_decodes: u64,
 }
 
 impl PlannedWalletTransition {
@@ -186,12 +187,15 @@ impl PlannedWalletTransition {
     }
 
     /// Decodes the coalesced row mutations into a domain-typed
-    /// [`WalletTransitionPublication`] paired with `control`.
+    /// [`WalletTransitionPublication`] paired with `control` and its
+    /// compare-and-swap predecessor generation.
     pub fn to_publication(
         &self,
+        expected_previous_writer_generation: u64,
         control: WalletStoreControlRecord,
     ) -> Result<WalletTransitionPublication, WalletProjectionContractError> {
         Ok(WalletTransitionPublication {
+            expected_previous_writer_generation,
             rows: WalletTransitionBatch::from_encoded_rows(&self.encoded_rows)?,
             control,
         })
@@ -225,22 +229,23 @@ pub struct WalletTransitionRequest<I> {
     pub limits: WalletTransitionPlanLimits,
 }
 
-/// Plans one canonical transition against `store` and commits the resulting
-/// [`WalletTransitionPublication`] atomically.
-pub fn apply_wallet_transition<S, I>(
-    store: &mut S,
+/// Plans one canonical transition against `store` without committing it.
+///
+/// Validates `resulting_settled_tip`, rolls back `request.rollback_range` when
+/// present, applies `request.replay_rows` across `request.replay_range`,
+/// verifies `request.expected_tip` and `request.expected_sequence_digest`,
+/// advances the settled boundary, verifies the retained `reorg_undo` suffix,
+/// and finishes the plan.
+pub fn plan_wallet_transition<S, I>(
+    store: &S,
+    control: &WalletStoreControlRecord,
+    base: &WalletProjectionReadyEvidence,
     request: WalletTransitionRequest<I>,
 ) -> Result<PlannedWalletTransition, WalletTransitionError<S::Error>>
 where
-    S: WalletTransitionStore,
+    S: WalletTransitionRead,
     I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, S::Error>>,
 {
-    let control = store.read_control().map_err(WalletTransitionError::Store)?;
-    let WalletProjectionBuildState::Ready(base) = &control.build_state else {
-        return Err(WalletTransitionError::Rejected {
-            reason: "wallet transition requires an admitted READY control",
-        });
-    };
     validate_resulting_settled_tip(
         base.settled_tip,
         request.resulting_settled_tip,
@@ -248,7 +253,7 @@ where
     )?;
 
     let mut planner =
-        WalletTransitionPlanner::from_ready_evidence(store, &control, base, request.limits)?;
+        WalletTransitionPlanner::from_ready_evidence(store, control, base, request.limits)?;
     if let Some(rollback_range) = request.rollback_range {
         planner.rollback_range(rollback_range)?;
     }
@@ -265,8 +270,26 @@ where
     }
     planner.advance_settled_tip(request.resulting_settled_tip)?;
     planner.require_publishable_undo_suffix(request.undo_suffix_check)?;
+    planner.finish(request.resulting_source_position)
+}
 
-    let mut transition = planner.finish(request.resulting_source_position)?;
+/// Plans one canonical transition against `store` and commits the resulting
+/// [`WalletTransitionPublication`] atomically.
+pub fn apply_wallet_transition<S, I>(
+    store: &mut S,
+    request: WalletTransitionRequest<I>,
+) -> Result<PlannedWalletTransition, WalletTransitionError<S::Error>>
+where
+    S: WalletTransitionStore,
+    I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, S::Error>>,
+{
+    let control = store.read_control().map_err(WalletTransitionError::Store)?;
+    let WalletProjectionBuildState::Ready(base) = &control.build_state else {
+        return Err(WalletTransitionError::Rejected {
+            reason: "wallet transition requires an admitted READY control",
+        });
+    };
+    let mut transition = plan_wallet_transition(store, &control, base, request)?;
     let writer_generation = control
         .writer_generation
         .checked_add(1)
@@ -281,7 +304,7 @@ where
     transition
         .logical_bytes
         .reserve_control(WALLET_STORE_CONTROL_KEY, &encoded_control)?;
-    let publication = transition.to_publication(next_control)?;
+    let publication = transition.to_publication(control.writer_generation, next_control)?;
     store
         .apply_transition_batch(publication)
         .map_err(WalletTransitionError::Store)?;
@@ -380,6 +403,7 @@ pub struct WalletTransitionPlanner<'store, S> {
     remember_durable_reads: bool,
     durable_point_reads: u64,
     overlay_undo_decodes: u64,
+    durable_undo_decodes: u64,
     logical_bytes: WalletTransitionByteAccounting,
     max_undo_bytes: Option<u64>,
     current_undo_bytes: u64,
@@ -431,6 +455,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             remember_durable_reads: limits.remember_durable_reads,
             durable_point_reads: 0,
             overlay_undo_decodes: 0,
+            durable_undo_decodes: 0,
             logical_bytes: WalletTransitionByteAccounting::new(max_logical_bytes),
             max_undo_bytes: limits.max_undo_bytes,
             current_undo_bytes,
@@ -700,6 +725,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             peak_undo_bytes: self.peak_undo_bytes,
             durable_point_reads: self.durable_point_reads,
             overlay_undo_decodes: self.overlay_undo_decodes,
+            durable_undo_decodes: self.durable_undo_decodes,
         })
     }
 
@@ -795,12 +821,6 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             WalletProjectionRowFamily::BlockHashByHeight,
             &block_hash_key,
             block_hash_row.encode_value().to_vec(),
-            |store| {
-                Ok(store
-                    .read_block_hash(block.height)
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|row| row.encode_value().to_vec()))
-            },
         )?;
 
         let retains_undo = block.height > self.settled_tip.height;
@@ -882,7 +902,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         for spending in spending_inputs(transaction) {
             let (input_kind, input) = spending?;
             let key = WalletOutpointKey::new(input.spent_outpoint);
-            let output = match self.read_unspent(key)? {
+            let (output, encoded) = match self.read_unspent(key)? {
                 Some(output) => output,
                 None if self.read_spent(key)?.is_some() => {
                     return Err(WalletProjectionContractError::DuplicateSpend.into());
@@ -893,7 +913,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             };
             output.check_spending_input_kind(input_kind)?;
             let lock_hash = output.lock_hash();
-            let encoded_output_len = self.remove_unspent(&output, lock_hash)?;
+            let encoded_output_len = self.remove_unspent(&output, lock_hash, &encoded)?;
             touched_addresses.insert(lock_hash.as_bytes());
             self.insert_spent(
                 key,
@@ -999,18 +1019,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         let next_undo_bytes = checked_transition_bytes(self.current_undo_bytes, entry_bytes)?;
         self.ensure_undo_budget(next_undo_bytes)?;
         self.logical_bytes.clear_staged_undo();
-        self.insert_row(
-            WalletProjectionRowFamily::ReorgUndo,
-            &key,
-            encoded,
-            |store| {
-                store
-                    .read_reorg_undo(undo.block.height)
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|existing| existing.encode_value().map_err(Into::into))
-                    .transpose()
-            },
-        )?;
+        self.insert_row(WalletProjectionRowFamily::ReorgUndo, &key, encoded)?;
         self.current_undo_bytes = next_undo_bytes;
         self.peak_undo_bytes = self.peak_undo_bytes.max(next_undo_bytes);
         Ok(())
@@ -1164,16 +1173,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
     fn remove_block_hash(&mut self, block: BlockId) -> Result<(), WalletTransitionError<S::Error>> {
         let key = block.height.value().to_be_bytes();
         let encoded = self
-            .read_encoded_with(
-                WalletProjectionRowFamily::BlockHashByHeight,
-                &key,
-                |store| {
-                    Ok(store
-                        .read_block_hash(block.height)
-                        .map_err(WalletTransitionError::Store)?
-                        .map(|row| row.encode_value().to_vec()))
-                },
-            )?
+            .read_encoded(WalletProjectionRowFamily::BlockHashByHeight, &key)?
             .ok_or(WalletTransitionError::Rejected {
                 reason: "wallet undo block hash is absent from durable rows",
             })?;
@@ -1198,8 +1198,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         let unspent = self.read_unspent(key)?;
         let spent = self.read_spent(key)?;
         match (unspent, spent) {
-            (Some(output), None) if output.created_at.block_height == block.height => {
-                self.remove_unspent(&output, output.lock_hash()).map(|_| ())
+            (Some((output, encoded)), None) if output.created_at.block_height == block.height => {
+                self.remove_unspent(&output, output.lock_hash(), &encoded)
+                    .map(|_| ())
             }
             (None, Some(output)) if output.spent_at.block_height == block.height => {
                 self.remove_spent(key).map(|_| ())
@@ -1216,22 +1217,20 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         }
     }
 
-    fn read_unspent(
-        &mut self,
-        key: WalletOutpointKey,
-    ) -> Result<Option<StoredWalletUnspentOutput>, WalletTransitionError<S::Error>> {
-        self.read_encoded_with(
+    fn read_unspent(&mut self, key: WalletOutpointKey) -> UnspentRead<S::Error> {
+        self.read_encoded(
             WalletProjectionRowFamily::TransparentUnspentOutput,
             key.as_bytes(),
-            |store| {
-                store
-                    .read_unspent_output(key)
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|output| output.encode_value().map_err(Into::into))
-                    .transpose()
-            },
         )?
-        .map(|encoded| StoredWalletUnspentOutput::decode_value(key, &encoded).map_err(Into::into))
+        .map(|encoded| {
+            let output = StoredWalletUnspentOutput::decode_value(key, &encoded)?;
+            if output.encode_value()? != encoded {
+                return Err(WalletTransitionError::Rejected {
+                    reason: "wallet unspent output bytes are not its canonical encoding",
+                });
+            }
+            Ok((output, encoded))
+        })
         .transpose()
     }
 
@@ -1239,15 +1238,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         &mut self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletSpentOutput>, WalletTransitionError<S::Error>> {
-        self.read_encoded_with(
+        self.read_encoded(
             WalletProjectionRowFamily::TransparentSpentOutput,
             key.as_bytes(),
-            |store| {
-                Ok(store
-                    .read_spent_output(key)
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|spent| spent.encode_value()))
-            },
         )?
         .map(|encoded| StoredWalletSpentOutput::decode_value(&encoded).map_err(Into::into))
         .transpose()
@@ -1278,12 +1271,6 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             WalletProjectionRowFamily::TransparentUnspentOutputByAddress,
             address_key.as_bytes(),
             Vec::new(),
-            |store| {
-                Ok(store
-                    .read_unspent_output_by_address(address_key)
-                    .map_err(WalletTransitionError::Store)?
-                    .then(Vec::new))
-            },
         )?;
         self.add_balance(lock_hash, output.value_zat)?;
         self.commit_add_unspent(output);
@@ -1294,29 +1281,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         &mut self,
         output: &StoredWalletUnspentOutput,
         lock_hash: TransparentLockHash,
+        observed: &[u8],
     ) -> Result<usize, WalletTransitionError<S::Error>> {
         let key = WalletOutpointKey::new(output.outpoint);
-        let encoded = output.encode_value()?;
-        let observed = self
-            .read_encoded_with(
-                WalletProjectionRowFamily::TransparentUnspentOutput,
-                key.as_bytes(),
-                |store| {
-                    store
-                        .read_unspent_output(key)
-                        .map_err(WalletTransitionError::Store)?
-                        .map(|row| row.encode_value().map_err(Into::into))
-                        .transpose()
-                },
-            )?
-            .ok_or(WalletTransitionError::Rejected {
-                reason: "wallet unspent output is absent while applying a spend",
-            })?;
-        if observed != encoded {
-            return Err(WalletTransitionError::Rejected {
-                reason: "wallet unspent output bytes differ from its decoded row",
-            });
-        }
         let encoded_len = observed.len();
         let address_key = WalletAddressUnspentOutputKey::from_parts(
             lock_hash,
@@ -1324,15 +1291,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             output.outpoint,
         );
         let address_index = self
-            .read_encoded_with(
+            .read_encoded(
                 WalletProjectionRowFamily::TransparentUnspentOutputByAddress,
                 address_key.as_bytes(),
-                |store| {
-                    Ok(store
-                        .read_unspent_output_by_address(address_key)
-                        .map_err(WalletTransitionError::Store)?
-                        .then(Vec::new))
-                },
             )?
             .ok_or(WalletTransitionError::Rejected {
                 reason: "wallet unspent output has no address index row",
@@ -1346,7 +1307,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         self.remove_row_after_value_observed(
             WalletProjectionRowFamily::TransparentUnspentOutput,
             key.as_bytes(),
-            &observed,
+            observed,
         )?;
         self.remove_row_after_value_observed(
             WalletProjectionRowFamily::TransparentUnspentOutputByAddress,
@@ -1379,15 +1340,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         key: WalletOutpointKey,
     ) -> Result<StoredWalletSpentOutput, WalletTransitionError<S::Error>> {
         let encoded = self
-            .read_encoded_with(
+            .read_encoded(
                 WalletProjectionRowFamily::TransparentSpentOutput,
                 key.as_bytes(),
-                |store| {
-                    Ok(store
-                        .read_spent_output(key)
-                        .map_err(WalletTransitionError::Store)?
-                        .map(|spent| spent.encode_value()))
-                },
             )?
             .ok_or(WalletTransitionError::Rejected {
                 reason: "wallet spent output is absent while reversing a reorg",
@@ -1411,12 +1366,6 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             WalletProjectionRowFamily::TransparentAddressTransaction,
             tx_key.as_bytes(),
             encoded.to_vec(),
-            |store| {
-                Ok(store
-                    .read_address_transaction(tx_key)
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|txid| txid.as_bytes().to_vec()))
-            },
         )
     }
 
@@ -1426,15 +1375,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         block: BlockId,
     ) -> Result<(), WalletTransitionError<S::Error>> {
         let encoded = self
-            .read_encoded_with(
+            .read_encoded(
                 WalletProjectionRowFamily::TransparentAddressTransaction,
                 key.as_bytes(),
-                |store| {
-                    Ok(store
-                        .read_address_transaction(key)
-                        .map_err(WalletTransitionError::Store)?
-                        .map(|txid| txid.as_bytes().to_vec()))
-                },
             )?
             .ok_or(WalletTransitionError::Rejected {
                 reason: "wallet undo address transaction is absent",
@@ -1471,10 +1414,10 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         }
         self.durable_point_reads = self.durable_point_reads.saturating_add(1);
         self.store
-            .read_reorg_undo(height)
-            .map_err(WalletTransitionError::Store)?
-            .map(|undo| {
-                let encoded = undo.encode_value()?;
+            .read_encoded(WalletProjectionRowFamily::ReorgUndo, &key)?
+            .map(|encoded| {
+                self.durable_undo_decodes = self.durable_undo_decodes.saturating_add(1);
+                let undo = WalletReorgUndo::decode(&key, &encoded)?;
                 Ok((undo, encoded))
             })
             .transpose()
@@ -1598,7 +1541,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         address: TransparentLockHash,
     ) -> Result<u64, WalletTransitionError<S::Error>> {
         let key = address.as_bytes();
-        let Some(encoded) = self.read_balance_bytes(address, &key)? else {
+        let Some(encoded) = self.read_balance_bytes(&key)? else {
             return Ok(0);
         };
         let balance = WalletAddressBalance::decode(&key, &encoded)?;
@@ -1623,7 +1566,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                 balance_zat: current,
             };
             let observed =
-                self.read_balance_bytes(address, &key)?
+                self.read_balance_bytes(&key)?
                     .ok_or(WalletTransitionError::Rejected {
                         reason: "wallet transition attempts to remove an absent logical row",
                     })?;
@@ -1632,7 +1575,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                     reason: "wallet transition logical row differs from its expected durable bytes",
                 });
             }
-        } else if self.read_balance_bytes(address, &key)?.is_some() {
+        } else if self.read_balance_bytes(&key)?.is_some() {
             return Err(WalletTransitionError::Rejected {
                 reason: "wallet transition attempts to overwrite an existing logical row",
             });
@@ -1656,19 +1599,9 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
 
     fn read_balance_bytes(
         &mut self,
-        address: TransparentLockHash,
         key: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, WalletTransitionError<S::Error>> {
-        self.read_encoded_with(
-            WalletProjectionRowFamily::TransparentAddressBalance,
-            key,
-            |store| {
-                Ok(store
-                    .read_address_balance(address)
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|balance| balance.encode_value().to_vec()))
-            },
-        )
+        self.read_encoded(WalletProjectionRowFamily::TransparentAddressBalance, key)
     }
 
     fn flush_balance_accumulator(&mut self) -> Result<(), WalletTransitionError<S::Error>> {
@@ -1723,12 +1656,8 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         family: WalletProjectionRowFamily,
         key: &[u8],
         encoded_bytes: Vec<u8>,
-        read_from_store: impl FnOnce(&S) -> Result<Option<Vec<u8>>, WalletTransitionError<S::Error>>,
     ) -> Result<(), WalletTransitionError<S::Error>> {
-        if self
-            .read_encoded_with(family, key, read_from_store)?
-            .is_some()
-        {
+        if self.read_encoded(family, key)?.is_some() {
             return Err(WalletTransitionError::Rejected {
                 reason: "wallet transition attempts to overwrite an existing logical row",
             });
@@ -1758,11 +1687,10 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         self.delete_raw(family, key)
     }
 
-    fn read_encoded_with(
+    fn read_encoded(
         &mut self,
         family: WalletProjectionRowFamily,
         key: &[u8],
-        read_from_store: impl FnOnce(&S) -> Result<Option<Vec<u8>>, WalletTransitionError<S::Error>>,
     ) -> Result<Option<Vec<u8>>, WalletTransitionError<S::Error>> {
         let overlay_key = (family, key.to_vec());
         if let Some(overlay_entry) = self.overlay.get(&overlay_key) {
@@ -1772,7 +1700,7 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             return Ok(observed.clone());
         }
         self.durable_point_reads = self.durable_point_reads.saturating_add(1);
-        let encoded = read_from_store(self.store)?;
+        let encoded = self.store.read_encoded(family, key)?;
         // The plan writes or deletes every undo row it reads, so remembering one
         // would only copy it.
         if family != WalletProjectionRowFamily::ReorgUndo {
@@ -1818,6 +1746,12 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
 }
 
 type LoadedUndoRow = (WalletReorgUndo, Vec<u8>);
+
+/// One stored unspent output with the exact bytes it was decoded from.
+type ObservedUnspentOutput = (StoredWalletUnspentOutput, Vec<u8>);
+
+/// Outcome of reading an unspent output while keeping its stored bytes.
+type UnspentRead<E> = Result<Option<ObservedUnspentOutput>, WalletTransitionError<E>>;
 
 struct BlockUndoAccumulator {
     retains_undo: bool,

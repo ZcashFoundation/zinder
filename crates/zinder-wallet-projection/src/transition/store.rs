@@ -8,7 +8,7 @@ use crate::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
     WalletBlockHash, WalletOutpointKey, WalletProjectionContractError, WalletProjectionRowFamily,
-    WalletReorgUndo, WalletStoreControlRecord,
+    WalletReorgUndo, WalletStoreControlRecord, WalletTransitionError,
 };
 
 /// Ordered map of coalesced row changes keyed by `(family, key_bytes)`.
@@ -200,14 +200,7 @@ fn decode_planned_row_into_batch(
             batch.address_transactions.insert(tx_key, decoded);
         }
         WalletProjectionRowFamily::TransparentAddressBalance => {
-            let lock_hash_bytes: [u8; 32] = key.try_into().map_err(|_| {
-                WalletProjectionContractError::DurableFieldLengthMismatch {
-                    field: "transparent_address_balance key",
-                    expected: 32,
-                    actual: key.len(),
-                }
-            })?;
-            let lock_hash = TransparentLockHash::from_bytes(lock_hash_bytes);
+            let lock_hash = decode_lock_hash_key(key, "transparent_address_balance key")?;
             let decoded = maybe_encoded
                 .map(|encoded| WalletAddressBalance::decode(key, encoded))
                 .transpose()?;
@@ -231,6 +224,21 @@ fn decode_planned_row_into_batch(
     Ok(())
 }
 
+fn decode_lock_hash_key(
+    key: &[u8],
+    field: &'static str,
+) -> Result<TransparentLockHash, WalletProjectionContractError> {
+    let lock_hash_bytes: [u8; 32] =
+        key.try_into().map_err(
+            |_| WalletProjectionContractError::DurableFieldLengthMismatch {
+                field,
+                expected: 32,
+                actual: key.len(),
+            },
+        )?;
+    Ok(TransparentLockHash::from_bytes(lock_hash_bytes))
+}
+
 fn decode_height_key(
     key: &[u8],
     field: &'static str,
@@ -246,17 +254,40 @@ fn decode_height_key(
     Ok(BlockHeight::new(u32::from_be_bytes(height_bytes)))
 }
 
-/// Complete atomic mutation published by a wallet transition: the coalesced row
-/// changes paired with the updated singleton control record.
+/// Complete atomic mutation published by a wallet transition: the expected
+/// predecessor generation for compare-and-swap, the coalesced row changes, and
+/// the updated singleton control record.
+///
+/// The storage adapter must verify that the persisted `writer_generation`
+/// equals `expected_previous_writer_generation` (with
+/// `control.writer_generation == expected_previous_writer_generation + 1`)
+/// before committing `rows` and `control` atomically.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletTransitionPublication {
+    /// Expected `writer_generation` of the persisted control record immediately
+    /// before this transition commits, for compare-and-swap admission.
+    pub expected_previous_writer_generation: u64,
     /// Domain-typed row mutations across the seven logical families.
     pub rows: WalletTransitionBatch,
     /// Updated singleton control record committed atomically with `rows`.
     pub control: WalletStoreControlRecord,
 }
 
-/// Domain-typed read interface required to plan a wallet projection transition.
+/// Synchronous, snapshot-consistent read interface required to plan a wallet
+/// projection transition.
+///
+/// # Read & Concurrency Contract
+///
+/// - **Synchronous row-at-a-time reads:** The planner issues synchronous point
+///   reads one row/key at a time. Adapters whose underlying store has per-query
+///   round-trip latency (such as a networked SQL database) must batch or
+///   prefetch internally within the adapter or session.
+/// - **Single-snapshot isolation:** All reads performed through this trait
+///   during planning and the corresponding atomic commit through
+///   [`WalletTransitionStore::apply_transition_batch`] (or an engine-specific
+///   commit path) must observe and serialize against one consistent snapshot so
+///   no concurrent writer can interleave row mutations between planning reads
+///   and commit.
 pub trait WalletTransitionRead {
     /// Storage backend error type.
     type Error;
@@ -307,6 +338,20 @@ pub trait WalletTransitionRead {
         self.read_reorg_undo(height)
     }
 
+    /// Reads the raw durable value bytes for `(family, key)`, if present.
+    ///
+    /// Byte-oriented storage adapters (such as `RocksDB`) should override this
+    /// method to return persisted bytes directly without decoding and
+    /// re-encoding. The default implementation decodes `key`, calls the
+    /// corresponding typed read method, and encodes the returned domain value.
+    fn read_encoded(
+        &self,
+        family: WalletProjectionRowFamily,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+        read_encoded_via_typed_reads(self, family, key)
+    }
+
     /// Returns the total accounted logical bytes across all retained `reorg_undo`
     /// rows.
     fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error>;
@@ -318,11 +363,78 @@ pub trait WalletTransitionRead {
     fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error>;
 }
 
-/// Domain-typed storage seam for planning and committing atomic wallet
-/// projection transitions.
+fn read_encoded_via_typed_reads<R: WalletTransitionRead + ?Sized>(
+    reader: &R,
+    family: WalletProjectionRowFamily,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, WalletTransitionError<R::Error>> {
+    match family {
+        WalletProjectionRowFamily::TransparentUnspentOutput => {
+            let outpoint_key = WalletOutpointKey::decode(key)?;
+            reader
+                .read_unspent_output(outpoint_key)
+                .map_err(WalletTransitionError::Store)?
+                .map(|row| row.encode_value().map_err(Into::into))
+                .transpose()
+        }
+        WalletProjectionRowFamily::TransparentUnspentOutputByAddress => {
+            let address_key = WalletAddressUnspentOutputKey::decode(key)?;
+            Ok(reader
+                .read_unspent_output_by_address(address_key)
+                .map_err(WalletTransitionError::Store)?
+                .then(Vec::new))
+        }
+        WalletProjectionRowFamily::TransparentSpentOutput => {
+            let outpoint_key = WalletOutpointKey::decode(key)?;
+            Ok(reader
+                .read_spent_output(outpoint_key)
+                .map_err(WalletTransitionError::Store)?
+                .map(|row| row.encode_value()))
+        }
+        WalletProjectionRowFamily::TransparentAddressTransaction => {
+            let tx_key = WalletAddressTransactionKey::decode(key)?;
+            Ok(reader
+                .read_address_transaction(tx_key)
+                .map_err(WalletTransitionError::Store)?
+                .map(|txid| txid.as_bytes().to_vec()))
+        }
+        WalletProjectionRowFamily::TransparentAddressBalance => {
+            let lock_hash = decode_lock_hash_key(key, "transparent_address_balance key")?;
+            Ok(reader
+                .read_address_balance(lock_hash)
+                .map_err(WalletTransitionError::Store)?
+                .map(|balance| balance.encode_value().to_vec()))
+        }
+        WalletProjectionRowFamily::ReorgUndo => {
+            let height = decode_height_key(key, "reorg_undo key")?;
+            reader
+                .read_reorg_undo(height)
+                .map_err(WalletTransitionError::Store)?
+                .map(|undo| undo.encode_value().map_err(Into::into))
+                .transpose()
+        }
+        WalletProjectionRowFamily::BlockHashByHeight => {
+            let height = decode_height_key(key, "block_hash_by_height key")?;
+            Ok(reader
+                .read_block_hash(height)
+                .map_err(WalletTransitionError::Store)?
+                .map(|block_hash| block_hash.encode_value().to_vec()))
+        }
+    }
+}
+
+/// Snapshot-consistent, compare-and-swap storage seam for planning and
+/// committing atomic wallet projection transitions.
+///
+/// Implementations must execute all reads during planning and the atomic
+/// batch commit against one consistent snapshot (or exclusive writer handle),
+/// and must enforce compare-and-swap against
+/// [`WalletTransitionPublication::expected_previous_writer_generation`] before
+/// applying the mutation.
 pub trait WalletTransitionStore: WalletTransitionRead {
     /// Applies one coalesced transition batch and updated control record
-    /// atomically.
+    /// atomically after verifying
+    /// `publication.expected_previous_writer_generation`.
     fn apply_transition_batch(
         &mut self,
         publication: WalletTransitionPublication,

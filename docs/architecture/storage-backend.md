@@ -583,9 +583,34 @@ any wallet state. A thread that cannot start fails the build like any other
 error, so its lease is released. Any worker count publishes the same rows and
 evidence.
 
-**Following.** `zinder-wallet-projection` plans every canonical chain event into a domain-typed `WalletTransitionPublication` through `WalletTransitionPlanner` and the `WalletTransitionRead` / `WalletTransitionStore` seam, computing row changes, `LtHash16` accumulator updates, UTXO summary updates, undo retention, and accounted logical-byte limits independently of the storage engine. The `RocksDB` adapter implements `WalletTransitionRead` and `WalletTransitionStore` to read durable rows, assemble one coalesced `WriteBatch` across column families and the `READY` control record, and advance the wallet's source position atomically. A transition that would hold more than `projector.follow.max_transition_logical_bytes` is refused before it writes anything, and the wallet stays unchanged. The batch is written without waiting for its write-ahead log to reach the disk, so wallet readers can see it at once; the projector syncs the log right after it records the transition, and every transition syncs an earlier one still pending before it plans, so at most one published transition is unsynced. A crash of the process keeps that transition. A crash of the host before the sync can lose it: the wallet then reopens at its last synced READY control, an earlier consistent state, and following replays the lost events from the canonical store, whose writes are synced, as for any wallet that trails the writer.
+**Following.** The projector plans each canonical chain event through
+`zinder-wallet-projection`'s `plan_wallet_transition` (see
+[Wallet projection construction](wallet-data-plane.md#wallet-projection-construction)).
+In `zinder-wallet-rocksdb`, a read-only `RocksDbTransitionStoreView` implements
+`WalletTransitionRead` (with `read_encoded` returning raw column-family bytes
+without decode/re-encode), and the production store assembles one coalesced
+`WriteBatch` directly from the planner's `PlannedWalletTransition` across
+column families and the `READY` control record, advancing the wallet's source
+position atomically. `RocksDB` exposes `WalletTransitionStore` only as a
+`cfg(test)` adapter, which syncs every write; the production `WriteBatch`
+path does not use `WalletTransitionStore`. A transition that would hold more
+than `projector.follow.max_transition_logical_bytes` is refused before it writes
+anything, and the wallet stays unchanged. Production writes the batch without
+waiting for its write-ahead log to reach the disk, so wallet readers can see it
+at once; the projector syncs the log right after it records the transition, and
+every transition syncs an earlier one still pending before it plans, so at most
+one published transition is unsynced. A crash of the process keeps that
+transition. A crash of the host before the sync can lose it: the wallet then
+reopens at its last synced READY control, an earlier consistent state, and
+following replays the lost events from the canonical store, whose writes are
+synced, as for any wallet that trails the writer.
 
-**Reorgs.** `reorg_undo` rows cover exactly the unsettled blocks. Each row's starting digest equals the previous row's resulting digest. `WalletTransitionPlanner` checks the whole chain of undo rows (reading via `inspect_reorg_undo`, which `RocksDB` fulfills in place via `get_pinned_cf` without value copies) on its first transition after opening the store, after a failed write, on every rollback, and on every reconciliation.
+**Reorgs.** `reorg_undo` rows cover exactly the unsettled blocks. Each row's
+starting digest equals the previous row's resulting digest.
+`WalletTransitionPlanner` checks the whole chain of undo rows (reading via
+`inspect_reorg_undo`, which `RocksDB` fulfills in place via `get_pinned_cf`
+without value copies) on its first transition after opening the store, after a
+failed write, on every rollback, and on every reconciliation.
 
 ## Materialized-view store
 

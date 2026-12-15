@@ -7208,6 +7208,7 @@ version = "0.40.1"
 dependencies = [
  "blake2b_simd",
  "hex",
+ "proptest",
  "thiserror 2.0.21",
  "zinder-core",
 ]
