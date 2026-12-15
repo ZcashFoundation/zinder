@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Prepare a loopback-only Caddy route; never start or trust it globally."""
+"""Prepare a loopback-only NGINX route; never start or trust it globally."""
 import argparse
-import json
 from pathlib import Path
+import re
 import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -17,19 +17,30 @@ root = Path(__file__).resolve().parent.parent
 output = args.output.resolve()
 subprocess.run([str(root / 'scripts/generate-live-indexer-tls.sh'), str(output)], check=True)
 # Keep the production route and readiness behavior; isolate only its listeners.
-config = (root / 'deploy/compat-lightwalletd.Caddyfile').read_text()
-config = config.replace('auto_https off', 'auto_https off\n\tadmin off')
-config = config.replace('https://{$DEPLOY_COMPAT_PUBLIC_FQDN}:443 {',
-                        f'https://localhost:{args.port} {{\n\tbind 127.0.0.1')
-for name, value in {
-    'DEPLOY_COMPAT_TLS_CERT_FILE': output / 'server.pem',
-    'DEPLOY_COMPAT_TLS_KEY_FILE': output / 'server-key.pem',
-    'DEPLOY_COMPAT_HOST_PORT': args.grpc_port,
-    'DEPLOY_SERVE_OPS_HOST_PORT': args.ops_port,
-}.items():
-    replacement = json.dumps(str(value)) if isinstance(value, Path) else str(value)
-    config = config.replace('{$' + name + '}', replacement)
-if '{$' in config or f'https://localhost:{args.port}' not in config:
-    raise RuntimeError('deployment template changed: inspect the local route generator')
-(output / 'Caddyfile').write_text(config)
-print(output / 'Caddyfile')
+config = (root / 'deploy/compat-lightwalletd.nginx.conf').read_text()
+replacements = {
+    'worker_processes 1;': 'worker_processes 1;\npid nginx.pid;\nerror_log stderr;',
+    'http {': '''http {
+    client_body_temp_path client_temp;
+    proxy_temp_path proxy_temp;
+    fastcgi_temp_path fastcgi_temp;
+    uwsgi_temp_path uwsgi_temp;
+    scgi_temp_path scgi_temp;''',
+    'listen 443 ssl;': f'listen 127.0.0.1:{args.port} ssl;',
+    'lightwalletd.example.org': 'localhost',
+    '/etc/nginx/certs/tls.crt': 'server.pem',
+    '/etc/nginx/certs/tls.key': 'server-key.pem',
+    '127.0.0.1:9067': f'127.0.0.1:{args.grpc_port}',
+    '127.0.0.1:9108': f'127.0.0.1:{args.ops_port}',
+}
+for original in replacements:
+    if config.count(original) != 1:
+        raise RuntimeError(f'unexpected deployment template for {original}')
+# Replace in one pass: a replacement value (for example 9108) could otherwise
+# become the search target of a later substitution.
+pattern = re.compile('|'.join(
+    re.escape(original) for original in sorted(replacements, key=len, reverse=True)
+))
+config = pattern.sub(lambda match: replacements[match.group(0)], config)
+(output / 'nginx.conf').write_text(config)
+print(output / 'nginx.conf')

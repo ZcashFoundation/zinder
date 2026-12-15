@@ -77,7 +77,7 @@ ci_pr_workflow="$repository_root/.github/workflows/ci-pr.yml"
 bash "$validator" --ci-pr-workflow "$ci_pr_workflow"
 for pattern in '      - sdk-packages' '      - dependencies' '      - binary-archives' \
   '      - live-tests' '      - parity-compat' '      - darkside-macos' 'scripts/verify-sdk-packages.sh' 'scripts/test-deployment-admission.sh' \
-  'scripts/ci-pr-scope.py' 'uses: ./.github/workflows/binary-archives.yml' \
+  'node scripts/test-compat-lightwalletd-nginx.mjs' 'scripts/ci-pr-scope.py' 'uses: ./.github/workflows/binary-archives.yml' \
   'uses: ./.github/workflows/live-tests.yml' 'uses: ./.github/workflows/parity-compat.yml' \
   'uses: ./.github/workflows/darkside-macos.yml'; do
   grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-ci.yml"
@@ -1649,7 +1649,7 @@ expect_rejected \
 build_workflow="$repository_root/.github/workflows/build-images.yml"
 archive_workflow="$repository_root/.github/workflows/binary-archives.yml"
 smoke_script="$repository_root/scripts/test-runtime-images.sh"
-for pattern in 'needs: verify' 'scripts/test-runtime-images.sh' 'runner: ubuntu-24.04-arm'; do
+for pattern in 'needs: verify' 'scripts/test-runtime-images.sh' 'deploy/compat-lightwalletd.nginx.conf' 'runner: ubuntu-24.04-arm'; do
   grep -Fv "$pattern" "$build_workflow" > "$temporary_directory/incomplete-build.yml"
   expect_rejected "an image workflow without $pattern" \
     --build-images-workflow "$temporary_directory/incomplete-build.yml"

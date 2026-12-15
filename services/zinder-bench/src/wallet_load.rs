@@ -56,7 +56,7 @@ pub(crate) struct LightwalletdWalletLoadArgs {
     #[arg(long)]
     endpoint: String,
     /// Optional PEM CA certificate file for `https://` endpoints with a
-    /// private or local Caddy CA.
+    /// private CA.
     #[arg(long = "tls-ca-cert")]
     tls_ca_cert: Option<PathBuf>,
     /// Name the `https://` endpoint's certificate and virtual host carry,
