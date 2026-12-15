@@ -1,7 +1,0 @@
-kind: added
-body: PostgreSQL readers now report `zinder_postgres_transaction_location_queries_total`. The counter groups lookup statements, including retries, by read type. Compare its increase with the number of batches to detect one lookup per transaction. Upgrade or roll back by restarting the readers against the same store. No migration or additional downtime is required.
-time: 2026-12-14T00:28:18.499803717Z
-custom:
-    Bump: minor
-    PR: "1276"
-    Upgrade: compatible

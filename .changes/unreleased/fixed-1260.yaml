@@ -1,7 +1,0 @@
-kind: fixed
-body: On PostgreSQL, `GetBlock` and `GetBlockNullifiers` by hash now report `ARTIFACT_UNAVAILABLE` when a best-chain block lacks its compact payload. An unknown hash still returns `BLOCK_NOT_IN_BEST_CHAIN`. Both versions use the same store. Upgrade or roll back by restarting with the desired binary.
-time: 2026-12-13T23:06:35.432255319Z
-custom:
-    Bump: patch
-    PR: "1260"
-    Upgrade: compatible

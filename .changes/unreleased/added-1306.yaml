@@ -1,7 +1,0 @@
-kind: added
-body: '`zinder-client` adds `RemoteChainIndex::connect_and_preflight(options, required)`, which checks a server before a plugin uses it. It fails with one `IndexerError::IncompatibleServer` that lists every missing capability and an unsupported contract revision, and repeats the check on each replacement channel. `RemoteChainIndex::confirm_current(candidate_tip)` tells a plugin, before it publishes, whether a tip it built through is still Zinder''s current chain. It returns `TipConfirmation::Current`, valid until the writer''s attestation is 20 seconds old, or `TipConfirmation::Withheld` with a `WithholdReason`: `Displaced`, `AboveServedTip`, `StaleWriter`, or `Unconfirmed`. It needs a server that advertises `chain.read.block_id_by_selector_v1` and `chain.read.visible_tip_pin_v1`. The 20-second bound is `zinder_core::DEFAULT_CHAIN_FRESHNESS_MAX_AGE`.'
-time: 2026-12-14T06:11:12.871412481Z
-custom:
-    Bump: minor
-    PR: "1306"
-    Upgrade: compatible
