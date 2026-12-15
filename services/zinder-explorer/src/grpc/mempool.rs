@@ -15,7 +15,7 @@ use tonic::{Request, Response, Status};
 use tonic_types::StatusExt as _;
 use zinder_core::wire::{decode_rpc_transaction_id_hex, encode_rpc_transaction_id_hex};
 use zinder_core::{
-    ActionCountingRule, BlockHeight, NetworkUpgradeActivations, TransactionFeeBasis,
+    BlockHeight, NetworkUpgradeActivations, TransactionFeeBasis,
     TransactionPublicFacts as CoreFacts, TransactionVersion as CoreTransactionVersion,
     zip317_conventional_fee_zat,
 };
@@ -594,18 +594,9 @@ fn build_mempool_activity_entry(
     let counts = facts.counts;
     let zip317_conventional_fee_zat = fee_height
         .and_then(|fee_height| zip317_conventional_fee_zat(facts, activations, fee_height));
-    let logical_actions = fee_height.map_or_else(
-        || {
-            counts
-                .logical_actions(ActionCountingRule::PreNu8)
-                .unwrap_or(0)
-        },
-        |fee_height| {
-            facts
-                .zip317_logical_actions(activations, fee_height)
-                .unwrap_or(0)
-        },
-    );
+    let logical_actions = fee_height
+        .and_then(|fee_height| facts.zip317_logical_actions(activations, fee_height))
+        .unwrap_or(0);
     MempoolActivityEntry {
         transaction_id: encode_rpc_transaction_id_hex(facts.transaction_id),
         first_seen_unix_millis: entry.first_seen_unix_millis,
@@ -911,6 +902,33 @@ mod tests {
         // priced at Regtest Revision 2 (1,000 zat/action).
         assert_eq!(row.logical_actions, 3);
         assert_eq!(row.zip317_conventional_fee_zat, Some(3_000));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_page_without_visible_tip_returns_zero_logical_actions_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = zinder_testkit::Nu8RegtestChain::load()?;
+        let nu8_height = BlockHeight::new(zinder_testkit::NU8_ACTIVATION_HEIGHT.value() + 1);
+        let v5_entry = mempool_entry(transparent_transaction_bytes(), 1_700_000_000_000)?;
+        let v7_entry = mempool_entry(chain.transaction_bytes(nu8_height, 1)?, 1_700_000_000_100)?;
+        let page = build_mempool_snapshot_page(
+            &chain::MempoolSnapshotResponse {
+                chain_view: None,
+                entries: vec![v5_entry, v7_entry],
+                ..Default::default()
+            },
+            chain.activations(),
+            10,
+            None,
+            1_700_000_001_000,
+        )?;
+
+        assert_eq!(page.entries.len(), 2);
+        for row in &page.entries {
+            assert_eq!(row.logical_actions, 0);
+            assert_eq!(row.zip317_conventional_fee_zat, None);
+        }
         Ok(())
     }
 
