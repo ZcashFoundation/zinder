@@ -125,6 +125,15 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
+- 2026-12-15. Under decision 9, RocksDB canonical schema 8 and PostgreSQL
+  canonical schema 9 adopt `ZSLVTL01` live tail record version 3
+  (`LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT`) and `ZSTSUP01` Tag 1 section version 2
+  (`ROW_FLAG_HAS_PQ_TRANSPARENT`) to store version 7 compact post-quantum
+  transparent inputs and outputs inside `CompactTransactionData`, leaving replay
+  format 5, block facts digest version 5, and `ZSTSUP01` Tag 2 section version 2
+  unchanged. Both engines refuse earlier stores at open. Operators rebuild
+  canonical stores and dependent projections.
+
 - 2026-12-14. Under decision 9 and [ADR-0028](0028-zip317-revision-3-action-counting.md),
   RocksDB canonical schema 7 and PostgreSQL canonical schema 8 adopt replay
   format 5, block facts digest version 5, `ZSLVTL01` live tail record version 2,

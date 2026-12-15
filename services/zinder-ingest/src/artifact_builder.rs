@@ -742,6 +742,8 @@ fn compact_transaction_has_payload(transaction: &CompactTransaction) -> bool {
         || !transaction.data.ironwood_actions.is_empty()
         || !transaction.data.transparent_inputs.is_empty()
         || !transaction.data.transparent_outputs.is_empty()
+        || !transaction.data.post_quantum_inputs.is_empty()
+        || !transaction.data.post_quantum_outputs.is_empty()
 }
 
 fn count_to_u32(count: usize, field: &'static str) -> Result<u32, CanonicalBlockConstructionError> {

@@ -3,13 +3,10 @@
 use tonic::Status;
 use zinder_core::{
     BlockHeight, CompactBlock, CompactShieldedAction, CompactTransaction, CompactTransactionData,
-    NetworkUpgradeActivations, ShieldedProtocol,
+    CompactTransparentInput, NetworkUpgradeActivations, PostQuantumOutput, ShieldedProtocol,
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
-use zinder_proto::{
-    compat::lightwalletd::{self, EncodedBlock},
-    wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
-};
+use zinder_proto::compat::lightwalletd::{self, EncodedBlock};
 use zinder_store::{CompactBlockSpliceSelection, ShieldedProjectionSelection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +43,16 @@ pub(crate) struct CompactBlockShape {
     orchard: bool,
     ironwood: bool,
     transparent: bool,
+    pq_transparent: bool,
     payload: Payload,
+}
+
+/// Range selection derived from [`CompactBlockShape`] for canonical `ZSHRNG02` + `ZSTSUP01` reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EncodedRangeSelection {
+    pub(crate) shielded: ShieldedProjectionSelection,
+    pub(crate) include_transparent: bool,
+    pub(crate) include_pq_transparent: bool,
 }
 
 impl CompactBlockShape {
@@ -56,12 +62,14 @@ impl CompactBlockShape {
         orchard: true,
         ironwood: true,
         transparent: true,
+        pq_transparent: true,
         payload: Payload::FullBlock,
     };
 
     /// The shielded projection stored by the signed history and live tail.
     pub(crate) const DEFAULT_RANGE: Self = Self {
         transparent: false,
+        pq_transparent: false,
         payload: Payload::SelectedPools,
         ..Self::FULL_BLOCK
     };
@@ -85,9 +93,21 @@ impl CompactBlockShape {
     /// as `{index, txid, fee}` shells.
     pub(crate) const BLOCK_NULLIFIERS: Self = Self {
         transparent: false,
+        pq_transparent: false,
         payload: Payload::BlockNullifiers,
         ..Self::FULL_BLOCK
     };
+
+    /// Returns whether this shape requests post-quantum transparent fields.
+    pub(crate) const fn includes_pq_transparent(self) -> bool {
+        self.pq_transparent
+    }
+
+    /// Returns this shape with post-quantum transparent fields omitted.
+    pub(crate) const fn without_pq_transparent(mut self) -> Self {
+        self.pq_transparent = false;
+        self
+    }
 
     pub(crate) fn for_range(pool_types: &[i32]) -> Result<Self, Status> {
         Self::select(pool_types, Payload::SelectedPools)
@@ -107,37 +127,27 @@ impl CompactBlockShape {
             orchard: false,
             ironwood: false,
             transparent: false,
+            pq_transparent: false,
             payload,
         };
         let mut use_default = true;
-        let mut has_post_quantum = false;
         for &pool_type in pool_types {
-            if pool_type == LIGHTWALLETD_POOL_TYPE_POST_QUANTUM {
-                if payload.is_nullifiers_only() {
-                    continue;
-                }
-                has_post_quantum = true;
-                use_default = false;
-                continue;
-            }
             match lightwalletd::PoolType::try_from(pool_type) {
                 Ok(lightwalletd::PoolType::Sapling) => selected.sapling = true,
                 Ok(lightwalletd::PoolType::Orchard) => selected.orchard = true,
                 Ok(lightwalletd::PoolType::Ironwood) => selected.ironwood = true,
-                Ok(lightwalletd::PoolType::Transparent) if payload.is_nullifiers_only() => {
+                Ok(lightwalletd::PoolType::Transparent | lightwalletd::PoolType::PqTransparent)
+                    if payload.is_nullifiers_only() =>
+                {
                     continue;
                 }
                 Ok(lightwalletd::PoolType::Transparent) => selected.transparent = true,
+                Ok(lightwalletd::PoolType::PqTransparent) => selected.pq_transparent = true,
                 Ok(lightwalletd::PoolType::Invalid) | Err(_) => {
                     return Err(Status::invalid_argument("invalid pool type requested"));
                 }
             }
             use_default = false;
-        }
-        if has_post_quantum {
-            return Err(Status::unimplemented(
-                "post-quantum compact block projection is not supported",
-            ));
         }
         if use_default {
             return Ok(Self {
@@ -235,16 +245,9 @@ impl CompactBlockShape {
         if self.ironwood {
             message.ironwood_actions = encode_actions(scan.ironwood_actions, nullifiers_only);
         }
+        let legacy_vout_count = scan.transparent_outputs.len();
         if self.transparent {
-            message.vin = scan
-                .transparent_inputs
-                .into_iter()
-                .map(|input| lightwalletd::CompactTxIn {
-                    prevout_txid: encode_internal_transaction_id(input.previous_transaction_id)
-                        .to_vec(),
-                    prevout_index: input.previous_output_index,
-                })
-                .collect();
+            message.vin = encode_compact_inputs(scan.transparent_inputs);
             message.vout = scan
                 .transparent_outputs
                 .into_iter()
@@ -253,6 +256,11 @@ impl CompactBlockShape {
                     script_pub_key: output.script_pub_key,
                 })
                 .collect();
+        }
+        if self.pq_transparent {
+            message.pq_vin = encode_compact_inputs(scan.post_quantum_inputs);
+            message.pq_vout =
+                encode_pq_compact_outputs(legacy_vout_count, scan.post_quantum_outputs)?;
         }
         Ok(Some(message))
     }
@@ -266,34 +274,37 @@ impl CompactBlockShape {
             || (self.ironwood && !scan.ironwood_actions.is_empty())
             || (self.transparent
                 && (!scan.transparent_inputs.is_empty() || !scan.transparent_outputs.is_empty()))
+            || (self.pq_transparent
+                && (!scan.post_quantum_inputs.is_empty() || !scan.post_quantum_outputs.is_empty()))
     }
 
     /// Classifies how canonical `ZSHRNG02` + `ZSTSUP01` settled segments and
-    /// `live_tail_block` stream a range shape directly as
-    /// `(shielded_projection, include_transparent)`, or returns `None` for
+    /// `live_tail_block` stream a range shape directly, or returns `None` for
     /// unary shapes and mempool filtering.
-    pub(crate) const fn encoded_range_selection(
-        self,
-    ) -> Option<(ShieldedProjectionSelection, bool)> {
+    pub(crate) const fn encoded_range_selection(self) -> Option<EncodedRangeSelection> {
         if !matches!(self.payload, Payload::SelectedPools | Payload::Nullifiers) {
             return None;
         }
-        Some((
-            ShieldedProjectionSelection::new(
+        Some(EncodedRangeSelection {
+            shielded: ShieldedProjectionSelection::new(
                 self.sapling,
                 self.orchard,
                 self.ironwood,
                 self.payload.is_nullifiers_only(),
             ),
-            self.transparent,
-        ))
+            include_transparent: self.transparent,
+            include_pq_transparent: self.pq_transparent,
+        })
     }
 
     /// Returns the unary wire-splice selection for `GetBlock` (`FULL_BLOCK`) and
     /// `GetBlockNullifiers` (`BLOCK_NULLIFIERS`), or `None` for range and mempool shapes.
     pub(crate) const fn unary_splice_selection(self) -> Option<CompactBlockSpliceSelection> {
         match self.payload {
-            Payload::FullBlock => Some(CompactBlockSpliceSelection::FULL_BLOCK),
+            Payload::FullBlock => Some(
+                CompactBlockSpliceSelection::FULL_BLOCK
+                    .with_include_pq_transparent(self.pq_transparent),
+            ),
             Payload::BlockNullifiers => Some(CompactBlockSpliceSelection::BLOCK_NULLIFIERS),
             Payload::SelectedPools | Payload::Nullifiers | Payload::Mempool => None,
         }
@@ -345,6 +356,37 @@ pub(crate) fn ironwood_active_at_or_below(
     activations
         .activation_height_by_name(ShieldedProtocol::Ironwood.activation_upgrade_name())
         .is_some_and(|activation| activation <= end)
+}
+
+fn encode_compact_inputs(inputs: Vec<CompactTransparentInput>) -> Vec<lightwalletd::CompactTxIn> {
+    inputs
+        .into_iter()
+        .map(|input| lightwalletd::CompactTxIn {
+            prevout_txid: encode_internal_transaction_id(input.previous_transaction_id).to_vec(),
+            prevout_index: input.previous_output_index,
+        })
+        .collect()
+}
+
+fn encode_pq_compact_outputs(
+    legacy_vout_count: usize,
+    outputs: Vec<PostQuantumOutput>,
+) -> Result<Vec<lightwalletd::CompactPqTxOut>, Status> {
+    outputs
+        .into_iter()
+        .enumerate()
+        .map(|(pq_pos, output)| {
+            let shared_index = u32::try_from(legacy_vout_count + pq_pos)
+                .map_err(|_| Status::data_loss("compact pq output index exceeds u32"))?;
+            Ok(lightwalletd::CompactPqTxOut {
+                value: output.value_zat,
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
+                index: shared_index,
+            })
+        })
+        .collect()
 }
 
 fn encode_actions(
@@ -486,17 +528,19 @@ mod tests {
         );
         assert_eq!(
             CompactBlockShape::DEFAULT_NULLIFIER_RANGE.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(true, true, true, true),
-                false
-            ))
+            Some(EncodedRangeSelection {
+                shielded: ShieldedProjectionSelection::new(true, true, true, true),
+                include_transparent: false,
+                include_pq_transparent: false,
+            })
         );
         assert_eq!(
             CompactBlockShape::DEFAULT_RANGE.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(true, true, true, false),
-                false
-            ))
+            Some(EncodedRangeSelection {
+                shielded: ShieldedProjectionSelection::new(true, true, true, false),
+                include_transparent: false,
+                include_pq_transparent: false,
+            })
         );
         assert!(CompactBlockShape::DEFAULT_NULLIFIER_RANGE.is_default_shielded_shape());
         assert!(CompactBlockShape::DEFAULT_RANGE.is_default_shielded_shape());
@@ -505,19 +549,21 @@ mod tests {
         assert!(!orchard_nullifiers.is_default_shielded_shape());
         assert_eq!(
             orchard_nullifiers.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(false, true, false, true),
-                false
-            ))
+            Some(EncodedRangeSelection {
+                shielded: ShieldedProjectionSelection::new(false, true, false, true),
+                include_transparent: false,
+                include_pq_transparent: false,
+            })
         );
         let sapling_nullifiers =
             CompactBlockShape::for_nullifier_range(&[lightwalletd::PoolType::Sapling as i32])?;
         assert_eq!(
             sapling_nullifiers.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(true, false, false, true),
-                false
-            ))
+            Some(EncodedRangeSelection {
+                shielded: ShieldedProjectionSelection::new(true, false, false, true),
+                include_transparent: false,
+                include_pq_transparent: false,
+            })
         );
         let transparent_only_nullifiers =
             CompactBlockShape::for_nullifier_range(&[lightwalletd::PoolType::Transparent as i32])?;
@@ -551,20 +597,22 @@ mod tests {
         assert!(transparent_orchard.uses_canonical_encoded_range());
         assert_eq!(
             transparent_orchard.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(false, true, false, false),
-                true
-            ))
+            Some(EncodedRangeSelection {
+                shielded: ShieldedProjectionSelection::new(false, true, false, false),
+                include_transparent: true,
+                include_pq_transparent: false,
+            })
         );
         let orchard_range =
             CompactBlockShape::for_range(&[lightwalletd::PoolType::Orchard as i32])?;
         assert!(!orchard_range.is_default_shielded_shape());
         assert_eq!(
             orchard_range.encoded_range_selection(),
-            Some((
-                ShieldedProjectionSelection::new(false, true, false, false),
-                false
-            ))
+            Some(EncodedRangeSelection {
+                shielded: ShieldedProjectionSelection::new(false, true, false, false),
+                include_transparent: false,
+                include_pq_transparent: false,
+            })
         );
         Ok(())
     }
@@ -798,6 +846,32 @@ mod tests {
                 script_pub_key: vec![0x51]
             }]
         );
+
+        let pq_input_only = CompactTransactionData {
+            post_quantum_inputs: vec![CompactTransparentInput {
+                previous_transaction_id: TransactionId::from_bytes([9; 32]),
+                previous_output_index: 2,
+            }],
+            ..CompactTransactionData::default()
+        };
+        assert!(
+            selection
+                .encode_transaction(transaction(0, pq_input_only.clone()))?
+                .is_none()
+        );
+        let pq_selection =
+            CompactBlockShape::for_mempool(&[lightwalletd::PoolType::PqTransparent as i32])?;
+        let pq_tx = pq_selection
+            .encode_transaction(transaction(0, pq_input_only))?
+            .ok_or_else(|| eyre::eyre!("missing mempool PQ-input-only transaction"))?;
+        assert_eq!(
+            pq_tx.pq_vin,
+            [lightwalletd::CompactTxIn {
+                prevout_txid: [9; 32].to_vec(),
+                prevout_index: 2,
+            }]
+        );
+        assert_eq!(pq_tx.pq_vout, [] as [lightwalletd::CompactPqTxOut; 0]);
         Ok(())
     }
 
@@ -835,6 +909,7 @@ mod tests {
                 value_zat: 99,
                 script_pub_key: vec![0x51, 0x21],
             }],
+            ..CompactTransactionData::default()
         };
 
         let mapped = CompactBlockShape::FULL_BLOCK
@@ -872,21 +947,28 @@ mod tests {
 
     #[test]
     fn pool_type_5_behavior_across_payloads() -> Result<(), Status> {
-        let pq = LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+        let pq = lightwalletd::PoolType::PqTransparent as i32;
         let invalid = lightwalletd::PoolType::Invalid as i32;
         for payload in [Payload::SelectedPools, Payload::Mempool, Payload::FullBlock] {
+            let expected = CompactBlockShape {
+                sapling: false,
+                orchard: false,
+                ironwood: false,
+                transparent: false,
+                pq_transparent: true,
+                payload,
+            };
             assert_eq!(
-                CompactBlockShape::select(&[pq], payload)
-                    .err()
-                    .map(|status| status.code()),
-                Some(tonic::Code::Unimplemented),
+                CompactBlockShape::select(&[pq], payload)?,
+                expected,
                 "payload {payload:?} [pq]"
             );
             assert_eq!(
-                CompactBlockShape::select(&[lightwalletd::PoolType::Orchard as i32, pq], payload)
-                    .err()
-                    .map(|status| status.code()),
-                Some(tonic::Code::Unimplemented),
+                CompactBlockShape::select(&[lightwalletd::PoolType::Orchard as i32, pq], payload)?,
+                CompactBlockShape {
+                    orchard: true,
+                    ..expected
+                },
                 "payload {payload:?} [orchard, pq]"
             );
         }

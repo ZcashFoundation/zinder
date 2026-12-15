@@ -119,10 +119,11 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), "invalid pool type requested");
 
+    let pq = lightwalletd::PoolType::PqTransparent as i32;
     let pq_outcome = adapter
         .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
             exclude_txid_suffixes: Vec::new(),
-            pool_types: vec![zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM],
+            pool_types: vec![pq],
         }))
         .await;
     let pq_status = pq_outcome
@@ -130,7 +131,6 @@ async fn lightwalletd_get_mempool_tx_rejects_invalid_pool_type_before_surface_lo
         .ok_or_else(|| eyre!("expected unimplemented PoolType 5"))?;
     assert_eq!(pq_status.code(), Code::Unimplemented);
 
-    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
     let invalid = lightwalletd::PoolType::Invalid as i32;
     for mixed in [
         vec![99],
@@ -737,6 +737,8 @@ fn synthetic_entry(transaction_id_byte: u8, chain_epoch: ChainEpoch) -> eyre::Re
             ironwood_actions: Vec::new(),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         },
     )
 }
@@ -763,6 +765,8 @@ fn synthetic_entry_with_transaction_id(
             ironwood_actions: Vec::new(),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         },
     )
 }
@@ -797,6 +801,8 @@ fn ironwood_only_entry_with_transaction_id(
             }],
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         },
     )
 }
@@ -824,6 +830,8 @@ fn transparent_only_entry(
                 value: 100,
                 script_pub_key: vec![0xAB; 25],
             }],
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         },
     )
 }
@@ -887,6 +895,7 @@ fn synthetic_entry_with_compact_tx(
                 script_pub_key: output.script_pub_key.clone(),
             })
             .collect(),
+        ..CompactTransactionData::default()
     };
     MempoolEntry::new(
         transaction_id,
@@ -1831,6 +1840,8 @@ fn orchard_only_entry_with_transaction_id(
             ironwood_actions: Vec::new(),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         },
     )
 }
@@ -2286,5 +2297,271 @@ async fn lightwalletd_get_mempool_tx_non_empty_exclusions_waits_for_full_snapsho
         .into_inner();
     let collected = collect_compact_txids(response).await?;
     assert_eq!(collected, vec![tx_a.to_vec()]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Tests PQ_TRANSPARENT, TRANSPARENT, and invalid pool types over NU8 mempool entries."
+)]
+async fn lightwalletd_get_mempool_tx_serves_pq_vin_and_pq_vout_when_nu8_scheduled()
+-> eyre::Result<()> {
+    use zinder_core::{PostQuantumOutput, PostQuantumTransparentFacts, TransparentOutPoint};
+    use zinder_testkit::Nu8RegtestChain;
+
+    let nu8_chain = Nu8RegtestChain::load()?;
+    let nu8_activations = Arc::new(nu8_chain.activations().clone());
+    let mut store_fixture = WalletServingStoreFixture::from_chain(
+        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+        &nu8_activations,
+    )?;
+    let (canonical, wallet) = store_fixture.take_readers()?;
+    let wallet_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
+        Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?),
+    ));
+    let epoch = wallet_query
+        .current_chain_epoch()
+        .ok_or_else(|| eyre::eyre!("missing chain epoch"))?;
+
+    let pq_only_id = TransactionId::from_bytes([0xE1; 32]);
+    let mixed_id = TransactionId::from_bytes([0xE2; 32]);
+    let pq_input_only_id = TransactionId::from_bytes([0xE3; 32]);
+    let prev_pq_id = TransactionId::from_bytes([0xD1; 32]);
+    let prev_legacy_id = TransactionId::from_bytes([0xD2; 32]);
+
+    let pq_only_entry = MempoolEntry::new(
+        pq_only_id,
+        Some(AuthDigest::from_bytes([0xF1; 32])),
+        RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80, 0x01]),
+        zinder_core::MempoolTransactionData {
+            compact_transaction_data: CompactTransactionData {
+                fee_zat: Some(2_000),
+                post_quantum_inputs: vec![CompactTransparentInput {
+                    previous_transaction_id: prev_pq_id,
+                    previous_output_index: 3,
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 15_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0xA1; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+            post_quantum: PostQuantumTransparentFacts {
+                outputs: vec![PostQuantumOutput {
+                    value_zat: 15_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0xA1; 32],
+                }],
+                spent_outpoints: vec![TransparentOutPoint::new(prev_pq_id, 3)],
+            },
+        },
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),
+            first_seen_chain_epoch: epoch,
+        },
+    )?;
+
+    let mixed_entry = MempoolEntry::new(
+        mixed_id,
+        Some(AuthDigest::from_bytes([0xF2; 32])),
+        RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80, 0x02]),
+        zinder_core::MempoolTransactionData {
+            compact_transaction_data: CompactTransactionData {
+                fee_zat: Some(3_000),
+                transparent_inputs: vec![CompactTransparentInput {
+                    previous_transaction_id: prev_legacy_id,
+                    previous_output_index: 0,
+                }],
+                transparent_outputs: vec![
+                    CompactTransparentOutput {
+                        value_zat: 1_000,
+                        script_pub_key: vec![0x51],
+                    },
+                    CompactTransparentOutput {
+                        value_zat: 2_000,
+                        script_pub_key: vec![0x52],
+                    },
+                ],
+                post_quantum_inputs: vec![CompactTransparentInput {
+                    previous_transaction_id: prev_pq_id,
+                    previous_output_index: 5,
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 25_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0xB2; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+            post_quantum: PostQuantumTransparentFacts {
+                outputs: vec![PostQuantumOutput {
+                    value_zat: 25_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0xB2; 32],
+                }],
+                spent_outpoints: vec![TransparentOutPoint::new(prev_pq_id, 5)],
+            },
+        },
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_001),
+            first_seen_chain_epoch: epoch,
+        },
+    )?;
+
+    let pq_input_only_entry = MempoolEntry::new(
+        pq_input_only_id,
+        Some(AuthDigest::from_bytes([0xF3; 32])),
+        RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80, 0x03]),
+        zinder_core::MempoolTransactionData {
+            compact_transaction_data: CompactTransactionData {
+                fee_zat: Some(1_500),
+                post_quantum_inputs: vec![CompactTransparentInput {
+                    previous_transaction_id: prev_pq_id,
+                    previous_output_index: 9,
+                }],
+                ..CompactTransactionData::default()
+            },
+            post_quantum: PostQuantumTransparentFacts {
+                outputs: Vec::new(),
+                spent_outpoints: vec![TransparentOutPoint::new(prev_pq_id, 9)],
+            },
+        },
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_002),
+            first_seen_chain_epoch: epoch,
+        },
+    )?;
+
+    let surface =
+        ScriptedMempoolSurface::with_entries(vec![pq_only_entry, mixed_entry, pq_input_only_entry]);
+    let adapter =
+        LightwalletdGrpcAdapter::new(wallet_query).with_mempool_surface(Arc::new(surface));
+
+    let lightd_info = adapter
+        .get_lightd_info(Request::new(lightwalletd::Empty {}))
+        .await?
+        .into_inner();
+    assert!(lightd_info.pq_compact_support);
+
+    // Default (shielded-only) omits PQ-only, PQ-input-only, and legacy-only entries.
+    let default_txs = adapter
+        .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+            exclude_txid_suffixes: Vec::new(),
+            pool_types: Vec::new(),
+        }))
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(default_txs, Vec::new());
+
+    // PQ_TRANSPARENT emits pqVin and pqVout (with index = n + j even without TRANSPARENT),
+    // and keeps PQ-input-only entries.
+    let pq_txs = adapter
+        .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+            exclude_txid_suffixes: Vec::new(),
+            pool_types: vec![lightwalletd::PoolType::PqTransparent as i32],
+        }))
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(pq_txs.len(), 3);
+    assert_eq!(
+        pq_txs[0].txid,
+        encode_internal_transaction_id(pq_only_id).to_vec()
+    );
+    assert_eq!(pq_txs[0].fee, 2_000);
+    assert_eq!(pq_txs[0].vin, Vec::new());
+    assert_eq!(pq_txs[0].vout, Vec::new());
+    assert_eq!(
+        pq_txs[0].pq_vin,
+        vec![lightwalletd::CompactTxIn {
+            prevout_txid: encode_internal_transaction_id(prev_pq_id).to_vec(),
+            prevout_index: 3,
+        }]
+    );
+    assert_eq!(
+        pq_txs[0].pq_vout,
+        vec![lightwalletd::CompactPqTxOut {
+            value: 15_000,
+            format: 0,
+            scheme: 1,
+            commitment: vec![0xA1; 32],
+            index: 0,
+        }]
+    );
+
+    assert_eq!(
+        pq_txs[1].txid,
+        encode_internal_transaction_id(mixed_id).to_vec()
+    );
+    assert_eq!(pq_txs[1].vin, Vec::new());
+    assert_eq!(pq_txs[1].vout, Vec::new());
+    assert_eq!(pq_txs[1].pq_vout.len(), 1);
+    assert_eq!(pq_txs[1].pq_vout[0].index, 2);
+
+    assert_eq!(
+        pq_txs[2].txid,
+        encode_internal_transaction_id(pq_input_only_id).to_vec()
+    );
+    assert_eq!(pq_txs[2].fee, 1_500);
+    assert_eq!(pq_txs[2].vin, Vec::new());
+    assert_eq!(pq_txs[2].vout, Vec::new());
+    assert_eq!(
+        pq_txs[2].pq_vin,
+        vec![lightwalletd::CompactTxIn {
+            prevout_txid: encode_internal_transaction_id(prev_pq_id).to_vec(),
+            prevout_index: 9,
+        }]
+    );
+    assert_eq!(pq_txs[2].pq_vout, Vec::new());
+
+    // TRANSPARENT omits PQ-only/PQ-input-only entries and omits pqVin/pqVout from mixed entry,
+    // while keeping legacy vin and vout.
+    let legacy_txs = adapter
+        .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+            exclude_txid_suffixes: Vec::new(),
+            pool_types: vec![lightwalletd::PoolType::Transparent as i32],
+        }))
+        .await?
+        .into_inner()
+        .collect::<Result<Vec<_>, _>>()
+        .await?;
+    assert_eq!(legacy_txs.len(), 1);
+    assert_eq!(
+        legacy_txs[0].txid,
+        encode_internal_transaction_id(mixed_id).to_vec()
+    );
+    assert_eq!(legacy_txs[0].vin.len(), 1);
+    assert_eq!(legacy_txs[0].vout.len(), 2);
+    assert_eq!(legacy_txs[0].pq_vin, Vec::new());
+    assert_eq!(legacy_txs[0].pq_vout, Vec::new());
+
+    // Invalid pool types still fail with INVALID_ARGUMENT.
+    for invalid_pools in [
+        vec![0],
+        vec![99],
+        vec![lightwalletd::PoolType::PqTransparent as i32, 99],
+    ] {
+        let status = adapter
+            .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest {
+                exclude_txid_suffixes: Vec::new(),
+                pool_types: invalid_pools,
+            }))
+            .await
+            .err()
+            .ok_or_else(|| eyre!("expected INVALID_ARGUMENT"))?;
+        assert_eq!(status.code(), Code::InvalidArgument);
+    }
     Ok(())
 }

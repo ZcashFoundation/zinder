@@ -565,6 +565,29 @@ fn has_payload_keeps_an_ironwood_only_transaction() {
 }
 
 #[test]
+fn has_payload_keeps_a_pq_only_transaction() {
+    let pq_only_transaction = CompactTransaction {
+        index: 0,
+        transaction_id: TransactionId::from_bytes([0; 32]),
+        data: CompactTransactionData {
+            post_quantum_outputs: vec![zinder_core::PostQuantumOutput {
+                value_zat: 1_000,
+                format: 0,
+                scheme: 1,
+                commitment: [0; 32],
+            }],
+            ..CompactTransactionData::default()
+        },
+    };
+
+    assert!(
+        compact_transaction_has_payload(&pq_only_transaction),
+        "a transaction with only PQ transparent components must not be dropped from the compact \
+         block's transaction list"
+    );
+}
+
+#[test]
 fn version_7_zip_233_nsm_block_preserves_nsm_fact_and_compact_fee() -> Result<(), Box<dyn Error>> {
     // Version 7 transaction with transparent delta +800, fee delta -700, and
     // ZIP 233 NSM delta -100 (bundle type 6).

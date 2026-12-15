@@ -8,10 +8,11 @@ use zinder_core::{
     BlockHash, BlockHeaderArtifact, BlockHeight, BlockId, CanonicalBlockFacts,
     CanonicalBlockFactsDigestVersion, CanonicalBlockReplayEnvelope,
     CanonicalBlockReplayFormatVersion, CompactBlock, CompactTransparentInput,
-    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape,
-    SerializedBytesDigest, TransactionComponentCounts, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentOutPoint,
-    UnsupportedSection, decode_canonical_block_replay, encode_canonical_block_replay,
+    CompactTransparentOutput, ConsensusBranchId, LockTime, LockboxDeposit, PostQuantumOutput,
+    PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+    TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentOutPoint, UnsupportedSection, decode_canonical_block_replay,
+    encode_canonical_block_replay,
     wire::{
         STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
         decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
@@ -42,7 +43,7 @@ use crate::{
 use super::settled_segments::{ByteReader, SettledSegmentsError, push_len_prefixed_bytes};
 
 /// Binary format version for encoded [`LiveTailBlockRecord`] (`ZSLVTL01`) blobs.
-pub(crate) const LIVE_TAIL_RECORD_VERSION: u16 = 2;
+pub(crate) const LIVE_TAIL_RECORD_VERSION: u16 = 3;
 /// Binary format version for encoded [`LiveTailRawBlock`] (`ZSLVRB01`) blobs.
 pub(crate) const LIVE_TAIL_RAW_BLOCK_VERSION_V1: u16 = 1;
 
@@ -50,9 +51,12 @@ const LIVE_TAIL_MAGIC: &[u8; 8] = b"ZSLVTL01";
 const LIVE_TAIL_FLAG_SUPPLEMENT: u8 = 1 << 0;
 const LIVE_TAIL_FLAG_CANONICAL_FACTS: u8 = 1 << 1;
 // Bit 2 is reserved for the retired inline raw-block layout.
+const LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT: u8 = 1 << 3;
 const LIVE_TAIL_FLAG_HAS_WIDE_FEE: u8 = 1 << 4;
-const LIVE_TAIL_KNOWN_FLAGS: u8 =
-    LIVE_TAIL_FLAG_SUPPLEMENT | LIVE_TAIL_FLAG_CANONICAL_FACTS | LIVE_TAIL_FLAG_HAS_WIDE_FEE;
+const LIVE_TAIL_KNOWN_FLAGS: u8 = LIVE_TAIL_FLAG_SUPPLEMENT
+    | LIVE_TAIL_FLAG_CANONICAL_FACTS
+    | LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT
+    | LIVE_TAIL_FLAG_HAS_WIDE_FEE;
 const LIVE_TAIL_HEADER_MIN_LEN: usize = 8 + 2 + 1 + 1 + 4 + 32 + 32 + 4 + 1 + 4 + 32;
 const LIVE_TAIL_TRAILER_LEN: usize = 32;
 const MAX_LIVE_TAIL_RECORD_BYTES: usize = 64 * 1024 * 1024;
@@ -491,6 +495,15 @@ impl LiveTailBlockRecord {
             )?;
         }
         cursor.finish("LiveTailBlockRecord")?;
+        if (header.flags & LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT != 0)
+            != supplement
+                .as_ref()
+                .is_some_and(|sup| supplement_has_pq(&sup.transparent_transactions))
+        {
+            return Err(SettledSegmentsError::Integrity(
+                "live-tail flags disagree with decoded post-quantum supplement".to_owned(),
+            ));
+        }
         let proto_block = decode_and_validate_shielded_payload(
             shielded_payload,
             header.block_id,
@@ -572,6 +585,13 @@ impl LiveTailBlockRecord {
             )?;
         }
         cursor.finish("LiveTailBlockRecord")?;
+        if (header.flags & LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT != 0)
+            != supplement_has_pq(&transparent_transactions)
+        {
+            return Err(SettledSegmentsError::Integrity(
+                "live-tail flags disagree with decoded post-quantum supplement".to_owned(),
+            ));
+        }
         validate_shielded_payload_wire_zero_alloc(&header, shielded_payload)?;
         Ok(LiveTailSpliceWire {
             block_id: header.block_id,
@@ -661,6 +681,9 @@ impl LiveTailBlockRecord {
         let mut flags = 0;
         if let Some(supplement) = &self.supplement {
             flags |= LIVE_TAIL_FLAG_SUPPLEMENT;
+            if supplement_has_pq(&supplement.transparent_transactions) {
+                flags |= LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT;
+            }
             if supplement_has_wide_fee(supplement) {
                 flags |= LIVE_TAIL_FLAG_HAS_WIDE_FEE;
             }
@@ -833,7 +856,9 @@ impl LiveTailBlockRecord {
         &self,
         selection: crate::settled_supplement_segment::CompactBlockSpliceSelection,
     ) -> Result<zinder_proto::compat::lightwalletd::EncodedBlock, SettledSegmentsError> {
-        if (selection.include_transparent || selection.retain_all_transactions)
+        if (selection.include_transparent
+            || selection.include_pq_transparent
+            || selection.retain_all_transactions)
             && self.supplement.is_none()
         {
             return Err(SettledSegmentsError::ChainLinkage(
@@ -943,6 +968,8 @@ pub(crate) fn encode_default_shielded_payload_with_options(
             ironwood_actions: encode_shielded_actions(&scan.ironwood_actions),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         });
     }
     let metadata = block.chain_metadata();
@@ -1018,6 +1045,15 @@ fn decode_record_fields(
     } else {
         None
     };
+    if (flags & LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT != 0)
+        != supplement
+            .as_ref()
+            .is_some_and(|sup| supplement_has_pq(&sup.transparent_transactions))
+    {
+        return Err(SettledSegmentsError::Integrity(
+            "live-tail flags disagree with decoded post-quantum supplement".to_owned(),
+        ));
+    }
     let canonical_facts = if (flags & LIVE_TAIL_FLAG_CANONICAL_FACTS) != 0 {
         let encoded_replay = cursor.read_len_prefixed_vec(
             SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
@@ -1132,7 +1168,8 @@ struct LiveTailHeader {
 
 fn validate_live_tail_flags(flags: u8) -> Result<(), SettledSegmentsError> {
     if flags & !LIVE_TAIL_KNOWN_FLAGS != 0
-        || (flags & LIVE_TAIL_FLAG_HAS_WIDE_FEE != 0 && flags & LIVE_TAIL_FLAG_SUPPLEMENT == 0)
+        || (flags & (LIVE_TAIL_FLAG_HAS_WIDE_FEE | LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT) != 0
+            && flags & LIVE_TAIL_FLAG_SUPPLEMENT == 0)
     {
         return Err(SettledSegmentsError::InvalidFormat(format!(
             "unsupported live-tail flag bits {flags:#04x}"
@@ -1314,6 +1351,24 @@ fn skip_supplement_record(cursor: &mut ByteReader<'_>) -> Result<(), SettledSegm
                 "supplement_vout.script",
             )?;
         }
+        let pq_vin_count = read_bounded_count(
+            cursor,
+            MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+            "supplement_tx.pq_vin_count",
+        )?;
+        let pq_vin_bytes = pq_vin_count
+            .checked_mul(36)
+            .ok_or_else(live_tail_size_overflow)?;
+        let _ = cursor.read_slice(pq_vin_bytes, "supplement_tx.pq_vins")?;
+        let pq_vout_count = read_bounded_count(
+            cursor,
+            MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+            "supplement_tx.pq_vout_count",
+        )?;
+        let pq_vout_bytes = pq_vout_count
+            .checked_mul(42)
+            .ok_or_else(live_tail_size_overflow)?;
+        let _ = cursor.read_slice(pq_vout_bytes, "supplement_tx.pq_vouts")?;
     }
     let _ = scan_tag2_for_wide_fee(cursor)?;
     Ok(())
@@ -1408,7 +1463,11 @@ fn inspect_proto_vtx_pool_mask(
 ) -> Result<PoolPresenceMask, SettledSegmentsError> {
     let mut mask = PoolPresenceMask::EMPTY;
     for proto_tx in vtx {
-        if !proto_tx.vin.is_empty() || !proto_tx.vout.is_empty() {
+        if !proto_tx.vin.is_empty()
+            || !proto_tx.vout.is_empty()
+            || !proto_tx.pq_vin.is_empty()
+            || !proto_tx.pq_vout.is_empty()
+        {
             return Err(SettledSegmentsError::InvalidFormat(
                 "live-tail DEFAULT_RANGE shielded payload must not carry transparent fields"
                     .to_owned(),
@@ -1444,6 +1503,8 @@ fn validate_transparent_supplement_entries(
     for sup_tx in &sup.transparent_transactions {
         if sup_tx.transparent_inputs.is_empty()
             && sup_tx.transparent_outputs.is_empty()
+            && sup_tx.post_quantum_inputs.is_empty()
+            && sup_tx.post_quantum_outputs.is_empty()
             && sup_tx.fee_zat.is_none()
             && let Ok(pos) = block
                 .transactions()
@@ -1646,6 +1707,16 @@ fn validate_supplement_limits(sup: &BlockSupplementRecord) -> Result<(), Settled
                 "supplement_vout.script",
             )?;
         }
+        ensure_within_limit(
+            sup_tx.post_quantum_inputs.len(),
+            MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+            "supplement_tx.pq_vin_count",
+        )?;
+        ensure_within_limit(
+            sup_tx.post_quantum_outputs.len(),
+            MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+            "supplement_tx.pq_vout_count",
+        )?;
     }
     if let Some(meta) = &sup.canonical_metadata {
         validate_canonical_block_supplement_limits(meta)?;
@@ -1753,7 +1824,78 @@ fn encode_transparent_supplement_tx(
         out.extend_from_slice(&vout.value_zat.to_be_bytes());
         push_len_prefixed_bytes(out, &vout.script_pub_key, "supplement.script_pub_key")?;
     }
+    push_count_u32(
+        out,
+        sup_tx.post_quantum_inputs.len(),
+        "supplement.pq_vin_count",
+    )?;
+    for vin in &sup_tx.post_quantum_inputs {
+        out.extend_from_slice(&encode_internal_transaction_id(vin.previous_transaction_id));
+        out.extend_from_slice(&vin.previous_output_index.to_be_bytes());
+    }
+    push_count_u32(
+        out,
+        sup_tx.post_quantum_outputs.len(),
+        "supplement.pq_vout_count",
+    )?;
+    for vout in &sup_tx.post_quantum_outputs {
+        out.extend_from_slice(&vout.value_zat.to_be_bytes());
+        out.push(vout.format);
+        out.push(vout.scheme);
+        out.extend_from_slice(&vout.commitment);
+    }
     Ok(())
+}
+
+fn supplement_has_pq(transparent: &[CompactTransparentSupplementTx]) -> bool {
+    transparent
+        .iter()
+        .any(|tx| !tx.post_quantum_inputs.is_empty() || !tx.post_quantum_outputs.is_empty())
+}
+
+fn decode_supplement_inputs(
+    cursor: &mut ByteReader<'_>,
+    count_label: &'static str,
+    txid_label: &'static str,
+    vout_label: &'static str,
+) -> Result<Vec<CompactTransparentInput>, SettledSegmentsError> {
+    let count = read_bounded_count(cursor, MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT, count_label)?;
+    let mut inputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let prev_bytes = cursor.read_array::<32>(txid_label)?;
+        let previous_transaction_id = decode_internal_transaction_id(&prev_bytes)
+            .map_err(|err| SettledSegmentsError::InvalidFormat(format!("invalid txid: {err}")))?;
+        let previous_output_index = cursor.read_u32_be(vout_label)?;
+        inputs.push(CompactTransparentInput {
+            previous_transaction_id,
+            previous_output_index,
+        });
+    }
+    Ok(inputs)
+}
+
+fn decode_supplement_pq_outputs(
+    cursor: &mut ByteReader<'_>,
+) -> Result<Vec<PostQuantumOutput>, SettledSegmentsError> {
+    let pq_vout_count = read_bounded_count(
+        cursor,
+        MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
+        "supplement_tx.pq_vout_count",
+    )?;
+    let mut post_quantum_outputs = Vec::with_capacity(pq_vout_count);
+    for _ in 0..pq_vout_count {
+        let value_zat = cursor.read_u64_be("supplement_pq_vout.value_zat")?;
+        let format = cursor.read_u8("supplement_pq_vout.format")?;
+        let scheme = cursor.read_u8("supplement_pq_vout.scheme")?;
+        let commitment = cursor.read_array::<32>("supplement_pq_vout.commitment")?;
+        post_quantum_outputs.push(PostQuantumOutput {
+            value_zat,
+            format,
+            scheme,
+            commitment,
+        });
+    }
+    Ok(post_quantum_outputs)
 }
 
 fn decode_transparent_supplement_tx(
@@ -1765,24 +1907,12 @@ fn decode_transparent_supplement_tx(
         SettledSegmentsError::InvalidFormat(format!("invalid supplement txid: {err}"))
     })?;
     let fee_zat = decode_opt_u64(cursor, "supplement_tx.fee_zat")?;
-    let vin_count = read_bounded_count(
+    let transparent_inputs = decode_supplement_inputs(
         cursor,
-        MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
         "supplement_tx.vin_count",
+        "supplement_vin.txid",
+        "supplement_vin.vout",
     )?;
-    let mut transparent_inputs = Vec::with_capacity(vin_count);
-    for _ in 0..vin_count {
-        let prev_bytes = cursor.read_array::<32>("supplement_vin.txid")?;
-        let previous_transaction_id =
-            decode_internal_transaction_id(&prev_bytes).map_err(|err| {
-                SettledSegmentsError::InvalidFormat(format!("invalid vin txid: {err}"))
-            })?;
-        let previous_output_index = cursor.read_u32_be("supplement_vin.vout")?;
-        transparent_inputs.push(CompactTransparentInput {
-            previous_transaction_id,
-            previous_output_index,
-        });
-    }
     let vout_count = read_bounded_count(
         cursor,
         MAX_LIVE_TAIL_TRANSPARENT_IO_COUNT,
@@ -1798,12 +1928,21 @@ fn decode_transparent_supplement_tx(
             script_pub_key,
         });
     }
+    let post_quantum_inputs = decode_supplement_inputs(
+        cursor,
+        "supplement_tx.pq_vin_count",
+        "supplement_pq_vin.txid",
+        "supplement_pq_vin.vout",
+    )?;
+    let post_quantum_outputs = decode_supplement_pq_outputs(cursor)?;
     Ok(CompactTransparentSupplementTx {
         index,
         transaction_id,
         fee_zat,
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs,
+        post_quantum_outputs,
     })
 }
 
@@ -2358,15 +2497,27 @@ fn live_tail_size_overflow() -> SettledSegmentsError {
 fn encoded_supplement_len(sup: &BlockSupplementRecord) -> Result<usize, SettledSegmentsError> {
     let mut len = 4_usize;
     for sup_tx in &sup.transparent_transactions {
-        let tx_fixed = 8_usize + 32 + encoded_opt_u64_len(sup_tx.fee_zat) + 4 + 4;
+        let tx_fixed = 8_usize + 32 + encoded_opt_u64_len(sup_tx.fee_zat) + 4 + 4 + 4 + 4;
         let vin_bytes = sup_tx
             .transparent_inputs
             .len()
             .checked_mul(36)
             .ok_or_else(live_tail_size_overflow)?;
+        let pq_vin_bytes = sup_tx
+            .post_quantum_inputs
+            .len()
+            .checked_mul(36)
+            .ok_or_else(live_tail_size_overflow)?;
+        let pq_vout_bytes = sup_tx
+            .post_quantum_outputs
+            .len()
+            .checked_mul(42)
+            .ok_or_else(live_tail_size_overflow)?;
         len = len
             .checked_add(tx_fixed)
             .and_then(|acc| acc.checked_add(vin_bytes))
+            .and_then(|acc| acc.checked_add(pq_vin_bytes))
+            .and_then(|acc| acc.checked_add(pq_vout_bytes))
             .ok_or_else(live_tail_size_overflow)?;
         for vout in &sup_tx.transparent_outputs {
             let vout_len = 12_usize
@@ -3261,5 +3412,154 @@ mod tests {
             assert_wire_decoders_reject(&row, record.block_id.height, label);
         }
         Ok(())
+    }
+
+    #[test]
+    fn mixed_shielded_and_pq_coinbase_with_unknown_fee_survives_tag1_and_live_tail_v3()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
+
+        let height = BlockHeight::new(133);
+        let block_hash = BlockHash::from_bytes([0x83; 32]);
+        let prev_hash = BlockHash::from_bytes([0x82; 32]);
+        let compact = CompactBlock::new(
+            BlockId::new(height, block_hash),
+            prev_hash,
+            1_774_670_133,
+            vec![CompactTransaction {
+                index: 0,
+                transaction_id: TransactionId::from_bytes([0xa1; 32]),
+                data: CompactTransactionData {
+                    fee_zat: None,
+                    sapling_outputs: vec![CompactSaplingOutput {
+                        commitment: [0xb1; 32],
+                        ephemeral_key: [0xb2; 32],
+                        ciphertext: [0xb3; 52],
+                    }],
+                    post_quantum_outputs: vec![PostQuantumOutput {
+                        value_zat: 312_500_000,
+                        format: 0,
+                        scheme: 1,
+                        commitment: [0xc1; 32],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+            }],
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+
+        let record = LiveTailBlockRecord::from_compact_block(&compact, true, None)?;
+        let sup_txs = &record
+            .supplement
+            .as_ref()
+            .ok_or("expected supplement")?
+            .transparent_transactions;
+        assert_eq!(sup_txs.len(), 1);
+        assert_eq!(sup_txs[0].fee_zat, None);
+        assert_eq!(sup_txs[0].post_quantum_outputs.len(), 1);
+
+        let encoded = record.encode_v1()?;
+        assert_ne!(
+            encoded[10] & super::LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT,
+            0,
+            "LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT must be set"
+        );
+        let decoded = LiveTailBlockRecord::decode_v1(&encoded)?;
+        assert_eq!(decoded.reconstruct_compact_block()?, compact);
+        let (compact_only, _) = LiveTailBlockRecord::decode_compact_block_v1(&encoded, height)?;
+        assert_eq!(compact_only, compact);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_or_mismatched_pq_live_tail_flags_and_trailer_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use prost::Message as _;
+        use zinder_core::{CompactTransparentInput, PostQuantumOutput};
+
+        let height = BlockHeight::new(134);
+        let pq_compact = CompactBlock::new(
+            BlockId::new(height, BlockHash::from_bytes([0x91; 32])),
+            BlockHash::from_bytes([0x90; 32]),
+            1_774_670_134,
+            vec![CompactTransaction {
+                index: 1,
+                transaction_id: TransactionId::from_bytes([0xd1; 32]),
+                data: CompactTransactionData {
+                    fee_zat: Some(1_000),
+                    post_quantum_inputs: vec![CompactTransparentInput {
+                        previous_transaction_id: TransactionId::from_bytes([0xd2; 32]),
+                        previous_output_index: 2,
+                    }],
+                    post_quantum_outputs: vec![PostQuantumOutput {
+                        value_zat: 50_000,
+                        format: 0,
+                        scheme: 1,
+                        commitment: [0xd3; 32],
+                    }],
+                    ..CompactTransactionData::default()
+                },
+            }],
+            CompactChainMetadata {
+                sapling_commitment_tree_size: 0,
+                orchard_commitment_tree_size: 0,
+                ironwood_commitment_tree_size: 0,
+            },
+        )?;
+        let pq_record = LiveTailBlockRecord::from_compact_block(&pq_compact, true, None)?;
+        let pq_encoded = pq_record.encode_v1()?;
+
+        let mut missing_pq_flag = pq_encoded.clone();
+        missing_pq_flag[10] &= !super::LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT;
+        recompute_v1_trailer(&mut missing_pq_flag);
+        assert_all_decoders_reject(&missing_pq_flag, height, false);
+
+        let mut truncated_pq = pq_encoded[..pq_encoded.len() - 40].to_vec();
+        recompute_v1_trailer(&mut truncated_pq);
+        assert_all_decoders_reject(&truncated_pq, height, false);
+
+        let shielded_record = sample_shielded_live_tail_record()?;
+        let shielded_height = shielded_record.block_id.height;
+        let shielded_encoded = shielded_record.encode_v1()?;
+        for extra_flag in [super::LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT, 0x20_u8] {
+            let mut tampered = shielded_encoded.clone();
+            tampered[10] |= extra_flag;
+            recompute_v1_trailer(&mut tampered);
+            assert_all_decoders_reject(&tampered, shielded_height, true);
+        }
+
+        let mut proto =
+            lightwalletd::CompactBlock::decode(shielded_record.shielded_payload.as_slice())?;
+        proto.vtx[0].pq_vin.push(lightwalletd::CompactTxIn {
+            prevout_txid: vec![0x44; 32],
+            prevout_index: 0,
+        });
+        let poisoned_row = super::build_raw_v1_record_with_outer_checksum(
+            &shielded_record,
+            shielded_record.pool_presence,
+            &proto.encode_to_vec(),
+        )?;
+        assert_wire_decoders_reject(&poisoned_row, shielded_height, "pq_vin in shielded payload");
+        Ok(())
+    }
+
+    fn recompute_v1_trailer(bytes: &mut [u8]) {
+        use sha2::Digest as _;
+        let split_idx = bytes.len() - 32;
+        let digest: [u8; 32] = super::Sha256::digest(&bytes[..split_idx]).into();
+        bytes[split_idx..].copy_from_slice(&digest);
+    }
+
+    fn assert_all_decoders_reject(bytes: &[u8], height: BlockHeight, check_shielded_wire: bool) {
+        assert!(LiveTailBlockRecord::decode_v1(bytes).is_err());
+        assert!(LiveTailBlockRecord::decode_compact_block_v1(bytes, height).is_err());
+        assert!(LiveTailBlockRecord::decode_splice_wire_v1(bytes, height).is_err());
+        if check_shielded_wire {
+            assert!(LiveTailBlockRecord::decode_shielded_wire_v1(bytes, height).is_err());
+        }
     }
 }

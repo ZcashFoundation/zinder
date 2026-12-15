@@ -2273,7 +2273,7 @@ mod tests {
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
         for retention in STORED_SET_COMPOSITIONS {
-            for version in [6_u16, 8] {
+            for version in [7_u16, 9] {
                 let path = temporary
                     .path()
                     .join(format!("schema-{version}-{retention}"));
@@ -2411,7 +2411,7 @@ mod tests {
     #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 7);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 8);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {

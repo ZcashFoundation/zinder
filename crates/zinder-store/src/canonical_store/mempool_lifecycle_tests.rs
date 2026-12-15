@@ -944,6 +944,7 @@ fn synthetic_entry(
                 script_pub_key: vec![transaction_id_byte; 25],
                 value_zat: 1_000,
             }],
+            ..CompactTransactionData::default()
         },
         MempoolObservation {
             first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000),

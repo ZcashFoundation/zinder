@@ -1168,6 +1168,7 @@ pub(crate) async fn read_settled_encoded_compact_block(
         order: HeightOrder::Ascending,
         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
         include_transparent: selection.include_transparent,
+        include_pq_transparent: selection.include_pq_transparent,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: usize::MAX,
         enforce_wire_fee_limit: true,
@@ -1251,7 +1252,8 @@ impl<'a> PlannedEncodedSection<'a> {
     }
 
     pub(crate) async fn fetch(&self) -> Result<FetchedEncodedSection, PostgresStoreError> {
-        let want_supplement = (self.request.include_transparent
+        let want_supplement = ((self.request.include_transparent
+            || self.request.include_pq_transparent)
             && !self.request.selection.nullifiers_only)
             || self.splice_selection.retain_all_transactions;
         let (splice_context, sh_runs) = tokio::try_join!(
@@ -1925,7 +1927,10 @@ impl EncodedRangeAccumulator {
             &cb,
             compact_block_proto,
             self.request.selection,
-            self.request.include_transparent && !self.request.selection.nullifiers_only,
+            CompactBlockSpliceSelection::range(
+                self.request.include_transparent,
+                self.request.include_pq_transparent,
+            ),
             self.request.enforce_wire_fee_limit,
         )?;
         let link = EncodedCompactBlockLink {
@@ -1971,7 +1976,7 @@ pub(crate) fn encode_live_compact_block(
     cb: &CompactBlock,
     compact_block_proto: &[u8],
     selection: ShieldedProjectionSelection,
-    include_transparent: bool,
+    splice_selection: CompactBlockSpliceSelection,
     enforce_wire_fee_limit: bool,
 ) -> Result<EncodedBlock, PostgresStoreError> {
     if enforce_wire_fee_limit {
@@ -1986,19 +1991,26 @@ pub(crate) fn encode_live_compact_block(
             }
         }
     }
-    let want_transparent = include_transparent && !selection.nullifiers_only;
+    let effective_splice = if selection.nullifiers_only {
+        CompactBlockSpliceSelection::DEFAULT_NULLIFIERS
+    } else {
+        CompactBlockSpliceSelection::range(
+            splice_selection.include_transparent,
+            splice_selection.include_pq_transparent,
+        )
+    };
     let passthrough =
         is_passthrough_shielded_block_wire(compact_block_proto, selection).map_err(|err| {
             PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
         })?;
     if selection == ShieldedProjectionSelection::DEFAULT_SHIELDED || passthrough {
-        return frame_or_splice_unframed_proto(cb, compact_block_proto, want_transparent);
+        return frame_or_splice_unframed_proto(cb, compact_block_proto, effective_splice);
     }
     let mut framed_projected = Vec::new();
     project_shielded_block_wire(compact_block_proto, selection, &mut framed_projected).map_err(
         |err| PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string()),
     )?;
-    if want_transparent {
+    if effective_splice.include_transparent || effective_splice.include_pq_transparent {
         let transparent = transparent_supplement_from_compact(cb);
         if !transparent.is_empty() {
             let unframed = framed_projected
@@ -2012,7 +2024,7 @@ pub(crate) fn encode_live_compact_block(
             return zinder_segments::splice_compact_block_wire(
                 unframed,
                 &transparent,
-                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+                effective_splice,
             )
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
@@ -2026,15 +2038,15 @@ pub(crate) fn encode_live_compact_block(
 fn frame_or_splice_unframed_proto(
     cb: &CompactBlock,
     unframed_proto: &[u8],
-    include_transparent: bool,
+    splice_selection: CompactBlockSpliceSelection,
 ) -> Result<EncodedBlock, PostgresStoreError> {
-    if include_transparent {
+    if splice_selection.include_transparent || splice_selection.include_pq_transparent {
         let transparent = transparent_supplement_from_compact(cb);
         if !transparent.is_empty() {
             return zinder_segments::splice_compact_block_wire(
                 unframed_proto,
                 &transparent,
-                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+                splice_selection,
             )
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
@@ -2347,14 +2359,14 @@ mod tests {
             &cb1,
             &proto1,
             ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-            false,
+            CompactBlockSpliceSelection::DEFAULT_NULLIFIERS,
             true,
         )?;
         let range_nf_ignore_transparent = encode_live_compact_block(
             &cb1,
             &proto1,
             ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-            true,
+            CompactBlockSpliceSelection::range(true, false),
             true,
         )?;
         assert_single_grpc_frame(&range_nf)?;
@@ -2561,6 +2573,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: usize::MAX,
             enforce_wire_fee_limit: true,

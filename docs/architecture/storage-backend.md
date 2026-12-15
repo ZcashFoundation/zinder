@@ -36,23 +36,23 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 6` versions its layout
-(`Canonical Schema v6`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 8` versions its layout
+(`Canonical Schema v8`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v7 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v8 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v7`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v8`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
-| `live_tail_block` | Versioned `ZSLVTL01` (`V2`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
+| `live_tail_block` | Versioned `ZSLVTL01` (`V3`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
 | `live_tail_raw_block` | Split versioned `ZSLVRB01` (`V1`) full block bytes and per-tx slice descriptors/SHA-256 digests for unsealed heights `> sealed_tip` when `storage.raw_blob_policy = "all"` (`0` rows when `none`) |
 | `settled_segment_index` | `SettledSegmentIndexEntry` (`V1`) keyed by segment start height BE, pinning module flags (`supplement`, `raw_bodies`), external `ZSHRNG02`/`ZSTSUP01`/`ZSBLKB01` digests (`sha256`, `index_sha256`, optional `fs_verity_sha256`), and cumulative `end_sequence_checkpoint` |
 | `tree_state_checkpoint` | Commitment tree frontier checkpoints (`V1`) stored at least every `100` blocks (`TREE_STATE_CHECKPOINT_STRIDE`) |
@@ -65,8 +65,10 @@ under `<store_root>/segments/`:
 | `block_spent_output_scripts` | The scripts of those outputs, in chunks keyed by height BE and chunk index BE |
 
 `ZSLVTL01` records in the header whether the supplement has a fee wider
-than the lightwalletd `u32` field. A shielded read verifies the whole row
-digest and skips parsing the supplement and facts when the flag permits.
+than the lightwalletd `u32` field (`1 << 4`) and whether Tag 1 carries
+post-quantum transparent inputs or outputs (`1 << 3`). A shielded read
+verifies the whole row digest and skips parsing the supplement and facts when
+the flag permits.
 
 A `ZSLVTL01` supplement holds the facts `ZSTSUP01` Tag `2` holds in its own
 fixed-field encoding. A version 7 transaction's public facts carry its explicit
@@ -84,7 +86,7 @@ initial rows across the six post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`,
 `block_spent_outputs`, `block_spent_output_scripts`).
 
-Canonical Schema v7 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v8 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
@@ -231,8 +233,8 @@ presplit deterministically):
   full blocks.
 - **`ZSTSUP01` (`segments/supplement/<start:010>-<end:010>.zstsup01`, supplement module):**
   `16`-block `Zstd` level-3 (or uncompressed) compressed chunks of per-block
-  tagged sections: Tag `1` compact transparent supplement (`tx.index`, `txid`,
-  `fee_zat`, `vin`, `vout`) and Tag `2` extensible canonical block/tx metadata
+  tagged sections: Tag `1` (version 2) compact transparent supplement (`tx.index`, `txid`,
+  `fee_zat`, legacy `vin`/`vout`, and v7 post-quantum `pq_vin`/`pq_vout`, with `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08` tracked separately from script `ROW_FLAG_HAS_TRANSPARENT = 0x01`) and Tag `2` (version 2) extensible canonical block/tx metadata
   (ZIP 229/258/248/226/270/272 fields, transparent serialized sizes,
   explicit anchors, `paid_fee`, and `burn_zat`), with `O(index)`
   `index_sha256` reader opening and sans-I/O `ByteRange` planning. Tag `2`
@@ -843,8 +845,8 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 6`);
-- the canonical replay format (`4`) and facts digest (`4`), which canonical
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 8`);
+- the canonical replay format (`5`) and facts digest (`5`), which canonical
   READY evidence records. The wallet store's control record binds them as
   `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
   `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
@@ -856,7 +858,7 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v6 requires all 13 data column families plus `default` listed
+Canonical Schema v8 requires all 13 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
@@ -930,7 +932,7 @@ canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
 database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
-`CANONICAL_SCHEMA_FORMAT_VERSION` (8).
+`CANONICAL_SCHEMA_FORMAT_VERSION` (9).
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 

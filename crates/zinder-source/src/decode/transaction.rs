@@ -505,11 +505,7 @@ impl DecodedTransaction {
 
     /// Reads the wallet scan data: nullifiers, note commitments, ephemeral
     /// keys, and compact note ciphertexts of every shielded output, and the
-    /// transparent inputs and outputs. The fee is left unknown.
-    ///
-    /// A version 7 transaction's post-quantum inputs and outputs are left
-    /// out: the compact format carries a transparent output as a script, and
-    /// a post-quantum output has none.
+    /// script and post-quantum transparent inputs and outputs. The fee is left unknown.
     ///
     /// # Errors
     ///
@@ -526,6 +522,8 @@ impl DecodedTransaction {
             ironwood_actions: compact_ironwood_actions(transaction)?,
             transparent_inputs: bundle.map_or_else(Vec::new, compact_transparent_inputs),
             transparent_outputs: bundle.map_or_else(Vec::new, compact_transparent_outputs),
+            post_quantum_inputs: bundle.map_or_else(Vec::new, compact_post_quantum_inputs),
+            post_quantum_outputs: bundle.map_or_else(Vec::new, compact_post_quantum_outputs),
         })
     }
 }
@@ -995,6 +993,25 @@ fn compact_transparent_outputs(bundle: &TransparentBundle) -> Vec<CompactTranspa
             value_zat: u64::from(output.value()),
             script_pub_key: output.script_pubkey().0.0.clone(),
         })
+        .collect()
+}
+
+fn compact_post_quantum_inputs(bundle: &TransparentBundle) -> Vec<CompactTransparentInput> {
+    bundle
+        .pq_inputs()
+        .iter()
+        .map(|input| CompactTransparentInput {
+            previous_transaction_id: TransactionId::from_bytes(*input.prevout().hash()),
+            previous_output_index: input.prevout().n(),
+        })
+        .collect()
+}
+
+fn compact_post_quantum_outputs(bundle: &TransparentBundle) -> Vec<PostQuantumOutput> {
+    bundle
+        .pq_outputs()
+        .iter()
+        .map(post_quantum_output)
         .collect()
 }
 

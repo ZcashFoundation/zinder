@@ -471,9 +471,9 @@ pub struct CompactTransaction {
 }
 /// Wallet scan fields shared by mined and mempool transactions.
 ///
-/// Compact data carries shielded and transparent script parts only. A wallet
-/// that tracks post-quantum coins reads them through the transparent-address
-/// methods, which serve script and post-quantum coins alike.
+/// From contract revision 22, unfiltered reads also carry
+/// `post_quantum_inputs` and `post_quantum_outputs` and retain transactions that
+/// have only post-quantum transparent inputs or outputs.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactTransactionData {
@@ -494,16 +494,22 @@ pub struct CompactTransactionData {
     /// from Orchard even though both pools share the compact action shape.
     #[prost(message, repeated, tag = "5")]
     pub ironwood_actions: ::prost::alloc::vec::Vec<CompactShieldedAction>,
-    /// Transparent script inputs in consensus transaction order. Post-quantum
-    /// inputs of a version 7 transaction are absent; read them through the
-    /// transparent-address methods.
+    /// Transparent script inputs in consensus transaction order.
     #[prost(message, repeated, tag = "6")]
     pub transparent_inputs: ::prost::alloc::vec::Vec<CompactTransparentInput>,
-    /// Transparent script outputs in consensus transaction order. Post-quantum
-    /// outputs of a version 7 transaction are absent; read them through the
-    /// transparent-address methods.
+    /// Transparent script outputs in consensus transaction order.
     #[prost(message, repeated, tag = "7")]
     pub transparent_outputs: ::prost::alloc::vec::Vec<CompactTransparentOutput>,
+    /// Post-quantum transparent inputs of a version 7 transaction in consensus
+    /// transaction order. Returned when `pool_types` is empty; `CompactPool` has
+    /// no post-quantum selector, so explicit pool filters omit these inputs.
+    #[prost(message, repeated, tag = "8")]
+    pub post_quantum_inputs: ::prost::alloc::vec::Vec<CompactTransparentInput>,
+    /// Post-quantum transparent outputs of a version 7 transaction in consensus
+    /// transaction order. Returned when `pool_types` is empty; `CompactPool` has
+    /// no post-quantum selector, so explicit pool filters omit these outputs.
+    #[prost(message, repeated, tag = "9")]
+    pub post_quantum_outputs: ::prost::alloc::vec::Vec<CompactPostQuantumOutput>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -562,6 +568,22 @@ pub struct CompactTransparentOutput {
     #[prost(bytes = "vec", tag = "2")]
     pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
 }
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactPostQuantumOutput {
+    /// Output value in zatoshis.
+    #[prost(uint64, tag = "1")]
+    pub value_zat: u64,
+    /// ZIP 273 post-quantum output format byte.
+    #[prost(uint32, tag = "2")]
+    pub format: u32,
+    /// Signature scheme byte within `format`.
+    #[prost(uint32, tag = "3")]
+    pub scheme: u32,
+    /// Script body commitment as exactly 32 bytes.
+    #[prost(bytes = "vec", tag = "4")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+}
 /// Inclusive compact block range in the direction of the requested endpoints.
 ///
 /// A server that advertises `chain.read.wide_compact_block_range_v1` accepts
@@ -588,8 +610,10 @@ pub struct CompactBlocksInRangeRequest {
     /// name the same epoch. Servers advertise `chain.read.visible_tip_pin_v1`.
     #[prost(message, optional, tag = "5")]
     pub at_visible_tip: ::core::option::Option<BlockTip>,
-    /// Pools to include. Empty includes every pool. Ascending requests without
-    /// this field work on endpoints that advertise only the v2 capability.
+    /// Pools to include. Empty includes every pool, including post-quantum
+    /// transparent fields. Non-empty filters retain only the listed
+    /// `CompactPool` variants and omit post-quantum fields. Ascending requests
+    /// without this field work on endpoints that advertise only the v2 capability.
     #[prost(enumeration = "CompactPool", repeated, tag = "4")]
     pub pool_types: ::prost::alloc::vec::Vec<i32>,
 }
@@ -2096,6 +2120,10 @@ impl MaterializedViewHealth {
     }
 }
 /// Pool whose scan fields a compact block stream includes.
+///
+/// `CompactPool` has no post-quantum transparent variant; callers must leave
+/// `pool_types` empty to receive `post_quantum_inputs` and
+/// `post_quantum_outputs` on `ChainIndex` compact reads.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

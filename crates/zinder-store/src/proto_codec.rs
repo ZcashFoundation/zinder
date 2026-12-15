@@ -162,6 +162,18 @@ pub(crate) fn encoded_compact_block_artifact_len(block: &CompactBlock) -> usize 
             };
             scan_len += len_delimited_field_len(u64_field_len(out.value_zat) + script_len);
         }
+        for inp in &scan.post_quantum_inputs {
+            scan_len +=
+                len_delimited_field_len(TXID_FIELD_LEN + u32_field_len(inp.previous_output_index));
+        }
+        for out in &scan.post_quantum_outputs {
+            scan_len += len_delimited_field_len(
+                u64_field_len(out.value_zat)
+                    + u32_field_len(u32::from(out.format))
+                    + u32_field_len(u32::from(out.scheme))
+                    + TXID_FIELD_LEN,
+            );
+        }
         let tx_len = u64_field_len(tx.index) + TXID_FIELD_LEN + len_delimited_field_len(scan_len);
         total += len_delimited_field_len(tx_len);
     }
@@ -276,6 +288,27 @@ pub(crate) fn compact_transaction_data_message(
             .map(|output| chain::CompactTransparentOutput {
                 value_zat: output.value_zat,
                 script_pub_key: output.script_pub_key.clone(),
+            })
+            .collect(),
+        post_quantum_inputs: scan_data
+            .post_quantum_inputs
+            .iter()
+            .map(|input| chain::CompactTransparentInput {
+                previous_transaction_id: encode_internal_transaction_id(
+                    input.previous_transaction_id,
+                )
+                .to_vec(),
+                previous_output_index: input.previous_output_index,
+            })
+            .collect(),
+        post_quantum_outputs: scan_data
+            .post_quantum_outputs
+            .iter()
+            .map(|output| chain::CompactPostQuantumOutput {
+                value_zat: output.value_zat,
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
             })
             .collect(),
     }
@@ -759,7 +792,7 @@ mod tests {
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CompactBlock, CompactChainMetadata, CompactSaplingOutput,
         CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
-        CompactTransparentInput, CompactTransparentOutput, TransactionId,
+        CompactTransparentInput, CompactTransparentOutput, PostQuantumOutput, TransactionId,
     };
 
     use super::{encode_compact_block_artifact, encoded_compact_block_artifact_len};
@@ -880,6 +913,30 @@ mod tests {
                     value_zat: u64::MAX,
                     script_pub_key: vec![0xab; 200],
                 }],
+                post_quantum_inputs: vec![
+                    CompactTransparentInput {
+                        previous_transaction_id: TransactionId::from_bytes([0x15; 32]),
+                        previous_output_index: 0,
+                    },
+                    CompactTransparentInput {
+                        previous_transaction_id: TransactionId::from_bytes([0x16; 32]),
+                        previous_output_index: u32::MAX,
+                    },
+                ],
+                post_quantum_outputs: vec![
+                    PostQuantumOutput {
+                        value_zat: 0,
+                        format: 0,
+                        scheme: 0,
+                        commitment: [0x17; 32],
+                    },
+                    PostQuantumOutput {
+                        value_zat: u64::MAX,
+                        format: u8::MAX,
+                        scheme: u8::MAX,
+                        commitment: [0x18; 32],
+                    },
+                ],
             },
         }
     }

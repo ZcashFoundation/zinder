@@ -4,10 +4,10 @@
 use zinder_core::{
     BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, CompactBlock,
     CompactTransaction, CompactTransparentInput, CompactTransparentOutput, ConsensusBranchId,
-    LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
-    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
-    TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
-    UnsupportedSection,
+    LockTime, LockboxDeposit, PostQuantumOutput, PrivacyShape, SerializedBytesDigest,
+    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
+    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
+    TransparentOutPoint, TransparentOutputFact, UnsupportedSection,
     wire::{
         STORED_UNSUPPORTED_TRANSACTION_VERSION_KIND, decode_internal_auth_digest,
         decode_internal_block_hash, decode_internal_transaction_id, decode_internal_wtxid,
@@ -20,8 +20,8 @@ use zinder_core::{
 use super::{
     SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES, SettledSupplementSegmentError,
     format::{
-        ROW_FLAG_HAS_CANONICAL_METADATA, ROW_FLAG_HAS_TRANSPARENT, ROW_FLAG_HAS_WIDE_FEE,
-        ROW_KNOWN_FLAGS,
+        ROW_FLAG_HAS_CANONICAL_METADATA, ROW_FLAG_HAS_PQ_TRANSPARENT, ROW_FLAG_HAS_TRANSPARENT,
+        ROW_FLAG_HAS_WIDE_FEE, ROW_KNOWN_FLAGS,
     },
 };
 
@@ -31,7 +31,7 @@ const BLOCK_ENVELOPE_HEADER_LEN: usize = 74;
 const SECTION_TAG_TRANSPARENT_SUPPLEMENT: u16 = 1;
 const SECTION_TAG_CANONICAL_METADATA: u16 = 2;
 const SECTION_TAG_OPTIONAL_MASK: u16 = 0x8000;
-const TAG1_SECTION_VERSION_V1: u16 = 1;
+const TAG1_SECTION_VERSION_V2: u16 = 2;
 const TAG2_SECTION_VERSION_V2: u16 = 2;
 
 const EXT_TAG_OPTIONAL_MASK: u16 = 0x8000;
@@ -69,6 +69,10 @@ pub struct CompactTransparentSupplementTx {
     pub transparent_inputs: Vec<CompactTransparentInput>,
     /// Ordered transparent outputs.
     pub transparent_outputs: Vec<CompactTransparentOutput>,
+    /// Ordered post-quantum transparent inputs.
+    pub post_quantum_inputs: Vec<CompactTransparentInput>,
+    /// Ordered post-quantum transparent outputs.
+    pub post_quantum_outputs: Vec<PostQuantumOutput>,
 }
 
 /// Explicit optional shielded note-commitment-tree anchors stored per transaction.
@@ -625,11 +629,13 @@ pub fn transparent_supplement_from_compact(
         .filter(|tx| {
             let has_transparent =
                 !tx.data.transparent_inputs.is_empty() || !tx.data.transparent_outputs.is_empty();
+            let has_pq =
+                !tx.data.post_quantum_inputs.is_empty() || !tx.data.post_quantum_outputs.is_empty();
             let has_shielded = !tx.data.sapling_spends.is_empty()
                 || !tx.data.sapling_outputs.is_empty()
                 || !tx.data.orchard_actions.is_empty()
                 || !tx.data.ironwood_actions.is_empty();
-            has_transparent || tx.data.fee_zat.is_some() || !has_shielded
+            has_transparent || has_pq || tx.data.fee_zat.is_some() || !has_shielded
         })
         .map(|tx| CompactTransparentSupplementTx {
             index: tx.index,
@@ -637,6 +643,8 @@ pub fn transparent_supplement_from_compact(
             fee_zat: tx.data.fee_zat,
             transparent_inputs: tx.data.transparent_inputs.clone(),
             transparent_outputs: tx.data.transparent_outputs.clone(),
+            post_quantum_inputs: tx.data.post_quantum_inputs.clone(),
+            post_quantum_outputs: tx.data.post_quantum_outputs.clone(),
         })
         .collect()
 }
@@ -664,12 +672,15 @@ pub fn encode_block_record(
     append_section(
         &mut encoded,
         SECTION_TAG_TRANSPARENT_SUPPLEMENT,
-        TAG1_SECTION_VERSION_V1,
+        TAG1_SECTION_VERSION_V2,
         &tag1,
     )?;
     let mut row_flags = 0_u8;
-    if !record.transparent_transactions.is_empty() {
+    if record_has_transparent(&record.transparent_transactions) {
         row_flags |= ROW_FLAG_HAS_TRANSPARENT;
+    }
+    if record_has_pq(&record.transparent_transactions) {
+        row_flags |= ROW_FLAG_HAS_PQ_TRANSPARENT;
     }
     if let Some(canonical) = &record.canonical_metadata {
         let tag2 = encode_tag2_section(canonical)?;
@@ -823,7 +834,7 @@ fn dispatch_section(
                     "duplicate Tag 1 section in block record".to_owned(),
                 ));
             }
-            if section_version != TAG1_SECTION_VERSION_V1 {
+            if section_version != TAG1_SECTION_VERSION_V2 {
                 return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
                     "unsupported Tag 1 section version {section_version}"
                 )));
@@ -853,6 +864,20 @@ fn dispatch_section(
     Ok(())
 }
 
+fn record_has_transparent(transparent: &[CompactTransparentSupplementTx]) -> bool {
+    transparent.iter().any(|tx| {
+        !tx.transparent_inputs.is_empty()
+            || !tx.transparent_outputs.is_empty()
+            || (tx.post_quantum_inputs.is_empty() && tx.post_quantum_outputs.is_empty())
+    })
+}
+
+fn record_has_pq(transparent: &[CompactTransparentSupplementTx]) -> bool {
+    transparent
+        .iter()
+        .any(|tx| !tx.post_quantum_inputs.is_empty() || !tx.post_quantum_outputs.is_empty())
+}
+
 fn verify_decoded_record_consistency(
     transparent: &[CompactTransparentSupplementTx],
     canonical: Option<&CanonicalBlockSupplement>,
@@ -861,7 +886,9 @@ fn verify_decoded_record_consistency(
     let has_transparent = (expected_row_flags & ROW_FLAG_HAS_TRANSPARENT) != 0;
     let has_canonical = (expected_row_flags & ROW_FLAG_HAS_CANONICAL_METADATA) != 0;
     let has_wide_fee = (expected_row_flags & ROW_FLAG_HAS_WIDE_FEE) != 0;
-    if transparent.is_empty() == has_transparent
+    let has_pq = (expected_row_flags & ROW_FLAG_HAS_PQ_TRANSPARENT) != 0;
+    if record_has_transparent(transparent) != has_transparent
+        || record_has_pq(transparent) != has_pq
         || canonical.is_some() != has_canonical
         || record_has_wide_fee(transparent, canonical) != has_wide_fee
     {
@@ -963,6 +990,26 @@ fn encode_tag1_tx(
         out.extend_from_slice(&script_len.to_be_bytes());
         out.extend_from_slice(&tx_out.script_pub_key);
     }
+    let pq_vin_count = u32::try_from(tx.post_quantum_inputs.len()).map_err(|_| {
+        SettledSupplementSegmentError::InvalidFormat("Tag 1 pq_vin count overflow".to_owned())
+    })?;
+    out.extend_from_slice(&pq_vin_count.to_be_bytes());
+    for tx_in in &tx.post_quantum_inputs {
+        out.extend_from_slice(&encode_internal_transaction_id(
+            tx_in.previous_transaction_id,
+        ));
+        out.extend_from_slice(&tx_in.previous_output_index.to_be_bytes());
+    }
+    let pq_vout_count = u32::try_from(tx.post_quantum_outputs.len()).map_err(|_| {
+        SettledSupplementSegmentError::InvalidFormat("Tag 1 pq_vout count overflow".to_owned())
+    })?;
+    out.extend_from_slice(&pq_vout_count.to_be_bytes());
+    for tx_out in &tx.post_quantum_outputs {
+        out.extend_from_slice(&tx_out.value_zat.to_be_bytes());
+        out.push(tx_out.format);
+        out.push(tx_out.scheme);
+        out.extend_from_slice(&tx_out.commitment);
+    }
     Ok(())
 }
 
@@ -973,7 +1020,7 @@ fn decode_tag1_section(
     let tx_count = usize::try_from(read_u32(&mut cursor, "Tag 1 tx count")?).map_err(|_| {
         SettledSupplementSegmentError::PayloadIntegrity("Tag 1 tx count overflow".to_owned())
     })?;
-    let min_tx_bytes = 8 + 32 + 1 + 4 + 4;
+    let min_tx_bytes = 8 + 32 + 1 + 4 + 4 + 4 + 4;
     if tx_count > cursor.len() / min_tx_bytes {
         return Err(SettledSupplementSegmentError::PayloadIntegrity(
             "Tag 1 tx count exceeds remaining section bytes".to_owned(),
@@ -1006,12 +1053,16 @@ fn decode_tag1_tx(
     let fee_zat = read_optional_u64(cursor, "Tag 1 fee_zat")?;
     let transparent_inputs = decode_tag1_inputs(cursor)?;
     let transparent_outputs = decode_tag1_outputs(cursor)?;
+    let post_quantum_inputs = decode_tag1_inputs(cursor)?;
+    let post_quantum_outputs = decode_tag1_pq_outputs(cursor)?;
     Ok(CompactTransparentSupplementTx {
         index,
         transaction_id,
         fee_zat,
         transparent_inputs,
         transparent_outputs,
+        post_quantum_inputs,
+        post_quantum_outputs,
     })
 }
 
@@ -1070,6 +1121,37 @@ fn decode_tag1_outputs(
         outputs.push(CompactTransparentOutput {
             value_zat: amount_zat,
             script_pub_key: script_slice.to_vec(),
+        });
+    }
+    Ok(outputs)
+}
+
+fn decode_tag1_pq_outputs(
+    cursor: &mut &[u8],
+) -> Result<Vec<PostQuantumOutput>, SettledSupplementSegmentError> {
+    let pq_vout_count =
+        usize::try_from(read_u32(cursor, "Tag 1 pq_vout count")?).map_err(|_| {
+            SettledSupplementSegmentError::PayloadIntegrity(
+                "Tag 1 pq_vout count overflow".to_owned(),
+            )
+        })?;
+    let entry_bytes = 8 + 1 + 1 + 32;
+    if pq_vout_count > cursor.len() / entry_bytes {
+        return Err(SettledSupplementSegmentError::PayloadIntegrity(
+            "Tag 1 pq_vout count exceeds remaining section bytes".to_owned(),
+        ));
+    }
+    let mut outputs = Vec::with_capacity(pq_vout_count);
+    for _ in 0..pq_vout_count {
+        let value_zat = read_u64(cursor, "Tag 1 pq_vout value_zat")?;
+        let format = read_u8(cursor, "Tag 1 pq_vout format")?;
+        let scheme = read_u8(cursor, "Tag 1 pq_vout scheme")?;
+        let commitment = read_array::<32>(cursor, "Tag 1 pq_vout commitment")?;
+        outputs.push(PostQuantumOutput {
+            value_zat,
+            format,
+            scheme,
+            commitment,
         });
     }
     Ok(outputs)

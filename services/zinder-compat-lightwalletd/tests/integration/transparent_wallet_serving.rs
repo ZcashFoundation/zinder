@@ -3,6 +3,7 @@
     reason = "Integration test names describe the production compatibility contract under test."
 )]
 
+mod compact_post_quantum;
 mod post_quantum;
 mod retention;
 

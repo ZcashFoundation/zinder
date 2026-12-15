@@ -308,8 +308,8 @@ The lightwalletd schemas under `proto/compat/lightwalletd/` are vendored from
 `zcash/lightwallet-protocol` (commit pinned in
 `crates/zinder-proto/proto/compat/lightwalletd/COMMIT`, surfaced as
 `zinder_proto::compat::lightwalletd::LIGHTWALLETD_PROTOCOL_COMMIT`). The `vendored-proto` CI job
-compares them with the upstream pin plus the [declared post-quantum patch](crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
-Make any deviation explicit in that patch.
+compares them directly with that tagged upstream pin; record any future temporary
+deviation in [the provenance record](crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md).
 
 Native protocol changes go under
 `crates/zinder-proto/proto/zinder/v1/`. After editing, regenerate the checked-in

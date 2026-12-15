@@ -120,6 +120,7 @@ fn all_pools_fixture_tx() -> CompactTransaction {
                 value_zat: 42,
                 script_pub_key: vec![0x76, 0xa9],
             }],
+            ..CompactTransactionData::default()
         },
     )
 }

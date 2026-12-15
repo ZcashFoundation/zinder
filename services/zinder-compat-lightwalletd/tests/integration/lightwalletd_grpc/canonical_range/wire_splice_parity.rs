@@ -798,6 +798,7 @@ async fn rocksdb_reader_reports_reader_invalidated_when_live_tail_table_file_is_
                         order,
                         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                         include_transparent,
+                        include_pq_transparent: false,
                         output: EncodedCompactBlockOutput::Blocks,
                         max_bytes: usize::MAX,
                         enforce_wire_fee_limit: true,

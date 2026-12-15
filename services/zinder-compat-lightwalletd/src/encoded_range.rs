@@ -275,7 +275,7 @@ impl CanonicalEncodedMode {
         if read.cancel.load(Ordering::Acquire) {
             return cancelled_outcome(None);
         }
-        let Some((selection, include_transparent)) = self.shape.encoded_range_selection() else {
+        let Some(range_selection) = self.shape.encoded_range_selection() else {
             return reads
                 .read_compact_block_chunk(read, move |epoch, blocks| {
                     convert(epoch, EncodedRangeChunk::fallback(blocks))
@@ -299,8 +299,9 @@ impl CanonicalEncodedMode {
         let request = EncodedCompactBlockRangeRequest {
             range: chunk,
             order,
-            selection,
-            include_transparent,
+            selection: range_selection.shielded,
+            include_transparent: range_selection.include_transparent,
+            include_pq_transparent: range_selection.include_pq_transparent,
             output,
             max_bytes,
             enforce_wire_fee_limit: true,

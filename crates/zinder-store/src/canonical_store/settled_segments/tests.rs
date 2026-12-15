@@ -356,7 +356,7 @@ fn assert_manifest_rejections(
 
 #[test]
 fn live_tail_v1_round_trip_and_tamper_fail_closed() -> TestResult {
-    assert_eq!(LIVE_TAIL_RECORD_VERSION, 2);
+    assert_eq!(LIVE_TAIL_RECORD_VERSION, 3);
     let fixture = build_block_fixture(9);
     let (expected_payload, expected_mask) =
         encode_default_shielded_payload(&fixture.compact_block)?;
@@ -435,7 +435,7 @@ fn assert_live_tail_rejections(
 }
 
 fn assert_live_tail_header_field_rejections(encoded: &[u8]) {
-    for bad_version in [1_u16, 3_u16] {
+    for bad_version in [1_u16, 2_u16, 4_u16] {
         let mut bad_ver = encoded.to_vec();
         bad_ver[8..10].copy_from_slice(&bad_version.to_be_bytes());
         recompute_live_tail_trailer(&mut bad_ver);
@@ -1908,6 +1908,7 @@ fn build_compact_txs(
                     value_zat: 50_000,
                     script_pub_key: vec![0x76, 0xa9, 0x14],
                 }],
+                ..CompactTransactionData::default()
             },
         },
         CompactTransaction {
@@ -1924,6 +1925,7 @@ fn build_compact_txs(
                     value_zat: 25_000,
                     script_pub_key: vec![0x51],
                 }],
+                ..CompactTransactionData::default()
             },
         },
     ]
@@ -2077,6 +2079,7 @@ fn build_componentless_and_wide_fee_input(
             ironwood_actions: Vec::new(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            ..CompactTransactionData::default()
         },
     });
     block_input.compact_block = CompactBlock::new(

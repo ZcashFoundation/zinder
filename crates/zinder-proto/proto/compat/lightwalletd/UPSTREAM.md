@@ -2,14 +2,15 @@
 
 The vendored `compact_formats.proto` and `service.proto` files in this
 directory are pinned to the upstream content below, with trailing whitespace
-normalized for the repository hygiene gate and the declared deviation below:
+normalized for the repository hygiene gate:
 
 - Repository: `https://github.com/zcash/lightwallet-protocol`
-- Commit: `299805c19011a027d2c48c5e912dd05041f76156` (tag `v0.6.0`)
+- Branch / Release: `release/v0.7.0` ([lightwallet-protocol#42](https://github.com/zcash/lightwallet-protocol/pull/42))
+- Commit: `f32801f231d57228546f4b237b5fdb10cbb7854b` (tag `v0.7.0`)
 - Source paths:
   - `walletrpc/compact_formats.proto`
   - `walletrpc/service.proto`
-- Verified on: 2026-11-19
+- Verified on: 2026-12-15
 
 Use the adjacent `COMMIT` file as the machine-readable source of this pin when
 deciding whether a future upstream protocol change is an intentional Zinder
@@ -20,15 +21,9 @@ The adjacent `VERSION` file holds the release tag that `COMMIT` points to.
 together. Wallets such as zingolib parse that field as `vMAJOR.MINOR.PATCH` and
 refuse to sync below the protocol version they require.
 
-## Post-quantum address extension
-
-`post-quantum-addresses.patch` adds `LightdInfo.pqTransparentSupport` at tag 19
-and `GetAddressUtxosReply.pq` at tag 7 with its `PqOutputData` message. These
-definitions follow the draft [lightwallet-protocol#39](https://github.com/zcash/lightwallet-protocol/pull/39)
-and are wire-compatible with clients compiled from v0.6.0. The release tag
-reported by `GetLightdInfo` stays tied to the pristine pin.
-
-The [vendored-proto job](../../../../../.github/workflows/ci-pr.yml) resolves
-`VERSION` to `COMMIT`, normalizes trailing whitespace, applies the patch to the
-fetched sources, and diffs both schemas against that result. Update the patch
-when changing the deviation or when a new upstream pin absorbs it.
+Upstream `release/v0.7.0` absorbs Zinder's previous local
+`post-quantum-addresses.patch` (`LightdInfo.pqTransparentSupport`,
+`PqOutputData`, and `GetAddressUtxosReply.pq`) and adds compact post-quantum
+transparent data (`CompactTx.pqVin`, `CompactTx.pqVout`, `CompactPqTxOut`,
+`PoolType.PQ_TRANSPARENT`, and `LightdInfo.pqCompactSupport`). No local `.proto`
+deviation patches remain.

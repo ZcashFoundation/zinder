@@ -193,7 +193,7 @@ async fn a_block_range_with_pool_types_still_streams_every_block() -> Result<()>
 async fn generated_client_rejects_unknown_and_invalid_pool_values_with_invalid_argument()
 -> Result<()> {
     let mut client = spawn_compat_server().await?;
-    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+    let pq = lightwalletd::PoolType::PqTransparent as i32;
     let invalid = lightwalletd::PoolType::Invalid as i32;
     for pool_types in [
         vec![99, SAPLING, invalid],

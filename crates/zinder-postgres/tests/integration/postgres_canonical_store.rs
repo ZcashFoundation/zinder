@@ -561,6 +561,7 @@ fn make_mempool_entry(
             ironwood_actions: Vec::new(),
             transparent_inputs: Vec::new(),
             transparent_outputs: Vec::new(),
+            ..CompactTransactionData::default()
         },
         MempoolObservation {
             first_seen_unix_millis: UnixTimestampMillis::new(1_700_000_000_000 + u64::from(seed)),
@@ -1161,17 +1162,24 @@ async fn verify_encoded_range_reads(
         .await?;
     assert!(single.is_some());
 
+    let range_req = |order, selection, include_transparent| EncodedCompactBlockRangeRequest {
+        range,
+        order,
+        selection,
+        include_transparent,
+        include_pq_transparent: false,
+        output: EncodedCompactBlockOutput::Blocks,
+        max_bytes: usize::MAX,
+        enforce_wire_fee_limit: false,
+    };
+
     let asc = snapshot
         .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range,
-                order: HeightOrder::Ascending,
-                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                include_transparent: true,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: usize::MAX,
-                enforce_wire_fee_limit: false,
-            },
+            range_req(
+                HeightOrder::Ascending,
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                true,
+            ),
             None,
         )
         .await?
@@ -1179,15 +1187,11 @@ async fn verify_encoded_range_reads(
     assert_eq!(asc.block_count, 5);
     let desc = snapshot
         .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range,
-                order: HeightOrder::Descending,
-                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                include_transparent: false,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: usize::MAX,
-                enforce_wire_fee_limit: false,
-            },
+            range_req(
+                HeightOrder::Descending,
+                ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                false,
+            ),
             None,
         )
         .await?
@@ -1208,15 +1212,11 @@ async fn verify_encoded_range_reads(
 
     let nullifier_range = snapshot
         .encoded_compact_block_range_up_to(
-            EncodedCompactBlockRangeRequest {
-                range,
-                order: HeightOrder::Ascending,
-                selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
-                include_transparent: false,
-                output: EncodedCompactBlockOutput::Blocks,
-                max_bytes: usize::MAX,
-                enforce_wire_fee_limit: false,
-            },
+            range_req(
+                HeightOrder::Ascending,
+                ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+                false,
+            ),
             None,
         )
         .await?
@@ -4115,6 +4115,7 @@ async fn assert_buffered_settled_state(
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: false,
@@ -4619,6 +4620,7 @@ fn encoded_range_request(end: u32, order: HeightOrder) -> EncodedCompactBlockRan
         order,
         selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
         include_transparent: false,
+        include_pq_transparent: false,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: usize::MAX,
         enforce_wire_fee_limit: false,

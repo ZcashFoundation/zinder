@@ -100,6 +100,29 @@ fn compact_scan_len(scan: &CompactTransactionData) -> usize {
                 )
             })
             .sum::<usize>()
+        + scan
+            .post_quantum_inputs
+            .iter()
+            .map(|input| {
+                delimited(
+                    8,
+                    delimited(1, HASH_BYTES) + uint(2, input.previous_output_index.into()),
+                )
+            })
+            .sum::<usize>()
+        + scan
+            .post_quantum_outputs
+            .iter()
+            .map(|output| {
+                delimited(
+                    9,
+                    uint(1, output.value_zat)
+                        + uint(2, output.format.into())
+                        + uint(3, output.scheme.into())
+                        + bytes(4, output.commitment.len()),
+                )
+            })
+            .sum::<usize>()
 }
 
 /// Every member of a fixed-width list has the same encoded payload length.
