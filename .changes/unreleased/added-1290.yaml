@@ -1,0 +1,7 @@
+kind: added
+body: PostgreSQL readers now stop fetching compact block payloads when a range page fills. A block that would overflow a nonempty page stays in the database. The new `zinder_postgres_compact_range_blocks_loaded_total` counter reports payloads loaded from the live tail and settled segments. Restart readers with the new or previous binary to upgrade or roll back. No migration or additional downtime is required.
+time: 2026-12-14T01:53:10.924126122Z
+custom:
+    Bump: minor
+    PR: "1290"
+    Upgrade: compatible

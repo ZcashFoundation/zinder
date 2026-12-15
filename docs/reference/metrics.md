@@ -684,6 +684,7 @@ Any runtime that calls a node exports these series. `source` is
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
+| `zinder_postgres_compact_range_blocks_loaded_total` | counter | `tier` | Compact block payloads loaded by range reads. `live` counts payloads returned from the live tail. `settled` counts blocks loaded from immutable segments. A size probe that returns only a height adds nothing. Compare with the number of blocks served to detect excess reads. |
 | `zinder_postgres_read_transaction_fallbacks_total` | counter | `reason` | Eligible reads that use a pipelined transaction to enforce the statement timeout. `backend_timeout` records an absent or excessive backend timeout. `remaining_budget` records a backend timeout that exceeds the time left for the read attempt. |
 | `zinder_postgres_transaction_location_queries_total` | counter | `read` | Transaction lookup statements executed by canonical reads, including a retry after a serialization failure. `transaction_locations` counts location lookups. `mined_transactions` counts mined transaction lookups, with or without the body. On complete and checkpointed history, each group of up to 1,000 distinct IDs uses one statement. An empty batch uses none. |
 

@@ -41,9 +41,7 @@ use crate::encoding::{
     slice_to_opt_array32, u32_to_i32, u64_to_i64,
 };
 use crate::mempool::PostgresMempoolReader;
-use crate::range_continuity::{
-    RangeContinuity, compact_block_link, leading_height, missing_live_compact_block,
-};
+use crate::range_continuity::{RangeContinuity, compact_block_link, leading_height};
 use crate::reader_archive::{
     ArchiveReadIdentity, DisplacedRootPageQuery, WalletChainEventHistoryQuery,
     read_displaced_block_archive_coverage, read_displaced_block_by_hash,
@@ -52,11 +50,11 @@ use crate::reader_archive::{
     resolve_wallet_chain_event_stream_start_txn, search_displaced_roots_page,
 };
 use crate::reader_segments::{
-    EncodedRangeAccumulator, PlannedEncodedSection, ReplayBlockCommitments, SegmentIndexCache,
-    SegmentReadTarget, SettledSegmentDescriptor, encode_live_compact_block,
-    read_settled_block_blob, read_settled_commitments, read_settled_compact_blocks_bounded,
-    read_settled_compact_blocks_section, read_settled_encoded_compact_block,
-    read_settled_replay_facts_section, read_settled_tx_blob,
+    EncodedRangeAccumulator, PlannedEncodedSection, RangeTier, ReplayBlockCommitments,
+    SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor, count_range_blocks_loaded,
+    encode_live_compact_block, read_settled_block_blob, read_settled_commitments,
+    read_settled_compact_blocks_bounded, read_settled_compact_blocks_section,
+    read_settled_encoded_compact_block, read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
 use crate::spent_outputs::{ReadRecord, ScriptChunkRead, chunk_at, read_complete_records};
@@ -948,151 +946,28 @@ impl PostgresCanonicalSnapshot {
             return Ok(Vec::new());
         }
         self.require_retained_compact_blocks(range)?;
-        let mut plan = self
-            .load_compact_read_plan(CompactReadTarget::SettledRange(range))
-            .await?;
-        loop {
-            let (_, (settled_read_end, descriptors, _), _) = plan;
-            let page = self
-                .read_compact_page(range, order, max_bytes, (settled_read_end, &descriptors))
+        let mut page = BoundedCompactPage::new(range, order, max_bytes, BlockHeight::new(0));
+        let mut remaining = Some(range);
+        while let Some(range) = remaining {
+            let request = CompactRangePage {
+                range,
+                order,
+                budget: page.remaining_budget(),
+                include_proto: false,
+            };
+            let (_, plan, _) = self
+                .load_compact_read_plan(CompactReadTarget::Range(request))
                 .await?;
-            let missing = match page {
-                Ok(blocks) => return Ok(blocks),
-                Err(missing) => missing,
-            };
-            // The writer prunes only live rows an earlier settled segment
-            // holds, so a row sealed after planning lies within the next
-            // plan's settled read, and the page reads it from there.
-            plan = self
-                .load_compact_read_plan(CompactReadTarget::SettledRange(range))
-                .await?;
-            let (_, (settled_read_end, _, _), _) = &plan;
-            if *settled_read_end < missing {
-                return Err(missing_live_compact_block(missing));
+            let (settled_read_end, ..) = plan;
+            remaining = request.deferred_after(settled_read_end);
+            if !append_decoded_blocks(&self.shared, request, plan, &mut page).await? {
+                break;
+            }
+            if let Some(next) = remaining {
+                page.continuity.require_next(next.start)?;
             }
         }
-    }
-
-    /// Reads one page of `range` from the settled segments the plan names
-    /// through `settled_read_end` and the live tail above it, or returns the
-    /// first live height the page reaches without a row.
-    async fn read_compact_page(
-        &self,
-        range: BlockHeightRange,
-        order: HeightOrder,
-        max_bytes: usize,
-        (settled_read_end, descriptors): (BlockHeight, &[SettledSegmentDescriptor]),
-    ) -> Result<Result<Vec<CompactBlock>, BlockHeight>, PostgresStoreError> {
-        let live_range = settled_read_end
-            .next()
-            .map(|first_live| BlockHeightRange::inclusive(range.start.max(first_live), range.end))
-            .filter(|live| live.start <= live.end);
-        let settled = (
-            descriptors,
-            BlockHeightRange::inclusive(range.start, range.end.min(settled_read_end)),
-        );
-        // The live tail lies above every settled height, so a descending page
-        // reads it first.
-        let mut page = BoundedCompactPage::new(range, order, max_bytes, settled_read_end);
-        if order == HeightOrder::Descending
-            && let Some(live) = live_range
-            && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
-        {
-            return Ok(Err(missing));
-        }
-        admit_settled_compact_sections(&self.shared, &mut page, settled, order).await?;
-        if order == HeightOrder::Ascending
-            && let Some(live) = live_range
-            && let Some(missing) = self.admit_live_compact_rows(&mut page, live, order).await?
-        {
-            return Ok(Err(missing));
-        }
-        page.into_ascending(order).map(Ok)
-    }
-
-    /// Reads the live-tail rows of `live` that fit `page`, in `order`, and
-    /// closes the page at the first row that does not fit.
-    ///
-    /// `PostgreSQL` walks the rows one height at a time from the end `order`
-    /// names with a running byte total. It stops after the first row that does
-    /// not fit or at the first height without a row, so the read touches only
-    /// the rows the page keeps and the one after them, and transfers only the
-    /// kept rows. Returns the first height the page reaches without a row.
-    async fn admit_live_compact_rows(
-        &self,
-        page: &mut BoundedCompactPage,
-        live: BlockHeightRange,
-        order: HeightOrder,
-    ) -> Result<Option<BlockHeight>, PostgresStoreError> {
-        if page.full {
-            return Ok(None);
-        }
-        page.continuity.require_next(leading_height(order, live))?;
-        let (direction, first, step) = match order {
-            HeightOrder::Ascending => ("ASC", "$3", "+"),
-            HeightOrder::Descending => ("DESC", "$4", "-"),
-        };
-        let schema = self.schema();
-        let sql = format!(
-            "WITH RECURSIVE walk (height, position, bytes_through) AS (
-                 SELECT height, 1::INT8, octet_length(compact_block_bytes)::INT8
-                 FROM {schema}.live_tail_block
-                 WHERE height = {first} AND height <= $1
-                 UNION ALL
-                 SELECT next.height, walk.position + 1,
-                        walk.bytes_through + octet_length(next.compact_block_bytes)
-                 FROM walk
-                 JOIN {schema}.live_tail_block next ON next.height = walk.height {step} 1
-                 WHERE walk.bytes_through <= $6
-                   AND next.height BETWEEN $3 AND $4 AND next.height <= $1
-             )
-             SELECT walk.height,
-                    CASE WHEN (walk.position = 1 AND $5) OR walk.bytes_through <= $6
-                         THEN block.compact_block_bytes END AS compact_block_bytes
-             FROM walk
-             JOIN {schema}.live_tail_block block ON block.height = walk.height
-             ORDER BY walk.height {direction}"
-        );
-        let start = i64::from(live.start.value());
-        let end = i64::from(live.end.value());
-        let allow_oversized_first = page.kept.is_empty();
-        let remaining = i64::try_from(page.remaining_bytes()).unwrap_or(i64::MAX);
-        let rows = self
-            .read_pinned(
-                "reading live compact blocks",
-                &sql,
-                &[
-                    (&start, Type::INT8),
-                    (&end, Type::INT8),
-                    (&allow_oversized_first, Type::BOOL),
-                    (&remaining, Type::INT8),
-                ],
-            )
-            .await?;
-        let family = ArtifactFamily::CompactBlock;
-        for row in &rows {
-            let Some(height) = row.get::<_, Option<i64>>("height") else {
-                continue;
-            };
-            let height = BlockHeight::new(i64_to_u32(height, family, "height")?);
-            if let Some(expected) = page.continuity.expected()
-                && height != expected
-            {
-                return Ok(Some(expected));
-            }
-            let Some(encoded) = row.get::<_, Option<&[u8]>>("compact_block_bytes") else {
-                // The next block exists but does not fit.
-                page.full = true;
-                return Ok(None);
-            };
-            if !page.admit_live(height, encoded)? {
-                return Ok(None);
-            }
-        }
-        Ok(page
-            .continuity
-            .expected()
-            .filter(|height| live.start <= *height && *height <= live.end))
+        page.into_ascending(order)
     }
 
     /// Fails with [`PostgresStoreError::ArtifactUnavailable`] naming the
@@ -1173,33 +1048,52 @@ impl PostgresCanonicalSnapshot {
         }
         let range = request.range;
         self.require_retained_compact_blocks(range)?;
-        let (_, (settled_read_end, descriptors, live_rows), _) = self
-            .load_compact_read_plan(CompactReadTarget::Range(range))
-            .await?;
-
-        let plan = EncodedStreamPlan {
-            settled_read_end,
-            descriptors: &descriptors,
-            live_rows: &live_rows,
-            cancel,
-        };
-        let mut acc = EncodedRangeAccumulator::new(request, settled_read_end);
-        let stream = async {
-            match request.order {
-                HeightOrder::Ascending => {
-                    stream_encoded_ascending(&self.shared, &plan, &mut acc).await
+        let mut acc = EncodedRangeAccumulator::new(request, BlockHeight::new(0));
+        let mut remaining = Some(range);
+        while let Some(range) = remaining {
+            let page = CompactRangePage {
+                range,
+                order: request.order,
+                budget: acc.segment_budget(),
+                include_proto: true,
+            };
+            let (_, (settled_read_end, descriptors, live_rows), _) = self
+                .load_compact_read_plan(CompactReadTarget::Range(page))
+                .await?;
+            acc.begin_plan(settled_read_end);
+            let plan = EncodedStreamPlan {
+                range,
+                settled_read_end,
+                descriptors: &descriptors,
+                live_rows: &live_rows,
+                cancel,
+            };
+            let stream = async {
+                match request.order {
+                    HeightOrder::Ascending => {
+                        stream_encoded_ascending(&self.shared, &plan, &mut acc).await
+                    }
+                    HeightOrder::Descending => {
+                        stream_encoded_descending(&self.shared, &plan, &mut acc).await
+                    }
                 }
-                HeightOrder::Descending => {
-                    stream_encoded_descending(&self.shared, &plan, &mut acc).await
-                }
+            };
+            let more = tokio::select! {
+                read = stream => read?,
+                () = wait_for_range_cancellation(cancel) => return Err(PostgresStoreError::Cancelled),
+            };
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(PostgresStoreError::Cancelled);
             }
-        };
-        tokio::select! {
-            read = stream => read?,
-            () = wait_for_range_cancellation(cancel) => return Err(PostgresStoreError::Cancelled),
-        }
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err(PostgresStoreError::Cancelled);
+            if !more || acc.is_budget_spent() {
+                break;
+            }
+            remaining = page.deferred_after(settled_read_end);
+            if let Some(next) = remaining {
+                acc.reaches(next)?;
+            } else {
+                acc.require_reached_end()?;
+            }
         }
         Ok(acc.finish())
     }
@@ -1711,8 +1605,8 @@ impl PostgresCanonicalSnapshot {
         check_read_cancellation(cancel)?;
         if !live_rows.is_empty() {
             blocks = tokio::task::spawn_blocking(move || {
-                for (_, _, proto, _) in live_rows {
-                    blocks.push(ReplayBlockCommitments::from_shielded_payload(&proto)?);
+                for row in live_rows {
+                    blocks.push(ReplayBlockCommitments::from_shielded_payload(&row.proto)?);
                 }
                 Ok::<_, PostgresStoreError>(blocks)
             })
@@ -2464,7 +2358,13 @@ impl PostgresCanonicalSnapshot {
                     CompactPoint::Settled(height, Box::new(desc))
                 }));
         }
-        let Some((_, compact, proto, header)) = live_rows.into_iter().next() else {
+        let Some(LiveTailCompactRow {
+            compact: Some(compact),
+            proto,
+            header,
+            ..
+        }) = live_rows.into_iter().next()
+        else {
             return Ok(CompactPoint::Missing(height));
         };
         let row = Arc::new(CachedTailBlock {
@@ -2536,7 +2436,7 @@ impl PostgresCanonicalSnapshot {
     ) -> Result<PlannedCompactRead, PostgresStoreError> {
         // A later catalog can only extend this immutable prefix. Keep the newest
         // segment on the SQL path because it may still overlap the live tail.
-        if let CompactReadTarget::Range(range) | CompactReadTarget::SettledRange(range) = target
+        if let CompactReadTarget::Range(CompactRangePage { range, .. }) = target
             && let Some(plan) = self.catalog.historical_plan(range)
         {
             self.validate_pin().await?;
@@ -2550,8 +2450,7 @@ impl PostgresCanonicalSnapshot {
         target: CompactReadTarget,
     ) -> Result<PlannedCompactRead, PostgresStoreError> {
         let (bounds, start, end, hash) = match target {
-            CompactReadTarget::Range(range)
-            | CompactReadTarget::SettledRange(range)
+            CompactReadTarget::Range(CompactRangePage { range, .. })
             | CompactReadTarget::Replay(range) => (
                 "SELECT $3 AS lo, $4 AS hi",
                 i64::from(range.start.value()),
@@ -2572,14 +2471,13 @@ impl PostgresCanonicalSnapshot {
                 Some(hash),
             ),
         };
-        let live_rows = match target {
-            CompactReadTarget::Replay(_) => PlannedLiveRows::Replay,
-            CompactReadTarget::SettledRange(_) => PlannedLiveRows::Omitted,
-            CompactReadTarget::Height(_)
-            | CompactReadTarget::Hash(_)
-            | CompactReadTarget::Range(_) => PlannedLiveRows::Compact,
-        };
-        let sql = compact_read_plan_sql(self.schema(), bounds, live_rows);
+        let budget = target.bounded_page().map(|page| {
+            (
+                i64::try_from(page.budget.max_bytes).unwrap_or(i64::MAX),
+                page.budget.allow_oversized_first,
+            )
+        });
+        let sql = compact_read_plan_sql(self.schema(), bounds, target);
         let hash = hash.map(BlockHash::as_bytes);
         let hash_bytes = hash.as_ref().map(<[u8; 32]>::as_slice);
         let mut params: Vec<(&(dyn ToSql + Sync), Type)> =
@@ -2587,10 +2485,22 @@ impl PostgresCanonicalSnapshot {
         if hash_bytes.is_some() {
             params.push((&hash_bytes, Type::BYTEA));
         }
+        if let Some((bytes, allow_first)) = &budget {
+            params.push((bytes, Type::INT8));
+            params.push((allow_first, Type::BOOL));
+        }
         let rows = self
             .read_pinned("planning compact block read", &sql, &params)
             .await?;
-        parse_compact_read_plan(&rows)
+        let plan = parse_compact_read_plan(&rows)?;
+        if matches!(target, CompactReadTarget::Range(_)) {
+            let (_, (_, _, live_rows), _) = &plan;
+            count_range_blocks_loaded(
+                RangeTier::Live,
+                live_rows.iter().filter(|row| row.compact.is_some()).count(),
+            );
+        }
+        Ok(plan)
     }
 
     fn schema(&self) -> &str {
@@ -2878,11 +2788,47 @@ pub struct LocatedMinedTransaction {
 enum CompactReadTarget {
     Height(BlockHeight),
     Hash(BlockHash),
-    Range(BlockHeightRange),
-    /// Plans the settled segments of a range; a page reads its live rows as
-    /// it reaches them.
-    SettledRange(BlockHeightRange),
+    Range(CompactRangePage),
     Replay(BlockHeightRange),
+}
+
+impl CompactReadTarget {
+    fn bounded_page(self) -> Option<CompactRangePage> {
+        let Self::Range(page) = self else {
+            return None;
+        };
+        (page.budget.max_bytes != usize::MAX).then_some(page)
+    }
+}
+
+/// The byte-bounded page a compact range read fills from the end `order`
+/// visits first.
+#[derive(Clone, Copy)]
+struct CompactRangePage {
+    range: BlockHeightRange,
+    order: HeightOrder,
+    budget: ShieldedRangeByteBudget,
+    include_proto: bool,
+}
+
+impl CompactRangePage {
+    // When an ascending page starts in settled history, live_page_sql returns
+    // no live rows. Replan just the suffix under the same pin if we reach it.
+    // A concurrent seal or prune can move that suffix into a segment.
+    fn deferred_after(self, settled_end: BlockHeight) -> Option<BlockHeightRange> {
+        if self.order == HeightOrder::Ascending
+            && self.budget.max_bytes != usize::MAX
+            && self.range.start <= settled_end
+            && settled_end < self.range.end
+        {
+            Some(BlockHeightRange::inclusive(
+                settled_end.next()?,
+                self.range.end,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 enum CompactPoint {
@@ -3958,20 +3904,8 @@ const SEGMENT_DESCRIPTOR_COLUMNS: &str =
      supplement_content_sha256, supplement_file_sha256, supplement_index_sha256, supplement_byte_len,
      raw_block_content_sha256, raw_block_file_sha256, raw_block_index_sha256, raw_block_byte_len";
 
-/// The live-tail rows a compact read plan carries.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum PlannedLiveRows {
-    /// Each row's compact block and proto payloads.
-    Compact,
-    /// Each row's proto payload, for replay.
-    Replay,
-    /// No rows.
-    Omitted,
-}
-
-fn compact_read_plan_sql(schema: &str, bounds: &str, live_rows: PlannedLiveRows) -> String {
-    let replay_only = live_rows == PlannedLiveRows::Replay;
-    let include_live = live_rows != PlannedLiveRows::Omitted;
+fn compact_read_plan_sql(schema: &str, bounds: &str, target: CompactReadTarget) -> String {
+    let replay_only = matches!(target, CompactReadTarget::Replay(_));
     let (compact, replay_header) = if replay_only {
         (
             "''::BYTEA",
@@ -3982,22 +3916,19 @@ fn compact_read_plan_sql(schema: &str, bounds: &str, live_rows: PlannedLiveRows)
     } else {
         ("live.compact_block_bytes", "NULL::BYTEA".to_owned())
     };
-    // Use the overlap only if it covers every requested height in the newest segment.
+    let (live_page, live_rows) = compact_live_rows_sql(schema, target);
+    let overlap = live_overlap_sql(schema, target);
     format!(
             "WITH block_headers AS NOT MATERIALIZED (SELECT height, block_hash FROM {schema}.block_header),
                   bounds AS ({bounds}),
                   newest_segment AS (
                       SELECT start_height, end_height FROM {schema}.settled_segment_catalog
                       ORDER BY end_height DESC LIMIT 1
-                  ),
+                  ),{live_page}
                   catalog AS MATERIALIZED (
                       SELECT COALESCE((
-                          SELECT CASE WHEN bounds.lo <= end_height AND bounds.hi >= start_height AND
-                              (SELECT COUNT(*) FROM {schema}.live_tail_block
-                               WHERE height BETWEEN GREATEST(start_height, bounds.lo)
-                                                AND LEAST(end_height, bounds.hi))
-                                  = LEAST(end_height, bounds.hi)
-                                      - GREATEST(start_height, bounds.lo) + 1
+                          SELECT CASE WHEN bounds.lo <= end_height AND bounds.hi >= start_height
+                              AND ({overlap})
                               THEN start_height - 1 ELSE end_height END
                           FROM newest_segment
                       ), 0)::INT8 AS settled_read_end
@@ -4013,18 +3944,116 @@ fn compact_read_plan_sql(schema: &str, bounds: &str, live_rows: PlannedLiveRows)
                       UNION ALL
                       SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                              NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                             2, live.height, {compact}, live.compact_block_proto,
-                             header.header_bytes
-                      FROM bounds CROSS JOIN catalog
-                      JOIN {schema}.live_tail_block live ON live.height > catalog.settled_read_end
-                      LEFT JOIN {schema}.block_header header
-                          ON NOT {replay_only} AND lo = hi AND header.height = live.height
-                      WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1
-                          AND {include_live}
+                             2, live.height, {compact}, {live_rows}
                   )
              SELECT tagged.*, catalog.settled_read_end, bounds.lo, {replay_header} AS replay_header
              FROM catalog LEFT JOIN bounds ON true LEFT JOIN tagged ON true"
         )
+}
+
+// A bounded walk proves coverage when it fills the page or reaches the far
+// edge of the overlap. If it hits a gap first, use the immutable segment.
+// An ascending walk starting below the overlap defers that choice until
+// the reader has consumed the older segments and knows the remaining budget.
+fn live_overlap_sql(schema: &str, target: CompactReadTarget) -> String {
+    if let Some(page) = target.bounded_page() {
+        return match page.order {
+            HeightOrder::Ascending => {
+                "bounds.lo < start_height OR EXISTS (
+                    SELECT FROM live_page WHERE used >= $5 OR height = LEAST(end_height, bounds.hi)
+                )"
+            }
+            HeightOrder::Descending => {
+                "EXISTS (
+                    SELECT FROM live_page WHERE used >= $5 OR height = GREATEST(start_height, bounds.lo)
+                )"
+            }
+        }
+        .to_owned();
+    }
+    format!(
+        "(SELECT COUNT(*) FROM {schema}.live_tail_block
+          WHERE height BETWEEN GREATEST(start_height, bounds.lo) AND LEAST(end_height, bounds.hi))
+            = LEAST(end_height, bounds.hi) - GREATEST(start_height, bounds.lo) + 1"
+    )
+}
+
+fn compact_live_rows_sql(schema: &str, target: CompactReadTarget) -> (String, String) {
+    if let Some(page) = target.bounded_page() {
+        return (
+            live_page_sql(schema, page),
+            "live.compact_block_proto, NULL::BYTEA FROM live_page live CROSS JOIN catalog
+             WHERE live.height > catalog.settled_read_end"
+                .to_owned(),
+        );
+    }
+    let replay_only = matches!(target, CompactReadTarget::Replay(_));
+    let proto = if matches!(target, CompactReadTarget::Range(page) if !page.include_proto) {
+        "''::BYTEA"
+    } else {
+        "live.compact_block_proto"
+    };
+    (
+        String::new(),
+        format!(
+            "{proto}, header.header_bytes
+                      FROM bounds CROSS JOIN catalog
+                      JOIN {schema}.live_tail_block live ON live.height > catalog.settled_read_end
+                      LEFT JOIN {schema}.block_header header
+                          ON NOT {replay_only} AND lo = hi AND header.height = live.height
+                      WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1"
+        ),
+    )
+}
+
+/// Walks consecutive live keys from the requested end until the page fills.
+///
+/// The lateral limit keeps each step a single key lookup. A join can scan
+/// earlier heights again on every step or scan the tail to recover payloads.
+/// Only an empty page can keep an oversized first block. Return the height
+/// of a block that does not fit, without transferring either payload.
+/// A missing key ends the walk at the gap, which the page checks on exhaustion.
+fn live_page_sql(schema: &str, page: CompactRangePage) -> String {
+    let (first, step) = match page.order {
+        HeightOrder::Ascending => ("$3", "+ 1"),
+        HeightOrder::Descending => ("$4", "- 1"),
+    };
+    let proto = if page.include_proto {
+        "compact_block_proto"
+    } else {
+        "''::BYTEA"
+    };
+    format!(
+        "
+                  live_page AS MATERIALIZED (
+                      WITH RECURSIVE page(height, used, compact_block_bytes, compact_block_proto) AS (
+                          SELECT height, octet_length(compact_block_bytes)::INT8,
+                                 compact_block_bytes, {proto}
+                          FROM {schema}.live_tail_block
+                          WHERE height = {first}
+                            AND height >= COALESCE((SELECT start_height FROM newest_segment), 1)
+                            AND height <= $1
+                          UNION ALL
+                          SELECT live.height, page.used + octet_length(live.compact_block_bytes),
+                                 live.compact_block_bytes, live.compact_block_proto
+                          FROM page CROSS JOIN LATERAL (
+                              SELECT height, compact_block_bytes, {proto} AS compact_block_proto
+                              FROM {schema}.live_tail_block
+                              WHERE height = page.height {step} AND height BETWEEN $3 AND $4
+                                AND height >= COALESCE((SELECT start_height FROM newest_segment), 1)
+                                AND height <= $1
+                              LIMIT 1
+                          ) live
+                          WHERE page.used < $5
+                      )
+                      SELECT height, used,
+                             CASE WHEN used <= $5 OR ($6 AND height = {first})
+                                  THEN compact_block_bytes END AS compact_block_bytes,
+                             CASE WHEN used <= $5 OR ($6 AND height = {first})
+                                  THEN compact_block_proto ELSE ''::BYTEA END AS compact_block_proto
+                      FROM page
+                  ),"
+    )
 }
 
 fn parse_compact_read_plan(rows: &[Row]) -> Result<PlannedCompactRead, PostgresStoreError> {
@@ -4043,12 +4072,12 @@ fn parse_compact_read_plan(rows: &[Row]) -> Result<PlannedCompactRead, PostgresS
     for row in rows {
         match row.get::<_, Option<i32>>("tag") {
             Some(1) => descriptors.push(parse_segment_descriptor_row(row)?),
-            Some(2) => live_rows.push((
-                BlockHeight::new(i64_to_u32(row.get("live_height"), family, "height")?),
-                row.get("compact"),
-                row.get("proto"),
-                row.get("header"),
-            )),
+            Some(2) => live_rows.push(LiveTailCompactRow {
+                height: BlockHeight::new(i64_to_u32(row.get("live_height"), family, "height")?),
+                compact: row.get("compact"),
+                proto: row.get("proto"),
+                header: row.get("header"),
+            }),
             None => (),
             Some(_) => {
                 return Err(PostgresStoreError::corrupt(
@@ -4059,7 +4088,7 @@ fn parse_compact_read_plan(rows: &[Row]) -> Result<PlannedCompactRead, PostgresS
         }
     }
     descriptors.sort_unstable_by_key(|desc| desc.start_height);
-    live_rows.sort_unstable_by_key(|(height, ..)| *height);
+    live_rows.sort_unstable_by_key(|row| row.height);
     let replay_header = rows[0]
         .get::<_, Option<&[u8]>>("replay_header")
         .map(decode_block_header_bytes)
@@ -4196,7 +4225,13 @@ fn parse_segment_descriptor_row(
     })
 }
 
-type LiveTailCompactRow = (BlockHeight, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+struct LiveTailCompactRow {
+    height: BlockHeight,
+    /// Absent only for the first row that exceeds a range page's budget.
+    compact: Option<Vec<u8>>,
+    proto: Vec<u8>,
+    header: Option<Vec<u8>>,
+}
 
 type BlockBlobSources = (
     Vec<SettledSegmentDescriptor>,
@@ -4233,6 +4268,7 @@ fn settled_replay_heights(
 }
 
 struct EncodedStreamPlan<'a> {
+    range: BlockHeightRange,
     settled_read_end: BlockHeight,
     descriptors: &'a [SettledSegmentDescriptor],
     live_rows: &'a [LiveTailCompactRow],
@@ -4322,6 +4358,25 @@ async fn load_headers_map_for_heights(
     Ok(hdrs)
 }
 
+async fn append_decoded_blocks(
+    shared: &Arc<PostgresCanonicalShared>,
+    request: CompactRangePage,
+    (settled_read_end, descriptors, live_rows): CompactReadPlan,
+    page: &mut BoundedCompactPage,
+) -> Result<bool, PostgresStoreError> {
+    let CompactRangePage { range, order, .. } = request;
+    page.continuity.settled_read_end = settled_read_end;
+    if order == HeightOrder::Descending {
+        page.admit_rows(live_rows.iter().rev())?;
+    }
+    let settled = BlockHeightRange::inclusive(range.start, range.end.min(settled_read_end));
+    admit_settled_compact_sections(shared, page, (&descriptors, settled), order).await?;
+    if order == HeightOrder::Ascending && !page.full {
+        page.admit_rows(live_rows.iter())?;
+    }
+    Ok(!page.full)
+}
+
 /// Reads the settled `sections` of a page in `order` until the page closes.
 ///
 /// The writer seals settled history into adjacent segments, so a height of
@@ -4350,7 +4405,7 @@ async fn admit_settled_compact_sections(
             },
             section,
             order,
-            page.settled_budget(),
+            page.remaining_budget(),
         )
         .await?
         else {
@@ -4360,6 +4415,7 @@ async fn admit_settled_compact_sections(
         if order == HeightOrder::Descending {
             kept.blocks.reverse();
         }
+        count_range_blocks_loaded(RangeTier::Settled, kept.blocks.len());
         page.admit_settled(kept.range, kept.blocks)?;
         page.used = page.used.saturating_add(kept.encoded_bytes);
         if kept.range != section || page.used >= page.max_bytes {
@@ -4485,8 +4541,8 @@ impl BoundedCompactPage {
         }
     }
 
-    /// The budget left for a settled section.
-    const fn settled_budget(&self) -> ShieldedRangeByteBudget {
+    /// The same stored-byte budget applies on either side of a seal.
+    const fn remaining_budget(&self) -> ShieldedRangeByteBudget {
         ShieldedRangeByteBudget {
             max_bytes: self.remaining_bytes(),
             allow_oversized_first: self.kept.is_empty(),
@@ -4512,6 +4568,23 @@ impl BoundedCompactPage {
         }
         for block in blocks {
             self.keep(block)?;
+        }
+        Ok(())
+    }
+
+    fn admit_rows<'a>(
+        &mut self,
+        rows: impl Iterator<Item = &'a LiveTailCompactRow>,
+    ) -> Result<(), PostgresStoreError> {
+        for row in rows {
+            let Some(bytes) = &row.compact else {
+                self.continuity.require_next(row.height)?;
+                self.full = true;
+                break;
+            };
+            if !self.admit_live(row.height, bytes)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -4572,7 +4645,7 @@ async fn stream_encoded_ascending(
     shared: &Arc<PostgresCanonicalShared>,
     plan: &EncodedStreamPlan<'_>,
     acc: &mut EncodedRangeAccumulator,
-) -> Result<(), PostgresStoreError> {
+) -> Result<bool, PostgresStoreError> {
     if !Box::pin(stream_settled_sections(
         shared,
         plan,
@@ -4581,57 +4654,53 @@ async fn stream_encoded_ascending(
     ))
     .await?
     {
-        return Ok(());
+        return Ok(false);
     }
-    for (height, cb_bytes, proto_bytes, _) in plan.live_rows {
+    for row in plan.live_rows {
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
-        if !acc.push_live_tail_row(*height, cb_bytes, proto_bytes)? {
-            return Ok(());
+        if !acc.push_live_tail_row(row.height, row.compact.as_deref(), &row.proto)? {
+            return Ok(false);
         }
     }
-    acc.require_reached_end()
+    Ok(true)
 }
 
 async fn stream_encoded_descending(
     shared: &Arc<PostgresCanonicalShared>,
     plan: &EncodedStreamPlan<'_>,
     acc: &mut EncodedRangeAccumulator,
-) -> Result<(), PostgresStoreError> {
-    for (height, cb_bytes, proto_bytes, _) in plan.live_rows.iter().rev() {
+) -> Result<bool, PostgresStoreError> {
+    for row in plan.live_rows.iter().rev() {
         if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
         }
-        if !acc.push_live_tail_row(*height, cb_bytes, proto_bytes)? {
-            return Ok(());
+        if !acc.push_live_tail_row(row.height, row.compact.as_deref(), &row.proto)? {
+            return Ok(false);
         }
     }
-    if Box::pin(stream_settled_sections(
+    Box::pin(stream_settled_sections(
         shared,
         plan,
         plan.descriptors.iter().rev(),
         acc,
     ))
-    .await?
-    {
-        acc.require_reached_end()?;
-    }
-    Ok(())
+    .await
 }
 
 fn settled_section_targets<'a, 's>(
     shared: &'s Arc<PostgresCanonicalShared>,
-    request: EncodedCompactBlockRangeRequest,
+    range: BlockHeightRange,
     settled_read_end: BlockHeight,
     descriptors: impl Iterator<Item = &'a SettledSegmentDescriptor> + 's,
 ) -> impl Iterator<Item = (SegmentReadTarget<'s>, BlockHeightRange)> + 's
 where
     'a: 's,
 {
-    let settled_end = request.range.end.min(settled_read_end);
+    let settled_end = range.end.min(settled_read_end);
     descriptors.filter_map(move |desc| {
-        let start = request.range.start.max(desc.start_height);
+        let start = range.start.max(desc.start_height);
         let end = settled_end.min(desc.end_height);
         (start <= end).then(|| {
             (
@@ -4654,7 +4723,8 @@ async fn stream_settled_sections<'a>(
     acc: &mut EncodedRangeAccumulator,
 ) -> Result<bool, PostgresStoreError> {
     let request = acc.request;
-    let mut sections = settled_section_targets(shared, request, plan.settled_read_end, descriptors);
+    let mut sections =
+        settled_section_targets(shared, plan.range, plan.settled_read_end, descriptors);
     let check_cancel = || {
         if plan.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
@@ -4683,6 +4753,7 @@ async fn stream_settled_sections<'a>(
         let next = sections.next();
         let budget =
             next.and_then(|(_, range)| section.following_budget(acc.remaining_bytes(), range));
+        let kept_blocks = section.kept_blocks();
         let append = async {
             let fetched = match prefetched.take() {
                 Some(fetched) => fetched,
@@ -4710,6 +4781,7 @@ async fn stream_settled_sections<'a>(
             Ok::<_, PostgresStoreError>(next_section.await)
         };
         let (complete, following) = tokio::try_join!(append, prefetch)?;
+        count_range_blocks_loaded(RangeTier::Settled, kept_blocks);
         let (true, Some((_, next_range))) = (complete, next) else {
             return Ok(complete);
         };
@@ -5079,6 +5151,9 @@ fn replay_compact_blocks_sync(
     )
     .map_err(|err| PostgresStoreError::tree_state_unavailable(err.to_string()))
 }
+
+#[cfg(test)]
+mod live_page_work;
 
 #[cfg(test)]
 mod tests {
@@ -5536,6 +5611,22 @@ mod tests {
         let first_only = |order| kept_heights(linked_blocks(&[2, 3, 4]), (2, 4), order, 1);
         assert_eq!(first_only(HeightOrder::Ascending)?, [2]);
         assert_eq!(first_only(HeightOrder::Descending)?, [4]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_decoded_page_stops_after_an_exact_fit_before_a_gap() -> Result<(), PostgresStoreError> {
+        let stored = linked_blocks(&[2, 3]);
+        let budget = stored
+            .iter()
+            .map(|(_, block)| zinder_store::encode_compact_block_artifact(block).len())
+            .sum();
+        for (order, range) in [
+            (HeightOrder::Ascending, (2, 4)),
+            (HeightOrder::Descending, (1, 3)),
+        ] {
+            assert_eq!(kept_heights(stored.clone(), range, order, budget)?, [2, 3]);
+        }
         Ok(())
     }
 

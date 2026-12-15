@@ -1239,6 +1239,10 @@ impl<'a> PlannedEncodedSection<'a> {
         }))
     }
 
+    pub(crate) const fn kept_blocks(&self) -> usize {
+        self.bounded.kept_blocks
+    }
+
     pub(crate) fn following_budget(
         &self,
         remaining: usize,
@@ -1846,12 +1850,33 @@ pub(crate) async fn read_settled_tx_blob(
     })?
 }
 
+/// The storage tier a compact block range read loads blocks from.
+#[derive(Clone, Copy)]
+pub(crate) enum RangeTier {
+    /// Live-tail rows whose payloads the read fetched from `PostgreSQL`.
+    Live,
+    /// Blocks the read loaded from settled segments.
+    Settled,
+}
+
+/// Counts payloads loaded by a range read. A size probe alone has no payload.
+pub(crate) fn count_range_blocks_loaded(tier: RangeTier, blocks: usize) {
+    let tier = match tier {
+        RangeTier::Live => "live",
+        RangeTier::Settled => "settled",
+    };
+    metrics::counter!(
+        "zinder_postgres_compact_range_blocks_loaded_total", "tier" => tier
+    )
+    .increment(u64::try_from(blocks).unwrap_or(u64::MAX));
+}
+
 /// Bounded accumulator building `EncodedCompactBlockRange` across settled segments and live tail.
 pub(crate) struct EncodedRangeAccumulator {
     pub(crate) request: EncodedCompactBlockRangeRequest,
     first_link: Option<EncodedCompactBlockLink>,
     continuity: RangeContinuity,
-    pub(crate) block_count: usize,
+    block_count: usize,
     kept_bytes: usize,
     blocks_out: Vec<EncodedBlock>,
     batcher: Option<zinder_proto::compat::lightwalletd::EncodedBlockBatcher>,
@@ -1877,6 +1902,10 @@ impl EncodedRangeAccumulator {
             blocks_out: Vec::new(),
             batcher,
         }
+    }
+
+    pub(crate) fn begin_plan(&mut self, settled_read_end: BlockHeight) {
+        self.continuity.settled_read_end = settled_read_end;
     }
 
     pub(crate) fn segment_budget(&self) -> ShieldedRangeByteBudget {
@@ -1968,12 +1997,15 @@ impl EncodedRangeAccumulator {
     pub(crate) fn push_live_tail_row(
         &mut self,
         height: BlockHeight,
-        compact_block_bytes: &[u8],
+        compact_block_bytes: Option<&[u8]>,
         compact_block_proto: &[u8],
     ) -> Result<bool, PostgresStoreError> {
         if !self.reaches(BlockHeightRange::inclusive(height, height))? {
             return Ok(false);
         }
+        let Some(compact_block_bytes) = compact_block_bytes else {
+            return Ok(false);
+        };
         let approx_bytes = compact_block_bytes.len();
         if self.would_exceed_budget(approx_bytes) {
             return Ok(false);
@@ -2700,7 +2732,7 @@ mod tests {
             ordered.reverse();
         }
         for (height, compact, proto) in ordered {
-            if !acc.push_live_tail_row(*height, compact, proto)? {
+            if !acc.push_live_tail_row(*height, Some(compact), proto)? {
                 return Ok(acc.finish());
             }
         }

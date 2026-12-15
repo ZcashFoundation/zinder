@@ -171,7 +171,7 @@ async fn assert_budget_keeps_the_page_before_the_gap(
 
 /// Returns wire-block and batched nullifier-frame requests for
 /// `start..=end`.
-fn encoded_requests(
+pub(super) fn encoded_requests(
     (start, end): (u32, u32),
     order: HeightOrder,
     max_bytes: usize,

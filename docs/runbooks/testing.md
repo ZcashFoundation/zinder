@@ -157,6 +157,24 @@ must use one `transaction_location` statement. Reading the same IDs
 individually must produce the same answers and count 32 statements. These counts measure
 database work only.
 
+The `range_work` cases offer 100 and 1,000 heights for the same compact
+block page. They require identical results in each direction and check
+that `zinder_postgres_compact_range_blocks_loaded_total` counts exactly
+the returned blocks in each tier. An unbounded read must count all 1,000.
+The tests cover decoded blocks, wire blocks, nullifier frames, and pages
+that cross a seal. Post-quantum fields count toward the stored size even
+when omitted from the response. For the same heights, the projected
+bytes must match RocksDB.
+
+The `live_page_work` test measures database work with
+`pg_stat_xact_user_tables` and requires the default `track_counts = on`.
+It subtracts index probes made by the planner using `EXPLAIN` with the
+same parameters. For four blocks that fit and a fifth that does not,
+PostgreSQL must visit five live rows and return four payloads for both
+offers, including when a live copy of the newest segment exists. A
+control query returns the same heights after scanning the whole offer.
+These checks do not measure throughput or latency.
+
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
 `pool_mode = transaction` in front of the same database to run the segmented
 readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
