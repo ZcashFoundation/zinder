@@ -28,7 +28,7 @@ const PROJECTION_ROW_ROOT_PERSONAL: [u8; 16] = *b"ZinderWProjRoot1";
 const PROJECTION_ROW_DOMAIN: &[u8] = b"zinder:wallet-projection:row:v1\0";
 
 /// Durable row families committed by the wallet projection accumulator.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
 pub enum WalletProjectionRowFamily {
     /// Primary rows for currently unspent outputs.
