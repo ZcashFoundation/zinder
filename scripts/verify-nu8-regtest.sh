@@ -63,8 +63,9 @@ timeout_secs="${VERIFY_NU8_TIMEOUT_SECS:-180}"
 postgres_wanted="${VERIFY_NU8_POSTGRES:-1}"
 postgres_image="${VERIFY_NU8_POSTGRES_IMAGE:-postgres:17.6-alpine}"
 proto="$repo_root/crates/zinder-proto/proto"
-# Every compact pool, so CompactTxStreamer serves the transparent parts too.
-all_pools='["TRANSPARENT","SAPLING","ORCHARD","IRONWOOD"]'
+# Every compact pool, so CompactTxStreamer serves the transparent and
+# post-quantum compact parts too.
+all_pools='["TRANSPARENT","SAPLING","ORCHARD","IRONWOOD","PQ_TRANSPARENT"]'
 
 for tool in curl jq grpcurl xxd base64 ss sha256sum python3; do
   command -v "$tool" >/dev/null \
@@ -596,8 +597,8 @@ start_postgres_composition() {
 # Writes the node's blocks FROM to TO (default: genesis to the tip) to FILE,
 # one JSON line per block, with every byte field Zinder serves converted to
 # base64. `compact` counts the parts a compact transaction carries in both mined
-# blocks and `CompactTxStreamer.GetMempoolTx`: script inputs and outputs,
-# Sapling spends and outputs, and Orchard and Ironwood actions.
+# blocks and `CompactTxStreamer.GetMempoolTx`: script and post-quantum inputs
+# and outputs, Sapling spends and outputs, and Orchard and Ironwood actions.
 snapshot_node_chain() {
   local out=$1 from=${2:-0} to=${3:-} height hash block="$1.block"
   [[ -n "$to" ]] || to=$(rpc getblockcount) || return 1
@@ -634,10 +635,12 @@ snapshot_node_chain() {
         ironwood: ((.ironwood.actions // []) | length),
         shielded: (((.vShieldedSpend // []) | length) + ((.vShieldedOutput // []) | length)
           + ((.orchard.actions // []) | length))}
-        | .compact = ((.vin | length) + (.vout | length) + .shielded + .ironwood)]}' >"$block.json" \
+        | .compact = ((.vin | length) + (.vout | length) + (.pqvin | length) + (.pqvout | length)
+            + .shielded + .ironwood)]}' >"$block.json" \
       || return 1
     { jq -r '"raw \(.)"' "$block.raw"; jq -r '"rev \(.hash)", (.txs[] | "rev \(.txid)", "raw \(.hex)",
-        (.vin[] | "rev \(.txid)"), (.vout[] | "raw \(.script)"), (.pqvout[] | "raw \(.commitment)"))' \
+        (.vin[] | "rev \(.txid)"), (.vout[] | "rev \(.script)"),
+        (.pqvin[] | "rev \(.txid)"), (.pqvout[] | "raw \(.commitment)"))' \
         "$block.json"; } | base64_map >"$block.map" || return 1
     jq -c --slurpfile maps "$block.map" --slurpfile raws "$block.raw" '
       $maps[0] as $m
@@ -646,6 +649,7 @@ snapshot_node_chain() {
       | .txs |= map(.txid_b64 = $m["rev:\(.txid)"] | .hex_b64 = $m["raw:\(.hex)"]
           | .vin |= map(.txid_b64 = $m["rev:\(.txid)"])
           | .vout |= map(.script_b64 = $m["raw:\(.script)"])
+          | .pqvin |= map(.txid_b64 = $m["rev:\(.txid)"])
           | .pqvout |= map(.commitment_b64 = $m["raw:\(.commitment)"]))' "$block.json" >>"$out" \
       || return 1
   done
@@ -1273,6 +1277,8 @@ collect_compact_blocks() {
       | {txid_b64: .transactionId, fee: .data.feeZat,
          vin: [.data.transparentInputs[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
          vout: [.data.transparentOutputs[] | {value: (.valueZat | tonumber), script_b64: .scriptPubKey}],
+         pqvin: [(.data.postQuantumInputs // [])[] | {txid_b64: .previousTransactionId, vout: .previousOutputIndex}],
+         pqvout: [(.data.postQuantumOutputs // [])[] | {value: (.valueZat | tonumber), format, scheme, commitment_b64: .commitment}],
          ironwood: (.data.ironwoodActions | length)}]}' >"$work/native-compact.jsonl" \
     || for id in E7 E11; do
       mismatch "$id" "ChainIndex.CompactBlocksInRange from $activation to $tip failed; see grpc-errors.log"
@@ -1282,6 +1288,8 @@ collect_compact_blocks() {
     | jq -c '{height: (.height | tonumber), hash, txs: [(.vtx // [])[] | {txid_b64: .txid, fee,
         vin: [.vin[] | {txid_b64: .prevoutTxid, vout: .prevoutIndex}],
         vout: [.vout[] | {value: (.value | tonumber), script_b64: .scriptPubKey}],
+        pqvin: [(.pqVin // [])[] | {txid_b64: .prevoutTxid, vout: .prevoutIndex}],
+        pqvout: [(.pqVout // [])[] | {value: (.value | tonumber), format, scheme, commitment_b64: .commitment, index}],
         ironwood: (.ironwoodActions | length)}]}' >"$work/lightwalletd-compact.jsonl" \
     || for id in E7 E11; do
       mismatch "$id" "CompactTxStreamer.GetBlockRange from $activation to $tip failed; see grpc-errors.log"
@@ -1346,14 +1354,13 @@ check_e7_mined() {
 }
 
 # E11 (compact half): CompactTxStreamer and ChainIndex compact blocks list
-# exactly the node's script inputs and outputs, never a post-quantum coin, and
-# serve Ironwood actions in the same transactions. They serve the node's block
-# identities and list the transactions with compact parts in consensus order.
-# The absent post-quantum parts are a documented gap.
+# the node's script and post-quantum inputs and outputs and serve Ironwood
+# actions in the same transactions. They serve the node's block identities
+# and list every transaction with compact parts in consensus order.
 check_e11() {
-  local lines total both
+  local lines total both pq_notes
   total=$(jq -s --argjson a "$activation" '[.[] | select(.height >= $a)]
-    | 2 * length + (5 * ([.[].txs[]] | length))' "$snapshot")
+    | 2 * length + (7 * ([.[].txs[]] | length))' "$snapshot")
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "mined compact blocks" jq -rn --slurpfile node "$snapshot" \
     --slurpfile lwd "$work/lightwalletd-compact.jsonl" \
@@ -1389,6 +1396,10 @@ check_e11() {
         (if $z.vin != [.vin[] | {txid_b64, vout}] then
            "\(.txid): CompactTx.vin has \($z.vin | length) inputs, node vin \(.vin | length) and pqvin \(.pqvin | length)"
          else empty end),
+        (if $z.pqvin != [(.pqvin // [])[] | {txid_b64, vout}]
+            or $z.pqvout != [(.pqvout // [])[] | {value, format, scheme, commitment_b64, index: .n}] then
+           "\(.txid): CompactTx.pqVin/pqVout (\($z.pqvin | length) in, \($z.pqvout | length) out) differ from node (\(.pqvin | length) pqvin, \(.pqvout | length) pqvout)"
+         else empty end),
         (if $z.ironwood != .ironwood then
            "\(.txid): CompactTx.ironwoodActions has \($z.ironwood), node ironwood actions \(.ironwood)"
          else empty end)
@@ -1403,6 +1414,10 @@ check_e11() {
         (if $w.vout != [.vout[] | {value, script_b64}] or $w.vin != [.vin[] | {txid_b64, vout}] then
            "\(.txid): ChainIndex compact data has \($w.vin | length) inputs and \($w.vout | length) outputs, node vin \(.vin | length) and pqvin \(.pqvin | length), vout \(.vout | length) and pqvout \(.pqvout | length)"
          else empty end),
+        (if $w.pqvin != [(.pqvin // [])[] | {txid_b64, vout}]
+            or $w.pqvout != [(.pqvout // [])[] | {value, format, scheme, commitment_b64}] then
+           "\(.txid): ChainIndex compact PQ data (\($w.pqvin | length) in, \($w.pqvout | length) out) differs from node (\(.pqvin | length) pqvin, \(.pqvout | length) pqvout)"
+         else empty end),
         (if $w.ironwood != .ironwood then
            "\(.txid): ChainIndex compact data has \($w.ironwood) Ironwood actions, node \(.ironwood)"
          else empty end)
@@ -1415,9 +1430,9 @@ check_e11() {
   else
     mismatch E11 "no transaction after NU8 holds both post-quantum parts and Ironwood actions"
   fi
-  note E11 "$both transactions with post-quantum parts and Ironwood actions"
-  documented_gap E11 "$(jq -sr --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] as $t
-    | "native and lightwalletd compact blocks leave out the post-quantum outputs (\([$t[].pqvout[]] | length)) and inputs (\([$t[].pqvin[]] | length)) after NU8, and the transactions with only post-quantum parts (\([$t[] | select(.compact == 0 and .index > 0)] | length)); see docs/architecture/wallet-data-plane.md and docs/reference/lightwalletd-compatibility.md#post-quantum-addresses"' "$snapshot")"
+  pq_notes=$(jq -sr --argjson a "$activation" '[.[] | select(.height >= $a) | .txs[]] as $t
+    | "\([$t[].pqvout[]] | length) post-quantum outputs, \([$t[].pqvin[]] | length) post-quantum inputs, \([$t[] | select(((.pqvin | length) + (.pqvout | length)) > 0 and (.vin | length) + (.vout | length) + .shielded + .ironwood == 0)] | length) post-quantum-only transactions"' "$snapshot")
+  note E11 "$both transactions with post-quantum parts and Ironwood actions; compact blocks match $pq_notes"
 }
 
 # PostgreSQL light-wallet refuses PQ addresses. At the final checkpoint
@@ -1587,19 +1602,26 @@ check_mempool_surfaces() {
   tally E7 $((total * 5 + listed)) "$lines"
   note E7 "pending version 7 transactions: $total at five surfaces, $listed of them also listed by GetMempoolTx; every pending fee surface serves the stated fee"
   # E11: only transactions with compact parts are listed, and each pending
-  # CompactTx matches the node's script inputs (prevoutTxid, prevoutIndex) and
-  # script outputs.
+  # CompactTx matches the node's script and post-quantum inputs and outputs.
   # shellcheck disable=SC2016 # a jq program, not a shell expansion
   lines=$(compared "pending CompactTx inputs and outputs" jq -rn "${inputs[@]}" "$prelude"' | select($l[.txid_b64] != null)
     | if $l[.txid_b64].listed then "\(.txid): CompactTxStreamer.GetMempoolTx lists it \($l[.txid_b64].listed) times"
       elif .compact == 0 then "\(.txid): CompactTxStreamer.GetMempoolTx lists it without compact parts"
       else ([($l[.txid_b64].vin // [])[] | {txid_b64: .prevoutTxid, vout: (.prevoutIndex // 0)}]) as $vin
       | ([($l[.txid_b64].vout // [])[] | {value: (.value | tonumber), script_b64: .scriptPubKey}]) as $vout
+      | ([($l[.txid_b64].pqVin // [])[] | {txid_b64: .prevoutTxid, vout: (.prevoutIndex // 0)}]) as $pqvin
+      | ([($l[.txid_b64].pqVout // [])[] | {value: (.value | tonumber), format: (.format // 0), scheme: (.scheme // 0), commitment_b64: .commitment, index: (.index // 0)}]) as $pqvout
       | (if $vin != [(.vin // [])[] | {txid_b64, vout}] then
            "\(.txid): pending CompactTx.vin has \($vin | length) inputs, node vin \(.vin // [] | length) and pqvin \(.pqvin // [] | length)"
          else empty end),
         (if $vout != [(.vout // [])[] | {value, script_b64}] then
            "\(.txid): pending CompactTx.vout has \($vout | length) outputs, node vout \(.vout // [] | length) and pqvout \(.pqvout // [] | length)"
+         else empty end),
+        (if $pqvin != [(.pqvin // [])[] | {txid_b64, vout}] then
+           "\(.txid): pending CompactTx.pqVin has \($pqvin | length) inputs, node pqvin \(.pqvin // [] | length)"
+         else empty end),
+        (if $pqvout != [(.pqvout // [])[] | {value, format, scheme, commitment_b64, index: .n}] then
+           "\(.txid): pending CompactTx.pqVout has \($pqvout | length) outputs, node pqvout \(.pqvout // [] | length)"
          else empty end) end')
   tally E11 "$listed" "$lines"
 }

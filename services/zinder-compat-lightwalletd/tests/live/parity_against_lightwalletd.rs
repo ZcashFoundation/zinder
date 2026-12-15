@@ -282,7 +282,9 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
     assert!(
         reference_info.lightwallet_protocol_version == zinder_info.lightwallet_protocol_version
             || (zinder_info.lightwallet_protocol_version == "v0.7.0"
-                && reference_info.lightwallet_protocol_version.starts_with("v0.6.")),
+                && reference_info
+                    .lightwallet_protocol_version
+                    .starts_with("v0.6.")),
         "lightwalletProtocolVersion must match v0.7.0 or the pinned v0.6.x Go reference: zinder={} reference={}",
         zinder_info.lightwallet_protocol_version,
         reference_info.lightwallet_protocol_version,
