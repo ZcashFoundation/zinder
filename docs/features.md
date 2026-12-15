@@ -44,7 +44,7 @@ For multiple regions, [share one index](runbooks/deploying.md#stateless-readers-
 
 As long as the writer runs, wallets can fetch indexed blocks during a node outage. With `wallet`, a [verified standby](runbooks/deploying.md#node-failover) can supply new blocks and accept broadcasts. The `light-wallet` preset accepts only one node.
 
-Broadcasts and forwarded lookups require a working node. By default, [tip requests fail](reference/lightwalletd-compatibility.md#stale-tip) if no node has confirmed the chain tip for 25 minutes.
+Broadcasts and forwarded lookups require a working node. By default, [lightwalletd tip requests fail](reference/lightwalletd-compatibility.md#stale-tip) when the latest block Zinder serves is more than 25 minutes old and the node no longer confirms it as the chain tip.
 
 If Zinder cannot decode a network upgrade, it stops before that block, reports [`upgrade_hold`](reference/readiness.md#response-bodies), and refuses tip requests. Earlier history stays available.
 

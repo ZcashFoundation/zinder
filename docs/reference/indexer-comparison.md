@@ -38,7 +38,7 @@ Zinder and Zingod can switch validators automatically when you configure more th
 - **Zinder** can [switch to a verified standby](../architecture/chain-ingestion.md#node-endpoint-failover) while building or updating the index. With `wallet`, broadcasts can use a standby too. [`light-wallet`](../runbooks/deploying.md#node-failover) accepts only one node. Explorer queries that need a node use the primary.
 - **Zingod** can [switch between trusted validators](https://github.com/zingolabs/zingod/blob/v1.2.0/book/src/operators/configuration.md#overview). With [peer support](https://github.com/zingolabs/zingod/blob/v1.2.0/book/src/operators/monitoring.md#states) enabled, it can use a recent tip from peers when all validators are offline.
 
-If all nodes go offline, Zinder can serve indexed history while its writer runs. [Tip requests fail](lightwalletd-compatibility.md#stale-tip) after 25 minutes by default. Broadcasts and forwarded lookups need a working node.
+If all nodes go offline, Zinder can serve indexed history while its writer runs. By default, [lightwalletd tip requests fail](lightwalletd-compatibility.md#stale-tip) when the latest block Zinder serves is more than 25 minutes old and the node no longer confirms it as the chain tip. Broadcasts and forwarded lookups need a working node.
 
 <a id="interfaces"></a>
 <a id="deployment-facts"></a>
