@@ -551,7 +551,7 @@ fn version_7_fees_equal_the_node_fee_bundle_delta() -> Result<(), Box<dyn Error>
 /// Version 7 transaction with a ZIP 233 NSM delta (bundle type 6).
 ///
 /// Value pool deltas: transparent `+800`, fee `-700`, ZIP 233 NSM `-100`.
-/// Verified against `zcash_primitives 0.32.0-pre.1` (`ZTxAuthTransH_v7`).
+/// Verified against `zcash_primitives 0.32.0` (`ZTxAuthTransH_v7`).
 const NSM_VECTOR_HEX: &str = "0700008020a387879230e142000000000300002003000000000000050044fdffffffffffff06009cffffffffffffff0100007201dc3d8fcea28e30673ee844428e12c960d19c18f068464571b2bbd845d52606dd00000000ffffffff02002d3101000000001976a914d7dc7ca52a897e7e7c1a52b6449acbd4b91d163588ac222d5c000000000017a914da1745e9b549bd0bfa1a569971c77eba30cd5a4b87000000000000010000050100020151";
 
 /// Decodes a ZIP 233 NSM transaction and keeps its paid fee distinct from the

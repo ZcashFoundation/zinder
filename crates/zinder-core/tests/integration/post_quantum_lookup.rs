@@ -16,17 +16,16 @@
 //! and companion Orchard or unrecognized data receivers are refused alongside
 //! P2PKH, P2SH, and Sapling receivers.
 //!
-//! Follow-up coverage gap: these tests exercise `lookup_eligible` across all
-//! 76 cases, while `ua_valid` is not currently asserted here. Asserting
-//! `ua_valid` via `zcash_address::unified::Address::decode` is deferred until
-//! the workspace `zebra-chain` cohort moves from `zcash_address` `0.15.0-pre.1`
-//! to `0.15.0` final, because `0.15.0-pre.1` omits Bech32m padding-bit
-//! validation on `nonzero_padding_bits` and `excess_padding_bits`.
+//! These tests exercise both `ua_valid` (via
+//! `zcash_address::unified::Address::decode` on `zcash_address` 0.15.0) and
+//! `lookup_eligible` across all 76 cases.
 //!
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
 use eyre::{Result, eyre};
 use serde_json::Value;
+use zcash_address::unified::{Address as UnifiedAddress, Encoding as _};
+use zcash_protocol::consensus::NetworkType;
 use zinder_core::wire::{
     POST_QUANTUM_LOOKUP_FORMAT, POST_QUANTUM_LOOKUP_MAX_LEN, PostQuantumLookupError,
     encode_post_quantum_lookup, parse_post_quantum_lookup,
@@ -77,10 +76,29 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
     for case in cases {
         let name = text(case, "name")?;
         let network = network(text(case, "network")?)?;
+        let address = text(case, "address")?;
+        let expected_ua_valid = case["ua_valid"]
+            .as_bool()
+            .ok_or_else(|| eyre!("{name}: ua_valid is not a bool"))?;
+        let expected_network_type = match network {
+            Network::ZcashMainnet => NetworkType::Main,
+            Network::ZcashTestnet => NetworkType::Test,
+            Network::ZcashRegtest => NetworkType::Regtest,
+            other => return Err(eyre!("unsupported network {other:?}")),
+        };
+        let ua_decoded = UnifiedAddress::decode(address);
+        let actual_ua_valid = matches!(
+            &ua_decoded,
+            Ok((decoded_network, _, _)) if *decoded_network == expected_network_type
+        );
+        assert_eq!(
+            actual_ua_valid, expected_ua_valid,
+            "{name} ({network:?}): ua_valid is {expected_ua_valid}, UnifiedAddress::decode gave {ua_decoded:?}"
+        );
         let eligible = case["lookup_eligible"]
             .as_bool()
             .ok_or_else(|| eyre!("{name}: lookup_eligible is not a bool"))?;
-        let parsed = parse_post_quantum_lookup(text(case, "address")?, network);
+        let parsed = parse_post_quantum_lookup(address, network);
         assert_eq!(
             parsed.is_ok(),
             eligible,

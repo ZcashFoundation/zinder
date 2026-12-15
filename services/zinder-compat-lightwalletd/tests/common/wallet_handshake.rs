@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use eyre::{Result, ensure, eyre};
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, NetworkType, target_time_between},
+    consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, target_time_between},
     local_consensus::LocalNetwork,
 };
 use zinder_proto::compat::lightwalletd::{LightdInfo, TreeState};
@@ -13,20 +13,25 @@ pub(crate) const NU7_ACTIVATION: u32 = 140;
 pub(crate) const HANDSHAKE_HEIGHTS: [u32; 3] =
     [NU7_ACTIVATION - 1, NU7_ACTIVATION, NU7_ACTIVATION + 1];
 
-const ACTIVATIONS: LocalNetwork = LocalNetwork {
-    overwinter: Some(BlockHeight::from_u32(1)),
-    sapling: Some(BlockHeight::from_u32(SAPLING_ACTIVATION)),
-    blossom: Some(BlockHeight::from_u32(1)),
-    heartwood: Some(BlockHeight::from_u32(1)),
-    canopy: Some(BlockHeight::from_u32(1)),
-    nu5: Some(BlockHeight::from_u32(2)),
-    nu6: Some(BlockHeight::from_u32(3)),
-    nu6_1: Some(BlockHeight::from_u32(4)),
-    nu6_2: Some(BlockHeight::from_u32(5)),
-    nu6_3: Some(BlockHeight::from_u32(IRONWOOD_ACTIVATION)),
-    nu7: Some(BlockHeight::from_u32(NU7_ACTIVATION)),
-    nu8: None,
-};
+fn activations() -> Result<LocalNetwork> {
+    LocalNetwork::new(&[
+        (
+            NetworkUpgrade::Sapling,
+            BlockHeight::from_u32(SAPLING_ACTIVATION),
+        ),
+        (NetworkUpgrade::Canopy, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Nu5, BlockHeight::from_u32(2)),
+        (NetworkUpgrade::Nu6, BlockHeight::from_u32(3)),
+        (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(4)),
+        (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(5)),
+        (
+            NetworkUpgrade::Nu6_3,
+            BlockHeight::from_u32(IRONWOOD_ACTIVATION),
+        ),
+        (NetworkUpgrade::Nu7, BlockHeight::from_u32(NU7_ACTIVATION)),
+    ])
+    .map_err(|err| eyre!("invalid local activation schedule: {err}"))
+}
 const MAX_TIP_LAG: Duration = Duration::from_hours(6);
 
 pub(crate) fn check_handshake(
@@ -76,11 +81,12 @@ pub(crate) fn check_android(reply: &LightdInfo, latest_height: u64) -> Result<()
         .map_err(|_| eyre!("ZODL Android BadBlockHeight"))?;
     let latest = BlockHeight::try_from(latest_height)
         .map_err(|_| eyre!("ZODL Android toBlockHeight failed for GetLatestBlock"))?;
+    let activations = activations()?;
     for (tip, error) in [
         (served, "MismatchedConsensusBranch (GetLightdInfo)"),
         (latest, "consensusBranchId does not match (GetLatestBlock)"),
     ] {
-        let branch = u32::from(BranchId::for_height(&ACTIVATIONS, tip));
+        let branch = u32::from(BranchId::for_height(&activations, tip));
         ensure!(
             reply
                 .consensus_branch_id
@@ -91,7 +97,7 @@ pub(crate) fn check_android(reply: &LightdInfo, latest_height: u64) -> Result<()
     let estimated = BlockHeight::try_from(reply.estimated_height)
         .map_err(|_| eyre!("ZODL Android estimatedHeight does not match"))?;
     ensure!(
-        target_time_between(&ACTIVATIONS, served, estimated) < MAX_TIP_LAG,
+        target_time_between(&activations, served, estimated) < MAX_TIP_LAG,
         "ZODL Android estimatedHeight does not match (tip lag reached six hours)"
     );
     Ok(())
@@ -118,8 +124,9 @@ pub(crate) fn check_ios(reply: &LightdInfo, tree: &TreeState) -> Result<()> {
     let served = BlockHeight::from_u32(u32::try_from(served)?);
     let branch = u32::from_str_radix(&reply.consensus_branch_id, 16)
         .map_err(|_| eyre!("ZODL iOS compactBlockProcessorConsensusBranchID"))?;
+    let activations = activations()?;
     ensure!(
-        branch == u32::from(BranchId::for_height(&ACTIVATIONS, served)),
+        branch == u32::from(BranchId::for_height(&activations, served)),
         "ZODL iOS compactBlockProcessorWrongConsensusBranchId at {served}"
     );
     ensure!(
@@ -136,7 +143,7 @@ pub(crate) fn check_ios(reply: &LightdInfo, tree: &TreeState) -> Result<()> {
     let estimated =
         BlockHeight::from_u32(u32::try_from(reply.estimated_height).unwrap_or(u32::MAX));
     ensure!(
-        target_time_between(&ACTIVATIONS, served, estimated) <= MAX_TIP_LAG,
+        target_time_between(&activations, served, estimated) <= MAX_TIP_LAG,
         "ZODL iOS ServerSyncCheck.isSynced failed"
     );
     Ok(())
