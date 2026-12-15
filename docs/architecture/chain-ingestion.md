@@ -170,7 +170,9 @@ default matches the node's own finalization bound.
 On a reorg, ingest walks back to the last block both chains share, prepares the
 replacement suffix in memory, and commits it atomically. The memory held is
 capped by `ingest.follow.max_replacement_bytes` (2 GiB by default). A larger
-replacement stops the writer with an error that names the setting.
+replacement stops the writer with an error that names the setting. When the
+walk reaches the cap after the node's branch has already left the settled tip,
+the fork is deeper than the window, and ingest parks as described next.
 
 A fork at or below the settled tip is deeper than the window. Ingest then
 parks: it stops following, keeps its control API open, and reports
@@ -178,6 +180,18 @@ parks: it stops following, keeps its control API open, and reports
 A parked writer needs an operator. A node whose tip is an older block of the
 store's own chain is behind, not forked, so ingest reports `node_unavailable`
 and waits.
+
+A PostgreSQL deployment has no writer control API, so readers learn of the
+fork from the store. Before it releases its lease, the parked writer records
+the required depth, the configured window, and the depth the window covered
+in the `canonical_writer_reorg_halt` table, in the same transaction as its
+lease check. A failed write stops the writer with the storage error and logs
+`canonical_reorg_halt_record_failed`, so the next start finds the fork again.
+The record outlives the lease, a takeover, and a restart. A writer that takes
+the lease logs `canonical_reorg_halt_recorded_earlier` and keeps the record.
+It clears the record, and logs `canonical_reorg_halt_cleared`, only once its
+node confirms the stored tip or it commits a replacement within the window. A
+node that is behind or unreachable confirms nothing, so the record stays.
 
 Raising `ingest.reorg_window_blocks` takes effect on the next start. The
 settled tip then holds until the visible tip is a full new window above it.

@@ -564,6 +564,7 @@ mod tests {
             metadata_updated_age_ms: 0,
             activation_schedule: None,
             canonical_store_damaged: None,
+            reorg_window_exceeded: None,
             upgrade_not_decodable: park,
         }
     }

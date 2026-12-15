@@ -97,6 +97,224 @@ async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyr
 
     let fork_tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([9; 32]));
     let follower = RewoundFollower::start(fork_tip, "settled_fork").await?;
+    assert_settled_fork_halts(&follower).await?;
+    assert_eq!(
+        follower.recorded_reorg_halt().await?,
+        Some(follower.settled_fork_halt())
+    );
+    follower.assert_tip_intact().await
+}
+
+/// A recorded reorg halt outlives writer restarts while the node is behind
+/// the stored tip or unreachable, and the writer clears it once its node
+/// confirms the stored tip.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_reorg_halt_lasts_until_the_node_confirms_the_stored_tip() -> eyre::Result<()> {
+    use zinder_core::{BlockHash, BlockHeight, BlockId};
+    use zinder_runtime::ReadinessCause;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let (chain, served_block) = rewind_test_chain()?;
+    let [_, behind_tip, stored_tip] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let fork_tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([9; 32]));
+    let follower = RewoundFollower::start(fork_tip, "reorg_halt_restarts").await?;
+    let halted = Some(follower.settled_fork_halt());
+    let reader = follower.open_reader().await?;
+    let stored_halt = || async {
+        Ok::<_, eyre::Report>(reader.refresh_snapshot().await?.1.reorg_window_exceeded)
+    };
+    assert_settled_fork_halts(&follower).await?;
+    assert_eq!(stored_halt().await?, halted);
+
+    // A restarted writer takes the released lease, and a node still behind
+    // the stored tip confirms nothing.
+    let behind = JsonRpcTestServer::start([tip_stub(*behind_tip), block_stub(&served_block)])?;
+    let lagging = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &follower.fixture,
+        &json_rpc_nodes(&behind)?,
+        &follower.activations,
+        &lagging,
+        || async {
+            Ok(matches!(
+                lagging.runtime_readiness().report().cause,
+                ReadinessCause::NodeUnavailable(detail)
+                    if detail.last_reason.contains("nonempty replacement suffix")
+            ))
+        },
+    )
+    .await?;
+    assert_eq!(stored_halt().await?, halted);
+
+    let offline = JsonRpcTestServer::start([method("getbestblockheightandhash")
+        .reply_with(|_| RpcReply::error("the node is restarting"))])?;
+    let restarted = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &follower.fixture,
+        &json_rpc_nodes(&offline)?,
+        &follower.activations,
+        &restarted,
+        || async {
+            Ok(matches!(
+                restarted.runtime_readiness().report().cause,
+                ReadinessCause::NodeUnavailable(_)
+            ))
+        },
+    )
+    .await?;
+    assert_eq!(stored_halt().await?, halted);
+
+    let confirming = JsonRpcTestServer::start([tip_stub(*stored_tip), block_stub(&served_block)])?;
+    let confirmed = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &follower.fixture,
+        &json_rpc_nodes(&confirming)?,
+        &follower.activations,
+        &confirmed,
+        || async { Ok(stored_halt().await?.is_none()) },
+    )
+    .await?;
+    drop(reader);
+    follower.assert_tip_intact().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_reorg_halt_clears_after_an_in_window_replacement() -> eyre::Result<()> {
+    use zinder_core::{BlockHash, BlockHeight, BlockId};
+
+    let (chain, served_block) = rewind_test_chain()?;
+    let [_, parent, old_tip] = chain.as_slice() else {
+        return Err(eyre::eyre!("the test chain has three blocks"));
+    };
+    let follower = RewoundFollower::start_with_activations(
+        tip_stub(BlockId::new(
+            BlockHeight::new(1),
+            BlockHash::from_bytes([9; 32]),
+        )),
+        &served_block,
+        "reorg_halt_replacement",
+        pre_upgrade_activations()?,
+    )
+    .await?;
+    let reader = follower.open_reader().await?;
+    assert_settled_fork_halts(&follower).await?;
+    let (before, halted) = reader.refresh_snapshot().await?;
+    assert_eq!(
+        halted.reorg_window_exceeded,
+        Some(follower.settled_fork_halt())
+    );
+    assert_eq!(before.chain_epoch().visible_tip_hash, old_tip.hash);
+
+    let block = block_at_height(parent.hash.as_bytes(), old_tip.height.value())?;
+    let tip = BlockId::new(old_tip.height, BlockHash::from_bytes(block.hash().0));
+    assert_ne!(tip.hash, old_tip.hash);
+    let server = replacement_node(*parent, tip, &served_block, &block)?;
+    let readiness = ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+    run_until(
+        &follower.fixture,
+        &json_rpc_nodes(&server)?,
+        &follower.activations,
+        &readiness,
+        || async {
+            let (after, fence) = reader.refresh_snapshot().await?;
+            Ok(after.chain_epoch().visible_tip_hash == tip.hash
+                && fence.reorg_window_exceeded.is_none())
+        },
+    )
+    .await?;
+    let (after, recovered) = reader.refresh_snapshot().await?;
+    assert!(after.chain_epoch().id > before.chain_epoch().id);
+    assert_eq!(after.event_fence().visible_tip(), tip);
+    assert_eq!(recovered.reorg_window_exceeded, None);
+    drop((before, after, reader));
+    follower.assert_tip_intact().await
+}
+
+fn replacement_node(
+    parent: zinder_core::BlockId,
+    tip: zinder_core::BlockId,
+    served_block: &[u8],
+    block: &zebra_chain::block::Block,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    use serde_json::{Value, json};
+    use zebra_chain::serialization::ZcashSerialize as _;
+    use zinder_core::wire::encode_rpc_block_hash_hex;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let checkpoint = empty_checkpoint(tip, block);
+    let parent_keys = [
+        parent.height.value().to_string(),
+        encode_rpc_block_hash_hex(parent.hash),
+    ];
+    let second = Value::String(hex::encode(served_block));
+    let third = Value::String(hex::encode(block.zcash_serialize_to_vec()?));
+    // Background probes also read the tip. Stop confirming it as soon as the
+    // writer receives the checkpoint it needs to commit the replacement.
+    let served = Arc::new(AtomicBool::new(false));
+    let offline = Arc::clone(&served);
+    JsonRpcTestServer::start([
+        method("getbestblockheightandhash").reply_with(move |_| {
+            if offline.load(Ordering::Acquire) {
+                RpcReply::error("node offline")
+            } else {
+                RpcReply::result(json!({
+                    "height": tip.height.value(), "hash": tip.hash.as_bytes(),
+                }))
+            }
+        }),
+        method("getblock").reply_with(move |params| {
+            let key = params.get(0).and_then(Value::as_str).unwrap_or_default();
+            RpcReply::result(if parent_keys.iter().any(|parent| parent == key) {
+                second.clone()
+            } else {
+                third.clone()
+            })
+        }),
+        method("z_gettreestate").reply_with(move |_| {
+            served.store(true, Ordering::Release);
+            RpcReply::result(checkpoint.clone())
+        }),
+    ])
+}
+
+fn pre_upgrade_activations() -> eyre::Result<Arc<zinder_core::NetworkUpgradeActivations>> {
+    use zinder_core::BlockHeight;
+
+    let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
+        .activations()
+        .iter()
+        .cloned()
+        .map(|mut upgrade| {
+            upgrade.activation_height = BlockHeight::new(1_000);
+            upgrade
+        })
+        .collect();
+    Ok(Arc::new(zinder_core::NetworkUpgradeActivations::new(
+        zinder_core::Network::ZcashRegtest,
+        delayed_upgrades,
+    )?))
+}
+
+fn empty_checkpoint(
+    next_tip: zinder_core::BlockId,
+    next: &zebra_chain::block::Block,
+) -> serde_json::Value {
+    let empty = serde_json::json!({"commitments": {}});
+    serde_json::json!({
+        "height": next_tip.height.value(),
+        "hash": zinder_core::wire::encode_rpc_block_hash_hex(next_tip.hash),
+        "time": next.header.time.timestamp(),
+        "sapling": empty,
+        "orchard": empty,
+        "ironwood": empty,
+    })
+}
+
+async fn assert_settled_fork_halts(follower: &RewoundFollower) -> eyre::Result<()> {
     let error = tokio::time::timeout(
         Duration::from_secs(8),
         Box::pin(follower.fixture.run(Arc::clone(&follower.activations))),
@@ -113,6 +331,33 @@ async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyr
         ),
         "{error:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_halts_when_discovery_exhausts_its_budget_below_settlement()
+-> eyre::Result<()> {
+    use zebra_chain::serialization::ZcashSerialize as _;
+
+    // The node's block 2 descends from a block the store never held, so its
+    // branch leaves block 1, the settled tip.
+    let foreign = block_on([5; 32]).zcash_serialize_to_vec()?;
+    let (follower, error) =
+        run_with_exhausted_replacement_budget(&foreign, "budget_below_settlement").await?;
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::CanonicalWriterError>(),
+            Some(crate::CanonicalWriterError::Follow(
+                crate::CanonicalFollowError::ReorgWindowExceeded(_)
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        follower.recorded_reorg_halt().await?,
+        Some(follower.settled_fork_halt())
+    );
     follower.assert_tip_intact().await
 }
 
@@ -125,7 +370,7 @@ async fn postgres_follower_stops_when_the_node_forks_at_the_settled_tip() -> eyr
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds() -> eyre::Result<()>
 {
-    let (chain, _) = rewind_test_chain()?;
+    let (chain, served_block) = rewind_test_chain()?;
     let [_, lower_tip, visible_tip] = chain.as_slice() else {
         return Err(eyre::eyre!("the test chain has three blocks"));
     };
@@ -138,7 +383,7 @@ async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds(
             "hash": tip.hash.as_bytes(),
         }))
     });
-    let follower = RewoundFollower::start_with(tip_reply, "tip_evidence").await?;
+    let follower = RewoundFollower::start_serving(tip_reply, &served_block, "tip_evidence").await?;
     let mut writer = zinder_postgres::PostgresCanonicalWriter::open_ready(
         follower.config.clone(),
         follower.activations.network(),
@@ -174,6 +419,58 @@ async fn postgres_follower_withdraws_its_tip_confirmation_when_the_node_rewinds(
     }
     writer.release_lease().await?;
     follower.assert_tip_intact().await
+}
+
+/// A fork whose node branch still descends from the settled tip stops on the
+/// replacement budget instead, and records no halt.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_follower_records_no_halt_when_discovery_exhausts_its_budget_above_settlement()
+-> eyre::Result<()> {
+    use zebra_chain::serialization::ZcashSerialize as _;
+
+    let on_settled_tip = block_on([1; 32]).zcash_serialize_to_vec()?;
+    let (follower, error) =
+        run_with_exhausted_replacement_budget(&on_settled_tip, "budget_above_settlement").await?;
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::CanonicalWriterError>(),
+            Some(crate::CanonicalWriterError::Follow(
+                crate::CanonicalFollowError::ReplacementBytesExceeded { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(follower.recorded_reorg_halt().await?, None);
+    follower.assert_tip_intact().await
+}
+
+/// Runs a writer with a one-byte replacement budget against a node whose tip
+/// replaces the stored tip at block 3 and that serves `served_block` at every
+/// height, and returns the error it stopped with.
+async fn run_with_exhausted_replacement_budget(
+    served_block: &[u8],
+    label: &str,
+) -> eyre::Result<(RewoundFollower, eyre::Report)> {
+    use zinder_core::{BlockHash, BlockHeight, BlockId};
+
+    let node_tip = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([8; 32]));
+    let mut follower =
+        RewoundFollower::start_serving(tip_stub(node_tip), served_block, label).await?;
+    follower
+        .fixture
+        .command_config
+        .runtime_config
+        .follow
+        .max_replacement_bytes = std::num::NonZeroU64::MIN;
+    let error = tokio::time::timeout(
+        Duration::from_secs(8),
+        Box::pin(follower.fixture.run(Arc::clone(&follower.activations))),
+    )
+    .await?
+    .err()
+    .ok_or_else(|| eyre::eyre!("an exhausted replacement budget must stop the writer"))?;
+    Ok((follower, error))
 }
 
 /// Tip reads that answer do not end an outage that a later read of the same
@@ -345,15 +642,7 @@ impl SlowNodeFollower {
         };
         let next = block_at_height(visible_tip.hash.as_bytes(), 3)?;
         let next_tip = BlockId::new(BlockHeight::new(3), BlockHash::from_bytes(next.hash().0));
-        let empty = serde_json::json!({"commitments": {}});
-        let checkpoint = serde_json::json!({
-            "height": next_tip.height.value(),
-            "hash": zinder_core::wire::encode_rpc_block_hash_hex(next_tip.hash),
-            "time": next.header.time.timestamp(),
-            "sapling": empty,
-            "orchard": empty,
-            "ironwood": empty,
-        });
+        let checkpoint = empty_checkpoint(next_tip, &next);
         let checkpoint_read = HeldReply::default();
         let held = checkpoint_read.clone();
         let server = JsonRpcTestServer::start([
@@ -372,7 +661,7 @@ impl SlowNodeFollower {
             Self::REQUEST_TIMEOUT,
         )?);
         fixture.nodes = zinder_source::NodeSet::new(endpoint, []).0;
-        let activations = Self::activations()?;
+        let activations = pre_upgrade_activations()?;
         let config = fixture_writer_config(&fixture)?;
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
@@ -393,24 +682,6 @@ impl SlowNodeFollower {
             next_tip,
             checkpoint_read,
         })
-    }
-
-    fn activations() -> eyre::Result<Arc<zinder_core::NetworkUpgradeActivations>> {
-        use zinder_core::BlockHeight;
-
-        let delayed_upgrades = zinder_testkit::sample_regtest_upgrade_activations()
-            .activations()
-            .iter()
-            .cloned()
-            .map(|mut upgrade| {
-                upgrade.activation_height = BlockHeight::new(1_000);
-                upgrade
-            })
-            .collect();
-        Ok(Arc::new(zinder_core::NetworkUpgradeActivations::new(
-            zinder_core::Network::ZcashRegtest,
-            delayed_upgrades,
-        )?))
     }
 
     /// Opens the store as the fixture's owner with a [`SHORT_WRITER_LEASE`].
@@ -547,6 +818,7 @@ async fn check_postgres_follower_waits_on_rewind(
     .await;
     let readiness_cause = readiness.runtime_readiness().report().cause;
     run_outcome.map_err(|_| eyre::eyre!("the writer kept reporting {readiness_cause:?}"))??;
+    assert_eq!(follower.recorded_reorg_halt().await?, None);
     follower.assert_tip_intact().await
 }
 
@@ -561,16 +833,35 @@ struct RewoundFollower {
 
 impl RewoundFollower {
     async fn start(node_tip: zinder_core::BlockId, label: &str) -> eyre::Result<Self> {
-        Self::start_with(tip_stub(node_tip), label).await
+        let (_, served_block) = rewind_test_chain()?;
+        Self::start_serving(tip_stub(node_tip), &served_block, label).await
     }
 
-    /// Starts a follower whose node answers tip reads with `tip_reply`.
-    async fn start_with(tip_reply: zinder_testkit::JsonRpcStub, label: &str) -> eyre::Result<Self> {
-        let (chain, served_block) = rewind_test_chain()?;
+    /// Starts a writer whose node serves `served_block` at every height.
+    async fn start_serving(
+        tip_reply: zinder_testkit::JsonRpcStub,
+        served_block: &[u8],
+        label: &str,
+    ) -> eyre::Result<Self> {
+        Self::start_with_activations(
+            tip_reply,
+            served_block,
+            label,
+            Arc::new(zinder_testkit::sample_regtest_upgrade_activations()),
+        )
+        .await
+    }
+
+    async fn start_with_activations(
+        tip_reply: zinder_testkit::JsonRpcStub,
+        served_block: &[u8],
+        label: &str,
+        activations: Arc<zinder_core::NetworkUpgradeActivations>,
+    ) -> eyre::Result<Self> {
+        let (chain, _) = rewind_test_chain()?;
         let server =
-            zinder_testkit::JsonRpcTestServer::start([tip_reply, block_stub(&served_block)])?;
+            zinder_testkit::JsonRpcTestServer::start([tip_reply, block_stub(served_block)])?;
         let fixture = postgres_ingest_fixture(None, label, CancellationToken::new(), server)?;
-        let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
         let config = fixture_writer_config(&fixture)?;
         let reorg = zinder_store::CanonicalReorgPolicy::new(
             fixture.command_config.runtime_config.reorg_window_blocks,
@@ -620,6 +911,39 @@ impl RewoundFollower {
             tip_evidence,
         )
         .await
+    }
+
+    fn reader_config(&self) -> zinder_postgres::PostgresReaderConfig {
+        zinder_postgres::PostgresReaderConfig::new(
+            self.config.pool.clone(),
+            Arc::clone(&self.config.blob_store),
+            self.activations.network(),
+        )
+    }
+
+    async fn open_reader(&self) -> eyre::Result<zinder_postgres::PostgresCanonicalReader> {
+        let (reader, _, _) =
+            zinder_postgres::PostgresCanonicalReader::open(self.reader_config()).await?;
+        Ok(reader)
+    }
+
+    /// Returns the reorg halt a newly opened reader of the store reports.
+    async fn recorded_reorg_halt(
+        &self,
+    ) -> eyre::Result<Option<zinder_postgres::PostgresWriterReorgHalt>> {
+        let (_, _, fence) =
+            zinder_postgres::PostgresCanonicalReader::open(self.reader_config()).await?;
+        Ok(fence.reorg_window_exceeded)
+    }
+
+    /// The halt a node branch that leaves the settled tip at block 1 records:
+    /// replacing it reaches depth 3, one block deeper than the window covers.
+    fn settled_fork_halt(&self) -> zinder_postgres::PostgresWriterReorgHalt {
+        zinder_postgres::PostgresWriterReorgHalt {
+            required_depth: 3,
+            configured_window_blocks: self.reorg.reorg_window_blocks(),
+            covered_depth_blocks: 2,
+        }
     }
 
     /// Checks that a successor writer opens the store at block 3, then drops it.

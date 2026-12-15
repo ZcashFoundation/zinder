@@ -25,7 +25,7 @@ use zinder_postgres::{
     PostgresCanonicalReader, PostgresCanonicalWriter, PostgresMempoolDelta,
     PostgresMempoolTransactionLookup, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
     PostgresStoreError, PostgresWriterConfig, PostgresWriterFreshnessPublisher,
-    PostgresWriterUpgradePark, probe_ready_store,
+    PostgresWriterReorgHalt, PostgresWriterUpgradePark, probe_ready_store,
 };
 use zinder_proto::wire::decode_projected_block_nullifiers;
 use zinder_segment_store::{
@@ -55,6 +55,12 @@ mod writer_freshness;
 mod writer_recovery;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
+
+const REORG_HALT: PostgresWriterReorgHalt = PostgresWriterReorgHalt {
+    required_depth: 3,
+    configured_window_blocks: 10,
+    covered_depth_blocks: 2,
+};
 
 struct PostgresTestEnv {
     write_url: SecretString,
@@ -2198,6 +2204,202 @@ async fn a_store_without_the_upgrade_park_table_is_refused() -> Result<()> {
     env.cleanup().await
 }
 
+/// A reorg halt outlives the lease term that recorded it, and a writer that
+/// takes the fence keeps it until it clears it. A writer that lost its lease
+/// can neither record nor clear it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_reorg_halt_outlives_the_lease_term_that_recorded_it() -> Result<()> {
+    let env = PostgresTestEnv::setup("reorg_halt").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let lease_ttl = Duration::from_secs(1);
+    // Reopening under the same owner with a short lease takes a new term.
+    drop(build_fee_test_writer(&env).await?);
+    let writer = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fee-test", 2, lease_ttl),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    let (reader, _, opened) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    assert_eq!(opened.reorg_window_exceeded, None);
+    assert_eq!(writer.reorg_halt().await?, None);
+    assert!(!writer.clear_reorg_halt().await?);
+
+    // Recording publishes no epoch, so readers learn the halt from the row
+    // on a refresh that finds the epoch unchanged.
+    writer.record_reorg_halt(REORG_HALT).await?;
+    let (_, halted) = reader.refresh_snapshot().await?;
+    assert_eq!(halted.epoch, opened.epoch);
+    assert_eq!(halted.reorg_window_exceeded, Some(REORG_HALT));
+    let (_, _, reopened) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    assert_eq!(reopened.reorg_window_exceeded, Some(REORG_HALT));
+
+    // The lease the halt was recorded under expires, and a successor that
+    // takes the fence finds the halt without clearing it.
+    tokio::time::sleep(lease_ttl + Duration::from_millis(300)).await;
+    let successor = PostgresCanonicalWriter::open_ready(
+        env.writer_config("successor", 2, Duration::from_secs(60)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await?;
+    assert_eq!(successor.reorg_halt().await?, Some(REORG_HALT));
+    let (_, after_takeover) = reader.refresh_snapshot().await?;
+    assert_eq!(after_takeover.lease_term, Some(successor.lease_term()));
+    assert_eq!(after_takeover.reorg_window_exceeded, Some(REORG_HALT));
+
+    // The predecessor no longer holds the fence, so its writes fail rather
+    // than pass for recorded, and the halt stays as it was.
+    let deeper = PostgresWriterReorgHalt {
+        required_depth: 12,
+        ..REORG_HALT
+    };
+    assert!(matches!(
+        writer.record_reorg_halt(deeper).await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    assert!(matches!(
+        writer.clear_reorg_halt().await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    let (_, after_stale_writes) = reader.refresh_snapshot().await?;
+    assert_eq!(after_stale_writes.reorg_window_exceeded, Some(REORG_HALT));
+
+    assert!(successor.clear_reorg_halt().await?);
+    let (_, cleared) = reader.refresh_snapshot().await?;
+    assert_eq!(cleared.reorg_window_exceeded, None);
+    assert_eq!(successor.reorg_halt().await?, None);
+    assert!(!successor.clear_reorg_halt().await?);
+    env.cleanup().await
+}
+
+/// A reader never takes back a reorg halt over an older record, such as one
+/// a lagging standby still serves, and refuses over an endpoint whose record
+/// still names a halt a newer record cleared.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_reader_keeps_a_reorg_halt_an_older_record_does_not_name() -> Result<()> {
+    let env = PostgresTestEnv::setup("reorg_halt_revision").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let writer = build_fee_test_writer(&env).await?;
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    writer.record_reorg_halt(REORG_HALT).await?;
+    writer.record_reorg_halt(REORG_HALT).await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.reorg_window_exceeded,
+        Some(REORG_HALT)
+    );
+
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let serve_record = |revision: i64, halt: Option<PostgresWriterReorgHalt>| {
+        let detail = halt.map_or_else(
+            || "NULL, NULL, NULL".to_owned(),
+            |halt| {
+                format!(
+                    "{}, {}, {}",
+                    halt.required_depth, halt.configured_window_blocks, halt.covered_depth_blocks
+                )
+            },
+        );
+        format!(
+            "UPDATE {}.canonical_writer_reorg_halt
+             SET (revision, required_depth, configured_window_blocks, covered_depth_blocks)
+                 = ({revision}, {detail})",
+            env.schema_name
+        )
+    };
+    // An endpoint that serves an older revision naming no halt.
+    client.batch_execute(&serve_record(1, None)).await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.reorg_window_exceeded,
+        Some(REORG_HALT)
+    );
+
+    writer.record_reorg_halt(REORG_HALT).await?;
+    assert!(writer.clear_reorg_halt().await?);
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.reorg_window_exceeded,
+        None
+    );
+
+    // An endpoint that has not replayed the clear still names the halt.
+    client
+        .batch_execute(&serve_record(2, Some(REORG_HALT)))
+        .await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.reorg_window_exceeded,
+        Some(REORG_HALT)
+    );
+    client.batch_execute(&serve_record(3, None)).await?;
+    assert_eq!(
+        reader.refresh_snapshot().await?.1.reorg_window_exceeded,
+        None
+    );
+    driver.abort();
+    env.cleanup().await
+}
+
+/// The reorg halt table is part of the schema: a reader of a store without
+/// it fails instead of reporting no halt, and a writer refuses to open it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_store_without_the_reorg_halt_table_is_refused() -> Result<()> {
+    let env = PostgresTestEnv::setup("reorg_halt_table").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let writer = build_fee_test_writer(&env).await?;
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "DROP TABLE {}.canonical_writer_reorg_halt",
+            env.schema_name
+        ))
+        .await?;
+    assert!(matches!(
+        reader.refresh_snapshot().await,
+        Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "42P01"
+    ));
+    assert!(
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false))
+            .await
+            .is_err()
+    );
+    drop(writer);
+    let refusal = PostgresCanonicalWriter::open_ready(
+        env.writer_config("fee-test", 2, Duration::from_secs(60)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+        &activations,
+    )
+    .await
+    .err()
+    .ok_or_else(|| eyre!("a writer opened a store without the reorg halt table"))?;
+    assert!(
+        matches!(
+            &refusal,
+            PostgresStoreError::AdmissionRefused { reason }
+                if reason.contains("canonical_writer_reorg_halt")
+        ),
+        "{refusal}"
+    );
+    driver.abort();
+    env.cleanup().await
+}
+
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Result<()> {
@@ -2230,12 +2432,20 @@ async fn writer_release_has_a_deadline_when_postgres_holds_the_fence_row() -> Re
 async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
     let env = PostgresTestEnv::setup("missing_metadata").await?;
     let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
+    writer.record_reorg_halt(REORG_HALT).await?;
     let term = i64::try_from(writer.lease_term())?;
     writer.release_lease().await?;
     env.execute_sql("DELETE FROM {schema}.store_metadata WHERE id = 1")
         .await?;
 
     let rebuild = rebuild_catalog_fixture(&env, 2, 22, 2, CURSOR_AUTH_KEY).await;
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM {schema}.canonical_writer_reorg_halt WHERE required_depth = 3"
+        )
+        .await?,
+        1
+    );
     assert_eq!(
         env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
             .await?,
@@ -2252,6 +2462,52 @@ async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
             .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
         Some(PostgresStoreError::AdmissionRefused { .. })
     ));
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_unversioned_store_keeps_its_halt_without_adding_a_freshness_table() -> Result<()> {
+    let env = PostgresTestEnv::setup("halt_without_version").await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
+        .await?;
+    env.execute_sql(
+        "INSERT INTO {schema}.canonical_writer_reorg_halt
+         (id, required_depth, configured_window_blocks, covered_depth_blocks,
+          lease_term, revision, recorded_at)
+         VALUES (1, 3, 10, 2, 1, 1, clock_timestamp())",
+    )
+    .await?;
+    for missing_freshness in [false, true] {
+        if missing_freshness {
+            env.execute_sql("DROP TABLE {schema}.writer_freshness")
+                .await?;
+        }
+        let build = build_fee_test_writer(&env).await;
+        assert!(matches!(
+            build
+                .err()
+                .and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+            Some(PostgresStoreError::AdmissionRefused { .. })
+        ));
+        assert_eq!(
+            env.count_query(
+                "SELECT COUNT(*) FROM {schema}.canonical_writer_reorg_halt WHERE required_depth = 3"
+            )
+            .await?,
+            1
+        );
+        assert_eq!(
+            env.count_query("SELECT COUNT(*) FROM {schema}.canonical_writer_fence")
+                .await?,
+            0
+        );
+        assert_eq!(
+            env.count_query("SELECT COUNT(to_regclass('{schema}.writer_freshness'))")
+                .await?,
+            i64::from(!missing_freshness)
+        );
+    }
     env.cleanup().await
 }
 
@@ -5002,18 +5258,25 @@ async fn reader_refresh_requires_readmission_after_store_rebuilds() -> Result<()
     if let Ok(standby_url) = std::env::var("ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL") {
         replica_admission::verify_lagging_replica(&env, &standby_url).await?;
         replica_admission::verify_standby_reorg_window_raise(&env, &standby_url).await?;
+        replica_admission::verify_standby_reorg_halt(&standby_url).await?;
     }
     env.cleanup().await
 }
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease() -> Result<()> {
+async fn incompatible_canonical_schemas_are_refused_before_ddl_or_lease_acquisition() -> Result<()>
+{
     let env = PostgresTestEnv::setup("schema_version").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    for version in [7, 6, 5] {
+    // A version mismatch must win over missing tables, including the ones
+    // the writer could otherwise create before it takes the lease.
+    env.execute_sql("DROP TABLE {schema}.canonical_writer_reorg_halt, {schema}.writer_freshness")
+        .await?;
+    let current = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
+    for version in (4..=current + 1).rev().filter(|v| *v != current) {
         env.execute_sql(&format!(
             "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
         ))
@@ -5024,9 +5287,14 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
         }
         let mismatch = format!("unsupported schema_version {version}");
         assert!(matches!(
+            probe_ready_store(&env.read_pool_config(), network).await,
+            Err(PostgresStoreError::AdmissionRefused { reason })
+                if reason.contains(&format!("schema_version {version} != "))
+        ));
+        assert!(matches!(
             PostgresCanonicalReader::open(env.reader_config(network, false)).await,
             Err(PostgresStoreError::AdmissionRefused { reason })
-                if reason == format!("{mismatch} != {}", zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)
+                if reason == format!("{mismatch} != {current}")
         ));
         assert!(matches!(
             PostgresCanonicalWriter::open_ready(
@@ -5039,6 +5307,11 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
             .await,
             Err(PostgresStoreError::AdmissionRefused { reason }) if reason == mismatch
         ));
+        let build = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await;
+        assert!(matches!(
+            build.err().and_then(|error| error.downcast::<PostgresStoreError>().ok()),
+            Some(PostgresStoreError::AdmissionRefused { reason }) if reason == mismatch
+        ));
         assert_eq!(
             env.count_query(
                 "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
@@ -5048,6 +5321,15 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
             1,
         );
     }
+    assert_eq!(
+        env.count_query(
+            "SELECT COUNT(*) FROM information_schema.tables
+             WHERE table_schema = '{schema}'
+             AND table_name IN ('writer_freshness', 'canonical_writer_reorg_halt')",
+        )
+        .await?,
+        0,
+    );
     env.cleanup().await
 }
 

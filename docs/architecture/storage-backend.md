@@ -933,7 +933,20 @@ canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
 database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
-`CANONICAL_SCHEMA_FORMAT_VERSION` (9).
+`CANONICAL_SCHEMA_FORMAT_VERSION` (11). The probe, reader, writer, and builder
+refuse other versions before any schema change or lease acquisition.
+The required `canonical_writer_reorg_halt` table keeps a deep-fork halt
+across a writer restart or lease takeover. A missing table fails the read.
+The schema owner grants the writer `SELECT`, `INSERT`, and `UPDATE` on this
+table and grants each reader `SELECT`.
+
+To upgrade from an earlier 0.x layout, build a fresh PostgreSQL canonical
+store and any dependent projections. Keep the previous schema, segment
+blobs, and projections together for rollback. Schedule downtime to drain
+traffic, switch the writer and readers together, and check readiness before
+restoring traffic. Roll back by switching all roles to the previous binaries
+and their matching stores. RocksDB deployments keep their current stores.
+
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 
@@ -1109,7 +1122,9 @@ If row 1 of `store_metadata` is missing, the writer refuses construction
 unless every required table except `canonical_writer_fence` is empty.
 It checks before claiming the lease and again in the reset transaction
 under the fence. The lease commits separately, so a fence alone can remain
-after an interrupted first construction.
+after an interrupted first construction. A halt row alone is enough to
+refuse a reset. The writer only adds a missing `writer_freshness` table
+to a store with a matching schema version.
 
 Construction truncates the canonical tables and resets
 the build metadata in one transaction, with a five-second lock timeout and a
