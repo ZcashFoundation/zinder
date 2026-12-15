@@ -257,7 +257,8 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
 
 async fn run_wallet_load_command(args: LightwalletdWalletLoadArgs) -> Result<(), BenchError> {
     let output = run_lightwalletd_wallet_load(args).await?;
-    emit_report(&output.report, output.report_path.as_deref())
+    emit_report(&output.report, output.report_path.as_deref())?;
+    output.report.require_certified()
 }
 
 async fn run_raw_range_probe_command(args: RawRangeProbeArgs) -> Result<(), BenchError> {
