@@ -42,7 +42,7 @@ use super::{
 const DISCOVERY_WINDOW_BLOCKS: u64 = 2_000;
 /// Deadlines for every setup call. The total stream deadline ends a stream
 /// that keeps delivering messages, which the idle limit never would.
-const SETUP_LIMITS: CallLimits = CallLimits {
+pub(super) const SETUP_LIMITS: CallLimits = CallLimits {
     unary: Duration::from_secs(30),
     stream_open: Duration::from_secs(30),
     stream_idle: Some(Duration::from_secs(30)),
@@ -118,13 +118,13 @@ fn failure_text(failure: &CallFailure) -> String {
 pub(crate) struct ObservedBlock {
     pub(super) height: u64,
     /// RPC byte order hex for a complete hash, or the bytes as sent for a short hash.
-    hash_hex: String,
+    pub(super) hash_hex: String,
 }
 
 impl ObservedBlock {
     const HASH_BYTES: usize = 32;
 
-    fn from_wire(height: u64, hash: &[u8]) -> Result<Self, CallFailure> {
+    pub(super) fn from_wire(height: u64, hash: &[u8]) -> Result<Self, CallFailure> {
         if hash.len() > Self::HASH_BYTES {
             return Err(CallFailure {
                 label: "invalid_block_hash",
@@ -143,7 +143,7 @@ impl ObservedBlock {
     /// Whether `other` is the same block: equal heights and equal 32-byte
     /// hashes. A missing or malformed hash identifies nothing, so two blocks
     /// that both lack one do not match.
-    fn is_same_block_as(&self, other: &Self) -> bool {
+    pub(super) fn is_same_block_as(&self, other: &Self) -> bool {
         self.height == other.height
             && self.hash_hex.len() == 2 * Self::HASH_BYTES
             && self.hash_hex == other.hash_hex

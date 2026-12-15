@@ -52,10 +52,14 @@ const RECEIVE_SLOT_HOLD_SUM: &str = "zinder_grpc_request_receive_slot_hold_durat
 const RECEIVE_SLOT_HOLD_COUNT: &str =
     "zinder_grpc_request_receive_slot_hold_duration_seconds_count";
 const PROXY_CLIENT_ADDRESS_FALLBACKS: &str = "zinder_grpc_proxy_client_address_fallbacks_total";
+const RANGE_ADMISSION_REFUSALS: &str = "zinder_grpc_block_range_admission_refusals_total";
+const FORWARDED_REFUSALS: &str = "zinder_forwarded_read_refusals_total";
+const FORWARDED_WAIT_SUM: &str = "zinder_forwarded_read_wait_duration_seconds_sum";
+const SEGMENT_READ_BYTES: &str = "zinder_store_settled_segment_pread_bytes_total";
 const STALE_TIP_REFUSALS: &str = "zinder_compat_stale_tip_refusals_total";
 
 /// Every counter the observation subtracts, checked for a reset.
-const OBSERVED_COUNTERS: [&str; 22] = [
+const OBSERVED_COUNTERS: [&str; 26] = [
     TREE_STATE_REPLAYED_BLOCKS_COUNT,
     TREE_STATE_REPLAYED_BLOCKS,
     TREE_STATE_READS,
@@ -78,6 +82,10 @@ const OBSERVED_COUNTERS: [&str; 22] = [
     RECEIVE_SLOT_HOLD_COUNT,
     PROXY_CLIENT_ADDRESS_FALLBACKS,
     STALE_TIP_REFUSALS,
+    RANGE_ADMISSION_REFUSALS,
+    FORWARDED_REFUSALS,
+    FORWARDED_WAIT_SUM,
+    SEGMENT_READ_BYTES,
 ];
 
 /// Longest one scrape may take, from connecting to the end of the response.
@@ -95,6 +103,11 @@ const MAX_SCRAPE_BYTES: u64 = 64 * 1024 * 1024;
 /// A server that does not export a metric reports zero for it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ServerObserved {
+    #[serde(skip)]
+    cpu_seconds: Option<f64>,
+    refusals_by_reason: BTreeMap<&'static str, BTreeMap<String, u64>>,
+    forwarded_read_wait_seconds: f64,
+    settled_segment_bytes_read: Option<u64>,
     /// Tree states the server rebuilt by replaying compact blocks. Every
     /// other answered tree state came from a stored checkpoint.
     tree_state_reconstructions: u64,
@@ -159,6 +172,100 @@ pub(crate) struct ReceivePoolUse {
     /// the pool held at each read. It counts the slots held across the
     /// start or end of the run, and never exceeds the pool's size.
     mean_slots_held: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct CpuSeconds {
+    gateway: Option<f64>,
+    reader: Option<f64>,
+    node: Option<f64>,
+}
+
+fn cpu_delta(before: &[MetricSample], after: &[MetricSample]) -> Option<f64> {
+    fn counter(samples: &[MetricSample]) -> Option<&MetricSample> {
+        let mut counters = samples
+            .iter()
+            .filter(|sample| sample.name == "process_cpu_seconds_total");
+        let sample = counters.next()?;
+        (sample.reading.is_finite() && sample.reading >= 0.0 && counters.next().is_none())
+            .then_some(sample)
+    }
+    let start = counter(before)?;
+    let end = counter(after)?;
+    (start.labels == end.labels && end.reading >= start.reading)
+        .then_some(end.reading - start.reading)
+}
+
+struct CpuObservation<'a> {
+    url: &'a str,
+    before: Vec<MetricSample>,
+}
+
+impl<'a> CpuObservation<'a> {
+    async fn start(url: Option<&'a str>) -> Option<Self> {
+        let url = url?;
+        let before = scrape(url).await.ok()?;
+        Some(Self { url, before })
+    }
+
+    async fn finish(observation: Option<Self>) -> Option<f64> {
+        let observation = observation?;
+        cpu_delta(&observation.before, &scrape(observation.url).await.ok()?)
+    }
+}
+
+pub(super) struct StageObservation<'a> {
+    reader: Option<RunObservation>,
+    gateway: Option<CpuObservation<'a>>,
+    node: Option<CpuObservation<'a>>,
+}
+
+impl<'a> StageObservation<'a> {
+    pub(super) async fn start(
+        reader_url: Option<&str>,
+        gateway_url: Option<&'a str>,
+        node_url: Option<&'a str>,
+    ) -> Result<Self, String> {
+        // Start the held-slot sampler only after every opening scrape has
+        // finished. A slow gateway or node endpoint would otherwise add idle
+        // time to the sampler's timeline and dilute mean_slots_held.
+        let (gateway, node) = tokio::join!(
+            CpuObservation::start(gateway_url),
+            CpuObservation::start(node_url),
+        );
+        let reader = match reader_url {
+            Some(url) => RunObservation::start(url).await.map(Some),
+            None => Ok(None),
+        };
+        Ok(Self {
+            reader: reader?,
+            gateway,
+            node,
+        })
+    }
+
+    pub(super) async fn finish(self) -> (Option<ServerObserved>, Option<String>, CpuSeconds) {
+        let ((observed, error), gateway, node) = tokio::join!(
+            async {
+                match self.reader {
+                    Some(reader) => reader.finish().await,
+                    None => (None, None),
+                }
+            },
+            CpuObservation::finish(self.gateway),
+            CpuObservation::finish(self.node),
+        );
+        let reader = observed.as_ref().and_then(|metrics| metrics.cpu_seconds);
+        (
+            observed,
+            error,
+            CpuSeconds {
+                gateway,
+                reader,
+                node,
+            },
+        )
+    }
 }
 
 /// The server's metrics read when a run starts, and the reads of its held
@@ -370,6 +477,13 @@ impl ServerObserved {
         let tree_state_replayed_reads = labeled(TREE_STATE_READS, ("source", "replayed"));
         let counts_reads_by_source = after.iter().any(|sample| sample.name == TREE_STATE_READS);
         Ok(Self {
+            cpu_seconds: cpu_delta(before, after),
+            refusals_by_reason: refusals_by_reason(before, after),
+            forwarded_read_wait_seconds: delta(FORWARDED_WAIT_SUM).max(0.0),
+            settled_segment_bytes_read: after
+                .iter()
+                .any(|sample| sample.name == SEGMENT_READ_BYTES)
+                .then(|| count(SEGMENT_READ_BYTES)),
             tree_state_reconstructions: if counts_reads_by_source {
                 tree_state_replayed_reads
             } else {
@@ -484,6 +598,23 @@ fn peak_bucket(
             (covered >= admissions).then_some(upper)
         })
         .min_by(f64::total_cmp)
+}
+
+fn refusals_by_reason(
+    before: &[MetricSample],
+    after: &[MetricSample],
+) -> BTreeMap<&'static str, BTreeMap<String, u64>> {
+    [
+        ("tree_state", TREE_STATE_REPLAY_REFUSALS, "reason"),
+        ("compact_range", BLOCK_RANGE_REFUSALS, "reason"),
+        ("range_admission", RANGE_ADMISSION_REFUSALS, "reason"),
+        ("forwarded_read", FORWARDED_REFUSALS, "reason"),
+        ("receive_pool_full", RECEIVE_REFUSALS, "pool"),
+        ("stale_tip", STALE_TIP_REFUSALS, "method"),
+    ]
+    .into_iter()
+    .map(|(stage, name, label)| (stage, increases_by_label(before, after, name, label)))
+    .collect()
 }
 
 /// The increase of every series of `name`, by its `label`, leaving out the
@@ -702,6 +833,88 @@ mod tests {
         parse_prometheus_samples(&format!(
             "zinder_grpc_request_receive_slots_held{{pool=\"request\"}} {held}\n"
         ))
+    }
+
+    #[test]
+    fn cpu_delta_requires_a_single_stable_counter() {
+        let start = parse_prometheus_samples("process_cpu_seconds_total 12");
+        for end in [
+            "",
+            "process_cpu_seconds_total 1",
+            "process_cpu_seconds_total NaN",
+            "process_cpu_seconds_total{replica=\"new\"} 13",
+            "process_cpu_seconds_total 13\nprocess_cpu_seconds_total 14",
+        ] {
+            assert_eq!(
+                super::cpu_delta(&start, &parse_prometheus_samples(end)),
+                None
+            );
+        }
+    }
+
+    async fn metrics_endpoint(delta: u32) -> std::io::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/metrics", listener.local_addr()?);
+        tokio::spawn(async move {
+            for reading in [10, 10 + delta] {
+                let (mut socket, _) = listener.accept().await?;
+                let _ = socket.read(&mut [0_u8; 512]).await?;
+                let body = format!(
+                    "HTTP/1.0 200 OK\r\n\r\nprocess_cpu_seconds_total {reading}\n\
+                    zinder_store_settled_segment_pread_bytes_total{{kind=\"shielded\"}} {reading}\n\
+                    zinder_query_tree_state_replay_refusals_total{{reason=\"waiters_full\"}} {reading}\n"
+                );
+                socket.write_all(body.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        Ok(url)
+    }
+
+    #[tokio::test]
+    async fn slot_sampling_excludes_a_slow_opening_gateway_scrape()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reader = metrics_endpoint(2).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}/metrics", listener.local_addr()?);
+        let slow_scrape = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let _ = socket.read(&mut [0_u8; 512]).await?;
+            tokio::time::sleep(super::HELD_SLOTS_READ_INTERVAL).await;
+            let released = std::time::Instant::now();
+            socket
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\nprocess_cpu_seconds_total 1\n")
+                .await?;
+            Ok::<_, std::io::Error>(released)
+        });
+
+        let observation =
+            super::StageObservation::start(Some(&reader), Some(&gateway), None).await?;
+        assert!(observation.gateway.is_some());
+        let sampler = observation.reader.ok_or("no reader metrics")?.held_slots;
+        let released = slow_scrape.await??;
+        assert!(sampler.started >= released);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stage_scrapes_attribute_cpu_and_admission_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reader = metrics_endpoint(2).await?;
+        let gateway = metrics_endpoint(1).await?;
+        let node = metrics_endpoint(3).await?;
+        let observation =
+            super::StageObservation::start(Some(&reader), Some(&gateway), Some(&node)).await?;
+        let (observed, error, cpu) = observation.finish().await;
+        assert_eq!(error, None);
+        assert_eq!(
+            serde_json::to_value(cpu)?,
+            serde_json::json!({"gateway": 1.0, "reader": 2.0, "node": 3.0})
+        );
+        let observed = observed.ok_or("no reader metrics")?;
+        assert_eq!(observed.refusals_by_reason["tree_state"]["waiters_full"], 2);
+        assert_eq!(observed.settled_segment_bytes_read, Some(2));
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,7 @@
+kind: changed
+body: The wallet-restore benchmark now certifies terminal wallet balance and mined history, reports per-method percentiles, refusals, bytes, first-block latency, and optional gateway, reader, and node CPU, and documents an A/A control. A truncated restore can no longer pass as complete.
+time: 2026-12-15T14:04:05Z
+custom:
+    Bump: patch
+    PR: "1348"
+    Upgrade: compatible
