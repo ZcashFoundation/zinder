@@ -1,0 +1,6 @@
+kind: changed
+body: Advance the consensus decoder and test cohort from `zebra-chain` 19.0.0 and `librustzcash` pre-releases to `zebra-chain` 20.0.0 (matching Zebra 8.0.0) and the released `librustzcash` stack (`orchard` 0.17.0, `sapling-crypto` 0.10.0, `zcash_address` 0.15.0, `zcash_keys` 0.18.0, `zcash_primitives` 0.32.0, `zcash_protocol` 0.12.0, `zcash_transparent` 0.13.0). Decoder output, canonical store bytes, wallet projections, and Explorer materialized views are unchanged for existing data, so deployments can upgrade or roll back against the same stores by restarting the binaries.
+time: 2026-12-15T11:32:00Z
+custom:
+    Bump: minor
+    Upgrade: compatible
