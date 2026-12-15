@@ -93,6 +93,10 @@ pub const DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// from the run size, except for one block that spends more.
 const RESOLVE_BATCH_INPUTS: usize = 4_096;
 
+/// Bound the work lost on a restart even when spends have very short scripts.
+/// The block that reaches this many inputs always fits in the run.
+const RUN_INPUTS: usize = 4 * RESOLVE_BATCH_INPUTS;
+
 /// Creating blocks a lookup reads between checks of the resolver's stop
 /// signal.
 const CREATING_BLOCK_READ_HEIGHTS: usize = 32;
@@ -226,6 +230,7 @@ pub struct SpentOutputResolver {
     max_script_bytes: usize,
     max_run_bytes: u64,
     run_bytes_per_block: Option<u64>,
+    run_inputs_per_block: usize,
     outputs: HashMap<TransparentOutPoint, SpentOutput>,
     script_bytes: usize,
     kept_per_height: BTreeMap<BlockHeight, KeptAtHeight>,
@@ -253,6 +258,7 @@ impl SpentOutputResolver {
             max_script_bytes: max_outputs.saturating_mul(CACHED_SCRIPT_BYTES_PER_OUTPUT),
             max_run_bytes: DEFAULT_SPENT_OUTPUT_RUN_MAX_BYTES,
             run_bytes_per_block: None,
+            run_inputs_per_block: 0,
             outputs: HashMap::new(),
             script_bytes: 0,
             kept_per_height: BTreeMap::new(),
@@ -295,8 +301,8 @@ impl SpentOutputResolver {
     /// without recording them.
     ///
     /// `range` spans at most [`MAX_SPENT_OUTPUT_RUN_BLOCKS`] connected
-    /// blocks. The run ends early after the block that reaches the run size,
-    /// so it covers a prefix of `range` that holds at least its first block.
+    /// blocks. The run ends at a whole block when it reaches either its
+    /// input budget or its byte budget. A stop can abandon a partial batch.
     ///
     /// # Errors
     ///
@@ -324,17 +330,18 @@ impl SpentOutputResolver {
         self.walked_through = None;
     }
 
-    /// Shortens `range` to the blocks the last run's size per block says fit
-    /// the run size, so the replay scan does not reconstruct blocks a run
-    /// would drop. Density changes slowly along the chain, and a run that
-    /// misjudges it only ends early or short.
+    /// Predicts the range from the previous run's bytes and inputs per block
+    /// to avoid reconstructing blocks the run would drop. The scan still
+    /// checks both limits in case the density changes.
     fn planned_range(&self, range: BlockHeightRange) -> BlockHeightRange {
         let Some(bytes_per_block) = self.run_bytes_per_block else {
             return range;
         };
+        let by_inputs = RUN_INPUTS.div_ceil(self.run_inputs_per_block.max(1));
         let blocks = self
             .max_run_bytes
             .div_ceil(bytes_per_block.max(1))
+            .min(by_inputs as u64)
             .clamp(1, u64::from(MAX_SPENT_OUTPUT_RUN_BLOCKS));
         let end = u64::from(range.start.value()).saturating_add(blocks - 1);
         let end = u32::try_from(end).map_or(range.end, |end| BlockHeight::new(end).min(range.end));
@@ -607,13 +614,15 @@ fn resolve_spent_output_run<S: SpentOutputSource>(
     }
     let mut blocks = Vec::new();
     let mut transaction_bytes = 0_u64;
+    let mut inputs = 0_usize;
     let max_run_bytes = resolver.max_run_bytes;
     let planned = resolver.planned_range(range);
     let stopping = &*resolver;
     source.visit_blocks_in_range(planned, &mut |block| {
         transaction_bytes = transaction_bytes.saturating_add(block_transaction_bytes(&block));
+        inputs = inputs.saturating_add(block_spent_outpoints(&block).count());
         blocks.push(block);
-        if transaction_bytes >= max_run_bytes || stopping.stop_requested() {
+        if inputs >= RUN_INPUTS || transaction_bytes >= max_run_bytes || stopping.stop_requested() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -644,6 +653,11 @@ fn resolve_spent_output_run<S: SpentOutputSource>(
     )?;
     blocks.truncate(records.len());
     if !records.is_empty() {
+        // A byte limit or cancellation can leave scanned blocks unencoded.
+        let encoded_inputs =
+            counts.in_run + counts.from_cache + counts.from_canonical + counts.below_retained_floor;
+        resolver.run_inputs_per_block =
+            usize::try_from(encoded_inputs).unwrap_or(usize::MAX) / records.len();
         resolver.run_bytes_per_block = u64::try_from(records.len())
             .ok()
             .map(|count| run_bytes / count);
@@ -2245,6 +2259,12 @@ mod tests {
         resolver.run_bytes_per_block = Some(0);
         assert_eq!(resolver.planned_range(range(10, 2_000)), range(10, 1_009));
         resolver.run_bytes_per_block = Some(5_000);
+        assert_eq!(resolver.planned_range(range(10, 2_000)), range(10, 10));
+        resolver.run_inputs_per_block = 4_096;
+        assert_eq!(resolver.planned_range(range(10, 2_000)), range(10, 10));
+        resolver.run_bytes_per_block = Some(1);
+        assert_eq!(resolver.planned_range(range(10, 2_000)), range(10, 13));
+        resolver.run_inputs_per_block = RUN_INPUTS + 1;
         assert_eq!(resolver.planned_range(range(10, 2_000)), range(10, 10));
     }
 

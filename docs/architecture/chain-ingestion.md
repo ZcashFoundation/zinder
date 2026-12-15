@@ -620,11 +620,14 @@ block. A RocksDB writer commits each run through its command queue between
 live commits. On PostgreSQL the pass commits each run on its own connection
 and holds the writer's fence only for a final check and `COMMIT`, which
 orders it with block commits
-([PostgreSQL spent outputs](storage-backend.md#postgresql-spent-outputs)). A run also ends after the block that brings its
-transactions and recorded rows to 64 MiB, so dense blocks and blocks that
-spend long scripts make shorter runs, and each run reads only the blocks the
-previous run's size per block says fit, at most eight blocks ahead of the one
-it measures. A run resolves its spends in batches
+([PostgreSQL spent outputs](storage-backend.md#postgresql-spent-outputs)).
+
+A run ends after the first block that brings it to 16,384 spent inputs or
+64 MiB of transactions and recorded rows. Both limits keep a whole block
+together. The input limit bounds how much resolution a restart can lose
+even when scripts are short. The pass plans the next range from the previous
+run's bytes and inputs per block and reads ahead by at most eight blocks.
+A run resolves its spends in batches
 that end at the block bringing a batch to 4,096 inputs, so it holds the spent
 outputs of one batch at a time. A RocksDB writer serves its queue even without
 `ingest_control.listen_addr`. The pass finds each
