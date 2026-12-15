@@ -408,9 +408,24 @@ impl BuildProgressState {
     }
 }
 
-struct LeaseHeartbeatGuard {
+pub(crate) struct LeaseHeartbeatGuard {
     stop_tx: watch::Sender<bool>,
+    lost_rx: watch::Receiver<Option<(u64, String)>>,
     handle: tokio::task::JoinHandle<()>,
+}
+
+impl LeaseHeartbeatGuard {
+    pub(crate) fn lost_fence(&self) -> Option<PostgresStoreError> {
+        self.lost_rx
+            .borrow()
+            .as_ref()
+            .map(
+                |(expected_term, reason)| PostgresStoreError::WriterFenceLost {
+                    expected_term: *expected_term,
+                    reason: reason.clone(),
+                },
+            )
+    }
 }
 
 impl Drop for LeaseHeartbeatGuard {
@@ -420,12 +435,13 @@ impl Drop for LeaseHeartbeatGuard {
     }
 }
 
-fn spawn_wallet_lease_heartbeat(
+pub(crate) fn spawn_wallet_lease_heartbeat(
     pool_config: PostgresPoolConfig,
     fence: PostgresWalletWriterFence,
     lease_ttl: Duration,
 ) -> LeaseHeartbeatGuard {
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (lost_tx, lost_rx) = watch::channel(None);
     let interval = (lease_ttl / 3).max(Duration::from_millis(250));
     let handle = tokio::spawn(async move {
         loop {
@@ -443,13 +459,22 @@ fn spawn_wallet_lease_heartbeat(
                     %err,
                     "background wallet writer lease renewal failed"
                 );
-                if matches!(err, PostgresStoreError::WriterFenceLost { .. }) {
+                if let PostgresStoreError::WriterFenceLost {
+                    expected_term,
+                    reason,
+                } = err
+                {
+                    let _ = lost_tx.send(Some((expected_term, reason)));
                     return;
                 }
             }
         }
     });
-    LeaseHeartbeatGuard { stop_tx, handle }
+    LeaseHeartbeatGuard {
+        stop_tx,
+        lost_rx,
+        handle,
+    }
 }
 
 async fn release_fence_after_build(
@@ -1059,7 +1084,7 @@ fn verify_final_ready_evidence(
     Ok(())
 }
 
-fn replay_block_id(replay: &ValidatedCanonicalBlockReplay) -> BlockId {
+pub(crate) fn replay_block_id(replay: &ValidatedCanonicalBlockReplay) -> BlockId {
     let header = &replay.facts().block_header;
     BlockId::new(header.height, header.block_hash)
 }

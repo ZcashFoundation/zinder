@@ -189,10 +189,35 @@ impl PostgresWalletSnapshot {
     ///
     /// Multi-read planning passes must use this method because separate
     /// [`WalletTransitionRead`] calls on [`Self`] do not share one database
-    /// snapshot. `read_transaction` may retry `body` once on PostgreSQL
+    /// snapshot. `read_transaction_async` may retry `body` once on PostgreSQL
     /// serialization failure (`SQLSTATE 40001`) within the pool's read
     /// deadline, so `body` must be idempotent and free of external side
     /// effects.
+    pub async fn read_transaction_async<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        let target = ForkTarget {
+            schema: self.pool.schema_name().to_owned(),
+            expected_network: self.admitted_control.network,
+            pinned_tip: self.pinned_tip,
+            expected_build_state: read::ExpectedBuildState::Ready,
+        };
+        target
+            .run_read_transaction(
+                (&self.pool, &self.runtime),
+                &self.admitted_control,
+                "executing wallet read transaction",
+                body,
+            )
+            .await
+    }
+
+    /// Synchronous equivalent of [`Self::read_transaction_async`].
     ///
     /// Call from a blocking thread (`tokio::task::spawn_blocking`) when inside
     /// an async Tokio context.
@@ -204,28 +229,7 @@ impl PostgresWalletSnapshot {
             + Clone
             + 'static,
     {
-        let schema = self.pool.schema_name().to_owned();
-        let runtime = self.runtime.clone();
-        let control = self.admitted_control.clone();
-        let pinned_tip = self.pinned_tip;
-        self.runtime.block_on(self.pool.with_read_transaction(
-            "executing wallet read transaction",
-            move |txn| {
-                let body = body.clone();
-                let target = ForkTarget {
-                    schema: schema.clone(),
-                    expected_network: control.network,
-                    pinned_tip,
-                    expected_build_state: read::ExpectedBuildState::Ready,
-                };
-                let runtime = runtime.clone();
-                Box::pin(async move {
-                    let outcome =
-                        run_bridged_read_txn(&txn, &target, &runtime, &control, body).await?;
-                    Ok((txn, outcome))
-                })
-            },
-        ))
+        self.runtime.block_on(self.read_transaction_async(body))
     }
 
     /// Asynchronous equivalent of [`WalletTransitionRead::read_encoded`].
@@ -801,26 +805,19 @@ impl PostgresWalletBuildSession {
             + Clone
             + 'static,
     {
-        let schema = self.pool.schema_name().to_owned();
-        let runtime = self.runtime.clone();
-        let control = self.control.clone();
-        let pinned_tip = self.pinned_tip;
-        self.pool
-            .with_read_transaction("executing wallet cold-build read transaction", move |txn| {
-                let body = body.clone();
-                let target = ForkTarget {
-                    schema: schema.clone(),
-                    expected_network: control.network,
-                    pinned_tip,
-                    expected_build_state: read::ExpectedBuildState::Building,
-                };
-                let runtime = runtime.clone();
-                Box::pin(async move {
-                    let outcome =
-                        run_bridged_read_txn(&txn, &target, &runtime, &control, body).await?;
-                    Ok((txn, outcome))
-                })
-            })
+        let target = ForkTarget {
+            schema: self.pool.schema_name().to_owned(),
+            expected_network: self.control.network,
+            pinned_tip: self.pinned_tip,
+            expected_build_state: read::ExpectedBuildState::Building,
+        };
+        target
+            .run_read_transaction(
+                (&self.pool, &self.runtime),
+                &self.control,
+                "executing wallet cold-build read transaction",
+                body,
+            )
             .await
     }
 
@@ -1070,6 +1067,18 @@ impl PostgresWalletStore {
         self.fence = fence;
     }
 
+    /// Asynchronous equivalent of [`Self::read_transaction`].
+    pub async fn read_transaction_async<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        self.snapshot.read_transaction_async(body).await
+    }
+
     /// Executes `body` inside one `REPEATABLE READ READ ONLY` transaction on
     /// the underlying snapshot.
     ///
@@ -1230,6 +1239,35 @@ struct ForkTarget {
 }
 
 impl ForkTarget {
+    async fn run_read_transaction<T, F>(
+        &self,
+        (pool, runtime): (&PostgresClientPool, &Handle),
+        control: &WalletStoreControlRecord,
+        operation: &'static str,
+        body: F,
+    ) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        let target = self.clone();
+        let runtime = runtime.clone();
+        let control = control.clone();
+        pool.with_read_transaction(operation, move |txn| {
+            let body = body.clone();
+            let target = target.clone();
+            let runtime = runtime.clone();
+            Box::pin(async move {
+                let outcome = run_bridged_read_txn(&txn, &target, &runtime, &control, body).await?;
+                Ok((txn, outcome))
+            })
+        })
+        .await
+    }
+
     fn read_ctx<'a>(
         &'a self,
         txn: &'a Transaction<'a>,

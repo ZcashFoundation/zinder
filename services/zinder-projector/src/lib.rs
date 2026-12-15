@@ -24,5 +24,8 @@ pub mod recovery_archive;
 /// Bounded PostgreSQL wallet projection cold build from an admitted canonical snapshot.
 pub mod postgres_build;
 
+/// Bounded PostgreSQL wallet projection continuous follow loop.
+pub mod postgres_follow;
+
 /// Reusable runtime entrypoints, configuration, and backup CLI helpers.
 pub mod runtime;

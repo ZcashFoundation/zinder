@@ -1218,3 +1218,5 @@ with `PostgresStoreError::InvalidRequest`. Wallet adapter failures surface as
 `PostgresStoreError::WalletContract`, `WalletSnapshotInvalidated`,
 `WalletWriterGenerationMismatch`, `WalletTransitionRejected`, and
 `WalletProjectionCorrupt`.
+
+The PostgreSQL follower (`PostgresWalletFollowSession`) keeps a READY wallet at the canonical tip under its own `wallet_writer_fence`. Each transition plans from the wallet's admitted source position, applies an append, a reorg rollback plus winning-branch replay, or a settlement in one fenced transaction, publishes the next READY evidence with a compare-and-swap writer generation, and prunes displaced live blocks after commit. It parks without mutating the wallet when the canonical event floor has passed its cursor (`WalletRebuildRequired`) or a transition exceeds the logical-byte limit, and it resumes from the last READY generation after a restart. A lost commit response is resolved by re-admitting the wallet and adopting the transition when it is durable.

@@ -45,8 +45,9 @@ use crate::reader_archive::{
     ArchiveReadIdentity, DisplacedRootPageQuery, WalletChainEventHistoryQuery,
     read_displaced_block_archive_coverage, read_displaced_block_by_hash,
     read_displaced_block_count, read_displaced_block_summary_page,
-    read_wallet_chain_event_history_txn, read_wallet_chain_event_resume_point_txn,
-    resolve_wallet_chain_event_stream_start_txn, search_displaced_roots_page,
+    read_retained_visible_events_after_txn, read_wallet_chain_event_history_txn,
+    read_wallet_chain_event_resume_point_txn, resolve_wallet_chain_event_stream_start_txn,
+    search_displaced_roots_page,
 };
 use crate::reader_segments::{
     EncodedRangeAccumulator, PlannedEncodedSection, ReplayBlockCommitments, SegmentIndexCache,
@@ -2324,6 +2325,38 @@ impl PostgresCanonicalSnapshot {
                     )
                     .await?;
                     Ok((txn, page))
+                })
+            })
+            .await
+    }
+
+    /// Reads up to `max_events` retained visible `chain_event` envelopes strictly
+    /// after `after_event_sequence` within this snapshot's pinned fence.
+    ///
+    /// Fails with [`PostgresStoreError::EventCursorExpired`] when
+    /// `after_event_sequence + 1` falls below `oldest_retained_event_sequence`.
+    pub async fn retained_chain_events_after(
+        &self,
+        after_event_sequence: u64,
+        max_events: NonZeroU32,
+    ) -> Result<Vec<ChainEventEnvelope>, PostgresStoreError> {
+        let schema = self.schema().to_owned();
+        let pin = self.snapshot_pin();
+        let identity = self.archive_identity();
+        self.shared
+            .pool
+            .with_read_transaction("reading retained visible chain events", move |txn| {
+                Box::pin(async move {
+                    verify_pinned_branch_in_txn(&txn, &schema, &pin).await?;
+                    let events = read_retained_visible_events_after_txn(
+                        &txn,
+                        &schema,
+                        &identity,
+                        after_event_sequence,
+                        max_events,
+                    )
+                    .await?;
+                    Ok((txn, events))
                 })
             })
             .await
