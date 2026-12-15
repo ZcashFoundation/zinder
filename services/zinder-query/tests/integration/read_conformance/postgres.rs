@@ -66,6 +66,7 @@ use super::{
 };
 
 mod transaction_work;
+mod wallet_pairing;
 
 const DATABASE_URL_VARIABLE: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 

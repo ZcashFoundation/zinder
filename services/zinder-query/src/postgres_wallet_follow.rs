@@ -21,13 +21,20 @@
 //!    reports `serving_pair_stale` when lag exceeds the replica lag threshold);
 //!    past the ceiling, readiness reports `503`. No `IngestControl` input is
 //!    used on `PostgreSQL`.
+//!
+//! A candidate pair that admission rejects is classified before it is retried
+//! (see `PairFailureClass`). A rejection that no later poll can clear fails
+//! the open or the follow loop with [`ReadinessCause::SchemaMismatch`]. A
+//! rejection that a wallet or canonical catch-up could clear is retried, and
+//! escalates to the same refusal once the same wallet source has been rejected
+//! `PAIR_REJECTION_ESCALATION_THRESHOLD` times in a row.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{fmt::Write as _, future::Future, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::{task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
-use zinder_core::{ChainEpoch, Network};
+use zinder_core::{ChainEpoch, ChainEpochId, Network};
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig,
     PostgresReaderConfig, PostgresStoreError, PostgresWalletSnapshot, PostgresWriterFenceStatus,
@@ -38,12 +45,21 @@ use zinder_store::{CanonicalActivationSchedule, CanonicalReorgPolicy};
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 
 use crate::{
-    PostgresCanonicalReader, PostgresWalletReader, QueryError, WalletServingPairUpdateError,
-    WalletServingPairUpdater, WalletServingReadPair, WalletServingReadiness,
-    open_postgres_canonical,
+    PostgresCanonicalReader, PostgresWalletReader, QueryError, WalletServingAdmissionError,
+    WalletServingPairUpdateError, WalletServingPairUpdater, WalletServingReadPair,
+    WalletServingReadiness, open_postgres_canonical,
 };
 
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Consecutive admission rejections of one wallet source after which the
+/// rejection is treated as permanent.
+///
+/// A wallet source that is still converging can be rejected once or twice
+/// while the canonical snapshot and the wallet READY evidence settle. A wallet
+/// source that stays rejected through this many polls was built from a
+/// different canonical lineage.
+const PAIR_REJECTION_ESCALATION_THRESHOLD: u32 = 3;
 
 /// Policy bounds governing `PostgreSQL` wallet-pair convergence and readiness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +89,201 @@ pub enum PostgresWalletFollowError {
     /// The serving slot refused the replacement pair.
     #[error("converged PostgreSQL wallet pair could not replace the served pair: {0}")]
     PairReplacement(#[from] WalletServingPairUpdateError),
+    /// The wallet projection and the canonical store cannot form a serving
+    /// pair, and no later poll will change that.
+    #[error(
+        "PostgreSQL wallet projection and canonical store cannot form a serving pair \
+         ({consecutive_failures} consecutive refusals): {cause}{}",
+        admission_source_detail(.cause)
+    )]
+    PairInadmissible {
+        /// The admission rule that refused the pair.
+        cause: WalletServingAdmissionError,
+        /// Consecutive refusals of the same wallet source, this one included.
+        consecutive_failures: u32,
+    },
+}
+
+/// Names both source identities of a [`WalletServingAdmissionError::WalletSourceMismatch`].
+fn admission_source_detail(cause: &WalletServingAdmissionError) -> String {
+    let mut detail = String::new();
+    if let WalletServingAdmissionError::WalletSourceMismatch { canonical, wallet } = cause {
+        let _ = write!(
+            detail,
+            " (canonical source {canonical:?}, wallet source {wallet:?})"
+        );
+    }
+    detail
+}
+
+/// Why a candidate pair could not be built.
+#[derive(Debug)]
+enum PairBuildError {
+    /// The wallet snapshot could not be wrapped as a reader.
+    WalletReader(QueryError),
+    /// Admission rejected the canonical and wallet readers as one pair.
+    Admission(WalletServingAdmissionError),
+}
+
+/// How a failed pair build is handled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PairFailureClass {
+    /// A later poll can clear it without anything being wrong. Retried
+    /// without counting toward escalation.
+    Retryable,
+    /// A catch-up could clear it, but the same rejection of the same wallet
+    /// source is a fault. Retried until the escalation threshold.
+    Escalating,
+    /// No later poll can clear it. Refused on first sight.
+    Fatal,
+}
+
+impl PairBuildError {
+    const fn class(&self) -> PairFailureClass {
+        match self {
+            Self::WalletReader(_) => PairFailureClass::Retryable,
+            Self::Admission(cause) => classify_admission(cause),
+        }
+    }
+
+    fn refusal(self, consecutive_failures: u32) -> PostgresWalletFollowError {
+        match self {
+            Self::WalletReader(error) => PostgresWalletFollowError::Publish(error),
+            Self::Admission(cause) => PostgresWalletFollowError::PairInadmissible {
+                cause,
+                consecutive_failures,
+            },
+        }
+    }
+}
+
+/// Classifies one admission rejection of a canonical snapshot that
+/// `snapshot_at_epoch` returned successfully at the wallet's READY epoch.
+///
+/// A reorg that displaced the epoch would have failed that call with
+/// `SnapshotInvalidated`, so a rejection here is not a reorg race.
+const fn classify_admission(cause: &WalletServingAdmissionError) -> PairFailureClass {
+    match cause {
+        // The two stores committed to different networks, or the canonical
+        // fence names a replay contract this binary cannot read. Neither
+        // changes while the stores stay as they are.
+        WalletServingAdmissionError::NetworkMismatch { .. }
+        | WalletServingAdmissionError::CanonicalFenceMismatch => PairFailureClass::Fatal,
+        // The wallet READY identity differs from the canonical identity at
+        // the same epoch: a projection still settling, or a wallet built from
+        // another canonical lineage. Only repetition tells them apart. A
+        // schedule that is not admitted yet can clear when the writer admits
+        // it.
+        WalletServingAdmissionError::WalletSourceMismatch { .. }
+        | WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted => {
+            PairFailureClass::Escalating
+        }
+    }
+}
+
+/// What to do about one rejected candidate pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PairRejection {
+    /// Keep the prior pair, or keep waiting at open, and try again.
+    Retry { consecutive_failures: u32 },
+    /// Stop following and withdraw readiness.
+    Refuse { consecutive_failures: u32 },
+}
+
+/// Counts consecutive admission rejections of one wallet source.
+#[derive(Debug, Default)]
+struct PairRejectionTracker {
+    rejected_source: Option<WalletCanonicalSourceIdentity>,
+    consecutive_failures: u32,
+}
+
+impl PairRejectionTracker {
+    /// Records one rejection of the candidate built from `wallet_source` and
+    /// decides whether to retry or refuse.
+    fn judge(
+        &mut self,
+        wallet_source: WalletCanonicalSourceIdentity,
+        class: PairFailureClass,
+    ) -> PairRejection {
+        if class == PairFailureClass::Retryable {
+            return PairRejection::Retry {
+                consecutive_failures: self.consecutive_failures,
+            };
+        }
+        if self.rejected_source == Some(wallet_source) {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        } else {
+            self.rejected_source = Some(wallet_source);
+            self.consecutive_failures = 1;
+        }
+        let consecutive_failures = self.consecutive_failures;
+        if class == PairFailureClass::Fatal
+            || consecutive_failures >= PAIR_REJECTION_ESCALATION_THRESHOLD
+        {
+            PairRejection::Refuse {
+                consecutive_failures,
+            }
+        } else {
+            PairRejection::Retry {
+                consecutive_failures,
+            }
+        }
+    }
+
+    /// Forgets prior rejections after a pair was admitted or the wallet
+    /// caught up to the served pair.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn log_pair_rejection(error: &PairBuildError, epoch_id: ChainEpochId, rejection: PairRejection) {
+    let (outcome, consecutive_failures) = match rejection {
+        PairRejection::Retry {
+            consecutive_failures,
+        } => ("retrying", consecutive_failures),
+        PairRejection::Refuse {
+            consecutive_failures,
+        } => ("refusing", consecutive_failures),
+    };
+    match error {
+        PairBuildError::Admission(WalletServingAdmissionError::WalletSourceMismatch {
+            canonical,
+            wallet,
+        }) => tracing::warn!(
+            target: "zinder::postgres_wallet",
+            event = "postgres_wallet_source_mismatch",
+            epoch_id = epoch_id.value(),
+            canonical_source = ?canonical,
+            wallet_source = ?wallet,
+            consecutive_failures,
+            outcome,
+            "PostgreSQL wallet READY source does not match the canonical store at the wallet epoch"
+        ),
+        PairBuildError::Admission(cause) => tracing::warn!(
+            target: "zinder::postgres_wallet",
+            event = "postgres_wallet_pair_rejected",
+            epoch_id = epoch_id.value(),
+            error = %cause,
+            consecutive_failures,
+            outcome,
+            "PostgreSQL wallet and canonical snapshots were rejected as a serving pair"
+        ),
+        PairBuildError::WalletReader(cause) => tracing::debug!(
+            target: "zinder::postgres_wallet",
+            event = "postgres_wallet_reader_unavailable",
+            epoch_id = epoch_id.value(),
+            error = %cause,
+            outcome,
+            "PostgreSQL wallet snapshot could not be wrapped as a reader"
+        ),
+    }
+}
+
+fn publish_schema_mismatch(readiness: &WalletServingReadiness) {
+    readiness
+        .canonical_admission()
+        .publish_admission(ReadinessState::not_ready(ReadinessCause::SchemaMismatch));
 }
 
 /// Initial converged `PostgreSQL` canonical and wallet-projection state.
@@ -115,12 +326,18 @@ pub struct PostgresWalletRefresh {
 /// Waits while either store is still constructing (`StoreNotReady`) or
 /// experiencing transient read/connection errors, publishing `syncing`
 /// storage admission. Fatal network, schema, reorg-window, or history-coverage
-/// refusals fail closed immediately.
+/// refusals fail closed immediately. So does a canonical replay-contract or
+/// network mismatch between the two stores, and a wallet READY source that
+/// pair admission rejects
+/// `PAIR_REJECTION_ESCALATION_THRESHOLD` times in a row at the same source,
+/// which is a wallet built from another canonical lineage. Those publish
+/// [`ReadinessCause::SchemaMismatch`] instead of waiting in `syncing`.
 ///
 /// # Errors
 ///
 /// Returns [`PostgresWalletFollowError`] when either store refuses the reader
-/// for good.
+/// for good, or [`PostgresWalletFollowError::PairInadmissible`] when the two
+/// stores can never form a serving pair.
 pub async fn open_postgres_wallet_serving_pair(
     canonical_config: &PostgresReaderConfig,
     wallet_pool_config: &PostgresPoolConfig,
@@ -139,22 +356,27 @@ pub async fn open_postgres_wallet_serving_pair(
 
     let retry_delay =
         OPEN_RETRY_INTERVAL.min(policy.catchup_interval.max(Duration::from_millis(1)));
+    let mut rejections = PairRejectionTracker::default();
     let pair = loop {
         let ready_evidence = wallet_snapshot
             .ready_evidence()
             .map_err(PostgresWalletFollowError::WalletStore)?;
         let e_w = ready_evidence.source_position.chain_epoch_id;
+        let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(ready_evidence);
         match canonical_reader.snapshot_at_epoch(e_w).await {
             Ok((canonical_at_ew, _)) => match build_serving_pair(canonical_at_ew, &wallet_snapshot)
             {
                 Ok(pair) => break Arc::new(pair),
                 Err(error) => {
-                    tracing::debug!(
-                        target: "zinder::postgres_wallet",
-                        %error,
-                        epoch_id = e_w.value(),
-                        "wallet and canonical snapshots did not form a valid pair yet; retrying"
-                    );
+                    let rejection = rejections.judge(wallet_source, error.class());
+                    log_pair_rejection(&error, e_w, rejection);
+                    if let PairRejection::Refuse {
+                        consecutive_failures,
+                    } = rejection
+                    {
+                        publish_schema_mismatch(readiness);
+                        return Err(error.refusal(consecutive_failures));
+                    }
                 }
             },
             Err(error) if is_transient_store_error(&error) => {
@@ -220,6 +442,7 @@ struct WalletRefreshState {
     canonical_reader: PgCanonicalReader,
     wallet_snapshot: PostgresWalletSnapshot,
     serving_slot: WalletServingPairUpdater,
+    rejections: PairRejectionTracker,
 }
 
 struct WalletRefreshRunner {
@@ -254,6 +477,7 @@ impl WalletRefreshRunner {
                 canonical_reader: refresh.canonical_reader,
                 wallet_snapshot: refresh.wallet_snapshot,
                 serving_slot: refresh.serving_slot,
+                rejections: PairRejectionTracker::default(),
             },
             readiness,
             tracker,
@@ -388,9 +612,16 @@ impl WalletRefreshState {
             .map_err(PostgresWalletFollowError::WalletStore)?;
         let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet_evidence);
 
-        let served_pair = self
+        let served_pair = match self
             .maybe_publish_pair(&active_pair, &canonical_head, wallet_source, readiness)
-            .await?;
+            .await
+        {
+            Ok(served_pair) => served_pair,
+            Err(error @ PostgresWalletFollowError::PairInadmissible { .. }) => {
+                return Ok(RefreshAttempt::FatalSchema { error });
+            }
+            Err(error) => return Err(error),
+        };
 
         Ok(RefreshAttempt::ConvergedCandidate {
             served_pair,
@@ -401,7 +632,7 @@ impl WalletRefreshState {
     }
 
     async fn maybe_publish_pair(
-        &self,
+        &mut self,
         active_pair: &Arc<WalletServingReadPair>,
         canonical_head: &PostgresCanonicalSnapshot,
         wallet_source: WalletCanonicalSourceIdentity,
@@ -421,6 +652,7 @@ impl WalletRefreshState {
         let should_rebuild =
             wallet_changed || schedule_changed || active_pair.has_missing_table_file();
         if !should_rebuild {
+            self.rejections.clear();
             return Ok(Arc::clone(active_pair));
         }
 
@@ -437,6 +669,7 @@ impl WalletRefreshState {
             Ok((canonical_at_ew, _)) => {
                 match build_serving_pair(canonical_at_ew, &self.wallet_snapshot) {
                     Ok(new_pair) => {
+                        self.rejections.clear();
                         let new_pair = Arc::new(new_pair);
                         let _released = self.serving_slot.publish(Arc::clone(&new_pair))?;
                         readiness
@@ -445,13 +678,14 @@ impl WalletRefreshState {
                         Ok(new_pair)
                     }
                     Err(error) => {
-                        tracing::debug!(
-                            target: "zinder::postgres_wallet",
-                            %error,
-                            epoch_id = wallet_epoch.value(),
-                            "candidate PostgreSQL wallet pair failed admission; retaining prior pair"
-                        );
-                        Ok(Arc::clone(active_pair))
+                        let rejection = self.rejections.judge(wallet_source, error.class());
+                        log_pair_rejection(&error, wallet_epoch, rejection);
+                        match rejection {
+                            PairRejection::Retry { .. } => Ok(Arc::clone(active_pair)),
+                            PairRejection::Refuse {
+                                consecutive_failures,
+                            } => Err(error.refusal(consecutive_failures)),
+                        }
                     }
                 }
             }
@@ -474,13 +708,14 @@ impl WalletRefreshState {
 fn build_serving_pair(
     canonical_at_ew: PostgresCanonicalSnapshot,
     wallet_snapshot: &PostgresWalletSnapshot,
-) -> Result<WalletServingReadPair, QueryError> {
-    let wallet_reader =
-        PostgresWalletReader::new(wallet_snapshot.clone()).map_err(QueryError::wallet_read)?;
-    WalletServingReadPair::new(
+) -> Result<WalletServingReadPair, PairBuildError> {
+    let wallet_reader = PostgresWalletReader::new(wallet_snapshot.clone())
+        .map_err(|error| PairBuildError::WalletReader(QueryError::wallet_read(error)))?;
+    WalletServingReadPair::try_new(
         Arc::new(PostgresCanonicalReader::new(canonical_at_ew)),
         Arc::new(wallet_reader),
     )
+    .map_err(PairBuildError::Admission)
 }
 
 async fn open_ready_wallet_snapshot(

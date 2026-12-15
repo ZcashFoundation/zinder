@@ -129,12 +129,21 @@ impl WalletServingReadPair {
         canonical: Arc<dyn CanonicalReader>,
         wallet: Arc<dyn WalletProjectionReader>,
     ) -> Result<Self, QueryError> {
+        Self::try_new(canonical, wallet).map_err(|error| pair_admission_query_error(&error))
+    }
+
+    /// Creates an immutable pair like [`Self::new`], keeping the typed
+    /// admission failure so a follower can tell a retryable convergence gap
+    /// from a permanent refusal.
+    pub(crate) fn try_new(
+        canonical: Arc<dyn CanonicalReader>,
+        wallet: Arc<dyn WalletProjectionReader>,
+    ) -> Result<Self, WalletServingAdmissionError> {
         let chain_epoch = Self::validate_admission(
             CanonicalAdmission::of(canonical.as_ref()),
             wallet.network(),
             wallet.ready_evidence(),
-        )
-        .map_err(|error| pair_admission_query_error(&error))?;
+        )?;
         let wallet_source =
             WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
         Self::admitted(canonical, Some(wallet), chain_epoch, wallet_source)
@@ -150,6 +159,7 @@ impl WalletServingReadPair {
             Self::admitted_canonical_source(CanonicalAdmission::of(canonical.as_ref()))
                 .map_err(|error| pair_admission_query_error(&error))?;
         Self::admitted(canonical, None, chain_epoch, canonical_source)
+            .map_err(|error| pair_admission_query_error(&error))
     }
 
     fn admitted(
@@ -157,15 +167,11 @@ impl WalletServingReadPair {
         wallet: Option<Arc<dyn WalletProjectionReader>>,
         chain_epoch: ChainEpoch,
         wallet_source: WalletCanonicalSourceIdentity,
-    ) -> Result<Self, QueryError> {
+    ) -> Result<Self, WalletServingAdmissionError> {
         let network_upgrade_activations = canonical
             .network_upgrade_schedule()
             .map(|schedule| schedule.activations().clone())
-            .ok_or_else(|| {
-                pair_admission_query_error(
-                    &WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted,
-                )
-            })?;
+            .ok_or(WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted)?;
         Ok(Self {
             canonical_fence: canonical.event_fence(),
             wallet_source,

@@ -14,8 +14,12 @@ use zinder_runtime::{Readiness, ReadinessCause, ReadinessInput};
 use zinder_store::CanonicalEventFence;
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 
-use super::{EvaluationSnapshot, PostgresWalletFollowPolicy, WalletPairAttestationTracker};
-use crate::WalletServingReadiness;
+use super::{
+    EvaluationSnapshot, PAIR_REJECTION_ESCALATION_THRESHOLD, PairBuildError, PairFailureClass,
+    PairRejection, PairRejectionTracker, PostgresWalletFollowError, PostgresWalletFollowPolicy,
+    WalletPairAttestationTracker, classify_admission,
+};
+use crate::{QueryError, WalletServingAdmissionError, WalletServingReadiness};
 
 fn epoch(id: u64, height: u32) -> ChainEpoch {
     ChainEpoch {
@@ -284,4 +288,145 @@ fn same_epoch_conflict_rejects_and_refuses_traffic() {
     let report = readiness.runtime_readiness().report();
     assert!(!report.is_ready);
     assert_eq!(report.cause, ReadinessCause::SchemaMismatch);
+}
+
+fn source_mismatch() -> WalletServingAdmissionError {
+    WalletServingAdmissionError::WalletSourceMismatch {
+        canonical: Box::new(source_identity(epoch(3, 30))),
+        wallet: Box::new(source_identity(epoch(4, 40))),
+    }
+}
+
+#[test]
+fn admission_failures_classify_by_whether_a_later_poll_can_clear_them() {
+    let cases = [
+        (
+            WalletServingAdmissionError::NetworkMismatch {
+                canonical: Network::ZcashRegtest,
+                wallet: Network::ZcashTestnet,
+            },
+            PairFailureClass::Fatal,
+        ),
+        (
+            WalletServingAdmissionError::CanonicalFenceMismatch,
+            PairFailureClass::Fatal,
+        ),
+        (source_mismatch(), PairFailureClass::Escalating),
+        (
+            WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted,
+            PairFailureClass::Escalating,
+        ),
+    ];
+    for (cause, expected) in cases {
+        assert_eq!(classify_admission(&cause), expected, "{cause:?}");
+        assert_eq!(PairBuildError::Admission(cause).class(), expected);
+    }
+    assert_eq!(
+        PairBuildError::WalletReader(QueryError::BlockNotInBestChain).class(),
+        PairFailureClass::Retryable
+    );
+}
+
+#[test]
+fn a_rejected_wallet_source_escalates_after_the_threshold() {
+    let mut tracker = PairRejectionTracker::default();
+    let source = source_identity(epoch(4, 40));
+    for consecutive_failures in 1..PAIR_REJECTION_ESCALATION_THRESHOLD {
+        assert_eq!(
+            tracker.judge(source, PairFailureClass::Escalating),
+            PairRejection::Retry {
+                consecutive_failures
+            }
+        );
+    }
+    assert_eq!(
+        tracker.judge(source, PairFailureClass::Escalating),
+        PairRejection::Refuse {
+            consecutive_failures: PAIR_REJECTION_ESCALATION_THRESHOLD
+        }
+    );
+}
+
+#[test]
+fn a_fatal_rejection_refuses_on_first_sight() {
+    let mut tracker = PairRejectionTracker::default();
+    assert_eq!(
+        tracker.judge(source_identity(epoch(4, 40)), PairFailureClass::Fatal),
+        PairRejection::Refuse {
+            consecutive_failures: 1
+        }
+    );
+}
+
+#[test]
+fn a_new_wallet_source_restarts_the_escalation_count() {
+    let mut tracker = PairRejectionTracker::default();
+    let first = source_identity(epoch(4, 40));
+    let second = source_identity(epoch(5, 50));
+    for _ in 1..PAIR_REJECTION_ESCALATION_THRESHOLD {
+        tracker.judge(first, PairFailureClass::Escalating);
+    }
+    assert_eq!(
+        tracker.judge(second, PairFailureClass::Escalating),
+        PairRejection::Retry {
+            consecutive_failures: 1
+        }
+    );
+    assert_eq!(
+        tracker.judge(first, PairFailureClass::Escalating),
+        PairRejection::Retry {
+            consecutive_failures: 1
+        },
+        "an alternating source never accumulates toward escalation"
+    );
+}
+
+#[test]
+fn retryable_failures_and_clearing_do_not_count_toward_escalation() {
+    let mut tracker = PairRejectionTracker::default();
+    let source = source_identity(epoch(4, 40));
+    for _ in 1..PAIR_REJECTION_ESCALATION_THRESHOLD {
+        tracker.judge(source, PairFailureClass::Escalating);
+    }
+    assert_eq!(
+        tracker.judge(source, PairFailureClass::Retryable),
+        PairRejection::Retry {
+            consecutive_failures: PAIR_REJECTION_ESCALATION_THRESHOLD - 1
+        },
+        "a retryable failure neither counts nor resets the escalation count"
+    );
+    tracker.clear();
+    assert_eq!(
+        tracker.judge(source, PairFailureClass::Escalating),
+        PairRejection::Retry {
+            consecutive_failures: 1
+        }
+    );
+}
+
+#[test]
+fn a_refused_source_mismatch_names_both_identities_and_the_failure_count() {
+    let error = PairBuildError::Admission(source_mismatch()).refusal(3);
+    assert!(
+        matches!(
+            &error,
+            PostgresWalletFollowError::PairInadmissible {
+                cause: WalletServingAdmissionError::WalletSourceMismatch { .. },
+                consecutive_failures: 3,
+            }
+        ),
+        "expected a refused source mismatch, got {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("3 consecutive refusals"), "{message}");
+    assert!(message.contains("canonical source"), "{message}");
+    assert!(message.contains("wallet source"), "{message}");
+}
+
+#[test]
+fn a_refused_fence_mismatch_carries_no_source_detail() {
+    let message = PairBuildError::Admission(WalletServingAdmissionError::CanonicalFenceMismatch)
+        .refusal(1)
+        .to_string();
+    assert!(!message.contains("canonical source"), "{message}");
 }
