@@ -17,7 +17,7 @@ use zinder_wallet_projection::{
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
-use crate::wallet_schema::BUILD_STATE_READY;
+use crate::wallet_schema::{BUILD_STATE_BUILDING, BUILD_STATE_READY};
 use crate::wallet_store::codec::{
     PhysicalUnspentRow, decode_address_balance, decode_control_row, decode_outpoint_keys,
     decode_physical_spent_row, decode_physical_unspent_row, decode_sequence_digest_42,
@@ -38,12 +38,28 @@ impl CachedPinnedFork {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedBuildState {
+    Ready,
+    Building,
+}
+
+impl ExpectedBuildState {
+    pub(crate) const fn sql_value(self) -> i16 {
+        match self {
+            Self::Ready => BUILD_STATE_READY,
+            Self::Building => BUILD_STATE_BUILDING,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ReadTxnContext<'a> {
     pub(crate) txn: &'a Transaction<'a>,
     pub(crate) schema: &'a str,
     pub(crate) expected_network: Network,
     pub(crate) pinned_tip: BlockId,
+    pub(crate) expected_build_state: ExpectedBuildState,
     pub(crate) statement_count: Option<&'a AtomicU64>,
 }
 
@@ -98,6 +114,16 @@ impl ReadTxnContext<'_> {
         }
         Ok(first)
     }
+
+    fn validate_row(self, row: &Row) -> Result<BlockHeight, PostgresStoreError> {
+        validate_fork_row(
+            row,
+            self.schema,
+            self.expected_network,
+            self.pinned_tip,
+            self.expected_build_state,
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,10 +133,10 @@ pub(crate) enum ForkQuery<'a> {
 }
 
 impl ForkQuery<'_> {
-    fn cte_sql(self, schema: &str) -> String {
+    fn cte_sql(self, schema: &str, expected: ExpectedBuildState) -> String {
         match self {
-            Self::Recursive => fork_cte_sql(schema),
-            Self::Cached(_) => fork_statement_check_sql(schema),
+            Self::Recursive => fork_cte_sql(schema, expected),
+            Self::Cached(_) => fork_statement_check_sql(schema, expected),
         }
     }
 
@@ -166,8 +192,9 @@ fn ctrl_cte_sql(schema: &str) -> String {
     )
 }
 
-fn fork_cte_sql(schema: &str) -> String {
+fn fork_cte_sql(schema: &str, expected: ExpectedBuildState) -> String {
     let ctrl_cte = ctrl_cte_sql(schema);
+    let expected_state = expected.sql_value();
     format!(
         "WITH RECURSIVE
          {ctrl_cte},
@@ -177,7 +204,7 @@ fn fork_cte_sql(schema: &str) -> String {
              FROM {schema}.live_block AS lb
              CROSS JOIN ctrl
              WHERE ctrl.ctrl_id IS NOT NULL
-               AND ctrl.build_state = {BUILD_STATE_READY}
+               AND ctrl.build_state = {expected_state}
                AND ctrl.settled_tip_height < $1
                AND lb.block_hash = $2
                AND lb.height = $1
@@ -208,7 +235,7 @@ fn fork_cte_sql(schema: &str) -> String {
                  ctrl.settled_tip_hash,
                  (
                      ctrl.ctrl_id IS NOT NULL
-                     AND ctrl.build_state = {BUILD_STATE_READY}
+                     AND ctrl.build_state = {expected_state}
                      AND ctrl.settled_tip_height <= $1
                      AND (
                          (ctrl.settled_tip_height = $1 AND ctrl.settled_tip_hash = $2)
@@ -226,8 +253,9 @@ fn fork_cte_sql(schema: &str) -> String {
     )
 }
 
-fn fork_statement_check_sql(schema: &str) -> String {
+fn fork_statement_check_sql(schema: &str, expected: ExpectedBuildState) -> String {
     let ctrl_cte = ctrl_cte_sql(schema);
+    let expected_state = expected.sql_value();
     format!(
         "WITH
          {ctrl_cte},
@@ -242,7 +270,7 @@ fn fork_statement_check_sql(schema: &str) -> String {
                  ctrl.settled_tip_hash,
                  (
                      ctrl.ctrl_id IS NOT NULL
-                     AND ctrl.build_state = {BUILD_STATE_READY}
+                     AND ctrl.build_state = {expected_state}
                      AND ctrl.settled_tip_height <= $1
                      AND (
                          (
@@ -275,6 +303,7 @@ fn validate_fork_row(
     schema: &str,
     expected_network: Network,
     pinned_tip: BlockId,
+    expected_build_state: ExpectedBuildState,
 ) -> Result<BlockHeight, PostgresStoreError> {
     let ctrl_present: bool = row.get("ctrl_present");
     if !ctrl_present {
@@ -307,7 +336,14 @@ fn validate_fork_row(
         )));
     }
     let build_state: Option<i16> = row.get("build_state");
-    if build_state != Some(BUILD_STATE_READY) {
+    if build_state != Some(expected_build_state.sql_value()) {
+        if expected_build_state == ExpectedBuildState::Building
+            && build_state == Some(BUILD_STATE_READY)
+        {
+            return Err(PostgresStoreError::StoreAlreadyReady {
+                schema: schema.to_owned(),
+            });
+        }
         return Err(PostgresStoreError::StoreNotReady {
             schema: schema.to_owned(),
         });
@@ -378,7 +414,7 @@ pub(crate) async fn admit_wallet_snapshot(
                 "{} SELECT ctrl_present, schema_version, value_encoding_version, \
                         network_id, build_state, settled_tip_height, is_valid \
                  FROM fork_valid",
-                fork_cte_sql(&schema)
+                fork_cte_sql(&schema, ExpectedBuildState::Ready)
             );
             let pinned_height = u32_to_i64(pinned_tip.height.value());
             let pinned_hash = pinned_tip.hash.as_bytes();
@@ -387,6 +423,7 @@ pub(crate) async fn admit_wallet_snapshot(
                 schema: &schema,
                 expected_network,
                 pinned_tip,
+                expected_build_state: ExpectedBuildState::Ready,
                 statement_count: None,
             };
             let fork_row = ctx
@@ -399,7 +436,13 @@ pub(crate) async fn admit_wallet_snapshot(
                     ],
                 )
                 .await?;
-            let _ = validate_fork_row(&fork_row, &schema, expected_network, pinned_tip)?;
+            let _ = validate_fork_row(
+                &fork_row,
+                &schema,
+                expected_network,
+                pinned_tip,
+                ExpectedBuildState::Ready,
+            )?;
             Ok((txn, (control, pinned_tip)))
         })
     })
@@ -417,7 +460,7 @@ pub(crate) async fn collect_pinned_fork_in_txn(
          FROM fork_valid AS fv
          LEFT JOIN pinned_fork AS pf ON fv.is_valid
          ORDER BY pf.height ASC",
-        fork_cte_sql(ctx.schema)
+        fork_cte_sql(ctx.schema, ctx.expected_build_state)
     );
     let pinned_height = u32_to_i64(ctx.pinned_tip.height.value());
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -434,8 +477,13 @@ pub(crate) async fn collect_pinned_fork_in_txn(
     let first = rows.first().ok_or_else(|| {
         PostgresStoreError::wallet_corrupt("collecting pinned wallet fork returned zero rows")
     })?;
-    let settled_height =
-        validate_fork_row(first, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let settled_height = validate_fork_row(
+        first,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
     let settled_hash_bytes = slice_to_32(
         first
             .get::<_, Option<&[u8]>>("settled_tip_hash")
@@ -524,7 +572,7 @@ pub(crate) async fn read_unspent_output_in_txn(
              FROM {schema}.live_created_output AS lco
              WHERE {created_pred} AND lco.creating_txid = ${p_txid} AND lco.output_index = ${p_idx}
          ) AS lco ON fv.is_valid",
-        fork.cte_sql(ctx.schema),
+        fork.cte_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let outpoint = key.outpoint();
@@ -545,7 +593,7 @@ pub(crate) async fn read_unspent_output_in_txn(
     let row = ctx
         .query_one_checked("reading wallet unspent output", &sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = ctx.validate_row(&row)?;
     let is_spent: bool = row.get("is_spent");
     if is_spent {
         return Ok(None);
@@ -617,7 +665,7 @@ pub(crate) async fn read_unspent_output_by_address_in_txn(
                    AND lco.creating_height = ${p_height}
              ) AS has_live
          FROM fork_valid AS fv",
-        fork.cte_sql(ctx.schema),
+        fork.cte_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let outpoint = key.outpoint();
@@ -643,7 +691,13 @@ pub(crate) async fn read_unspent_output_by_address_in_txn(
     let row = ctx
         .query_one_checked("reading wallet address unspent output index", &sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
     let is_spent: bool = row.get("is_spent");
     let has_settled: bool = row.get("has_settled");
     let has_live: bool = row.get("has_live");
@@ -682,7 +736,7 @@ pub(crate) async fn read_spent_output_in_txn(
              FROM {schema}.live_spent_output AS lso
              WHERE {spent_pred} AND lso.creating_txid = ${p_txid} AND lso.output_index = ${p_idx}
          ) AS lso ON fv.is_valid",
-        fork.cte_sql(ctx.schema),
+        fork.cte_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let outpoint = key.outpoint();
@@ -703,7 +757,13 @@ pub(crate) async fn read_spent_output_in_txn(
     let row = ctx
         .query_one_checked("reading wallet spent output", &sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
 
     let settled_txid: Option<&[u8]> = row.get("s_txid");
     let live_txid: Option<&[u8]> = row.get("l_txid");
@@ -763,7 +823,7 @@ pub(crate) async fn read_address_transaction_in_txn(
                AND lat.block_height = ${p_height}
                AND lat.tx_index_in_block = ${p_tx_idx}
          ) AS lat ON fv.is_valid AND ${p_height} > fv.settled_tip_height AND ${p_height} <= $1",
-        fork.cte_sql(ctx.schema),
+        fork.cte_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -785,7 +845,7 @@ pub(crate) async fn read_address_transaction_in_txn(
     let row = ctx
         .query_one_checked("reading wallet address transaction", &sql, &params)
         .await?;
-    let settled_height = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let settled_height = ctx.validate_row(&row)?;
 
     if key.block_height() <= settled_height {
         let Some(entries): Option<&[u8]> = row.get("entries") else {
@@ -839,7 +899,7 @@ pub(crate) async fn read_address_balance_in_txn(
                  ), 0)::INT8
              ) AS net_balance
          FROM fork_valid AS fv",
-        fork.cte_sql(ctx.schema),
+        fork.cte_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -857,7 +917,13 @@ pub(crate) async fn read_address_balance_in_txn(
     let row = ctx
         .query_one_checked("reading wallet address balance", &sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
     let net_balance: i64 = row.get("net_balance");
     decode_address_balance(lock_hash, net_balance)
 }
@@ -894,7 +960,7 @@ pub(crate) async fn read_block_hash_in_txn(
          LEFT JOIN {schema}.settled_block_hash AS sbh
              ON fv.is_valid AND ${p_height} <= fv.settled_tip_height AND sbh.height = ${p_height}
          {live_join}",
-        fork.cte_sql(ctx.schema),
+        fork.cte_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -918,7 +984,13 @@ pub(crate) async fn read_block_hash_in_txn(
     let row = ctx
         .query_one_checked("reading wallet block hash", &sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
     let s_hash: Option<&[u8]> = row.get("s_hash");
     let l_hash: Option<&[u8]> = row.get("l_hash");
     let maybe_hash = match (s_hash, l_hash) {
@@ -1002,7 +1074,7 @@ async fn read_undo_block_header(
             AND lb.block_hash = $6
             AND lb.height = $7
             AND $7 > fv.settled_tip_height",
-        fork_statement_check_sql(ctx.schema),
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -1021,7 +1093,13 @@ async fn read_undo_block_header(
     let row = ctx
         .query_one_checked("reading wallet reorg_undo live_block", &header_sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
 
     let Some(block_hash_bytes): Option<&[u8]> = row.get("block_hash") else {
         return Ok(None);
@@ -1073,7 +1151,7 @@ async fn read_undo_created_outpoints(
          FROM fork_valid AS fv
          LEFT JOIN {schema}.live_created_output AS lco
              ON fv.is_valid AND lco.block_hash = $6",
-        fork_statement_check_sql(ctx.schema),
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -1093,7 +1171,13 @@ async fn read_undo_created_outpoints(
     let first = rows.first().ok_or_else(|| {
         PostgresStoreError::wallet_corrupt("undo created outpoints returned zero rows")
     })?;
-    let _ = validate_fork_row(first, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        first,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
     let mut keys = Vec::new();
     for row in &rows {
         let Some(txid_bytes): Option<&[u8]> = row.get("creating_txid") else {
@@ -1141,7 +1225,7 @@ async fn read_undo_displaced_outputs(
          ) AS lco ON fv.is_valid
                 AND lco.creating_txid = lso.creating_txid
                 AND lco.output_index = lso.output_index",
-        fork_statement_check_sql(ctx.schema),
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -1163,7 +1247,13 @@ async fn read_undo_displaced_outputs(
     let first = rows.first().ok_or_else(|| {
         PostgresStoreError::wallet_corrupt("undo displaced outputs returned zero rows")
     })?;
-    let _ = validate_fork_row(first, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        first,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
 
     let mut displaced = Vec::new();
     for row in &rows {
@@ -1243,7 +1333,7 @@ async fn read_undo_addr_tx_keys(
          FROM fork_valid AS fv
          LEFT JOIN {schema}.live_address_transaction AS lat
              ON fv.is_valid AND lat.block_hash = $6",
-        fork_statement_check_sql(ctx.schema),
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state),
         schema = ctx.schema,
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
@@ -1263,7 +1353,13 @@ async fn read_undo_addr_tx_keys(
     let first = rows.first().ok_or_else(|| {
         PostgresStoreError::wallet_corrupt("undo address transaction keys returned zero rows")
     })?;
-    let _ = validate_fork_row(first, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        first,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
 
     let mut keys = Vec::new();
     for row in &rows {
@@ -1363,7 +1459,7 @@ fn reorg_undo_displaced_cte_sql(schema: &str) -> String {
     )
 }
 
-fn reorg_undo_logical_bytes_sql(schema: &str) -> String {
+fn reorg_undo_logical_bytes_sql(schema: &str, expected: ExpectedBuildState) -> String {
     let displaced_cte = reorg_undo_displaced_cte_sql(schema);
     // Exact byte equivalence with WalletReorgUndo::encode_key() + encode_value():
     // 4-byte height key + 160-byte fixed value header = 164 bytes per live_block,
@@ -1423,7 +1519,7 @@ fn reorg_undo_logical_bytes_sql(schema: &str) -> String {
          CROSS JOIN created_totals AS ct
          CROSS JOIN addr_tx_totals AS at
          CROSS JOIN displaced_totals AS dt",
-        fork_statement_check_sql(schema)
+        fork_statement_check_sql(schema, expected)
     )
 }
 
@@ -1438,7 +1534,7 @@ pub(crate) async fn reorg_undo_logical_bytes_in_txn(
         owned_fork = collect_pinned_fork_in_txn(ctx).await?;
         &owned_fork
     };
-    let sql = reorg_undo_logical_bytes_sql(ctx.schema);
+    let sql = reorg_undo_logical_bytes_sql(ctx.schema, ctx.expected_build_state);
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let prefix = ForkPrefixBindings {
         pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
@@ -1451,7 +1547,13 @@ pub(crate) async fn reorg_undo_logical_bytes_in_txn(
     let row = ctx
         .query_one_checked("computing wallet reorg_undo logical bytes", &sql, &params)
         .await?;
-    let _ = validate_fork_row(&row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
 
     let block_count = i64_to_u64(row.get::<_, i64>("block_count"), "live_block count")?;
     let expected_blocks = u64::try_from(fork.fork_hashes.len())
@@ -1489,7 +1591,7 @@ pub(crate) async fn read_control_in_txn(
              fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
              fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid
          FROM fork_valid AS fv",
-        fork.cte_sql(ctx.schema)
+        fork.cte_sql(ctx.schema, ctx.expected_build_state)
     );
     let pinned_hash = ctx.pinned_tip.hash.as_bytes();
     let prefix = ForkPrefixBindings {
@@ -1503,23 +1605,32 @@ pub(crate) async fn read_control_in_txn(
     let fork_row = ctx
         .query_one_checked("verifying wallet_control fork", &fork_sql, &params)
         .await?;
-    let _ = validate_fork_row(&fork_row, ctx.schema, ctx.expected_network, ctx.pinned_tip)?;
+    let _ = validate_fork_row(
+        &fork_row,
+        ctx.schema,
+        ctx.expected_network,
+        ctx.pinned_tip,
+        ctx.expected_build_state,
+    )?;
 
-    let WalletProjectionBuildState::Ready(admitted_ready) = &admitted_control.build_state else {
-        return Err(PostgresStoreError::StoreNotReady {
-            schema: ctx.schema.to_owned(),
-        });
-    };
-    if admitted_ready.source_position.tip != ctx.pinned_tip {
-        return Err(PostgresStoreError::InvalidRequest {
-            reason: format!(
-                "read_control is only supported at the admitted current tip ({}, {}), not historical pin ({}, {})",
-                admitted_ready.source_position.tip.height.value(),
-                hex::encode(admitted_ready.source_position.tip.hash.as_bytes()),
-                ctx.pinned_tip.height.value(),
-                hex::encode(ctx.pinned_tip.hash.as_bytes()),
-            ),
-        });
+    if ctx.expected_build_state == ExpectedBuildState::Ready {
+        let WalletProjectionBuildState::Ready(admitted_ready) = &admitted_control.build_state
+        else {
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: ctx.schema.to_owned(),
+            });
+        };
+        if admitted_ready.source_position.tip != ctx.pinned_tip {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "read_control is only supported at the admitted current tip ({}, {}), not historical pin ({}, {})",
+                    admitted_ready.source_position.tip.height.value(),
+                    hex::encode(admitted_ready.source_position.tip.hash.as_bytes()),
+                    ctx.pinned_tip.height.value(),
+                    hex::encode(ctx.pinned_tip.hash.as_bytes()),
+                ),
+            });
+        }
     }
 
     let ctrl_row = ctx
@@ -1536,6 +1647,9 @@ pub(crate) async fn read_control_in_txn(
             schema: ctx.schema.to_owned(),
         })?;
     let current = decode_control_row(&ctrl_row, ctx.expected_network)?;
+    if ctx.expected_build_state == ExpectedBuildState::Building {
+        return Ok(current);
+    }
     if let WalletProjectionBuildState::Ready(ready) = &current.build_state
         && ready.source_position.tip == ctx.pinned_tip
     {

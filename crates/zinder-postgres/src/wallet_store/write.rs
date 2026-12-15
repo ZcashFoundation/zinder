@@ -5,19 +5,20 @@ use std::time::Duration;
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
-use zinder_core::{BlockHeight, Network, TransactionId, TransparentLockHash};
+use zinder_core::{BlockHeight, BlockId, Network, TransactionId, TransparentLockHash};
 use zinder_wallet_projection::{
-    StoredWalletUnspentOutput, WalletOutpointKey, WalletProjectionBuildState, WalletReorgUndo,
-    WalletStoreControlRecord, WalletTransitionBatch, WalletTransitionPublication,
+    StoredWalletUnspentOutput, WalletOutpointKey, WalletProjectionBuildPlan,
+    WalletProjectionBuildState, WalletReorgUndo, WalletStoreControlRecord, WalletTransitionBatch,
+    WalletTransitionPublication,
 };
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 use crate::wallet_schema::{
     BUILD_STATE_BUILDING, BUILD_STATE_READY, WALLET_ADDRESS_TX_CHUNK_ENTRIES,
-    WALLET_PACKED_ENTRY_BYTES, WALLET_SCHEMA_FORMAT_VERSION, WALLET_STORE_IDENTITY_STR,
-    WALLET_VALUE_ENCODING_VERSION, admit_live_block_sql, displace_live_blocks_sql,
-    prune_displaced_live_blocks_sql, require_empty_wallet_store,
+    WALLET_PACKED_ENTRY_BYTES, WALLET_REQUIRED_TABLES, WALLET_SCHEMA_FORMAT_VERSION,
+    WALLET_STORE_IDENTITY_STR, WALLET_VALUE_ENCODING_VERSION, admit_live_block_sql,
+    displace_live_blocks_sql, prune_displaced_live_blocks_sql, require_empty_wallet_store,
 };
 use crate::wallet_store::PostgresWalletWriterFence;
 use crate::wallet_store::codec::{
@@ -141,6 +142,169 @@ pub(crate) async fn verify_wallet_writer_fence_txn(
     Ok(())
 }
 
+pub(crate) async fn renew_wallet_writer_fence(
+    pool: &PostgresClientPool,
+    fence: &PostgresWalletWriterFence,
+    lease_ttl: Duration,
+) -> Result<(), PostgresStoreError> {
+    let schema = pool.schema_name().to_owned();
+    let owner = fence.owner_id.clone();
+    let expected_term = fence.lease_term;
+    let term_i64 = u64_to_i64(expected_term, "lease_term")?;
+    let ttl_secs = lease_ttl.as_secs_f64().max(1.0);
+    pool.with_write_transaction("renewing wallet_writer_fence lease", move |txn| {
+        Box::pin(async move {
+            let renewed = txn
+                .query_typed_opt(
+                    &format!(
+                        "UPDATE {schema}.wallet_writer_fence
+                         SET lease_expires_at = clock_timestamp() + make_interval(secs => $3)
+                         WHERE id = 1
+                           AND owner_id = $1
+                           AND lease_term = $2
+                           AND lease_expires_at >= clock_timestamp()
+                         RETURNING lease_term"
+                    ),
+                    &[
+                        (&owner, Type::TEXT),
+                        (&term_i64, Type::INT8),
+                        (&ttl_secs, Type::FLOAT8),
+                    ],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("renewing wallet_writer_fence", &err))?;
+            if renewed.is_none() {
+                return Err(PostgresStoreError::WriterFenceLost {
+                    expected_term,
+                    reason: "wallet_writer_fence lease expired or was preempted before renewal"
+                        .to_owned(),
+                });
+            }
+            Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+const FENCE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn release_wallet_writer_fence(
+    pool: &PostgresClientPool,
+    fence: &PostgresWalletWriterFence,
+) -> Result<(), PostgresStoreError> {
+    const OPERATION: &str = "releasing wallet_writer_fence lease";
+    let schema = pool.schema_name().to_owned();
+    let owner = fence.owner_id.clone();
+    let term_i64 = u64_to_i64(fence.lease_term, "lease_term")?;
+    let release = pool.with_write_transaction(OPERATION, move |txn| {
+        Box::pin(async move {
+            txn.execute_typed(
+                &format!(
+                    "UPDATE {schema}.wallet_writer_fence
+                     SET lease_expires_at = clock_timestamp() - interval '1 millisecond'
+                     WHERE id = 1
+                       AND owner_id = $1
+                       AND lease_term = $2"
+                ),
+                &[(&owner, Type::TEXT), (&term_i64, Type::INT8)],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?;
+            Ok((txn, ()))
+        })
+    });
+    tokio::time::timeout(FENCE_RELEASE_TIMEOUT, release)
+        .await
+        .map_err(|_| PostgresStoreError::WriteDeadlineElapsed {
+            operation: OPERATION,
+        })?
+}
+
+pub(crate) async fn begin_cold_build_wallet_store(
+    pool: &PostgresClientPool,
+    network: Network,
+    supported_reorg_depth: u32,
+    initial_settled_tip: BlockId,
+    fence: &PostgresWalletWriterFence,
+) -> Result<WalletStoreControlRecord, PostgresStoreError> {
+    let schema = pool.schema_name().to_owned();
+    let fence = fence.clone();
+    let control = WalletStoreControlRecord {
+        network,
+        supported_reorg_depth,
+        writer_generation: 0,
+        build_state: WalletProjectionBuildState::Building(WalletProjectionBuildPlan::new(
+            initial_settled_tip,
+        )),
+    };
+    let control_ret = control.clone();
+    pool.with_write_transaction("initializing postgres wallet cold build", move |txn| {
+        Box::pin(async move {
+            verify_wallet_writer_fence_txn(&txn, &schema, &fence).await?;
+            let control_table = format!("{schema}.wallet_control");
+            let exists: Option<String> = txn
+                .query_typed_one(
+                    "SELECT to_regclass($1)::text",
+                    &[(&control_table, Type::TEXT)],
+                )
+                .await
+                .map_err(|err| PostgresStoreError::sql("probing wallet_control existence", &err))?
+                .get(0);
+            if exists.is_none() {
+                return Err(PostgresStoreError::admission(format!(
+                    "wallet schema '{schema}' is missing required wallet_control table"
+                )));
+            }
+            let existing = txn
+                .query_typed_opt(
+                    &format!("SELECT * FROM {schema}.wallet_control WHERE id = 1 FOR UPDATE"),
+                    &[],
+                )
+                .await
+                .map_err(|err| {
+                    PostgresStoreError::sql("locking wallet_control for cold build", &err)
+                })?;
+            if let Some(row) = existing {
+                let decoded = decode_control_row(&row, network)?;
+                match decoded.build_state {
+                    WalletProjectionBuildState::Building(_) => {
+                        truncate_non_fence_wallet_tables(&txn, &schema).await?;
+                    }
+                    #[allow(
+                        clippy::wildcard_enum_match_arm,
+                        reason = "WalletProjectionBuildState is #[non_exhaustive]"
+                    )]
+                    WalletProjectionBuildState::Ready(_) | _ => {
+                        return Err(PostgresStoreError::StoreAlreadyReady { schema });
+                    }
+                }
+            } else {
+                require_empty_wallet_store(&txn, &schema).await?;
+            }
+            insert_control_row(&txn, &schema, &control).await?;
+            Ok((txn, control))
+        })
+    })
+    .await?;
+    Ok(control_ret)
+}
+
+async fn truncate_non_fence_wallet_tables(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let tables = WALLET_REQUIRED_TABLES
+        .iter()
+        .copied()
+        .filter(|table| *table != "wallet_writer_fence")
+        .map(|table| format!("{schema}.{table}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    txn.batch_execute(&format!("TRUNCATE {tables}"))
+        .await
+        .map_err(|err| PostgresStoreError::sql("discarding incomplete wallet build tables", &err))
+}
+
 pub(crate) async fn initialize_checkpointed_wallet_store(
     pool: &PostgresClientPool,
     control: &WalletStoreControlRecord,
@@ -250,11 +414,19 @@ pub(crate) async fn prune_displaced_live_blocks_with_grace(
     .await
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TransitionLifecycle {
+    ReadyToReady,
+    BuildingToBuilding { next_tip_height: BlockHeight },
+    BuildingToReady,
+}
+
 pub(crate) struct WriteContext<'a> {
     pub(crate) schema: &'a str,
     pub(crate) expected_network: Network,
     pub(crate) supported_reorg_depth: u32,
     pub(crate) fence: Option<&'a PostgresWalletWriterFence>,
+    pub(crate) lifecycle: TransitionLifecycle,
 }
 
 pub(crate) async fn apply_transition_batch_in_txn(
@@ -272,33 +444,21 @@ pub(crate) async fn apply_transition_batch_in_txn(
     verify_wallet_writer_fence_txn(txn, schema, fence).await?;
 
     let old_control = lock_and_verify_control(txn, ctx, publication).await?;
-    let WalletProjectionBuildState::Ready(old_ready) = &old_control.build_state else {
-        return Err(PostgresStoreError::StoreNotReady {
-            schema: schema.to_owned(),
-        });
-    };
-    let WalletProjectionBuildState::Ready(new_ready) = &publication.control.build_state else {
-        return Err(PostgresStoreError::wallet_transition_rejected(
-            "wallet transition publication requires READY control state",
-        ));
-    };
-
     let active_blocks = load_active_live_blocks(txn, schema).await?;
+    let (old_settled_h, old_tip_height) = control_heights(&old_control, &active_blocks)?;
+    let (new_settled_h, new_tip_h) = publication_heights(ctx.lifecycle, &publication.control)?;
+
     let post_rollback_height = displace_rolled_back_blocks(
         txn,
         schema,
         &RollbackContext {
             active_blocks: &active_blocks,
-            old_tip_height: old_ready.source_position.tip.height,
-            new_tip_height: new_ready.source_position.tip.height,
+            old_tip_height,
+            new_tip_height: new_tip_h,
             batch: &publication.rows,
         },
     )
     .await?;
-
-    let old_settled_h = old_ready.settled_tip.height;
-    let new_settled_h = new_ready.settled_tip.height;
-    let new_tip_h = new_ready.source_position.tip.height;
 
     let existing_settle_end = post_rollback_height.min(new_settled_h);
     if existing_settle_end > old_settled_h {
@@ -344,6 +504,58 @@ pub(crate) async fn apply_transition_batch_in_txn(
     .await
 }
 
+fn control_heights(
+    control: &WalletStoreControlRecord,
+    active_blocks: &BTreeMap<BlockHeight, [u8; 32]>,
+) -> Result<(BlockHeight, BlockHeight), PostgresStoreError> {
+    match &control.build_state {
+        WalletProjectionBuildState::Ready(ready) => {
+            Ok((ready.settled_tip.height, ready.source_position.tip.height))
+        }
+        WalletProjectionBuildState::Building(plan) => {
+            let tip_height = active_blocks
+                .keys()
+                .max()
+                .copied()
+                .unwrap_or(plan.settled_tip.height);
+            Ok((plan.settled_tip.height, tip_height))
+        }
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "WalletProjectionBuildState is #[non_exhaustive]"
+        )]
+        _ => Err(PostgresStoreError::wallet_transition_rejected(
+            "unsupported WalletProjectionBuildState variant",
+        )),
+    }
+}
+
+fn publication_heights(
+    lifecycle: TransitionLifecycle,
+    control: &WalletStoreControlRecord,
+) -> Result<(BlockHeight, BlockHeight), PostgresStoreError> {
+    match (lifecycle, &control.build_state) {
+        (
+            TransitionLifecycle::ReadyToReady | TransitionLifecycle::BuildingToReady,
+            WalletProjectionBuildState::Ready(ready),
+        ) => Ok((ready.settled_tip.height, ready.source_position.tip.height)),
+        (
+            TransitionLifecycle::BuildingToBuilding { next_tip_height },
+            WalletProjectionBuildState::Building(plan),
+        ) => {
+            if next_tip_height < plan.settled_tip.height {
+                return Err(PostgresStoreError::wallet_transition_rejected(
+                    "building batch tip height precedes settled tip",
+                ));
+            }
+            Ok((plan.settled_tip.height, next_tip_height))
+        }
+        _ => Err(PostgresStoreError::wallet_transition_rejected(
+            "publication build_state disagrees with transition lifecycle",
+        )),
+    }
+}
+
 async fn lock_and_verify_control(
     txn: &Transaction<'_>,
     ctx: &WriteContext<'_>,
@@ -361,14 +573,7 @@ async fn lock_and_verify_control(
             schema: schema.to_owned(),
         })?;
     let old_control = decode_control_row(&ctrl_row, ctx.expected_network)?;
-    if !matches!(
-        old_control.build_state,
-        WalletProjectionBuildState::Ready(_)
-    ) {
-        return Err(PostgresStoreError::StoreNotReady {
-            schema: schema.to_owned(),
-        });
-    }
+    verify_lifecycle_states(schema, ctx.lifecycle, &old_control, &publication.control)?;
     if old_control.writer_generation != publication.expected_previous_writer_generation {
         return Err(PostgresStoreError::WalletWriterGenerationMismatch {
             expected: publication.expected_previous_writer_generation,
@@ -382,6 +587,70 @@ async fn lock_and_verify_control(
         ctx.supported_reorg_depth,
     )?;
     Ok(old_control)
+}
+
+fn verify_lifecycle_states(
+    schema: &str,
+    lifecycle: TransitionLifecycle,
+    old_control: &WalletStoreControlRecord,
+    new_control: &WalletStoreControlRecord,
+) -> Result<(), PostgresStoreError> {
+    match (
+        lifecycle,
+        &old_control.build_state,
+        &new_control.build_state,
+    ) {
+        (
+            TransitionLifecycle::ReadyToReady,
+            WalletProjectionBuildState::Ready(_),
+            WalletProjectionBuildState::Ready(_),
+        ) => Ok(()),
+        (
+            TransitionLifecycle::BuildingToBuilding { .. },
+            WalletProjectionBuildState::Building(old_plan),
+            WalletProjectionBuildState::Building(new_plan),
+        ) => {
+            if new_plan.settled_tip.height < old_plan.settled_tip.height
+                || (new_plan.settled_tip.height == old_plan.settled_tip.height
+                    && new_plan.settled_tip.hash != old_plan.settled_tip.hash)
+            {
+                return Err(PostgresStoreError::wallet_transition_rejected(
+                    "building batch settled_tip regressed",
+                ));
+            }
+            Ok(())
+        }
+        (
+            TransitionLifecycle::BuildingToReady,
+            WalletProjectionBuildState::Building(old_plan),
+            WalletProjectionBuildState::Ready(new_ready),
+        ) => {
+            if new_ready.settled_tip.height < old_plan.settled_tip.height
+                || (new_ready.settled_tip.height == old_plan.settled_tip.height
+                    && new_ready.settled_tip.hash != old_plan.settled_tip.hash)
+            {
+                return Err(PostgresStoreError::wallet_transition_rejected(
+                    "ready publication settled_tip regressed from building state",
+                ));
+            }
+            Ok(())
+        }
+        (TransitionLifecycle::ReadyToReady, WalletProjectionBuildState::Building(_), _) => {
+            Err(PostgresStoreError::StoreNotReady {
+                schema: schema.to_owned(),
+            })
+        }
+        (
+            TransitionLifecycle::BuildingToBuilding { .. } | TransitionLifecycle::BuildingToReady,
+            WalletProjectionBuildState::Ready(_),
+            _,
+        ) => Err(PostgresStoreError::StoreAlreadyReady {
+            schema: schema.to_owned(),
+        }),
+        _ => Err(PostgresStoreError::wallet_transition_rejected(
+            "wallet transition publication build_state is incompatible with lifecycle",
+        )),
+    }
 }
 
 fn validate_publication_control(
@@ -1708,59 +1977,95 @@ async fn execute_insert_control(
     Ok(())
 }
 
+fn update_control_building_cas_sql(schema: &str) -> String {
+    format!(
+        "UPDATE {schema}.wallet_control
+         SET writer_generation = $1,
+             settled_tip_height = $2,
+             settled_tip_hash = $3,
+             updated_at = clock_timestamp()
+         WHERE id = 1
+           AND build_state = {BUILD_STATE_BUILDING}
+           AND writer_generation = $4"
+    )
+}
+
 async fn update_control_row_cas(
     txn: &Transaction<'_>,
     schema: &str,
     control: &WalletStoreControlRecord,
     expected_previous_generation: u64,
 ) -> Result<(), PostgresStoreError> {
-    let WalletProjectionBuildState::Ready(evidence) = &control.build_state else {
-        return Err(PostgresStoreError::wallet_transition_rejected(
-            "wallet_control update requires READY state",
-        ));
-    };
     let next_gen = u64_to_i64(control.writer_generation, "writer_generation")?;
     let expected_gen = u64_to_i64(
         expected_previous_generation,
         "expected_previous_writer_generation",
     )?;
-    let settled_h = u32_to_i64(evidence.settled_tip.height.value());
-    let settled_hash = evidence.settled_tip.hash.as_bytes();
-    let p = ControlReadyParams::from_evidence(evidence)?;
-    let sql = update_control_cas_sql(schema);
-    let updated = txn
-        .execute_typed(
-            &sql,
-            &[
-                (&next_gen, Type::INT8),
-                (&settled_h, Type::INT8),
-                (&settled_hash.as_slice(), Type::BYTEA),
-                (&p.source_chain_epoch_id, Type::INT8),
-                (&p.source_tip_height, Type::INT8),
-                (&p.source_tip_hash.as_slice(), Type::BYTEA),
-                (&p.source_event_sequence, Type::INT8),
-                (&p.source_event_cursor.as_slice(), Type::BYTEA),
-                (&p.source_sequence_digest_version, Type::INT4),
-                (&p.source_sequence_block_count, Type::INT8),
-                (&p.source_sequence_digest.as_slice(), Type::BYTEA),
-                (&p.accumulator_version, Type::INT4),
-                (&p.projection_accumulator.as_slice(), Type::BYTEA),
-                (&p.transparent_unspent_output_count, Type::INT8),
-                (&p.transparent_unspent_output_by_address_count, Type::INT8),
-                (&p.transparent_spent_output_count, Type::INT8),
-                (&p.transparent_address_transaction_count, Type::INT8),
-                (&p.transparent_address_balance_count, Type::INT8),
-                (&p.reorg_undo_count, Type::INT8),
-                (&p.block_hash_by_height_count, Type::INT8),
-                (&p.utxo_count, Type::INT8),
-                (&p.total_value_zat, Type::INT8),
-                (&p.utxo_commitment_scheme_id, Type::INT4),
-                (&p.utxo_commitment.as_slice(), Type::BYTEA),
-                (&expected_gen, Type::INT8),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("updating wallet_control with CAS", &err))?;
+    let updated = match &control.build_state {
+        WalletProjectionBuildState::Building(plan) => {
+            let settled_h = u32_to_i64(plan.settled_tip.height.value());
+            let settled_hash = plan.settled_tip.hash.as_bytes();
+            let sql = update_control_building_cas_sql(schema);
+            txn.execute_typed(
+                &sql,
+                &[
+                    (&next_gen, Type::INT8),
+                    (&settled_h, Type::INT8),
+                    (&settled_hash.as_slice(), Type::BYTEA),
+                    (&expected_gen, Type::INT8),
+                ],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("updating BUILDING wallet_control", &err))?
+        }
+        WalletProjectionBuildState::Ready(evidence) => {
+            let settled_h = u32_to_i64(evidence.settled_tip.height.value());
+            let settled_hash = evidence.settled_tip.hash.as_bytes();
+            let p = ControlReadyParams::from_evidence(evidence)?;
+            let sql = update_control_cas_sql(schema);
+            txn.execute_typed(
+                &sql,
+                &[
+                    (&next_gen, Type::INT8),
+                    (&settled_h, Type::INT8),
+                    (&settled_hash.as_slice(), Type::BYTEA),
+                    (&p.source_chain_epoch_id, Type::INT8),
+                    (&p.source_tip_height, Type::INT8),
+                    (&p.source_tip_hash.as_slice(), Type::BYTEA),
+                    (&p.source_event_sequence, Type::INT8),
+                    (&p.source_event_cursor.as_slice(), Type::BYTEA),
+                    (&p.source_sequence_digest_version, Type::INT4),
+                    (&p.source_sequence_block_count, Type::INT8),
+                    (&p.source_sequence_digest.as_slice(), Type::BYTEA),
+                    (&p.accumulator_version, Type::INT4),
+                    (&p.projection_accumulator.as_slice(), Type::BYTEA),
+                    (&p.transparent_unspent_output_count, Type::INT8),
+                    (&p.transparent_unspent_output_by_address_count, Type::INT8),
+                    (&p.transparent_spent_output_count, Type::INT8),
+                    (&p.transparent_address_transaction_count, Type::INT8),
+                    (&p.transparent_address_balance_count, Type::INT8),
+                    (&p.reorg_undo_count, Type::INT8),
+                    (&p.block_hash_by_height_count, Type::INT8),
+                    (&p.utxo_count, Type::INT8),
+                    (&p.total_value_zat, Type::INT8),
+                    (&p.utxo_commitment_scheme_id, Type::INT4),
+                    (&p.utxo_commitment.as_slice(), Type::BYTEA),
+                    (&expected_gen, Type::INT8),
+                ],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("updating wallet_control with CAS", &err))?
+        }
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "WalletProjectionBuildState is #[non_exhaustive]"
+        )]
+        _ => {
+            return Err(PostgresStoreError::wallet_transition_rejected(
+                "unsupported WalletProjectionBuildState variant",
+            ));
+        }
+    };
 
     if updated != 1 {
         return Err(PostgresStoreError::WalletWriterGenerationMismatch {

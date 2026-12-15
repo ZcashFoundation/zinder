@@ -216,6 +216,7 @@ impl PostgresWalletSnapshot {
                     schema: schema.clone(),
                     expected_network: control.network,
                     pinned_tip,
+                    expected_build_state: read::ExpectedBuildState::Ready,
                 };
                 let runtime = runtime.clone();
                 Box::pin(async move {
@@ -238,6 +239,7 @@ impl PostgresWalletSnapshot {
             schema: self.pool.schema_name().to_owned(),
             expected_network: self.admitted_control.network,
             pinned_tip: self.pinned_tip,
+            expected_build_state: read::ExpectedBuildState::Ready,
         };
         self.pool
             .with_read_transaction("reading logical encoded wallet row", move |txn| {
@@ -295,6 +297,7 @@ impl PostgresWalletSnapshot {
                         schema: &schema,
                         expected_network,
                         pinned_tip,
+                        expected_build_state: read::ExpectedBuildState::Ready,
                         statement_count: None,
                     };
                     let outcome = body(ctx).await?;
@@ -753,6 +756,164 @@ impl WalletTransitionRead for PostgresWalletReadTxn<'_> {
     }
 }
 
+/// Fenced cold-build session driving an unpublished `BUILD_STATE_BUILDING`
+/// PostgreSQL wallet schema until its final atomic `READY` publication.
+///
+/// Readers (`PostgresWalletSnapshot`) refuse `BUILD_STATE_BUILDING` stores, so
+/// partial chunks committed through [`Self::apply_building_batch`] are never
+/// query-visible until [`Self::finish_ready`] transitions `wallet_control` to
+/// `BUILD_STATE_READY`.
+pub struct PostgresWalletBuildSession {
+    pool_config: PostgresPoolConfig,
+    pool: PostgresClientPool,
+    runtime: Handle,
+    control: WalletStoreControlRecord,
+    pinned_tip: BlockId,
+    fence: PostgresWalletWriterFence,
+}
+
+impl PostgresWalletBuildSession {
+    /// Returns the current `BUILDING` control record.
+    #[must_use]
+    pub const fn control(&self) -> &WalletStoreControlRecord {
+        &self.control
+    }
+
+    /// Returns the currently persisted build tip `(height, hash)`.
+    #[must_use]
+    pub const fn pinned_tip(&self) -> BlockId {
+        self.pinned_tip
+    }
+
+    /// Returns the active wallet writer fence held for this build session.
+    #[must_use]
+    pub const fn writer_fence(&self) -> &PostgresWalletWriterFence {
+        &self.fence
+    }
+
+    /// Executes `body` inside one `REPEATABLE READ READ ONLY` transaction over
+    /// the in-progress `BUILDING` state, pinned at `self.pinned_tip()`.
+    pub async fn read_transaction_async<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        let schema = self.pool.schema_name().to_owned();
+        let runtime = self.runtime.clone();
+        let control = self.control.clone();
+        let pinned_tip = self.pinned_tip;
+        self.pool
+            .with_read_transaction("executing wallet cold-build read transaction", move |txn| {
+                let body = body.clone();
+                let target = ForkTarget {
+                    schema: schema.clone(),
+                    expected_network: control.network,
+                    pinned_tip,
+                    expected_build_state: read::ExpectedBuildState::Building,
+                };
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    let outcome =
+                        run_bridged_read_txn(&txn, &target, &runtime, &control, body).await?;
+                    Ok((txn, outcome))
+                })
+            })
+            .await
+    }
+
+    /// Synchronous equivalent of [`Self::read_transaction_async`].
+    ///
+    /// Call from a blocking thread (`tokio::task::spawn_blocking`) when inside
+    /// an async Tokio context.
+    pub fn read_transaction<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&PostgresWalletReadTxn<'_>) -> Result<T, PostgresStoreError>
+            + Send
+            + Clone
+            + 'static,
+    {
+        self.runtime.block_on(self.read_transaction_async(body))
+    }
+
+    /// Commits one bounded intermediate cold-build batch while keeping
+    /// `wallet_control.build_state = BUILD_STATE_BUILDING`.
+    pub async fn apply_building_batch(
+        &mut self,
+        next_tip: BlockId,
+        publication: WalletTransitionPublication,
+    ) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let expected_network = self.control.network;
+        let supported_reorg_depth = self.control.supported_reorg_depth;
+        let fence = self.fence.clone();
+        let pub_clone = publication.clone();
+
+        self.pool
+            .with_write_transaction("applying wallet cold-build batch", move |txn| {
+                let schema = schema.clone();
+                let fence = fence.clone();
+                let pub_clone = pub_clone.clone();
+                Box::pin(async move {
+                    let ctx = write::WriteContext {
+                        schema: &schema,
+                        expected_network,
+                        supported_reorg_depth,
+                        fence: Some(&fence),
+                        lifecycle: write::TransitionLifecycle::BuildingToBuilding {
+                            next_tip_height: next_tip.height,
+                        },
+                    };
+                    write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await?;
+
+        self.pinned_tip = next_tip;
+        self.control = publication.control;
+        Ok(())
+    }
+
+    /// Commits the final cold-build batch and atomically transitions
+    /// `wallet_control` from `BUILD_STATE_BUILDING` to `BUILD_STATE_READY`,
+    /// returning an admitted [`PostgresWalletStore`] pinned at the new READY tip.
+    pub async fn finish_ready(
+        self,
+        publication: WalletTransitionPublication,
+    ) -> Result<PostgresWalletStore, PostgresStoreError> {
+        let schema = self.pool.schema_name().to_owned();
+        let expected_network = self.control.network;
+        let supported_reorg_depth = self.control.supported_reorg_depth;
+        let fence = self.fence.clone();
+        let pub_clone = publication.clone();
+
+        self.pool
+            .with_write_transaction("publishing READY wallet cold build", move |txn| {
+                let schema = schema.clone();
+                let fence = fence.clone();
+                let pub_clone = pub_clone.clone();
+                Box::pin(async move {
+                    let ctx = write::WriteContext {
+                        schema: &schema,
+                        expected_network,
+                        supported_reorg_depth,
+                        fence: Some(&fence),
+                        lifecycle: write::TransitionLifecycle::BuildingToReady,
+                    };
+                    write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await?;
+
+        PostgresWalletStore::open(self.pool_config, expected_network, Some(self.fence)).await
+    }
+}
+
 /// Fenced PostgreSQL wallet store implementing [`WalletTransitionRead`] and
 /// [`WalletTransitionStore`].
 ///
@@ -776,6 +937,65 @@ impl PostgresWalletStore {
         let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
         let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
         write::claim_wallet_writer_fence(&pool, owner_id, lease_ttl).await
+    }
+
+    /// Renews an active `wallet.wallet_writer_fence` lease held by `fence`.
+    ///
+    /// Fails with [`PostgresStoreError::WriterFenceLost`] if the lease already
+    /// expired or was preempted by another owner.
+    pub async fn renew_writer_fence(
+        pool_config: &PostgresPoolConfig,
+        fence: &PostgresWalletWriterFence,
+        lease_ttl: Duration,
+    ) -> Result<(), PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        write::renew_wallet_writer_fence(&pool, fence, lease_ttl).await
+    }
+
+    /// Releases `wallet.wallet_writer_fence` if it is still held by `fence`.
+    pub async fn release_writer_fence(
+        pool_config: &PostgresPoolConfig,
+        fence: &PostgresWalletWriterFence,
+    ) -> Result<(), PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        write::release_wallet_writer_fence(&pool, fence).await
+    }
+
+    /// Opens or resets a wallet schema into a fenced [`PostgresWalletBuildSession`]
+    /// in `BUILD_STATE_BUILDING` starting at `initial_settled_tip`.
+    ///
+    /// Refuses an already-READY schema with [`PostgresStoreError::StoreAlreadyReady`],
+    /// refuses any non-empty schema lacking `wallet_control` row 1 via
+    /// [`crate::require_empty_wallet_store`], and discards any prior incomplete
+    /// `BUILD_STATE_BUILDING` state for `network` before initializing a fresh build.
+    pub async fn begin_cold_build(
+        pool_config: PostgresPoolConfig,
+        network: Network,
+        supported_reorg_depth: u32,
+        initial_settled_tip: BlockId,
+        fence: PostgresWalletWriterFence,
+    ) -> Result<PostgresWalletBuildSession, PostgresStoreError> {
+        let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
+        let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
+        let runtime = Handle::current();
+        let control = write::begin_cold_build_wallet_store(
+            &pool,
+            network,
+            supported_reorg_depth,
+            initial_settled_tip,
+            &fence,
+        )
+        .await?;
+        Ok(PostgresWalletBuildSession {
+            pool_config,
+            pool,
+            runtime,
+            control,
+            pinned_tip: initial_settled_tip,
+            fence,
+        })
     }
 
     /// Initializes an empty wallet schema from a checkpointed `control` record
@@ -912,6 +1132,7 @@ impl PostgresWalletStore {
                         expected_network,
                         supported_reorg_depth,
                         fence: fence.as_ref(),
+                        lifecycle: write::TransitionLifecycle::ReadyToReady,
                     };
                     write::apply_transition_batch_in_txn(&txn, &ctx, &pub_clone).await?;
                     Ok((txn, ()))
@@ -1005,6 +1226,7 @@ struct ForkTarget {
     schema: String,
     expected_network: Network,
     pinned_tip: BlockId,
+    expected_build_state: read::ExpectedBuildState,
 }
 
 impl ForkTarget {
@@ -1018,6 +1240,7 @@ impl ForkTarget {
             schema: &self.schema,
             expected_network: self.expected_network,
             pinned_tip: self.pinned_tip,
+            expected_build_state: self.expected_build_state,
             statement_count,
         }
     }

@@ -66,7 +66,8 @@ pub use wallet_schema::{
     wallet_required_index_names,
 };
 pub use wallet_store::{
-    PostgresWalletReadTxn, PostgresWalletSnapshot, PostgresWalletStore, PostgresWalletWriterFence,
+    PostgresWalletBuildSession, PostgresWalletReadTxn, PostgresWalletSnapshot, PostgresWalletStore,
+    PostgresWalletWriterFence,
 };
 pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,

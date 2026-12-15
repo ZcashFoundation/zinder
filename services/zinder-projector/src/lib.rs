@@ -21,5 +21,8 @@ pub mod state_bundle;
 /// Sealed, fixed-layout recovery artifact packaging and byte admission.
 pub mod recovery_archive;
 
+/// Bounded PostgreSQL wallet projection cold build from an admitted canonical snapshot.
+pub mod postgres_build;
+
 /// Reusable runtime entrypoints, configuration, and backup CLI helpers.
 pub mod runtime;
