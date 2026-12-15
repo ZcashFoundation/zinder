@@ -1,7 +1,0 @@
-kind: changed
-body: A settled compact-block range now sizes its read from the stored shielded index before reconstructing blocks, so a small byte budget no longer reconstructs a full batch of large blocks and discards most of them. Returned blocks, ordering, and errors are unchanged.
-time: 2026-12-15T14:04:05Z
-custom:
-    Bump: patch
-    PR: "1347"
-    Upgrade: compatible
