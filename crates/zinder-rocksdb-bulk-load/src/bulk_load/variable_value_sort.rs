@@ -570,6 +570,23 @@ impl<const KEY_LEN: usize> SortedVariableValues<KEY_LEN> {
 
     /// Reads the next key and value without retaining earlier records.
     pub fn next_record(&mut self) -> Result<Option<VariableValueRecord<KEY_LEN>>, BulkLoadError> {
+        let mut encoded_value = Vec::new();
+        Ok(self
+            .next_record_into(&mut encoded_value)?
+            .map(|key| VariableValueRecord { key, encoded_value }))
+    }
+
+    /// Reads the next key and writes its value into `value_buf`, reusing the
+    /// buffer's allocation across records.
+    ///
+    /// On `Some(key)`, `value_buf` holds exactly that record's value. On
+    /// `None` or an error, its contents are unspecified. A value whose
+    /// accounted size exceeds the sort's memory limit is refused before
+    /// `value_buf` is resized.
+    pub fn next_record_into(
+        &mut self,
+        value_buf: &mut Vec<u8>,
+    ) -> Result<Option<[u8; KEY_LEN]>, BulkLoadError> {
         if self.finished {
             return Ok(None);
         }
@@ -611,24 +628,20 @@ impl<const KEY_LEN: usize> SortedVariableValues<KEY_LEN> {
                 required_bytes,
             });
         }
-        let mut encoded_value = Vec::new();
-        encoded_value
-            .try_reserve_exact(value_len)
+        value_buf
+            .try_reserve_exact(value_len.saturating_sub(value_buf.len()))
             .map_err(|source| BulkLoadError::MemoryAllocation {
                 operation: "sorted variable value",
                 source,
             })?;
-        encoded_value.resize(value_len, 0);
-        self.source.read_value(run_index, &mut encoded_value)?;
+        value_buf.resize(value_len, 0);
+        self.source.read_value(run_index, value_buf)?;
         self.previous_key = Some(head.key);
         self.emitted_record_count = self
             .emitted_record_count
             .checked_add(1)
             .ok_or_else(|| BulkLoadError::invalid("emitted record count exceeds u64::MAX"))?;
-        Ok(Some(VariableValueRecord {
-            key: head.key,
-            encoded_value,
-        }))
+        Ok(Some(head.key))
     }
 
     #[cfg(test)]
@@ -3589,6 +3602,176 @@ mod tests {
         assert!(matches!(
             sorted_records.next_record(),
             Err(BulkLoadError::InvalidInput { .. })
+        ));
+        Ok(())
+    }
+
+    /// Records with keys in descending order and values of one to three bytes,
+    /// so a shorter value often follows a longer one.
+    fn mixed_length_records(count: u8) -> Vec<([u8; 2], Vec<u8>)> {
+        (0..count)
+            .rev()
+            .map(|number| {
+                let value_len = usize::from(number % 3) + 1;
+                ([number, 0], vec![number; value_len])
+            })
+            .collect()
+    }
+
+    /// Sorts `records` with room for `records_per_run` of the largest records
+    /// in memory, then merges with `merge_fan_in`.
+    fn sort_mixed_lengths(
+        directory: &Path,
+        records: &[([u8; 2], Vec<u8>)],
+        records_per_run: u64,
+        merge_fan_in: usize,
+    ) -> Result<SortedVariableValues<2>, BulkLoadError> {
+        let mut staged_sort = VariableValueSorter::<2>::new(
+            directory,
+            "buffer-reuse",
+            one_record_memory_limit::<2>(3).saturating_mul(records_per_run),
+            1_000_000,
+        )?;
+        for (key, encoded_value) in records {
+            staged_sort.push(*key, encoded_value)?;
+        }
+        staged_sort.finish_with_fan_in(merge_fan_in)
+    }
+
+    fn drain_into_one_buffer<const KEY_LEN: usize>(
+        sorted_records: &mut SortedVariableValues<KEY_LEN>,
+    ) -> Result<Vec<VariableValueRecord<KEY_LEN>>, BulkLoadError> {
+        let mut value_buf = Vec::new();
+        let mut observed = Vec::new();
+        while let Some(key) = sorted_records.next_record_into(&mut value_buf)? {
+            observed.push(VariableValueRecord {
+                key,
+                encoded_value: value_buf.clone(),
+            });
+        }
+        Ok(observed)
+    }
+
+    #[test]
+    fn next_record_into_reads_what_next_record_reads() -> Result<(), Box<dyn std::error::Error>> {
+        // (record count, records per run, merge fan-in, expected merge passes)
+        let cases = [(0, 1, 2, 0), (6, 6, 2, 0), (7, 1, 2, 2)];
+        for (record_count, records_per_run, merge_fan_in, merge_passes) in cases {
+            let records = mixed_length_records(record_count);
+            let mut expected = records.clone();
+            expected.sort_unstable();
+            let expected = expected
+                .into_iter()
+                .map(|(key, encoded_value)| VariableValueRecord { key, encoded_value })
+                .collect::<Vec<_>>();
+
+            let by_record_dir = TempDir::new()?;
+            let mut by_record = sort_mixed_lengths(
+                by_record_dir.path(),
+                &records,
+                records_per_run,
+                merge_fan_in,
+            )?;
+            let by_buffer_dir = TempDir::new()?;
+            let mut by_buffer = sort_mixed_lengths(
+                by_buffer_dir.path(),
+                &records,
+                records_per_run,
+                merge_fan_in,
+            )?;
+            assert_eq!(by_buffer.evidence().merge_pass_count, merge_passes);
+            let run_paths = by_buffer.run_paths();
+            assert!(record_count == 0 || !run_paths.is_empty());
+            assert!(merge_passes > 0 || run_paths.len() <= 1);
+
+            let read_by_record = collect_sorted(&mut by_record)?;
+            let read_by_buffer = drain_into_one_buffer(&mut by_buffer)?;
+
+            assert_eq!(read_by_record, expected);
+            assert_eq!(read_by_buffer, expected);
+            assert_eq!(by_buffer.next_record_into(&mut Vec::new())?, None);
+            assert!(run_paths.iter().all(|path| !path.exists()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn next_record_into_replaces_a_longer_earlier_value() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temporary = TempDir::new()?;
+        let mut staged_sort = VariableValueSorter::<1>::new(
+            temporary.path(),
+            "shrinking",
+            one_record_memory_limit::<1>(6).saturating_mul(2),
+            1_024,
+        )?;
+        staged_sort.push([1], b"abcdef")?;
+        staged_sort.push([2], b"x")?;
+        let mut sorted_records = staged_sort.finish()?;
+        let mut value_buf = b"stale bytes from elsewhere".to_vec();
+
+        assert_eq!(sorted_records.next_record_into(&mut value_buf)?, Some([1]));
+        assert_eq!(value_buf, b"abcdef");
+        assert_eq!(sorted_records.next_record_into(&mut value_buf)?, Some([2]));
+        assert_eq!(value_buf, b"x");
+        assert_eq!(sorted_records.next_record_into(&mut value_buf)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn next_record_into_refuses_a_forged_length_before_resizing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let memory_limit = one_record_memory_limit::<1>(4);
+        let mut staged_sort =
+            VariableValueSorter::<1>::new(temporary.path(), "forged-into", memory_limit, 1_024)?;
+        staged_sort.push([1], b"data")?;
+        let mut sorted_records = staged_sort.finish()?;
+        let run_path = sorted_records
+            .run_paths()
+            .pop()
+            .ok_or("sorted run must exist")?;
+        let mut run = File::options().write(true).open(&run_path)?;
+        run.seek(SeekFrom::Start(1))?;
+        run.write_all(&1_000_000_u64.to_be_bytes())?;
+        run.flush()?;
+        let mut value_buf = b"kept".to_vec();
+        let capacity_before = value_buf.capacity();
+
+        assert!(matches!(
+            sorted_records.next_record_into(&mut value_buf),
+            Err(BulkLoadError::AccountedMemoryLimit {
+                limit_bytes,
+                required_bytes,
+            }) if limit_bytes == memory_limit && required_bytes > memory_limit
+        ));
+        assert_eq!(value_buf, b"kept");
+        assert_eq!(value_buf.capacity(), capacity_before);
+        Ok(())
+    }
+
+    #[test]
+    fn next_record_into_fails_closed_on_a_truncated_run() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temporary = TempDir::new()?;
+        let mut staged_sort = VariableValueSorter::<1>::new(
+            temporary.path(),
+            "truncated-into",
+            one_record_memory_limit::<1>(4),
+            1_024,
+        )?;
+        staged_sort.push([1], b"data")?;
+        let mut sorted_records = staged_sort.finish()?;
+        let run_path = sorted_records
+            .run_paths()
+            .pop()
+            .ok_or("sorted run must exist")?;
+        File::options().write(true).open(&run_path)?.set_len(11)?;
+        let mut value_buf = Vec::new();
+
+        assert!(matches!(
+            sorted_records.next_record_into(&mut value_buf),
+            Err(BulkLoadError::PathUnavailable { .. })
         ));
         Ok(())
     }
