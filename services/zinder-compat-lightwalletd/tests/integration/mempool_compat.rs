@@ -272,9 +272,12 @@ async fn lightwalletd_get_mempool_tx_drops_transactions_outside_requested_pool_t
         .await
         .ok_or_else(|| eyre!("expected transparent mempool transaction"))??;
     assert_eq!(transaction.txid, [0xC2; 32]);
-    assert!(
-        transaction.vin.is_empty(),
-        "reference lightwalletd omits transparent mempool inputs"
+    assert_eq!(
+        transaction.vin,
+        vec![lightwalletd::CompactTxIn {
+            prevout_txid: vec![0x11; 32],
+            prevout_index: 0,
+        }]
     );
     assert_eq!(transaction.vout.len(), 1);
     assert!(

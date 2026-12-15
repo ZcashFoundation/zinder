@@ -236,17 +236,15 @@ impl CompactBlockShape {
             message.ironwood_actions = encode_actions(scan.ironwood_actions, nullifiers_only);
         }
         if self.transparent {
-            if self.payload != Payload::Mempool {
-                message.vin = scan
-                    .transparent_inputs
-                    .into_iter()
-                    .map(|input| lightwalletd::CompactTxIn {
-                        prevout_txid: encode_internal_transaction_id(input.previous_transaction_id)
-                            .to_vec(),
-                        prevout_index: input.previous_output_index,
-                    })
-                    .collect();
-            }
+            message.vin = scan
+                .transparent_inputs
+                .into_iter()
+                .map(|input| lightwalletd::CompactTxIn {
+                    prevout_txid: encode_internal_transaction_id(input.previous_transaction_id)
+                        .to_vec(),
+                    prevout_index: input.previous_output_index,
+                })
+                .collect();
             message.vout = scan
                 .transparent_outputs
                 .into_iter()
@@ -267,8 +265,7 @@ impl CompactBlockShape {
             || (self.orchard && !scan.orchard_actions.is_empty())
             || (self.ironwood && !scan.ironwood_actions.is_empty())
             || (self.transparent
-                && (!scan.transparent_outputs.is_empty()
-                    || (self.payload != Payload::Mempool && !scan.transparent_inputs.is_empty())))
+                && (!scan.transparent_inputs.is_empty() || !scan.transparent_outputs.is_empty()))
     }
 
     /// Classifies how canonical `ZSHRNG02` + `ZSTSUP01` settled segments and
@@ -756,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn mempool_transparent_selection_exposes_outputs_only() -> eyre::Result<()> {
+    fn mempool_transparent_selection_exposes_inputs_and_outputs() -> eyre::Result<()> {
         let input_only = CompactTransactionData {
             transparent_inputs: vec![CompactTransparentInput {
                 previous_transaction_id: TransactionId::from_bytes([5; 32]),
@@ -766,11 +763,17 @@ mod tests {
         };
         let selection =
             CompactBlockShape::for_mempool(&[lightwalletd::PoolType::Transparent as i32])?;
-        assert!(
-            selection
-                .encode_transaction(transaction(0, input_only.clone()))?
-                .is_none()
+        let input_only_tx = selection
+            .encode_transaction(transaction(0, input_only.clone()))?
+            .ok_or_else(|| eyre::eyre!("missing mempool input-only transaction"))?;
+        assert_eq!(
+            input_only_tx.vin,
+            [lightwalletd::CompactTxIn {
+                prevout_txid: [5; 32].to_vec(),
+                prevout_index: 7,
+            }]
         );
+        assert_eq!(input_only_tx.vout, [] as [lightwalletd::TxOut; 0]);
         let scan = CompactTransactionData {
             transparent_outputs: vec![CompactTransparentOutput {
                 value_zat: 11,
@@ -781,7 +784,13 @@ mod tests {
         let tx = selection
             .encode_transaction(transaction(0, scan))?
             .ok_or_else(|| eyre::eyre!("missing mempool output"))?;
-        assert_eq!(tx.vin, [] as [lightwalletd::CompactTxIn; 0]);
+        assert_eq!(
+            tx.vin,
+            [lightwalletd::CompactTxIn {
+                prevout_txid: [5; 32].to_vec(),
+                prevout_index: 7,
+            }]
+        );
         assert_eq!(
             tx.vout,
             [lightwalletd::TxOut {
