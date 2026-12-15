@@ -1045,6 +1045,8 @@ where
         for &height in heights {
             let range = BlockHeightRange::inclusive(height, height);
             for block in reconstruct_segment_compact_range(readers, range)? {
+                #[cfg(test)]
+                SETTLED_BLOCKS_RECONSTRUCTED.with(|count| count.set(count.get() + 1));
                 let bytes = crate::proto_codec::encoded_compact_block_artifact_len(&block);
                 if !state.try_push(block, bytes) || state.is_budget_spent() {
                     return Ok(false);
