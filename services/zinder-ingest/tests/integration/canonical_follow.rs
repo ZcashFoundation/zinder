@@ -528,6 +528,7 @@ struct CheckpointBesideBlockSource {
     checkpoint_started: Arc<Notify>,
     block_read_waited_alone: Arc<Mutex<bool>>,
     moved_tip_once: Arc<Mutex<Option<BlockId>>>,
+    failing_block_and_stalled_checkpoint: Arc<Mutex<bool>>,
 }
 
 impl CheckpointBesideBlockSource {
@@ -537,6 +538,7 @@ impl CheckpointBesideBlockSource {
             checkpoint_started: Arc::new(Notify::new()),
             block_read_waited_alone: Arc::new(Mutex::new(false)),
             moved_tip_once: Arc::new(Mutex::new(None)),
+            failing_block_and_stalled_checkpoint: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -554,6 +556,11 @@ impl NodeSource for CheckpointBesideBlockSource {
     }
 
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        if *self.failing_block_and_stalled_checkpoint.lock() {
+            return Err(SourceError::NodeUnavailable {
+                reason: "the block read fails at once".to_owned(),
+            });
+        }
         if tokio::time::timeout(Duration::from_secs(2), self.checkpoint_started.notified())
             .await
             .is_err()
@@ -586,6 +593,9 @@ impl NodeSource for CheckpointBesideBlockSource {
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<CommitmentTreeCheckpoint, SourceError> {
         self.checkpoint_started.notify_one();
+        if *self.failing_block_and_stalled_checkpoint.lock() {
+            std::future::pending::<()>().await;
+        }
         self.inner
             .fetch_chain_checkpoint_for_block(block_id, network_upgrade_activations)
             .await
@@ -670,6 +680,46 @@ async fn the_tip_block_and_its_checkpoint_are_read_together()
             SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Block(BlockHeight::new(3)),
         ]
+    );
+    Ok(())
+}
+
+/// A failed tip block read is reported at once, while the checkpoint read
+/// beside it is still waiting on the node.
+#[tokio::test]
+async fn a_failed_tip_block_read_does_not_wait_for_its_checkpoint_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let (activations, _blocks, inner, store) =
+        store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
+    let source = CheckpointBesideBlockSource::new(inner);
+    *source.failing_block_and_stalled_checkpoint.lock() = true;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to_target(
+        &source,
+        &activations,
+        BlockHeight::new(3),
+        &readiness,
+        &cancel,
+    );
+    let follow = follow_canonical_tip(store, follower);
+    tokio::pin!(follow);
+    // The checkpoint read would hold the block error for the follower's
+    // five-second request timeout.
+    let outage = tokio::select! {
+        outage = tokio::time::timeout(
+            Duration::from_secs(2),
+            first_node_unavailable_detail(&readiness),
+        ) => outage,
+        _ = &mut follow => return Err("the follower stopped".into()),
+    };
+    cancel.cancel();
+    let _ = follow.await;
+
+    assert!(
+        outage.is_ok(),
+        "the block error must not wait for the stalled checkpoint read"
     );
     Ok(())
 }

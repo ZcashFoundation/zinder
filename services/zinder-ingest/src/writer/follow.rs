@@ -2500,7 +2500,8 @@ fn live_subtree_root_ranges(
 /// the checkpoint of the block read only when that block has the hash; the
 /// caller uses it only then. A failed checkpoint read is dropped here, and the
 /// caller then reads the checkpoint of the block it read, as it does for any
-/// height below the tip.
+/// height below the tip. A failed block read returns at once, without waiting
+/// for the checkpoint read.
 async fn fetch_next_block_and_tip_checkpoint<Source>(
     follower: &CanonicalFollower<'_, Source>,
     observed_tip: BlockId,
@@ -2518,16 +2519,23 @@ where
     if next_height != observed_tip.height {
         return Ok((block.await?, None));
     }
-    let checkpoint = source_request(
-        config.request_timeout,
-        cancel,
-        source.fetch_chain_checkpoint_for_block(
-            observed_tip,
-            follower.network_upgrade_activations.as_ref(),
-        ),
-    );
-    let (block, checkpoint) = tokio::join!(block, checkpoint);
-    Ok((block?, checkpoint.ok()))
+    let checkpoint = async {
+        Ok::<_, CanonicalFollowError>(
+            source_request(
+                config.request_timeout,
+                cancel,
+                source.fetch_chain_checkpoint_for_block(
+                    observed_tip,
+                    follower.network_upgrade_activations.as_ref(),
+                ),
+            )
+            .await
+            .ok(),
+        )
+    };
+    // A failed block read ends both reads at once: the checkpoint is of no
+    // use without the block.
+    tokio::try_join!(block, checkpoint)
 }
 
 pub(crate) async fn source_request<T>(
