@@ -1152,7 +1152,7 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                         &pair,
                     )
                 }) {
-                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                    Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await?;
                     return Ok(ControlFlow::Break((epoch, ready)));
                 }
                 let req_deadline = *deadline_ref.get_or_init(|| self.tree_state_replays.deadline());
@@ -1171,8 +1171,10 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 )
                 .await?
                 {
+                    // A stored state was read through the pair's snapshot,
+                    // which checked its epoch in the same read.
                     if matches!(ready, ReadyState::Cached(_)) {
-                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                        Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await?;
                     }
                     return Ok(ControlFlow::Break((
                         epoch,
@@ -1242,11 +1244,13 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 .tree_state_replays
                 .select(key, cache_gen, req_deadline, carried)?
             {
+                // The settled cache keeps only settled heights, which a
+                // reorg cannot replace, so only a pin needs confirming.
                 Selection::Ready(state) => {
                     if at_epoch_id.is_some() {
                         serving_read::read_at(pin, move |pair| async move {
                             Self::chain_epoch(&pair, at_epoch_id)?;
-                            Self::confirm_cached_epoch(&pair, at_epoch_id).await
+                            Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await
                         })
                         .await?;
                     }
@@ -1271,9 +1275,13 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
                 return Ok(ControlFlow::Continue(None));
             };
             // A read can join a replay that another read started before a
-            // reorg.
-            Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
-            Ok(ControlFlow::Break((epoch, ServedState::Replayed(replayed))))
+            // reorg, so the state is kept for later reads only once its
+            // epoch is confirmed.
+            Self::confirm_tree_state_epoch(&pair, at_epoch_id, height).await?;
+            Ok(ControlFlow::Break((
+                epoch,
+                ServedState::Replayed(subscription.remember(replayed)),
+            )))
         })
         .await
     }
@@ -1352,16 +1360,42 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<(), QueryError> {
         if at_epoch_id.is_some() || pair.has_missing_table_file() {
-            pair.canonical()
-                .validate_snapshot()
-                .await
-                .map_err(QueryError::canonical_read)?;
+            Self::validate_snapshot(pair).await?;
         }
         Ok(())
     }
 
+    /// Confirms that `pair` still serves its epoch before a read answers the
+    /// tree state at `height` from what the pair or the settled cache kept,
+    /// or from a replay that another read started.
+    ///
+    /// A `PostgreSQL` reorg replaces only blocks above the settled tip, so a
+    /// settled height is confirmed as [`Self::confirm_cached_epoch`] does,
+    /// without a storage read for an unpinned read. A height above the
+    /// settled tip is always confirmed, because the pair's snapshot may have
+    /// lost its tip before the next refresh retires the pair: a pinned read
+    /// is then refused, and an unpinned one answers from the replacement.
+    async fn confirm_tree_state_epoch(
+        pair: &WalletServingReadPair,
+        at_epoch_id: Option<ChainEpochId>,
+        height: BlockHeight,
+    ) -> Result<(), QueryError> {
+        if height > pair.chain_epoch().settled_tip_height {
+            return Self::validate_snapshot(pair).await;
+        }
+        Self::confirm_cached_epoch(pair, at_epoch_id).await
+    }
+
+    /// Checks that `pair`'s snapshot still holds the tip it was admitted at.
+    async fn validate_snapshot(pair: &WalletServingReadPair) -> Result<(), QueryError> {
+        pair.canonical()
+            .validate_snapshot()
+            .await
+            .map_err(QueryError::canonical_read)
+    }
+
     /// Returns the latest tree-state checkpoint of `pair`, confirming its
-    /// epoch as [`Self::confirm_cached_epoch`] does.
+    /// epoch as [`Self::confirm_tree_state_epoch`] does.
     ///
     /// The pair loads its checkpoint once, so a caller can receive a load
     /// that another read started before a reorg. The epoch is confirmed
@@ -1371,7 +1405,8 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<&Arc<CachedTreeState>, QueryError> {
         let checkpoint = pair.latest_tree_state_checkpoint().await?;
-        Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+        let height = checkpoint.state().block_id().height;
+        Self::confirm_tree_state_epoch(pair, at_epoch_id, height).await?;
         Ok(checkpoint)
     }
 
@@ -2206,6 +2241,10 @@ where
                         return None;
                     }
                     let epoch = pair.chain_epoch();
+                    // Only a settled height skips the snapshot check.
+                    if height > epoch.settled_tip_height {
+                        return None;
+                    }
                     pair.cached_latest_tree_state_at(height)
                         .or_else(|| {
                             self.tree_state_replays.cached_for_reader(
@@ -2258,10 +2297,15 @@ where
         serving_read::record("latest_tree_state_checkpoint", None, async {
             if at_epoch_id.is_none()
                 && let Some((network, cached)) = self.serving_pair_slot.with_ephemeral(|pair| {
+                    let epoch = pair.chain_epoch();
+                    // Only a settled checkpoint skips the snapshot check.
                     (!pair.has_missing_table_file())
                         .then(|| pair.cached_latest_tree_state_checkpoint().cloned())
                         .flatten()
-                        .map(|cached| (pair.chain_epoch().network, cached))
+                        .filter(|cached| {
+                            cached.state().block_id().height <= epoch.settled_tip_height
+                        })
+                        .map(|cached| (epoch.network, cached))
                 })
             {
                 return Ok(cached.to_hex(network));
@@ -2878,7 +2922,7 @@ mod tree_state_replay_limit_tests {
 
     use metrics_exporter_prometheus::PrometheusBuilder;
 
-    use zinder_core::{BlockHeight, ChainEpochId, Network};
+    use zinder_core::{BlockHeight, ChainEpochId, Network, wire::encode_rpc_block_hash_hex};
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
         sample_regtest_upgrade_activations,
@@ -2888,7 +2932,7 @@ mod tree_state_replay_limit_tests {
         QueryError, RocksDbCanonicalReader, RocksDbWalletReader, TreeState, WalletQueryApi,
         WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
         observed_canonical_reader::{ObservedCanonicalReader, ReplayGate},
-        tree_state_replay_limit::TreeStateReplayLimit,
+        tree_state_replay_limit::{ReaderGeneration, ReplayKey, Selection, TreeStateReplayLimit},
     };
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3053,6 +3097,112 @@ mod tree_state_replay_limit_tests {
             assert!(refuses_pin(&answer, pin), "{name} read answered {answer:?}");
         }
         assert_eq!(replays.runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Neither read confirmed the replay's epoch, so neither kept it.
+        let key = ReplayKey::new(height, reader.as_ref());
+        let weak = Arc::downgrade(&reader);
+        let generation = ReaderGeneration::static_for_test(&weak, true);
+        let deadline = query.tree_state_replays.deadline();
+        assert!(
+            matches!(
+                query
+                    .tree_state_replays
+                    .select(&key, &generation, deadline, None)?,
+                Selection::Waiting(_)
+            ),
+            "a replay whose epoch was refused entered the settled cache"
+        );
+        Ok(())
+    }
+
+    /// An unpinned cached unsettled tree state follows a replaced tip.
+    ///
+    /// Once a reorg replaced the pair's tip, the read answers from the
+    /// replacement, while a settled height keeps answering from the cache
+    /// without a snapshot check.
+    #[tokio::test]
+    async fn an_unpinned_cached_unsettled_tree_state_follows_a_replaced_tip()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
+        let replacement_chain = chain.fork_at(BlockHeight::new(3))?.extend_blocks(3);
+        let stale = observed_serving_pair(&chain, 5, 2)?;
+        let replacement = observed_serving_pair(&replacement_chain, 5, 2)?;
+        let stale_pair = Arc::clone(&stale.pair);
+        let replacement_pair = Arc::clone(&replacement.pair);
+        let slot = WalletServingPairSlot::new(stale.pair);
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
+        let (tip, settled) = (BlockHeight::new(5), BlockHeight::new(2));
+
+        let cached_latest = query.latest_tree_state_checkpoint_hex(None).await?;
+        assert_eq!(cached_latest.height, tip);
+        let cached_tip = query.tree_state_at(tip, None).await?;
+        let cached_settled = query.tree_state_at(settled, None).await?;
+        let cached_settled_hex = query.tree_state_hex_at(settled, None).await?;
+        let reads = stale.reader.reads();
+        stale.reader.replace_snapshot();
+
+        // No reorg replaces a settled block, so neither form checks the
+        // snapshot or reads storage.
+        assert_eq!(query.tree_state_at(settled, None).await?, cached_settled);
+        assert_eq!(
+            query.tree_state_hex_at(settled, None).await?,
+            cached_settled_hex
+        );
+        assert_eq!(stale.reader.reads(), reads);
+        assert!(!stale_pair.has_missing_table_file());
+
+        let publish_replacement = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !stale_pair.has_missing_table_file() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            slot.publish_for_test(Arc::clone(&replacement_pair));
+            Ok::<(), Box<dyn Error>>(())
+        };
+        let (native, hex, latest, published) = tokio::join!(
+            query.tree_state_at(tip, None),
+            query.tree_state_hex_at(tip, None),
+            query.latest_tree_state_checkpoint_hex(None),
+            publish_replacement,
+        );
+        published?;
+        let replaced_tip = replacement_pair.chain_epoch().visible_tip_hash;
+        assert_ne!(replaced_tip, cached_tip.block_hash);
+        let native = native?;
+        assert_eq!(native.block_hash, replaced_tip);
+        assert_eq!(native.chain_epoch, replacement_pair.chain_epoch());
+        let replaced_hex = encode_rpc_block_hash_hex(replaced_tip);
+        assert_eq!(hex?.hash, replaced_hex);
+        assert_eq!(latest?.hash, replaced_hex);
+        Ok(())
+    }
+
+    /// A pinned read of an unsettled tree state that the pair cached is
+    /// refused once a reorg replaced the pinned tip.
+    #[tokio::test]
+    async fn a_pinned_cached_unsettled_tree_state_is_refused_after_a_replaced_tip()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(5);
+        let stale = observed_serving_pair(&chain, 5, 2)?;
+        let pin = stale.pair.chain_epoch().id;
+        let query =
+            WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(stale.pair));
+        let tip = BlockHeight::new(5);
+        query.tree_state_at(tip, Some(pin)).await?;
+        query.tree_state_hex_at(tip, Some(pin)).await?;
+        stale.reader.replace_snapshot();
+
+        let native = query.tree_state_at(tip, Some(pin)).await;
+        assert!(refuses_pin(&native, pin), "native read answered {native:?}");
+        let hex = query.tree_state_hex_at(tip, Some(pin)).await;
+        assert!(
+            matches!(
+                hex,
+                Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == pin
+            ),
+            "hex read answered {hex:?}"
+        );
         Ok(())
     }
 

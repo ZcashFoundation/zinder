@@ -484,6 +484,69 @@ async fn cached_tree_state_at_a_replaced_pin<H: ReaderHarness>(
     endpoint.shut_down().await
 }
 
+/// An unpinned cached tree state above the settled tip follows a reorg.
+///
+/// On an engine whose readers lose a replaced tip, the read answers from the
+/// replacement once a reorg replaced the served chain, while a settled height
+/// keeps answering from the cache at once.
+pub(crate) async fn an_unpinned_cached_unsettled_tree_state_follows_a_reorg<H: ReaderHarness>()
+-> eyre::Result<()> {
+    let ReplaceableChain {
+        mut harness,
+        replacement,
+        mut endpoint,
+        pinned,
+        ..
+    } = ReplaceableChain::<H>::serve().await?;
+    let unsettled = [
+        TreeStateRead::LatestCheckpoint,
+        TreeStateRead::AtHeight(TIP),
+    ];
+    let mut cached = Vec::new();
+    for read in unsettled {
+        cached.push(read.unpinned(&mut endpoint.clients.chain).await?);
+    }
+    let settled = TreeStateRead::AtHeight(SETTLED);
+    let cached_settled = settled.unpinned(&mut endpoint.clients.chain).await?;
+    assert_eq!(chain_epoch_of(cached_settled.chain_view.clone())?, pinned);
+
+    harness.replace_live_blocks(&replacement, BlockHeight::new(REPLACED))?;
+    // The reorg is committed but its epoch is not published yet. No reorg
+    // replaces a settled block, so the cached answer stays valid.
+    let kept = tokio::time::timeout(
+        Duration::from_secs(1),
+        settled.unpinned(&mut endpoint.clients.chain),
+    )
+    .await??;
+    assert_eq!(kept, cached_settled);
+
+    let answers = unsettled.map(|read| {
+        let mut client = endpoint.clients.chain.clone();
+        tokio::spawn(async move { read.unpinned(&mut client).await })
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    endpoint.publish(&mut harness)?;
+    let replaced_tip = block_id(&replacement, TIP)?;
+    let follows_reorg = matches!(H::REPLACED_FENCE, ReplacedFence::Invalidated);
+    for ((read, answer), cached) in unsettled.into_iter().zip(answers).zip(cached) {
+        let answer = answer.await??;
+        if follows_reorg {
+            assert!(
+                chain_epoch_of(answer.chain_view.clone())?.chain_epoch_id > pinned.chain_epoch_id,
+                "{read:?} answered from the replaced epoch"
+            );
+            assert_eq!(
+                (answer.height, answer.block_hash),
+                (TIP, encode_rpc_block_hash_hex(replaced_tip.hash)),
+                "{read:?}"
+            );
+        } else {
+            assert_eq!(answer, cached, "{read:?}");
+        }
+    }
+    endpoint.shut_down().await
+}
+
 /// A subtree-root read pinned to an epoch a reorg replaced answers as a
 /// block read at the pin does, even when it starts past every completed
 /// subtree and so reads no roots.
@@ -589,6 +652,27 @@ enum TreeStateRead {
 }
 
 impl TreeStateRead {
+    async fn unpinned(
+        self,
+        clients: &mut ChainIndexClient<Channel>,
+    ) -> Result<chain::TreeStateResponse, Status> {
+        match self {
+            Self::LatestCheckpoint => clients
+                .latest_tree_state_checkpoint(chain::LatestTreeStateCheckpointRequest::default())
+                .await,
+            Self::AtHeight(height) => {
+                clients
+                    .tree_state_at_height(chain::TreeStateAtHeightRequest {
+                        height,
+                        at_epoch_id: None,
+                        at_visible_tip: None,
+                    })
+                    .await
+            }
+        }
+        .map(tonic::Response::into_inner)
+    }
+
     async fn at(
         self,
         clients: &mut ChainIndexClient<Channel>,
