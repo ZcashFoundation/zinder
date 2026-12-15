@@ -14,12 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Release highlights
 
-Zinder 0.41.0 is a large pre-1.0 release. It expands the native client surface (`ChainIndex`/`WalletIndex`, `FollowBlocks`, `ExplorerIndex`, data coverage, chain freshness and resume points), brings PostgreSQL `light-wallet` deployments much closer to parity, records each spent output so readers resolve fees without replaying earlier blocks, serves compact post-quantum transparent data and ZIP 317 Revision 3 action counts, and advances the consensus cohort to Zebra 8.0.0.
-
-> [!CAUTION]
-> **Plan downtime and rebuild.** This release changes the canonical storage layout and several materialized-view schemas, and it refuses stores built by earlier releases. Build a fresh canonical store, rebuild the wallet projection and the Explorer materialized views from it, and keep the previous stores or a matching backup so you can roll back with the previous release. PostgreSQL operators must upgrade the writer before the readers and grant the writer role access to the new spent-output tables. Upgrade before Mainnet NU8 (height 3,685,000): the new node cohort changes Mainnet funding-stream and active-upgrade answers that Cipherscan computes live.
+Zinder 0.41.0 is a large pre-1.0 release. It expands the native client surface, brings PostgreSQL `light-wallet` deployments much closer to parity, records spent outputs so readers resolve fees without replaying earlier blocks, serves compact post-quantum transparent data and ZIP 317 Revision 3 action counts, and advances the consensus cohort to Zebra 8.0.0.
 
 **Links:** [Full changelog](https://github.com/ZcashFoundation/zinder/blob/v0.41.0/CHANGELOG.md) · [All commits (v0.40.1...v0.41.0)](https://github.com/ZcashFoundation/zinder/compare/v0.40.1...v0.41.0)
+
+> [!CAUTION]
+> **Plan downtime and rebuild, and upgrade before Mainnet NU8.** This release changes the canonical storage layout and several materialized-view schemas, and it refuses stores built by earlier releases. Build a fresh canonical store, rebuild the wallet projection and the Explorer materialized views from it, and keep the previous stores or a matching backup for rollback. Mainnet NU8 activates at height 3,685,000, where the new node cohort changes Mainnet funding-stream and active-upgrade answers that Cipherscan computes live; upgrade before that height.
 
 ### Impact by role
 
@@ -33,13 +33,18 @@ Zinder 0.41.0 is a large pre-1.0 release. It expands the native client surface (
 
 ### What you need to do
 
-- **Before restarting:** back up the canonical store, the wallet projection and the Explorer materialized views. The new release rejects older stores instead of migrating them.
+#### Change setup first
+
+- **Back up and rebuild:** keep the previous canonical store, wallet projection and Explorer materialized views. The new release rejects older stores instead of migrating them.
 - **PostgreSQL:** upgrade the writer first. On a least-privilege deployment, grant the writer role `SELECT`, `INSERT`, `DELETE` and `TRUNCATE` on the new spent-output tables, and the reader role `SELECT`. Set `ZINDER_STORAGE__POSTGRES__WRITER_ID` to a stable name.
-- **After rebuilding:** restart readers with the same reorg window as the writer. Set `query.reorg_window_blocks` and `compat.reorg_window_blocks` to the stored value.
-- **Native clients:** regenerate raw gRPC clients. Upgrade `zinder-client` together with the server; this client refuses servers below contract revision 20. Saved compact-block sync checkpoints do not carry over; take a new chain-event resume point.
+- **Explorer:** point the Explorer at a fresh, empty materialized-view path and let it rebuild. To roll back, point the previous release at the previous store.
+- **Before Mainnet NU8 (height 3,685,000):** upgrade and restart on the new cohort.
+
+#### Update integrations
+
+- **Native clients:** regenerate raw gRPC clients and upgrade `zinder-client` with the server; this client refuses servers below contract revision 20. Saved compact-block sync checkpoints do not carry over; take a new chain-event resume point.
 - **Light wallet deployments:** check `GetLightdInfo` capabilities before relying on a method, and treat `CursorAdvanced` as a normal end of a Settled stream.
-- **Explorer operators:** point the Explorer at a fresh, empty materialized-view path and let it rebuild. To roll back, point the previous release at the previous store.
-- **Before Mainnet NU8 (height 3,685,000):** upgrade and restart on the new cohort, because Mainnet funding-stream and active-upgrade answers change at that height.
+- **Readers:** restart readers with the same reorg window as the writer. Set `query.reorg_window_blocks` and `compat.reorg_window_blocks` to the stored value.
 
 ### Notable changes
 
