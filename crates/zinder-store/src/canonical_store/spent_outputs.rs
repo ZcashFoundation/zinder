@@ -635,20 +635,17 @@ fn resolve_spent_output_run<S: SpentOutputSource>(
         });
     };
     resolver.connect(first);
-    let history_complete = source.first_retained_height() <= GENESIS_COMPLETE_FIRST_HEIGHT;
     let mut counts = SpentOutputResolutionCounts::default();
-    let stopping = &*resolver;
+    let mut lookup = CreatingBlockLookup {
+        source,
+        history_complete: source.first_retained_height() <= GENESIS_COMPLETE_FIRST_HEIGHT,
+        stopping: resolver,
+        later: LaterSpends::new(&blocks),
+    };
     let (records, run_bytes) = encode_run_records(
         resolver,
         &blocks,
-        &mut |missing, found, counts| {
-            let lookup = CreatingBlockLookup {
-                source,
-                history_complete,
-                stopping,
-            };
-            lookup.read(missing, found, counts)
-        },
+        &mut |missing, found, counts| lookup.read(missing, found, counts),
         &mut counts,
     )?;
     blocks.truncate(records.len());
@@ -751,16 +748,29 @@ fn resolve_batch_len(blocks: &[CanonicalBlockFacts]) -> usize {
         .map_or(blocks.len(), |last| last + 1)
 }
 
+fn requested_outpoints(blocks: &[CanonicalBlockFacts]) -> HashSet<TransparentOutPoint> {
+    // The flattened iterator has no lower size bound. Count the input
+    // slices first so a dense run does not rehash every outpoint as it grows.
+    let inputs = blocks
+        .iter()
+        .map(|block| block_spent_outpoints(block).count())
+        .sum();
+    let mut requested = HashSet::with_capacity(inputs);
+    requested.extend(
+        blocks
+            .iter()
+            .flat_map(block_spent_outpoints)
+            .map(|(outpoint, _)| outpoint),
+    );
+    requested
+}
+
 /// Locates each output `blocks` create that one of them spends, without
 /// copying its lock.
 fn outputs_created_for_run(
     blocks: &[CanonicalBlockFacts],
 ) -> HashMap<TransparentOutPoint, (BlockHeight, &TransparentOutputFact)> {
-    let requested = blocks
-        .iter()
-        .flat_map(block_spent_outpoints)
-        .map(|(outpoint, _)| outpoint)
-        .collect::<HashSet<_>>();
+    let requested = requested_outpoints(blocks);
     let mut created = HashMap::new();
     for block in blocks {
         for transaction in &block.transactions {
@@ -783,11 +793,7 @@ fn find_spent_outputs<E>(
     read_missing: &mut ReadMissing<'_, E>,
     counts: &mut SpentOutputResolutionCounts,
 ) -> Result<Option<HashMap<TransparentOutPoint, FoundOutput>>, E> {
-    let requested = batch
-        .iter()
-        .flat_map(block_spent_outpoints)
-        .map(|(outpoint, _)| outpoint)
-        .collect::<HashSet<_>>();
+    let requested = requested_outpoints(batch);
     let mut found = HashMap::with_capacity(requested.len());
     let mut missing = Vec::new();
     for outpoint in requested {
@@ -813,18 +819,97 @@ fn find_spent_outputs<E>(
     Ok(Some(found))
 }
 
+/// A creating block may also answer spends in later batches of this run.
+/// Never hold the block itself or fetch one ahead of its first request.
+#[derive(Default)]
+struct LaterSpends {
+    requested: HashMap<TransactionId, Vec<u32>>,
+    ready: HashMap<TransparentOutPoint, (BlockHash, u32, SpentOutput)>,
+}
+
+impl LaterSpends {
+    fn new(blocks: &[CanonicalBlockFacts]) -> Self {
+        let mut later = Self::default();
+        let after = &blocks[resolve_batch_len(blocks)..];
+        for (outpoint, _) in after
+            .iter()
+            .flat_map(block_spent_outpoints)
+            .take(RUN_INPUTS - RESOLVE_BATCH_INPUTS)
+        {
+            later
+                .requested
+                .entry(outpoint.transaction_id)
+                .or_default()
+                .push(outpoint.output_index);
+        }
+        later
+    }
+
+    fn remember(
+        &mut self,
+        block: &CanonicalBlockFacts,
+        found: &HashMap<TransparentOutPoint, FoundOutput>,
+    ) {
+        if self.requested.is_empty() {
+            return;
+        }
+        for (transaction, position) in block.transactions.iter().zip(0_u32..) {
+            let id = transaction.public_facts.transaction_id;
+            let Some(indices) = self.requested.remove(&id) else {
+                continue;
+            };
+            for index in indices {
+                let outpoint = TransparentOutPoint::new(id, index);
+                if found.contains_key(&outpoint) {
+                    continue;
+                }
+                let Some(fact) = transaction.transparent_outputs.get(index as usize) else {
+                    continue;
+                };
+                if fact.output_index != index
+                    || script_len(&fact.lock) > CACHED_SCRIPT_BYTES_PER_OUTPUT
+                {
+                    continue;
+                }
+                let output = SpentOutput {
+                    value_zat: fact.value_zat,
+                    lock: fact.lock.clone(),
+                    created_height: block.block_header.height,
+                };
+                self.ready
+                    .insert(outpoint, (block.block_header.block_hash, position, output));
+            }
+        }
+    }
+
+    fn take(
+        &mut self,
+        outpoint: TransparentOutPoint,
+        location: TransactionLocation,
+    ) -> Option<SpentOutput> {
+        let (hash, position, output) = self.ready.remove(&outpoint)?;
+        let same_block =
+            output.created_height == location.block_height && hash == location.block_hash;
+        (same_block
+            && outpoint.transaction_id == location.transaction_id
+            && position == location.tx_index_in_block)
+            .then_some(output)
+    }
+}
+
 /// Reads outputs from the blocks that created them, for one run.
 struct CreatingBlockLookup<'run, S> {
     source: &'run S,
     history_complete: bool,
     stopping: &'run SpentOutputResolver,
+    later: LaterSpends,
 }
 
 impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
     /// Reads each of `missing` from the block that created it, a few blocks
     /// at a time, and breaks before the next blocks once the resolver stops.
     fn read(
-        &self,
+        &mut self,
         missing: &[TransparentOutPoint],
         found: &mut HashMap<TransparentOutPoint, FoundOutput>,
         counts: &mut SpentOutputResolutionCounts,
@@ -839,7 +924,7 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
         let transaction_ids = by_transaction.keys().copied().collect::<Vec<_>>();
         let locations = self.source.transaction_locations(&transaction_ids)?;
         let mut by_height = BTreeMap::<BlockHeight, Vec<(TransparentOutPoint, u32)>>::new();
-        for ((_, outpoints), location) in by_transaction.into_iter().zip(locations) {
+        for ((_, mut outpoints), location) in by_transaction.into_iter().zip(locations) {
             let Some(location) = location else {
                 if self.history_complete {
                     return Err(unresolved(
@@ -853,11 +938,25 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
                 }
                 continue;
             };
-            by_height.entry(location.block_height).or_default().extend(
-                outpoints
-                    .into_iter()
-                    .map(|outpoint| (outpoint, location.tx_index_in_block)),
-            );
+            if !self.later.ready.is_empty() {
+                outpoints.retain(|&outpoint| {
+                    let Some(output) = self.later.take(outpoint, location) else {
+                        return true;
+                    };
+                    found.insert(
+                        outpoint,
+                        FoundOutput::Resolved(output, ResolvedFrom::Canonical),
+                    );
+                    false
+                });
+            }
+            if !outpoints.is_empty() {
+                by_height.entry(location.block_height).or_default().extend(
+                    outpoints
+                        .into_iter()
+                        .map(|outpoint| (outpoint, location.tx_index_in_block)),
+                );
+            }
         }
         let heights = by_height.keys().copied().collect::<Vec<_>>();
         let by_height = by_height.into_values().collect::<Vec<_>>();
@@ -874,16 +973,19 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
                     let Some(outpoints) = by_height.get(index) else {
                         return Ok(());
                     };
+                    let Some(&(first, _)) = outpoints.first() else {
+                        return Ok(());
+                    };
+                    let block = block
+                        .ok_or_else(|| unresolved(first, "the creating block is not retained"))?;
                     for (outpoint, tx_index_in_block) in outpoints {
-                        let block = block.ok_or_else(|| {
-                            unresolved(*outpoint, "the creating block is not retained")
-                        })?;
                         let output = created_output(block, *outpoint, *tx_index_in_block)?;
                         found.insert(
                             *outpoint,
                             FoundOutput::Resolved(output, ResolvedFrom::Canonical),
                         );
                     }
+                    self.later.remember(block, found);
                     Ok(())
                 })?;
         }
@@ -2381,6 +2483,77 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn reuse_requires_the_located_transaction_in_the_same_block() {
+        let spends = outpoints(2, 4);
+        let batches = [
+            spending_block(5, 1, &outpoints(1, 4_096)),
+            spending_block(6, 1, &spends),
+        ];
+        let mut block = spending_block(1, 1, &[]);
+        block
+            .transactions
+            .extend(spending_block(2, 1, &[]).transactions);
+        block.transactions[1].transparent_outputs = vec![
+            TransparentOutputFact::script(0, 100, vec![0x51; 32]),
+            TransparentOutputFact::post_quantum(1, 200, 1, 2, [3; 32]),
+            TransparentOutputFact::script(2, 300, vec![0x51; 33]),
+            TransparentOutputFact::script(4, 400, vec![0x51]),
+        ];
+        let location = TransactionLocation::new(
+            spends[0].transaction_id,
+            block.block_header.height,
+            block.block_header.block_hash,
+            1,
+        );
+        for changed in [
+            TransactionLocation {
+                tx_index_in_block: 0,
+                ..location
+            },
+            TransactionLocation {
+                block_height: BlockHeight::new(2),
+                ..location
+            },
+            TransactionLocation {
+                block_hash: BlockHash::from_bytes([9; 32]),
+                ..location
+            },
+            TransactionLocation {
+                transaction_id: TransactionId::from_bytes([9; 32]),
+                ..location
+            },
+        ] {
+            let mut later = LaterSpends::new(&batches);
+            later.remember(&block, &HashMap::new());
+            assert!(later.take(spends[0], changed).is_none());
+        }
+        let mut later = LaterSpends::new(&batches);
+        later.remember(&block, &HashMap::new());
+        for outpoint in &spends[..2] {
+            assert_eq!(
+                later.take(*outpoint, location),
+                created_output(&block, *outpoint, 1).ok()
+            );
+            assert!(later.take(*outpoint, location).is_none());
+        }
+        assert!(later.take(spends[2], location).is_none());
+        assert!(later.take(spends[3], location).is_none());
+    }
+
+    #[test]
+    fn an_oversized_last_batch_cannot_enlarge_the_reuse_window() {
+        let batches = [
+            spending_block(5, 1, &outpoints(1, 4_096)),
+            spending_block(6, 1, &outpoints(2, 16_385)),
+        ];
+        let later = LaterSpends::new(&batches);
+        assert_eq!(
+            later.requested.values().map(Vec::len).sum::<usize>(),
+            12_288
+        );
     }
 
     /// Serves a block at height 100 that spends output 0 of the transaction

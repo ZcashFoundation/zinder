@@ -627,12 +627,18 @@ A run ends after the first block that brings it to 16,384 spent inputs or
 together. The input limit bounds how much resolution a restart can lose
 even when scripts are short. The pass plans the next range from the previous
 run's bytes and inputs per block and reads ahead by at most eight blocks.
-A run resolves its spends in batches
-that end at the block bringing a batch to 4,096 inputs, so it holds the spent
-outputs of one batch at a time. A RocksDB writer serves its queue even without
-`ingest_control.listen_addr`. The pass finds each
-spent output in the run itself, then among the unspent outputs earlier runs
-created, and last in the block that created it. It keeps up to 1,600,000
+A RocksDB writer serves its queue even without `ingest_control.listen_addr`.
+
+The pass resolves each batch through the block that brings it to 4,096
+inputs. It looks for each spent output in the run itself, then among unspent
+outputs of earlier runs, and finally in the block that created it. When it
+reads a creating block, it can also keep outputs for up to 12,288 later
+inputs in this run. It keeps only post-quantum locks and scripts of at most
+32 bytes this way. Before reuse, the transaction ID, block height, hash, and
+transaction position must match the canonical location. Other requests use
+the ordinary lookup. The pass discards these answers at the end of the run.
+
+Across runs the pass keeps up to 1,600,000
 unspent outputs whose scripts total at most 32 bytes per output of that
 bound, about 260 MB, and drops those created at the oldest heights first, so
 the bound changes only how many creating blocks it reads, never a result. A

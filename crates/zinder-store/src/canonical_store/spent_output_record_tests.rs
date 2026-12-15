@@ -233,6 +233,7 @@ fn dense_runs_commit_a_prefix_and_resume_on_the_next_block() -> TestResult {
     let first = store.resolve_spent_outputs(&mut resolver, range(2, 6))?;
     assert_eq!(first.blocks(), Some((block_id(2, 0), block_id(5, 0))));
     assert_eq!(first.resolution_counts().from_canonical, 16_384);
+    assert_eq!(first.resolution_counts().creating_block_reads, 1);
     store.commit_spent_outputs(&first)?;
     assert_eq!(
         store.next_unrecorded_spent_output_range()?,
