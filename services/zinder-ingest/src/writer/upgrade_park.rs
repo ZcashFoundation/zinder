@@ -611,7 +611,7 @@ mod tests {
     const UNKNOWN_BRANCH: u32 = 0xFFFF_FFF0;
     const NU7_BRANCH: u32 = 0x7719_0AD9;
     const SAPLING_BRANCH: u32 = 0x76B8_09BB;
-    /// The draft NU8 branch, which this build decodes.
+    /// The NU8 branch, which this build decodes.
     const NU8_BRANCH: u32 = 0x42E1_3092;
 
     fn activations(entries: &[(u32, u32)]) -> Result<NetworkUpgradeActivations, String> {

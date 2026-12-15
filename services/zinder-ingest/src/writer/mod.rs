@@ -1197,7 +1197,7 @@ mod tests {
         Ok(())
     }
 
-    /// The draft NU8 consensus branch this build decodes.
+    /// The NU8 consensus branch this build decodes.
     const NU8_BRANCH_ID: u32 = 0x42e1_3092;
     /// A test fork copied from public Testnet at block 4,714,775 keeps the
     /// Testnet genesis and activates NU8 here.
