@@ -1,7 +1,0 @@
-kind: changed
-body: Live following reads the node's tip block and that block's tree-state checkpoint at the same time when the next height is the observed tip. The checkpoint is used only when the block read extends the local tip and has the observed tip's hash; otherwise the writer drops it and reads the checkpoint of the block it read, as before. A checkpoint failure for the block actually read is reported once, without a duplicate read.
-time: 2026-12-15T12:56:30Z
-custom:
-    Bump: patch
-    PR: "1342"
-    Upgrade: compatible

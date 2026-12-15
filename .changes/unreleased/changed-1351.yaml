@@ -1,7 +1,0 @@
-kind: changed
-body: On Linux, Zinder now slows background spent-output recording on RocksDB when it competes for CPU with wallet restores and tree reads. Both RocksDB and PostgreSQL save progress more often on dense history, reducing repeated work after a restart. To upgrade or roll back, restart Zinder with the same store. No migration or rebuild is required.
-time: 2026-12-15T17:18:05.128020777Z
-custom:
-    Bump: patch
-    PR: "1351"
-    Upgrade: compatible
