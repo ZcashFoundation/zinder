@@ -269,6 +269,41 @@ fn post_quantum_transparent_facts_match_the_fact_set() -> Result<(), Box<dyn Err
     Ok(())
 }
 
+#[test]
+fn version_7_compact_transaction_data_matches_fixture_post_quantum_oracle()
+-> Result<(), Box<dyn Error>> {
+    let mut checked = (0, 0);
+    for transaction in decoded_fixture_chain()? {
+        let compact = transaction.decoded.compact_transaction_data()?;
+        let expected_inputs: Vec<_> = transaction
+            .oracle
+            .post_quantum_inputs
+            .iter()
+            .map(|outpoint| zinder_core::CompactTransparentInput {
+                previous_transaction_id: outpoint.transaction_id,
+                previous_output_index: outpoint.output_index,
+            })
+            .collect();
+        let expected_outputs: Vec<_> = transaction
+            .oracle
+            .post_quantum_outputs
+            .iter()
+            .map(|output| zinder_core::PostQuantumOutput {
+                value_zat: output.value_zat,
+                format: output.format,
+                scheme: output.scheme,
+                commitment: output.commitment,
+            })
+            .collect();
+        assert_eq!(compact.post_quantum_inputs, expected_inputs);
+        assert_eq!(compact.post_quantum_outputs, expected_outputs);
+        checked.0 += compact.post_quantum_outputs.len();
+        checked.1 += compact.post_quantum_inputs.len();
+    }
+    assert_eq!(checked, (14, 8));
+    Ok(())
+}
+
 /// The transparent sizes of every version 7 fixture transaction reconcile
 /// with the bytes of its transparent bundle and the node's output scripts.
 ///

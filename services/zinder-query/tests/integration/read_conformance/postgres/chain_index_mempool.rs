@@ -461,6 +461,7 @@ impl MempoolStore {
                 ironwood_actions: Vec::new(),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: Vec::new(),
+                ..CompactTransactionData::default()
             },
             MempoolObservation {
                 first_seen_unix_millis: OBSERVED_AT,

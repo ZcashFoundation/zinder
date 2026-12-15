@@ -66,4 +66,8 @@ pub struct CompactTransactionData {
     pub transparent_inputs: Vec<CompactTransparentInput>,
     /// Transparent outputs in consensus order.
     pub transparent_outputs: Vec<CompactTransparentOutput>,
+    /// Post-quantum transparent inputs of a version 7 transaction in consensus order.
+    pub post_quantum_inputs: Vec<CompactTransparentInput>,
+    /// Post-quantum transparent outputs of a version 7 transaction in consensus order.
+    pub post_quantum_outputs: Vec<crate::PostQuantumOutput>,
 }

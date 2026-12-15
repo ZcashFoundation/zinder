@@ -57,6 +57,7 @@ pub struct CompactBlock {
 /// is relevant to it (either pays to it or spends from it) via shielded elements. Additionally,
 /// it can optionally include the minimum necessary data to detect payments to transparent addresses
 /// related to your wallet.
+/// It can also include post-quantum (PQ) transparent inputs and outputs.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactTx {
@@ -70,10 +71,19 @@ pub struct CompactTx {
     /// exclusively a textual representation of a txid.
     #[prost(bytes = "vec", tag = "2")]
     pub txid: ::prost::alloc::vec::Vec<u8>,
-    /// The transaction fee: present if server can provide. In the case of a
-    /// stateless server and a transaction with transparent inputs, this will be
-    /// unset because the calculation requires reference to prior transactions.
-    /// If there are no transparent inputs, the fee will be calculable as:
+    /// The transaction fee, if the server can provide it.
+    ///
+    /// For a non-coinbase v7 transaction, the fee is the negated ZIP 248 fee
+    /// bundle delta (bundle type 5). If the fee-bundle entry is absent, the
+    /// fee is zero. If the fee exceeds uint32's maximum, leave this field at
+    /// zero (unreported); do not truncate or wrap it. A coinbase transaction
+    /// pays no fee, so its fee is zero even if its fee-bundle delta records
+    /// fees collected by the block. Zero also represents an unreported fee;
+    /// clients requiring an exact fee can decode the full transaction.
+    ///
+    /// For earlier versions, a stateless server leaves this unset when the
+    /// transaction has transparent inputs. If there are no transparent inputs,
+    /// the fee is:
     /// valueBalanceSapling + valueBalanceOrchard + valueBalanceIronwood
     /// + sum(vPubNew) - sum(vPubOld) - sum(tOut)
     #[prost(uint32, tag = "3")]
@@ -94,9 +104,24 @@ pub struct CompactTx {
     /// first transaction in any block.
     #[prost(message, repeated, tag = "7")]
     pub vin: ::prost::alloc::vec::Vec<CompactTxIn>,
-    /// A sequence of transparent outputs being created by the transaction.
+    /// Legacy transparent outputs (outpoint indices 0 to n - 1).
+    /// PQ outputs appear in `pqVout`.
     #[prost(message, repeated, tag = "8")]
     pub vout: ::prost::alloc::vec::Vec<TxOut>,
+    /// PQ transparent inputs of a v7 transaction, in list order.
+    /// Included when the request selects `PoolType.PQ_TRANSPARENT` and
+    /// `LightdInfo.pqCompactSupport` is true, or in `GetBlock` when that flag
+    /// is true. Clients MUST check the flag before treating an empty list as
+    /// evidence that the transaction has no PQ inputs.
+    #[prost(message, repeated, tag = "10")]
+    pub pq_vin: ::prost::alloc::vec::Vec<CompactTxIn>,
+    /// PQ transparent outputs of a v7 transaction, in list order.
+    /// Included when the request selects `PoolType.PQ_TRANSPARENT` and
+    /// `LightdInfo.pqCompactSupport` is true, or in `GetBlock` when that flag
+    /// is true. Clients MUST check the flag before treating an empty list as
+    /// evidence that the transaction has no PQ outputs.
+    #[prost(message, repeated, tag = "11")]
+    pub pq_vout: ::prost::alloc::vec::Vec<CompactPqTxOut>,
 }
 /// A compact representation of a transparent transaction input.
 #[allow(clippy::all)]
@@ -107,8 +132,8 @@ pub struct CompactTxIn {
     /// hex-encoded.
     #[prost(bytes = "vec", tag = "1")]
     pub prevout_txid: ::prost::alloc::vec::Vec<u8>,
-    /// The index of the output being spent in the `vout` array of the
-    /// transaction referred to by `prevoutTxid`.
+    /// Output index in `prevoutTxid`: `vout` index for `vin`, or
+    /// `CompactPqTxOut.index` for `pqVin`.
     #[prost(uint32, tag = "2")]
     pub prevout_index: u32,
 }
@@ -125,6 +150,28 @@ pub struct TxOut {
     /// The script pubkey that must be satisfied in order to spend this output.
     #[prost(bytes = "vec", tag = "2")]
     pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
+}
+/// A v7 post-quantum (PQ) transparent output (ZIP 273).
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactPqTxOut {
+    /// Output value in zatoshis.
+    #[prost(uint64, tag = "1")]
+    pub value: u64,
+    /// Output format byte (0 for ZIP 273 format 0).
+    #[prost(uint32, tag = "2")]
+    pub format: u32,
+    /// Signature scheme byte within `format` (1 for Bonsai).
+    #[prost(uint32, tag = "3")]
+    pub scheme: u32,
+    /// Script body commitment bytes (32 bytes for format 0).
+    #[prost(bytes = "vec", tag = "4")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+    /// Shared outpoint index n + j: n is the count of legacy outputs in the
+    /// full creating transaction, even when `CompactTx.vout` is filtered out;
+    /// j is this output's zero-based position in `CompactTx.pqVout`.
+    #[prost(uint32, tag = "5")]
+    pub index: u32,
 }
 /// A compact representation of a [Sapling Spend](<https://zips.z.cash/protocol/protocol.pdf#spendencodingandconsensus>).
 ///
@@ -190,9 +237,8 @@ pub struct BlockId {
 /// behavior of returning only data relevant to the shielded (Sapling, Orchard,
 /// and Ironwood) pools; otherwise, the server should prune `CompactBlock`s
 /// returned to include only data relevant to the requested pool types. Clients MUST
-/// verify that the version of the server they are connected to are capable
-/// of returning pruned and/or transparent data before setting `poolTypes`
-/// to a non-empty value.
+/// verify server support before setting `poolTypes`, and MUST check
+/// `LightdInfo.pqCompactSupport` before naming `PQ_TRANSPARENT`.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BlockRange {
@@ -324,9 +370,12 @@ pub struct LightdInfo {
     /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
     #[prost(string, tag = "18")]
     pub lightwallet_protocol_version: ::prost::alloc::string::String,
-    /// True when the server serves single-receiver PQ addresses and sets GetAddressUtxosReply.pq.
+    /// true if address RPCs accept PQ lookup addresses and set `GetAddressUtxosReply.pq`
     #[prost(bool, tag = "19")]
     pub pq_transparent_support: bool,
+    /// true if compact RPCs populate `CompactTx.pqVin` and `CompactTx.pqVout`
+    #[prost(bool, tag = "20")]
+    pub pq_compact_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -338,7 +387,7 @@ pub struct LightdInfo {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransparentAddressBlockFilter {
-    /// t-address
+    /// legacy t-address or PQ tu-address (see `Address` for lookup rules)
     #[prost(string, tag = "1")]
     pub address: ::prost::alloc::string::String,
     /// start, end heights only
@@ -379,15 +428,28 @@ pub struct StandardFee {
     #[prost(uint32, tag = "2")]
     pub estimator_version: u32,
 }
+/// Transparent address string: a legacy t-address or, when
+/// `LightdInfo.pqTransparentSupport` is true, a PQ lookup address.
+///
+/// A PQ lookup address is a ZIP 316 Revision 2 Unified Address (`tu`, `tutest`,
+/// or `turegtest`, max 256 chars) whose only receiver is one `0x04` receiver
+/// (33 bytes: scheme || commitment). Valid metadata items may also be present.
+/// The lookup-address rules in the draft light client PQ ZIP
+/// (<https://github.com/zcash/zips/pull/1530>) reject payment addresses with
+/// other receivers, including Orchard. Expiry metadata is ignored; replies
+/// return the lowercase, metadata-free string. Servers with
+/// `pqTransparentSupport == false` return `UNIMPLEMENTED` for valid PQ addresses.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Address {
+    /// legacy t-address or PQ lookup address
     #[prost(string, tag = "1")]
     pub address: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AddressList {
+    /// legacy t-addresses or PQ lookup addresses
     #[prost(string, repeated, tag = "1")]
     pub addresses: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -468,11 +530,26 @@ pub struct SubtreeRoot {
     #[prost(uint64, tag = "4")]
     pub completing_block_height: u64,
 }
+/// Metadata for a v7 PQ transparent output (ZIP 273).
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PqOutputData {
+    /// Output format byte (0 for ZIP 273 format 0).
+    #[prost(uint32, tag = "1")]
+    pub format: u32,
+    /// Signature scheme byte (1 for Bonsai).
+    #[prost(uint32, tag = "2")]
+    pub scheme: u32,
+    /// Script body commitment bytes (32 bytes for format 0).
+    #[prost(bytes = "vec", tag = "3")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+}
 /// Results are sorted by height, which makes it easy to issue another
 /// request that picks up from where the previous left off.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosArg {
+    /// legacy t-addresses or PQ lookup addresses (see `Address`)
     #[prost(string, repeated, tag = "1")]
     pub addresses: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint64, tag = "2")]
@@ -481,33 +558,27 @@ pub struct GetAddressUtxosArg {
     #[prost(uint32, tag = "3")]
     pub max_entries: u32,
 }
-/// Lock data for a post-quantum transparent output.
-#[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PqOutputData {
-    #[prost(uint32, tag = "1")]
-    pub format: u32,
-    #[prost(uint32, tag = "2")]
-    pub scheme: u32,
-    #[prost(bytes = "vec", tag = "3")]
-    pub commitment: ::prost::alloc::vec::Vec<u8>,
-}
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosReply {
+    /// t-address, or canonical PQ lookup address
     #[prost(string, tag = "6")]
     pub address: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "1")]
     pub txid: ::prost::alloc::vec::Vec<u8>,
+    /// shared transparent outpoint index (0..n-1 legacy, n + j PQ)
     #[prost(int32, tag = "2")]
     pub index: i32,
+    /// legacy `scriptPubKey`; empty for PQ outputs
     #[prost(bytes = "vec", tag = "3")]
     pub script: ::prost::alloc::vec::Vec<u8>,
     #[prost(int64, tag = "4")]
     pub value_zat: i64,
     #[prost(uint64, tag = "5")]
     pub height: u64,
-    /// Present for a post-quantum output, whose script is empty.
+    /// Present for every PQ coin and absent for every legacy coin. Clients MUST
+    /// test message presence, not `pq.format != 0`: format 0 is valid and proto3
+    /// omits zero-valued scalar fields.
     #[prost(message, optional, tag = "7")]
     pub pq: ::core::option::Option<PqOutputData>,
 }
@@ -527,6 +598,11 @@ pub enum PoolType {
     Sapling = 2,
     Orchard = 3,
     Ironwood = 4,
+    /// Selects `CompactTx.pqVin` and `CompactTx.pqVout` only.
+    /// If `LightdInfo.pqCompactSupport` is false, `GetBlockRange` and `GetMempoolTx`
+    /// MUST return `UNIMPLEMENTED` when the request includes `PQ_TRANSPARENT`.
+    /// Clients MUST check `pqCompactSupport`.
+    PqTransparent = 5,
 }
 impl PoolType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -540,6 +616,7 @@ impl PoolType {
             Self::Sapling => "SAPLING",
             Self::Orchard => "ORCHARD",
             Self::Ironwood => "IRONWOOD",
+            Self::PqTransparent => "PQ_TRANSPARENT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -550,6 +627,7 @@ impl PoolType {
             "SAPLING" => Some(Self::Sapling),
             "ORCHARD" => Some(Self::Orchard),
             "IRONWOOD" => Some(Self::Ironwood),
+            "PQ_TRANSPARENT" => Some(Self::PqTransparent),
             _ => None,
         }
     }
@@ -706,7 +784,10 @@ pub mod compact_tx_streamer_client {
         /// Return the compact block corresponding to the given block identifier.
         ///
         /// The returned `CompactBlock` includes transaction data for all value
-        /// pools, including transparent inputs (`vin`) and outputs (`vout`). This
+        /// pools, including transparent inputs (`vin`) and outputs (`vout`).
+        /// It includes post-quantum transparent inputs (`pqVin`) and outputs
+        /// (`pqVout`) when `LightdInfo.pqCompactSupport` is true. Clients MUST
+        /// check that flag before treating empty PQ fields as complete. This
         /// differs from `GetBlockRange`, which supports filtering by pool type and
         /// defaults to returning only shielded (Sapling, Orchard, and Ironwood)
         /// data. Clients that require only data for specific pools should use
@@ -815,8 +896,8 @@ pub mod compact_tx_streamer_client {
         /// (Sapling spend nullifiers, Orchard action nullifiers, and Ironwood action
         /// nullifiers). Transparent transaction data, Sapling outputs, full
         /// Orchard/Ironwood action data, and commitment tree sizes are not included.
-        /// Implementations MUST ignore any
-        /// `PoolType::TRANSPARENT` member of the `poolTypes` field of the request.
+        /// Implementations MUST ignore `PoolType::TRANSPARENT` and
+        /// `PoolType::PQ_TRANSPARENT`, even when `pqCompactSupport` is false.
         ///
         /// Note: this method is deprecated; use `GetBlockRange` with the
         /// appropriate `poolTypes` instead.
@@ -904,7 +985,12 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Return RawTransactions that match the given transparent address filter.
+        /// Return RawTransactions that match the given legacy t-address or PQ tu-address (see `Address`).
+        /// For a PQ lookup address, include every mined transaction in the requested
+        /// range that creates an output to the receiver or spends an output created
+        /// to it, even when the creating transaction predates the requested range.
+        /// Return each matching transaction once. A server that cannot return the
+        /// complete result MUST fail rather than return a partial history.
         ///
         /// Note: This function is misnamed, it returns complete `RawTransaction` values, not TxIds.
         /// NOTE: this method is deprecated, please use GetTaddressTransactions instead.
@@ -937,8 +1023,12 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Return the transactions corresponding to the given t-address within the given block range.
-        /// Mempool transactions are not included in the results.
+        /// Return mined transactions for the given legacy t-address or PQ tu-address (see `Address`).
+        /// For a PQ lookup address, include every mined transaction in the requested
+        /// range that creates an output to the receiver or spends an output created
+        /// to it, even when the creating transaction predates the requested range.
+        /// Return each matching transaction once. A server that cannot return the
+        /// complete result MUST fail rather than return a partial history.
         pub async fn get_taddress_transactions(
             &mut self,
             request: impl tonic::IntoRequest<super::TransparentAddressBlockFilter>,
@@ -968,6 +1058,7 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
+        /// Return the total balance of the given transparent or PQ lookup addresses (see `Address`).
         pub async fn get_taddress_balance(
             &mut self,
             request: impl tonic::IntoRequest<super::AddressList>,
@@ -1179,6 +1270,7 @@ pub mod compact_tx_streamer_client {
                 );
             self.inner.server_streaming(req, path, codec).await
         }
+        /// Return unspent outputs of the given transparent or PQ lookup addresses (see `Address`).
         pub async fn get_address_utxos(
             &mut self,
             request: impl tonic::IntoRequest<super::GetAddressUtxosArg>,
@@ -1343,7 +1435,10 @@ pub mod compact_tx_streamer_server {
         /// Return the compact block corresponding to the given block identifier.
         ///
         /// The returned `CompactBlock` includes transaction data for all value
-        /// pools, including transparent inputs (`vin`) and outputs (`vout`). This
+        /// pools, including transparent inputs (`vin`) and outputs (`vout`).
+        /// It includes post-quantum transparent inputs (`pqVin`) and outputs
+        /// (`pqVout`) when `LightdInfo.pqCompactSupport` is true. Clients MUST
+        /// check that flag before treating empty PQ fields as complete. This
         /// differs from `GetBlockRange`, which supports filtering by pool type and
         /// defaults to returning only shielded (Sapling, Orchard, and Ironwood)
         /// data. Clients that require only data for specific pools should use
@@ -1409,8 +1504,8 @@ pub mod compact_tx_streamer_server {
         /// (Sapling spend nullifiers, Orchard action nullifiers, and Ironwood action
         /// nullifiers). Transparent transaction data, Sapling outputs, full
         /// Orchard/Ironwood action data, and commitment tree sizes are not included.
-        /// Implementations MUST ignore any
-        /// `PoolType::TRANSPARENT` member of the `poolTypes` field of the request.
+        /// Implementations MUST ignore `PoolType::TRANSPARENT` and
+        /// `PoolType::PQ_TRANSPARENT`, even when `pqCompactSupport` is false.
         ///
         /// Note: this method is deprecated; use `GetBlockRange` with the
         /// appropriate `poolTypes` instead.
@@ -1437,7 +1532,12 @@ pub mod compact_tx_streamer_server {
             >
             + std::marker::Send
             + 'static;
-        /// Return RawTransactions that match the given transparent address filter.
+        /// Return RawTransactions that match the given legacy t-address or PQ tu-address (see `Address`).
+        /// For a PQ lookup address, include every mined transaction in the requested
+        /// range that creates an output to the receiver or spends an output created
+        /// to it, even when the creating transaction predates the requested range.
+        /// Return each matching transaction once. A server that cannot return the
+        /// complete result MUST fail rather than return a partial history.
         ///
         /// Note: This function is misnamed, it returns complete `RawTransaction` values, not TxIds.
         /// NOTE: this method is deprecated, please use GetTaddressTransactions instead.
@@ -1454,8 +1554,12 @@ pub mod compact_tx_streamer_server {
             >
             + std::marker::Send
             + 'static;
-        /// Return the transactions corresponding to the given t-address within the given block range.
-        /// Mempool transactions are not included in the results.
+        /// Return mined transactions for the given legacy t-address or PQ tu-address (see `Address`).
+        /// For a PQ lookup address, include every mined transaction in the requested
+        /// range that creates an output to the receiver or spends an output created
+        /// to it, even when the creating transaction predates the requested range.
+        /// Return each matching transaction once. A server that cannot return the
+        /// complete result MUST fail rather than return a partial history.
         async fn get_taddress_transactions(
             &self,
             request: tonic::Request<super::TransparentAddressBlockFilter>,
@@ -1463,6 +1567,7 @@ pub mod compact_tx_streamer_server {
             tonic::Response<Self::GetTaddressTransactionsStream>,
             tonic::Status,
         >;
+        /// Return the total balance of the given transparent or PQ lookup addresses (see `Address`).
         async fn get_taddress_balance(
             &self,
             request: tonic::Request<super::AddressList>,
@@ -1538,6 +1643,7 @@ pub mod compact_tx_streamer_server {
             tonic::Response<Self::GetSubtreeRootsStream>,
             tonic::Status,
         >;
+        /// Return unspent outputs of the given transparent or PQ lookup addresses (see `Address`).
         async fn get_address_utxos(
             &self,
             request: tonic::Request<super::GetAddressUtxosArg>,

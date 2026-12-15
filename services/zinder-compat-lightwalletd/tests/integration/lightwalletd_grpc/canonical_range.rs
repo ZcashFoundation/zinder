@@ -1300,7 +1300,7 @@ async fn grpc_pool_subset_ranges_and_nullifiers_match_stock_wire_bytes_with_zero
 )]
 async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Result<()> {
     let mut pq_range = block_range_request(1, 8);
-    pq_range.pool_types = vec![zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM];
+    pq_range.pool_types = vec![PoolType::PqTransparent as i32];
     let range_status = wallet
         .client
         .get_block_range(pq_range.clone())
@@ -1311,17 +1311,11 @@ async fn assert_pool_type_5_range_behavior(wallet: &mut Endpoint) -> eyre::Resul
 
     for mixed in [
         vec![99],
-        vec![zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM, 99],
-        vec![99, zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM],
+        vec![PoolType::PqTransparent as i32, 99],
+        vec![99, PoolType::PqTransparent as i32],
         vec![PoolType::Invalid as i32],
-        vec![
-            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
-            PoolType::Invalid as i32,
-        ],
-        vec![
-            PoolType::Invalid as i32,
-            zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM,
-        ],
+        vec![PoolType::PqTransparent as i32, PoolType::Invalid as i32],
+        vec![PoolType::Invalid as i32, PoolType::PqTransparent as i32],
     ] {
         let mut req = block_range_request(1, 8);
         req.pool_types = mixed.clone();

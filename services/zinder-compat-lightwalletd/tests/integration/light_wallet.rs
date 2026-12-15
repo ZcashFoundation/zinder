@@ -41,6 +41,7 @@ use zinder_testkit::{
 mod address_validation;
 mod canonical;
 mod history_burst;
+mod postgres_compact_pq;
 mod postgres_standard_fee;
 mod postgres_tree_state;
 mod served_view;

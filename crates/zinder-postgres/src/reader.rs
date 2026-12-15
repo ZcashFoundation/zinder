@@ -3042,7 +3042,7 @@ fn encode_live_unary_compact_block(
             &cb,
             proto_bytes,
             zinder_segments::ShieldedProjectionSelection::DEFAULT_SHIELDED,
-            false,
+            CompactBlockSpliceSelection::DEFAULT_SHIELDED,
             false,
         )
     } else {
@@ -4608,15 +4608,17 @@ async fn stream_encoded_descending(
     Ok(())
 }
 
-async fn stream_settled_sections<'a>(
-    shared: &Arc<PostgresCanonicalShared>,
-    plan: &EncodedStreamPlan<'a>,
-    descriptors: impl Iterator<Item = &'a SettledSegmentDescriptor>,
-    acc: &mut EncodedRangeAccumulator,
-) -> Result<bool, PostgresStoreError> {
-    let request = acc.request;
-    let settled_end = request.range.end.min(plan.settled_read_end);
-    let mut sections = descriptors.filter_map(|desc| {
+fn settled_section_targets<'a, 's>(
+    shared: &'s Arc<PostgresCanonicalShared>,
+    request: EncodedCompactBlockRangeRequest,
+    settled_read_end: BlockHeight,
+    descriptors: impl Iterator<Item = &'a SettledSegmentDescriptor> + 's,
+) -> impl Iterator<Item = (SegmentReadTarget<'s>, BlockHeightRange)> + 's
+where
+    'a: 's,
+{
+    let settled_end = request.range.end.min(settled_read_end);
+    descriptors.filter_map(move |desc| {
         let start = request.range.start.max(desc.start_height);
         let end = settled_end.min(desc.end_height);
         (start <= end).then(|| {
@@ -4630,7 +4632,17 @@ async fn stream_settled_sections<'a>(
                 BlockHeightRange::inclusive(start, end),
             )
         })
-    });
+    })
+}
+
+async fn stream_settled_sections<'a>(
+    shared: &Arc<PostgresCanonicalShared>,
+    plan: &EncodedStreamPlan<'a>,
+    descriptors: impl Iterator<Item = &'a SettledSegmentDescriptor>,
+    acc: &mut EncodedRangeAccumulator,
+) -> Result<bool, PostgresStoreError> {
+    let request = acc.request;
+    let mut sections = settled_section_targets(shared, request, plan.settled_read_end, descriptors);
     let check_cancel = || {
         if plan.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
@@ -4644,7 +4656,10 @@ async fn stream_settled_sections<'a>(
     if acc.is_budget_spent() {
         return Ok(false);
     }
-    let splice = CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT;
+    let splice = CompactBlockSpliceSelection::range(
+        request.include_transparent,
+        request.include_pq_transparent,
+    );
     let Some(mut section) =
         PlannedEncodedSection::load(target, range, request, acc.segment_budget(), splice).await?
     else {

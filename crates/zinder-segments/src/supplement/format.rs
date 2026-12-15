@@ -33,8 +33,11 @@ pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const ROW_FLAG_HAS_TRANSPARENT: u8 = 0x01;
 pub(crate) const ROW_FLAG_HAS_CANONICAL_METADATA: u8 = 0x02;
 pub(crate) const ROW_FLAG_HAS_WIDE_FEE: u8 = 0x04;
-pub(crate) const ROW_KNOWN_FLAGS: u8 =
-    ROW_FLAG_HAS_TRANSPARENT | ROW_FLAG_HAS_CANONICAL_METADATA | ROW_FLAG_HAS_WIDE_FEE;
+pub(crate) const ROW_FLAG_HAS_PQ_TRANSPARENT: u8 = 0x08;
+pub(crate) const ROW_KNOWN_FLAGS: u8 = ROW_FLAG_HAS_TRANSPARENT
+    | ROW_FLAG_HAS_CANONICAL_METADATA
+    | ROW_FLAG_HAS_WIDE_FEE
+    | ROW_FLAG_HAS_PQ_TRANSPARENT;
 
 /// Sticky chunk/row validation state: unvalidated on read (`0`).
 pub const VALIDATION_UNVALIDATED: u8 = 0;
@@ -705,10 +708,16 @@ impl CompactSupplementRow {
         (self.0.load(Ordering::Acquire) & VALIDATION_MASK) >> VALIDATION_SHIFT
     }
 
-    /// Returns `true` when Tag 1 recorded transparent data or fee metadata for this block.
+    /// Returns `true` when Tag 1 recorded transparent script data or fee metadata for this block.
     #[must_use]
     pub fn has_transparent(&self) -> bool {
         (self.row_flags() & ROW_FLAG_HAS_TRANSPARENT) != 0
+    }
+
+    /// Returns `true` when Tag 1 recorded post-quantum transparent inputs or outputs for this block.
+    #[must_use]
+    pub fn has_pq_transparent(&self) -> bool {
+        (self.row_flags() & ROW_FLAG_HAS_PQ_TRANSPARENT) != 0
     }
 
     /// Returns `true` when any transaction fee in this block exceeded `u32::MAX`.

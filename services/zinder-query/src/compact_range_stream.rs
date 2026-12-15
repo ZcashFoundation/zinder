@@ -545,6 +545,7 @@ pub(crate) async fn read_nullifiers(
                 max_bytes: read.max_bytes,
                 enforce_wire_fee_limit: false,
                 include_transparent: false,
+                include_pq_transparent: false,
             },
             None,
         )

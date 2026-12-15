@@ -540,6 +540,7 @@ async fn lightd_info_and_latest_block_follow_the_identity_contract() -> eyre::Re
         upgrade_height: 2,
         lightwallet_protocol_version: lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION.to_owned(),
         pq_transparent_support: false,
+        pq_compact_support: false,
     };
     assert_eq!(lightd_info, expected);
     assert!(lightd_info.estimated_height >= lightd_info.block_height);
@@ -3087,7 +3088,7 @@ async fn get_block_range_rejects_malformed_requests_before_streaming() -> eyre::
     };
     assert_eq!(status.code(), Code::InvalidArgument);
 
-    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+    let pq = lightwalletd::PoolType::PqTransparent as i32;
     for bad_pool_types in [
         vec![99],
         vec![pq, 99],
@@ -3404,7 +3405,7 @@ async fn nullifier_range_pool_selection_matches_reference_transactions() -> eyre
             assert_eq!(&single, block);
         }
     }
-    let pq = zinder_proto::wire::LIGHTWALLETD_POOL_TYPE_POST_QUANTUM;
+    let pq = lightwalletd::PoolType::PqTransparent as i32;
     for rejected in [
         vec![99],
         vec![-1, 99],
@@ -7092,6 +7093,7 @@ fn acceptance_compact_block_artifact_at(
                     .collect(),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: Vec::new(),
+                ..CompactTransactionData::default()
             },
         });
     }

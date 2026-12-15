@@ -104,14 +104,26 @@ pub struct EncodedCompactBlockRangeRequest {
     pub order: HeightOrder,
     /// Shielded pool selection and redaction mode.
     pub selection: ShieldedProjectionSelection,
-    /// Merge Tag-1 transparent inputs, outputs, and transparent-only transactions via `ZSTSUP01`.
+    /// Merge Tag-1 transparent script inputs, outputs, and transparent-only transactions via `ZSTSUP01`.
     pub include_transparent: bool,
+    /// Merge Tag-1 post-quantum transparent inputs, outputs, and PQ-only transactions via `ZSTSUP01`.
+    pub include_pq_transparent: bool,
     /// Output representation (individual messages or batched wire frames).
     pub output: EncodedCompactBlockOutput,
     /// Soft stored-byte budget per call (always keeps at least one block).
     pub max_bytes: usize,
     /// Reject blocks carrying an omitted transaction fee exceeding `u32::MAX`.
     pub enforce_wire_fee_limit: bool,
+}
+
+impl EncodedCompactBlockRangeRequest {
+    const fn includes_any_transparent(self) -> bool {
+        self.include_transparent || self.include_pq_transparent
+    }
+
+    const fn range_splice_selection(self) -> CompactBlockSpliceSelection {
+        CompactBlockSpliceSelection::range(self.include_transparent, self.include_pq_transparent)
+    }
 }
 
 pub(super) fn encoded_compact_block_at(
@@ -173,11 +185,13 @@ fn read_settled_unary_compact_block(
         || Cow::Owned(UnaryReadPhaseMetrics::new()),
         |cache| Cow::Borrowed(cache.unary_read_phases()),
     );
-    let may_need_supplement = selection.include_transparent || selection.retain_all_transactions;
+    let may_need_supplement = selection.include_transparent
+        || selection.include_pq_transparent
+        || selection.retain_all_transactions;
     let (shielded, sup_reader) = acquire_unary_readers(ctx, entry, &phases, height, selection)?;
     let has_tag1 = if let Some(sup) = &sup_reader {
-        let (has_wide_fee, has_transparent) = sup
-            .unary_splice_flags_at(height)
+        let (has_wide_fee, needs_tag1) = sup
+            .unary_splice_flags_at(height, selection)
             .map_err(map_supplement_read_error)?;
         if has_wide_fee {
             return Err(CanonicalStoreError::ArtifactCorrupt {
@@ -185,7 +199,7 @@ fn read_settled_unary_compact_block(
                 reason: "supplement compact transaction fee exceeds u32".to_owned(),
             });
         }
-        has_transparent
+        needs_tag1
     } else {
         false
     };
@@ -243,7 +257,9 @@ fn acquire_unary_readers(
     height: BlockHeight,
     selection: CompactBlockSpliceSelection,
 ) -> Result<UnaryReaders, CanonicalStoreError> {
-    let may_need_supplement = selection.include_transparent || selection.retain_all_transactions;
+    let may_need_supplement = selection.include_transparent
+        || selection.include_pq_transparent
+        || selection.retain_all_transactions;
     let cached = |kind| {
         ctx.segment_cache
             .is_some_and(|cache| cache.contains_module(entry.start_height, kind))
@@ -358,7 +374,7 @@ fn read_encoded_range(
     }
 
     let mut acc = RangeAccumulator::new(request);
-    if !request.include_transparent || request.selection.nullifiers_only {
+    if !request.includes_any_transparent() || request.selection.nullifiers_only {
         acc.live_tail_cache = cache;
     }
     match request.order {
@@ -518,8 +534,13 @@ fn read_settled_segment_step(
         verify_step_linkage(params.request.order, prev, step_first)?;
     }
     let sup_plan =
-        if params.request.include_transparent && !params.request.selection.nullifiers_only {
-            open_needed_supplement_for_span(ctx, entry, &bounded)?
+        if params.request.includes_any_transparent() && !params.request.selection.nullifiers_only {
+            open_needed_supplement_for_span(
+                ctx,
+                entry,
+                &bounded,
+                params.request.range_splice_selection(),
+            )?
         } else {
             None
         };
@@ -550,17 +571,14 @@ fn open_needed_supplement_for_span(
     ctx: SegmentStoreContext<'_>,
     entry: &SettledSegmentIndexEntry,
     bounded: &BoundedShieldedRangePlan,
+    selection: CompactBlockSpliceSelection,
 ) -> Result<Option<ResolvedSupplementSplice>, CanonicalStoreError> {
     let Some(reader) = open_supplement_segment_reader(ctx, entry)? else {
         return Ok(None);
     };
     let plan = reader
         .index()
-        .plan_splice_range(
-            bounded.lowest_height,
-            bounded.highest_height,
-            CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
-        )
+        .plan_splice_range(bounded.lowest_height, bounded.highest_height, selection)
         .map_err(map_supplement_read_error)?;
     Ok(plan
         .needs_any_chunk()
@@ -620,7 +638,7 @@ fn emit_settled_spliced_step(
             &resolved_sup.plan,
             SupplementSpliceRequest {
                 start_height: bounded.lowest_height,
-                selection: CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+                selection: params.request.range_splice_selection(),
                 order: params.request.order,
                 cancel: params.cancel,
             },
@@ -676,7 +694,8 @@ fn read_live_tail_span(
         }
         .map(BlockHeight::new)
     };
-    let splice_transparent = request.include_transparent && !request.selection.nullifiers_only;
+    let splice_transparent =
+        request.includes_any_transparent() && !request.selection.nullifiers_only;
     while !acc.is_budget_spent() {
         check_cancelled(cancel)?;
         let batch_len = acc.next_live_tail_batch_len();
@@ -833,7 +852,7 @@ fn append_live_tail_spliced_row(
     let spliced = splice_compact_block_wire(
         shielded_slice,
         &wire.transparent_transactions,
-        CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+        request.range_splice_selection(),
     )
     .map_err(map_supplement_read_error)?;
     let output_bytes = spliced.payload_len();
@@ -1513,6 +1532,7 @@ mod tests {
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: true,
@@ -1541,6 +1561,7 @@ mod tests {
             order: HeightOrder::Descending,
             selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: usize::MAX,
             enforce_wire_fee_limit: true,
@@ -1585,6 +1606,7 @@ mod tests {
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::new(true, false, false, true),
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: true,
@@ -1653,6 +1675,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: usize::MAX,
             enforce_wire_fee_limit: true,
@@ -1710,6 +1733,7 @@ mod tests {
                 order,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: true,
@@ -1784,6 +1808,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::new(false, true, false, false),
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: 0,
             enforce_wire_fee_limit: true,
@@ -1811,6 +1836,7 @@ mod tests {
             order: HeightOrder::Descending,
             selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: 400,
             enforce_wire_fee_limit: true,
@@ -1868,6 +1894,7 @@ mod tests {
                 order,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: 0,
                 enforce_wire_fee_limit: true,
@@ -1917,6 +1944,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: usize::MAX,
             enforce_wire_fee_limit: true,
@@ -2040,6 +2068,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: usize::MAX,
             enforce_wire_fee_limit: true,
@@ -2164,6 +2193,7 @@ mod tests {
                     order,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent: false,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: one_row_budget,
                     enforce_wire_fee_limit: true,
@@ -2187,6 +2217,7 @@ mod tests {
                     order,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent: false,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: two_row_budget,
                     enforce_wire_fee_limit: true,
@@ -2213,6 +2244,7 @@ mod tests {
             order: HeightOrder::Ascending,
             selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
             include_transparent: false,
+            include_pq_transparent: false,
             output: EncodedCompactBlockOutput::Blocks,
             max_bytes: 16 * 1024,
             enforce_wire_fee_limit: true,
@@ -2328,6 +2360,7 @@ mod tests {
                     order,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent: false,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: usize::MAX,
                     enforce_wire_fee_limit: true,
@@ -2349,6 +2382,7 @@ mod tests {
                     order,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent: false,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: prefix_bytes + 1,
                     enforce_wire_fee_limit: true,
@@ -2364,6 +2398,7 @@ mod tests {
                 order,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: prefix_bytes + 1,
                 enforce_wire_fee_limit: true,
@@ -2755,6 +2790,8 @@ mod tests {
             vin,
             vout,
             ironwood_actions,
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         }))
     }
 
@@ -2849,6 +2886,7 @@ mod tests {
                             order,
                             selection,
                             include_transparent: true,
+                            include_pq_transparent: false,
                             output: EncodedCompactBlockOutput::Blocks,
                             max_bytes: usize::MAX,
                             enforce_wire_fee_limit: true,
@@ -2873,6 +2911,7 @@ mod tests {
                             order,
                             selection,
                             include_transparent: true,
+                            include_pq_transparent: false,
                             output: EncodedCompactBlockOutput::BatchedFrames {
                                 opening_frame: false,
                             },
@@ -2908,6 +2947,7 @@ mod tests {
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: true,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: 1_100,
                 enforce_wire_fee_limit: true,
@@ -2938,6 +2978,7 @@ mod tests {
                     order: HeightOrder::Descending,
                     selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                     include_transparent: true,
+                    include_pq_transparent: false,
                     output: EncodedCompactBlockOutput::Blocks,
                     max_bytes: usize::MAX,
                     enforce_wire_fee_limit: true,
@@ -2961,6 +3002,7 @@ mod tests {
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: true,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: true,

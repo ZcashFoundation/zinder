@@ -732,10 +732,6 @@ jobs:
           for proto in compact_formats.proto service.proto; do
             curl -fsSL "${upstream_base}/${proto}" \
               | perl -pe 's/[ \t]+$//' > "${tempdir}/${proto}"
-          done
-          patch --batch --forward --fuzz=0 -p1 -d "${tempdir}" \
-            < "${vendor_dir}/post-quantum-addresses.patch"
-          for proto in compact_formats.proto service.proto; do
             diff -u "${tempdir}/${proto}" <(perl -pe 's/[ \t]+$//' "${vendor_dir}/${proto}")
           done
 
