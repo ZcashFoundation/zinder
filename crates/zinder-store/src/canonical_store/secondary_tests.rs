@@ -3332,6 +3332,70 @@ fn secondary_catch_up_rejects_non_trailing_segment_mutation_and_beyond_checkpoin
     Ok(())
 }
 
+#[test]
+fn an_index_that_starts_with_the_held_entries_reads_only_the_rows_after_them_checked()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::store_access::read_settled_segment_entries_after;
+
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let store = seed_three_epoch_live_store(&store_path, &activations)?;
+    let db = &store.bounded_open.db;
+    let index_cf = column_family(db, super::rocksdb::SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)?;
+    let put_entry = |entry: &super::settled_segments::layout::SettledSegmentIndexEntry| -> Result<(), Box<dyn std::error::Error>> {
+        db.put_cf(
+            &index_cf,
+            zinder_core::wire::encode_height_key_ascending(entry.start_height),
+            entry.encode_v1()?,
+        )?;
+        Ok(())
+    };
+    let (entry1, entry2, entry3) = (
+        synthetic_settled_entry(1, 1, 1),
+        synthetic_settled_entry(2, 2, 2),
+        synthetic_settled_entry(3, 4, 3),
+    );
+    put_entry(&entry1)?;
+    put_entry(&entry2)?;
+    let held = vec![entry1.clone(), entry2.clone()];
+
+    assert_eq!(
+        read_settled_segment_entries_after(db, &held)?,
+        Some(Vec::new())
+    );
+    assert_eq!(read_settled_segment_entries_after(db, &[])?, None);
+
+    put_entry(&entry3)?;
+    assert_eq!(
+        read_settled_segment_entries_after(db, &held)?,
+        Some(vec![entry3.clone()])
+    );
+
+    // A row after the held entries that does not follow the last of them is
+    // refused as the whole-index read refuses it.
+    put_entry(&synthetic_settled_entry(6, 7, 6))?;
+    let gap = read_settled_segment_entries_after(db, &held)
+        .err()
+        .ok_or("a gap after the held entries was admitted")?;
+    assert!(matches!(gap, CanonicalStoreError::SettledSegment { .. }));
+    db.delete_cf(
+        &index_cf,
+        zinder_core::wire::encode_height_key_ascending(BlockHeight::new(6)),
+    )?;
+
+    // A held row that changed, or a held entry the index no longer holds,
+    // leaves the decision to the whole-index read.
+    put_entry(&synthetic_settled_entry(2, 2, 99))?;
+    assert_eq!(read_settled_segment_entries_after(db, &held)?, None);
+    put_entry(&entry2)?;
+    assert_eq!(
+        read_settled_segment_entries_after(db, &[entry1, entry2, entry3.clone(), entry3])?,
+        None
+    );
+    Ok(())
+}
+
 fn boundary_det_hash(height: u32) -> [u8; 32] {
     let mut out = [0_u8; 32];
     out[..4].copy_from_slice(&height.to_be_bytes());
