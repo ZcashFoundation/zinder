@@ -39,6 +39,7 @@ use zinder_query::{
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
+    sample_regtest_upgrade_activations,
 };
 
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
@@ -48,7 +49,9 @@ use super::{
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
-    follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
+    follow_blocks_conformance,
+    rocksdb::RocksDbReaderHarness,
+    shared_reader_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
     store_lineage_conformance,
 };
@@ -70,6 +73,29 @@ pub(crate) struct PostgresReaderHarness {
     // Declared last, so the writer's connections close before the schema is
     // dropped.
     schema: TestSchema,
+}
+
+/// The `PostgreSQL` and `RocksDB` readers of one published baseline.
+struct PublishedReaders {
+    postgres: PostgresCanonicalReader,
+    rocksdb: <RocksDbReaderHarness as ReaderHarness>::Canonical,
+    // Declared after the readers, so each reader closes before its store.
+    _postgres_harness: PostgresReaderHarness,
+    _rocksdb_harness: RocksDbReaderHarness,
+}
+
+impl PublishedReaders {
+    fn publish(baseline: &CanonicalBaseline<'_>) -> eyre::Result<Self> {
+        let activations = sample_regtest_upgrade_activations();
+        let mut postgres_harness = PostgresReaderHarness::publish(baseline, &activations)?;
+        let mut rocksdb_harness = RocksDbReaderHarness::publish(baseline, &activations)?;
+        Ok(Self {
+            postgres: postgres_harness.canonical_reader()?,
+            rocksdb: rocksdb_harness.canonical_reader()?,
+            _postgres_harness: postgres_harness,
+            _rocksdb_harness: rocksdb_harness,
+        })
+    }
 }
 
 impl ReaderHarness for PostgresReaderHarness {
@@ -555,6 +581,7 @@ mod chain_index_mempool;
 mod compact_block_ranges;
 mod cursor_history;
 mod live_pages;
+mod range_work;
 mod served_runtime;
 mod stalled_open;
 mod store_damage;

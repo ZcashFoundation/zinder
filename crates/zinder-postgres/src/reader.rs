@@ -5153,6 +5153,9 @@ fn replay_compact_blocks_sync(
 }
 
 #[cfg(test)]
+mod live_page_work;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

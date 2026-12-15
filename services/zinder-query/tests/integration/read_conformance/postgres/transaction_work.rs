@@ -29,9 +29,8 @@ use super::super::{
         MINED_BYTES, MINED_COINBASE, MINED_HEIGHT, chain_with_mined_transaction, never_mined,
         with_coinbases,
     },
-    rocksdb::RocksDbReaderHarness,
 };
-use super::PostgresReaderHarness;
+use super::{PostgresReaderHarness, PublishedReaders};
 
 /// Blocks of the transaction work chain.
 const TIP: u32 = 36;
@@ -337,28 +336,7 @@ impl TransactionWork {
     }
 }
 
-/// The `PostgreSQL` and `RocksDB` readers of one published baseline.
-struct PublishedReaders {
-    postgres: PostgresCanonicalReader,
-    rocksdb: <RocksDbReaderHarness as ReaderHarness>::Canonical,
-    // Declared after the readers, so each reader closes before its store.
-    _postgres_harness: PostgresReaderHarness,
-    _rocksdb_harness: RocksDbReaderHarness,
-}
-
 impl PublishedReaders {
-    fn publish(baseline: &CanonicalBaseline<'_>) -> eyre::Result<Self> {
-        let activations = sample_regtest_upgrade_activations();
-        let mut postgres_harness = PostgresReaderHarness::publish(baseline, &activations)?;
-        let mut rocksdb_harness = RocksDbReaderHarness::publish(baseline, &activations)?;
-        Ok(Self {
-            postgres: postgres_harness.canonical_reader()?,
-            rocksdb: rocksdb_harness.canonical_reader()?,
-            _postgres_harness: postgres_harness,
-            _rocksdb_harness: rocksdb_harness,
-        })
-    }
-
     async fn assert_rocksdb_answers(
         &self,
         ids: &[TransactionId],
