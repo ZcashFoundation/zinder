@@ -133,14 +133,17 @@ async fn check_halt_grants(
     writer: &PostgresCanonicalWriter,
     reader: &PostgresCanonicalReader,
 ) -> Result<()> {
-    writer.record_reorg_halt(REORG_HALT).await?;
-    assert_eq!(writer.reorg_halt().await?, Some(REORG_HALT));
-    let (_, halted) = reader.refresh_snapshot().await?;
-    assert_eq!(halted.reorg_window_exceeded, Some(REORG_HALT));
-    assert!(writer.clear_reorg_halt().await?);
-    let (_, cleared) = reader.refresh_snapshot().await?;
-    assert_eq!(cleared.epoch, halted.epoch);
-    assert_eq!(cleared.reorg_window_exceeded, None);
+    // The first halt inserts the row. The second updates the cleared row.
+    for _ in 0..2 {
+        writer.record_reorg_halt(REORG_HALT).await?;
+        assert_eq!(writer.reorg_halt().await?, Some(REORG_HALT));
+        let (_, halted) = reader.refresh_snapshot().await?;
+        assert_eq!(halted.reorg_window_exceeded, Some(REORG_HALT));
+        assert!(writer.clear_reorg_halt().await?);
+        let (_, cleared) = reader.refresh_snapshot().await?;
+        assert_eq!(cleared.epoch, halted.epoch);
+        assert_eq!(cleared.reorg_window_exceeded, None);
+    }
     Ok(())
 }
 
