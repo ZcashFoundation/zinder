@@ -532,6 +532,7 @@ struct CheckpointBesideBlockSource {
     refused_checkpoint_once: Arc<Mutex<bool>>,
     stalled_checkpoint_once: Arc<Mutex<bool>>,
     tip_checkpoint_once: Arc<Mutex<Option<CommitmentTreeCheckpoint>>>,
+    events: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl CheckpointBesideBlockSource {
@@ -545,6 +546,7 @@ impl CheckpointBesideBlockSource {
             refused_checkpoint_once: Arc::new(Mutex::new(false)),
             stalled_checkpoint_once: Arc::new(Mutex::new(false)),
             tip_checkpoint_once: Arc::new(Mutex::new(None)),
+            events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -562,6 +564,7 @@ impl NodeSource for CheckpointBesideBlockSource {
     }
 
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        self.events.lock().push("block");
         if *self.failing_block_and_stalled_checkpoint.lock() {
             return Err(SourceError::NodeUnavailable {
                 reason: "the block read fails at once".to_owned(),
@@ -598,6 +601,7 @@ impl NodeSource for CheckpointBesideBlockSource {
         block_id: BlockId,
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<CommitmentTreeCheckpoint, SourceError> {
+        self.events.lock().push("checkpoint");
         self.checkpoint_started.notify_one();
         if *self.failing_block_and_stalled_checkpoint.lock() {
             std::future::pending::<()>().await;
@@ -623,6 +627,7 @@ impl NodeSource for CheckpointBesideBlockSource {
     }
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
+        self.events.lock().push("tip");
         let tip = self.inner.tip_id().await?;
         Ok(self.moved_tip_once.lock().take().unwrap_or(tip))
     }
@@ -805,7 +810,7 @@ async fn a_refused_tip_checkpoint_is_not_retried() -> Result<(), Box<dyn std::er
     let temporary = tempdir()?;
     let (activations, _blocks, inner, store) =
         store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
-    let source = CheckpointBesideBlockSource::new(inner.clone());
+    let source = CheckpointBesideBlockSource::new(inner);
     *source.refused_checkpoint_once.lock() = true;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
@@ -821,11 +826,11 @@ async fn a_refused_tip_checkpoint_is_not_retried() -> Result<(), Box<dyn std::er
     let _ = tokio::time::timeout(Duration::from_secs(5), &mut follow).await;
     cancel.cancel();
 
-    let calls = inner.calls();
+    let events = source.events.lock().clone();
     let mut run = 0;
     let mut longest = 0;
-    for call in &calls {
-        if matches!(call, SourceCall::Checkpoint(height) if *height == BlockHeight::new(3)) {
+    for event in &events {
+        if *event == "checkpoint" {
             run += 1;
             longest = longest.max(run);
         } else {
@@ -834,7 +839,7 @@ async fn a_refused_tip_checkpoint_is_not_retried() -> Result<(), Box<dyn std::er
     }
     assert_eq!(
         longest, 1,
-        "a failed tip checkpoint must not be retried: {calls:?}"
+        "a failed tip checkpoint must not be retried: {events:?}"
     );
     Ok(())
 }
