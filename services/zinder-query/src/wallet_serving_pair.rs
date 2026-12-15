@@ -718,6 +718,13 @@ impl WalletServingPairUpdater {
         self.slot.signals.missing_table_file.notified().await;
     }
 
+    /// Captures the currently published pair without marking its epoch as
+    /// observed for pin retention.
+    #[must_use]
+    pub(crate) fn active_pair(&self) -> Arc<WalletServingReadPair> {
+        self.slot.capture_ephemeral()
+    }
+
     /// Releases every retained replaced pair immediately while keeping the
     /// current pair published.
     #[must_use]

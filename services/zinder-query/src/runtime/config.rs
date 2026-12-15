@@ -103,12 +103,15 @@ pub struct QueryConfig {
     pub node_fallbacks: Vec<NodeTarget>,
 }
 
-/// `PostgreSQL` read settings of a query that serves `ChainIndex` from a
-/// `PostgreSQL` canonical store.
+/// `PostgreSQL` read settings of a query that serves from a `PostgreSQL`
+/// canonical store and optional wallet projection.
 #[derive(Clone, Debug)]
 pub struct QueryPostgresStorage {
-    /// `PostgreSQL` read pool settings.
+    /// `PostgreSQL` canonical read pool settings.
     pub reader: ResolvedPostgresPoolSettings,
+    /// `PostgreSQL` wallet projection read pool settings, when a wallet is
+    /// configured.
+    pub wallet_reader: Option<ResolvedPostgresPoolSettings>,
     /// External settled-segment store settings.
     pub segment_store: ResolvedSegmentStoreSettings,
     postgres_section: PostgresStorageSection,
@@ -116,6 +119,20 @@ pub struct QueryPostgresStorage {
 }
 
 impl QueryConfig {
+    /// Attaches a `PostgreSQL` wallet projection read pool to a `PostgreSQL`
+    /// query configuration so the runtime mounts `WalletIndex` alongside
+    /// `ChainIndex`.
+    #[must_use]
+    pub fn with_postgres_wallet_reader(
+        mut self,
+        wallet_reader: ResolvedPostgresPoolSettings,
+    ) -> Self {
+        if let Some(postgres) = self.postgres.as_deref_mut() {
+            postgres.wallet_reader = Some(wallet_reader);
+        }
+        self
+    }
+
     /// Canonical storage engine this query reads.
     #[must_use]
     pub const fn storage_engine(&self) -> StorageEngine {
@@ -184,6 +201,9 @@ pub enum QueryConfigError {
     /// Opening or following the `PostgreSQL` canonical store failed.
     #[error(transparent)]
     PostgresCanonical(#[from] crate::PostgresCanonicalFollowError),
+    /// Opening or following the converged `PostgreSQL` wallet pair failed.
+    #[error(transparent)]
+    PostgresWallet(#[from] crate::PostgresWalletFollowError),
     /// The settled-segment store of a `PostgreSQL` deployment could not be
     /// opened.
     #[error("segment store initialization failed: {0}")]
@@ -612,6 +632,7 @@ fn resolve_query_stores(
             storage: resolve_postgres_reader_timing(&config.storage)?,
             postgres: Some(Box::new(QueryPostgresStorage {
                 reader: resolve_postgres_reader_storage(&postgres_section)?,
+                wallet_reader: None,
                 segment_store: resolve_segment_store_settings(&segment_store_section, false)?,
                 postgres_section,
                 segment_store_section,

@@ -230,7 +230,7 @@ async fn serve_query(
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
     if query_config.postgres.is_some() {
-        return Box::pin(postgres::serve_postgres_chain_index(
+        return Box::pin(postgres::serve_postgres_query(
             query_config,
             runtime,
             readiness,

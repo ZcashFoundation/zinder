@@ -1,8 +1,12 @@
-//! Serving `ChainIndex` from a `PostgreSQL` canonical store.
+//! Serving `ChainIndex` (and `WalletIndex` when configured) from a
+//! `PostgreSQL` canonical store and optional `PostgreSQL` wallet projection.
 //!
-//! A `PostgreSQL` deployment has no wallet projection and no ingest control,
-//! so the query serves canonical-only pairs and reads the live mempool from
-//! the writer's mempool tables: `ChainIndex`, and no `WalletIndex` route.
+//! A `PostgreSQL` deployment uses no `IngestControl`, reading the live mempool
+//! from the writer's mempool tables. When a wallet projection is configured, the
+//! runtime converges canonical and wallet snapshots at the wallet's `READY`
+//! epoch `E_w` via [`crate::open_postgres_wallet_serving_pair`] and
+//! [`crate::spawn_postgres_wallet_refresh`], and mounts both `ChainIndex` and
+//! `WalletIndex` on the listener.
 
 use std::sync::Arc;
 
@@ -11,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_postgres::{
     PostgresCanonicalReader as PgCanonicalReader, PostgresCanonicalSnapshot, PostgresMempoolReader,
-    PostgresWriterFenceStatus,
+    PostgresWalletSnapshot, PostgresWriterFenceStatus,
 };
 use zinder_runtime::{
     ConfigError, OpsEndpointHandle, OpsServerError, Readiness, RuntimeSupervisionError,
@@ -20,46 +24,48 @@ use zinder_runtime::{
 
 use super::{
     QueryConfig, QueryConfigError, SERVICE, build_node_broadcast, endpoint_metadata,
-    listener::{QueryListener, serve_chain_listener},
+    listener::{QueryListener, serve_listener},
     node_poll_interval, take_first_byte_sample,
 };
 use crate::{
     ForwardedReadConfigSection, ForwardedReadLimit, NativeIndexGrpcAdapter,
-    PostgresCanonicalFollowError, PostgresCanonicalReader, PostgresCanonicalRefresh,
-    PostgresLiveMempool, QueryError, WalletQueryApi as _, WalletServingPairSlot,
-    WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
-    open_postgres_canonical, postgres_reader_config, publish_postgres_storage_readiness,
-    spawn_postgres_canonical_refresh,
+    OpenedPostgresWalletPair, PostgresCanonicalFollowError, PostgresCanonicalReader,
+    PostgresCanonicalRefresh, PostgresLiveMempool, PostgresWalletFollowError,
+    PostgresWalletFollowPolicy, PostgresWalletRefresh, QueryError, WalletQueryApi as _,
+    WalletServingPairSlot, WalletServingPairUpdater, WalletServingQuery, WalletServingReadPair,
+    WalletServingReadiness, build_postgres_pool_config, open_postgres_canonical,
+    open_postgres_wallet_serving_pair, postgres_reader_config, publish_postgres_storage_readiness,
+    spawn_postgres_canonical_refresh, spawn_postgres_wallet_refresh,
 };
 
-pub(super) async fn serve_postgres_chain_index(
+pub(super) async fn serve_postgres_query(
     query_config: QueryConfig,
     runtime: SupervisedRuntime,
     readiness: Readiness,
     listener: Option<TcpListener>,
 ) -> Result<(), QueryConfigError> {
-    let serving_readiness = WalletServingReadiness::new(readiness.clone());
+    let has_wallet = query_config
+        .postgres
+        .as_deref()
+        .is_some_and(|postgres| postgres.wallet_reader.is_some());
+    let serving_readiness = postgres_readiness(has_wallet, &readiness);
     let node_broadcast =
         build_node_broadcast(query_config.node.as_ref(), &query_config.node_fallbacks)?;
-    let Some((
-        ops_handle,
-        OpenedChainIndexPair {
-            pair_slot,
-            mempool,
-            refresh,
-        },
-    )) = open_behind_operations(&query_config, (&readiness, &serving_readiness), &runtime).await?
+    let Some((ops_handle, opened)) =
+        open_behind_operations(&query_config, (&readiness, &serving_readiness), &runtime).await?
     else {
         return Ok(());
     };
 
     let forwarded_reads = ForwardedReadLimit::new(query_config.forwarded_reads);
-    let (mempool, mempool_poller) = PostgresLiveMempool::spawn(mempool, runtime.stopping());
-    let query = WalletServingQuery::postgres_chain_index(pair_slot, mempool)
-        .with_node_broadcast(node_broadcast)
-        .with_verified_cold_transactions(forwarded_reads.clone())
-        .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
-        .with_tree_state_replay_waiters_per_slot(query_config.tree_state_replay_waiters_per_slot);
+    let (mempool, mempool_poller) = PostgresLiveMempool::spawn(opened.mempool, runtime.stopping());
+    let query = build_postgres_query(
+        has_wallet,
+        opened.pair_slot,
+        mempool,
+        &query_config,
+        (node_broadcast, forwarded_reads.clone()),
+    );
     // `/healthz` keeps the capabilities advertised here, so a store without
     // transaction bodies takes its first archive sample of the byte node
     // before advertising them. `ServerInfo` follows later samples.
@@ -82,18 +88,12 @@ pub(super) async fn serve_postgres_chain_index(
         node_poll_interval(&query_config),
         cancel.clone(),
     );
-    let visible_height = refresh.served.chain_epoch().visible_tip_height.value();
-    let refresh_handle = refresh.spawn(&query_config, &serving_readiness, cancel.clone());
-    let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata(&query_config))
-        .with_traffic_readiness(readiness.clone())
-        .with_shutdown(cancel)
-        .with_response_compression(query_config.response_compression);
-    let server = serve_chain_listener(
+    let server = build_postgres_grpc_server(
+        query,
+        &query_config,
         &runtime,
-        grpc_adapter.into_servers().chain,
+        (&readiness, has_wallet),
         listener,
-        &QueryListener::new(&query_config),
-        &readiness,
     )?;
     let (forwarded_read_warnings, _stop_forwarded_read_warnings) = forwarded_reads
         .spawn_refusal_warnings(
@@ -101,22 +101,82 @@ pub(super) async fn serve_postgres_chain_index(
             &runtime.serving_drained(),
         );
 
-    log_query_started(&query_config, visible_height);
+    log_query_started(&query_config, opened.visible_height, has_wallet);
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
+
+    let tasks = SupervisedTasks::new()
+        .with("node-readiness probe", node_readiness_handle)
+        .with("postgres mempool poller", mempool_poller)
+        .with("forwarded-read refusal warnings", forwarded_read_warnings)
+        .with_operations_endpoint(ops_handle);
+    let tasks = opened
+        .refresh
+        .register_with(tasks, &query_config, &serving_readiness, cancel);
     runtime
-        .supervise(
-            server,
-            SupervisedTasks::new()
-                .with_fallible("postgres-canonical publisher", refresh_handle)
-                .with("node-readiness probe", node_readiness_handle)
-                .with("postgres mempool poller", mempool_poller)
-                .with("forwarded-read refusal warnings", forwarded_read_warnings)
-                .with_operations_endpoint(ops_handle),
-            || serving_readiness.publish_shutting_down(),
-        )
+        .supervise(server, tasks, || serving_readiness.publish_shutting_down())
         .await?;
     Ok(())
+}
+
+fn postgres_readiness(has_wallet: bool, readiness: &Readiness) -> WalletServingReadiness {
+    if has_wallet {
+        WalletServingReadiness::for_postgres(readiness.clone())
+    } else {
+        WalletServingReadiness::new(readiness.clone())
+    }
+}
+
+type PostgresQuery = WalletServingQuery<
+    Option<crate::OrderedBroadcaster<zinder_source::ZebraJsonRpcSource>>,
+    PostgresLiveMempool,
+>;
+
+fn build_postgres_query(
+    has_wallet: bool,
+    pair_slot: WalletServingPairSlot,
+    mempool: PostgresLiveMempool,
+    query_config: &QueryConfig,
+    (node_broadcast, forwarded_reads): (
+        Option<crate::OrderedBroadcaster<zinder_source::ZebraJsonRpcSource>>,
+        ForwardedReadLimit,
+    ),
+) -> PostgresQuery {
+    let base_query = if has_wallet {
+        WalletServingQuery::postgres_wallet_index(pair_slot, mempool)
+    } else {
+        WalletServingQuery::postgres_chain_index(pair_slot, mempool)
+    };
+    base_query
+        .with_node_broadcast(node_broadcast)
+        .with_verified_cold_transactions(forwarded_reads)
+        .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
+        .with_tree_state_replay_waiters_per_slot(query_config.tree_state_replay_waiters_per_slot)
+}
+
+fn build_postgres_grpc_server(
+    query: PostgresQuery,
+    query_config: &QueryConfig,
+    runtime: &SupervisedRuntime,
+    (readiness, has_wallet): (&Readiness, bool),
+    listener: Option<TcpListener>,
+) -> Result<
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+    QueryConfigError,
+> {
+    let grpc_adapter = NativeIndexGrpcAdapter::new(query, endpoint_metadata(query_config))
+        .with_traffic_readiness(readiness.clone())
+        .with_shutdown(runtime.stopping())
+        .with_response_compression(query_config.response_compression);
+    let servers = grpc_adapter.into_servers();
+    serve_listener(
+        runtime,
+        (servers.chain, has_wallet.then_some(servers.wallet)),
+        listener,
+        &QueryListener::new(query_config),
+        readiness,
+    )
+    .map_err(Into::into)
 }
 
 /// Binds the operational endpoint, then opens the store.
@@ -128,7 +188,7 @@ async fn open_behind_operations(
     query_config: &QueryConfig,
     (readiness, serving_readiness): (&Readiness, &WalletServingReadiness),
     runtime: &SupervisedRuntime,
-) -> Result<Option<(Option<OpsEndpointHandle>, OpenedChainIndexPair)>, QueryConfigError> {
+) -> Result<Option<(Option<OpsEndpointHandle>, OpenedPostgresPair)>, QueryConfigError> {
     let mut ops_handle = spawn_ops_endpoint_for(
         SERVICE.name,
         query_config.ops_listen_addr,
@@ -139,7 +199,7 @@ async fn open_behind_operations(
     )
     .await?;
     let opened = tokio::select! {
-        opened = open_chain_index_pair(query_config, serving_readiness, runtime) => opened?,
+        opened = open_postgres_pair(query_config, serving_readiness, runtime) => opened?,
         stopped = operations_stopped(ops_handle.as_mut()) => {
             stopped?;
             return Err(RuntimeSupervisionError::TaskStopped { task: "operations endpoint" }.into());
@@ -155,28 +215,60 @@ async fn operations_stopped(handle: Option<&mut OpsEndpointHandle>) -> Result<()
     }
 }
 
-fn log_query_started(query_config: &QueryConfig, visible_height: u32) {
+fn log_query_started(query_config: &QueryConfig, visible_height: u32, has_wallet: bool) {
+    let services = if has_wallet {
+        "native ChainIndex and WalletIndex gRPC server started against PostgreSQL + segment store"
+    } else {
+        "native ChainIndex gRPC server started against PostgreSQL + segment store"
+    };
     tracing::info!(
         target: "zinder::query",
         event = "query_started",
         storage_engine = "postgres",
+        has_wallet,
         network = encode_zinder_native_chain_name(query_config.network),
         listen_addr = %query_config.listen_addr,
         visible_height,
-        "native ChainIndex gRPC server started against PostgreSQL + segment store"
+        "{services}"
     );
 }
 
-/// The first served pair, the writer's mempool tables, and the reader that
-/// refreshes the pair.
-struct OpenedChainIndexPair {
+/// The first served pair, the writer's mempool tables, and the refresh driver.
+struct OpenedPostgresPair {
     pair_slot: WalletServingPairSlot,
     mempool: PostgresMempoolReader,
-    refresh: ChainIndexPairRefresh,
+    visible_height: u32,
+    refresh: PostgresPairRefresh,
 }
 
-/// The reader and fence that publish each refreshed snapshot as the served
-/// pair.
+enum PostgresPairRefresh {
+    CanonicalOnly(ChainIndexPairRefresh),
+    Wallet(WalletPairRefresh),
+}
+
+impl PostgresPairRefresh {
+    fn register_with(
+        self,
+        tasks: SupervisedTasks,
+        query_config: &QueryConfig,
+        serving_readiness: &WalletServingReadiness,
+        cancel: CancellationToken,
+    ) -> SupervisedTasks {
+        match self {
+            Self::CanonicalOnly(refresh) => tasks.with_fallible(
+                "postgres-canonical publisher",
+                refresh.spawn(query_config, serving_readiness, cancel),
+            ),
+            Self::Wallet(refresh) => tasks.with_fallible(
+                "postgres-wallet-pair publisher",
+                refresh.spawn(query_config, serving_readiness, cancel),
+            ),
+        }
+    }
+}
+
+/// The reader and fence that publish each refreshed canonical-only snapshot as
+/// the served pair.
 struct ChainIndexPairRefresh {
     pg_reader: PgCanonicalReader,
     fence: PostgresWriterFenceStatus,
@@ -185,9 +277,6 @@ struct ChainIndexPairRefresh {
 }
 
 impl ChainIndexPairRefresh {
-    /// Follows the store. Mempool reads refuse on their own while the writer
-    /// has not certified the mempool, so the writer's lease alone decides
-    /// the reader's writer dependency.
     fn spawn(
         self,
         query_config: &QueryConfig,
@@ -211,14 +300,54 @@ impl ChainIndexPairRefresh {
     }
 }
 
-/// Opens the `PostgreSQL` reader and publishes its first pair and storage
+/// The readers and fence that converge and publish canonical+wallet pairs.
+struct WalletPairRefresh {
+    pg_reader: PgCanonicalReader,
+    wallet_snapshot: PostgresWalletSnapshot,
+    head_fence: PostgresWriterFenceStatus,
+    attestation_deadline: Option<Instant>,
+    pair_updater: WalletServingPairUpdater,
+}
+
+impl WalletPairRefresh {
+    fn spawn(
+        self,
+        query_config: &QueryConfig,
+        serving_readiness: &WalletServingReadiness,
+        cancel: CancellationToken,
+    ) -> JoinHandle<Result<(), PostgresWalletFollowError>> {
+        spawn_postgres_wallet_refresh(
+            serving_readiness.clone(),
+            PostgresWalletRefresh {
+                canonical_reader: self.pg_reader,
+                wallet_snapshot: self.wallet_snapshot,
+                head_fence: self.head_fence,
+                attestation_deadline: self.attestation_deadline,
+                policy: wallet_follow_policy(query_config),
+                cancel,
+                serving_slot: self.pair_updater,
+            },
+        )
+    }
+}
+
+const fn wallet_follow_policy(query_config: &QueryConfig) -> PostgresWalletFollowPolicy {
+    PostgresWalletFollowPolicy {
+        catchup_interval: query_config.storage.secondary_catchup_interval,
+        replica_lag_threshold_chain_epochs: query_config
+            .storage
+            .secondary_replica_lag_threshold_chain_epochs,
+        staleness_ceiling: query_config.storage.serving_pair_staleness_ceiling,
+    }
+}
+
+/// Opens the `PostgreSQL` reader(s) and publishes the first pair and storage
 /// readiness, or returns `None` when shutdown is requested first.
-async fn open_chain_index_pair(
+async fn open_postgres_pair(
     query_config: &QueryConfig,
     serving_readiness: &WalletServingReadiness,
     runtime: &SupervisedRuntime,
-) -> Result<Option<OpenedChainIndexPair>, QueryConfigError> {
-    let startup_cancel = runtime.shutdown_requested();
+) -> Result<Option<OpenedPostgresPair>, QueryConfigError> {
     let open_storage_phase = StartupPhase::OpenStorage.start();
     let postgres = query_config
         .postgres
@@ -232,20 +361,86 @@ async fn open_chain_index_pair(
         &postgres.segment_store,
         &query_config.canonical_requirements(),
     )?;
+    let opened = if let Some(wallet_settings) = &postgres.wallet_reader {
+        open_wallet_pair(
+            query_config,
+            &reader_config,
+            wallet_settings,
+            serving_readiness,
+            runtime,
+        )
+        .await?
+    } else {
+        open_canonical_pair(query_config, &reader_config, serving_readiness, runtime).await?
+    };
+    open_storage_phase.complete();
+    Ok(opened)
+}
+
+async fn open_wallet_pair(
+    query_config: &QueryConfig,
+    reader_config: &zinder_postgres::PostgresReaderConfig,
+    wallet_settings: &zinder_runtime::ResolvedPostgresPoolSettings,
+    serving_readiness: &WalletServingReadiness,
+    runtime: &SupervisedRuntime,
+) -> Result<Option<OpenedPostgresPair>, QueryConfigError> {
+    let startup_cancel = runtime.shutdown_requested();
+    let wallet_pool = build_postgres_pool_config(wallet_settings);
+    let policy = wallet_follow_policy(query_config);
+    let OpenedPostgresWalletPair {
+        canonical_reader,
+        wallet_snapshot,
+        pair,
+        canonical_head: _,
+        head_fence,
+        attestation_deadline,
+    } = tokio::select! {
+        opened = open_postgres_wallet_serving_pair(
+            reader_config,
+            &wallet_pool,
+            query_config.canonical_reorg_policy,
+            policy,
+            serving_readiness,
+        ) => opened?,
+        () = startup_cancel.cancelled() => return Ok(None),
+    };
+    let visible_height = pair.chain_epoch().visible_tip_height.value();
+    let mempool = canonical_reader.mempool_reader();
+    let (pair_slot, pair_updater) =
+        WalletServingPairSlot::with_updater(pair, query_config.epoch_pin_retention);
+    Ok(Some(OpenedPostgresPair {
+        pair_slot,
+        mempool,
+        visible_height,
+        refresh: PostgresPairRefresh::Wallet(WalletPairRefresh {
+            pg_reader: canonical_reader,
+            wallet_snapshot,
+            head_fence,
+            attestation_deadline,
+            pair_updater,
+        }),
+    }))
+}
+
+async fn open_canonical_pair(
+    query_config: &QueryConfig,
+    reader_config: &zinder_postgres::PostgresReaderConfig,
+    serving_readiness: &WalletServingReadiness,
+    runtime: &SupervisedRuntime,
+) -> Result<Option<OpenedPostgresPair>, QueryConfigError> {
+    let startup_cancel = runtime.shutdown_requested();
     let (pg_reader, snapshot, fence) = tokio::select! {
         opened = open_postgres_canonical(
-            &reader_config,
+            reader_config,
             query_config.canonical_reorg_policy,
             serving_readiness,
         ) => {
             opened.map_err(PostgresCanonicalFollowError::from)?
         }
-        () = startup_cancel.cancelled() => {
-            open_storage_phase.complete();
-            return Ok(None);
-        }
+        () = startup_cancel.cancelled() => return Ok(None),
     };
     let served_epoch = snapshot.chain_epoch();
+    let visible_height = served_epoch.visible_tip_height.value();
     let (pair_slot, pair_updater) = WalletServingPairSlot::with_updater(
         canonical_only_pair(snapshot.clone())?,
         query_config.epoch_pin_retention,
@@ -260,16 +455,16 @@ async fn open_chain_index_pair(
         None,
     )
     .await;
-    open_storage_phase.complete();
-    Ok(Some(OpenedChainIndexPair {
+    Ok(Some(OpenedPostgresPair {
         pair_slot,
         mempool: pg_reader.mempool_reader(),
-        refresh: ChainIndexPairRefresh {
+        visible_height,
+        refresh: PostgresPairRefresh::CanonicalOnly(ChainIndexPairRefresh {
             pg_reader,
             fence,
             served: snapshot,
             pair_updater,
-        },
+        }),
     }))
 }
 

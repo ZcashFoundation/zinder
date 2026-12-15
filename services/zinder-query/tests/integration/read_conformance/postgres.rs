@@ -127,29 +127,7 @@ impl ReaderHarness for PostgresReaderHarness {
         chain: &ChainFixture,
         settled_tip: BlockId,
     ) -> eyre::Result<()> {
-        let height = self
-            .writer
-            .event_fence()
-            .visible_tip()
-            .height
-            .next()
-            .ok_or_else(|| eyre!("the visible tip height cannot advance"))?;
-        let live = canonical_live_blocks(
-            chain,
-            BlockHeightRange::inclusive(height, height),
-            &self.activations,
-        )?
-        .pop()
-        .ok_or_else(|| eyre!("the appended range holds its block"))?;
-        block_on(self.writer.commit_live_append(
-            LiveAppendCommit {
-                block: live.block,
-                subtree_roots: live.subtree_roots,
-                settled_tip,
-                created_at: live.created_at,
-            },
-            &self.activations,
-        ))?;
+        self.append_canonical_live_block_only(chain, settled_tip)?;
         if self.wallet_built {
             self.sync_wallet_store()?;
         }
@@ -161,28 +139,7 @@ impl ReaderHarness for PostgresReaderHarness {
         replacement_chain: &ChainFixture,
         first_replaced_height: BlockHeight,
     ) -> eyre::Result<()> {
-        let tip_height = replacement_chain
-            .tip_height()
-            .ok_or_else(|| eyre!("a replacement chain has blocks"))?;
-        let blocks = canonical_live_blocks(
-            replacement_chain,
-            BlockHeightRange::inclusive(first_replaced_height, tip_height),
-            &self.activations,
-        )?;
-        let created_at = blocks
-            .last()
-            .map(|live| live.created_at)
-            .ok_or_else(|| eyre!("a replacement holds at least one block"))?;
-        let replacement = blocks
-            .into_iter()
-            .map(|live| (live.block, live.subtree_roots))
-            .collect();
-        block_on(self.writer.commit_live_replacement(
-            first_replaced_height,
-            replacement,
-            &self.activations,
-            created_at,
-        ))?;
+        self.replace_canonical_live_blocks_only(replacement_chain, first_replaced_height)?;
         if self.wallet_built {
             self.sync_wallet_store()?;
         }
@@ -410,6 +367,118 @@ impl PostgresReaderHarness {
     /// reader role.
     fn query_environment(&self) -> eyre::Result<Vec<(String, String)>> {
         query_environment(&self.schema, &self.segments, self.activations.network())
+    }
+
+    /// Appends one canonical live block without advancing the wallet projection.
+    pub(super) fn append_canonical_live_block_only(
+        &mut self,
+        chain: &ChainFixture,
+        settled_tip: BlockId,
+    ) -> eyre::Result<()> {
+        let height = self
+            .writer
+            .event_fence()
+            .visible_tip()
+            .height
+            .next()
+            .ok_or_else(|| eyre!("the visible tip height cannot advance"))?;
+        let live = canonical_live_blocks(
+            chain,
+            BlockHeightRange::inclusive(height, height),
+            &self.activations,
+        )?
+        .pop()
+        .ok_or_else(|| eyre!("the appended range holds its block"))?;
+        block_on(self.writer.commit_live_append(
+            LiveAppendCommit {
+                block: live.block,
+                subtree_roots: live.subtree_roots,
+                settled_tip,
+                created_at: live.created_at,
+            },
+            &self.activations,
+        ))?;
+        Ok(())
+    }
+
+    /// Replaces canonical live blocks from `first_replaced_height` without
+    /// advancing the wallet projection.
+    pub(super) fn replace_canonical_live_blocks_only(
+        &mut self,
+        replacement_chain: &ChainFixture,
+        first_replaced_height: BlockHeight,
+    ) -> eyre::Result<()> {
+        let tip_height = replacement_chain
+            .tip_height()
+            .ok_or_else(|| eyre!("a replacement chain has blocks"))?;
+        let blocks = canonical_live_blocks(
+            replacement_chain,
+            BlockHeightRange::inclusive(first_replaced_height, tip_height),
+            &self.activations,
+        )?;
+        let created_at = blocks
+            .last()
+            .map(|live| live.created_at)
+            .ok_or_else(|| eyre!("a replacement holds at least one block"))?;
+        let replacement = blocks
+            .into_iter()
+            .map(|live| (live.block, live.subtree_roots))
+            .collect();
+        block_on(self.writer.commit_live_replacement(
+            first_replaced_height,
+            replacement,
+            &self.activations,
+            created_at,
+        ))?;
+        Ok(())
+    }
+
+    /// Cold-builds the PostgreSQL wallet projection if it has not been built yet.
+    pub(super) fn ensure_wallet_built(&mut self) -> eyre::Result<()> {
+        if !self.wallet_built {
+            self.build_wallet_store()?;
+        }
+        Ok(())
+    }
+
+    /// Advances the PostgreSQL wallet projection to match the canonical store.
+    pub(super) fn sync_wallet_only(&self) -> eyre::Result<()> {
+        self.sync_wallet_store()
+    }
+
+    /// Loads a [`zinder_query::runtime::QueryConfig`] configured to mount both
+    /// `ChainIndex` and `WalletIndex` against this store and its wallet schema.
+    pub(super) fn wallet_query_config(
+        &self,
+        extra_env: &[(&str, &str)],
+        reorg_window: u32,
+    ) -> eyre::Result<zinder_query::runtime::QueryConfig> {
+        let mut environment = self.query_environment()?;
+        environment.extend(
+            extra_env
+                .iter()
+                .map(|(key, setting)| ((*key).to_owned(), (*setting).to_owned())),
+        );
+        let config = zinder_query::runtime::load_query_config_with_env(
+            None,
+            zinder_query::runtime::QueryConfigOverrides {
+                reorg_window_blocks: Some(reorg_window),
+                ..zinder_query::runtime::QueryConfigOverrides::default()
+            },
+            environment,
+        )?;
+        let wallet_pool = self.schema.wallet_reader_pool_config()?;
+        let wallet_database_url = self.schema.reader_database_url()?;
+        let wallet_settings = zinder_runtime::ResolvedPostgresPoolSettings {
+            database_url: wallet_database_url.into(),
+            schema_name: wallet_pool.schema_name,
+            ssl_mode: zinder_runtime::PostgresSslModeSetting::Disable,
+            ca_cert_pem: None,
+            max_connections: wallet_pool.max_connections,
+            connect_timeout: wallet_pool.connect_timeout,
+            statement_timeout: wallet_pool.statement_timeout,
+        };
+        Ok(config.with_postgres_wallet_reader(wallet_settings))
     }
 
     /// Admits `activations` as the store's network upgrade schedule.
@@ -759,6 +828,7 @@ mod range_work;
 mod served_runtime;
 mod stalled_open;
 mod store_damage;
+mod wallet_index;
 mod wallet_reader;
 
 shared_reader_conformance!(
