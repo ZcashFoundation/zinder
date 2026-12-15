@@ -845,9 +845,14 @@ pub(crate) fn canonical_source_identity(
 fn validate_canonical_schema(
     ready: &CanonicalStoreReadyEvidence,
 ) -> Result<(), RocksDbWalletError> {
-    if ready.schema_version != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION {
+    if ready.schema_version != zinder_store::CANONICAL_STORE_SCHEMA_VERSION {
         return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "canonical store schema version differs from the wallet projection contract",
+            reason: "canonical store schema version differs from the RocksDB canonical store contract",
+        });
+    }
+    if ready.replay_contract() != zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT {
+        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+            reason: "canonical replay contract differs from the wallet projection contract",
         });
     }
     Ok(())

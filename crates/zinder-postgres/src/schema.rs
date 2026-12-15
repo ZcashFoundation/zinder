@@ -9,6 +9,43 @@ use crate::connection::PostgresClientPool;
 /// Durable PostgreSQL physical schema version identifier.
 pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 8;
 
+/// [`CANONICAL_SCHEMA_FORMAT_VERSION`] as `u16` for engine fence construction.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "compile-time assertions prove CANONICAL_SCHEMA_FORMAT_VERSION fits in u16"
+)]
+pub const CANONICAL_SCHEMA_FORMAT_VERSION_U16: u16 = {
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION >= 0);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION <= u16::MAX as i32);
+    CANONICAL_SCHEMA_FORMAT_VERSION as u16
+};
+
+/// Canonical replay contract implied by [`CANONICAL_SCHEMA_FORMAT_VERSION`].
+///
+/// PostgreSQL stores no separate replay or block-digest version: admitting the
+/// physical schema admits this contract. The assertions below stop the build
+/// when a canonical contract version moves without a PostgreSQL schema
+/// decision, so a fence never reports a contract the stored rows cannot hold.
+pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract =
+    zinder_core::CanonicalReplayContract::new(zinder_core::CANONICAL_CONTRACT_IDENTITY, 5, 5, 1);
+
+const _: () = {
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 8);
+    assert!(
+        CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
+            == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
+    );
+    assert!(
+        CANONICAL_SCHEMA_REPLAY_CONTRACT.block_digest_version()
+            == zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
+    );
+    assert!(
+        CANONICAL_SCHEMA_REPLAY_CONTRACT.sequence_digest_version()
+            == zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+    );
+};
+
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
     "canonical_writer_fence",

@@ -803,8 +803,13 @@ impl PostgresCanonicalBuilder {
         )
         .await?;
 
-        let fence =
-            CanonicalEventFence::new(visible_epoch.id, 1, visible_tip, self.sequence_digest);
+        let fence = CanonicalEventFence::new(
+            crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+            visible_epoch.id,
+            1,
+            visible_tip,
+            self.sequence_digest,
+        );
         let tip_frontiers_typed =
             decode_frontiers_bytes(&tip_frontiers, ArtifactFamily::TreeState)?;
         let writer = PostgresCanonicalWriter {
@@ -1093,6 +1098,7 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub fn event_fence(&self) -> CanonicalEventFence {
         CanonicalEventFence::new(
+            crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
             self.visible_epoch.id,
             self.visible_event_sequence,
             BlockId::new(

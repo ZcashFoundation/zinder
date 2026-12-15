@@ -36,7 +36,10 @@ pub use reader::{
     PostgresReaderConfig, PostgresWriterFenceStatus, PostgresWriterUpgradePark, PreparedTreeState,
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
-pub use schema::{CANONICAL_SCHEMA_FORMAT_VERSION, render_schema_ddl, validate_schema_name};
+pub use schema::{
+    CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+    CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
+};
 
 // ADR-0028 Decision 6: keep the PostgreSQL canonical schema version in lockstep
 // with the RocksDB canonical store schema version across shared domain changes.

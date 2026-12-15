@@ -3494,6 +3494,7 @@ async fn read_catalog_rows(
 }
 
 struct DecodedAdmittedMetadata {
+    schema_version: u16,
     ready: bool,
     raw_blob_retention: RawBlobRetention,
     reorg_window_blocks: u32,
@@ -3559,6 +3560,9 @@ fn decode_admitted_metadata_row(
             "unsupported schema_version {schema_ver} != {CANONICAL_SCHEMA_FORMAT_VERSION}"
         )));
     }
+    let schema_version = u16::try_from(schema_ver).map_err(|_| {
+        PostgresStoreError::admission(format!("schema_version {schema_ver} out of u16 range"))
+    })?;
     let stored_net: String = row.get(1);
     if stored_net != expected_net_name {
         return Err(PostgresStoreError::admission(format!(
@@ -3600,6 +3604,7 @@ fn decode_admitted_metadata_row(
     let metadata_updated_age_ms = updated_age_f64.round() as u64;
     let sequence_digest = decode_sequence_digest_cols(row, 21, 22, 23)?;
     Ok(DecodedAdmittedMetadata {
+        schema_version,
         ready,
         raw_blob_retention,
         reorg_window_blocks,
@@ -3737,6 +3742,7 @@ fn build_admitted_store_state(
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
     let fence = CanonicalEventFence::new(
+        meta.schema_version,
         meta.epoch.id,
         meta.visible_event_sequence,
         BlockId::new(meta.epoch.visible_tip_height, meta.epoch.visible_tip_hash),
@@ -5426,5 +5432,74 @@ mod tests {
         let roots = page(2, 1_024, 2, 4).decode(stored(&[2, 3]))?;
         assert_eq!(served_indices(&roots), [2, 3]);
         Ok(())
+    }
+
+    #[test]
+    fn build_admitted_store_state_stamps_postgres_schema_and_replay_contract() {
+        let epoch_tip = BlockId::new(BlockHeight::new(10), BlockHash::from_bytes([0xaa; 32]));
+        let settled_tip = BlockId::new(BlockHeight::new(8), BlockHash::from_bytes([0xbb; 32]));
+        let epoch = ChainEpoch {
+            id: ChainEpochId::new(4),
+            network: Network::ZcashRegtest,
+            visible_tip_height: epoch_tip.height,
+            visible_tip_hash: epoch_tip.hash,
+            settled_tip_height: settled_tip.height,
+            settled_tip_hash: settled_tip.hash,
+            artifact_schema_version: ArtifactSchemaVersion::new(1),
+            tip_metadata: ChainTipMetadata::empty(),
+            created_at: UnixTimestampMillis::new(1_000),
+        };
+        let sequence_digest = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+            10,
+            [0x11; 32],
+        );
+        let meta = DecodedAdmittedMetadata {
+            schema_version: crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+            ready: true,
+            raw_blob_retention: RawBlobRetention::None,
+            reorg_window_blocks: 100,
+            history_bounds: CanonicalHistoryBounds::complete(),
+            history_predecessor: CommitmentTreeCheckpoint::new(
+                BlockId::new(BlockHeight::new(0), BlockHash::from_bytes([0; 32])),
+                0,
+                zinder_core::CommitmentTreeFrontiers::default(),
+            ),
+            history_predecessor_digest: [0; 32],
+            cursor_auth_key: [0x22; 32],
+            metadata_updated_age_ms: 0,
+            activation_schedule: None,
+            visible_event_sequence: 4,
+            oldest_retained_event_sequence: 1,
+            sequence_digest,
+            epoch,
+        };
+        let state = build_admitted_store_state(
+            meta,
+            (Some("writer".to_owned()), Some(1), true, 10_000),
+            (None, ObservedVerification::default()),
+            8,
+        );
+        assert_eq!(
+            i32::from(state.fence_status.fence.schema_version()),
+            CANONICAL_SCHEMA_FORMAT_VERSION
+        );
+        let contract = state.fence_status.fence.replay_contract();
+        assert_eq!(
+            contract.contract_identity(),
+            zinder_core::CANONICAL_CONTRACT_IDENTITY
+        );
+        assert_eq!(
+            contract.replay_format_version(),
+            crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
+        );
+        assert_eq!(
+            contract.block_digest_version(),
+            crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT.block_digest_version()
+        );
+        assert_eq!(
+            contract.sequence_digest_version(),
+            CanonicalBlockFactsSequenceDigestVersion::V1.value()
+        );
     }
 }

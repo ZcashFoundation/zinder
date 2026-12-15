@@ -33,6 +33,20 @@ fn epoch(id: u64, height: u32) -> ChainEpoch {
     }
 }
 
+fn pg_fence(epoch: ChainEpoch) -> CanonicalEventFence {
+    CanonicalEventFence::new(
+        zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+        epoch.id,
+        20,
+        BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+            100,
+            [0; 32],
+        ),
+    )
+}
+
 /// Readiness with the node probe's first observation already reported, for
 /// tests of the storage admission alone.
 fn node_observed_readiness() -> WalletServingReadiness {
@@ -155,16 +169,7 @@ async fn writer_unavailable_past_ceiling_degrades_without_withdrawing_storage() 
     let epoch = epoch(20, 100);
     let mut fence = PostgresWriterFenceStatus {
         epoch,
-        fence: CanonicalEventFence::new(
-            epoch.id,
-            20,
-            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                100,
-                [0; 32],
-            ),
-        ),
+        fence: pg_fence(epoch),
         owner_id: Some("writer".to_owned()),
         lease_term: Some(1),
         lease_active: false,
@@ -225,16 +230,7 @@ async fn a_reader_without_a_heartbeat_probe_follows_the_writer_lease() {
     let epoch = epoch(20, 100);
     let mut fence = PostgresWriterFenceStatus {
         epoch,
-        fence: CanonicalEventFence::new(
-            epoch.id,
-            20,
-            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                100,
-                [0; 32],
-            ),
-        ),
+        fence: pg_fence(epoch),
         owner_id: Some("writer".to_owned()),
         lease_term: Some(1),
         lease_active: true,
@@ -277,16 +273,7 @@ async fn a_recorded_upgrade_park_becomes_the_reader_cause_until_the_writer_clear
     let epoch = epoch(20, 100);
     let mut fence = PostgresWriterFenceStatus {
         epoch,
-        fence: CanonicalEventFence::new(
-            epoch.id,
-            20,
-            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                100,
-                [0; 32],
-            ),
-        ),
+        fence: pg_fence(epoch),
         owner_id: Some("writer".to_owned()),
         lease_term: Some(1),
         lease_active: true,
@@ -351,16 +338,7 @@ async fn recorded_canonical_store_damage_refuses_traffic_until_the_writer_clears
     };
     let mut fence = PostgresWriterFenceStatus {
         epoch,
-        fence: CanonicalEventFence::new(
-            epoch.id,
-            20,
-            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                100,
-                [0; 32],
-            ),
-        ),
+        fence: pg_fence(epoch),
         owner_id: Some("writer".to_owned()),
         lease_term: Some(1),
         lease_active: false,
@@ -399,16 +377,7 @@ async fn an_unconfirmed_hold_refuses_while_the_mempool_probe_is_pending() {
     let epoch = epoch(20, 100);
     let mut fence = PostgresWriterFenceStatus {
         epoch,
-        fence: CanonicalEventFence::new(
-            epoch.id,
-            20,
-            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                100,
-                [0; 32],
-            ),
-        ),
+        fence: pg_fence(epoch),
         owner_id: Some("writer".to_owned()),
         lease_term: Some(1),
         lease_active: true,

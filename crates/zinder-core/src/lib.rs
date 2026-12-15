@@ -61,9 +61,10 @@ pub use canonical_block_facts::{
     UnsupportedCanonicalBlockFactsSequenceDigestVersion,
 };
 pub use canonical_block_replay::{
-    CanonicalBlockReplayDecodeError, CanonicalBlockReplayEncodeError, CanonicalBlockReplayEnvelope,
-    CanonicalBlockReplayFormatVersion, UnsupportedCanonicalBlockReplayFormatVersion,
-    ValidatedCanonicalBlockReplay, decode_canonical_block_replay, encode_canonical_block_replay,
+    CANONICAL_CONTRACT_IDENTITY, CanonicalBlockReplayDecodeError, CanonicalBlockReplayEncodeError,
+    CanonicalBlockReplayEnvelope, CanonicalBlockReplayFormatVersion, CanonicalReplayContract,
+    UnsupportedCanonicalBlockReplayFormatVersion, ValidatedCanonicalBlockReplay,
+    decode_canonical_block_replay, encode_canonical_block_replay,
 };
 pub use canonical_history::{CanonicalHistoryBounds, CanonicalHistoryBoundsError};
 pub use chain_epoch::{

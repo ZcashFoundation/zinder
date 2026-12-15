@@ -548,6 +548,7 @@ mod tests {
         PostgresWriterFenceStatus {
             epoch,
             fence: zinder_store::CanonicalEventFence::new(
+                zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
                 epoch.id,
                 20,
                 BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),

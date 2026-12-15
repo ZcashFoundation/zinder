@@ -67,12 +67,13 @@ use std::{io, num::NonZeroU32, path::PathBuf};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHeight, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalBlockReplayFormatVersion, ChainEpochId, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES,
-    NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
-    NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol,
+    ArtifactSchemaVersion, BlockHeight, BlockId, CANONICAL_CONTRACT_IDENTITY,
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion,
+    CanonicalReplayContract, ChainEpochId, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+    MAX_COMMITMENT_TREE_FRONTIER_FINAL_STATE_BYTES, NetworkUpgradeActivations,
+    NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,
+    ShieldedProtocol,
 };
 
 use crate::RawBlobRetention;
@@ -710,6 +711,20 @@ pub struct CanonicalStoreReadyEvidence {
     /// SHA-256 of the immutable construction manifest written before the first
     /// READY transition. This value is retained unchanged through following.
     pub construction_manifest_sha256: [u8; 32],
+}
+
+impl CanonicalStoreReadyEvidence {
+    /// Returns the engine-neutral canonical replay contract attested by this
+    /// store's READY evidence.
+    #[must_use]
+    pub const fn replay_contract(&self) -> CanonicalReplayContract {
+        CanonicalReplayContract::new(
+            CANONICAL_CONTRACT_IDENTITY,
+            self.replay_format_version.value(),
+            self.block_digest_version.value(),
+            self.sequence_digest_version.value(),
+        )
+    }
 }
 
 /// Failure to create or admit a clean canonical store.

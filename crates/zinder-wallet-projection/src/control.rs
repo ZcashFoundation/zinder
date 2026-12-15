@@ -7,8 +7,8 @@ use zinder_core::{
 };
 
 use crate::{
-    REQUIRED_CANONICAL_FACTS_DIGEST_VERSION, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
-    REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION, REQUIRED_CANONICAL_STORE_SCHEMA_VERSION,
+    REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+    REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION, REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
     WALLET_PROJECTION_ACCUMULATOR_LEN, WALLET_PROJECTION_ACCUMULATOR_VERSION,
     WALLET_PROJECTION_SCHEMA_VERSION, WALLET_PROJECTION_STORE_IDENTITY,
     WALLET_PROJECTION_VALUE_ENCODING_VERSION, WalletProjectionAccumulator,
@@ -299,7 +299,14 @@ impl WalletStoreControlRecord {
         bytes.extend_from_slice(&WALLET_PROJECTION_SCHEMA_VERSION.to_be_bytes());
         bytes.extend_from_slice(&WALLET_PROJECTION_VALUE_ENCODING_VERSION.to_be_bytes());
         bytes.extend_from_slice(&self.network.id().to_be_bytes());
-        bytes.extend_from_slice(&REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.to_be_bytes());
+        let canonical_identity = REQUIRED_CANONICAL_CONTRACT_IDENTITY.as_bytes();
+        let canonical_identity_len = u16::try_from(canonical_identity.len()).map_err(|_| {
+            WalletProjectionContractError::FieldTooLong {
+                field: "canonical contract identity",
+            }
+        })?;
+        bytes.extend_from_slice(&canonical_identity_len.to_be_bytes());
+        bytes.extend_from_slice(canonical_identity);
         bytes.extend_from_slice(&REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION.to_be_bytes());
         bytes.extend_from_slice(&REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes());
         bytes.extend_from_slice(&REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION.to_be_bytes());
@@ -339,12 +346,16 @@ impl WalletStoreControlRecord {
                 encoded: u64::from(network_id),
             }
         })?;
-        let canonical_store_schema = decoder.read_u16()?;
-        require_canonical_contract(
-            "store schema",
-            u64::from(canonical_store_schema),
-            u64::from(REQUIRED_CANONICAL_STORE_SCHEMA_VERSION),
-        )?;
+        let canonical_identity_len = usize::from(decoder.read_u16()?);
+        let canonical_identity = decoder.read_bytes(canonical_identity_len)?;
+        if canonical_identity != REQUIRED_CANONICAL_CONTRACT_IDENTITY.as_bytes() {
+            return Err(
+                WalletProjectionContractError::CanonicalContractIdentityMismatch {
+                    recorded: String::from_utf8_lossy(canonical_identity).into_owned(),
+                    expected: REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+                },
+            );
+        }
         let canonical_replay_format = decoder.read_u32()?;
         require_canonical_contract(
             "replay format",
@@ -853,10 +864,11 @@ mod tests {
             hex::encode(&encoded),
             concat!(
                 "77616c6c6574",
-                "0005",
+                "0006",
                 "0004",
                 "00000003",
-                "0007",
+                "0009",
+                "63616e6f6e6963616c",
                 "00000005",
                 "0005",
                 "0001",
@@ -871,19 +883,49 @@ mod tests {
     }
 
     #[test]
-    fn ready_control_refuses_the_previous_canonical_schema()
+    fn control_decode_refuses_version_five_store_control_bytes() {
+        let v5_encoded = hex::decode(concat!(
+            "77616c6c6574",
+            "0005",
+            "0004",
+            "00000003",
+            "0007",
+            "00000005",
+            "0005",
+            "0001",
+            "00000064",
+            "0102030405060708",
+            "01",
+            "0a0b0c0d",
+            "3333333333333333333333333333333333333333333333333333333333333333"
+        ))
+        .unwrap_or_else(|error| unreachable!("valid v5 control hex: {error}"));
+        assert_eq!(
+            WalletStoreControlRecord::decode(&v5_encoded),
+            Err(
+                WalletProjectionContractError::UnsupportedWalletProjectionSchemaVersion {
+                    encoded: 5,
+                    supported: WALLET_PROJECTION_SCHEMA_VERSION,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn ready_control_refuses_another_canonical_contract_identity()
     -> Result<(), WalletProjectionContractError> {
         let control = sample_control(WalletProjectionBuildState::Ready(ready_evidence()));
         let mut encoded = control.encode()?;
-        let offset = WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4;
-        encoded[offset..offset + 2].copy_from_slice(&5_u16.to_be_bytes());
+        let identity_bytes_offset = WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2;
+        encoded[identity_bytes_offset..identity_bytes_offset + 9].copy_from_slice(b"alternate");
         assert_eq!(
             WalletStoreControlRecord::decode(&encoded),
-            Err(WalletProjectionContractError::CanonicalContractMismatch {
-                contract: "store schema",
-                recorded: 5,
-                canonical: u64::from(REQUIRED_CANONICAL_STORE_SCHEMA_VERSION),
-            })
+            Err(
+                WalletProjectionContractError::CanonicalContractIdentityMismatch {
+                    recorded: "alternate".to_owned(),
+                    expected: REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+                }
+            )
         );
         Ok(())
     }
@@ -943,7 +985,12 @@ mod tests {
         expected.extend_from_slice(&WALLET_PROJECTION_SCHEMA_VERSION.to_be_bytes());
         expected.extend_from_slice(&WALLET_PROJECTION_VALUE_ENCODING_VERSION.to_be_bytes());
         expected.extend_from_slice(&Network::ZcashRegtest.id().to_be_bytes());
-        expected.extend_from_slice(&REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.to_be_bytes());
+        expected.extend_from_slice(
+            &u16::try_from(REQUIRED_CANONICAL_CONTRACT_IDENTITY.len())
+                .unwrap_or(0)
+                .to_be_bytes(),
+        );
+        expected.extend_from_slice(REQUIRED_CANONICAL_CONTRACT_IDENTITY.as_bytes());
         expected.extend_from_slice(&REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION.to_be_bytes());
         expected.extend_from_slice(&REQUIRED_CANONICAL_FACTS_DIGEST_VERSION.to_be_bytes());
         expected.extend_from_slice(&REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION.to_be_bytes());
@@ -1028,7 +1075,8 @@ mod tests {
             );
         }
 
-        let replay_offset = encoding_offset + 2 + 4 + 2;
+        let replay_offset =
+            encoding_offset + 2 + 4 + 2 + REQUIRED_CANONICAL_CONTRACT_IDENTITY.len();
         for recorded in 1..REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION {
             let mut earlier_replay = encoded.clone();
             earlier_replay[replay_offset..replay_offset + 4]
@@ -1058,8 +1106,7 @@ mod tests {
         }
 
         let mut unknown_state = encoded.clone();
-        let state_offset =
-            WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2 + 4 + 2 + 2 + 4 + 8;
+        let state_offset = facts_digest_offset + 2 + 2 + 4 + 8;
         unknown_state[state_offset] = 3;
         assert!(matches!(
             WalletStoreControlRecord::decode(&unknown_state),

@@ -2,8 +2,9 @@ use rust_rocksdb::{DB, WriteBatch, WriteOptions};
 use zinder_core::{
     BlockHeight, BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, NetworkUpgradeActivations,
-    ShieldedProtocol, SubtreeRootArtifact, TransactionLocation, UnixTimestampMillis,
+    CanonicalReplayContract, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionLocation,
+    UnixTimestampMillis,
 };
 
 use crate::StoreRole;
@@ -83,6 +84,7 @@ impl CanonicalLiveAppend {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CanonicalEventFence {
     schema_version: u16,
+    replay_contract: CanonicalReplayContract,
     chain_epoch_id: ChainEpochId,
     chain_event_sequence: u64,
     visible_tip: BlockId,
@@ -92,24 +94,43 @@ pub struct CanonicalEventFence {
 impl CanonicalEventFence {
     /// Creates the fence of the writer position that committed epoch
     /// `chain_epoch_id` with chain event `chain_event_sequence`, leaving
-    /// `visible_tip` visible over the fact sequence `sequence_digest` names.
+    /// `visible_tip` visible over the fact sequence `sequence_digest` names,
+    /// under the storage engine's physical `schema_version` and the current
+    /// engine-neutral canonical replay contract.
     ///
-    /// A canonical reader of any storage engine reports the fence it admitted
-    /// this way, from the position its writer recorded.
+    /// A canonical reader or writer of any storage engine reports the fence it
+    /// admitted with its own persisted schema version.
     #[must_use]
     pub const fn new(
+        schema_version: u16,
         chain_epoch_id: ChainEpochId,
         chain_event_sequence: u64,
         visible_tip: BlockId,
         sequence_digest: CanonicalBlockFactsSequenceDigest,
     ) -> Self {
         Self {
-            schema_version: super::CANONICAL_STORE_SCHEMA_VERSION,
+            schema_version,
+            replay_contract: CanonicalReplayContract::current_for_sequence(
+                sequence_digest.version(),
+            ),
             chain_epoch_id,
             chain_event_sequence,
             visible_tip,
             sequence_digest,
         }
+    }
+
+    /// Overrides the engine-neutral canonical replay contract carried by this
+    /// fence.
+    #[must_use]
+    /// Overrides the replay contract carried by this fence.
+    ///
+    /// This is an advanced override for tests and diagnostics. Production
+    /// callers must keep the contract the admitted store reports, because a
+    /// different contract makes the fence disagree with the stored rows.
+    pub const fn with_replay_contract(mut self, replay_contract: CanonicalReplayContract) -> Self {
+        self.replay_contract = replay_contract;
+        self
     }
 
     pub(super) const fn from_persisted_event(
@@ -121,6 +142,7 @@ impl CanonicalEventFence {
     ) -> Self {
         Self {
             schema_version: super::CANONICAL_STORE_SCHEMA_VERSION,
+            replay_contract: CanonicalReplayContract::CURRENT,
             chain_epoch_id,
             chain_event_sequence,
             visible_tip,
@@ -131,10 +153,18 @@ impl CanonicalEventFence {
             ),
         }
     }
+
     /// Returns the canonical store schema version admitted at this position.
     #[must_use]
     pub const fn schema_version(self) -> u16 {
         self.schema_version
+    }
+
+    /// Returns the engine-neutral canonical replay contract admitted at this
+    /// position.
+    #[must_use]
+    pub const fn replay_contract(self) -> CanonicalReplayContract {
+        self.replay_contract
     }
 
     /// Returns the durable epoch containing this transition.
@@ -493,6 +523,7 @@ pub(super) fn event_fence_from_ready(
 ) -> CanonicalEventFence {
     CanonicalEventFence {
         schema_version: ready_evidence.schema_version,
+        replay_contract: ready_evidence.replay_contract(),
         chain_epoch_id: ready_evidence.visible_epoch,
         chain_event_sequence: ready_evidence.visible_event_sequence,
         visible_tip: ready_evidence.visible_tip,

@@ -1030,6 +1030,7 @@ fn epoch_at(
 /// records one chain event, so its sequence equals the epoch id.
 fn fence_at(id: u64, tip: BlockId, visible_block_count: u64) -> CanonicalEventFence {
     CanonicalEventFence::new(
+        zinder_store::CANONICAL_STORE_SCHEMA_VERSION,
         ChainEpochId::new(id),
         id,
         tip,

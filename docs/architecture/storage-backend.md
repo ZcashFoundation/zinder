@@ -36,8 +36,8 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 6` versions its layout
-(`Canonical Schema v6`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 7` versions its layout
+(`Canonical Schema v7`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
@@ -481,10 +481,13 @@ or differs in height, block hash, index, or digest.
 
 The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
-is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 5`) for its layout and
+is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 6`) for its layout and
 `WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`4`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
-record pins the RocksDB canonical schema through
-`REQUIRED_CANONICAL_STORE_SCHEMA_VERSION` and holds one of two states. `BUILDING` names the canonical target of an
+record binds the store to the engine-neutral canonical contract identity
+(`REQUIRED_CANONICAL_CONTRACT_IDENTITY = "canonical"`) and replay contract
+(`REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION`,
+`REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, and
+`REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION`), and holds one of two states. `BUILDING` names the canonical target of an
 unpublished build. `READY` binds the store to one canonical source identity and
 records the chain event it has reached and a digest of its rows.
 
@@ -843,12 +846,13 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 6`);
-- the canonical replay format (`4`) and facts digest (`4`), which canonical
-  READY evidence records. The wallet store's control record binds them as
-  `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
-  `REQUIRED_CANONICAL_FACTS_DIGEST_VERSION`, which `zinder-wallet-projection`
-  takes from the current `zinder-core` versions;
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 7`);
+- the canonical replay contract (`REQUIRED_CANONICAL_REPLAY_CONTRACT`:
+  `REQUIRED_CANONICAL_CONTRACT_IDENTITY = "canonical"`, replay format `5`,
+  facts digest `5`, and sequence digest `1`), which canonical READY evidence
+  records on RocksDB, the admitted PostgreSQL schema implies, and
+  `CanonicalEventFence::replay_contract()` reports, and which the wallet
+  store's control record pins;
 - the network;
 - the required retained data (`CanonicalStoreRequirements`) and its historical floor for a canonical reader;
 - the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint (a store with any other policy or schema version fails closed);
@@ -856,7 +860,7 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v6 requires all 13 data column families plus `default` listed
+Canonical Schema v7 requires all 14 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted

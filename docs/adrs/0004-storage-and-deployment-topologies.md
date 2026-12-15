@@ -125,6 +125,16 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
+- 2026-12-15. Under decision 9, `WALLET_PROJECTION_SCHEMA_VERSION` bumps from 5
+  to 6 so the durable wallet control record binds to the engine-neutral
+  `REQUIRED_CANONICAL_CONTRACT_IDENTITY` (`"canonical"`) and canonical replay
+  contract (`REQUIRED_CANONICAL_REPLAY_CONTRACT`) rather than RocksDB's
+  `CANONICAL_STORE_SCHEMA_VERSION`. `CanonicalEventFence` carries each storage
+  engine's real physical schema version alongside `CanonicalReplayContract`, and
+  wallet-serving pair admission validates the engine-neutral contract. Existing
+  version 5 wallet projections are refused without mutation and rebuild from
+  canonical storage.
+
 - 2026-12-14. Under decision 9 and [ADR-0028](0028-zip317-revision-3-action-counting.md),
   RocksDB canonical schema 7 and PostgreSQL canonical schema 8 adopt replay
   format 5, block facts digest version 5, `ZSLVTL01` live tail record version 2,
