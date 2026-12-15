@@ -22,6 +22,23 @@ pub(crate) const ADDRESS_TRANSACTION_KEY_BYTES: u64 = 40;
 pub(crate) const DISPLACED_OUTPUT_PREFIX_BYTES: u64 = OUTPOINT_KEY_BYTES + 4;
 pub(crate) const REORG_UNDO_FIXED_VALUE_BYTES: u64 = 32 + 32 + (2 + 8 + 32) * 2 + 12;
 
+/// Fraction divisor (`unused_bytes / UNDO_PREFETCH_BUDGET_DIVISOR`) of the
+/// remaining transition logical-byte budget permitted for transient
+/// `reorg_undo` batch prefetching.
+pub(crate) const UNDO_PREFETCH_BUDGET_DIVISOR: u64 = 4;
+
+/// Estimated retained bytes per prefetched `(WalletReorgUndo, Vec<u8>)` entry
+/// used to cap `read_reorg_undos` batches.
+///
+/// Accounts for fixed encoded framing
+/// (`BLOCK_HEIGHT_KEY_BYTES + REORG_UNDO_FIXED_VALUE_BYTES`), the in-memory
+/// `WalletReorgUndo` struct, and typical per-block entry vectors.
+pub(crate) const ESTIMATED_LOADED_UNDO_PREFETCH_BYTES: u64 = 512;
+
+/// Estimated retained bytes per prefetched `WalletReorgUndo` entry used to cap
+/// `inspect_reorg_undos` lookahead windows during `WalletUndoSuffixCheck::Full`.
+pub(crate) const ESTIMATED_INSPECTED_UNDO_PREFETCH_BYTES: u64 = 384;
+
 /// Validates that `max_logical_bytes` does not exceed
 /// [`MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES`].
 pub fn validate_transition_logical_byte_limit<E>(

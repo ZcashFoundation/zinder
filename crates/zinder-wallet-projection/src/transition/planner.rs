@@ -27,9 +27,10 @@ use crate::{
     WalletTransitionRead, WalletTransitionStore, WalletUtxoSetSummary,
     transition::accounting::{
         ADDRESS_TRANSACTION_KEY_BYTES, BLOCK_HEIGHT_KEY_BYTES, DISPLACED_OUTPUT_PREFIX_BYTES,
-        OUTPOINT_KEY_BYTES, REORG_UNDO_FIXED_VALUE_BYTES, WalletDurableReadMemo,
-        WalletTransitionByteAccounting, checked_transition_bytes, logical_entry_bytes,
-        validate_transition_logical_byte_limit,
+        ESTIMATED_INSPECTED_UNDO_PREFETCH_BYTES, ESTIMATED_LOADED_UNDO_PREFETCH_BYTES,
+        OUTPOINT_KEY_BYTES, REORG_UNDO_FIXED_VALUE_BYTES, UNDO_PREFETCH_BUDGET_DIVISOR,
+        WalletDurableReadMemo, WalletTransitionByteAccounting, checked_transition_bytes,
+        logical_entry_bytes, validate_transition_logical_byte_limit,
     },
 };
 
@@ -420,6 +421,8 @@ pub struct WalletTransitionPlanner<'store, S> {
     network: Network,
 }
 
+type PrefetchedUndoMap = BTreeMap<BlockHeight, Option<LoadedUndoRow>>;
+
 impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
     /// Starts planning a transition from `control` and its READY `base`
     /// evidence.
@@ -540,8 +543,11 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         }
         let mut prefetched = self.prefetch_undo_rows_if_multi(&heights)?;
         for block_height in heights {
-            let loaded = match prefetched.as_mut() {
-                Some(rows) => rows.remove(&block_height),
+            let loaded = match prefetched
+                .as_mut()
+                .and_then(|rows| rows.remove(&block_height))
+            {
+                Some(row) => row,
                 None => self.load_undo(block_height)?,
             };
             let (undo, encoded) = loaded.ok_or(WalletTransitionError::RebuildRequired {
@@ -1084,8 +1090,11 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         let mut prefetched = self.prefetch_undo_rows_if_multi(&heights)?;
         let mut previous_digest_after = None;
         for block_height in heights {
-            let loaded = match prefetched.as_mut() {
-                Some(rows) => rows.remove(&block_height),
+            let loaded = match prefetched
+                .as_mut()
+                .and_then(|rows| rows.remove(&block_height))
+            {
+                Some(row) => row,
                 None => self.load_undo(block_height)?,
             };
             let (undo, encoded) = loaded.ok_or(WalletTransitionError::RebuildRequired {
@@ -1122,20 +1131,22 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                 .ok_or(WalletTransitionError::Rejected {
                     reason: "wallet undo suffix starts beyond the height domain",
                 })?;
-        let mut heights = Vec::new();
+        let mut lookahead = BTreeMap::new();
+        let mut next_prefetch_offset = 0_u64;
         let mut block_height = first_height;
-        for offset in 0..expected_count {
-            heights.push(block_height);
-            if offset + 1 != expected_count {
-                block_height = block_height.next().ok_or(WalletTransitionError::Rejected {
-                    reason: "wallet undo suffix height overflows while checking publication",
-                })?;
-            }
-        }
-        let mut inspected = self.inspect_undo_batch(&heights)?;
         let mut previous_digest_after = None;
-        for (offset, block_height) in heights.into_iter().enumerate() {
-            let Some(undo) = inspected.remove(&block_height) else {
+        for offset in 0..expected_count {
+            if offset >= next_prefetch_offset {
+                let remaining = expected_count - offset;
+                let window_span =
+                    self.prefetch_undo_inspect_window(block_height, remaining, &mut lookahead)?;
+                next_prefetch_offset = offset.saturating_add(window_span.max(1));
+            }
+            let maybe_undo = match lookahead.remove(&block_height) {
+                Some(row) => row,
+                None => self.inspect_undo(block_height)?,
+            };
+            let Some(undo) = maybe_undo else {
                 return Err(WalletTransitionError::Rejected {
                     reason: "planned wallet undo suffix has a missing durable record",
                 });
@@ -1153,13 +1164,19 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
                 });
             }
             previous_digest_after = Some(undo.source_sequence_digest_after);
-            if u64::try_from(offset).ok() == expected_count.checked_sub(1)
+            let is_last = offset + 1 == expected_count;
+            if is_last
                 && (undo.block != self.current_tip
                     || undo.source_sequence_digest_after != self.source_sequence_digest)
             {
                 return Err(WalletTransitionError::Rejected {
                     reason: "durable wallet tip undo does not match the planned source fence",
                 });
+            }
+            if !is_last {
+                block_height = block_height.next().ok_or(WalletTransitionError::Rejected {
+                    reason: "wallet undo suffix height overflows while checking publication",
+                })?;
             }
         }
         Ok(())
@@ -2221,16 +2238,33 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
         Ok(())
     }
 
+    fn undo_prefetch_budget(&self, estimated_row_bytes: u64) -> Option<(u64, usize)> {
+        if !self.store.prefers_batched_reads() {
+            return None;
+        }
+        let budget = self.logical_bytes.unused_bytes() / UNDO_PREFETCH_BUDGET_DIVISOR;
+        let max_rows = usize::try_from(budget / estimated_row_bytes).unwrap_or(usize::MAX);
+        (max_rows > 1).then_some((budget, max_rows))
+    }
+
     fn prefetch_undo_rows_if_multi(
         &mut self,
         heights: &[BlockHeight],
-    ) -> Result<Option<BTreeMap<BlockHeight, LoadedUndoRow>>, WalletTransitionError<S::Error>> {
+    ) -> Result<Option<PrefetchedUndoMap>, WalletTransitionError<S::Error>> {
+        let Some((prefetch_budget, max_rows)) =
+            self.undo_prefetch_budget(ESTIMATED_LOADED_UNDO_PREFETCH_BYTES)
+        else {
+            return Ok(None);
+        };
         let mut missing = Vec::new();
         for &height in heights {
             let key = height.value().to_be_bytes();
             let overlay_key = (WalletProjectionRowFamily::ReorgUndo, key.to_vec());
             if !self.overlay.contains_key(&overlay_key) {
                 missing.push(height);
+                if missing.len() == max_rows {
+                    break;
+                }
             }
         }
         if missing.len() <= 1 {
@@ -2246,80 +2280,115 @@ impl<'store, S: WalletTransitionRead> WalletTransitionPlanner<'store, S> {
             });
         }
         self.count_batched_point_reads(missing.len());
-        let mut durable_map: BTreeMap<BlockHeight, LoadedUndoRow> = BTreeMap::new();
-        for (height, maybe_undo) in missing.into_iter().zip(fetched) {
-            if let Some(undo) = maybe_undo {
-                self.durable_undo_decodes = self.durable_undo_decodes.saturating_add(1);
-                let encoded = undo.encode_value()?;
-                durable_map.insert(height, (undo, encoded));
-            }
-        }
         let mut out = BTreeMap::new();
-        for &height in heights {
-            let key = height.value().to_be_bytes();
-            let overlay_key = (WalletProjectionRowFamily::ReorgUndo, key.to_vec());
-            if let Some(planned) = self.overlay.get(&overlay_key) {
-                if let Some(encoded) = planned.as_deref() {
-                    self.overlay_undo_decodes = self.overlay_undo_decodes.saturating_add(1);
-                    let undo = WalletReorgUndo::decode(&key, encoded)?;
-                    out.insert(height, (undo, encoded.to_vec()));
+        let mut retained_bytes = 0_u64;
+        for (height, maybe_undo) in missing.into_iter().zip(fetched) {
+            match maybe_undo {
+                Some(undo) => {
+                    let encoded = undo.encode_value()?;
+                    let row_bytes = estimated_loaded_undo_bytes(&undo, &encoded);
+                    if retained_bytes.saturating_add(row_bytes) <= prefetch_budget {
+                        retained_bytes = retained_bytes.saturating_add(row_bytes);
+                        self.durable_undo_decodes = self.durable_undo_decodes.saturating_add(1);
+                        out.insert(height, Some((undo, encoded)));
+                    }
                 }
-            } else if let Some(loaded) = durable_map.remove(&height) {
-                out.insert(height, loaded);
+                None => {
+                    out.insert(height, None);
+                }
             }
         }
         Ok(Some(out))
     }
 
-    fn inspect_undo_batch(
+    fn prefetch_undo_inspect_window(
         &mut self,
-        heights: &[BlockHeight],
-    ) -> Result<BTreeMap<BlockHeight, WalletReorgUndo>, WalletTransitionError<S::Error>> {
+        start_height: BlockHeight,
+        remaining: u64,
+        lookahead: &mut BTreeMap<BlockHeight, Option<WalletReorgUndo>>,
+    ) -> Result<u64, WalletTransitionError<S::Error>> {
+        let Some((prefetch_budget, max_rows)) =
+            self.undo_prefetch_budget(ESTIMATED_INSPECTED_UNDO_PREFETCH_BYTES)
+        else {
+            return Ok(remaining);
+        };
+        if remaining <= 1 {
+            return Ok(remaining);
+        }
         let mut missing = Vec::new();
-        for &height in heights {
+        let mut covered = 0_u64;
+        let mut cursor = Some(start_height);
+        while covered < remaining {
+            let Some(height) = cursor else {
+                break;
+            };
+            covered = covered.saturating_add(1);
             let key = height.value().to_be_bytes();
             if !self
                 .overlay
                 .contains_key(&(WalletProjectionRowFamily::ReorgUndo, key.to_vec()))
             {
                 missing.push(height);
+                if missing.len() == max_rows {
+                    break;
+                }
             }
+            cursor = height.next();
         }
-        let mut durable_map: BTreeMap<BlockHeight, WalletReorgUndo> = BTreeMap::new();
-        if !missing.is_empty() {
-            let fetched = self
-                .store
-                .inspect_reorg_undos(&missing)
-                .map_err(WalletTransitionError::Store)?;
-            if fetched.len() != missing.len() {
-                return Err(WalletTransitionError::Rejected {
-                    reason: "wallet store returned mismatched inspect undo batch length",
-                });
-            }
-            self.count_batched_point_reads(missing.len());
-            for (height, maybe_undo) in missing.into_iter().zip(fetched) {
-                if let Some(undo) = maybe_undo {
-                    durable_map.insert(height, undo);
+        if missing.len() <= 1 {
+            return Ok(covered);
+        }
+        let fetched = self
+            .store
+            .inspect_reorg_undos(&missing)
+            .map_err(WalletTransitionError::Store)?;
+        if fetched.len() != missing.len() {
+            return Err(WalletTransitionError::Rejected {
+                reason: "wallet store returned mismatched inspect undo batch length",
+            });
+        }
+        self.count_batched_point_reads(missing.len());
+        let mut retained_bytes = 0_u64;
+        for (height, maybe_undo) in missing.into_iter().zip(fetched) {
+            match maybe_undo {
+                Some(undo) => {
+                    let row_bytes = estimated_inspected_undo_bytes(&undo);
+                    if retained_bytes.saturating_add(row_bytes) <= prefetch_budget {
+                        retained_bytes = retained_bytes.saturating_add(row_bytes);
+                        lookahead.insert(height, Some(undo));
+                    }
+                }
+                None => {
+                    lookahead.insert(height, None);
                 }
             }
         }
-        let mut out = BTreeMap::new();
-        for &height in heights {
-            let key = height.value().to_be_bytes();
-            if let Some(planned) = self
-                .overlay
-                .get(&(WalletProjectionRowFamily::ReorgUndo, key.to_vec()))
-            {
-                if let Some(encoded) = planned.as_deref() {
-                    self.overlay_undo_decodes = self.overlay_undo_decodes.saturating_add(1);
-                    out.insert(height, WalletReorgUndo::decode(&key, encoded)?);
-                }
-            } else if let Some(undo) = durable_map.remove(&height) {
-                out.insert(height, undo);
-            }
-        }
-        Ok(out)
+        Ok(covered)
     }
+}
+
+fn estimated_inspected_undo_bytes(undo: &WalletReorgUndo) -> u64 {
+    let struct_bytes = u64::try_from(size_of::<WalletReorgUndo>()).unwrap_or(u64::MAX);
+    let created_bytes = u64::try_from(undo.created_outpoints.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(OUTPOINT_KEY_BYTES);
+    let displaced_bytes = u64::try_from(undo.displaced_outputs.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(DISPLACED_OUTPUT_PREFIX_BYTES.saturating_add(64));
+    let addr_tx_bytes = u64::try_from(undo.address_transaction_keys.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(ADDRESS_TRANSACTION_KEY_BYTES);
+    struct_bytes
+        .saturating_add(created_bytes)
+        .saturating_add(displaced_bytes)
+        .saturating_add(addr_tx_bytes)
+}
+
+fn estimated_loaded_undo_bytes(undo: &WalletReorgUndo, encoded: &[u8]) -> u64 {
+    let encoded_bytes = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    estimated_inspected_undo_bytes(undo)
+        .saturating_add(BLOCK_HEIGHT_KEY_BYTES)
+        .saturating_add(encoded_bytes)
 }
 
 fn collect_block_outpoints(
@@ -2546,6 +2615,452 @@ mod tests {
             planned.logical_bytes.accounted_bytes(),
             expected_bytes.saturating_mul(2)
         );
+        Ok(())
+    }
+
+    struct UndoBudgetMockStore {
+        control: WalletStoreControlRecord,
+        undos: BTreeMap<BlockHeight, WalletReorgUndo>,
+        block_hashes: BTreeMap<BlockHeight, WalletBlockHash>,
+        prefers_batched: bool,
+        batch_read_lens: std::cell::RefCell<Vec<usize>>,
+        batch_inspect_lens: std::cell::RefCell<Vec<usize>>,
+        single_inspect_calls: std::cell::Cell<usize>,
+        single_encoded_undo_calls: std::cell::Cell<usize>,
+    }
+
+    impl UndoBudgetMockStore {
+        fn new(
+            control: WalletStoreControlRecord,
+            undos: BTreeMap<BlockHeight, WalletReorgUndo>,
+            block_hashes: BTreeMap<BlockHeight, WalletBlockHash>,
+            prefers_batched: bool,
+        ) -> Self {
+            Self {
+                control,
+                undos,
+                block_hashes,
+                prefers_batched,
+                batch_read_lens: std::cell::RefCell::new(Vec::new()),
+                batch_inspect_lens: std::cell::RefCell::new(Vec::new()),
+                single_inspect_calls: std::cell::Cell::new(0),
+                single_encoded_undo_calls: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl WalletTransitionRead for UndoBudgetMockStore {
+        type Error = Infallible;
+
+        fn prefers_batched_reads(&self) -> bool {
+            self.prefers_batched
+        }
+
+        fn read_unspent_output(
+            &self,
+            _key: WalletOutpointKey,
+        ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error> {
+            Ok(None)
+        }
+
+        fn read_unspent_output_by_address(
+            &self,
+            _key: WalletAddressUnspentOutputKey,
+        ) -> Result<bool, Self::Error> {
+            Ok(false)
+        }
+
+        fn read_spent_output(
+            &self,
+            _key: WalletOutpointKey,
+        ) -> Result<Option<StoredWalletSpentOutput>, Self::Error> {
+            Ok(None)
+        }
+
+        fn read_address_transaction(
+            &self,
+            _key: WalletAddressTransactionKey,
+        ) -> Result<Option<zinder_core::TransactionId>, Self::Error> {
+            Ok(None)
+        }
+
+        fn read_address_balance(
+            &self,
+            _address: TransparentLockHash,
+        ) -> Result<Option<WalletAddressBalance>, Self::Error> {
+            Ok(None)
+        }
+
+        fn read_reorg_undo(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<WalletReorgUndo>, Self::Error> {
+            Ok(self.undos.get(&height).cloned())
+        }
+
+        fn read_reorg_undos(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+            self.batch_read_lens.borrow_mut().push(heights.len());
+            Ok(heights
+                .iter()
+                .map(|height| self.undos.get(height).cloned())
+                .collect())
+        }
+
+        fn inspect_reorg_undo(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<WalletReorgUndo>, Self::Error> {
+            self.single_inspect_calls
+                .set(self.single_inspect_calls.get().saturating_add(1));
+            Ok(self.undos.get(&height).cloned())
+        }
+
+        fn inspect_reorg_undos(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<WalletReorgUndo>>, Self::Error> {
+            self.batch_inspect_lens.borrow_mut().push(heights.len());
+            Ok(heights
+                .iter()
+                .map(|height| self.undos.get(height).cloned())
+                .collect())
+        }
+
+        fn read_encoded(
+            &self,
+            family: WalletProjectionRowFamily,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, WalletTransitionError<Self::Error>> {
+            if family == WalletProjectionRowFamily::ReorgUndo {
+                self.single_encoded_undo_calls
+                    .set(self.single_encoded_undo_calls.get().saturating_add(1));
+            }
+            crate::transition::store::read_encoded_via_typed_reads(self, family, key)
+        }
+
+        fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
+            Ok(0)
+        }
+
+        fn read_block_hash(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<WalletBlockHash>, Self::Error> {
+            Ok(self.block_hashes.get(&height).copied())
+        }
+
+        fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {
+            Ok(self.control.clone())
+        }
+    }
+
+    fn synth_block_hash(height: u32, tag: u8) -> BlockHash {
+        let mut bytes = [tag; 32];
+        bytes[..4].copy_from_slice(&height.to_le_bytes());
+        BlockHash::from_bytes(bytes)
+    }
+
+    fn synth_seq_digest(
+        prefix: CanonicalBlockFactsSequenceDigest,
+        height: u32,
+        tag: u8,
+    ) -> Result<CanonicalBlockFactsSequenceDigest, Box<dyn std::error::Error>> {
+        let mut digest_bytes = [tag; 32];
+        digest_bytes[..4].copy_from_slice(&height.to_le_bytes());
+        let block_digest = CanonicalBlockFactsDigest::from_reference_encoding(
+            CanonicalBlockFactsDigestVersion::CURRENT,
+            &digest_bytes,
+        );
+        Ok(extend_source_sequence_digest::<Infallible>(
+            prefix,
+            block_digest,
+        )?)
+    }
+
+    type UndoSuffixFixture = (
+        WalletStoreControlRecord,
+        WalletProjectionReadyEvidence,
+        BTreeMap<BlockHeight, WalletReorgUndo>,
+        BTreeMap<BlockHeight, WalletBlockHash>,
+    );
+
+    fn build_undo_suffix_fixture(
+        settled_height: u32,
+        tip_height: u32,
+    ) -> Result<UndoSuffixFixture, Box<dyn std::error::Error>> {
+        let settled_tip = BlockId::new(
+            BlockHeight::new(settled_height),
+            synth_block_hash(settled_height, 0x10),
+        );
+        let mut acc = WalletProjectionDigestBuilder::new();
+        let mut block_hashes = BTreeMap::new();
+        let mut undos = BTreeMap::new();
+        let mut seq = CanonicalBlockFactsSequenceDigestBuilder::new(
+            zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+        )
+        .finish();
+        seq = synth_seq_digest(seq, settled_height, 0x10)?;
+
+        let settled_bh = WalletBlockHash::new(settled_tip);
+        block_hashes.insert(settled_tip.height, settled_bh);
+        acc.append_row(
+            WalletProjectionRowFamily::BlockHashByHeight,
+            &settled_bh.encode_key(),
+            &settled_bh.encode_value(),
+        )?;
+
+        let mut prev_hash = settled_tip.hash;
+        for h in (settled_height + 1)..=tip_height {
+            let block = BlockId::new(BlockHeight::new(h), synth_block_hash(h, 0x10));
+            let next_seq = synth_seq_digest(seq, h, 0x10)?;
+            let bh = WalletBlockHash::new(block);
+            acc.append_row(
+                WalletProjectionRowFamily::BlockHashByHeight,
+                &bh.encode_key(),
+                &bh.encode_value(),
+            )?;
+            block_hashes.insert(block.height, bh);
+            let undo = WalletReorgUndo {
+                block,
+                parent_hash: prev_hash,
+                source_sequence_digest_before: seq,
+                source_sequence_digest_after: next_seq,
+                created_outpoints: Vec::new(),
+                displaced_outputs: Vec::new(),
+                address_transaction_keys: Vec::new(),
+            };
+            acc.append_row(
+                WalletProjectionRowFamily::ReorgUndo,
+                &undo.encode_key(),
+                &undo.encode_value()?,
+            )?;
+            undos.insert(block.height, undo);
+            prev_hash = block.hash;
+            seq = next_seq;
+        }
+        let tip = BlockId::new(
+            BlockHeight::new(tip_height),
+            synth_block_hash(tip_height, 0x10),
+        );
+        let row_counts = acc.row_counts();
+        let (projection_accumulator, projection_digest) = acc.finish_with_accumulator();
+        let ready = WalletProjectionReadyEvidence {
+            source_position: WalletProjectionSourcePosition::new(
+                zinder_core::ChainEpochId::new(1),
+                tip,
+                1,
+            ),
+            source_sequence_digest: seq,
+            settled_tip,
+            projection_digest,
+            projection_accumulator,
+            row_counts,
+            utxo_summary: WalletUtxoSetSummary {
+                utxo_count: 0,
+                total_value_zat: 0,
+                commitment: zinder_core::TransparentUtxoSetCommitment::empty(),
+            },
+        };
+        let control = WalletStoreControlRecord {
+            network: Network::ZcashRegtest,
+            supported_reorg_depth: tip_height.saturating_sub(settled_height) + 10,
+            writer_generation: 1,
+            build_state: WalletProjectionBuildState::Ready(ready.clone()),
+        };
+        Ok((control, ready, undos, block_hashes))
+    }
+
+    fn assert_plans_equivalent(left: &PlannedWalletTransition, right: &PlannedWalletTransition) {
+        assert_eq!(left.encoded_rows, right.encoded_rows);
+        assert_eq!(left.ready_evidence, right.ready_evidence);
+        assert_eq!(
+            left.logical_bytes.accounted_bytes(),
+            right.logical_bytes.accounted_bytes()
+        );
+        assert_eq!(left.peak_undo_bytes, right.peak_undo_bytes);
+        assert_eq!(left.overlay_undo_decodes, right.overlay_undo_decodes);
+        assert_eq!(left.durable_undo_decodes, right.durable_undo_decodes);
+    }
+
+    #[test]
+    fn undo_suffix_check_full_bounds_prefetch_and_preserves_results()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (control, ready, undos, block_hashes) = build_undo_suffix_fixture(100, 140)?;
+        let run_with = |limit_bytes: u64, prefers_batched: bool, drop_height: Option<u32>| {
+            let mut pruned_undos = undos.clone();
+            if let Some(h) = drop_height {
+                pruned_undos.remove(&BlockHeight::new(h));
+            }
+            let store = UndoBudgetMockStore::new(
+                control.clone(),
+                pruned_undos,
+                block_hashes.clone(),
+                prefers_batched,
+            );
+            let limits = WalletTransitionPlanLimits::new(
+                NonZeroU64::new(limit_bytes).ok_or("nonzero limit")?,
+            );
+            let mut planner =
+                WalletTransitionPlanner::from_ready_evidence(&store, &control, &ready, limits)?;
+            let outcome = planner.require_publishable_undo_suffix(WalletUndoSuffixCheck::Full);
+            let plan = outcome.map(|()| planner.finish(ready.source_position));
+            Ok::<_, Box<dyn std::error::Error>>((
+                plan,
+                store.batch_inspect_lens.borrow().clone(),
+                store.single_inspect_calls.get(),
+            ))
+        };
+
+        let (unbounded_res, unbounded_batches, _) = run_with(16 * 1024 * 1024, true, None)?;
+        let unbounded_plan = unbounded_res??;
+        assert_eq!(unbounded_batches, vec![40]);
+
+        // Small budget: 4096 / 4 = 1024 prefetch budget -> max 2 inspected rows per window.
+        let (small_res, small_batches, small_singles) = run_with(4096, true, None)?;
+        let small_plan = small_res??;
+        assert_plans_equivalent(&small_plan, &unbounded_plan);
+        assert!(small_batches.iter().all(|&len| len <= 2));
+        assert!(small_batches.len() > 1);
+        assert_eq!(small_singles, 0);
+
+        // Tiny budget: 2048 / 4 = 512 prefetch budget -> max_rows = 1 -> single-row fallback only.
+        let (tiny_res, tiny_batches, tiny_singles) = run_with(2048, true, None)?;
+        let tiny_plan = tiny_res??;
+        assert_plans_equivalent(&tiny_plan, &unbounded_plan);
+        assert_eq!(tiny_batches, [] as [usize; 0]);
+        assert_eq!(tiny_singles, 40);
+
+        // RocksDB path (`prefers_batched_reads() == false`) never calls inspect_reorg_undos.
+        let (rocks_res, rocks_batches, rocks_singles) = run_with(16 * 1024 * 1024, false, None)?;
+        assert_plans_equivalent(&rocks_res??, &unbounded_plan);
+        assert_eq!(rocks_batches, [] as [usize; 0]);
+        assert_eq!(rocks_singles, 40);
+
+        // Missing durable undo row fails identically regardless of budget.
+        for budget in [16 * 1024 * 1024, 4096, 2048] {
+            let (missing_res, _, _) = run_with(budget, true, Some(125))?;
+            assert!(matches!(
+                missing_res,
+                Err(WalletTransitionError::Rejected {
+                    reason: "planned wallet undo suffix has a missing durable record",
+                })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_settled_small_budget_falls_back_without_false_rebuild_required()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (control, ready, undos, block_hashes) = build_undo_suffix_fixture(100, 120)?;
+        let run_prune = |limit_bytes: u64, prefers_batched: bool, drop_height: Option<u32>| {
+            let mut pruned_undos = undos.clone();
+            if let Some(h) = drop_height {
+                pruned_undos.remove(&BlockHeight::new(h));
+            }
+            let store = UndoBudgetMockStore::new(
+                control.clone(),
+                pruned_undos,
+                block_hashes.clone(),
+                prefers_batched,
+            );
+            let limits = WalletTransitionPlanLimits::new(
+                NonZeroU64::new(limit_bytes).ok_or("nonzero limit")?,
+            );
+            let mut planner =
+                WalletTransitionPlanner::from_ready_evidence(&store, &control, &ready, limits)?;
+            let new_settled = BlockId::new(BlockHeight::new(115), synth_block_hash(115, 0x10));
+            let res = planner
+                .advance_settled_tip(new_settled)
+                .map(|()| planner.finish(ready.source_position));
+            Ok::<_, Box<dyn std::error::Error>>((
+                res,
+                store.batch_read_lens.borrow().clone(),
+                store.single_encoded_undo_calls.get(),
+            ))
+        };
+
+        let (unbounded_res, unbounded_batches, unbounded_singles) =
+            run_prune(16 * 1024 * 1024, true, None)?;
+        let unbounded_plan = unbounded_res??;
+        assert_eq!(unbounded_batches, vec![15]);
+        assert_eq!(unbounded_singles, 0);
+
+        // 4800 bytes limit -> after ~15*8 bytes overlay, unused ~4680 -> /4 = 1170 -> max_rows = 2.
+        let (small_res, small_batches, small_singles) = run_prune(4800, true, None)?;
+        let small_plan = small_res??;
+        assert_plans_equivalent(&small_plan, &unbounded_plan);
+        assert_eq!(small_batches, vec![2]);
+        assert_eq!(small_singles, 13);
+
+        // RocksDB path never calls read_reorg_undos.
+        let (rocks_res, rocks_batches, rocks_singles) = run_prune(16 * 1024 * 1024, false, None)?;
+        assert_plans_equivalent(&rocks_res??, &unbounded_plan);
+        assert_eq!(rocks_batches, [] as [usize; 0]);
+        assert_eq!(rocks_singles, 15);
+
+        // Missing row past the prefetched prefix still yields RebuildRequired.
+        let (missing_res, _, _) = run_prune(4800, true, Some(110))?;
+        assert!(matches!(
+            missing_res,
+            Err(WalletTransitionError::RebuildRequired { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_range_small_budget_falls_back_without_false_rebuild_required()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (control, ready, undos, block_hashes) = build_undo_suffix_fixture(100, 120)?;
+        let run_rollback = |limit_bytes: u64, prefers_batched: bool, drop_height: Option<u32>| {
+            let mut pruned_undos = undos.clone();
+            if let Some(h) = drop_height {
+                pruned_undos.remove(&BlockHeight::new(h));
+            }
+            let store = UndoBudgetMockStore::new(
+                control.clone(),
+                pruned_undos,
+                block_hashes.clone(),
+                prefers_batched,
+            );
+            let limits = WalletTransitionPlanLimits::new(
+                NonZeroU64::new(limit_bytes).ok_or("nonzero limit")?,
+            );
+            let mut planner =
+                WalletTransitionPlanner::from_ready_evidence(&store, &control, &ready, limits)?;
+            let res = planner
+                .rollback_range(BlockHeightRange::inclusive(
+                    BlockHeight::new(111),
+                    BlockHeight::new(120),
+                ))
+                .map(|()| planner.finish(ready.source_position));
+            Ok::<_, Box<dyn std::error::Error>>((
+                res,
+                store.batch_read_lens.borrow().clone(),
+                store.single_encoded_undo_calls.get(),
+            ))
+        };
+        let (rb_unbounded, rb_unbounded_batches, _) = run_rollback(16 * 1024 * 1024, true, None)?;
+        let unbounded_plan = rb_unbounded??;
+        let (rb_small, rb_small_batches, rb_small_singles) = run_rollback(4800, true, None)?;
+        let (rb_rocks, rb_rocks_batches, rb_rocks_singles) =
+            run_rollback(16 * 1024 * 1024, false, None)?;
+        assert_plans_equivalent(&rb_small??, &unbounded_plan);
+        assert_plans_equivalent(&rb_rocks??, &unbounded_plan);
+        assert_eq!(rb_unbounded_batches, vec![10]);
+        assert_eq!(rb_small_batches, vec![2]);
+        assert_eq!(rb_small_singles, 8);
+        assert_eq!(rb_rocks_batches, [] as [usize; 0]);
+        assert_eq!(rb_rocks_singles, 10);
+
+        let (missing_res, _, _) = run_rollback(4800, true, Some(112))?;
+        assert!(matches!(
+            missing_res,
+            Err(WalletTransitionError::RebuildRequired { .. })
+        ));
         Ok(())
     }
 }

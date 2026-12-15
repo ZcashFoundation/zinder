@@ -472,7 +472,7 @@ pub trait WalletTransitionRead {
     fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error>;
 }
 
-fn read_encoded_via_typed_reads<R: WalletTransitionRead + ?Sized>(
+pub(crate) fn read_encoded_via_typed_reads<R: WalletTransitionRead + ?Sized>(
     reader: &R,
     family: WalletProjectionRowFamily,
     key: &[u8],

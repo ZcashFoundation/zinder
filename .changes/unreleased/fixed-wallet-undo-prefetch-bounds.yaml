@@ -1,0 +1,7 @@
+kind: fixed
+body: |
+    Wallet transition planning on PostgreSQL now bounds `reorg_undo` batch prefetching to a fraction of the remaining logical-byte budget and consumes `WalletUndoSuffixCheck::Full` rows in bounded windows instead of retaining the entire undo suffix in memory, falling back to single-row loads when a height is not prefetched. RocksDB runs remain unchanged.
+time: 2026-12-15T18:41:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
