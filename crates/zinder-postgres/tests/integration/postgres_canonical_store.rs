@@ -3946,7 +3946,23 @@ async fn assert_overlap_pruned_and_falls_back(
     ).await?;
     assert_eq!(removed, 1);
     assert_buffered_settled_state(env, network, 3, 5, 11).await?;
+    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    assert_bounded_overlap_reads(&snap, 6, 11).await?;
 
+    // Both ends can fill a small page without reaching the hole at 7.
+    let empty_segments = TempDir::new()?;
+    let (_, snap, _) = PostgresCanonicalReader::open(PostgresReaderConfig {
+        blob_store: Arc::new(FsSegmentBlobStore::open(empty_segments.path())?),
+        ..env.reader_config(network, false)
+    })
+    .await?;
+    for (order, expected) in [(HeightOrder::Ascending, 6), (HeightOrder::Descending, 8)] {
+        let page = snap
+            .compact_blocks_in_range_up_to(heights(6, 8), order, 1)
+            .await?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].height().value(), expected);
+    }
     Ok(())
 }
 
@@ -3979,6 +3995,40 @@ async fn assert_overlap_point_reads(
         .await?
         .ok_or_else(|| eyre!("missing range crossing the seal"))?;
     assert_eq!(encoded_heights(range)?, vec![block.height.value(), next]);
+    assert_bounded_overlap_reads(&snapshot, block.height.value(), next).await
+}
+
+async fn assert_bounded_overlap_reads(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    start: u32,
+    end: u32,
+) -> Result<()> {
+    let range = heights(start, end);
+    for order in [HeightOrder::Ascending, HeightOrder::Descending] {
+        let blocks = snapshot
+            .compact_blocks_in_range_up_to(range, order, PAGE_BYTES)
+            .await?;
+        assert!(
+            blocks
+                .iter()
+                .map(|block| block.height().value())
+                .eq(start..=end)
+        );
+        let request = EncodedCompactBlockRangeRequest {
+            range,
+            max_bytes: PAGE_BYTES,
+            ..encoded_range_request(end, order)
+        };
+        let page = snapshot
+            .encoded_compact_block_range_up_to(request, None)
+            .await?
+            .ok_or_else(|| eyre!("missing bounded range crossing the seal"))?;
+        let mut actual = encoded_heights(page)?;
+        if order == HeightOrder::Descending {
+            actual.reverse();
+        }
+        assert!(actual.into_iter().eq(start..=end));
+    }
     Ok(())
 }
 
@@ -4336,13 +4386,77 @@ async fn check_page_before_gap(
     Ok(())
 }
 
-/// A page whose live rows the writer seals and prunes after planning reads
-/// them from the settled segment that now holds them rather than reporting
-/// damage.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> {
-    let env = PostgresTestEnv::setup("sealed_after_planning").await?;
+    Box::pin(check_suffix_change(
+        "sealed_after_planning",
+        PageShape::Decoded(usize::MAX),
+        SuffixChange::Seal,
+    ))
+    .await
+}
+
+// Large enough to include the live suffix, but finite so it must be replanned.
+const PAGE_BYTES: usize = 64 * 1024;
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_decoded_page_reads_a_suffix_sealed_after_its_settled_read() -> Result<()> {
+    Box::pin(check_suffix_change(
+        "pin_seal_decoded",
+        PageShape::Decoded(PAGE_BYTES),
+        SuffixChange::Seal,
+    ))
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_encoded_page_reads_a_suffix_sealed_after_its_settled_read() -> Result<()> {
+    Box::pin(check_suffix_change(
+        "pin_seal_encoded",
+        PageShape::Encoded,
+        SuffixChange::Seal,
+    ))
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_decoded_page_refuses_a_suffix_replaced_after_its_settled_read() -> Result<()> {
+    Box::pin(check_suffix_change(
+        "pin_replace_decoded",
+        PageShape::Decoded(PAGE_BYTES),
+        SuffixChange::ReplaceTip,
+    ))
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_encoded_page_refuses_a_suffix_replaced_after_its_settled_read() -> Result<()> {
+    Box::pin(check_suffix_change(
+        "pin_replace_encoded",
+        PageShape::Encoded,
+        SuffixChange::ReplaceTip,
+    ))
+    .await
+}
+
+enum PageShape {
+    Decoded(usize),
+    Encoded,
+}
+
+#[derive(Clone, Copy)]
+enum SuffixChange {
+    Seal,
+    ReplaceTip,
+}
+
+async fn check_suffix_change(slug: &str, shape: PageShape, change: SuffixChange) -> Result<()> {
+    let env = PostgresTestEnv::setup(slug).await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let mut blocks = build_synthetic_chain(network, 9, 11, false)?;
@@ -4353,17 +4467,88 @@ async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> 
             BlockId::new(header.height, header.block_hash)
         })
         .collect();
+    let pinned: Vec<_> = blocks[..6]
+        .iter()
+        .map(|block| compact_link(&block.compact_block))
+        .collect();
     let initial: Vec<_> = blocks.drain(0..3).collect();
     let mut writer =
         build_buffered_sealing_baseline(&env, &activations, initial, ids[2], ids[1]).await?;
     let mut later = blocks.into_iter().zip(ids[2..].iter().copied());
-    // Segments hold heights 1-2 and 3-5, and the live tail still holds 3-6,
-    // so a page through 6 plans to read 3-5 there.
+    // Segments cover 1-2 and 3-5. The live tail still holds 3-6, so the
+    // initial plan can use the live overlap for the entire suffix.
     for (block, settled) in later.by_ref().take(3) {
         append_live(&mut writer, &activations, block, settled).await?;
     }
     assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
 
+    let store = hold_first_segment(&env).await?;
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+
+    store.armed.store(true, Ordering::SeqCst);
+    let page = read_page_links(&snap, shape);
+    tokio::pin!(page);
+    tokio::select! {
+        early = &mut page => return Err(eyre!("page finished before the first segment was held: {early:?}")),
+        started = tokio::time::timeout(Duration::from_secs(5), store.started.notified()) => started?,
+    }
+    match change {
+        SuffixChange::Seal => {
+            for (block, settled) in later {
+                append_live(&mut writer, &activations, block, settled).await?;
+            }
+        }
+        SuffixChange::ReplaceTip => {
+            let fork = build_synthetic_block(6, 9, ids[4].hash, false)?;
+            writer
+                .commit_live_replacement(
+                    BlockHeight::new(6),
+                    vec![(fork, Vec::new())],
+                    &activations,
+                    UnixTimestampMillis::new(1_700_000_002_000),
+                )
+                .await?;
+        }
+    }
+    store.release.add_permits(1);
+    let page = page.await;
+    match change {
+        SuffixChange::Seal => {
+            assert_eq!(writer.sealed_tip_height(), BlockHeight::new(8));
+            assert_eq!(
+                env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
+                    .await?,
+                0,
+                "the writer must prune the live rows the page planned to read"
+            );
+            assert_eq!(page?, pinned);
+        }
+        SuffixChange::ReplaceTip => assert_tip_replaced(&page, snap.chain_epoch().id.value()),
+    }
+    env.cleanup().await
+}
+
+fn assert_tip_replaced(
+    page: &Result<Vec<zinder_store::EncodedCompactBlockLink>>,
+    expected_epoch: u64,
+) {
+    assert!(
+        matches!(
+            page.as_ref().err().and_then(|error| error.downcast_ref::<PostgresStoreError>()),
+            Some(PostgresStoreError::SnapshotInvalidated {
+                epoch_id,
+                reason: zinder_postgres::PostgresSnapshotInvalidation::TipReplaced { pinned_height },
+            }) if *epoch_id == expected_epoch && *pinned_height == BlockHeight::new(6)
+        ),
+        "{page:?}"
+    );
+}
+
+async fn hold_first_segment(env: &PostgresTestEnv) -> Result<Arc<HeldSegmentRead>> {
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(connection);
@@ -4379,53 +4564,60 @@ async fn a_compact_page_rereads_live_rows_sealed_after_planning() -> Result<()> 
         .await?
         .get(0);
     driver.abort();
-    let store = Arc::new(HeldSegmentRead {
+    Ok(Arc::new(HeldSegmentRead {
         inner: Arc::clone(&env.blob_store),
         held: SegmentBlobKey::from_sha256(digest.as_slice().try_into()?),
         armed: AtomicBool::new(false),
         started: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(0),
-    });
-    let config = PostgresReaderConfig {
-        blob_store: Arc::clone(&store) as Arc<dyn SegmentBlobStore>,
-        ..env.reader_config(network, false)
-    };
-    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    }))
+}
 
-    store.armed.store(true, Ordering::SeqCst);
-    let (page, sealed) = tokio::join!(
-        snap.compact_blocks_in_range_up_to(heights(1, 6), HeightOrder::Ascending, usize::MAX),
-        async {
-            // The page has planned and waits on segment 1-2 while the writer
-            // seals 6-8 and prunes the live rows below it.
-            let sealed = async {
-                tokio::time::timeout(Duration::from_secs(5), store.started.notified()).await?;
-                for (block, settled) in later.by_ref() {
-                    append_live(&mut writer, &activations, block, settled).await?;
-                }
-                eyre::Ok(())
-            }
-            .await;
-            // Release the held read on failure too, or the page never returns.
-            store.release.add_permits(1);
-            sealed
-        }
-    );
-    sealed?;
-    assert_eq!(
-        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block WHERE height < 6")
-            .await?,
-        0,
-        "the writer must prune the live rows the page planned to read"
-    );
-    assert_eq!(
-        page?
-            .iter()
-            .map(|block| block.height().value())
-            .collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6]
-    );
-    env.cleanup().await
+fn compact_link(block: &CompactBlock) -> zinder_store::EncodedCompactBlockLink {
+    zinder_store::EncodedCompactBlockLink {
+        height: block.height(),
+        block_hash: block.block_hash(),
+        previous_block_hash: block.previous_block_hash(),
+    }
+}
+
+async fn read_page_links(
+    snap: &zinder_postgres::PostgresCanonicalSnapshot,
+    shape: PageShape,
+) -> Result<Vec<zinder_store::EncodedCompactBlockLink>> {
+    if let PageShape::Decoded(max_bytes) = shape {
+        let blocks = snap
+            .compact_blocks_in_range_up_to(heights(1, 6), HeightOrder::Ascending, max_bytes)
+            .await?;
+        return Ok(blocks.iter().map(compact_link).collect());
+    }
+    let request = EncodedCompactBlockRangeRequest {
+        max_bytes: PAGE_BYTES,
+        ..encoded_range_request(6, HeightOrder::Ascending)
+    };
+    let page = snap
+        .encoded_compact_block_range_up_to(request, None)
+        .await?
+        .ok_or_else(|| eyre!("missing encoded page"))?;
+    assert_eq!(page.covered, request.range);
+    assert_eq!(page.block_count, 6);
+    let EncodedCompactBlockPayload::Blocks(blocks) = page.payload else {
+        return Err(eyre!("expected individual encoded blocks"));
+    };
+    let links = blocks
+        .into_iter()
+        .map(|block| {
+            let decoded = decode_projected_block_nullifiers(&block.payload())?;
+            Ok(zinder_store::EncodedCompactBlockLink {
+                height: decoded.height,
+                block_hash: decoded.block_hash,
+                previous_block_hash: decoded.previous_block_hash,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(links.first(), Some(&page.first_link));
+    assert_eq!(links.last(), Some(&page.last_link));
+    Ok(links)
 }
 
 /// Appends `block` above the writer's tip with `settled` as its settled tip.

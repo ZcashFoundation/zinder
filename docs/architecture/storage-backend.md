@@ -990,9 +990,27 @@ the remaining lease and cleanup budget, whichever is shortest. A delete
 timeout halves the batch and allows one smaller retry when at least 100 ms
 of cleanup time remains. Eight consecutive full deletes taking at most
 250 ms each increase the batch size by one row.
-Compact point and range reads use the overlap when it contains every requested
-height in the newest segment. Older heights and incomplete overlaps use the
-immutable segments. A read that crosses the boundary visits each height once.
+
+Point reads and unbounded ranges use the live copy of the newest segment
+when it covers every requested height in that segment. A byte-limited page
+checks only the heights it reaches. If the live copy has a gap before the
+page fills, the reader takes that part of the range from the immutable
+segment. Earlier segments always supply their own blocks.
+
+PostgreSQL charges both decoded and encoded pages for the stored size of
+each compact block, including post-quantum fields even when the response
+omits them. An empty page always admits its first block. The live query
+checks the snapshot pin and walks consecutive heights in request order.
+It stops at a gap or when the running total reaches the budget. If the
+last block would overflow a nonempty page, the query returns only its
+height. Decoded reads omit the wire payload for every block.
+
+The settled segment index supplies block sizes before the reader fetches
+payloads. When an ascending page starts in older segments, the reader
+defers the live tail until it knows how many bytes remain. It releases
+the database connection during segment reads and checks the same pin
+when planning the rest of the page. A concurrent seal can move those
+blocks into settled history. A replaced tip invalidates the read.
 
 Decoded and encoded compact block pages check consecutive heights in request
 order and verify parent links at segment boundaries and in the live tail.

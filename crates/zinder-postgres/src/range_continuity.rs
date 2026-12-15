@@ -17,7 +17,9 @@ pub(crate) const fn leading_height(order: HeightOrder, range: BlockHeightRange) 
 pub(crate) struct RangeContinuity {
     range: BlockHeightRange,
     order: HeightOrder,
-    settled_read_end: BlockHeight,
+    // A concurrent seal may move the boundary when the suffix is planned.
+    // The last link still belongs to this page and must survive the change.
+    pub(crate) settled_read_end: BlockHeight,
     last: Option<EncodedCompactBlockLink>,
 }
 
@@ -155,7 +157,7 @@ pub(crate) fn compact_block_link(block: &CompactBlock) -> EncodedCompactBlockLin
     }
 }
 
-pub(crate) fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
+fn missing_live_compact_block(height: BlockHeight) -> PostgresStoreError {
     PostgresStoreError::publication(format!(
         "compact block at height {} is absent",
         height.value()
