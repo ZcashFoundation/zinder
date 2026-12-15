@@ -8,12 +8,12 @@ If you have a lightwalletd wallet, [connect to a public server](public-endpoints
 
 ## Match your client to the server
 
-The native examples on this page follow `main`. Check the service name and `ServerInfo.contract_revision` before generating bindings. A development build can report the same package version as a release.
+The native examples on this page use the split services introduced in v0.41.0. Check the service name and `ServerInfo.contract_revision` before generating bindings. A development build can report the same package version as a release.
 
 | Server | Native API |
 | --- | --- |
 | [v0.40.1](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/reference/integration-surfaces.md#native-grpc-clients) · revision 19 | [Generate bindings from that release](#generate-bindings-from-a-pinned-release) for `WalletQuery`. |
-| `main` · revision 21 | Use `ChainIndex` for blocks, events, mempool, and broadcast. Use `WalletIndex` for transparent address and spend queries. |
+| [v0.41.0](https://github.com/ZcashFoundation/zinder/releases/tag/v0.41.0) · revision 22 | Use `ChainIndex` for blocks, events, mempool, and broadcast. Use `WalletIndex` for transparent address and spend queries. |
 
 **Upgrading from v0.40.1 to v0.41.0 or later?** [Rebuild the stores](../runbooks/deploying-on-a-vm.md#upgrade-restart-and-roll-back), regenerate native bindings, and check the new [capability names](capabilities.md). A `WalletQuery` client cannot call the split services. The lightwalletd protocol is separate.
 
@@ -140,7 +140,7 @@ grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
   zinder.v1.chain.ChainIndex/CompactBlocksInRange
 ```
 
-Check `info.common.network` and `info.common.contractRevision` in the first reply. On this revision, expect `21`. The second call returns one header for the snapshot, then ten items at heights 1 through 10.
+Check `info.common.network` and `info.common.contractRevision` in the first reply. Zinder v0.41.0 reports `22`. For a build from source, check the constant in [`zinder-proto`](../../crates/zinder-proto/src/lib.rs). The second call returns one header for the snapshot, then ten items at heights 1 through 10.
 
 The listener also serves [gRPC health](readiness.md#grpc-health). The Foundation’s [public endpoints](public-endpoints.md) serve neither reflection nor health.
 
