@@ -131,8 +131,12 @@ try {
     for await (const _chunk of request) { /* drain */ }
     return headers[":status"];
   };
-  const burst = [...await Promise.all(Array.from({ length: 100 }, call)),
-    ...await Promise.all(Array.from({ length: 100 }, call))];
+  // Keep concurrency at the stream limit so every 503 here comes from the
+  // request-rate limit, not from limit_conn.
+  const burst = [];
+  for (let wave = 0; wave < 10; wave++) {
+    burst.push(...await Promise.all(Array.from({ length: 32 }, call)));
+  }
   assert(burst.includes(503), "the call rate limit must refuse excess calls");
   await delay(2000);
   await check("POST", rpc, 200);
