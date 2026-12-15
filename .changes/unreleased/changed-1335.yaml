@@ -4,3 +4,4 @@ time: 2026-12-14T23:40:00Z
 custom:
     Bump: minor
     Upgrade: canonical-rebuild
+    PR: 1335
