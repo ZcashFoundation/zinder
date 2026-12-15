@@ -110,6 +110,54 @@ pub(in crate::canonical_store) fn read_all_settled_segment_entries(
     Ok(entries)
 }
 
+/// Reads the entries of `settled_segment_index` after `held`, the entries a
+/// reader already admitted, when the index still starts with exactly `held`.
+///
+/// Each row of the held prefix is decoded and compared with its held entry,
+/// without validating it again: an equal entry passed every check when the
+/// reader admitted it, and the held entries are contiguous. The rows after
+/// the prefix are validated, together with their link to the last held entry,
+/// as [`read_all_settled_segment_entries`] validates every row. Returns `None`
+/// when a prefix row is absent, unreadable, or differs, so that the caller
+/// reads the whole index and reports what changed.
+pub(in crate::canonical_store) fn read_settled_segment_entries_after(
+    db: &DB,
+    held: &[SettledSegmentIndexEntry],
+) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
+    let Some(last_held) = held.last() else {
+        return Ok(None);
+    };
+    let family = db
+        .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or_else(|| CanonicalStoreError::SettledSegment {
+            reason: "settled_segment_index column family is absent".to_owned(),
+        })?;
+    let mut rows = db.iterator_cf(&family, IteratorMode::Start);
+    for held_entry in held {
+        let Some(Ok((key, encoded))) = rows.next() else {
+            return Ok(None);
+        };
+        let matches = decode_height_key_ascending(&key)
+            .is_ok_and(|height| height == held_entry.start_height)
+            && SettledSegmentIndexEntry::decode_v1_unvalidated(&encoded)
+                .is_ok_and(|entry| entry == *held_entry);
+        if !matches {
+            return Ok(None);
+        }
+    }
+    let mut linked = vec![last_held.clone()];
+    for row in rows {
+        let (key, encoded) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "settled segment index scan",
+            source,
+        })?;
+        linked.push(decode_and_check_index_row(&key, &encoded)?);
+    }
+    let _network = validate_contiguous_index_entries(&linked)?;
+    linked.remove(0);
+    Ok(Some(linked))
+}
+
 /// Resolves the [`SettledSegmentIndexEntry`] covering `height` from `settled_segment_index`.
 pub(in crate::canonical_store) fn find_settled_segment_for_height(
     db: &DB,

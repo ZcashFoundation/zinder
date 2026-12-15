@@ -764,11 +764,14 @@ impl RocksDbCanonicalSecondary {
         Ok(Some(growth))
     }
 
-    fn sync_settled_segments_on_catch_up(
+    /// Checks that `entries`, the settled segment index a catch-up read,
+    /// starts at READY's first retained height and ends at or below its
+    /// settled checkpoint.
+    fn check_settled_segments_against_ready(
         &self,
+        entries: &[SettledSegmentIndexEntry],
         ready_evidence: &CanonicalStoreReadyEvidence,
-    ) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
-        let entries = store_access::read_all_settled_segment_entries(&self.bounded_open.db)?;
+    ) -> Result<(), CanonicalStoreError> {
         if let (Some(first), Some(last)) = (entries.first(), entries.last()) {
             if first.start_height != ready_evidence.first_retained_block.height {
                 return Err(CanonicalStoreError::admission(
@@ -791,6 +794,28 @@ impl RocksDbCanonicalSecondary {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn sync_settled_segments_on_catch_up(
+        &self,
+        ready_evidence: &CanonicalStoreReadyEvidence,
+    ) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
+        // The index only grows between catch-ups. When it still starts with
+        // the entries this reader holds, only the rows after them need the
+        // full checks; any other index is read and checked whole.
+        let entries = match store_access::read_settled_segment_entries_after(
+            &self.bounded_open.db,
+            &self.sealed_segments,
+        )? {
+            Some(added) if added.is_empty() => {
+                self.check_settled_segments_against_ready(&self.sealed_segments, ready_evidence)?;
+                return Ok(None);
+            }
+            Some(added) => [self.sealed_segments.as_slice(), added.as_slice()].concat(),
+            None => store_access::read_all_settled_segment_entries(&self.bounded_open.db)?,
+        };
+        self.check_settled_segments_against_ready(&entries, ready_evidence)?;
         if let Some(previous) = self.sealed_segments.last() {
             let Some(current) = entries.last() else {
                 return Err(CanonicalStoreError::admission(
