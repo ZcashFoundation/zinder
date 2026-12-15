@@ -897,6 +897,10 @@ impl<Row, F> BoundedCompactReadState<'_, Row, F>
 where
     F: Fn(CompactBlock, usize) -> Row,
 {
+    const fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.kept_bytes)
+    }
+
     fn is_budget_spent(&self) -> bool {
         !self.blocks.is_empty() && self.kept_bytes >= self.max_bytes
     }
@@ -947,10 +951,7 @@ fn read_compact_blocks_up_to<Row>(
         let batch_len = if state.largest_row_bytes == 0 {
             1
         } else {
-            bounded_batch_len(
-                max_bytes.saturating_sub(state.kept_bytes),
-                state.largest_row_bytes,
-            )
+            bounded_batch_len(state.remaining_bytes(), state.largest_row_bytes)
         };
         let batch = std::iter::from_fn(&mut next_height)
             .take(batch_len)
@@ -975,6 +976,11 @@ fn is_next_in_order(order: HeightOrder, previous: BlockHeight, next: BlockHeight
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SETTLED_BLOCKS_RECONSTRUCTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn append_bounded_compact_batch<Row, F>(
     ctx: SegmentStoreContext<'_>,
     order: HeightOrder,
@@ -997,29 +1003,9 @@ where
             {
                 run_end += 1;
             }
-            let end_in_order = heights[run_end - 1];
-            let range = match order {
-                HeightOrder::Ascending => BlockHeightRange::inclusive(start, end_in_order),
-                HeightOrder::Descending => BlockHeightRange::inclusive(end_in_order, start),
-            };
             let readers = open_replay_segment_readers(ctx.db, ctx.segment_cache, &entry)?;
-            let mut blocks = reconstruct_segment_compact_range(&readers, range)?;
-            if order == HeightOrder::Descending {
-                blocks.reverse();
-            }
-            for compact_block in blocks {
-                let row_len = if readers.supplement.is_some() {
-                    readers
-                        .shielded
-                        .native_bytes_at(compact_block.height())
-                        .map_err(map_shielded_read_error)? as usize
-                } else {
-                    // A shielded-only segment can omit fields counted at write time.
-                    crate::proto_codec::encoded_compact_block_artifact_len(&compact_block)
-                };
-                if !state.try_push(compact_block, row_len) {
-                    return Ok(false);
-                }
+            if !append_settled_compact_bounded(&readers, order, &heights[cursor..run_end], state)? {
+                return Ok(false);
             }
         } else {
             while run_end < heights.len() {
@@ -1042,6 +1028,70 @@ where
         cursor = run_end;
     }
     Ok(!state.is_budget_spent())
+}
+
+fn append_settled_compact_bounded<Row, F>(
+    readers: &store_access::SegmentReplayReaders,
+    order: HeightOrder,
+    heights: &[BlockHeight],
+    state: &mut BoundedCompactReadState<'_, Row, F>,
+) -> Result<bool, CanonicalStoreError>
+where
+    F: Fn(CompactBlock, usize) -> Row,
+{
+    // Shielded-only artifacts can omit fields counted at write time. Measure them
+    // one at a time so an overestimate cannot exclude a block that fits.
+    if readers.supplement.is_none() {
+        for &height in heights {
+            let range = BlockHeightRange::inclusive(height, height);
+            for block in reconstruct_segment_compact_range(readers, range)? {
+                #[cfg(test)]
+                SETTLED_BLOCKS_RECONSTRUCTED.with(|count| count.set(count.get() + 1));
+                let bytes = crate::proto_codec::encoded_compact_block_artifact_len(&block);
+                if !state.try_push(block, bytes) || state.is_budget_spent() {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    let mut remaining = state.remaining_bytes();
+    let mut sizes = [0; BOUNDED_COMPACT_BLOCK_BATCH_SIZE];
+    let mut kept = 0;
+    for &height in heights {
+        let bytes = readers
+            .shielded
+            .native_bytes_at(height)
+            .map_err(map_shielded_read_error)? as usize;
+        if bytes > remaining && (kept != 0 || !state.blocks.is_empty()) {
+            break;
+        }
+        sizes[kept] = bytes;
+        kept += 1;
+        remaining = remaining.saturating_sub(bytes);
+        if remaining == 0 {
+            break;
+        }
+    }
+    if kept == 0 {
+        return Ok(false);
+    }
+    let first = heights[0];
+    let last = heights[kept - 1];
+    let range = BlockHeightRange::inclusive(first.min(last), first.max(last));
+    let mut blocks = reconstruct_segment_compact_range(readers, range)?;
+    #[cfg(test)]
+    SETTLED_BLOCKS_RECONSTRUCTED.with(|count| count.set(count.get() + blocks.len()));
+    if order == HeightOrder::Descending {
+        blocks.reverse();
+    }
+    for (block, bytes) in blocks.into_iter().zip(sizes) {
+        if !state.try_push(block, bytes) {
+            return Ok(false);
+        }
+    }
+    Ok(kept == heights.len() && !state.is_budget_spent())
 }
 
 fn append_live_tail_compact_bounded<Row, F>(

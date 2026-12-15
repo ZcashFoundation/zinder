@@ -3816,6 +3816,67 @@ fn published_boundary_store_with_transactions(
 }
 
 #[test]
+fn bounded_settled_reads_reconstruct_only_the_blocks_that_fit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::reader::SETTLED_BLOCKS_RECONSTRUCTED;
+    use zinder_core::{CompactSaplingSpend, PrivacyShape};
+
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let (store, _) = published_boundary_store_with_transactions(&path, 4_104, |height| {
+        let (mut compact, mut facts) = boundary_tx_and_facts(height);
+        // A small first probe in either direction predicts a full second batch.
+        if (4..=8).contains(&height) {
+            compact.data.sapling_spends = (0..1_024)
+                .map(|index| CompactSaplingSpend {
+                    nullifier: boundary_det_hash(height * 1_024 + index),
+                })
+                .collect();
+            facts.public_facts.counts.sapling_spend_count = 1_024;
+            facts.public_facts.privacy_shape = if facts.transparent_outputs.is_empty() {
+                PrivacyShape::ShieldedOnly
+            } else {
+                PrivacyShape::Mixed
+            };
+        }
+        (compact, facts)
+    })?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(3), BlockHeight::new(9));
+    let all = store.compact_blocks_in_range(range)?;
+    let bytes = |index: usize| crate::encode_compact_block_artifact(&all[index]).len();
+    for (order, first, second, third) in [
+        (HeightOrder::Ascending, 0, 1, 2),
+        (HeightOrder::Descending, 6, 5, 4),
+    ] {
+        let first_bytes = bytes(first);
+        let pair_bytes = first_bytes + bytes(second);
+        for (budget, expected) in [
+            (0, 1),
+            (first_bytes, 1),
+            (pair_bytes - 1, 1),
+            (pair_bytes, 2),
+            (pair_bytes + 1, 2),
+            (pair_bytes + bytes(third), 3),
+            (usize::MAX, all.len()),
+        ] {
+            SETTLED_BLOCKS_RECONSTRUCTED.set(0);
+            let blocks = store.compact_blocks_in_range_up_to(range, order, budget)?;
+            let start = match order {
+                HeightOrder::Ascending => 0,
+                HeightOrder::Descending => all.len() - expected,
+            };
+            assert_eq!(blocks, all[start..start + expected]);
+            assert_eq!(
+                SETTLED_BLOCKS_RECONSTRUCTED.get(),
+                expected,
+                "{order:?} read with a {budget}-byte budget"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn settled_replay_range_rejects_a_malformed_header_key_between_batches()
 -> Result<(), Box<dyn std::error::Error>> {
     use zinder_core::wire::encode_height_key_ascending;
