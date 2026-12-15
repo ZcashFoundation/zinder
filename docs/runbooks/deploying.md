@@ -4,7 +4,7 @@
 
 To connect a wallet without installing anything, [use a public server](../reference/public-endpoints.md). If you run a synced node, [start a local wallet server](#personal-node-compose). For an app or a hosted service, [choose a preset](#step-1-choose-a-preset).
 
-**Check your node before you start.** The v0.40.1 personal Compose files pin Zebra 7.3.0, which stops after Mainnet block 3,676,768. [Check Mainnet support](upgrading-the-node.md#check-mainnet-support) or [verify the Testnet chain](upgrading-the-node.md#public-testnet-after-nu8).
+**Check your node before you start.** The v0.40.1 and v0.41.0 personal Compose files pin Zebra 7.3.0, which stops after Mainnet block 3,676,768. [Check Mainnet support](upgrading-the-node.md#check-mainnet-support) or [verify the Testnet chain](upgrading-the-node.md#public-testnet-after-nu8).
 
 Zinder is in alpha. Pin an exact release. The native API descriptions below follow [`main`](../reference/integration-surfaces.md#match-your-client-to-the-server). Moving from v0.40.1 to `main` requires a [fresh index](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
 
@@ -164,7 +164,7 @@ Builds with less sort memory, and `--full-blocks` builds, have not been measured
 
 If you already run a synced archive Zebra node, use the `light-wallet` preset to serve a wallet on the same computer. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
 
-**Do not start a new sync with the v0.40.1 personal Compose bundle.** Both files pin Zebra 7.3.0. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
+**Do not start a new sync with the v0.40.1 or v0.41.0 personal Compose bundle.** Both files pin Zebra 7.3.0. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
 
 ### Start Zinder with an existing node
 
