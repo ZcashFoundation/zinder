@@ -1170,13 +1170,17 @@ pub(super) fn advance_ready_replay_tail(
 /// retention pruned them while it lagged, or whose incremental check fails,
 /// re-derives the whole unsettled suffix, so it accepts exactly the READY
 /// evidence a complete derivation accepts.
+///
+/// Returns whether the incremental path read every intervening event and
+/// each only appended above `previous.visible_tip`. A re-derivation returns
+/// `false` even when the chain only grew.
 pub(super) fn follow_ready_replay_tail(
     ctx: SegmentStoreContext<'_>,
     reorg_policy: super::CanonicalReorgPolicy,
     previous: &CanonicalStoreReadyEvidence,
     ready_evidence: &CanonicalStoreReadyEvidence,
     replay_tail: &mut AuthenticatedReplayTail,
-) -> Result<(), CanonicalStoreError> {
+) -> Result<bool, CanonicalStoreError> {
     if let Some(retained_height) = lowest_retained_height_since(
         ctx.db,
         reorg_policy.reorg_window_blocks(),
@@ -1194,11 +1198,11 @@ pub(super) fn follow_ready_replay_tail(
         .is_ok()
         {
             *replay_tail = followed;
-            return Ok(());
+            return Ok(retained_height == previous.visible_tip.height);
         }
     }
     *replay_tail = authenticate_ready_replay_tail(ctx, reorg_policy, ready_evidence)?;
-    Ok(())
+    Ok(false)
 }
 
 /// Returns the highest height every chain event after `previous` left

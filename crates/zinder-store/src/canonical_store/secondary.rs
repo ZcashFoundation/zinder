@@ -33,7 +33,7 @@ use super::{
         read_retained_event_from_db,
     },
     live_commit::event_fence_from_ready,
-    live_tail_cache::LiveTailShieldedCache,
+    live_tail_cache::{LiveTailCacheBounds, LiveTailShieldedCache},
     mempool_lifecycle::validate_mempool_lifecycle_admission,
     publication::{follow_ready_replay_tail, validate_ready_publication},
     replay_tail::AuthenticatedReplayTail,
@@ -330,7 +330,10 @@ impl RocksDbCanonicalSecondary {
             replay_tail,
             read_caches: Box::new(SecondaryReadCaches {
                 settled: segment_cache,
-                live_tail: Some(live_tail_cache_for(&ready_evidence)),
+                live_tail: Some(LiveTailShieldedCache::new(live_tail_cache_bounds(
+                    &ready_evidence,
+                    &sealed_segments,
+                ))),
             }),
             sealed_segment_ends: segment_ends(&sealed_segments),
             sealed_segments,
@@ -592,21 +595,34 @@ impl RocksDbCanonicalSecondary {
         let previous_ready = self.ready_evidence;
         let outcome = self.catch_up_inner(role, recover_missing_live_tail);
         // A successful reopen already installed its own empty cache.
-        if outcome.is_ok() && self.read_caches.live_tail.is_none() {
-            let cache = match previous_cache {
-                Some(cache) if previous_ready == self.ready_evidence => cache,
-                _ => live_tail_cache_for(&self.ready_evidence),
+        if let Ok((_, change)) = &outcome
+            && self.read_caches.live_tail.is_none()
+        {
+            let bounds = live_tail_cache_bounds(&self.ready_evidence, &self.sealed_segments);
+            // Only an unchanged view keeps unsettled frames. An append keeps
+            // the frames that were already settled, because no chain event
+            // can replace a block at or below a settled tip.
+            let keep_through = match change {
+                ReadyViewChange::Unchanged => Some(previous_ready.visible_tip.height),
+                ReadyViewChange::Appended => {
+                    Some(previous_ready.sequence_checkpoint.through().height)
+                }
+                ReadyViewChange::Rederived => None,
+            };
+            let cache = match (previous_cache, keep_through) {
+                (Some(cache), Some(keep_through)) => cache.follow(bounds, keep_through),
+                _ => LiveTailShieldedCache::new(bounds),
             };
             self.read_caches.live_tail = Some(cache);
         }
-        outcome
+        outcome.map(|(outcome, _)| outcome)
     }
 
     fn catch_up_inner(
         &mut self,
         role: StoreRole,
         recover_missing_live_tail: bool,
-    ) -> Result<CanonicalSecondaryCatchupOutcome, CanonicalStoreError> {
+    ) -> Result<(CanonicalSecondaryCatchupOutcome, ReadyViewChange), CanonicalStoreError> {
         let before = self.event_fence();
         self.bounded_open
             .db
@@ -653,21 +669,27 @@ impl RocksDbCanonicalSecondary {
             read_admitted_schedule(&self.bounded_open.db, self.primary_path(), &opened_control)?;
         // Unchanged READY evidence is still explained by the tail this reader
         // already authenticated; otherwise re-derive only what changed.
-        if ready_changed
-            && let Err(error) =
-                self.authenticate_catch_up_tail(&ready_evidence, updated_sealed_segments.as_deref())
-        {
-            if recover_missing_live_tail
-                && let CanonicalStoreError::MissingLiveTailReplay { height } = error
+        let change = if ready_changed {
+            match self
+                .authenticate_catch_up_tail(&ready_evidence, updated_sealed_segments.as_deref())
             {
-                self.reopen_during_catch_up(height, &ready_evidence, role)?;
-                return Ok(CanonicalSecondaryCatchupOutcome {
-                    before,
-                    after: self.event_fence(),
-                });
+                Ok(true) => ReadyViewChange::Appended,
+                Ok(false) => ReadyViewChange::Rederived,
+                Err(CanonicalStoreError::MissingLiveTailReplay { height })
+                    if recover_missing_live_tail =>
+                {
+                    self.reopen_during_catch_up(height, &ready_evidence, role)?;
+                    let outcome = CanonicalSecondaryCatchupOutcome {
+                        before,
+                        after: self.event_fence(),
+                    };
+                    return Ok((outcome, ReadyViewChange::Rederived));
+                }
+                Err(error) => return Err(error),
             }
-            return Err(error);
-        }
+        } else {
+            ReadyViewChange::Unchanged
+        };
         self.ready_evidence = ready_evidence;
         let grew = corpus_growth.is_some();
         if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
@@ -677,10 +699,11 @@ impl RocksDbCanonicalSecondary {
         }
         self.refresh_payload_vouchers(grew);
         self.activation_schedule = activation_schedule;
-        Ok(CanonicalSecondaryCatchupOutcome {
+        let outcome = CanonicalSecondaryCatchupOutcome {
             before,
             after: self.event_fence(),
-        })
+        };
+        Ok((outcome, change))
     }
 
     /// Rereads the primary's verification record when the corpus grew or the
@@ -696,11 +719,12 @@ impl RocksDbCanonicalSecondary {
         }
     }
 
+    /// Returns whether every chain event since the previous view only appended.
     fn authenticate_catch_up_tail(
         &mut self,
         ready_evidence: &CanonicalStoreReadyEvidence,
         updated_sealed_segments: Option<&[SettledSegmentIndexEntry]>,
-    ) -> Result<(), CanonicalStoreError> {
+    ) -> Result<bool, CanonicalStoreError> {
         let ctx = SegmentStoreContext {
             db: &self.bounded_open.db,
             segment_cache: Some(&self.read_caches.settled),
@@ -1153,11 +1177,25 @@ fn segment_ends(entries: &[SettledSegmentIndexEntry]) -> Arc<[BlockId]> {
     entries.iter().map(|entry| entry.end_block).collect()
 }
 
-fn live_tail_cache_for(evidence: &CanonicalStoreReadyEvidence) -> LiveTailShieldedCache {
-    LiveTailShieldedCache::new(
-        evidence.sequence_checkpoint.through().height,
-        evidence.visible_tip.height,
-    )
+/// How a successful catch-up's READY view relates to the view before it.
+enum ReadyViewChange {
+    /// READY evidence did not change.
+    Unchanged,
+    /// Every intervening chain event only appended above the previous tip.
+    Appended,
+    /// The view was re-derived, replaced blocks, or reopened.
+    Rederived,
+}
+
+fn live_tail_cache_bounds(
+    evidence: &CanonicalStoreReadyEvidence,
+    sealed_segments: &[SettledSegmentIndexEntry],
+) -> LiveTailCacheBounds {
+    LiveTailCacheBounds {
+        sealed: sealed_segments.last().map(|entry| entry.end_block.height),
+        settled: evidence.sequence_checkpoint.through().height,
+        visible: evidence.visible_tip.height,
+    }
 }
 
 fn require_exact_primary_column_family_metadata(
