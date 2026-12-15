@@ -17,7 +17,7 @@ use zinder_core::wire::{
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, ChainCoverage, ChainEpoch, ChainEpochId,
-    CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
+    ChainEpochPin, CompactPool, MAX_TRANSPARENT_ADDRESSES_PER_BATCH, Network, RawTransactionBytes,
     ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange, TransactionId, TransparentLockHash,
 };
 use zinder_proto::{
@@ -406,9 +406,16 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         };
         let pin = chain_epoch_pin_from_message(&visible_tip)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        self.resolve_visible_tip(pin, at_epoch_id).map(Some)
+    }
+
+    fn resolve_visible_tip(
+        &self,
+        pin: ChainEpochPin,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<ChainEpochId, Status> {
         self.query_api
             .chain_epoch_id_for_pin(pin, at_epoch_id)
-            .map(Some)
             .ok_or_else(|| query_status(QueryError::VisibleTipPinUnavailable { pin }))
     }
 
@@ -644,17 +651,47 @@ where
             BlockHeight::new(request.start_height),
             BlockHeight::new(request.end_height),
         );
+        let invalid_start =
+            || invalid_witness_field("start_height", "must be nonzero and at or after Heartwood");
         if !zinder_proto::valid_compact_witness_range(range) {
-            return Err(query_status(QueryError::InvalidHistoryProofRequest));
+            return Err(if request.start_height == 0 {
+                invalid_start()
+            } else if request.end_height < request.start_height {
+                invalid_witness_field("end_height", "must be at least start_height")
+            } else {
+                invalid_witness_field(
+                    "end_height",
+                    &format!(
+                        "must limit the inclusive range to at most {} blocks",
+                        zinder_proto::MAX_COMPACT_WITNESS_PAGE_BLOCKS
+                    ),
+                )
+            });
         }
-        let pin = self
-            .epoch_pin(None, request.at_visible_tip)?
-            .ok_or_else(|| query_status(QueryError::InvalidHistoryProofRequest))?;
+        let pin = request
+            .at_visible_tip
+            .as_ref()
+            .and_then(|tip| chain_epoch_pin_from_message(tip).ok())
+            .ok_or_else(|| {
+                invalid_witness_field(
+                    "at_visible_tip",
+                    "must include a height and valid block hash",
+                )
+            })?;
+        let epoch_id = self.resolve_visible_tip(pin, None)?;
         let (epoch, page) = self
             .query_api
-            .compact_block_witnesses(range, pin)
+            .compact_block_witnesses(range, epoch_id)
             .await
-            .map_err(query_status)?;
+            .map_err(|error| {
+                if matches!(error, QueryError::InvalidHistoryProofRequest) {
+                    invalid_start()
+                } else if matches!(error, QueryError::HistoryProofTooLarge) {
+                    witness_page_too_large()
+                } else {
+                    query_status(error)
+                }
+            })?;
         let response = self
             .stamped(chain::CompactBlockWitnessesResponse {
                 chain_view: Some(self.chain_view(epoch)),
@@ -665,7 +702,7 @@ where
             })
             .await;
         if prost::Message::encoded_len(&response) > zinder_proto::MAX_COMPACT_WITNESS_PAGE_BYTES {
-            return Err(query_status(QueryError::HistoryProofTooLarge));
+            return Err(witness_page_too_large());
         }
         Ok(Response::new(response))
     }
@@ -1310,6 +1347,25 @@ where
 )]
 fn query_status(error: QueryError) -> Status {
     status_from_query_error(&error)
+}
+
+fn invalid_witness_field(field: &str, requirement: &str) -> Status {
+    status_with_reason(
+        ErrorReason::InvalidHistoryProofRequest,
+        format!("compact witness {field} {requirement}"),
+        ErrorDetails::with_bad_request_violation(field, requirement),
+    )
+}
+
+fn witness_page_too_large() -> Status {
+    status_with_reason(
+        ErrorReason::HistoryProofTooLarge,
+        "compact witness page exceeds the byte limit",
+        ErrorDetails::with_bad_request_violation(
+            "end_height",
+            "request a shorter range if possible. A single oversized witness cannot be served",
+        ),
+    )
 }
 
 /// Wraps an encoded query answer as a unary gRPC response.

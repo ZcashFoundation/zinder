@@ -627,7 +627,7 @@ fn header_request(include_consensus_header: bool) -> chain::BlockSelectorRequest
 fn assert_refusal<T>(
     call: Result<tonic::Response<T>, tonic::Status>,
     expected: &ErrorReason,
-) -> eyre::Result<()> {
+) -> eyre::Result<tonic::Status> {
     use tonic_types::StatusExt as _;
 
     let status = call.err().ok_or_eyre("server accepted a refused request")?;
@@ -635,7 +635,7 @@ fn assert_refusal<T>(
     let reason = details.error_info().ok_or_eyre("no typed reason")?;
     assert_eq!(reason.domain, zinder_proto::ZINDER_ERROR_DOMAIN);
     assert_eq!(&ErrorReason::from_wire_name(&reason.reason), expected);
-    Ok(())
+    Ok(status)
 }
 
 pub(super) async fn disabled_proofs_do_not_change_ordinary_reads<S: HistoryStore>()
@@ -1022,6 +1022,8 @@ async fn witness_page(
     endpoint: &str,
     tip: zinder_client::ChainEpochPin,
 ) -> eyre::Result<Vec<zinder_core::history::CompactBlockWitness>> {
+    use tonic_types::StatusExt as _;
+
     let mut client = ChainIndexClient::connect(endpoint.to_owned()).await?;
     let pin = zinder_proto::wire::chain_epoch_pin_message(tip);
     let request = chain::CompactBlockWitnessesRequest {
@@ -1029,29 +1031,46 @@ async fn witness_page(
         end_height: 29,
         at_visible_tip: Some(pin),
     };
-    for bad in [
-        chain::CompactBlockWitnessesRequest {
-            at_visible_tip: None,
-            ..request.clone()
-        },
-        chain::CompactBlockWitnessesRequest {
-            start_height: 0,
-            ..request.clone()
-        },
-        chain::CompactBlockWitnessesRequest {
-            start_height: 30,
-            ..request.clone()
-        },
-        chain::CompactBlockWitnessesRequest {
-            end_height: 130,
-            ..request.clone()
-        },
+    let pin = &request.at_visible_tip;
+    for (start_height, end_height, at_visible_tip, field) in [
+        (2, 29, None, "at_visible_tip"),
+        (2, 29, Some(chain::BlockTip::default()), "at_visible_tip"),
+        (0, 29, pin.clone(), "start_height"),
+        (30, 29, pin.clone(), "end_height"),
+        (2, 130, pin.clone(), "end_height"),
     ] {
-        assert_refusal(
+        let bad = chain::CompactBlockWitnessesRequest {
+            start_height,
+            end_height,
+            at_visible_tip,
+        };
+        let status = assert_refusal(
             client.compact_block_witnesses(bad).await,
             &ErrorReason::InvalidHistoryProofRequest,
         )?;
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains(field), "{}", status.message());
+        let details = status.get_error_details();
+        let bad_request = details
+            .bad_request()
+            .ok_or_eyre("no witness field violation")?;
+        let [violation] = bad_request.field_violations.as_slice() else {
+            return Err(eyre!("expected one witness field violation"));
+        };
+        assert_eq!(violation.field, field);
+        assert_ne!(violation.description, "");
     }
+    let stale = chain::CompactBlockWitnessesRequest {
+        at_visible_tip: Some(chain::BlockTip {
+            height: MAIN_TIP.value(),
+            hash: "00".repeat(32),
+        }),
+        ..request.clone()
+    };
+    assert_refusal(
+        client.compact_block_witnesses(stale).await,
+        &ErrorReason::ChainEpochPinUnavailable,
+    )?;
     let wire = client.compact_block_witnesses(request).await?.into_inner();
     let view = wire.chain_view.ok_or_eyre("witness view missing")?;
     assert!(view.freshness.is_some());
