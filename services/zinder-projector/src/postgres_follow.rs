@@ -69,6 +69,21 @@ use zinder_wallet_projection::{
     WalletUndoSuffixCheck, validate_transition_logical_byte_limit,
 };
 
+/// First backoff after a recoverable canonical refresh failure.
+const INITIAL_REFRESH_RETRY: Duration = Duration::from_millis(100);
+/// Longest backoff between canonical refresh attempts.
+const MAX_REFRESH_RETRY: Duration = Duration::from_secs(5);
+
+/// Returns whether a canonical refresh failure can recover on retry.
+///
+/// Connection loss and serialization failures retry. Fence loss, corruption,
+/// configuration and admission failures stay fatal.
+fn is_recoverable_refresh_failure(error: &PostgresStoreError) -> bool {
+    (error.is_connection_failure()
+        || matches!(error, PostgresStoreError::SerializationFailure { .. }))
+        && !error.is_fatal_for_writer()
+}
+
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessReport, ReadinessState};
 
 use crate::postgres_build::{LeaseHeartbeatGuard, replay_block_id, spawn_wallet_lease_heartbeat};
@@ -445,11 +460,9 @@ impl PostgresWalletFollowSession {
         }
         self.check_fence_alive()?;
 
-        let (canonical_snapshot, _) = self
-            .canonical_reader
-            .refresh_snapshot()
-            .await
-            .map_err(|source| PostgresWalletFollowError::CanonicalStore { source })?;
+        let Some(canonical_snapshot) = self.refresh_canonical_with_retry().await? else {
+            return Ok(PostgresWalletFollowStep::Cancelled);
+        };
         validate_canonical_contract(&canonical_snapshot)?;
         self.validate_reorg_capacity(&canonical_snapshot)?;
 
@@ -765,6 +778,39 @@ impl PostgresWalletFollowSession {
             return Err(PostgresWalletFollowError::WalletStore { source: lost });
         }
         Ok(())
+    }
+
+    /// Refreshes canonical metadata, retrying recoverable database failures.
+    ///
+    /// A transient connection failure leaves the wallet READY generation
+    /// intact. Readiness reports storage unavailable until a refresh succeeds.
+    /// Fence loss, corruption, configuration and rebuild-required errors stay
+    /// fatal. Returns `None` when cancellation arrives during a backoff.
+    async fn refresh_canonical_with_retry(
+        &self,
+    ) -> Result<Option<PostgresCanonicalSnapshot>, PostgresWalletFollowError> {
+        let mut delay = INITIAL_REFRESH_RETRY;
+        loop {
+            if self.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            match self.canonical_reader.refresh_snapshot().await {
+                Ok((snapshot, _)) => return Ok(Some(snapshot)),
+                Err(source) if is_recoverable_refresh_failure(&source) => {
+                    self.following_readiness
+                        .readiness()
+                        .set(ReadinessState::not_ready(
+                            ReadinessCause::StorageUnavailable,
+                        ));
+                    tokio::select! {
+                        () = self.cancel.cancelled() => return Ok(None),
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    delay = (delay * 2).min(MAX_REFRESH_RETRY);
+                }
+                Err(source) => return Err(PostgresWalletFollowError::CanonicalStore { source }),
+            }
+        }
     }
 
     fn publish_not_ready(&self, wallet_pos: &WalletProjectionSourcePosition, target_height: u32) {
@@ -1511,6 +1557,33 @@ mod tests {
     use zinder_wallet_projection::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES;
 
     use super::*;
+
+    #[test]
+    fn only_recoverable_refresh_failures_retry() {
+        assert!(is_recoverable_refresh_failure(
+            &PostgresStoreError::Connect {
+                operation: "refreshing canonical snapshot",
+                detail: "connection closed".to_owned(),
+            }
+        ));
+        assert!(is_recoverable_refresh_failure(
+            &PostgresStoreError::SerializationFailure {
+                operation: "refreshing canonical snapshot",
+                detail: "40001".to_owned(),
+            }
+        ));
+        assert!(!is_recoverable_refresh_failure(
+            &PostgresStoreError::WriterFenceLost {
+                expected_term: 1,
+                reason: "preempted".to_owned(),
+            }
+        ));
+        assert!(!is_recoverable_refresh_failure(
+            &PostgresStoreError::Config {
+                reason: "invalid pool".to_owned(),
+            }
+        ));
+    }
 
     fn test_options(
         dir: &TempDir,
