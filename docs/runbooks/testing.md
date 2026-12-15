@@ -864,8 +864,8 @@ migration.
 
 ### NU8 Regtest verification
 
-Neither certified node runs an NU8 chain, so the NU8 checks use the Zebra
-release candidate that speaks the draft NU8 encoding Zinder decodes.
+Neither certified node runs an NU8 chain, so the NU8 checks use Zebra 8.0.0,
+which speaks the NU8 encoding Zinder decodes.
 [The verifier](../../scripts/verify-nu8-regtest.sh) checks served RPCs and
 routes. The live `zinder-ingest` tests compare the directly stored canonical
 facts and inspect the affected block range on each reorg branch. The live
@@ -895,7 +895,7 @@ docker run -d --name zebra-nu8-regtest \
   -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
+  docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
 ```
 
 **2. Load the fixture chain.** [The loader](../../scripts/load-nu8-regtest-chain.sh)
