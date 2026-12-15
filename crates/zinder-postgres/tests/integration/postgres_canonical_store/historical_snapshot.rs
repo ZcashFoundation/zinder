@@ -118,6 +118,7 @@ async fn assert_e1_snapshot_matches(
                 order: HeightOrder::Ascending,
                 selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
                 include_transparent: false,
+                include_pq_transparent: false,
                 output: EncodedCompactBlockOutput::Blocks,
                 max_bytes: usize::MAX,
                 enforce_wire_fee_limit: false,

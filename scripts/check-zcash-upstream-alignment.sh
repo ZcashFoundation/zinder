@@ -6,9 +6,9 @@ cd "$repository_root"
 
 # Each node runtime is pinned to one image, by digest, everywhere the live and
 # parity lanes or their reference docs name it. Zebra has two: the certified
-# runtime, and the release candidate that speaks the draft NU8 encoding this
-# build decodes. Only the NU8 Regtest job, its configuration, and the runbook
-# that describes both lanes name the release candidate.
+# runtime, and Zebra 8.0.0 that speaks the NU8 encoding this build decodes.
+# Only the NU8 Regtest job, its configuration, and the runbook that describes
+# both lanes name the NU8 runtime.
 runtime_pin_files=(
   .github/workflows/live-tests.yml
   .github/workflows/parity-compat.yml
@@ -27,7 +27,7 @@ both_zebra_files=(
 )
 zebra_image_pattern='(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'
 certified_zebra_image='docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e'
-nu8_zebra_image='docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10'
+nu8_zebra_image='docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571'
 
 # Fails unless the images FILES name together, matched by IMAGE_PATTERN, are
 # exactly EXPECTED, one image per line.
@@ -76,8 +76,8 @@ resolved_versions() {
   ' <<<"$tree" | sort -u
 }
 
-# The parser must be the zebra-chain release Zebra 8.0.0-rc.1 uses.
-expected_zebra_chain_version='19.0.0'
+# The parser must be the zebra-chain release Zebra 8.0.0 uses.
+expected_zebra_chain_version='20.0.0'
 mapfile -t zebra_chain_versions < <(
   resolved_versions zebra-chain "$workspace_tree"
 )
@@ -86,7 +86,7 @@ if [[
   "${zebra_chain_versions[0]:-}" != "$expected_zebra_chain_version"
 ]]; then
   echo >&2 \
-    "zebra-chain must resolve to exactly $expected_zebra_chain_version, the release Zebra 8.0.0-rc.1 uses; found: ${zebra_chain_versions[*]:-none}"
+    "zebra-chain must resolve to exactly $expected_zebra_chain_version, the release Zebra 8.0.0 uses; found: ${zebra_chain_versions[*]:-none}"
   exit 1
 fi
 
@@ -130,7 +130,7 @@ done
 
 # `zebra-chain` does not depend on `zcash_keys`, so the testkit signer pins the
 # release that shares the stack above.
-expected_zcash_keys_version='0.18.0-pre.1'
+expected_zcash_keys_version='0.18.0'
 mapfile -t zcash_keys_versions < <(resolved_versions zcash_keys "$workspace_tree")
 if [[
   "${#zcash_keys_versions[@]}" -ne 1 ||

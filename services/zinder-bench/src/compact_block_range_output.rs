@@ -362,6 +362,7 @@ mod tests {
                         value_zat: 500,
                         script_pub_key: vec![script_byte],
                     }],
+                    ..CompactTransactionData::default()
                 },
             }],
             CompactChainMetadata {

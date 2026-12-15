@@ -117,7 +117,7 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
     drop(below_nu7);
     let test_key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&activations),
+        local_network_from_activations(&activations)?,
     )
     .map_err(|error| eyre!("could not derive the broadcast test key: {error}"))?;
     let mut wallet = FundedTestKey {

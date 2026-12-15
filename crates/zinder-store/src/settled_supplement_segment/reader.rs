@@ -612,6 +612,21 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(self.index.as_portable().has_transparent_at(row_idx))
     }
 
+    /// Returns `true` if `height` carries Tag-1 post-quantum transparent supplement data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] if `height` is out of bounds or
+    /// that row/chunk previously entered sticky invalid state.
+    pub fn has_pq_transparent_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<bool, SettledSupplementSegmentError> {
+        let row_idx = self.index.row_index_for(height)?;
+        self.index.ensure_row_not_invalid(row_idx)?;
+        Ok(self.index.as_portable().has_pq_transparent_at(row_idx))
+    }
+
     /// Returns `true` if `height` records any transaction fee exceeding `u32::MAX`.
     ///
     /// # Errors
@@ -627,18 +642,19 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(self.index.as_portable().has_wide_fee_at(row_idx))
     }
 
-    /// Returns `(has_wide_fee, has_transparent)` for `height` with a single
+    /// Returns `(has_wide_fee, splice_needs_tag1)` for `height` with a single
     /// row-index lookup and invalid-state check.
     pub(crate) fn unary_splice_flags_at(
         &self,
         height: BlockHeight,
+        selection: CompactBlockSpliceSelection,
     ) -> Result<(bool, bool), SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
         self.index.ensure_row_not_invalid(row_idx)?;
         let portable = self.index.as_portable();
         Ok((
             portable.has_wide_fee_at(row_idx),
-            portable.has_transparent_at(row_idx),
+            portable.splice_needs_tag1(selection, row_idx),
         ))
     }
 

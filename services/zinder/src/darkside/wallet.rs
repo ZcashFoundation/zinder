@@ -94,7 +94,7 @@ fn range_heights(range: &BlockRange) -> Result<(u64, u64), Status> {
 
 #[derive(Clone, Copy)]
 struct ScanShape {
-    pools: [bool; 5],
+    pools: [bool; 6],
     nullifiers: bool,
     mempool: bool,
 }
@@ -102,7 +102,7 @@ struct ScanShape {
 impl ScanShape {
     fn select(pool_types: &[i32], nullifiers: bool, mempool: bool) -> Result<Self, Status> {
         let mut shape = Self {
-            pools: [false; 5],
+            pools: [false; 6],
             nullifiers,
             mempool,
         };
@@ -116,12 +116,13 @@ impl ScanShape {
                         Status::unknown("GetBlockRange: invalid pool type requested")
                     });
                 }
-                Ok(PoolType::Transparent) if nullifiers => continue,
+                Ok(PoolType::Transparent | PoolType::PqTransparent) if nullifiers => continue,
                 Ok(
                     pool @ (PoolType::Transparent
                     | PoolType::Sapling
                     | PoolType::Orchard
-                    | PoolType::Ironwood),
+                    | PoolType::Ironwood
+                    | PoolType::PqTransparent),
                 ) => {
                     shape.pools[pool as usize] = true;
                 }
@@ -129,8 +130,13 @@ impl ScanShape {
             }
             use_default = false;
         }
+        if !nullifiers && shape.pools[PoolType::PqTransparent as usize] {
+            return Err(Status::unimplemented(
+                "post-quantum compact block projection is not supported",
+            ));
+        }
         if use_default {
-            shape.pools = [false, false, true, true, true];
+            shape.pools = [false, false, true, true, true, false];
         }
         Ok(shape)
     }
@@ -152,6 +158,10 @@ impl ScanShape {
         if !transparent {
             tx.vout.clear();
         }
+        if !self.pools[PoolType::PqTransparent as usize] || self.nullifiers {
+            tx.pq_vin.clear();
+            tx.pq_vout.clear();
+        }
         if !self.pools[PoolType::Sapling as usize] {
             tx.spends.clear();
             tx.outputs.clear();
@@ -164,6 +174,8 @@ impl ScanShape {
         }
         let selected = !tx.vin.is_empty()
             || !tx.vout.is_empty()
+            || !tx.pq_vin.is_empty()
+            || !tx.pq_vout.is_empty()
             || !tx.spends.is_empty()
             || !tx.outputs.is_empty()
             || !tx.actions.is_empty()
@@ -700,10 +712,10 @@ mod tests {
     #[test]
     fn unknown_pool_numbers_keep_the_selection_explicit() -> eyre::Result<()> {
         let shape = ScanShape::select(&[i32::MAX], false, false)?;
-        assert_eq!(shape.pools, [false; 5]);
+        assert_eq!(shape.pools, [false; 6]);
 
         let shape = ScanShape::select(&[PoolType::Transparent.into(), i32::MAX], true, false)?;
-        assert_eq!(shape.pools, [false; 5]);
+        assert_eq!(shape.pools, [false; 6]);
         Ok(())
     }
 
@@ -732,6 +744,35 @@ mod tests {
         assert!(shape.project(&mut tx));
         assert_eq!(tx.spends, [spend]);
         assert_eq!(tx.vout, Vec::<TxOut>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn non_nullifier_pq_selection_returns_unimplemented() -> eyre::Result<()> {
+        let pq = PoolType::PqTransparent as i32;
+        for mempool in [false, true] {
+            let status = ScanShape::select(&[pq], false, mempool)
+                .err()
+                .ok_or_else(|| {
+                    eyre::eyre!("non-nullifier PQ selection must return UNIMPLEMENTED")
+                })?;
+            assert_eq!(status.code(), tonic::Code::Unimplemented);
+        }
+        let invalid = ScanShape::select(&[pq, PoolType::Invalid as i32], false, false)
+            .err()
+            .ok_or_else(|| eyre::eyre!("invalid pool must still be rejected"))?;
+        assert_eq!(invalid.code(), tonic::Code::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn nullifier_pq_selection_is_ignored() -> eyre::Result<()> {
+        let pq = PoolType::PqTransparent as i32;
+        let shape = ScanShape::select(&[pq], true, false)?;
+        assert_eq!(shape.pools, [false, false, true, true, true, false]);
+
+        let combined = ScanShape::select(&[pq, PoolType::Sapling as i32], true, false)?;
+        assert_eq!(combined.pools, [false, false, true, false, false, false]);
         Ok(())
     }
 }

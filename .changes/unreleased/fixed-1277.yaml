@@ -1,7 +1,0 @@
-kind: fixed
-body: PostgreSQL readers on checkpointed stores now look up transaction locations and mined transactions in batches of up to 1,000 distinct IDs per statement. A missing ID leaves the other results intact. Upgrade or roll back by restarting the readers against the same store. No migration or additional downtime is required.
-time: 2026-12-14T00:32:59.382821084Z
-custom:
-    Bump: patch
-    PR: "1277"
-    Upgrade: compatible

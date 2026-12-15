@@ -244,7 +244,7 @@ async fn transparent_broadcast_test_key(source: &ZebraJsonRpcSource) -> Result<T
         .map_err(|error| eyre!("could not fetch node upgrade schedule: {error}"))?;
     TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&schedule),
+        local_network_from_activations(&schedule)?,
     )
     .map_err(|error| eyre!("could not derive transparent funding key: {error}"))
 }

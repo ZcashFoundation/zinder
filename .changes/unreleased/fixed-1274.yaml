@@ -1,7 +1,0 @@
-kind: fixed
-body: PostgreSQL native query and lightwalletd compatibility readers now require an exact reorg window match. Set `query.reorg_window_blocks` and `compat.reorg_window_blocks` to the stored value. Upgrading requires no migration or downtime beyond reader restarts. If the writer raises the window, readers exit on refresh. Update the settings and restart the readers, including Explorer, to resume service. To roll back, restart the previous readers against the same store.
-time: 2026-12-14T00:22:52.961315609Z
-custom:
-    Bump: patch
-    PR: "1274"
-    Upgrade: compatible

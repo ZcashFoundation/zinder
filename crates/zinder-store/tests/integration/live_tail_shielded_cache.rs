@@ -22,6 +22,7 @@ fn tip_request(tip: BlockHeight) -> EncodedCompactBlockRangeRequest {
         order: HeightOrder::Ascending,
         selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
         include_transparent: false,
+        include_pq_transparent: false,
         output: EncodedCompactBlockOutput::Blocks,
         max_bytes: 2 * 1024 * 1024,
         enforce_wire_fee_limit: true,

@@ -1,7 +1,0 @@
-kind: changed
-body: A wallet-serving reader woken by a chain event retries its pair after 2 ms, doubling up to its usual retry delay, so a commit the projector applies a few milliseconds later is published then instead of up to 100 ms later.
-time: 2026-12-13T07:27:17Z
-custom:
-    Bump: patch
-    PR: "1180"
-    Upgrade: compatible

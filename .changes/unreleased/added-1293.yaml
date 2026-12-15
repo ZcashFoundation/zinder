@@ -1,7 +1,0 @@
-kind: added
-body: 'The wallet''s two address-index families now build prefix filters on the 32-byte lock hash automatically with no setting, so a per-address UTXO or history read skips the files that hold no key of that address instead of reading a data block from each. Existing stores remain readable: files written before this change keep answering as before, and files written by later flushes, compactions, or rebuilds carry the prefix filter.'
-time: 2026-12-14T03:54:12Z
-custom:
-    Bump: minor
-    PR: "1293"
-    Upgrade: compatible

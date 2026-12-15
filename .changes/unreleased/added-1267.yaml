@@ -1,7 +1,0 @@
-kind: added
-body: 'Native clients can now check what data an endpoint holds before relying on it. Endpoints that state coverage advertise `chain.read.data_coverage_v1`. `ServerInfo` carries a `data_coverage` policy: the data classes the endpoint serves, whether its history starts at genesis or a checkpoint, and the classes each method leaves out. Each `ChainView` carries `coverage` when the answering reader can vouch for its epoch. Coverage gives the first retained height, the first covered height of each class, the oldest retained event of each chain-event family, and the sealed tip, the highest settled block stored in an immutable segment. In `zinder-client`, `ChainSnapshot::coverage()` returns a `DataCoverage` whose `require` fails with `IndexerError::DataNotCovered` when coverage is unknown or misses the requested classes or heights. Breaking change: `ChainView.indexed_tip` is renamed `materialized_tip`, and its message `IndexedTip` is renamed `MaterializedTip`. The field number is unchanged, so binary protobuf clients keep working, but generated code and JSON field names change. Upgrade notes: regenerate raw gRPC clients from the new protos, rename `indexed_tip` uses, and upgrade `zinder-client` together with the server. No store migration is required.'
-time: 2026-12-13T23:49:07.526338532Z
-custom:
-    Bump: major
-    PR: "1267"
-    Upgrade: compatible

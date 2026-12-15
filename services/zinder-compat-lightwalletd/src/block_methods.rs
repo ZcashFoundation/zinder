@@ -577,8 +577,10 @@ impl BlockMethods {
     ) -> Result<BlockRangeResponse<Result<lightwalletd::CompactBlock, Status>>, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let slot = self.block_range_streams.open().await?;
+        let shape = select(&request.pool_types)?;
+        require_pq_compact_support(reads, shape).await?;
         let conversion = ChunkConversion {
-            shape: select(&request.pool_types)?,
+            shape,
             is_descending,
         };
         stream_range(reads, range, is_descending, slot, conversion).await
@@ -592,6 +594,7 @@ impl BlockMethods {
     ) -> Result<lightwalletd::EncodedBlockRangeStream, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let shape = select(&request.pool_types)?;
+        require_pq_compact_support(reads, shape).await?;
         let slot = self.block_range_streams.open().await?;
         let shape = resolve_shielded_shape(reads, shape, range.end).await;
         let source = EncodedRangeRead::new(shape, is_descending, self.block_range_streams.clone());
@@ -606,6 +609,7 @@ impl BlockMethods {
     ) -> Result<lightwalletd::EncodedBlockFrameStream, Status> {
         let (range, is_descending) = block_range_from_request(request)?;
         let shape = select(&request.pool_types)?;
+        require_pq_compact_support(reads, shape).await?;
         let slot = self.block_range_streams.open().await?;
         let shape = resolve_shielded_shape(reads, shape, range.end).await;
         let source =
@@ -856,6 +860,13 @@ async fn compact_block<Reads: CompactBlockReads>(
     if let RequestedBlock::Height(height) = block {
         reject_future_block_height(height, Reads::view_chain_epoch(&view).visible_tip_height)?;
     }
+    let mut shape = shape;
+    if shape.includes_pq_transparent() {
+        let activations = reads.view_activations(&view).await?;
+        if !schedules_post_quantum_transparent(&activations) {
+            shape = shape.without_pq_transparent();
+        }
+    }
     let compact_block = if let Some(selection) = shape.unary_splice_selection()
         && let Some(encoded) = reads
             .read_encoded_compact_block(&view, block, selection)
@@ -957,6 +968,23 @@ pub(crate) fn schedules_post_quantum_transparent(activations: &NetworkUpgradeAct
     })
 }
 
+pub(crate) async fn require_pq_compact_support<Reads: CompactBlockReads>(
+    reads: &Reads,
+    shape: CompactBlockShape,
+) -> Result<(), Status> {
+    if !shape.includes_pq_transparent() {
+        return Ok(());
+    }
+    let view = reads.capture_ephemeral_view().await?;
+    let activations = reads.view_activations(&view).await?;
+    if !schedules_post_quantum_transparent(&activations) {
+        return Err(Status::unimplemented(
+            "post-quantum compact block projection is not supported",
+        ));
+    }
+    Ok(())
+}
+
 /// Builds `LightdInfo` for a served tip at `tip_height` while the network is
 /// estimated to be at `estimated_height`.
 fn lightd_info(
@@ -990,6 +1018,7 @@ fn lightd_info(
         taddr_support: transparent_address_support,
         pq_transparent_support: wallet_address_index
             && schedules_post_quantum_transparent(activations),
+        pq_compact_support: schedules_post_quantum_transparent(activations),
         chain_name: encode_bip70_chain_name(activations.network()).to_owned(),
         sapling_activation_height,
         consensus_branch_id,

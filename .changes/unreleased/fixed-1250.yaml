@@ -1,7 +1,0 @@
-kind: fixed
-body: 'Explorer value-pool flow views and Cipherscan `/api/tx/:txid/linkability` now report a `DESHIELD` amount as the net transparent credit: the value that reached the transparent pool after the fee and any ZIP 233 NSM removal. Before, the amount was the value leaving the shielded pools, which overstated every deshield, threshold, and total by the fee. `SHIELD` amounts are unchanged. Cipherscan now reports linkability as unavailable for a deshielding transaction whose transparent input values `TransactionDetail` does not resolve. The `value_pool_flow_history` materialized view moves to schema 3, and an Explorer started on an existing materialized-view store refuses it: configure a fresh, empty materialized-view path and let the Explorer rebuild the views from canonical data. To roll back, keep the previous materialized-view store and point the previous release at it.'
-time: 2026-12-13T19:27:12.609115538Z
-custom:
-    Bump: minor
-    PR: "1250"
-    Upgrade: projection-rebuild

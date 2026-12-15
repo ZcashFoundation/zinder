@@ -813,10 +813,13 @@ fn segment_needs_supplement(
     let has_transparent = sup_reader
         .has_transparent_at(height)
         .map_err(SettledSegmentsError::Supplement)?;
+    let has_pq_transparent = sup_reader
+        .has_pq_transparent_at(height)
+        .map_err(SettledSegmentsError::Supplement)?;
     let has_wide_fee = sup_reader
         .has_wide_fee_at(height)
         .map_err(SettledSegmentsError::Supplement)?;
-    Ok(has_transparent || has_wide_fee)
+    Ok(has_transparent || has_pq_transparent || has_wide_fee)
 }
 
 fn empty_supplement_record() -> BlockSupplementRecord {
@@ -3111,5 +3114,141 @@ mod tests {
             height += 1;
         }
         Ok(entries)
+    }
+
+    fn bridge_pq_only_block(
+        height_num: u32,
+    ) -> Result<CanonicalBuildBlock, Box<dyn std::error::Error>> {
+        use zinder_core::{
+            CompactTransparentInput, PostQuantumOutput, TransparentInputFact, TransparentOutPoint,
+        };
+
+        let (mut fixture, _) = bridge_block_fixture(height_num, 1)?;
+        let parts = fixture.compact_block.into_parts();
+        let mut tx = parts.transactions.into_iter().next().ok_or("missing tx")?;
+        let pq_value = 5_000 + u64::from(height_num);
+        tx.data.fee_zat = None;
+        tx.data.transparent_inputs.clear();
+        tx.data.transparent_outputs.clear();
+        tx.data.sapling_spends.clear();
+        tx.data.sapling_outputs.clear();
+        tx.data.orchard_actions.clear();
+        tx.data.ironwood_actions.clear();
+        tx.data.post_quantum_inputs = vec![CompactTransparentInput {
+            previous_transaction_id: TransactionId::from_bytes([0xaa; 32]),
+            previous_output_index: height_num,
+        }];
+        tx.data.post_quantum_outputs = vec![PostQuantumOutput {
+            value_zat: pq_value,
+            format: 0,
+            scheme: 1,
+            commitment: [0xbb; 32],
+        }];
+        fixture.compact_block = CompactBlock::new(
+            parts.block_id,
+            parts.previous_block_hash,
+            parts.time,
+            vec![tx],
+            parts.chain_metadata,
+        )?;
+        let tx_facts = &mut fixture.facts.transactions[0];
+        tx_facts.public_facts.version = TransactionVersion::V7;
+        tx_facts.public_facts.consensus_branch_id = Some(ConsensusBranchId::new(0x42E1_3092));
+        tx_facts.public_facts.explicit_fee_zat = None;
+        tx_facts.transparent_inputs.clear();
+        tx_facts.transparent_outputs = vec![TransparentOutputFact::post_quantum(
+            0, pq_value, 0, 1, [0xbb; 32],
+        )];
+        tx_facts.post_quantum_inputs = vec![TransparentInputFact::new(
+            0,
+            TransparentOutPoint::new(TransactionId::from_bytes([0xaa; 32]), height_num),
+        )];
+        tx_facts.public_facts.counts.transparent_input_count = 1;
+        tx_facts.public_facts.counts.transparent_pq_input_size_bytes = 7_903;
+        tx_facts.public_facts.counts.transparent_output_count = 1;
+        tx_facts.public_facts.counts.transparent_output_size_bytes = 42;
+        Ok(fixture)
+    }
+
+    #[test]
+    fn settled_structured_block_and_range_reads_include_pq_only_supplement_across_settlement()
+    -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let live_cf = db
+            .cf_handle(LIVE_TAIL_BLOCK_COLUMN_FAMILY)
+            .ok_or("live cf missing")?;
+        let index_cf = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("index cf missing")?;
+        let stored_all = CanonicalStoredSet::new(RawBlobRetention::All, BlockHeight::new(0));
+        let config = SettledSegmentSealerConfig::new(
+            Network::ZcashRegtest,
+            CANONICAL_STORE_SCHEMA_VERSION,
+            segment_modules_for_stored_set(stored_all),
+        )
+        .with_segment_blocks(2);
+        let mut sealer = SettledSegmentSealer::new(dir.path(), config, None)?;
+
+        let blk1 = bridge_pq_only_block(1)?;
+        let blk2 = bridge_pq_only_block(2)?;
+        let expected_1 = blk1.compact_block.clone();
+        let expected_2 = blk2.compact_block.clone();
+
+        // Pre-settlement: live tail preserves PQ fields and PQ-only transactions.
+        let encoded_live = encode_live_tail_from_build_block(&blk1, stored_all)?;
+        db.put_cf(
+            &live_cf,
+            encode_height_key_ascending(BlockHeight::new(1)),
+            encoded_live.block_bytes,
+        )?;
+        let cache = SettledSegmentReaderCache::new(dir.path(), 8, false)?;
+        let live_ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: None,
+        };
+        assert_eq!(
+            read_compact_block_split(live_ctx, BlockHeight::new(1))?,
+            Some(expected_1.clone())
+        );
+
+        // Seal 1..=2 and remove height 1 from live tail so settled reconstruction runs.
+        let mut sealed_entries = Vec::new();
+        for blk in [blk1, blk2] {
+            let (input, _) = bridge_settled_input(blk)?;
+            for entry in sealer.push_block(input)? {
+                db.put_cf(
+                    &index_cf,
+                    encode_height_key_ascending(entry.start_height),
+                    entry.encode_v1()?,
+                )?;
+                sealed_entries.push(entry);
+            }
+        }
+        assert_eq!(sealed_entries.len(), 1);
+        db.delete_cf(&live_cf, encode_height_key_ascending(BlockHeight::new(1)))?;
+
+        let settled_ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&sealed_entries),
+        };
+        let replay = open_replay_segment_readers(&db, Some(&cache), &sealed_entries[0])?;
+        let sup = replay.supplement.as_ref().ok_or("missing supplement")?;
+        assert!(!sup.has_transparent_at(BlockHeight::new(1))?);
+        assert!(!sup.has_wide_fee_at(BlockHeight::new(1))?);
+        assert!(sup.has_pq_transparent_at(BlockHeight::new(1))?);
+
+        assert_eq!(
+            read_compact_block_split(settled_ctx, BlockHeight::new(1))?,
+            Some(expected_1.clone())
+        );
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        assert_eq!(
+            reconstruct_segment_compact_range(&replay, range)?,
+            vec![expected_1, expected_2]
+        );
+        Ok(())
     }
 }

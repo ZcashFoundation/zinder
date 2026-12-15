@@ -1,7 +1,0 @@
-kind: fixed
-body: RocksDB builds now report bulk sealing errors without hanging while the workers stop. Upgrade or roll back by restarting with the desired binary on the same store. No migration or extra downtime is required.
-time: 2026-12-13T11:29:28.653234725Z
-custom:
-    Bump: patch
-    PR: "1191"
-    Upgrade: compatible

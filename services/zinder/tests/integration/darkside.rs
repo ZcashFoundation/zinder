@@ -1132,3 +1132,53 @@ async fn darkside_mempool_uses_the_compatibility_suffix_limits() -> Result<()> {
     assert_eq!(too_long.message(), "exclude txid 0 is larger than 32 bytes");
     Ok(())
 }
+
+#[tokio::test]
+#[allow(
+    deprecated,
+    reason = "tests deprecated lightwalletd nullifier RPC behavior"
+)]
+async fn darkside_reports_pq_compact_unsupported_and_ignores_pq_in_nullifiers() -> Result<()> {
+    let process = TestProcess::start(&[]).await?;
+    let (mut control, mut wallet) = process.clients().await?;
+    control.reset(metadata(100)).await?;
+    stage_blocks(&mut control, 100, 10, 1).await?;
+    control.apply_staged(DarksideHeight { height: 100 }).await?;
+
+    let info = wallet.get_lightd_info(Empty {}).await?.into_inner();
+    assert!(!info.pq_compact_support);
+
+    let height_100 = BlockId {
+        height: 100,
+        hash: Vec::new(),
+    };
+    let range = BlockRange {
+        start: Some(height_100.clone()),
+        end: Some(height_100),
+        pool_types: vec![PoolType::PqTransparent as i32],
+    };
+    let range_error = wallet
+        .get_block_range(range.clone())
+        .await
+        .err()
+        .wrap_err("GetBlockRange accepted PqTransparent when pq_compact_support is false")?;
+    assert_eq!(range_error.code(), Code::Unimplemented);
+
+    let mempool_error = wallet
+        .get_mempool_tx(GetMempoolTxRequest {
+            exclude_txid_suffixes: Vec::new(),
+            pool_types: vec![PoolType::PqTransparent as i32],
+        })
+        .await
+        .err()
+        .wrap_err("GetMempoolTx accepted PqTransparent when pq_compact_support is false")?;
+    assert_eq!(mempool_error.code(), Code::Unimplemented);
+
+    let mut nullifiers = wallet.get_block_range_nullifiers(range).await?.into_inner();
+    let block = nullifiers
+        .message()
+        .await?
+        .wrap_err("expected nullifier compact block at height 100")?;
+    assert_eq!(block.height, 100);
+    Ok(())
+}

@@ -171,8 +171,11 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// replay format 4, and block facts digest version 4. Schema 7 bumps
 /// replay format version to 5, block facts digest version to 5, supplement
 /// Tag 2 to v2, and live tail records to v2 for disjoint legacy/PQ transparent
-/// input byte counts (`ZIP 317 Revision 3`).
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 7;
+/// input byte counts (`ZIP 317 Revision 3`). Schema 8 bumps supplement Tag 1 to
+/// v2 (adding `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08`) and live tail records to v3
+/// (adding `LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT = 1 << 3`) for compact
+/// post-quantum transparent inputs and outputs.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 8;
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared

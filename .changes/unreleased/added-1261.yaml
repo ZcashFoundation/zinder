@@ -1,7 +1,0 @@
-kind: added
-body: Operators can see how Zebra mempool streams end in `zinder_mempool_stream_terminations_total{status}` and how long Zinder takes to restore a certified mempool in `zinder_mempool_recovery_duration_seconds`. Recovery time includes retries on both RocksDB and PostgreSQL.
-time: 2026-12-13T23:10:23.546065024Z
-custom:
-    Bump: minor
-    PR: "1261"
-    Upgrade: compatible

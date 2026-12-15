@@ -190,6 +190,16 @@ fn compact_block_round_trips_through_prost() -> eyre::Result<()> {
                     value_zat: 2_000,
                     script_pub_key: vec![0x52, 0x53],
                 }],
+                post_quantum_inputs: vec![chain::CompactTransparentInput {
+                    previous_transaction_id: vec![0x54; 32],
+                    previous_output_index: 9,
+                }],
+                post_quantum_outputs: vec![chain::CompactPostQuantumOutput {
+                    value_zat: 3_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: vec![0x55; 32],
+                }],
             }),
         }],
         chain_metadata: Some(chain::CompactChainMetadata {
@@ -404,7 +414,35 @@ fn all_pool_scan_fields() -> CompactTransactionData {
             value_zat: 2_000,
             script_pub_key: vec![0x52, 0x53],
         }],
+        ..CompactTransactionData::default()
     }
+}
+
+fn add_post_quantum_boundary_scan_fields(scan: &mut CompactTransactionData) {
+    scan.post_quantum_inputs.extend([
+        CompactTransparentInput {
+            previous_transaction_id: TransactionId::from_bytes([0x61; 32]),
+            previous_output_index: 0,
+        },
+        CompactTransparentInput {
+            previous_transaction_id: TransactionId::from_bytes([0x62; 32]),
+            previous_output_index: u32::MAX,
+        },
+    ]);
+    scan.post_quantum_outputs.extend([
+        PostQuantumOutput {
+            value_zat: 0,
+            format: 0,
+            scheme: 0,
+            commitment: [0x63; 32],
+        },
+        PostQuantumOutput {
+            value_zat: u64::MAX,
+            format: u8::MAX,
+            scheme: u8::MAX,
+            commitment: [0x64; 32],
+        },
+    ]);
 }
 
 #[test]
@@ -602,6 +640,135 @@ fn mempool_entry_messages_whose_post_quantum_lists_disagree_are_refused() -> eyr
     Ok(())
 }
 
+fn compact_pq_mempool_entry() -> eyre::Result<MempoolEntry> {
+    Ok(MempoolEntry::new(
+        TransactionId::from_bytes([0x57; 32]),
+        Some(AuthDigest::from_bytes([0x58; 32])),
+        RawTransactionBytes::new(vec![0x07, 0x00, 0x00, 0x80]),
+        MempoolTransactionData {
+            compact_transaction_data: CompactTransactionData {
+                fee_zat: Some(1_000),
+                post_quantum_inputs: vec![CompactTransparentInput {
+                    previous_transaction_id: TransactionId::from_bytes([0x59; 32]),
+                    previous_output_index: 2,
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 4_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0x5a; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+            post_quantum: PostQuantumTransparentFacts {
+                outputs: vec![PostQuantumOutput {
+                    value_zat: 4_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0x5a; 32],
+                }],
+                spent_outpoints: vec![TransparentOutPoint::new(
+                    TransactionId::from_bytes([0x59; 32]),
+                    2,
+                )],
+            },
+        },
+        MempoolObservation {
+            first_seen_unix_millis: UnixTimestampMillis::new(1_774_670_000_000),
+            first_seen_chain_epoch: zinder_proto::wire::chain_epoch_from_message(
+                synthetic_chain_epoch(),
+            )?,
+        },
+    )?)
+}
+
+#[test]
+fn compact_pq_mempool_entry_allows_matching_and_omitted_compact_fields() -> eyre::Result<()> {
+    let entry = compact_pq_mempool_entry()?;
+    let message = zinder_proto::wire::mempool_entry_message(&entry);
+    assert_eq!(
+        zinder_proto::wire::mempool_entry_from_message(round_trip(&message)?)?,
+        entry
+    );
+
+    // Older producers omit compact PQ fields while still carrying indexed PQ facts.
+    let mut legacy_compact = message;
+    if let Some(compact) = legacy_compact.compact_transaction_data.as_mut() {
+        compact.post_quantum_inputs.clear();
+        compact.post_quantum_outputs.clear();
+    }
+    let decoded_legacy = zinder_proto::wire::mempool_entry_from_message(legacy_compact)?;
+    assert_eq!(
+        decoded_legacy
+            .decoded()
+            .ok_or_else(|| eyre::eyre!("decoded entry missing"))?
+            .post_quantum(),
+        entry
+            .decoded()
+            .ok_or_else(|| eyre::eyre!("entry decoded missing"))?
+            .post_quantum()
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_pq_mempool_entry_rejects_contradictory_outputs_and_outpoints() -> eyre::Result<()> {
+    let message = zinder_proto::wire::mempool_entry_message(&compact_pq_mempool_entry()?);
+
+    let mut wrong_output_value = message.clone();
+    if let Some(out) = wrong_output_value
+        .compact_transaction_data
+        .as_mut()
+        .and_then(|c| c.post_quantum_outputs.first_mut())
+    {
+        out.value_zat = 9_999;
+    }
+    let mut wrong_output_commitment = message.clone();
+    if let Some(out) = wrong_output_commitment
+        .compact_transaction_data
+        .as_mut()
+        .and_then(|c| c.post_quantum_outputs.first_mut())
+    {
+        out.commitment = vec![0xff; 32];
+    }
+    let mut missing_indexed_pq_output = message.clone();
+    missing_indexed_pq_output.transparent_outputs.clear();
+
+    let mut wrong_input_txid = message.clone();
+    if let Some(inp) = wrong_input_txid
+        .compact_transaction_data
+        .as_mut()
+        .and_then(|c| c.post_quantum_inputs.first_mut())
+    {
+        inp.previous_transaction_id = vec![0x99; 32];
+    }
+    let mut wrong_input_index = message.clone();
+    if let Some(inp) = wrong_input_index
+        .compact_transaction_data
+        .as_mut()
+        .and_then(|c| c.post_quantum_inputs.first_mut())
+    {
+        inp.previous_output_index = 9;
+    }
+    let mut missing_indexed_pq_spend = message;
+    missing_indexed_pq_spend.transparent_spends.clear();
+
+    for contradictory in [
+        wrong_output_value,
+        wrong_output_commitment,
+        missing_indexed_pq_output,
+        wrong_input_txid,
+        wrong_input_index,
+        missing_indexed_pq_spend,
+    ] {
+        assert!(matches!(
+            zinder_proto::wire::mempool_entry_from_message(contradictory),
+            Err(WalletWireDecodeError::InconsistentMempoolIndexes)
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn opaque_mempool_entry_round_trips_without_scan_data() -> eyre::Result<()> {
     let entry = MempoolEntry::opaque(
@@ -720,6 +887,7 @@ fn mempool_entry_size_matches_prost_for_every_decoded_field() -> eyre::Result<()
             value_zat: if len == 0 { 0 } else { u64::MAX },
             script_pub_key: vec![0x51; len],
         }));
+    add_post_quantum_boundary_scan_fields(&mut scan);
     for fee in [None, Some(0), Some(u64::MAX)] {
         scan.fee_zat = fee;
         let entry = MempoolEntry::new(
@@ -1165,7 +1333,7 @@ fn wide_compact_blocks_in_range_request_round_trips_through_prost() -> eyre::Res
         };
         assert_eq!(round_trip(&request)?, request);
     }
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 21);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 22);
     assert_eq!(bounded, 1_000);
     Ok(())
 }
@@ -1296,7 +1464,7 @@ fn transparent_unspent_output_tx_index_in_block_keeps_presence() -> eyre::Result
         absent.len() + 2,
         "an explicit position 0 is encoded as field 8, not dropped as a default"
     );
-    assert_eq!(zinder_proto::CONTRACT_REVISION, 21);
+    assert_eq!(zinder_proto::CONTRACT_REVISION, 22);
     Ok(())
 }
 

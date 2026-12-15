@@ -1,7 +1,0 @@
-kind: changed
-body: 'In the `explorer` preset, an Explorer or Cipherscan exit no longer stops the wallet roles: the exited role''s routes close, wallet serving stays up, and the supervisor''s `/readyz` no longer waits for either role. Alert on `zinder_supervisor_role_ready` for those roles, because the supervisor does not restart them. No migration is required.'
-time: 2026-12-13T16:00:12.635137455Z
-custom:
-    Bump: minor
-    PR: "1229"
-    Upgrade: compatible

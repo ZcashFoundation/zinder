@@ -3,12 +3,13 @@ use zinder_core::{
     wire::{encode_internal_transaction_id, has_post_quantum_lookup_prefix},
 };
 
-use crate::compat::lightwalletd::{GetAddressUtxosReply, PqOutputData};
+use crate::compat::lightwalletd::{GetAddressUtxosReply, PoolType, PqOutputData};
 
-/// Raw `PoolType` enum number for post-quantum transparent outputs in `lightwallet-protocol` v0.7.0.
-///
-/// Defined here while the vendored compatibility `.proto` pin remains at v0.6.0.
-pub const LIGHTWALLETD_POOL_TYPE_POST_QUANTUM: i32 = 5;
+/// Deprecated numeric alias for [`PoolType::PqTransparent`].
+#[deprecated(
+    note = "use `zinder_proto::compat::lightwalletd::PoolType::PqTransparent as i32` directly"
+)]
+pub const LIGHTWALLETD_POOL_TYPE_POST_QUANTUM: i32 = PoolType::PqTransparent as i32;
 
 /// Why an indexed output cannot be encoded for a lightwalletd address.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

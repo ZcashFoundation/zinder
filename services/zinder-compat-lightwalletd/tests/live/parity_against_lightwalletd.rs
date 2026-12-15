@@ -270,16 +270,24 @@ async fn lightd_info_advertises_matching_chain_metadata() -> Result<()> {
         zinder_info.taddr_support,
         "Zinder must advertise transparent-address support",
     );
-    // Both servers report the release tag of the protocol they serve. The
-    // pinned reference lightwalletd and Zinder's vendored schemas pin the same
-    // lightwallet-protocol release, so the tags agree.
+    // Zinder serves the vendored lightwallet-protocol v0.7.0 release tag. The
+    // parity workflow pins Go lightwalletd v0.6.3 because no upstream v0.7.0
+    // server image exists yet; verify Zinder's exact tag and allow that
+    // pinned v0.6.x reference baseline until an upstream v0.7.0 server ships
+    // (see docs/reference/lightwalletd-compatibility.md#getlightdinfo-and-getlatestblock).
     assert_eq!(
         zinder_info.lightwallet_protocol_version,
         lightwalletd::LIGHTWALLETD_PROTOCOL_VERSION,
     );
-    assert_eq!(
-        zinder_info.lightwallet_protocol_version, reference_info.lightwallet_protocol_version,
-        "lightwalletProtocolVersion must name the same protocol release",
+    assert!(
+        reference_info.lightwallet_protocol_version == zinder_info.lightwallet_protocol_version
+            || (zinder_info.lightwallet_protocol_version == "v0.7.0"
+                && reference_info
+                    .lightwallet_protocol_version
+                    .starts_with("v0.6.")),
+        "lightwalletProtocolVersion must match v0.7.0 or the pinned v0.6.x Go reference: zinder={} reference={}",
+        zinder_info.lightwallet_protocol_version,
+        reference_info.lightwallet_protocol_version,
     );
     Ok(())
 }
@@ -2146,7 +2154,7 @@ async fn transparent_broadcast_test_key(env: &LiveTestEnv) -> Result<Transparent
         .map_err(|error| eyre!("could not fetch node-advertised upgrade schedule: {error}"))?;
     TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
-        local_network_from_activations(&schedule),
+        local_network_from_activations(&schedule)?,
     )
     .map_err(|error| eyre!("could not derive transparent broadcast test key: {error}"))
 }

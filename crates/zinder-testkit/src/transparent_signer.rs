@@ -541,10 +541,15 @@ impl std::fmt::Debug for TransparentTestKey {
 /// derive the [`LocalNetwork`] from the running node, via
 /// [`crate::network_upgrade_fixtures::local_network_from_activations`].
 #[must_use]
+#[allow(
+    clippy::expect_used,
+    reason = "sample_regtest_upgrade_activations is a hand-built monotonic fixture."
+)]
 pub fn regtest_local_network() -> LocalNetwork {
     crate::network_upgrade_fixtures::local_network_from_activations(
         &crate::network_upgrade_fixtures::sample_regtest_upgrade_activations(),
     )
+    .expect("sample_regtest_upgrade_activations schedule must be monotonic")
 }
 
 fn zatoshis_from_u64(zats: u64) -> Result<Zatoshis, TransparentSignerError> {
@@ -567,7 +572,7 @@ mod tests {
     };
     use crate::OrchardTestKey;
     use zcash_primitives::transaction::Transaction;
-    use zcash_protocol::consensus::{BlockHeight, BranchId};
+    use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade};
     use zcash_transparent::address::TransparentAddress;
 
     fn fixed_seed() -> [u8; 32] {
@@ -576,33 +581,41 @@ mod tests {
 
     /// Activation heights of `deploy/zebra/regtest.toml` and
     /// `deploy/zakura/regtest.toml`, which place NU6.3 at 6 and NU7 at 140.
+    #[allow(
+        clippy::expect_used,
+        reason = "Hand-built regtest schedule with monotonic activation heights."
+    )]
     fn nu7_regtest_network() -> LocalNetwork {
-        let at = |height| Some(BlockHeight::from_u32(height));
-        LocalNetwork {
-            overwinter: at(1),
-            sapling: at(1),
-            blossom: at(1),
-            heartwood: at(1),
-            canopy: at(1),
-            nu5: at(2),
-            nu6: at(3),
-            nu6_1: at(4),
-            nu6_2: at(5),
-            nu6_3: at(6),
-            nu7: at(140),
-            nu8: None,
-        }
+        LocalNetwork::new(&[
+            (NetworkUpgrade::Canopy, BlockHeight::from_u32(1)),
+            (NetworkUpgrade::Nu5, BlockHeight::from_u32(2)),
+            (NetworkUpgrade::Nu6, BlockHeight::from_u32(3)),
+            (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(4)),
+            (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(5)),
+            (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(6)),
+            (NetworkUpgrade::Nu7, BlockHeight::from_u32(140)),
+        ])
+        .expect("nu7_regtest_network schedule must be monotonic")
     }
 
     /// Activation heights of `deploy/zakura/regtest-fixture-capture.toml`,
     /// which place NU6.3 at 130 and NU7 at 160 so a coinbase matures while
     /// Orchard still accepts new value.
+    #[allow(
+        clippy::expect_used,
+        reason = "Hand-built fixture-capture schedule with monotonic activation heights."
+    )]
     fn fixture_capture_network() -> LocalNetwork {
-        LocalNetwork {
-            nu6_3: Some(BlockHeight::from_u32(130)),
-            nu7: Some(BlockHeight::from_u32(160)),
-            ..nu7_regtest_network()
-        }
+        LocalNetwork::new(&[
+            (NetworkUpgrade::Canopy, BlockHeight::from_u32(1)),
+            (NetworkUpgrade::Nu5, BlockHeight::from_u32(2)),
+            (NetworkUpgrade::Nu6, BlockHeight::from_u32(3)),
+            (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(4)),
+            (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(5)),
+            (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(130)),
+            (NetworkUpgrade::Nu7, BlockHeight::from_u32(160)),
+        ])
+        .expect("fixture_capture_network schedule must be monotonic")
     }
 
     const SHIELDED_SPEND_VALUE_ZATS: u64 = 10_000_000;
@@ -833,10 +846,9 @@ mod tests {
     #[test]
     fn spend_after_nu8_signs_with_the_nu8_branch_and_the_reduced_fee()
     -> Result<(), TransparentSignerError> {
-        let params = LocalNetwork {
-            nu8: Some(BlockHeight::from_u32(150)),
-            ..nu7_regtest_network()
-        };
+        let params = nu7_regtest_network()
+            .activating_through(NetworkUpgrade::Nu8, BlockHeight::from_u32(150))
+            .map_err(|err| TransparentSignerError::Build(err.to_string()))?;
         let key = TransparentTestKey::from_seed_with_local_network(&fixed_seed(), params)?;
         let recipient = TransparentAddress::PublicKeyHash([0x55_u8; 20]);
         let bytes = key.build_p2pkh_spend(&P2pkhSpendArgs {

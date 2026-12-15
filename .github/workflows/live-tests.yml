@@ -389,7 +389,7 @@ jobs:
             -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
             -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-            docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
+            docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
 
       - name: Wait for Zinder and the NU8 tests to compile
         timeout-minutes: 40

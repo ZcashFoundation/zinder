@@ -523,11 +523,16 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
     async fn mempool_transactions(
         &self,
         request: Request<lightwalletd::GetMempoolTxRequest>,
-    ) -> Result<Response<GrpcStream<lightwalletd::CompactTx>>, Status> {
+    ) -> Result<Response<GrpcStream<lightwalletd::CompactTx>>, Status>
+    where
+        QueryApi: CompatBackend,
+    {
         let request = request.into_inner();
         let exclusions = MempoolExclusions::from_suffixes(request.exclude_txid_suffixes)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let shape = CompactBlockShape::for_mempool(&request.pool_types)?;
+        crate::block_methods::require_pq_compact_support(self.query_api.block_reads(), shape)
+            .await?;
         let mempool_surface = self
             .mempool_surface
             .as_ref()

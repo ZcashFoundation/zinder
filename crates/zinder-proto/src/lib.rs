@@ -26,7 +26,7 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 21;
+pub const CONTRACT_REVISION: u32 = 22;
 
 /// Most heights one bounded `ChainIndex` range request may name.
 ///
@@ -224,7 +224,7 @@ pub mod compat {
         ));
 
         /// Upstream `lightwallet-protocol` release tag that
-        /// [`LIGHTWALLETD_PROTOCOL_COMMIT`] points to, such as `v0.6.0`.
+        /// [`LIGHTWALLETD_PROTOCOL_COMMIT`] points to, such as `v0.7.0`.
         ///
         /// `LightdInfo.lightwalletProtocolVersion` carries this tag, as
         /// lightwalletd does, because wallets parse that field as

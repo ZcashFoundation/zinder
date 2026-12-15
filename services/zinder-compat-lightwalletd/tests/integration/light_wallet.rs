@@ -41,6 +41,7 @@ use zinder_testkit::{
 mod address_validation;
 mod canonical;
 mod history_burst;
+mod postgres_compact_pq;
 mod postgres_standard_fee;
 mod postgres_tree_state;
 mod served_view;
@@ -1775,6 +1776,28 @@ async fn history_rows_out_of_canonical_order_end_the_stream() -> Result<()> {
         .and_then(Result::err)
         .ok_or_else(|| eyre!("served history out of canonical order"))?;
     assert_eq!(status.code(), Code::DataLoss);
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_malformed_txid_returns_data_loss() -> Result<()> {
+    let (fixture, _) =
+        history_fixture([method("getaddresstxids")
+            .reply_with(|_| RpcReply::result(json!(["not-valid-hex-txid"])))])?;
+    let refusal = fixture
+        .adapter
+        .get_taddress_transactions(history_request(1, 1))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected DATA_LOSS for malformed node txid"))?;
+    assert_eq!(refusal.code(), Code::DataLoss);
+    let txid_refusal = fixture
+        .adapter
+        .get_taddress_txids(history_request(1, 1))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected DATA_LOSS for malformed node txid on GetTaddressTxids"))?;
+    assert_eq!(txid_refusal.code(), Code::DataLoss);
     Ok(())
 }
 

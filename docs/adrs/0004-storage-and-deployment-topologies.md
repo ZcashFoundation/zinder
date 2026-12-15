@@ -126,15 +126,16 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 ## Revision history
 
 - 2026-12-15. Under decision 9, PostgreSQL `CANONICAL_SCHEMA_FORMAT_VERSION`
-  bumps from 8 to 9 to add `sequence_digest_version`, `sequence_block_count`, and
-  `sequence_digest` (`NOT NULL`) to `chain_epoch`. `PostgresCanonicalReader`
+  moves from 9 to 10 to add `sequence_digest_version`, `sequence_block_count`, and
+  `sequence_digest` (`NOT NULL`) to `chain_epoch`, on top of the released
+  schema 9. `PostgresCanonicalReader`
   exposes `open_at_epoch`, `open_at_epoch_with_reorg_policy`, and
   `snapshot_at_epoch` to admit a historical epoch `E_w` in one `REPEATABLE READ`
   transaction, verify `E_w`'s tip against `block_header` (`SnapshotInvalidated`
   on reorg, `StoreNotReady` when `E_w` exceeds `visible_epoch_id`), read the
   current `settled_segment_catalog` so sealed-and-pruned blocks remain readable,
   and reconstruct `ChainEpoch` and `CanonicalEventFence` with PostgreSQL's
-  schema version 9. Existing schema 8 stores are refused at open without
+  schema version 10. Existing schema 8 and 9 stores are refused at open without
   migration and require a fresh canonical rebuild. Configuration validation
   refuses non-zero `retention.chain_event_retention_hours` windows shorter than
   `storage.serving_pair_staleness_ceiling_ms + query.epoch_pin_retention_seconds`
@@ -151,6 +152,15 @@ The longest outages observed so far came from the Zcash node, not from storage. 
   wallet-serving pair admission validates the engine-neutral contract. Existing
   version 5 wallet projections are refused without mutation and rebuild from
   canonical storage.
+
+- 2026-12-15. Under decision 9, RocksDB canonical schema 8 and PostgreSQL
+  canonical schema 9 adopt `ZSLVTL01` live tail record version 3
+  (`LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT`) and `ZSTSUP01` Tag 1 section version 2
+  (`ROW_FLAG_HAS_PQ_TRANSPARENT`) to store version 7 compact post-quantum
+  transparent inputs and outputs inside `CompactTransactionData`, leaving replay
+  format 5, block facts digest version 5, and `ZSTSUP01` Tag 2 section version 2
+  unchanged. Both engines refuse earlier stores at open. Operators rebuild
+  canonical stores and dependent projections.
 
 - 2026-12-14. Under decision 9 and [ADR-0028](0028-zip317-revision-3-action-counting.md),
   RocksDB canonical schema 7 and PostgreSQL canonical schema 8 adopt replay

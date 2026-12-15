@@ -140,6 +140,8 @@ pub fn compact_block_message_for_pools(
                     && scan_fields.ironwood_actions.is_empty()
                     && scan_fields.transparent_inputs.is_empty()
                     && scan_fields.transparent_outputs.is_empty()
+                    && scan_fields.post_quantum_inputs.is_empty()
+                    && scan_fields.post_quantum_outputs.is_empty()
                 {
                     return None;
                 }
@@ -230,6 +232,72 @@ pub fn compact_transaction_data_message(
     compact_transaction_data_message_for_pools(scan_data, &[])
 }
 
+fn map_if<T, U>(items: &[T], include: bool, map_fn: impl FnMut(&T) -> U) -> Vec<U> {
+    if include {
+        items.iter().map(map_fn).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn compact_transparent_input_messages(
+    inputs: &[CompactTransparentInput],
+    include: bool,
+) -> Vec<chain::CompactTransparentInput> {
+    map_if(inputs, include, |input| chain::CompactTransparentInput {
+        previous_transaction_id: encode_internal_transaction_id(input.previous_transaction_id)
+            .to_vec(),
+        previous_output_index: input.previous_output_index,
+    })
+}
+
+fn compact_transparent_inputs_from_messages(
+    field_name: &'static str,
+    inputs: Vec<chain::CompactTransparentInput>,
+) -> Result<Vec<CompactTransparentInput>, WalletWireDecodeError> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            Ok(CompactTransparentInput {
+                previous_transaction_id: TransactionId::from_bytes(fixed_bytes(
+                    field_name,
+                    input.previous_transaction_id,
+                )?),
+                previous_output_index: input.previous_output_index,
+            })
+        })
+        .collect()
+}
+
+fn compact_post_quantum_outputs_from_messages(
+    outputs: Vec<chain::CompactPostQuantumOutput>,
+) -> Result<Vec<PostQuantumOutput>, WalletWireDecodeError> {
+    outputs
+        .into_iter()
+        .map(|output| {
+            Ok(PostQuantumOutput {
+                value_zat: output.value_zat,
+                format: u8::try_from(output.format).map_err(|_| {
+                    WalletWireDecodeError::Overflow {
+                        field: "compact_post_quantum_output.format",
+                        target: "u8",
+                    }
+                })?,
+                scheme: u8::try_from(output.scheme).map_err(|_| {
+                    WalletWireDecodeError::Overflow {
+                        field: "compact_post_quantum_output.scheme",
+                        target: "u8",
+                    }
+                })?,
+                commitment: fixed_bytes(
+                    "compact_post_quantum_output.commitment",
+                    output.commitment,
+                )?,
+            })
+        })
+        .collect()
+}
+
 fn compact_transaction_data_message_for_pools(
     scan_data: &CompactTransactionData,
     pools: &[CompactPool],
@@ -237,81 +305,58 @@ fn compact_transaction_data_message_for_pools(
     let includes = |pool| pools.is_empty() || pools.contains(&pool);
     chain::CompactTransactionData {
         fee_zat: scan_data.fee_zat,
-        sapling_spends: scan_data
-            .sapling_spends
-            .iter()
-            .take(if includes(CompactPool::Sapling) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|spend| chain::CompactSaplingSpend {
+        sapling_spends: map_if(
+            &scan_data.sapling_spends,
+            includes(CompactPool::Sapling),
+            |spend| chain::CompactSaplingSpend {
                 nullifier: spend.nullifier.to_vec(),
-            })
-            .collect(),
-        sapling_outputs: scan_data
-            .sapling_outputs
-            .iter()
-            .take(if includes(CompactPool::Sapling) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|output| chain::CompactSaplingOutput {
+            },
+        ),
+        sapling_outputs: map_if(
+            &scan_data.sapling_outputs,
+            includes(CompactPool::Sapling),
+            |output| chain::CompactSaplingOutput {
                 commitment: output.commitment.to_vec(),
                 ephemeral_key: output.ephemeral_key.to_vec(),
                 ciphertext: output.ciphertext.to_vec(),
-            })
-            .collect(),
-        orchard_actions: scan_data
-            .orchard_actions
-            .iter()
-            .take(if includes(CompactPool::Orchard) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(compact_action_message)
-            .collect(),
-        ironwood_actions: scan_data
-            .ironwood_actions
-            .iter()
-            .take(if includes(CompactPool::Ironwood) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(compact_action_message)
-            .collect(),
-        transparent_inputs: scan_data
-            .transparent_inputs
-            .iter()
-            .take(if includes(CompactPool::Transparent) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|input| chain::CompactTransparentInput {
-                previous_transaction_id: encode_internal_transaction_id(
-                    input.previous_transaction_id,
-                )
-                .to_vec(),
-                previous_output_index: input.previous_output_index,
-            })
-            .collect(),
-        transparent_outputs: scan_data
-            .transparent_outputs
-            .iter()
-            .take(if includes(CompactPool::Transparent) {
-                usize::MAX
-            } else {
-                0
-            })
-            .map(|output| chain::CompactTransparentOutput {
+            },
+        ),
+        orchard_actions: map_if(
+            &scan_data.orchard_actions,
+            includes(CompactPool::Orchard),
+            compact_action_message,
+        ),
+        ironwood_actions: map_if(
+            &scan_data.ironwood_actions,
+            includes(CompactPool::Ironwood),
+            compact_action_message,
+        ),
+        transparent_inputs: compact_transparent_input_messages(
+            &scan_data.transparent_inputs,
+            includes(CompactPool::Transparent),
+        ),
+        transparent_outputs: map_if(
+            &scan_data.transparent_outputs,
+            includes(CompactPool::Transparent),
+            |output| chain::CompactTransparentOutput {
                 value_zat: output.value_zat,
                 script_pub_key: output.script_pub_key.clone(),
-            })
-            .collect(),
+            },
+        ),
+        post_quantum_inputs: compact_transparent_input_messages(
+            &scan_data.post_quantum_inputs,
+            pools.is_empty(),
+        ),
+        post_quantum_outputs: map_if(
+            &scan_data.post_quantum_outputs,
+            pools.is_empty(),
+            |output| chain::CompactPostQuantumOutput {
+                value_zat: output.value_zat,
+                format: u32::from(output.format),
+                scheme: u32::from(output.scheme),
+                commitment: output.commitment.to_vec(),
+            },
+        ),
     }
 }
 
@@ -368,19 +413,10 @@ pub fn compact_transaction_data_from_message(
             },
             message.ironwood_actions,
         )?,
-        transparent_inputs: message
-            .transparent_inputs
-            .into_iter()
-            .map(|input| {
-                Ok(CompactTransparentInput {
-                    previous_transaction_id: TransactionId::from_bytes(fixed_bytes(
-                        "compact_transparent_input.previous_transaction_id",
-                        input.previous_transaction_id,
-                    )?),
-                    previous_output_index: input.previous_output_index,
-                })
-            })
-            .collect::<Result<Vec<_>, WalletWireDecodeError>>()?,
+        transparent_inputs: compact_transparent_inputs_from_messages(
+            "compact_transparent_input.previous_transaction_id",
+            message.transparent_inputs,
+        )?,
         transparent_outputs: message
             .transparent_outputs
             .into_iter()
@@ -389,6 +425,13 @@ pub fn compact_transaction_data_from_message(
                 script_pub_key: output.script_pub_key,
             })
             .collect(),
+        post_quantum_inputs: compact_transparent_inputs_from_messages(
+            "compact_post_quantum_input.previous_transaction_id",
+            message.post_quantum_inputs,
+        )?,
+        post_quantum_outputs: compact_post_quantum_outputs_from_messages(
+            message.post_quantum_outputs,
+        )?,
     })
 }
 
@@ -429,9 +472,11 @@ pub fn mempool_entry_message(entry: &MempoolEntry) -> chain::MempoolEntry {
 /// Decodes a canonical mempool entry and rejects contradictory derived indexes.
 ///
 /// The script outputs and spends must match `compact_transaction_data`, and
-/// the post-quantum ones must follow them. A message without
-/// `compact_transaction_data` decodes as an opaque entry and must carry no
-/// transparent outputs or spends.
+/// the post-quantum ones must follow them. When `compact_transaction_data`
+/// populates `post_quantum_inputs` or `post_quantum_outputs`, those fields must
+/// also agree with the indexed post-quantum spends and outputs. A message
+/// without `compact_transaction_data` decodes as an opaque entry and must carry
+/// no transparent outputs or spends.
 pub fn mempool_entry_from_message(
     message: chain::MempoolEntry,
 ) -> Result<MempoolEntry, WalletWireDecodeError> {
@@ -456,22 +501,27 @@ pub fn mempool_entry_from_message(
     };
     let raw_transaction_bytes = RawTransactionBytes::new(message.raw_transaction_bytes);
     let entry = match message.compact_transaction_data {
-        Some(compact_transaction_data) => MempoolEntry::new(
-            transaction_id,
-            auth_digest,
-            raw_transaction_bytes,
-            MempoolTransactionData {
-                compact_transaction_data: compact_transaction_data_from_message(
+        Some(compact_transaction_data) => {
+            let compact_transaction_data =
+                compact_transaction_data_from_message(compact_transaction_data)?;
+            if !compact_pq_matches_facts(&compact_transaction_data, &post_quantum) {
+                return Err(WalletWireDecodeError::InconsistentMempoolIndexes);
+            }
+            MempoolEntry::new(
+                transaction_id,
+                auth_digest,
+                raw_transaction_bytes,
+                MempoolTransactionData {
                     compact_transaction_data,
-                )?,
-                post_quantum,
-            },
-            observation,
-        )
-        .map_err(|_| WalletWireDecodeError::Overflow {
-            field: "mempool_entry.compact_transaction_data.transparent_outputs",
-            target: "u32 output index",
-        })?,
+                    post_quantum,
+                },
+                observation,
+            )
+            .map_err(|_| WalletWireDecodeError::Overflow {
+                field: "mempool_entry.compact_transaction_data.transparent_outputs",
+                target: "u32 output index",
+            })?
+        }
         None => MempoolEntry::opaque(
             transaction_id,
             auth_digest,
@@ -486,6 +536,33 @@ pub fn mempool_entry_from_message(
         return Err(WalletWireDecodeError::InconsistentMempoolIndexes);
     }
     Ok(entry)
+}
+
+fn compact_pq_matches_facts(
+    compact: &CompactTransactionData,
+    facts: &PostQuantumTransparentFacts,
+) -> bool {
+    let inputs_match = compact.post_quantum_inputs.is_empty()
+        || (compact.post_quantum_inputs.len() == facts.spent_outpoints.len()
+            && compact
+                .post_quantum_inputs
+                .iter()
+                .zip(&facts.spent_outpoints)
+                .all(|(input, outpoint)| {
+                    input.previous_transaction_id == outpoint.transaction_id
+                        && input.previous_output_index == outpoint.output_index
+                }));
+    let outputs_match = compact.post_quantum_outputs.is_empty()
+        || (compact.post_quantum_outputs.len() == facts.outputs.len()
+            && compact.post_quantum_outputs.iter().zip(&facts.outputs).all(
+                |(compact_out, fact_out)| {
+                    compact_out.value_zat == fact_out.value_zat
+                        && compact_out.format == fact_out.format
+                        && compact_out.scheme == fact_out.scheme
+                        && compact_out.commitment == fact_out.commitment
+                },
+            ));
+    inputs_match && outputs_match
 }
 
 /// Reads the post-quantum outputs and spends a mempool entry message lists,

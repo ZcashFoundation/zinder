@@ -1,7 +1,0 @@
-kind: fixed
-body: A wallet-serving or light-wallet reader with a node configured now reports `starting` on `/readyz` and gRPC health until its node probe first observes the node, so the first node-backed `GetTransaction` and `SendTransaction` calls on a new instance no longer time out with `UNAVAILABLE` while the node connection opens. A reader that starts during a node outage becomes ready after its first failed probe, with `node_source` under `degraded`.
-time: 2026-12-13T18:25:26.298623772Z
-custom:
-    Bump: patch
-    PR: "1246"
-    Upgrade: compatible

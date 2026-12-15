@@ -69,10 +69,10 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `transaction_fee_zat` | The paid fee: what a transaction paid, from its stated fee or its transparent values, shielded balances, and burn. The only paid-fee derivation; [Fees](explorer-plane.md#fees) describes both fees. | `zinder-core` |
 | `zip317_conventional_fee_zat` | The conventional fee: the ZIP 317 fee a wallet should attach to a transaction of that shape, priced for its network and height. The only conventional-fee derivation. | `zinder-core` |
 
-Native services advertise network contract revision 21. Store admission checks
+Native services advertise network contract revision 22. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
-RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 7`, and PostgreSQL requires
-`CANONICAL_SCHEMA_FORMAT_VERSION = 9`.
+RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 8`, and PostgreSQL requires
+`CANONICAL_SCHEMA_FORMAT_VERSION = 10`.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 5) have
 their own versions.

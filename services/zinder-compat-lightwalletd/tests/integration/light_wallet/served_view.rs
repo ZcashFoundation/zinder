@@ -247,7 +247,7 @@ fn balance_stream_request() -> impl tokio_stream::Stream<Item = lightwalletd::Ad
     }])
 }
 
-async fn with_served_view_client<T>(
+pub(super) async fn with_served_view_client<T>(
     adapter: LightwalletdGrpcAdapter<NodeBackedLightWallet>,
     run: impl AsyncFnOnce(CompactTxStreamerClient<Channel>) -> Result<T>,
 ) -> Result<T> {

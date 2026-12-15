@@ -157,6 +157,24 @@ must use one `transaction_location` statement. Reading the same IDs
 individually must produce the same answers and count 32 statements. These counts measure
 database work only.
 
+The `range_work` cases offer 100 and 1,000 heights for the same compact
+block page. They require identical results in each direction and check
+that `zinder_postgres_compact_range_blocks_loaded_total` counts exactly
+the returned blocks in each tier. An unbounded read must count all 1,000.
+The tests cover decoded blocks, wire blocks, nullifier frames, and pages
+that cross a seal. Post-quantum fields count toward the stored size even
+when omitted from the response. For the same heights, the projected
+bytes must match RocksDB.
+
+The `live_page_work` test measures database work with
+`pg_stat_xact_user_tables` and requires the default `track_counts = on`.
+It subtracts index probes made by the planner using `EXPLAIN` with the
+same parameters. For four blocks that fit and a fifth that does not,
+PostgreSQL must visit five live rows and return four payloads for both
+offers, including when a live copy of the newest segment exists. A
+control query returns the same heights after scanning the whole offer.
+These checks do not measure throughput or latency.
+
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
 `pool_mode = transaction` in front of the same database to run the segmented
 readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
@@ -195,8 +213,8 @@ is therefore caught only by a `zinder-store` test, so put the assertion that
 kills a mutant in the crate that owns the mutated file.
 
 Append `--list` to the mutation command to inspect the selected functions and
-mutations. The selection lists 1,012 mutants. CI splits them across eight
-shards of about 127 mutants, tests three mutants at a time with `--jobs 3`,
+mutations. The selection lists 1,222 mutants. CI splits them across eight
+shards of about 153 mutants, tests three mutants at a time with `--jobs 3`,
 and gives each shard a 180-minute job timeout. If a shard approaches the
 timeout, increase the workflow matrix and the `--shard` denominator together.
 Use `--shard 0/8` to run one shard locally.
@@ -241,6 +259,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-source/src/decode/transaction.rs \
   --file crates/zinder-source/src/decode/error.rs \
   --file crates/zinder-source/src/decode/v7_refusal.rs \
+  --file crates/zinder-postgres/src/range_continuity.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
@@ -257,6 +276,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-wallet-projection/src/rows.rs \
   --file crates/zinder-wallet-rocksdb/src/transition.rs \
   --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
+  --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
   --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
@@ -844,8 +864,8 @@ migration.
 
 ### NU8 Regtest verification
 
-Neither certified node runs an NU8 chain, so the NU8 checks use the Zebra
-release candidate that speaks the draft NU8 encoding Zinder decodes.
+Neither certified node runs an NU8 chain, so the NU8 checks use Zebra 8.0.0,
+which speaks the NU8 encoding Zinder decodes.
 [The verifier](../../scripts/verify-nu8-regtest.sh) checks served RPCs and
 routes. The live `zinder-ingest` tests compare the directly stored canonical
 facts and inspect the affected block range on each reorg branch. The live
@@ -875,7 +895,7 @@ docker run -d --name zebra-nu8-regtest \
   -e ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155 \
   -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
   -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
-  docker.io/zfnd/zebra:8.0.0-rc.1@sha256:804e56dc0380867ddd740e43789a72013762e74b765e9cfe293045527c538a10
+  docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
 ```
 
 **2. Load the fixture chain.** [The loader](../../scripts/load-nu8-regtest-chain.sh)

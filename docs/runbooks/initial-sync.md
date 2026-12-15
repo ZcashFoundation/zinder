@@ -69,7 +69,7 @@ directories under the writer's control while processes may be running. See
 ## Rebuild a refused wallet store
 
 Zinder opens schema 5 wallet stores and backups built against RocksDB
-canonical schema 7 with facts digest version 5. A refusal leaves the existing
+canonical schema 8 with facts digest version 5. A refusal leaves the existing
 store on disk. If the canonical store also fails [schema admission](../architecture/storage-backend.md#schema-admission),
 rebuild it before rebuilding the wallet.
 

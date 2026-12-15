@@ -593,6 +593,8 @@ fn prost_compact_tx(
         ironwood_actions,
         vin,
         vout,
+        pq_vin: Vec::new(),
+        pq_vout: Vec::new(),
     }))
 }
 
@@ -617,6 +619,8 @@ fn prost_transparent_only_tx(
                 ironwood_actions: Vec::new(),
                 vin: Vec::new(),
                 vout: Vec::new(),
+                pq_vin: Vec::new(),
+                pq_vout: Vec::new(),
             });
     }
     if selection.include_transparent && has_transparent {
@@ -631,6 +635,8 @@ fn prost_transparent_only_tx(
             ironwood_actions: Vec::new(),
             vin,
             vout,
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         });
     }
     selection
@@ -645,6 +651,8 @@ fn prost_transparent_only_tx(
             ironwood_actions: Vec::new(),
             vin: Vec::new(),
             vout: Vec::new(),
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         })
 }
 
@@ -1579,6 +1587,8 @@ fn wire_splice_rejects_mismatched_txid_fee_unexpected_vin_or_wrong_hash() -> Tes
         fee_zat: Some(20_000),
         transparent_inputs: vec![t_in(22, 1)],
         transparent_outputs: vec![t_out(75_000, 0x56)],
+        post_quantum_inputs: Vec::new(),
+        post_quantum_outputs: Vec::new(),
     }];
     assert!(matches!(
         splice_compact_block_wire(
@@ -2488,6 +2498,7 @@ fn prost_sapling_plus_transparent_oracle(block: &CompactBlock) -> TestOutcome<En
                 ironwood_actions: Vec::new(),
                 transparent_inputs: tx.data.transparent_inputs.clone(),
                 transparent_outputs: tx.data.transparent_outputs.clone(),
+                ..CompactTransactionData::default()
             },
         };
         let (vin, vout) = prost_transparent_parts(&filtered_tx);
@@ -2524,6 +2535,8 @@ fn prost_sapling_plus_transparent_oracle(block: &CompactBlock) -> TestOutcome<En
             ironwood_actions: Vec::new(),
             vin,
             vout,
+            pq_vin: Vec::new(),
+            pq_vout: Vec::new(),
         });
     }
     let meta = block.chain_metadata();
@@ -3330,6 +3343,8 @@ fn build_exact_max_incompressible_record(
                 value_zat: 50_000,
                 script_pub_key: vec![0_u8; probe_len],
             }],
+            post_quantum_inputs: Vec::new(),
+            post_quantum_outputs: Vec::new(),
         }],
         canonical_metadata: None,
     };
@@ -4000,6 +4015,8 @@ fn rejected_first_record_allows_retry_with_corrected_prev_hash() -> TestOutcome 
                 fee_zat: Some(1_000),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: vec![t_out(50_000, 0x22)],
+                post_quantum_inputs: Vec::new(),
+                post_quantum_outputs: Vec::new(),
             },
             CompactTransparentSupplementTx {
                 index: 1,
@@ -4007,6 +4024,8 @@ fn rejected_first_record_allows_retry_with_corrected_prev_hash() -> TestOutcome 
                 fee_zat: Some(0),
                 transparent_inputs: Vec::new(),
                 transparent_outputs: vec![t_out(100_000, 0x11)],
+                post_quantum_inputs: Vec::new(),
+                post_quantum_outputs: Vec::new(),
             },
         ],
         canonical_metadata: None,
@@ -4899,6 +4918,8 @@ fn reconstruct_canonical_block_facts_rejects_inconsistent_records() -> TestOutco
         fee_zat: Some(0),
         transparent_inputs: Vec::new(),
         transparent_outputs: vec![t_out(1, 0x01)],
+        post_quantum_inputs: Vec::new(),
+        post_quantum_outputs: Vec::new(),
     });
     assert_reconstruct_rejects_integrity(&header, extra_sup, Some(base_meta.clone()));
 
@@ -5004,5 +5025,149 @@ fn store_supplement_wrappers_preserve_store_error_type_via_question_mark()
             },
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_shielded_and_pq_coinbase_with_unknown_fee_and_decoupled_pq_row_flag() -> TestOutcome {
+    use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
+
+    let height = BlockHeight::new(133);
+    let block_hash = det_block_hash(133);
+    let prev_hash = det_block_hash(132);
+    let identity = BlockEnvelopeIdentity {
+        height,
+        block_hash_wire: encode_internal_block_hash(block_hash),
+        prev_hash_wire: encode_internal_block_hash(prev_hash),
+        block_time: 1_774_670_133,
+    };
+
+    // Mixed shielded + PQ coinbase with fee_zat = None must stay in Tag 1, and set ONLY
+    // ROW_FLAG_HAS_PQ_TRANSPARENT (0x08), keeping ROW_FLAG_HAS_TRANSPARENT (0x01) unset.
+    let coinbase_block = CompactBlock::new(
+        BlockId::new(height, block_hash),
+        prev_hash,
+        identity.block_time,
+        vec![CompactTransaction {
+            index: 0,
+            transaction_id: det_txid(133),
+            data: CompactTransactionData {
+                fee_zat: None,
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment: [0x21; 32],
+                    ephemeral_key: [0x22; 32],
+                    ciphertext: [0x23; 52],
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 312_500_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0x31; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+        }],
+        CompactChainMetadata {
+            sapling_commitment_tree_size: 0,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    )?;
+    let sup = transparent_supplement_from_compact(&coinbase_block);
+    assert_eq!(sup.len(), 1);
+    let record = BlockSupplementRecord {
+        transparent_transactions: sup,
+        canonical_metadata: None,
+    };
+    let (encoded, row_flags) = encode_block_record(identity, &record)?;
+    assert_eq!(row_flags, 0x08);
+
+    // Mismatched row flags (missing 0x08, or spuriously setting 0x01) must fail closed.
+    assert!(decode_block_record(&encoded, identity, 0x00).is_err());
+    assert!(decode_block_record(&encoded, identity, 0x01).is_err());
+    assert!(decode_block_record(&encoded, identity, 0x09).is_err());
+
+    // Corrupt/truncated PQ trailer inside Tag 1 must fail closed.
+    let mut truncated_tag1 = encoded[..encoded.len() - 10].to_vec();
+    // Adjust Tag 1 section payload length header at offset 74+2+2+1 = 79 so frame parses into Tag 1.
+    let new_sec_len = u32::try_from(truncated_tag1.len() - 83)?;
+    truncated_tag1[79..83].copy_from_slice(&new_sec_len.to_be_bytes());
+    assert!(decode_block_record(&truncated_tag1, identity, row_flags).is_err());
+    Ok(())
+}
+
+#[test]
+fn unknown_pq_supplement_row_flag_fails_closed() -> TestOutcome {
+    use zinder_core::{CompactSaplingOutput, PostQuantumOutput};
+
+    let height = BlockHeight::new(133);
+    let block_hash = det_block_hash(133);
+    let prev_hash = det_block_hash(132);
+    let coinbase_block = CompactBlock::new(
+        BlockId::new(height, block_hash),
+        prev_hash,
+        1_774_670_133,
+        vec![CompactTransaction {
+            index: 0,
+            transaction_id: det_txid(133),
+            data: CompactTransactionData {
+                fee_zat: None,
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment: [0x21; 32],
+                    ephemeral_key: [0x22; 32],
+                    ciphertext: [0x23; 52],
+                }],
+                post_quantum_outputs: vec![PostQuantumOutput {
+                    value_zat: 312_500_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: [0x31; 32],
+                }],
+                ..CompactTransactionData::default()
+            },
+        }],
+        CompactChainMetadata {
+            sapling_commitment_tree_size: 0,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    )?;
+    let record = BlockSupplementRecord {
+        transparent_transactions: transparent_supplement_from_compact(&coinbase_block),
+        canonical_metadata: None,
+    };
+    let (mut bad_segment, mut seg_identity) = build_synthetic_segment_bytes(
+        height.value(),
+        &[(coinbase_block, record)],
+        SupplementCompressionCodec::None,
+        16,
+    )?;
+    let header = SegmentHeader::decode_unchecked(bad_segment[..HEADER_LEN].try_into()?)?;
+    let row_off = usize::try_from(header.row_index_offset())?;
+    let mut row = DecodedRowIndexEntry::decode(
+        bad_segment[row_off..row_off + ROW_INDEX_ENTRY_LEN].try_into()?,
+    )?;
+    row.row_flags = 0x10;
+    bad_segment[row_off..row_off + ROW_INDEX_ENTRY_LEN].copy_from_slice(&row.encode());
+    let payload_end = bad_segment.len() - TRAILER_LEN;
+    let sha256: [u8; 32] = Sha256::digest(&bad_segment[..payload_end]).into();
+    bad_segment[payload_end..].copy_from_slice(&sha256);
+    let chunk_index_offset = usize::try_from(header.chunk_index_offset())?;
+    let mut index_digest = Sha256::new();
+    index_digest.update(&bad_segment[..HEADER_LEN]);
+    index_digest.update(&bad_segment[chunk_index_offset..]);
+    seg_identity.sha256 = sha256;
+    seg_identity.index_sha256 = index_digest.finalize().into();
+    let dir = TempDir::new()?;
+    let sup_path = dir.path().join("bad-flag.zstsup01");
+    std::fs::write(&sup_path, &bad_segment)?;
+    assert!(
+        SettledSupplementSegmentReader::open(
+            &sup_path,
+            &seg_identity,
+            SettledSupplementSegmentOpenOptions::default(),
+        )
+        .is_err()
+    );
     Ok(())
 }

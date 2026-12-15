@@ -486,9 +486,9 @@ message CompactTransaction {
 
 // Wallet scan fields shared by mined and mempool transactions.
 //
-// Compact data carries shielded and transparent script parts only. A wallet
-// that tracks post-quantum coins reads them through the transparent-address
-// methods, which serve script and post-quantum coins alike.
+// From contract revision 22, unfiltered reads also carry
+// `post_quantum_inputs` and `post_quantum_outputs` and retain transactions that
+// have only post-quantum transparent inputs or outputs.
 message CompactTransactionData {
   // Transaction fee in zatoshis when known. Absence means unknown and MUST
   // NOT be interpreted as a zero fee.
@@ -507,15 +507,21 @@ message CompactTransactionData {
   // from Orchard even though both pools share the compact action shape.
   repeated CompactShieldedAction ironwood_actions = 5;
 
-  // Transparent script inputs in consensus transaction order. Post-quantum
-  // inputs of a version 7 transaction are absent; read them through the
-  // transparent-address methods.
+  // Transparent script inputs in consensus transaction order.
   repeated CompactTransparentInput transparent_inputs = 6;
 
-  // Transparent script outputs in consensus transaction order. Post-quantum
-  // outputs of a version 7 transaction are absent; read them through the
-  // transparent-address methods.
+  // Transparent script outputs in consensus transaction order.
   repeated CompactTransparentOutput transparent_outputs = 7;
+
+  // Post-quantum transparent inputs of a version 7 transaction in consensus
+  // transaction order. Returned when `pool_types` is empty; `CompactPool` has
+  // no post-quantum selector, so explicit pool filters omit these inputs.
+  repeated CompactTransparentInput post_quantum_inputs = 8;
+
+  // Post-quantum transparent outputs of a version 7 transaction in consensus
+  // transaction order. Returned when `pool_types` is empty; `CompactPool` has
+  // no post-quantum selector, so explicit pool filters omit these outputs.
+  repeated CompactPostQuantumOutput post_quantum_outputs = 9;
 }
 
 message CompactSaplingSpend {
@@ -565,7 +571,25 @@ message CompactTransparentOutput {
   bytes script_pub_key = 2;
 }
 
+message CompactPostQuantumOutput {
+  // Output value in zatoshis.
+  uint64 value_zat = 1;
+
+  // ZIP 273 post-quantum output format byte.
+  uint32 format = 2;
+
+  // Signature scheme byte within `format`.
+  uint32 scheme = 3;
+
+  // Script body commitment as exactly 32 bytes.
+  bytes commitment = 4;
+}
+
 // Pool whose scan fields a compact block stream includes.
+//
+// `CompactPool` has no post-quantum transparent variant; callers must leave
+// `pool_types` empty to receive `post_quantum_inputs` and
+// `post_quantum_outputs` on `ChainIndex` compact reads.
 enum CompactPool {
   COMPACT_POOL_UNSPECIFIED = 0;
   COMPACT_POOL_SAPLING = 1;
@@ -598,8 +622,10 @@ message CompactBlocksInRangeRequest {
   // name the same epoch. Servers advertise `chain.read.visible_tip_pin_v1`.
   optional BlockTip at_visible_tip = 5;
 
-  // Pools to include. Empty includes every pool. Ascending requests without
-  // this field work on endpoints that advertise only the v2 capability.
+  // Pools to include. Empty includes every pool, including post-quantum
+  // transparent fields. Non-empty filters retain only the listed
+  // `CompactPool` variants and omit post-quantum fields. Ascending requests
+  // without this field work on endpoints that advertise only the v2 capability.
   repeated CompactPool pool_types = 4;
 }
 

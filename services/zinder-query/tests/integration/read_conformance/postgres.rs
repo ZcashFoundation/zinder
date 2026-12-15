@@ -45,6 +45,7 @@ use zinder_query::{
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::{
     CanonicalBaseline, ChainFixture, canonical_live_blocks, postgres::drop_test_schema,
+    sample_regtest_upgrade_activations,
 };
 
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
@@ -54,7 +55,9 @@ use super::{
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
-    follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
+    follow_blocks_conformance,
+    rocksdb::RocksDbReaderHarness,
+    shared_reader_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
     store_lineage_conformance, wallet_reader_conformance,
 };
@@ -77,6 +80,29 @@ pub(crate) struct PostgresReaderHarness {
     // Declared last, so the writer's connections close before the schema is
     // dropped.
     schema: TestSchema,
+}
+
+/// The `PostgreSQL` and `RocksDB` readers of one published baseline.
+struct PublishedReaders {
+    postgres: PostgresCanonicalReader,
+    rocksdb: <RocksDbReaderHarness as ReaderHarness>::Canonical,
+    // Declared after the readers, so each reader closes before its store.
+    _postgres_harness: PostgresReaderHarness,
+    _rocksdb_harness: RocksDbReaderHarness,
+}
+
+impl PublishedReaders {
+    fn publish(baseline: &CanonicalBaseline<'_>) -> eyre::Result<Self> {
+        let activations = sample_regtest_upgrade_activations();
+        let mut postgres_harness = PostgresReaderHarness::publish(baseline, &activations)?;
+        let mut rocksdb_harness = RocksDbReaderHarness::publish(baseline, &activations)?;
+        Ok(Self {
+            postgres: postgres_harness.canonical_reader()?,
+            rocksdb: rocksdb_harness.canonical_reader()?,
+            _postgres_harness: postgres_harness,
+            _rocksdb_harness: rocksdb_harness,
+        })
+    }
 }
 
 impl ReaderHarness for PostgresReaderHarness {
@@ -404,15 +430,29 @@ impl UnbuiltStore {
         baseline: &CanonicalBaseline<'_>,
         activations: &NetworkUpgradeActivations,
     ) -> eyre::Result<PostgresReaderHarness> {
+        self.build_with_segment_blocks(
+            baseline,
+            activations,
+            zinder_store::DEFAULT_SETTLED_SEGMENT_BLOCKS,
+        )
+    }
+
+    fn build_with_segment_blocks(
+        self,
+        baseline: &CanonicalBaseline<'_>,
+        activations: &NetworkUpgradeActivations,
+        segment_blocks: u32,
+    ) -> eyre::Result<PostgresReaderHarness> {
         let Self { segments, schema } = self;
         let inputs = baseline.writer_inputs(activations)?;
         let blob_store: Arc<dyn SegmentBlobStore> =
             Arc::new(FsSegmentBlobStore::open(segments.path())?);
-        let config = PostgresWriterConfig::new(
+        let mut config = PostgresWriterConfig::new(
             schema.pool_config(),
             Arc::clone(&blob_store),
             "read-conformance",
         );
+        config.segment_blocks = segment_blocks;
         let writer = block_on(async {
             let mut builder = PostgresCanonicalBuilder::begin_construction(
                 config,
@@ -689,8 +729,10 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod chain_index_mempool;
+mod compact_block_ranges;
 mod cursor_history;
 mod live_pages;
+mod range_work;
 mod served_runtime;
 mod stalled_open;
 mod store_damage;

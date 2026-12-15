@@ -99,11 +99,11 @@ shielding spends use fresh randomness.
    update the tested versions in
    [Upgrading the node](upgrading-the-node.md).
 
-## Refresh the NU8 draft fixture
+## Refresh the NU8 fixture
 
-Advance the `zebra-chain` and librustzcash pre-release pins in `Cargo.toml`
+Advance the `zebra-chain` and librustzcash pins in `Cargo.toml`
 and `Cargo.lock` together with a capture from a Zakura node that implements the
-same draft. The
+same NU8 encoding. The
 [node source boundary](../architecture/node-source-boundary.md#decoding-blocks-and-transactions)
 lists the version group and refusal rules.
 
@@ -116,10 +116,10 @@ lists the version group and refusal rules.
    branches. Preserve the large post-quantum spend case.
 2. Update the version 7 refusal classifier and its tests in
    `crates/zinder-source/src/decode/v7_refusal.rs` and
-   `crates/zinder-source/src/decode/nu8_tests.rs` if the draft changes.
+   `crates/zinder-source/src/decode/nu8_tests.rs` if the NU8 format changes.
    Check the branch and format expectations in
    `crates/zinder-core/src/wire/version_group_id.rs` and
-   `crates/zinder-source/src/decode/error.rs`. Check the draft reference in
+   `crates/zinder-source/src/decode/error.rs`. Check the version 7 reference in
    `crates/zinder-source/src/decode.rs` and
    [the node source boundary](../architecture/node-source-boundary.md#decoding-blocks-and-transactions).
    If the group ID, branch, or bundle encoding changes, review the pending
@@ -151,4 +151,4 @@ lists the version group and refusal rules.
    stub response in `services/zinder-ingest/tests/integration/nu8_comparison.rs`.
    Run `scripts/test-verify-nu8-regtest.sh` and the
    [live NU8 verification](testing.md#nu8-regtest-verification) with the
-   same draft node.
+   matching NU8 node.
