@@ -1,7 +1,0 @@
-kind: changed
-body: The wallet projector writes each following transition without waiting for its write-ahead log to reach the disk, and syncs the log right after it records the transition, so wallet readers can see a new block one log sync sooner. Every transition first syncs an earlier one still pending, so at most one is unsynced; a host crash can lose only that one, and following replays it from the canonical store.
-time: 2026-12-13T09:54:55Z
-custom:
-    Bump: patch
-    PR: "1186"
-    Upgrade: compatible

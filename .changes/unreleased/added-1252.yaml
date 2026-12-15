@@ -1,7 +1,0 @@
-kind: added
-body: Host an optional Mainnet PIR replica with Docker Compose. Check host resources, verify encrypted queries with public fixtures, and keep the wallet endpoint separate from normal sync.
-time: 2026-12-13T20:16:39.04028746Z
-custom:
-    Bump: minor
-    PR: "1252"
-    Upgrade: compatible
