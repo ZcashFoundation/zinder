@@ -821,7 +821,7 @@ async fn append_reorg_and_settlement_match_reference_store_across_all_seven_fami
     let mut pg_store = PostgresWalletStore::initialize_checkpointed(
         pool_cfg.clone(),
         ref_store.read_control()?,
-        Some(fence.clone()),
+        fence.clone(),
     )
     .await?;
     let probe_keys = ref_store.collect_probe_keys(&chain, 100..=105);
@@ -1160,7 +1160,7 @@ async fn stale_expected_generation_and_fence_failures_leave_no_partial_rows() ->
     let mut pg_store = PostgresWalletStore::initialize_checkpointed(
         pool_cfg.clone(),
         ref_store.read_control()?,
-        Some(fence.clone()),
+        fence.clone(),
     )
     .await?;
 
@@ -1386,12 +1386,9 @@ async fn single_repeatable_read_transaction_and_settled_chunk_packing() -> Resul
 
     let mut ref_store =
         ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 8)?;
-    let mut pg_store = PostgresWalletStore::initialize_checkpointed(
-        pool_cfg,
-        ref_store.read_control()?,
-        Some(fence),
-    )
-    .await?;
+    let mut pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
 
     let target_script = p2pkh_script(0x77);
     let target_lock_hash = TransparentLockHash::of_script_pub_key(&target_script);
@@ -1557,10 +1554,392 @@ async fn verify_settled_chunks_as_reader(
             let bal_ref = ref_clone.read_address_balance(target_lock_hash)?;
             assert_eq!(bal_pg, bal_ref);
             assert_eq!(bal_pg.map(|bal| bal.balance_zat), Some(1_350));
+            // Verify misses past the final packed entry in chunk 1 (101, 130) and
+            // past the final chunk at (102, 5) return None cleanly.
+            for (miss_h, miss_idx) in [(101_u32, 130_u32), (102_u32, 5_u32), (102_u32, 99_u32)] {
+                let miss_key = WalletAddressTransactionKey::new(
+                    target_lock_hash,
+                    BlockHeight::new(miss_h),
+                    miss_idx,
+                );
+                assert_eq!(txn_view.read_address_transaction(miss_key)?, None);
+            }
             let _ = WALLET_STORE_CONTROL_KEY;
             Ok(())
         })?;
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn read_control_refuses_historical_pin() -> Result<()> {
+    let harness = PgStoreHarness::setup("hist_ctrl").await?;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+
+    let chain = build_fixture_chain();
+    let epoch_id = ChainEpochId::new(1);
+    let checkpoint_tip = replay_block_id(&chain.checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&chain.checkpoint])?;
+    let limits = transition_limits()?;
+
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 3)?;
+    let wrong_fence = PostgresWalletWriterFence::new("wrong-projector", fence.lease_term);
+    let unfenced_init = PostgresWalletStore::initialize_checkpointed(
+        pool_cfg.clone(),
+        ref_store.read_control()?,
+        wrong_fence,
+    )
+    .await;
+    assert!(matches!(
+        unfenced_init,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+
+    let pg_store = PostgresWalletStore::initialize_checkpointed(
+        pool_cfg.clone(),
+        ref_store.read_control()?,
+        fence,
+    )
+    .await?;
+    let _pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(102)),
+            blocks: vec![chain.block_101.clone(), chain.block_102_a.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_a],
+            settled_tip: checkpoint_tip,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+
+    assert_historical_pin_read_control_refused(&pool_cfg, &chain).await?;
+    harness.cleanup().await
+}
+
+async fn assert_historical_pin_read_control_refused(
+    pool_cfg: &PostgresPoolConfig,
+    chain: &FixtureChain,
+) -> Result<()> {
+    let tip_101 = replay_block_id(&chain.block_101);
+    let tip_102_a = replay_block_id(&chain.block_102_a);
+    let hist_snap =
+        PostgresWalletSnapshot::open_at_tip(pool_cfg.clone(), Network::ZcashRegtest, tip_101)
+            .await?;
+    let curr_snap = PostgresWalletSnapshot::open(pool_cfg.clone(), Network::ZcashRegtest).await?;
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let ctrl = curr_snap.read_control()?;
+        let WalletProjectionBuildState::Ready(ready) = ctrl.build_state else {
+            return Err(eyre!("expected READY control"));
+        };
+        assert_eq!(ready.source_position.tip, tip_102_a);
+
+        // Historical pin still answers point reads, but refuses read_control.
+        assert_eq!(
+            hist_snap.read_block_hash(BlockHeight::new(101))?,
+            Some(WalletBlockHash::new(tip_101))
+        );
+        assert!(matches!(
+            hist_snap.read_control(),
+            Err(PostgresStoreError::InvalidRequest { .. })
+        ));
+        let txn_err = hist_snap.read_transaction(|txn_view| txn_view.read_control());
+        assert!(matches!(
+            txn_err,
+            Err(PostgresStoreError::InvalidRequest { .. })
+        ));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn prune_displaced_live_blocks_respects_fence_grace_period_and_settled_tip() -> Result<()> {
+    let harness = PgStoreHarness::setup("prune_store").await?;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+
+    let chain = build_fixture_chain();
+    let epoch_id = ChainEpochId::new(1);
+    let checkpoint_tip = replay_block_id(&chain.checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&chain.checkpoint])?;
+
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 4)?;
+    let pg_store = PostgresWalletStore::initialize_checkpointed(
+        pool_cfg,
+        ref_store.read_control()?,
+        fence.clone(),
+    )
+    .await?;
+
+    let (mut pg_store, block_103_a) =
+        setup_displaced_prune_blocks(pg_store, &mut ref_store, &chain, epoch_id).await?;
+
+    verify_prune_semantics(&harness, &mut pg_store, &fence, &chain, &block_103_a).await?;
+    harness.cleanup().await
+}
+
+fn build_block_103_a() -> ValidatedCanonicalBlockReplay {
+    let tx_103_a = TransactionId::from_bytes([0x39; 32]);
+    test_replay_block(
+        103,
+        [0xb2; 32],
+        [0xa3; 32],
+        vec![test_tx(
+            tx_103_a,
+            true,
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::COINBASE_SENTINEL,
+            )],
+            Vec::new(),
+            vec![TransparentOutputFact::script(0, 275, p2sh_script(0x23))],
+        )],
+    )
+}
+
+async fn setup_displaced_prune_blocks(
+    mut pg_store: PostgresWalletStore,
+    ref_store: &mut ReferenceWalletStore,
+    chain: &FixtureChain,
+    epoch_id: ChainEpochId,
+) -> Result<(PostgresWalletStore, ValidatedCanonicalBlockReplay)> {
+    let checkpoint_tip = replay_block_id(&chain.checkpoint);
+    let limits = transition_limits()?;
+
+    // Append 101 + 102_a, then reorg to 102_b + 103_a (displacing 102_a).
+    pg_store = run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(102)),
+            blocks: vec![chain.block_101.clone(), chain.block_102_a.clone()],
+            prefix_for_digest: &[&chain.checkpoint, &chain.block_101, &chain.block_102_a],
+            settled_tip: checkpoint_tip,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+
+    let block_103_a = build_block_103_a();
+    pg_store = run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: Some(BlockHeightRange::inclusive(
+                BlockHeight::new(102),
+                BlockHeight::new(102),
+            )),
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(102), BlockHeight::new(103)),
+            blocks: vec![chain.block_102_b.clone(), block_103_a.clone()],
+            prefix_for_digest: &[
+                &chain.checkpoint,
+                &chain.block_101,
+                &chain.block_102_b,
+                &block_103_a,
+            ],
+            settled_tip: checkpoint_tip,
+            source_gen: 3,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await?;
+
+    // Reorg 103_a -> 103_b + 104 while settling through 102_b.
+    // Displaced 102_a is at height <= settled_tip (102); displaced 103_a is > settled_tip.
+    pg_store = run_transition_step(
+        pg_store,
+        ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: Some(BlockHeightRange::inclusive(
+                BlockHeight::new(103),
+                BlockHeight::new(103),
+            )),
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(103), BlockHeight::new(104)),
+            blocks: vec![chain.block_103.clone(), chain.block_104.clone()],
+            prefix_for_digest: &[
+                &chain.checkpoint,
+                &chain.block_101,
+                &chain.block_102_b,
+                &chain.block_103,
+                &chain.block_104,
+            ],
+            settled_tip: replay_block_id(&chain.block_102_b),
+            source_gen: 4,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Full,
+            limits,
+        },
+    )
+    .await?;
+
+    Ok((pg_store, block_103_a))
+}
+
+async fn verify_prune_semantics(
+    harness: &PgStoreHarness,
+    pg_store: &mut PostgresWalletStore,
+    fence: &PostgresWalletWriterFence,
+    chain: &FixtureChain,
+    block_103_a: &ValidatedCanonicalBlockReplay,
+) -> Result<()> {
+    let pool_cfg = harness.pool_config();
+    let hash_102_a = replay_block_id(&chain.block_102_a).hash.as_bytes();
+    let hash_103_a = replay_block_id(block_103_a).hash.as_bytes();
+
+    // Age both displaced blocks past a 60s grace period.
+    harness
+        .client
+        .execute_typed(
+            &format!(
+                "UPDATE {}.live_block
+                 SET displaced_at = clock_timestamp() - interval '120 seconds'
+                 WHERE block_hash = ANY($1::bytea[])",
+                harness.wallet_schema
+            ),
+            &[(
+                &vec![hash_102_a.as_slice(), hash_103_a.as_slice()],
+                Type::BYTEA_ARRAY,
+            )],
+        )
+        .await?;
+
+    // Missing fence and expired lease must fail with WriterFenceLost without deleting anything.
+    pg_store.set_writer_fence(None);
+    assert!(matches!(
+        pg_store
+            .prune_displaced_live_blocks(Duration::from_secs(60))
+            .await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    harness
+        .client
+        .batch_execute(&format!(
+            "UPDATE {}.wallet_writer_fence
+             SET lease_expires_at = clock_timestamp() - interval '10 seconds'
+             WHERE id = 1",
+            harness.wallet_schema
+        ))
+        .await?;
+    pg_store.set_writer_fence(Some(fence.clone()));
+    assert!(matches!(
+        pg_store
+            .prune_displaced_live_blocks(Duration::from_secs(60))
+            .await,
+        Err(PostgresStoreError::WriterFenceLost { .. })
+    ));
+    assert_live_block_and_deltas_present(&harness.client, &harness.wallet_schema, &hash_102_a)
+        .await?;
+
+    // Reclaim a live lease. A long grace period prunes nothing; a 60s grace
+    // period prunes only 102_a (height <= settled_tip), keeping 103_a (> settled_tip)
+    // and active live blocks.
+    let live_fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    pg_store.set_writer_fence(Some(live_fence));
+    assert_eq!(
+        pg_store
+            .prune_displaced_live_blocks(Duration::from_secs(3600))
+            .await?,
+        0
+    );
+    assert_eq!(
+        pg_store
+            .prune_displaced_live_blocks(Duration::from_secs(60))
+            .await?,
+        1
+    );
+
+    assert_live_block_and_deltas_gone(&harness.client, &harness.wallet_schema, &hash_102_a).await?;
+    assert_live_block_and_deltas_present(&harness.client, &harness.wallet_schema, &hash_103_a)
+        .await?;
+    let active_heights: Vec<i64> = harness
+        .client
+        .query_typed(
+            &format!(
+                "SELECT height FROM {}.live_block WHERE displaced = FALSE ORDER BY height ASC",
+                harness.wallet_schema
+            ),
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(active_heights, vec![103, 104]);
+    Ok(())
+}
+
+async fn assert_live_block_and_deltas_present(
+    client: &Client,
+    schema: &str,
+    block_hash: &[u8; 32],
+) -> Result<()> {
+    let block_cnt: i64 = client
+        .query_typed_one(
+            &format!("SELECT COUNT(*) FROM {schema}.live_block WHERE block_hash = $1"),
+            &[(&block_hash.as_slice(), Type::BYTEA)],
+        )
+        .await?
+        .get(0);
+    assert_eq!(block_cnt, 1);
+    let created_cnt: i64 = client
+        .query_typed_one(
+            &format!("SELECT COUNT(*) FROM {schema}.live_created_output WHERE block_hash = $1"),
+            &[(&block_hash.as_slice(), Type::BYTEA)],
+        )
+        .await?
+        .get(0);
+    assert!(created_cnt > 0);
+    Ok(())
+}
+
+async fn assert_live_block_and_deltas_gone(
+    client: &Client,
+    schema: &str,
+    block_hash: &[u8; 32],
+) -> Result<()> {
+    for table in [
+        "live_block",
+        "live_created_output",
+        "live_spent_output",
+        "live_address_transaction",
+        "live_address_balance_delta",
+    ] {
+        let cnt: i64 = client
+            .query_typed_one(
+                &format!("SELECT COUNT(*) FROM {schema}.{table} WHERE block_hash = $1"),
+                &[(&block_hash.as_slice(), Type::BYTEA)],
+            )
+            .await?
+            .get(0);
+        assert_eq!(
+            cnt, 0,
+            "expected {table} rows for pruned block to be cascaded"
+        );
+    }
+    Ok(())
 }

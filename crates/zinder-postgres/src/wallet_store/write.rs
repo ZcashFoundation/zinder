@@ -17,7 +17,7 @@ use crate::wallet_schema::{
     BUILD_STATE_BUILDING, BUILD_STATE_READY, WALLET_ADDRESS_TX_CHUNK_ENTRIES,
     WALLET_PACKED_ENTRY_BYTES, WALLET_SCHEMA_FORMAT_VERSION, WALLET_STORE_IDENTITY_STR,
     WALLET_VALUE_ENCODING_VERSION, admit_live_block_sql, displace_live_blocks_sql,
-    require_empty_wallet_store,
+    prune_displaced_live_blocks_sql, require_empty_wallet_store,
 };
 use crate::wallet_store::PostgresWalletWriterFence;
 use crate::wallet_store::codec::{
@@ -144,16 +144,14 @@ pub(crate) async fn verify_wallet_writer_fence_txn(
 pub(crate) async fn initialize_checkpointed_wallet_store(
     pool: &PostgresClientPool,
     control: &WalletStoreControlRecord,
-    fence: Option<&PostgresWalletWriterFence>,
+    fence: &PostgresWalletWriterFence,
 ) -> Result<(), PostgresStoreError> {
     let schema = pool.schema_name().to_owned();
     let control = control.clone();
-    let fence = fence.cloned();
+    let fence = fence.clone();
     pool.with_write_transaction("initializing checkpointed wallet store", move |txn| {
         Box::pin(async move {
-            if let Some(ref f) = fence {
-                verify_wallet_writer_fence_txn(&txn, &schema, f).await?;
-            }
+            verify_wallet_writer_fence_txn(&txn, &schema, &fence).await?;
             require_empty_wallet_store(&txn, &schema).await?;
             insert_control_row(&txn, &schema, &control).await?;
             if let WalletProjectionBuildState::Ready(ready) = &control.build_state {
@@ -172,6 +170,81 @@ pub(crate) async fn initialize_checkpointed_wallet_store(
                 })?;
             }
             Ok((txn, ()))
+        })
+    })
+    .await
+}
+
+const MAX_PRUNE_GRACE_SECS: u64 = 100 * 365 * 86_400;
+
+pub(crate) async fn prune_displaced_live_blocks_with_grace(
+    pool: &PostgresClientPool,
+    grace_period: Duration,
+    fence: Option<&PostgresWalletWriterFence>,
+) -> Result<u64, PostgresStoreError> {
+    let fence = fence
+        .ok_or_else(|| PostgresStoreError::WriterFenceLost {
+            expected_term: 0,
+            reason: "wallet writer fence is required to prune displaced live blocks".to_owned(),
+        })?
+        .clone();
+    let grace_secs = grace_period.as_secs_f64();
+    if !grace_secs.is_finite() || grace_period.as_secs() > MAX_PRUNE_GRACE_SECS {
+        return Err(PostgresStoreError::InvalidRequest {
+            reason: format!("invalid displaced-block prune grace period: {grace_period:?}"),
+        });
+    }
+    let schema = pool.schema_name().to_owned();
+    let prune_sql = prune_displaced_live_blocks_sql(&schema)?;
+    let term_i64 = u64_to_i64(fence.lease_term, "lease_term")?;
+    pool.with_write_transaction("pruning displaced wallet live blocks", move |txn| {
+        Box::pin(async move {
+            verify_wallet_writer_fence_txn(&txn, &schema, &fence).await?;
+            let ctrl_row = txn
+                .query_typed_opt(
+                    &format!(
+                        "SELECT build_state FROM {schema}.wallet_control WHERE id = 1 FOR SHARE"
+                    ),
+                    &[],
+                )
+                .await
+                .map_err(|err| {
+                    PostgresStoreError::sql("checking wallet_control before prune", &err)
+                })?
+                .ok_or_else(|| PostgresStoreError::StoreNotReady {
+                    schema: schema.clone(),
+                })?;
+            if ctrl_row.get::<_, i16>(0) != BUILD_STATE_READY {
+                return Err(PostgresStoreError::StoreNotReady {
+                    schema: schema.clone(),
+                });
+            }
+            let cutoff: std::time::SystemTime = txn
+                .query_typed_one(
+                    "SELECT clock_timestamp() - make_interval(secs => $1)",
+                    &[(&grace_secs, Type::FLOAT8)],
+                )
+                .await
+                .map_err(|err| {
+                    PostgresStoreError::sql("computing displaced block prune cutoff", &err)
+                })?
+                .get(0);
+            let rows = txn
+                .query_typed(
+                    &prune_sql,
+                    &[
+                        (&fence.owner_id, Type::TEXT),
+                        (&term_i64, Type::INT8),
+                        (&cutoff, Type::TIMESTAMPTZ),
+                    ],
+                )
+                .await
+                .map_err(|err| {
+                    PostgresStoreError::sql("pruning displaced live_block rows", &err)
+                })?;
+            u64::try_from(rows.len())
+                .map(|count| (txn, count))
+                .map_err(|_| PostgresStoreError::wallet_corrupt("pruned live_block count overflow"))
         })
     })
     .await

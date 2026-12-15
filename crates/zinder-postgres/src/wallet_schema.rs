@@ -510,19 +510,22 @@ pub fn settled_unspent_outputs_by_address_sql(
     ))
 }
 
-/// Renders the SQL statement that prunes expired displaced live blocks while
-/// verifying the writer lease in `wallet_writer_fence`.
+/// Renders the SQL statement that prunes expired displaced live blocks at or
+/// below `wallet_control.settled_tip_height` while verifying the writer lease
+/// in `wallet_writer_fence`.
 pub fn prune_displaced_live_blocks_sql(wallet_schema: &str) -> Result<String, PostgresStoreError> {
     let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
     Ok(format!(
         "DELETE FROM {wallet}.live_block AS lb \
-         USING {wallet}.wallet_writer_fence AS fence \
+         USING {wallet}.wallet_writer_fence AS fence, {wallet}.wallet_control AS ctrl \
          WHERE fence.id = 1 \
            AND fence.owner_id = $1 \
            AND fence.lease_term = $2 \
            AND fence.lease_expires_at >= clock_timestamp() \
+           AND ctrl.id = 1 \
            AND lb.displaced = TRUE \
            AND lb.displaced_at < $3 \
+           AND lb.height <= ctrl.settled_tip_height \
          RETURNING lb.block_hash;"
     ))
 }
@@ -1614,7 +1617,9 @@ mod tests {
         assert!(!addr_sql.contains("INNER JOIN"));
 
         assert!(prune_sql.contains("USING w_s.wallet_writer_fence AS fence"));
+        assert!(prune_sql.contains("w_s.wallet_control AS ctrl"));
         assert!(prune_sql.contains("fence.lease_expires_at >= clock_timestamp()"));
+        assert!(prune_sql.contains("lb.height <= ctrl.settled_tip_height"));
         assert!(WALLET_REQUIRED_TABLES.contains(&"wallet_writer_fence"));
         Ok(())
     }

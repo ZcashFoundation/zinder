@@ -1190,3 +1190,27 @@ processing the current one, within the remaining response byte budget.
 Trace events under `zinder::postgres` report settled range cache hits and
 misses. The `zinder::segment_store` target reports S3-compatible range GET
 attempts, including retries.
+
+### PostgreSQL wallet projection
+
+The `zinder-postgres` wallet schema (`WALLET_SCHEMA_FORMAT_VERSION = 6`)
+stores settled state in `settled_*` tables and unsettled or displaced live
+blocks in `live_block` with `ON DELETE CASCADE` child deltas. Each `live_block`
+row carries `source_sequence_digest_before`, `source_sequence_digest_after`, and
+`same_block_created_outpoints` so `PostgresWalletSnapshot` can reconstruct
+`WalletReorgUndo` rows without storing a separate undo table.
+
+`PostgresWalletSnapshot` opens at the current READY `source_tip` (`open`) or at
+a retained historical or displaced tip (`open_at_tip`), and `PostgresWalletStore`
+wraps it with a `PostgresWalletWriterFence` for `WalletTransitionStore` writes,
+fenced `initialize_checkpointed`, and `prune_displaced_live_blocks` (which
+deletes only displaced rows at `height <= settled_tip_height` past the grace
+period). Every read runs in a `REPEATABLE READ READ ONLY` transaction that
+verifies the pinned fork back to `settled_tip`; separate snapshot calls do not
+share one database snapshot, so multi-read planning must go through
+`read_transaction` (which can retry once on `SQLSTATE 40001`). `read_control`
+supports only snapshots admitted at the current tip and refuses historical pins
+with `PostgresStoreError::InvalidRequest`. Wallet adapter failures surface as
+`PostgresStoreError::WalletContract`, `WalletSnapshotInvalidated`,
+`WalletWriterGenerationMismatch`, `WalletTransitionRejected`, and
+`WalletProjectionCorrupt`.

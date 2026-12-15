@@ -924,6 +924,7 @@ async fn seed_prune_fixture(
     wallet_schema: &str,
     hashes: [[u8; 32]; 3],
 ) -> Result<SystemTime> {
+    insert_control_row(client, wallet_schema, &sample_ready_row()?).await?;
     let admit_sql = admit_live_block_sql(wallet_schema)?;
     let displace_sql = displace_live_blocks_sql(wallet_schema)?;
     let parent = [0x01_u8; 32];

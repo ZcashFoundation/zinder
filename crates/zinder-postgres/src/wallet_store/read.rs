@@ -488,12 +488,16 @@ pub(crate) async fn read_address_transaction_in_txn(
              satc.entries, satc.entry_count,
              lat.transaction_id
          FROM fork_valid AS fv
-         LEFT JOIN {schema}.settled_address_tx_chunk AS satc
-             ON fv.is_valid
-            AND $4 <= fv.settled_tip_height
-            AND satc.lock_hash = $3
-            AND (satc.first_height, satc.first_tx_index) <= ($4, $5)
-            AND (satc.last_height, satc.last_tx_index) >= ($4, $5)
+         LEFT JOIN LATERAL (
+             SELECT satc.entries, satc.entry_count, satc.last_height, satc.last_tx_index
+             FROM {schema}.settled_address_tx_chunk AS satc
+             WHERE fv.is_valid
+               AND $4 <= fv.settled_tip_height
+               AND satc.lock_hash = $3
+               AND (satc.first_height, satc.first_tx_index) <= ($4, $5)
+             ORDER BY satc.first_height DESC, satc.first_tx_index DESC
+             LIMIT 1
+         ) AS satc ON (satc.last_height, satc.last_tx_index) >= ($4, $5)
          LEFT JOIN (
              SELECT lat.transaction_id
              FROM {schema}.live_address_transaction AS lat
@@ -1110,6 +1114,23 @@ pub(crate) async fn read_control_in_txn(
     )
     .await?;
     let _ = validate_fork_row(&fork_row, schema, expected_network, pinned_tip)?;
+
+    let WalletProjectionBuildState::Ready(admitted_ready) = &admitted_control.build_state else {
+        return Err(PostgresStoreError::StoreNotReady {
+            schema: schema.to_owned(),
+        });
+    };
+    if admitted_ready.source_position.tip != pinned_tip {
+        return Err(PostgresStoreError::InvalidRequest {
+            reason: format!(
+                "read_control is only supported at the admitted current tip ({}, {}), not historical pin ({}, {})",
+                admitted_ready.source_position.tip.height.value(),
+                hex::encode(admitted_ready.source_position.tip.hash.as_bytes()),
+                pinned_tip.height.value(),
+                hex::encode(pinned_tip.hash.as_bytes()),
+            ),
+        });
+    }
 
     let ctrl_row = txn
         .query_typed_opt(

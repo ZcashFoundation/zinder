@@ -8,11 +8,13 @@
 //!
 //! [`PostgresWalletStore`] wraps an admitted [`PostgresWalletSnapshot`] and
 //! optional [`PostgresWalletWriterFence`], implementing both
-//! [`WalletTransitionRead`] (running each read inside a `REPEATABLE READ READ
-//! ONLY` transaction or via [`PostgresWalletStore::read_transaction`]) and
-//! [`WalletTransitionStore`] (applying deltas, advancing settlement, updating
-//! `wallet_control`, and bumping `writer_generation` atomically in one fenced,
-//! compare-and-swap read-write transaction).
+//! [`WalletTransitionRead`] (where each standalone read runs in its own
+//! `REPEATABLE READ READ ONLY` transaction and separate calls do not share one
+//! database snapshot; multi-read planning must use
+//! [`PostgresWalletStore::read_transaction`], which can retry once on
+//! `SQLSTATE 40001`) and [`WalletTransitionStore`] (applying deltas, advancing
+//! settlement, updating `wallet_control`, and bumping `writer_generation`
+//! atomically in one fenced, compare-and-swap read-write transaction).
 //!
 //! All queries and writes are stateless and transaction-scoped (no session-level
 //! `SET`, temporary tables, advisory locks, or named prepared statements),
@@ -67,10 +69,19 @@ impl PostgresWalletWriterFence {
 
 /// Admitted, fork-pinned read-only snapshot over the PostgreSQL wallet schema.
 ///
-/// Every read runs inside a `REPEATABLE READ READ ONLY` transaction (or through
-/// [`Self::read_transaction`] to share one snapshot across a planning pass)
-/// and validates that `pinned_tip` (`(V, hash_V)`) exists and links back to the
-/// persisted settled tip `S <= V`.
+/// Separate [`WalletTransitionRead`] calls on [`Self`] open separate
+/// `REPEATABLE READ READ ONLY` transactions and do **not** share one database
+/// snapshot across calls. Any multi-read planning pass (such as
+/// `plan_wallet_transition`) must run through [`Self::read_transaction`], which
+/// holds one `REPEATABLE READ READ ONLY` snapshot and can retry once on
+/// PostgreSQL serialization failure (`SQLSTATE 40001`). Every read validates
+/// that `pinned_tip` (`(V, hash_V)`) exists and links back to the persisted
+/// settled tip `S <= V`.
+///
+/// [`WalletTransitionRead::read_control`] is supported only when the snapshot
+/// was admitted at the current tip (`admitted_control.source_position.tip ==
+/// pinned_tip`) and refuses historical [`Self::open_at_tip`] pins with
+/// [`PostgresStoreError::InvalidRequest`].
 #[derive(Clone)]
 pub struct PostgresWalletSnapshot {
     pool: PostgresClientPool,
@@ -91,6 +102,11 @@ impl PostgresWalletSnapshot {
 
     /// Opens an admitted wallet snapshot pinned at an explicit historical or
     /// retained displaced tip `(V, hash_V)`.
+    ///
+    /// Point and fork reads answer from `(V, hash_V)` while that fork remains
+    /// retained, whereas [`WalletTransitionRead::read_control`] refuses
+    /// historical pins (`admitted_control.source_position.tip != pinned_tip`)
+    /// with [`PostgresStoreError::InvalidRequest`].
     pub async fn open_at_tip(
         pool_config: PostgresPoolConfig,
         expected_network: Network,
@@ -168,6 +184,13 @@ impl PostgresWalletSnapshot {
 
     /// Executes `body` inside one `REPEATABLE READ READ ONLY` transaction,
     /// exposing a [`PostgresWalletReadTxn`] pinned at `self.pinned_tip()`.
+    ///
+    /// Multi-read planning passes must use this method because separate
+    /// [`WalletTransitionRead`] calls on [`Self`] do not share one database
+    /// snapshot. `read_transaction` may retry `body` once on PostgreSQL
+    /// serialization failure (`SQLSTATE 40001`) within the pool's read
+    /// deadline, so `body` must be idempotent and free of external side
+    /// effects.
     ///
     /// Call from a blocking thread (`tokio::task::spawn_blocking`) when inside
     /// an async Tokio context.
@@ -687,17 +710,18 @@ impl PostgresWalletStore {
     }
 
     /// Initializes an empty wallet schema from a checkpointed `control` record
-    /// (writing `wallet_control` and `settled_block_hash` at `settled_tip`) and
-    /// opens [`Self`] through an admitted [`PostgresWalletSnapshot`].
+    /// (writing `wallet_control` and `settled_block_hash` at `settled_tip`) under
+    /// an active [`PostgresWalletWriterFence`], and opens [`Self`] through an
+    /// admitted [`PostgresWalletSnapshot`].
     pub async fn initialize_checkpointed(
         pool_config: PostgresPoolConfig,
         control: WalletStoreControlRecord,
-        fence: Option<PostgresWalletWriterFence>,
+        fence: PostgresWalletWriterFence,
     ) -> Result<Self, PostgresStoreError> {
         let _ = validate_postgres_identifier(&pool_config.schema_name, "wallet schema name")?;
         let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-        write::initialize_checkpointed_wallet_store(&pool, &control, fence.as_ref()).await?;
-        Self::open(pool_config, control.network, fence).await
+        write::initialize_checkpointed_wallet_store(&pool, &control, &fence).await?;
+        Self::open(pool_config, control.network, Some(fence)).await
     }
 
     /// Opens [`Self`] through an admitted [`PostgresWalletSnapshot`] pinned at
@@ -759,6 +783,12 @@ impl PostgresWalletStore {
 
     /// Executes `body` inside one `REPEATABLE READ READ ONLY` transaction on
     /// the underlying snapshot.
+    ///
+    /// Multi-read planning passes must use this method because separate
+    /// [`WalletTransitionRead`] calls on [`Self`] do not share one database
+    /// snapshot. `read_transaction` may retry `body` once on PostgreSQL
+    /// serialization failure (`SQLSTATE 40001`) within the pool's read
+    /// deadline, so `body` must be idempotent and side-effect-free.
     pub fn read_transaction<T, F>(&self, body: F) -> Result<T, PostgresStoreError>
     where
         T: Send + 'static,
@@ -768,6 +798,26 @@ impl PostgresWalletStore {
             + 'static,
     {
         self.snapshot.read_transaction(body)
+    }
+
+    /// Prunes displaced `live_block` rows (and their `ON DELETE CASCADE` delta
+    /// rows) at `height <= wallet_control.settled_tip_height` whose
+    /// `displaced_at` is older than `clock_timestamp() - grace_period`,
+    /// returning the number of deleted `live_block` rows.
+    ///
+    /// Verifies `self.writer_fence()` against `wallet_writer_fence` and fails
+    /// with [`PostgresStoreError::WriterFenceLost`] if no fence is configured
+    /// or the lease is expired or preempted.
+    pub async fn prune_displaced_live_blocks(
+        &self,
+        grace_period: Duration,
+    ) -> Result<u64, PostgresStoreError> {
+        write::prune_displaced_live_blocks_with_grace(
+            &self.snapshot.pool,
+            grace_period,
+            self.fence.as_ref(),
+        )
+        .await
     }
 
     /// Asynchronous equivalent of [`WalletTransitionStore::apply_transition_batch`].

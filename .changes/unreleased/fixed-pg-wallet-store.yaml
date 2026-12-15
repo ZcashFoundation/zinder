@@ -1,0 +1,6 @@
+kind: fixed
+body: Enforce current-tip pins on `PostgresWalletSnapshot::read_control`, require a writer fence for `PostgresWalletStore::initialize_checkpointed`, add fenced `prune_displaced_live_blocks` pruning for settled displaced blocks, and optimize settled address-transaction chunk lookups in the `zinder-postgres` wallet projection adapter (roll back by redeploying the previous binary against the same PostgreSQL wallet schema).
+time: 2026-12-15T10:15:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible
