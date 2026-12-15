@@ -844,6 +844,9 @@ async fn apply_chunk_with_adaptive_split(
 
         match planned {
             Ok(transition) => {
+                // Cancellation during the planning transaction must leave the
+                // store BUILDING, not publish the planned READY.
+                check_cancelled(cancelled)?;
                 let sub_end_tip = replay_block_id(&chunk[end - 1]);
                 let next_settled_tip = subslice_settled_tip(ctx, &chunk[start..end]);
                 match commit_planned_subslice(
