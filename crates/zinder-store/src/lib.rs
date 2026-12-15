@@ -12,6 +12,7 @@ mod event_stream;
 mod event_stream_wire;
 mod format;
 mod kv;
+pub mod light_client_proofs;
 mod mempool_event;
 mod mempool_event_store;
 #[cfg(all(test, target_os = "linux"))]

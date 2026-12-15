@@ -36,7 +36,7 @@ use crate::{
     CanonicalBlockConstructionError, CanonicalConstructionError, CommitmentTreeSizes, IngestError,
     MempoolReadyGate, NodeEndpointSwitch, NodeFailover, RetainedHistoryRequirement,
     RetainedHistoryShortfall, RetainedHistoryVerdict,
-    artifact_builder::prepare_canonical_block_for_retention,
+    artifact_builder::{CanonicalBlockRetention, prepare_canonical_block_for_retention},
     position_canonical_block,
     source_recovery::{
         SourceOutage, SourceRecoveryDecision, decide_recovery, default_recovery_backoff,
@@ -1659,7 +1659,7 @@ where
         }
     };
     let predecessor_checkpoint = anchor.tip_checkpoint().clone();
-    let raw_blob_retention = store.raw_blob_retention();
+    let retention = store_block_retention(store);
     let preparation_started = std::time::Instant::now();
     let activations_for_prepare = Arc::clone(network_upgrade_activations);
     let prepared = tokio::task::spawn_blocking(move || {
@@ -1668,7 +1668,7 @@ where
             &predecessor_checkpoint,
             &source_checkpoint,
             activations_for_prepare.as_ref(),
-            raw_blob_retention,
+            retention,
         )
     })
     .await
@@ -1907,7 +1907,7 @@ where
 
     let mut predecessor_checkpoint =
         store.replacement_parent_checkpoint(common_parent, network_upgrade_activations.as_ref())?;
-    let raw_blob_retention = store.raw_blob_retention();
+    let retention = store_block_retention(store);
     let mut replacement_blocks = Vec::new();
     let replacement_depth = replacement_tip_height
         .value()
@@ -1958,7 +1958,7 @@ where
                 &predecessor_for_prepare,
                 &checkpoint_for_prepare,
                 activations_for_prepare.as_ref(),
-                raw_blob_retention,
+                retention,
             )
         })
         .await
@@ -2283,20 +2283,25 @@ pub(crate) struct PreparedLiveBlock {
     pub(crate) derived_subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
 }
 
+/// Per-block retention of the store a live block extends.
+fn store_block_retention(store: &RocksDbCanonicalStore) -> CanonicalBlockRetention {
+    CanonicalBlockRetention {
+        raw_blobs: store.raw_blob_retention(),
+        light_client_proofs: store.light_client_proofs(),
+    }
+}
+
 pub(crate) fn prepare_live_block(
     source_block: &SourceBlock,
     predecessor_checkpoint: &CommitmentTreeCheckpoint,
     source_checkpoint: &CommitmentTreeCheckpoint,
     network_upgrade_activations: &NetworkUpgradeActivations,
-    raw_blob_retention: zinder_store::RawBlobRetention,
+    retention: CanonicalBlockRetention,
 ) -> Result<PreparedLiveBlock, CanonicalFollowError> {
     let height = source_block.height;
-    let prepared = prepare_canonical_block_for_retention(
-        source_block,
-        network_upgrade_activations,
-        raw_blob_retention,
-    )
-    .map_err(|source| CanonicalFollowError::BlockConstruction { height, source })?;
+    let prepared =
+        prepare_canonical_block_for_retention(source_block, network_upgrade_activations, retention)
+            .map_err(|source| CanonicalFollowError::BlockConstruction { height, source })?;
     let commitments = compact_block_commitments(&prepared)?;
     let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
         predecessor_checkpoint.block_id.height,
@@ -2340,8 +2345,15 @@ pub(crate) fn prepare_live_block(
         predecessor_checkpoint.tip_metadata(),
         positioned.tip_metadata,
     )?;
+    // The checkpoint already matched the node's, so its roots need no
+    // further hashing.
+    let proof_roots = retention.light_client_proofs.then(|| {
+        derived_checkpoint
+            .frontiers
+            .final_note_commitment_roots(block_id)
+    });
     Ok(PreparedLiveBlock {
-        block: canonical_build_block(positioned, Some(derived_checkpoint)),
+        block: canonical_build_block(positioned, Some(derived_checkpoint), proof_roots),
         block_id,
         subtree_root_ranges,
         derived_subtree_roots: accumulator
@@ -2741,6 +2753,136 @@ fn record_fence_metrics(store: &RocksDbCanonicalStore, observed_tip: BlockId) {
 
 #[cfg(test)]
 mod tests {
+    mod live_history_proof_input {
+        use zinder_core::{
+            BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+            CommitmentTreeFrontiers, Network,
+        };
+        use zinder_source::SourceBlock;
+        use zinder_store::RawBlobRetention;
+        use zinder_testkit::sample_regtest_upgrade_activations;
+
+        use super::super::{CanonicalBlockRetention, PreparedLiveBlock, prepare_live_block};
+        use crate::{
+            artifact_builder::prepare_canonical_block_for_retention,
+            writer::construction::compact_block_commitments,
+        };
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        fn regtest_block_1() -> Result<SourceBlock, Box<dyn std::error::Error>> {
+            let fixture: serde_json::Value =
+                serde_json::from_str(zinder_testkit::block_fixtures::Z3_REGTEST_BLOCK_1)?;
+            let raw_hex = fixture
+                .get("raw_block_hex")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("fixture missing raw_block_hex")?;
+            Ok(SourceBlock::from_raw_block_bytes(
+                Network::ZcashRegtest,
+                BlockHeight::new(1),
+                hex::decode(raw_hex)?,
+            )?)
+        }
+
+        /// Prepares Regtest block 1 on the genesis frontiers, with the node's
+        /// checkpoint equal to the one derived from the block.
+        fn prepare(
+            block: &SourceBlock,
+            retention: CanonicalBlockRetention,
+        ) -> Result<(PreparedLiveBlock, CommitmentTreeCheckpoint), Box<dyn std::error::Error>>
+        {
+            let activations = sample_regtest_upgrade_activations();
+            let genesis = CommitmentTreeCheckpoint::new(
+                BlockId::new(BlockHeight::new(0), block.parent_hash),
+                0,
+                CommitmentTreeFrontiers::default(),
+            );
+            let commitments = compact_block_commitments(&prepare_canonical_block_for_retention(
+                block,
+                &activations,
+                RawBlobRetention::None.into(),
+            )?)?;
+            let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+                BlockHeight::new(0),
+                &genesis.frontiers,
+                &activations,
+            )?;
+            accumulator.append_block_commitments(
+                block.height,
+                &commitments.sapling,
+                &commitments.orchard,
+                &commitments.ironwood,
+            )?;
+            let node_checkpoint = CommitmentTreeCheckpoint::new(
+                BlockId::new(block.height, block.hash),
+                block.block_time_seconds,
+                accumulator.validated_frontiers()?,
+            );
+            let prepared =
+                prepare_live_block(block, &genesis, &node_checkpoint, &activations, retention)?;
+            Ok((prepared, node_checkpoint))
+        }
+
+        #[test]
+        fn a_lean_proof_store_receives_checkpoint_roots_and_the_header_solution() -> TestResult {
+            let block = regtest_block_1()?;
+            let (prepared, node_checkpoint) = prepare(
+                &block,
+                CanonicalBlockRetention {
+                    raw_blobs: RawBlobRetention::None,
+                    light_client_proofs: true,
+                },
+            )?;
+            let input = prepared
+                .block
+                .proof_input
+                .as_deref()
+                .ok_or("a proof store needs proof input")?;
+            assert_eq!(
+                input.roots,
+                node_checkpoint
+                    .frontiers
+                    .final_note_commitment_roots(prepared.block_id)
+            );
+            assert_eq!(
+                input.solution.as_deref(),
+                crate::artifact_builder::tests::header_solution_bytes(&block.raw_block_bytes)
+            );
+            assert!(prepared.block.block_blob.is_none());
+            Ok(())
+        }
+
+        #[test]
+        fn a_full_proof_store_reads_the_solution_from_its_block_blob() -> TestResult {
+            let block = regtest_block_1()?;
+            let (prepared, _) = prepare(
+                &block,
+                CanonicalBlockRetention {
+                    raw_blobs: RawBlobRetention::All,
+                    light_client_proofs: true,
+                },
+            )?;
+            let input = prepared
+                .block
+                .proof_input
+                .as_deref()
+                .ok_or("a proof store needs proof input")?;
+            assert_eq!(input.solution, None);
+            assert!(prepared.block.block_blob.is_some());
+            Ok(())
+        }
+
+        #[test]
+        fn a_store_without_proofs_receives_no_proof_input() -> TestResult {
+            let block = regtest_block_1()?;
+            for raw_blobs in [RawBlobRetention::None, RawBlobRetention::All] {
+                let (prepared, _) = prepare(&block, raw_blobs.into())?;
+                assert!(prepared.block.proof_input.is_none(), "{raw_blobs:?}");
+            }
+            Ok(())
+        }
+    }
+
     mod retained_history_check {
         use std::time::Duration;
 

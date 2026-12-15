@@ -15,6 +15,29 @@ use zinder_core::{
     TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
 };
 
+#[cfg(any(feature = "remote", feature = "history-proofs"))]
+pub(crate) fn check_history_heights(
+    anchor: BlockId,
+    heights: &[BlockHeight],
+) -> Result<(), IndexerError> {
+    if !(1..=zinder_proto::MAX_HISTORY_PROOF_LEAVES).contains(&heights.len())
+        || heights
+            .iter()
+            .enumerate()
+            .any(|(i, height)| heights[..i].contains(height))
+    {
+        return Err(IndexerError::invalid_request(
+            "supply one to eight distinct history heights",
+        ));
+    }
+    if heights.iter().any(|&height| height >= anchor.height) {
+        return Err(IndexerError::invalid_request(
+            "the anchor commits only through its parent, so choose a later trusted anchor",
+        ));
+    }
+    Ok(())
+}
+
 /// Declares an opaque, byte-backed cursor with `from_bytes` and `as_bytes`.
 macro_rules! define_opaque_cursor {
     ($(#[$attr:meta])* $name:ident, $from_bytes_doc:literal) => {
@@ -520,6 +543,68 @@ where
             .await
     }
 
+    /// Fetches the exact consensus header, including the Equihash solution.
+    pub async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+    ) -> Result<Vec<u8>, IndexerError> {
+        self.index()
+            .consensus_header_by_selector(selector, Some(self.chain_epoch.pin()))
+            .await
+    }
+
+    /// Fetches unverified ZIP 221 evidence for an independent verifier.
+    pub async fn history_proof(
+        &self,
+        anchor: BlockId,
+        heights: &[BlockHeight],
+    ) -> Result<crate::HistoryProof, IndexerError> {
+        self.index()
+            .history_proof(anchor, heights, Some(self.chain_epoch.pin()))
+            .await
+    }
+
+    /// Checks inclusion under an independently trusted anchor. Results follow
+    /// the request order. The anchor must be strictly above every height.
+    #[cfg(feature = "history-proofs")]
+    pub async fn verified_history(
+        &self,
+        anchor: &crate::HistoryAnchor,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<crate::VerifiedHistoryBlock>, IndexerError> {
+        anchor.check_request(self.chain_epoch.network, heights)?;
+        let proof = self.history_proof(anchor.block(), heights).await?;
+        anchor.verify_async(heights, proof).await
+    }
+
+    /// Checks the block identity, time, and each active pool's frontier
+    /// against a history proof under the trusted anchor in this snapshot.
+    #[cfg(feature = "history-proofs")]
+    pub async fn verified_tree_state_at(
+        &self,
+        height: BlockHeight,
+        anchor: &crate::HistoryAnchor,
+    ) -> Result<crate::VerifiedTreeState, IndexerError> {
+        anchor.check_request(self.chain_epoch.network, &[height])?;
+        self.index()
+            .verified_tree_state_at(height, anchor, Some(self.chain_epoch.pin()))
+            .await
+    }
+
+    /// Checks several tree states with one history proof in this snapshot.
+    /// The results follow the requested heights. Any failure rejects the batch.
+    #[cfg(feature = "history-proofs")]
+    pub async fn verified_tree_states_at(
+        &self,
+        heights: &[BlockHeight],
+        anchor: &crate::HistoryAnchor,
+    ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
+        anchor.check_request(self.chain_epoch.network, heights)?;
+        self.index()
+            .verified_tree_states_at(heights, anchor, Some(self.chain_epoch.pin()))
+            .await
+    }
+
     /// Reads one compact block from the captured canonical epoch.
     pub async fn compact_block_at(
         &self,
@@ -979,6 +1064,120 @@ pub trait ChainIndex: Send + Sync + 'static {
         selector: BlockSelector,
         at_epoch: Option<ChainEpochPin>,
     ) -> Result<BlockHeader, IndexerError>;
+
+    /// Fetches the consensus serialization of a header. The remote adapter
+    /// checks its fields and hash against the selected block. This does not
+    /// establish chain membership.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{BlockHeight, BlockSelector, ChainIndex, IndexerError};
+    /// # async fn read(index: &dyn ChainIndex, height: BlockHeight) -> Result<(), IndexerError> {
+    /// let selector = BlockSelector::from_height(height);
+    /// let header = index.consensus_header_by_selector(selector, None).await?;
+    /// # let _ = header; Ok(()) }
+    /// ```
+    async fn consensus_header_by_selector(
+        &self,
+        _selector: BlockSelector,
+        _at_epoch: Option<ChainEpochPin>,
+    ) -> Result<Vec<u8>, IndexerError> {
+        Err(IndexerError::FailedPrecondition {
+            reason: "this index does not serve consensus headers".into(),
+        })
+    }
+
+    /// Fetches unverified evidence for one to eight distinct leaves below
+    /// the anchor. Enable `history-proofs` for verified snapshot reads.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{BlockHeight, BlockId, ChainIndex, IndexerError};
+    /// # async fn read(index: &dyn ChainIndex, trusted_block: BlockId, height: BlockHeight) -> Result<(), IndexerError> {
+    /// let proof = index.history_proof(trusted_block, &[height], None).await?;
+    /// # let _ = proof; Ok(()) }
+    /// ```
+    async fn history_proof(
+        &self,
+        _anchor: BlockId,
+        _heights: &[BlockHeight],
+        _at_epoch: Option<ChainEpochPin>,
+    ) -> Result<crate::HistoryProof, IndexerError> {
+        Err(IndexerError::FailedPrecondition {
+            reason: "this index does not serve history proofs".into(),
+        })
+    }
+
+    /// Checks a tree state under a trusted, later block in one pinned view.
+    /// Obtain the anchor independently. Supply a pin to stay within an existing
+    /// sync attempt. With `None`, the remote client can repeat the two reads once
+    /// in a fresh view if the first expires. It keeps the same trusted anchor.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{BlockHeight, BlockId, ChainIndex, HistoryAnchor, IndexerError, Network};
+    /// # async fn read(index: &dyn ChainIndex, checkpoint: BlockId, height: BlockHeight) -> Result<(), IndexerError> {
+    /// let anchor = HistoryAnchor::new(Network::ZcashMainnet, checkpoint)?;
+    /// let verified = index.verified_tree_state_at(height, &anchor, None).await?;
+    /// let state = verified.into_state();
+    /// # let _ = state; Ok(()) }
+    /// ```
+    #[cfg(feature = "history-proofs")]
+    async fn verified_tree_state_at(
+        &self,
+        height: BlockHeight,
+        anchor: &crate::HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<crate::VerifiedTreeState, IndexerError> {
+        let states = self
+            .verified_tree_states_at(&[height], anchor, at_epoch)
+            .await?;
+        let [state]: [_; 1] = states.try_into().map_err(|_| {
+            IndexerError::malformed("history_proof", "expected exactly one verified state")
+        })?;
+        Ok(state)
+    }
+
+    /// Verifies one to eight distinct tree states with a single history proof.
+    ///
+    /// Results follow the request order. All heights must precede the trusted
+    /// anchor. Any failed verification rejects the whole batch. Without an
+    /// explicit pin, the remote client can repeat the entire read once in a
+    /// fresh view if the first expires, retaining the same anchor.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use zinder_client::{BlockHeight, ChainIndex, HistoryAnchor, IndexerError};
+    /// # async fn read(index: &dyn ChainIndex, anchor: &HistoryAnchor, prior: BlockHeight, end: BlockHeight) -> Result<(), IndexerError> {
+    /// let states = index.verified_tree_states_at(&[prior, end], anchor, None).await?;
+    /// # let _ = states; Ok(()) }
+    /// ```
+    #[cfg(feature = "history-proofs")]
+    async fn verified_tree_states_at(
+        &self,
+        heights: &[BlockHeight],
+        anchor: &crate::HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
+        anchor.check_heights(heights)?;
+        let (network, pin) = if let Some(pin) = at_epoch {
+            (self.server_info().await?.network, pin)
+        } else {
+            let epoch = self.current_epoch().await?;
+            (epoch.network, epoch.pin())
+        };
+        anchor.check_request(network, heights)?;
+        let proof = self
+            .history_proof(anchor.block(), heights, Some(pin))
+            .await?;
+        anchor
+            .verify_states_in_view(self, pin, heights, proof)
+            .await
+    }
 
     /// Reads one compact block artifact.
     ///
@@ -1761,6 +1960,19 @@ mod tests {
             Ok(self.epoch)
         }
 
+        #[cfg(feature = "history-proofs")]
+        async fn verified_tree_state_at(
+            &self,
+            height: BlockHeight,
+            anchor: &crate::HistoryAnchor,
+            at_epoch: Option<ChainEpochPin>,
+        ) -> Result<crate::VerifiedTreeState, IndexerError> {
+            assert_eq!(height, self.epoch.settled_tip_height);
+            assert_eq!(anchor.block().hash, self.epoch.visible_tip_hash);
+            assert_eq!(at_epoch, Some(self.epoch.pin()));
+            Err(IndexerError::ChainEpochPinUnavailable)
+        }
+
         async fn network_upgrade_activations(
             &self,
         ) -> Result<NetworkUpgradeActivations, IndexerError> {
@@ -1968,6 +2180,26 @@ mod tests {
         ) -> Result<bool, IndexerError> {
             Self::unsupported()
         }
+    }
+
+    #[cfg(feature = "history-proofs")]
+    #[tokio::test]
+    async fn a_snapshot_passes_its_pin_to_the_verified_read_override() -> eyre::Result<()> {
+        let index = StubChainIndex::new();
+        let epoch = index.epoch;
+        let schedule = zinder_testkit::history_chain::history_chain()?.activations;
+        let anchor = crate::HistoryAnchor::with_activations(
+            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+            schedule,
+        );
+        let snapshot = index.snapshot().await?;
+        assert!(matches!(
+            snapshot
+                .verified_tree_state_at(epoch.settled_tip_height, &anchor)
+                .await,
+            Err(IndexerError::ChainEpochPinUnavailable)
+        ));
+        Ok(())
     }
 
     #[tokio::test]

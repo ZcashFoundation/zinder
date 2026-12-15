@@ -100,6 +100,28 @@ struct AllowedItems {
 
 const ALLOWED_ITEMS: &[AllowedItems] = &[
     AllowedItems {
+        source: "crates/zinder-core/src/commitment_tree_frontier.rs",
+        package: "zcash_primitives",
+        items: &[
+            "merkle_tree::HashSer",
+            "merkle_tree::read_commitment_tree",
+            "merkle_tree::write_commitment_tree",
+        ],
+        reason: "wallets verify canonical commitment-tree encodings against proven roots",
+    },
+    AllowedItems {
+        source: "crates/zinder-core/src/commitment_tree_frontier.rs",
+        package: "orchard",
+        items: &["tree::MerkleHashOrchard"],
+        reason: "Orchard and Ironwood frontier roots",
+    },
+    AllowedItems {
+        source: "crates/zinder-core/src/commitment_tree_frontier.rs",
+        package: "sapling-crypto",
+        items: &["Node"],
+        reason: "Sapling frontier roots",
+    },
+    AllowedItems {
         source: "crates/zinder-core/src/commitment_tree_codec.rs",
         package: "zcash_primitives",
         items: &[

@@ -135,18 +135,20 @@ pub async fn run(
     let store_config = EdgeSnapshotStoreConfig {
         activations: &activations,
         raw_blob_retention: runtime.raw_blob_policy.to_retention(),
+        light_client_proofs: runtime.light_client_proofs,
         reorg_policy: policy,
         required_first_available_height,
         resource_budget: runtime.canonical_rocksdb_budget,
     };
     match command {
         SnapshotCommand::ExportEdgeSnapshot(args) => {
-            let mut store = RocksDbCanonicalStore::open_ready(
+            let mut store = RocksDbCanonicalStore::open_ready_with_light_client_proofs(
                 &runtime.storage_path,
                 &activations,
                 store_config.raw_blob_retention,
                 policy,
                 store_config.resource_budget,
+                store_config.light_client_proofs,
             )?;
             export_edge_snapshot(&mut store, &args.output_dir, &args.signing_key)?;
         }

@@ -58,7 +58,11 @@ pub(super) fn clear_unread_role_sections(config: &mut ZinderConfig, read: &[Role
             continue;
         }
         match section {
-            RoleSection::Ingest => config.ingest = IngestSection::default(),
+            RoleSection::Ingest => {
+                config.ingest = IngestSection::default();
+                // Readers learn proof support from the store they open.
+                config.storage.light_client_proofs = None;
+            }
             RoleSection::Retention => config.retention = RetentionSection::default(),
             RoleSection::Materializer => config.materializer = MaterializerSection::default(),
             RoleSection::Projector => config.projector = ProjectorSection::default(),

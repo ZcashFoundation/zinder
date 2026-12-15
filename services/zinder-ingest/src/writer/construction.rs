@@ -29,25 +29,26 @@ use tokio::sync::{
 };
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
-    BatchAppendedBlock, BatchPoolAppendDurations, BlockCommitmentBatchInput, BlockHeight, BlockId,
-    ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeAccumulatorError,
-    CommitmentTreeCheckpoint, CommitmentTreeSnapshot, Network, NetworkUpgradeActivations,
+    BatchAppendedBlock, BatchPoolAppendDurations, BlockCommitmentBatchInput,
+    BlockFinalNoteCommitmentRoots, BlockHeight, BlockId, ChainTipMetadata,
+    CommitmentTreeAccumulator, CommitmentTreeAccumulatorError, CommitmentTreeCheckpoint,
+    CommitmentTreeSnapshot, Network, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,
-    ShieldedProtocol, SubtreeRootIndex,
+    ShieldedProtocol, SubtreeRootIndex, history::HistoryEpoch,
 };
 use zinder_source::{NodeSource, SourceBlock, SourceKnownTip};
 use zinder_store::{
     CanonicalBlockLoadEvidence, CanonicalBuildBlock, CanonicalBuildSubtreeRoot,
     CanonicalStoreBuildError, CanonicalStoreError, CanonicalSubtreeRootLoadEvidence,
-    RawBlobRetention, RocksDbCanonicalBuilder, TREE_STATE_CHECKPOINT_STRIDE,
-    TreeStateCheckpointSelection,
+    RocksDbCanonicalBuilder, TREE_STATE_CHECKPOINT_STRIDE, TreeStateCheckpointSelection,
 };
 
 use crate::{
     NodeFailover,
     artifact_builder::{
-        CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RetainedRawBlobs,
-        position_canonical_block, prepare_canonical_block_for_retention,
+        CanonicalBlockRetention, CommitmentTreeSizes, PositionedCanonicalBlock,
+        PreparedCanonicalBlock, RetainedRawBlobs, position_canonical_block,
+        prepare_canonical_block_for_retention,
     },
     chain_ingest::IngestError,
 };
@@ -521,7 +522,10 @@ where
         source,
         &build_plan,
         config,
-        builder.raw_blob_retention(),
+        CanonicalBlockRetention {
+            raw_blobs: builder.raw_blob_retention(),
+            light_client_proofs: build_plan.light_client_proofs(),
+        },
         &options,
     );
     let progress = options
@@ -613,7 +617,10 @@ where
         input.source,
         input.build_plan,
         input.config,
-        input.build_plan.raw_blob_retention(),
+        CanonicalBlockRetention {
+            raw_blobs: input.build_plan.raw_blob_retention(),
+            light_client_proofs: input.build_plan.light_client_proofs(),
+        },
         &input.options,
     );
     let progress = input
@@ -953,7 +960,7 @@ fn build_prepared_block_stream<'source, Source>(
     source: &'source Source,
     build_plan: &zinder_store::CanonicalStoreBuildPlan,
     config: &'source CanonicalConstructionConfig,
-    raw_blob_retention: RawBlobRetention,
+    retention: CanonicalBlockRetention,
     options: &FreshCanonicalLoadOptions<'source>,
 ) -> impl Stream<Item = Result<QueuedPreparedBlock, CanonicalConstructionError>>
 + Send
@@ -993,7 +1000,7 @@ where
         build_plan.network(),
     );
     UnorderedPreparedBlockStream::new(admitted_blocks, prepare_concurrency, move |admitted| {
-        prepare_admitted_source_block(admitted, Arc::clone(&activations), raw_blob_retention)
+        prepare_admitted_source_block(admitted, Arc::clone(&activations), retention)
     })
 }
 
@@ -1002,7 +1009,7 @@ const BLOCK_PREPARE_STAGE_LABEL: &str = "block_prepare";
 async fn prepare_admitted_source_block(
     admitted: AdmittedSourceBlock,
     activations: Arc<NetworkUpgradeActivations>,
-    raw_blob_retention: RawBlobRetention,
+    retention: CanonicalBlockRetention,
 ) -> Result<QueuedPreparedBlock, CanonicalConstructionError> {
     let AdmittedSourceBlock {
         source_block,
@@ -1010,7 +1017,7 @@ async fn prepare_admitted_source_block(
     } = admitted;
     let height = source_block.height;
     let prepared = tokio::task::spawn_blocking(move || {
-        prepare_canonical_block_for_retention(&source_block, &activations, raw_blob_retention)
+        prepare_canonical_block_for_retention(&source_block, &activations, retention)
             .map_err(IngestError::from)
     })
     .await
@@ -1375,6 +1382,21 @@ fn run_block_loader(
     })
 }
 
+/// First height whose final roots enter a ZIP 221 history tree.
+///
+/// Blocks before Heartwood start no tree, so the history writer discards
+/// their roots. An upgrade without a known history encoding counts as a
+/// tree, so the store reports it instead of the loader skipping it.
+fn history_roots_start(activations: &NetworkUpgradeActivations) -> BlockHeight {
+    activations
+        .activations()
+        .iter()
+        .map(|upgrade| upgrade.activation_height)
+        .filter(|&height| !matches!(HistoryEpoch::at(activations, height), Ok(None)))
+        .min()
+        .unwrap_or(BlockHeight::new(u32::MAX))
+}
+
 fn build_block_receiver(
     build_plan: &zinder_store::CanonicalStoreBuildPlan,
     block_receiver: mpsc::Receiver<Result<QueuedPreparedBlock, CanonicalConstructionError>>,
@@ -1394,6 +1416,8 @@ fn build_block_receiver(
     })?;
     let build_tip_height = build_plan.build_tip().height;
     Ok(CanonicalBuildBlockReceiver {
+        light_client_proofs: build_plan.light_client_proofs(),
+        history_roots_start: history_roots_start(&receiver_config.network_upgrade_activations),
         receiver: block_receiver,
         runtime: receiver_config.runtime,
         ready: VecDeque::new(),
@@ -1474,6 +1498,11 @@ async fn forward_prepared_blocks<PreparedBlocks>(
 }
 
 struct CanonicalBuildBlockReceiver {
+    /// Whether each block carries its final roots for history proofs.
+    light_client_proofs: bool,
+    /// First height whose roots enter a history tree. Earlier blocks carry
+    /// unavailable roots, which the history writer never reads.
+    history_roots_start: BlockHeight,
     receiver: mpsc::Receiver<Result<QueuedPreparedBlock, CanonicalConstructionError>>,
     runtime: tokio::runtime::Handle,
     ready: VecDeque<Result<GuardedBuildBlock, CanonicalConstructionError>>,
@@ -1513,6 +1542,7 @@ struct BlockLoaderStageTimers {
     position: Histogram,
     tree_hashing_checkpoint: Histogram,
     pool_checkpoint: PoolStageTimers,
+    tree_hashing_roots: Histogram,
 }
 
 impl BlockLoaderStageTimers {
@@ -1527,6 +1557,7 @@ impl BlockLoaderStageTimers {
             ),
             position: stage("position"),
             tree_hashing_checkpoint: stage("tree_hashing_checkpoint"),
+            tree_hashing_roots: stage("tree_hashing_roots"),
             pool_checkpoint: PoolStageTimers::register(|pool| {
                 metrics::histogram!(
                     "zinder_ingest_canonical_tree_checkpoint_duration_seconds",
@@ -1890,8 +1921,9 @@ impl CanonicalBuildBlockReceiver {
                 .tree_hashing_checkpoint
                 .record(positioned_at.elapsed());
         }
+        let proof_roots = self.accumulated_proof_roots(BlockId::new(height, block_hash));
         Ok(GuardedBuildBlock {
-            block: canonical_build_block(positioned, tree_state_checkpoint),
+            block: canonical_build_block(positioned, tree_state_checkpoint, proof_roots),
             memory_permit,
         })
     }
@@ -1905,16 +1937,29 @@ impl CanonicalBuildBlockReceiver {
             self.position_staged_batch(batch, appended_blocks);
         let BatchCheckpointOutcome {
             valid_prefix_len,
-            mut checkpoints,
+            checkpoints,
             checkpoint_error,
         } = self.derive_batch_checkpoints(&positioned_entries);
+        if self.light_client_proofs {
+            self.warm_batch_proof_roots(positioned_entries.iter().take(valid_prefix_len));
+        }
         for (entry, checkpoint) in positioned_entries
             .into_iter()
             .take(valid_prefix_len)
-            .zip(checkpoints.drain(..valid_prefix_len))
+            .zip(checkpoints)
         {
+            let roots = self.light_client_proofs.then(|| {
+                let header = &entry.positioned.facts.block_header;
+                if header.height < self.history_roots_start {
+                    BlockFinalNoteCommitmentRoots::unavailable(header.height, header.block_hash)
+                } else {
+                    entry
+                        .snapshot
+                        .final_note_commitment_roots(header.block_hash)
+                }
+            });
             self.ready.push_back(Ok(GuardedBuildBlock {
-                block: canonical_build_block(entry.positioned, checkpoint),
+                block: canonical_build_block(entry.positioned, checkpoint, roots),
                 memory_permit: entry.memory_permit,
             }));
         }
@@ -2165,7 +2210,60 @@ impl CanonicalBuildBlockReceiver {
                 .tree_hashing_checkpoint
                 .record(positioned_at.elapsed());
         }
-        Ok(canonical_build_block(positioned, tree_state_checkpoint))
+        let proof_roots = self.accumulated_proof_roots(BlockId::new(height, block_hash));
+        Ok(canonical_build_block(
+            positioned,
+            tree_state_checkpoint,
+            proof_roots,
+        ))
+    }
+
+    /// Returns the accumulator's final roots when the store keeps history
+    /// proofs, after any checkpoint cross-check has cached them.
+    fn accumulated_proof_roots(
+        &mut self,
+        block_id: BlockId,
+    ) -> Option<BlockFinalNoteCommitmentRoots> {
+        if !self.light_client_proofs {
+            return None;
+        }
+        if block_id.height < self.history_roots_start {
+            return Some(BlockFinalNoteCommitmentRoots::unavailable(
+                block_id.height,
+                block_id.hash,
+            ));
+        }
+        let started_at = Instant::now();
+        let roots = self
+            .commitment_tree_accumulator
+            .final_note_commitment_roots(block_id.hash);
+        self.stage_timers
+            .tree_hashing_roots
+            .record(started_at.elapsed());
+        Some(roots)
+    }
+
+    // Checkpoint cross-checking has already cached the roots for dense builds.
+    fn warm_batch_proof_roots<'a>(&self, entries: impl Iterator<Item = &'a PositionedBatchEntry>) {
+        let started_at = Instant::now();
+        let snapshots: Vec<_> = entries
+            .filter(|entry| {
+                !entry.checkpoint_required
+                    && entry.positioned.facts.block_header.height >= self.history_roots_start
+            })
+            .map(|entry| &entry.snapshot)
+            .collect();
+        if snapshots.is_empty() {
+            return;
+        }
+        let warm = || CommitmentTreeSnapshot::warm_final_roots_batch(&snapshots);
+        match &self.tree_hashers {
+            Some(tree_hashers) => tree_hashers.install(warm),
+            None => warm(),
+        }
+        self.stage_timers
+            .tree_hashing_roots
+            .record(started_at.elapsed());
     }
 
     /// Appends the block's note commitments to the trees and collects the
@@ -2290,9 +2388,12 @@ fn compact_commitment_bytes(
         })
 }
 
+/// Assembles the store's build block, with history-proof inputs exactly when
+/// `proof_roots` is present.
 pub(crate) fn canonical_build_block(
     positioned: PositionedCanonicalBlock,
     tree_state_checkpoint: Option<CommitmentTreeCheckpoint>,
+    proof_roots: Option<BlockFinalNoteCommitmentRoots>,
 ) -> CanonicalBuildBlock {
     let PositionedCanonicalBlock {
         facts,
@@ -2304,8 +2405,15 @@ pub(crate) fn canonical_build_block(
     let RetainedRawBlobs {
         block_blob,
         transaction_blobs,
+        header_solution,
     } = retained_raw_blobs;
     CanonicalBuildBlock {
+        proof_input: proof_roots.map(|roots| {
+            Box::new(zinder_store::light_client_proofs::ProofInput {
+                roots,
+                solution: header_solution,
+            })
+        }),
         facts,
         replay_envelope,
         compact_block,
@@ -2468,7 +2576,7 @@ mod tests {
         let Err(error) = super::prepare_admitted_source_block(
             admitted,
             std::sync::Arc::new(zinder_testkit::sample_regtest_upgrade_activations()),
-            super::RawBlobRetention::None,
+            zinder_store::RawBlobRetention::None.into(),
         )
         .await
         else {
@@ -2525,7 +2633,7 @@ mod tests {
         let mut prepared = super::prepare_canonical_block_for_retention(
             &source_block,
             &activations,
-            super::RawBlobRetention::None,
+            zinder_store::RawBlobRetention::None.into(),
         )?;
         prepared.facts.block_header.height = height;
         Ok(prepared)
@@ -2921,10 +3029,7 @@ mod tests {
         let prepared = crate::artifact_builder::PreparedCanonicalBlock {
             facts,
             replay_envelope,
-            retained_raw_blobs: crate::artifact_builder::RetainedRawBlobs {
-                block_blob: None,
-                transaction_blobs: Vec::new(),
-            },
+            retained_raw_blobs: crate::artifact_builder::RetainedRawBlobs::default(),
             partial_compact_block,
             tree_size_additions: crate::artifact_builder::CommitmentTreeSizes {
                 sapling: u32::try_from(sapling_commitments.len())?,
@@ -2967,6 +3072,8 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let loader_stop = cancel.child_token();
         Ok(super::CanonicalBuildBlockReceiver {
+            light_client_proofs: build_plan.light_client_proofs(),
+            history_roots_start: super::history_roots_start(&activations),
             receiver: block_receiver,
             runtime: tokio::runtime::Handle::current(),
             ready: std::collections::VecDeque::new(),
@@ -3023,6 +3130,170 @@ mod tests {
             }));
         }
         assert_eq!(checkpoint_heights, [1, 2, 3]);
+        Ok(())
+    }
+
+    /// Final roots each block's proof input carries, keyed by height.
+    type ProofRootsByHeight =
+        std::collections::BTreeMap<u32, Option<zinder_core::BlockFinalNoteCommitmentRoots>>;
+
+    /// Builds six blocks, three with Sapling outputs, and returns each
+    /// block's proof roots after checking them against its checkpoint.
+    async fn build_proof_roots(
+        light_client_proofs: bool,
+        history_roots_start: u32,
+        selection: Option<zinder_store::TreeStateCheckpointSelection>,
+        workers: u32,
+    ) -> Result<ProofRootsByHeight, Box<dyn std::error::Error>> {
+        const TIP_HEIGHT: u32 = 6;
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        for height in 1..=TIP_HEIGHT {
+            let mut commitment = [0_u8; 32];
+            commitment[0] = u8::try_from(height)?;
+            let commitments: &[[u8; 32]] = if height % 2 == 1 { &[commitment] } else { &[] };
+            sender
+                .try_send(Ok(test_queued_prepared_block_with_sapling_commitments(
+                    height,
+                    commitments,
+                    &semaphore,
+                )?))
+                .map_err(|_| "prepared block was refused")?;
+        }
+        drop(sender);
+        let blocks = test_build_receiver(receiver, TIP_HEIGHT, workers)?;
+        tokio::task::spawn_blocking(move || {
+            let mut blocks = blocks;
+            blocks.light_client_proofs = light_client_proofs;
+            blocks.history_roots_start = zinder_core::BlockHeight::new(history_roots_start);
+            blocks.checkpoint_selection = selection;
+            let mut roots = ProofRootsByHeight::new();
+            for built in &mut blocks {
+                let block = built?;
+                let header = &block.facts.block_header;
+                let proof_roots = block.proof_input.as_deref().map(|input| {
+                    assert_eq!(
+                        input.solution, None,
+                        "test blocks retain no header solution"
+                    );
+                    input.roots
+                });
+                if header.height.value() < history_roots_start {
+                    assert_eq!(
+                        proof_roots,
+                        light_client_proofs.then(|| {
+                            zinder_core::BlockFinalNoteCommitmentRoots::unavailable(
+                                header.height,
+                                header.block_hash,
+                            )
+                        }),
+                        "height {} precedes history",
+                        header.height.value()
+                    );
+                } else if let (Some(checkpoint), Some(proof_roots)) =
+                    (&block.tree_state_checkpoint, proof_roots)
+                {
+                    assert_eq!(
+                        proof_roots,
+                        checkpoint
+                            .frontiers
+                            .final_note_commitment_roots(checkpoint.block_id),
+                        "height {}",
+                        header.height.value()
+                    );
+                }
+                roots.insert(header.height.value(), proof_roots);
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(roots)
+        })
+        .await?
+        .map_err(|error| -> Box<dyn std::error::Error> { error })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_proof_roots_match_checkpoints_in_sparse_dense_and_parallel_builds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let every_block = Some(zinder_store::TreeStateCheckpointSelection::EveryBlock);
+        let sequential_dense = build_proof_roots(true, 1, every_block, 1).await?;
+        assert_eq!(sequential_dense.len(), 6);
+        assert!(sequential_dense.values().all(Option::is_some));
+        for (selection, workers) in [(None, 1), (None, 4), (every_block, 4)] {
+            assert_eq!(
+                build_proof_roots(true, 1, selection, workers).await?,
+                sequential_dense,
+                "selection {selection:?} with {workers} workers"
+            );
+        }
+        Ok(())
+    }
+
+    /// Blocks before Heartwood carry unavailable roots without hashing, and
+    /// later blocks keep the roots a build hashing every block derives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocks_before_history_carry_unavailable_proof_roots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let every_block = Some(zinder_store::TreeStateCheckpointSelection::EveryBlock);
+        let hashed = build_proof_roots(true, 1, every_block, 1).await?;
+        for (selection, workers) in [(None, 1), (None, 4), (every_block, 4)] {
+            let roots = build_proof_roots(true, 4, selection, workers).await?;
+            assert_eq!(roots.len(), 6);
+            assert_eq!(
+                roots.range(4..).collect::<Vec<_>>(),
+                hashed.range(4..).collect::<Vec<_>>(),
+                "selection {selection:?} with {workers} workers"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_roots_start_at_the_first_history_upgrade() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let regtest = zinder_testkit::sample_regtest_upgrade_activations();
+        assert_eq!(
+            super::history_roots_start(&regtest),
+            zinder_core::BlockHeight::new(1)
+        );
+
+        let upgrade = |branch_id, height: u32, name: &str| zinder_core::NetworkUpgradeActivation {
+            branch_id: zinder_core::ConsensusBranchId::new(branch_id),
+            activation_height: zinder_core::BlockHeight::new(height),
+            name: name.to_owned(),
+        };
+        let mainnet = zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashMainnet,
+            vec![
+                upgrade(0x5ba8_1b19, 347_500, "Overwinter"),
+                upgrade(0x76b8_09bb, 419_200, "Sapling"),
+                upgrade(0x2bb4_0e60, 653_600, "Blossom"),
+                upgrade(0xf5b9_230b, 903_000, "Heartwood"),
+                upgrade(0xe9ff_75a6, 1_046_400, "Canopy"),
+            ],
+        )?;
+        assert_eq!(
+            super::history_roots_start(&mainnet),
+            zinder_core::BlockHeight::new(903_000)
+        );
+
+        let before_history = zinder_core::NetworkUpgradeActivations::new(
+            zinder_core::Network::ZcashMainnet,
+            vec![upgrade(0x76b8_09bb, 419_200, "Sapling")],
+        )?;
+        assert_eq!(
+            super::history_roots_start(&before_history),
+            zinder_core::BlockHeight::new(u32::MAX)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocks_carry_no_history_proof_input_when_proofs_are_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for workers in [1, 4] {
+            let roots = build_proof_roots(false, 1, None, workers).await?;
+            assert_eq!(roots.len(), 6);
+            assert!(roots.values().all(Option::is_none), "{workers} workers");
+        }
         Ok(())
     }
 

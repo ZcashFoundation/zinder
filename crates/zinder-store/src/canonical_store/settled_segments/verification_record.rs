@@ -86,6 +86,27 @@ pub(crate) enum UnvouchedPayloads {
     DeferKernelVerified,
 }
 
+fn verify_segment_admission(
+    database_identity: &[u8],
+    entries: &[SettledSegmentIndexEntry],
+    cache: &SettledSegmentReaderCache,
+    unvouched: UnvouchedPayloads,
+) -> Result<(SegmentScanPlan, Vec<StrideVerification>), SettledSegmentsError> {
+    let (record, _) = SegmentVerificationRecord::read(cache.root_dir(), database_identity);
+    let plan = SegmentScanPlan::from_record(record, entries, unvouched);
+    let outcomes = verify_pinned_segments_into_cache_with_plan(entries, false, cache, &plan)?;
+    Ok((plan, outcomes))
+}
+
+/// A read-only probe cannot advance the rolling scan or start a background pass.
+pub(in crate::canonical_store) fn verify_probe_segments_into_cache(
+    database_identity: &[u8],
+    entries: &[SettledSegmentIndexEntry],
+    cache: &SettledSegmentReaderCache,
+) -> Result<(), SettledSegmentsError> {
+    verify_segment_admission(database_identity, entries, cache, UnvouchedPayloads::Stream).map(drop)
+}
+
 /// Verifies the pinned segments under the cache's store root and records the
 /// admission, including the rolling checks of previously recorded strides.
 ///
@@ -144,17 +165,16 @@ pub(super) fn verify_primary_segments_with_record_io(
             "a background scan failed a settled segment, so admission streams every segment the record does not vouch for before the store is ready"
         );
     }
-    let (record, _) = SegmentVerificationRecord::read(root_dir, database_identity);
-    let plan = SegmentScanPlan::from_record(
-        record,
+    let (plan, outcomes) = verify_segment_admission(
+        database_identity,
         entries,
+        cache,
         if scan_failed {
             UnvouchedPayloads::Stream
         } else {
             unvouched
         },
-    );
-    let outcomes = verify_pinned_segments_into_cache_with_plan(entries, false, cache, &plan)?;
+    )?;
     let streamed = outcomes
         .iter()
         .filter(|outcome| outcome.payloads == StridePayloads::Streamed)

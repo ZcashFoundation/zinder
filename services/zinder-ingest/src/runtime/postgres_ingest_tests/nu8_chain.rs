@@ -12,7 +12,7 @@ use zinder_core::{
 };
 use zinder_postgres::{PostgresCanonicalReader, PostgresReaderConfig, PostgresWriterConfig};
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_store::ChainEventStreamFamily;
+use zinder_store::{ChainEventStreamFamily, light_client_proofs::HistoryProofPlan};
 use zinder_testkit::{
     JsonRpcTestServer, NU8_ACTIVATION_HEIGHT, Nu8RegtestChain, Nu8TransactionOracle, RpcReply,
     method,
@@ -93,6 +93,146 @@ async fn postgres_ingest_follows_the_nu8_chain_and_stores_its_post_quantum_coins
     assert_eq!(post_quantum_counts, (14, 8));
     drop(snapshot);
     drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+/// With light-client proofs on, the PostgreSQL writer keeps every block's
+/// consensus header and history row, whether construction or follow wrote
+/// it.
+///
+/// The chain ends at the NU8 activation block, whose header commits to the
+/// NU7 history tree. The fixture's later headers predate the v7 authorizing
+/// digest, so a history-checking writer refuses them, as Zebra does.
+/// Construction writes the blocks through height 100 and follow writes the
+/// rest, so one proof covers leaves from both writer paths and three
+/// upgrade epochs.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_keeps_light_client_proofs_through_construction_and_follow()
+-> eyre::Result<()> {
+    const CONSTRUCTED_TIP: u32 = 100;
+    let chain = Nu8RegtestChain::load()?.truncated_at(NU8_ACTIVATION_HEIGHT)?;
+    let activations = Arc::new(chain.activations().clone());
+    let tip = chain.tip()?;
+    let tip = BlockId::new(tip.height, tip.hash);
+    let mut fixture = postgres_ingest_fixture(
+        None,
+        "nu8_proofs",
+        CancellationToken::new(),
+        nu8_node(&chain, tip)?,
+    )?;
+    fixture.command_config.runtime_config.reorg_window_blocks =
+        tip.height.value() - CONSTRUCTED_TIP;
+    fixture.command_config.runtime_config.light_client_proofs = true;
+    let config = fixture_writer_config(&fixture)?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    run_until(&fixture, &fixture.nodes, &activations, &readiness, || {
+        visible_tip_is(&config, tip)
+    })
+    .await?;
+
+    let (reader, snapshot, _) = PostgresCanonicalReader::open(reader_config(&config)).await?;
+    assert!(snapshot.light_client_proofs());
+    for height in (1..=tip.height.value()).map(BlockHeight::new) {
+        let raw_block = chain
+            .raw_block_bytes(height)
+            .ok_or_else(|| eyre!("no fixture block at {}", height.value()))?;
+        let (_, header) = snapshot
+            .consensus_header_by_selector(zinder_core::BlockSelector::from_height(height))
+            .await?
+            .ok_or_else(|| eyre!("no consensus header at {}", height.value()))?;
+        assert!(header.len() > 140, "height {}", height.value());
+        assert_eq!(
+            raw_block.get(..header.len()),
+            Some(header.as_slice()),
+            "height {}",
+            height.value()
+        );
+    }
+
+    // The fixture's headers carry unsolved Regtest work, which history
+    // verification refuses, so this checks the assembled proof's shape and
+    // headers. Each stored row already matched its block's header commitment.
+    let leaves = [5, CONSTRUCTED_TIP - 1, CONSTRUCTED_TIP + 5].map(BlockHeight::new);
+    let plan = HistoryProofPlan::new(&activations, tip, &leaves)?;
+    let proof = Box::pin(snapshot.history_proof(&plan))
+        .await?
+        .ok_or_else(|| eyre!("no history proof under the tip"))?;
+    assert_eq!(
+        proof
+            .epochs
+            .iter()
+            .map(|epoch| epoch.committing_height)
+            .collect::<Vec<_>>(),
+        plan.committing_heights()
+    );
+    assert_eq!(plan.committing_heights().last(), Some(&tip.height));
+    for epoch in &proof.epochs {
+        let height = epoch.committing_height;
+        assert_eq!(
+            chain
+                .raw_block_bytes(height)
+                .map(|raw| raw.get(..epoch.header.len())),
+            Some(Some(epoch.header.as_slice())),
+            "committing header at {}",
+            height.value()
+        );
+    }
+    let proven_heights = proof
+        .epochs
+        .iter()
+        .flat_map(|epoch| epoch.paths.iter().map(|path| path.height))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(leaves.iter().all(|leaf| proven_heights.contains(leaf)));
+    drop(snapshot);
+    drop(reader);
+    drop_fixture_schema(&config.pool).await
+}
+
+/// Zakura's draft block 111 disagrees with Zebra's history commitment.
+/// The failing append must leave the NU8 activation block readable.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_ingest_refuses_a_bad_light_client_commitment_before_publication()
+-> eyre::Result<()> {
+    let bad_height = NU8_ACTIVATION_HEIGHT
+        .next()
+        .ok_or_else(|| eyre!("no height after NU8"))?;
+    let chain = Nu8RegtestChain::load()?.truncated_at(bad_height)?;
+    let good_chain = chain.truncated_at(NU8_ACTIVATION_HEIGHT)?;
+    let good_tip = good_chain.tip()?;
+    let tip = chain.tip()?;
+    let mut fixture = postgres_ingest_fixture(
+        None,
+        "nu8_proof_refusal",
+        CancellationToken::new(),
+        nu8_node(&chain, BlockId::new(tip.height, tip.hash))?,
+    )?;
+    fixture.command_config.runtime_config.reorg_window_blocks = 11;
+    fixture.command_config.runtime_config.light_client_proofs = true;
+    let config = fixture_writer_config(&fixture)?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Box::pin(fixture.run(Arc::new(chain.activations().clone()))),
+    )
+    .await?;
+    let error = result
+        .err()
+        .ok_or_else(|| eyre!("accepted a bad history commitment"))?;
+    assert!(
+        matches!(
+            error.downcast_ref::<crate::CanonicalWriterError>(),
+            Some(
+                crate::CanonicalWriterError::PostgresStore(
+                    zinder_postgres::PostgresStoreError::InvalidRequest { reason }
+                ) | crate::CanonicalWriterError::Follow(crate::CanonicalFollowError::PostgresStore(
+                    zinder_postgres::PostgresStoreError::InvalidRequest { reason }
+                ))
+            ) if reason.contains("block 111") && reason.contains("history commitment")
+        ),
+        "{error:#}"
+    );
+    assert!(visible_tip_is(&config, BlockId::new(good_tip.height, good_tip.hash)).await?);
     drop_fixture_schema(&config.pool).await
 }
 

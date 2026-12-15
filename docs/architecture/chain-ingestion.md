@@ -96,6 +96,15 @@ batch `N + 1`, while the preparation watermark still bounds total in-flight
 block memory. The stored trees, checkpoints, final roots, and subtree roots do
 not depend on the worker count.
 
+With [history proofs](wallet-data-plane.md#verify-a-historical-tree-state)
+enabled, each block from Heartwood needs the final roots for all active
+pools. Construction checks the selected checkpoints first and reuses their
+roots. Between checkpoints, it hashes only changed frontiers. Each worker
+handles up to four roots together, combining pairs at the same tree level
+with the pool's batch primitive. Orchard and Ironwood use the same primitive
+but retain separate frontiers. A block's history leaf includes the resulting
+roots, and the next header authenticates the updated history tree.
+
 Before publishing, construction compares its derived tree state at the build
 tip, and every subtree root the loaded blocks complete, with the node's.
 If the roots disagree on the first comparison, ingest repeats the reads and

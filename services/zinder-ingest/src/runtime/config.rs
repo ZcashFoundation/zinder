@@ -148,6 +148,21 @@ pub struct IngestConfigOverrides {
     pub ops_listen_addr: Option<SocketAddr>,
 }
 
+/// Refuses a canonical store built under the other light-client proof
+/// setting, as writer startup does, without opening it for writing.
+pub(crate) fn require_store_light_client_proofs(
+    configured: bool,
+    stored: bool,
+) -> Result<(), IngestConfigError> {
+    if configured == stored {
+        return Ok(());
+    }
+    Err(ConfigError::invalid(format!(
+        "storage.light_client_proofs = {configured} does not match the canonical store, built with light_client_proofs = {stored}; changing it requires a rebuild"
+    ))
+    .into())
+}
+
 /// Error returned while resolving command configuration or running ingest.
 #[derive(Debug, Error)]
 pub enum IngestConfigError {
@@ -320,6 +335,7 @@ pub fn redacted_ingest_config_toml(
             path: (runtime_config.storage_engine == StorageEngine::Rocksdb)
                 .then(|| runtime_config.storage_path.clone()),
             full_blocks: config.storage_full_blocks,
+            light_client_proofs: Some(runtime_config.light_client_proofs),
             raw_blob_policy: config
                 .profile
                 .is_none()
@@ -650,6 +666,7 @@ pub fn resolve_ingest_config_from_raw(
     let configured_raw_blob_policy = config.storage.raw_blob_policy.map(RawBlobPolicy::from);
     let storage_data_dir = validate_optional_data_dir(config.storage.data_dir)?;
     let storage_full_blocks = config.storage.full_blocks;
+    let light_client_proofs = config.storage.light_client_proofs.unwrap_or(false);
     let storage_path =
         validate_optional_path(config.storage.path, "storage.path")?.unwrap_or_else(|| {
             let root = storage_data_dir
@@ -793,6 +810,19 @@ pub fn resolve_ingest_config_from_raw(
         configured_raw_blob_policy,
     )?;
 
+    if light_client_proofs
+        && config
+            .ingest
+            .run_overrides
+            .checkpoint_height
+            .is_some_and(|height| height != 0)
+    {
+        return Err(ConfigError::invalid(
+            "storage.light_client_proofs = true requires a canonical store built from genesis; remove ingest.run_overrides.checkpoint_height",
+        )
+        .into());
+    }
+
     if matches!(coverage, IngestCoverage::WalletServing)
         && config.ingest.run_overrides.checkpoint_height.is_some()
     {
@@ -886,6 +916,7 @@ pub fn resolve_ingest_config_from_raw(
         postgres_writer,
         segment_store,
         raw_blob_policy,
+        light_client_proofs,
         reorg_window_blocks,
         phase_classification: PhaseClassificationConfig {
             catchup_threshold_blocks,

@@ -3548,6 +3548,7 @@ fn boundary_block_with_transaction(
         })
         .transpose()?;
     Ok(crate::CanonicalBuildBlock {
+        proof_input: None,
         compact_block: zinder_core::CompactBlock::new(
             BlockId::new(height, BlockHash::from_bytes(block_hash)),
             BlockHash::from_bytes(parent_hash),
@@ -3572,6 +3573,77 @@ fn published_4096_boundary_store(
     store_path: &std::path::Path,
 ) -> Result<(RocksDbCanonicalStore, NetworkUpgradeActivations), Box<dyn std::error::Error>> {
     published_boundary_store(store_path, 4_104)
+}
+
+#[test]
+fn ready_tip_probe_checks_pinned_segments_without_repairing_the_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::settled_segments::{
+        layout::SettledSegmentFilePaths, verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME,
+    };
+
+    let directory = TempDir::new()?;
+    let path = directory.path().join("canonical");
+    let (store, activations) = published_4096_boundary_store(&path)?;
+    let [entry] = store.sealed_segments.as_slice() else {
+        return Err("expected one sealed segment".into());
+    };
+    let files = SettledSegmentFilePaths::for_entry(&path, entry)?;
+    let probe = || {
+        RocksDbCanonicalStore::probe_ready_tip(
+            &path,
+            &activations,
+            RawBlobRetention::None,
+            store.reorg_policy(),
+            RocksDbResourceBudget::for_local_tests(),
+            false,
+        )
+    };
+    let record = path.join(SEGMENT_VERIFICATION_RECORD_FILE_NAME);
+    let manifest = path.join(crate::SEGMENTS_MANIFEST_FILE_NAME);
+    std::fs::remove_file(&manifest)?;
+    std::fs::write(&record, b"stale")?;
+    assert_eq!(probe()?, store.ready_evidence().visible_tip);
+    std::fs::remove_file(&files.shielded)?;
+    assert!(matches!(
+        probe(),
+        Err(CanonicalStoreError::SettledSegment { .. })
+    ));
+    assert_eq!(std::fs::read(&record)?, b"stale");
+    assert!(!manifest.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn ready_tip_probe_refuses_a_missing_publication_event() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDir::new()?;
+    let path = directory.path().join("canonical");
+    let store = published_store(
+        &path,
+        REORG_WINDOW,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+    )?;
+    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    let db = &store.bounded_open.db;
+    let events = column_family(db, CHAIN_EVENT_COLUMN_FAMILY)?;
+    db.delete_cf(
+        &events,
+        store.ready_evidence().visible_event_sequence.to_be_bytes(),
+    )?;
+    let result = RocksDbCanonicalStore::probe_ready_tip(
+        &path,
+        &activations,
+        RawBlobRetention::All,
+        store.reorg_policy(),
+        RocksDbResourceBudget::for_local_tests(),
+        false,
+    );
+    assert!(
+        matches!(result, Err(CanonicalStoreError::PublicationRefused { .. })),
+        "{result:?}"
+    );
+    Ok(())
 }
 
 fn settled_fixture_bytes(

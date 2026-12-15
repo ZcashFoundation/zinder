@@ -126,6 +126,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
+- 2026-12-15. RocksDB canonical schema 9 and PostgreSQL canonical schema 12 record proof retention and add per-height history rows. Decision 9 requires a canonical rebuild even when proofs are disabled.
 - 2026-12-15. Decision 6 uses a single NGINX reference so operators can test the same readiness, routing, and client identity rules they deploy. Measurements through a different proxy do not establish production capacity.
 - 2026-12-15. Decisions 6 and 9 include the durable writer halt in PostgreSQL
   canonical schema 11. Build a fresh schema and dependent projections. Allow

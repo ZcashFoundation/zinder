@@ -653,6 +653,9 @@ pub enum WalletServingPairUpdateError {
         /// Retention of the rejected replacement pair.
         replacement: RawBlobRetention,
     },
+    /// Replacing the pair would change the advertised header and proof reads.
+    #[error("replacement serving pair has different light-client proof retention")]
+    LightClientProofsMismatch,
     /// The replacement pair reuses an active chain epoch ID for a different
     /// canonical fence or settlement boundary than the pair already serving it.
     #[error(
@@ -741,6 +744,7 @@ pub struct WalletServingPairSlot {
     published: Arc<ArcSwap<PublishedPairs>>,
     initial_network: Network,
     initial_raw_blob_retention: RawBlobRetention,
+    proof_reads: Option<Arc<crate::history_reads::HistoryReadLimit>>,
     epoch_pin_retention: EpochPinRetention,
     holds: Arc<EpochHolds>,
     pub(crate) signals: Arc<SlotSignals>,
@@ -877,9 +881,14 @@ impl WalletServingPairSlot {
     ) -> Self {
         let initial_network = initial_pair.chain_epoch().network;
         let initial_raw_blob_retention = initial_pair.raw_blob_retention();
+        let proof_reads = initial_pair
+            .canonical()
+            .history_read_mode()
+            .map(|mode| Arc::new(crate::history_reads::HistoryReadLimit::new(mode)));
         Self {
             initial_network,
             initial_raw_blob_retention,
+            proof_reads,
             epoch_pin_retention,
             holds: Arc::default(),
             published: Arc::new(ArcSwap::from_pointee(PublishedPairs {
@@ -956,6 +965,19 @@ impl WalletServingPairSlot {
     #[must_use]
     pub fn capture_ephemeral(&self) -> Arc<WalletServingReadPair> {
         Arc::clone(&self.published.load().current)
+    }
+
+    pub(crate) fn light_client_proofs(&self) -> bool {
+        self.proof_reads.is_some()
+    }
+
+    pub(crate) fn proof_reads(
+        &self,
+        capability: &'static str,
+    ) -> Result<&crate::history_reads::HistoryReadLimit, QueryError> {
+        self.proof_reads
+            .as_deref()
+            .ok_or(QueryError::EndpointCapabilityUnavailable { capability })
     }
 
     /// Runs a synchronous, non-pinning read against the currently published
@@ -1100,6 +1122,10 @@ impl WalletServingPairSlot {
             });
         }
         let replacement_retention = pair.raw_blob_retention();
+        if pair.canonical().history_read_mode() != self.proof_reads.as_ref().map(|limit| limit.mode)
+        {
+            return Err(WalletServingPairUpdateError::LightClientProofsMismatch);
+        }
         if replacement_retention != self.initial_raw_blob_retention {
             return Err(WalletServingPairUpdateError::RawBlobRetentionMismatch {
                 expected: self.initial_raw_blob_retention,
@@ -1360,6 +1386,88 @@ mod tests {
             Arc::new(RocksDbWalletReader::new(wallet)),
         )?);
         Ok((fixture, pair))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn out_of_range_history_reads_limit_pin_checks_before_planning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            HistoryReadMode, QueryError, WalletQueryApi, WalletServingQuery,
+            history_reads::HistoryReadLimit, observed_canonical_reader::ObservedCanonicalReader,
+        };
+        use futures_util::FutureExt as _;
+        use tokio_util::sync::CancellationToken;
+        use zinder_core::{BlockId, BlockSelector, ConsensusBranchId, NetworkUpgradeActivation};
+
+        let future_height = BlockHeight::new(1_000);
+        let mut upgrades = sample_regtest_upgrade_activations().activations().to_vec();
+        upgrades.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0xdead_beef),
+            activation_height: future_height,
+            name: "Future".to_owned(),
+        });
+        let schedule = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+        let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+        let (canonical, _wallet) = store.take_readers()?;
+        let reader = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
+            canonical,
+        )?));
+        let pair = WalletServingReadPair::canonical_only(reader.clone())?;
+        let pin = Some(pair.chain_epoch().id);
+        let mut slot = WalletServingPairSlot::new(Arc::new(pair));
+        let limit = Arc::new(HistoryReadLimit::new(HistoryReadMode::Async));
+        slot.proof_reads = Some(Arc::clone(&limit));
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        let selector = BlockSelector::from_height(future_height);
+        let anchor = BlockId::new(future_height, BlockHash::from_bytes([1; 32]));
+        let proof = |pin| query.history_proof(anchor, vec![BlockHeight::new(2)], pin);
+        let header = |pin| query.consensus_header_by_selector(selector, pin);
+
+        {
+            let finish = CancellationToken::new();
+            let occupy = || limit.run(1, finish.clone().cancelled_owned().map(Ok));
+            let mut first = Box::pin(occupy());
+            let mut second = Box::pin(occupy());
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            assert!(matches!(
+                header(None).await,
+                Err(QueryError::BlockNotInBestChain)
+            ));
+            assert!(matches!(
+                proof(None).await,
+                Err(QueryError::HistoryAnchorUnavailable)
+            ));
+            assert!(matches!(
+                header(pin).await,
+                Err(QueryError::HistoryProofLimitReached)
+            ));
+            assert!(matches!(
+                proof(pin).await,
+                Err(QueryError::HistoryProofLimitReached)
+            ));
+            finish.cancel();
+            tokio::try_join!(first, second)?;
+        }
+        assert!(matches!(
+            header(pin).await,
+            Err(QueryError::BlockNotInBestChain)
+        ));
+        assert!(matches!(
+            proof(pin).await,
+            Err(QueryError::HistoryAnchorUnavailable)
+        ));
+        reader.replace_snapshot();
+        assert!(matches!(
+            header(pin).await,
+            Err(QueryError::ChainEpochPinUnavailable { .. })
+        ));
+        assert!(matches!(
+            proof(pin).await,
+            Err(QueryError::ChainEpochPinUnavailable { .. })
+        ));
+        Ok(())
     }
 
     #[test]

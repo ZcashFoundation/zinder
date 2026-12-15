@@ -407,11 +407,13 @@ pub(super) fn build_block_id_response(
 pub(super) fn build_block_header_response(
     coverage: Option<ChainCoverage>,
     response: &BlockHeaderAtEpoch,
+    consensus_header: Option<Vec<u8>>,
 ) -> chain::BlockHeaderResponse {
     let header = &response.block_header;
     chain::BlockHeaderResponse {
         chain_view: Some(chain_view_message(response.chain_epoch, coverage)),
         block_header: Some(chain::BlockHeader {
+            consensus_header,
             block_id: Some(build_block_id_message(
                 header.block_id.height,
                 header.block_id.hash,

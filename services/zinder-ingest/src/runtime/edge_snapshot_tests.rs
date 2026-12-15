@@ -161,6 +161,7 @@ impl Validator {
         Ok(EdgeSnapshotStoreConfig {
             activations: &self.activations,
             raw_blob_retention: RawBlobRetention::None,
+            light_client_proofs: false,
             reorg_policy: CanonicalReorgPolicy::new(1)?,
             required_first_available_height: HISTORY_FLOOR,
             resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -173,6 +174,7 @@ impl Validator {
         let mut sizes = CommitmentTreeSizes::from_tip_metadata(self.checkpoint.tip_metadata());
         let positioned = position_canonical_block(prepared, &mut sizes)?;
         Ok(CanonicalBuildBlock {
+            proof_input: None,
             facts: positioned.facts,
             replay_envelope: positioned.replay_envelope,
             compact_block: positioned.compact_block,
@@ -679,6 +681,55 @@ async fn snapshot_below_the_configured_history_floor_is_refused_before_payloads(
     Ok(())
 }
 
+/// A receiver retaining light-client proofs reaches manifest validation,
+/// which refuses a snapshot without them before fetching a payload.
+#[tokio::test]
+async fn snapshot_without_proofs_is_refused_by_a_proof_receiver_before_payloads() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let validator = Validator::fixture()?;
+    let (bundle, keys) = signed_bundle(root.path(), &validator)?;
+    let (url, requests, server) = serve_bundle(bundle.clone()).await?;
+    let target = root.path().join("restored");
+    let with_proofs = || -> TestResult<EdgeSnapshotStoreConfig<'_>> {
+        Ok(EdgeSnapshotStoreConfig {
+            light_client_proofs: true,
+            ..validator.config()?
+        })
+    };
+    let failure = prepare_source(&bootstrap_args(url, keys), &target, &with_proofs()?).await;
+    assert!(
+        matches!(failure, Err(SnapshotCommandError::Snapshot(EdgeSnapshotError::Refused(reason))) if reason.contains("identity differs")),
+        "unexpected HTTP preflight outcome"
+    );
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(!target.exists());
+    server.abort();
+
+    let args = bootstrap_args(bundle.to_string_lossy().into_owned(), keys);
+    let config = with_proofs()?;
+    let (destination, source) = prepare_source(&args, &target, &config).await?;
+    let node = validator.node();
+    let policy = config.reorg_policy;
+    let required = config.required_first_available_height;
+    let failure = prepare_bootstrapped_store(
+        destination,
+        EdgeSnapshotBootstrap {
+            source: &source,
+            trusted_keys: &keys,
+            spot_check_blocks: NonZeroU32::MIN,
+        },
+        config,
+        |evidence| attest(&node, &validator.activations, policy, required, evidence),
+    )
+    .await;
+    assert!(
+        matches!(failure, Err(SnapshotCommandError::Snapshot(EdgeSnapshotError::Refused(reason))) if reason.contains("identity differs")),
+        "unexpected local preflight outcome"
+    );
+    assert!(!target.exists());
+    Ok(())
+}
+
 /// Counts the writer admissions that `capture` logged and that `recorder`
 /// sampled in the `open` phase histogram.
 fn timed_writer_admissions(
@@ -749,6 +800,7 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
                 ),
                 checkpoint_height,
                 raw_blob_retention: RawBlobRetention::None,
+                light_client_proofs: false,
                 reorg_window_blocks: 1,
                 tree_state_checkpoint_selection: None,
                 follow: CanonicalFollowConfig {

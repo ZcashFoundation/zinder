@@ -383,6 +383,10 @@ message BlockSelectorRequest {
   // `CHAIN_EPOCH_PIN_UNAVAILABLE`. When `at_epoch_id` is also set, both must
   // name the same epoch. Servers advertise `chain.read.visible_tip_pin_v1`.
   optional BlockTip at_visible_tip = 3;
+
+  // On BlockHeaderBySelector, also return the consensus serialization.
+  // Requires chain.read.consensus_header_v1. Leave false for ordinary reads.
+  bool include_consensus_header = 4;
 }
 
 // Block-identity resolver response bound to one chain epoch.
@@ -424,6 +428,9 @@ message BlockHeader {
 
   // Block version field from the header.
   uint32 version = 8;
+
+  // Exact consensus bytes, including the Equihash solution, only when requested.
+  optional bytes consensus_header = 9;
 }
 
 // Block-header read response bound to one chain epoch.
@@ -433,6 +440,55 @@ message BlockHeaderResponse {
 
   // Block-header read-model value at the resolved selector.
   BlockHeader block_header = 2;
+}
+
+// Prove one to eight distinct earlier blocks under an independently trusted
+// anchor. The anchor need not be the visible tip of the serving epoch.
+message HistoryProofRequest {
+  // Required exact height and hash. A displaced anchor fails with
+  // HISTORY_ANCHOR_UNAVAILABLE. The server never substitutes another block.
+  BlockId anchor = 1;
+  // Each height must be at least Heartwood and strictly below the anchor.
+  repeated uint32 leaf_heights = 2;
+  // Optional serving epoch. Both pins must agree when supplied together.
+  optional uint64 at_epoch_id = 3;
+  // Optional portable serving pin, independent of the trust anchor.
+  optional BlockTip at_visible_tip = 4;
+}
+
+// One request's evidence, drawn from a single chain view.
+message HistoryProofResponse {
+  ChainView chain_view = 1;
+  // Oldest first, ending with the tree committed by the anchor header.
+  repeated HistoryEpochProof epochs = 2;
+}
+
+// One ZIP 221 history tree. An activation header closes the previous
+// upgrade's tree before the activation block enters the new tree.
+message HistoryEpochProof {
+  uint32 start_height = 1;
+  uint32 consensus_branch_id = 2;
+  // ZIP 221 node encoding, 1, 2, or 3 (ZIP 258).
+  uint32 node_version = 3;
+  uint32 committing_height = 4;
+  // Exact consensus bytes of the next activation header or the anchor.
+  bytes consensus_header = 5;
+  // ZIP 244 hashAuthDataRoot of that block, from NU5 onward.
+  // The verifier supplies the fixed 32-byte zero terminator.
+  optional bytes auth_data_root = 6;
+  // Serialized NodeData for all complete peaks, left to right.
+  repeated bytes peaks = 7;
+  // Ascending, including a single path for the activation block that
+  // links to the previous tree when this is not the first tree.
+  repeated HistoryPath paths = 8;
+}
+
+// One block's ZIP 221 path to its containing peak.
+message HistoryPath {
+  uint32 height = 1;
+  bytes leaf = 2;
+  // Serialized NodeData, bottom up. Derive direction from height and span.
+  repeated bytes siblings = 3;
 }
 
 // A wallet-facing compact block from one chain epoch.
@@ -1837,6 +1893,10 @@ service ChainIndex {
 
   // Return the typed block-header read model at a typed block selector.
   rpc BlockHeaderBySelector(BlockSelectorRequest) returns (BlockHeaderResponse);
+
+  // Prove ancestry and the final note roots under a caller-named anchor.
+  // Requires chain.read.history_proof_v1.
+  rpc HistoryProof(HistoryProofRequest) returns (HistoryProofResponse);
 
   // Return one compact block at a given height.
   rpc CompactBlock(CompactBlockRequest) returns (CompactBlockResponse);

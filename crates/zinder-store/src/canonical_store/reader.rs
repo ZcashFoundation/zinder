@@ -206,6 +206,44 @@ macro_rules! impl_canonical_typed_reads {
                 read_block_headers_at(self, heights)
             }
 
+            /// Reports whether every retained height carries a consensus
+            /// header and a ZIP 221 history proof row.
+            ///
+            /// Proof retention is fixed when the store is built. Without it,
+            /// [`Self::consensus_header_at`] and [`Self::history_proof`]
+            /// return `Ok(None)`.
+            #[must_use]
+            pub fn light_client_proofs(&self) -> bool {
+                self.serving_stored_set().light_client_proofs()
+            }
+
+            /// Reads the typed header and its exact consensus bytes, checked
+            /// against the stored block hash in the same view.
+            ///
+            /// Returns `Ok(None)` when the store does not retain light-client
+            /// proofs or `height` is outside retained history through the
+            /// visible tip.
+            pub fn consensus_header_at(
+                &self,
+                height: BlockHeight,
+            ) -> Result<Option<(BlockHeaderArtifact, Vec<u8>)>, CanonicalStoreError> {
+                super::light_client_proof_rows::read_consensus_header_at(self, height)
+            }
+
+            /// Assembles a ZIP 221 history proof for `plan` from this view.
+            ///
+            /// Returns `Ok(None)` when the store does not retain light-client
+            /// proofs, or when the plan's anchor is outside retained history
+            /// or is not the canonical block at its height. Once the anchor
+            /// matches, a missing or malformed row is store damage and fails.
+            /// Each column family is read in one cache-bypassing batch.
+            pub fn history_proof(
+                &self,
+                plan: &crate::light_client_proofs::HistoryProofPlan,
+            ) -> Result<Option<zinder_core::history::HistoryProof>, CanonicalStoreError> {
+                super::light_client_proof_rows::read_history_proof(self, plan)
+            }
+
             /// Resolves a block hash through the canonical best-chain index.
             pub fn block_hash_lookup(
                 &self,

@@ -1469,6 +1469,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(CanonicalBuildBlock {
+            proof_input: None,
             compact_block: CompactBlock::empty(
                 block_id,
                 parent_hash,

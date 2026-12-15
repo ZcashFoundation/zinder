@@ -2,13 +2,12 @@
 set -euo pipefail
 
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-packages=(zinder-core zinder-proto zinder-client)
-version="$(
-  cargo metadata --format-version 1 --no-deps --manifest-path "$repository_root/Cargo.toml" \
-    | jq -r '.packages[] | select(.name == "zinder-core") | .version'
-)"
-
 cd "$repository_root"
+packages=(zinder-core zinder-proto zinder-client)
+metadata="$(cargo metadata --format-version 1 --no-deps)"
+version="$(jq -r '.packages[] | select(.name == "zinder-core") | .version' <<< "$metadata")"
+target_dir="$(jq -r '.target_directory' <<< "$metadata")"
+
 scripts/check-sdk-package-policy.sh
 python3 -B scripts/check-dependency-boundary.py
 
@@ -55,10 +54,11 @@ RUSTDOCFLAGS='-D warnings' CARGO_INCREMENTAL=0 \
     -p zinder-proto \
     -p zinder-client
 
-extraction_root="$(mktemp -d /tmp/zinder-sdk-package-consumer.XXXXXX)"
+mkdir -p "$repository_root/.tmp"
+extraction_root="$(mktemp -d "$repository_root/.tmp/zinder-sdk-package-consumer.XXXXXX")"
 trap 'rm -rf "$extraction_root"' EXIT
 for package_name in "${packages[@]}"; do
-  tar -xzf "$repository_root/target/package/${package_name}-${version}.crate" \
+  tar -xzf "$target_dir/package/${package_name}-${version}.crate" \
     -C "$extraction_root"
 done
 
@@ -71,8 +71,14 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[workspace]
+
+[features]
+remote = ["zinder-client/remote"]
+history-proofs = ["zinder-client/history-proofs"]
+
 [dependencies]
-zinder-client = "=${version}"
+zinder-client = { version = "=${version}", default-features = false }
 
 [patch.crates-io]
 zinder-core = { path = "$extraction_root/zinder-core-${version}" }
@@ -80,8 +86,11 @@ zinder-proto = { path = "$extraction_root/zinder-proto-${version}" }
 zinder-client = { path = "$extraction_root/zinder-client-${version}" }
 TOML
 cat > "$consumer_dir/src/lib.rs" <<'RUST'
+use zinder_client::{Capability, CapabilityDescriptor, ErrorReason, IndexerError, ServerInfo};
+#[cfg(feature = "history-proofs")]
 use zinder_client::{
-    Capability, CapabilityDescriptor, ErrorReason, ServerInfo,
+    BlockHeight, BlockId, ChainIndex, HistoryAnchor, HistoryProof, HistoryVerificationError,
+    Network, VerifiedHistoryBlock, VerifiedTreeState,
 };
 
 pub fn supports_full_blocks(server: &ServerInfo) -> bool {
@@ -91,7 +100,55 @@ pub fn supports_full_blocks(server: &ServerInfo) -> bool {
 pub fn preserve_future_reason(reason: &str) -> ErrorReason {
     ErrorReason::from_wire_name(reason)
 }
+
+#[cfg(feature = "remote")]
+pub fn connect(options: zinder_client::RemoteOpenOptions) -> Result<zinder_client::RemoteChainIndex, IndexerError> {
+    zinder_client::RemoteChainIndex::connect(options)
+}
+
+#[cfg(feature = "history-proofs")]
+pub fn verify_offline(
+    trusted: &HistoryAnchor,
+    heights: &[BlockHeight],
+    proof: &HistoryProof,
+) -> Result<Vec<VerifiedHistoryBlock>, HistoryVerificationError> {
+    trusted.verify(heights, proof)
+}
+
+#[cfg(feature = "history-proofs")]
+pub async fn verified_state(
+    index: &dyn ChainIndex,
+    height: BlockHeight,
+    trusted_block: BlockId,
+) -> Result<VerifiedTreeState, IndexerError> {
+    let anchor = HistoryAnchor::new(Network::ZcashMainnet, trusted_block)?;
+    index.verified_tree_state_at(height, &anchor, None).await
+}
+
+#[cfg(feature = "history-proofs")]
+pub async fn verified_boundaries(
+    index: &dyn ChainIndex,
+    before: BlockHeight,
+    through: BlockHeight,
+    trusted: &HistoryAnchor,
+    pin: zinder_client::ChainEpochPin,
+) -> Result<Vec<VerifiedTreeState>, IndexerError> {
+    const _: () = assert!(zinder_client::MAX_HISTORY_PROOF_LEAVES >= 2);
+    index.verified_tree_states_at(&[before, through], trusted, Some(pin)).await
+}
 RUST
 
-PROTOC=/does/not/exist CARGO_INCREMENTAL=0 \
-  cargo check --manifest-path "$consumer_dir/Cargo.toml"
+for features in remote history-proofs remote,history-proofs; do
+  consumer_args=(--manifest-path "$consumer_dir/Cargo.toml" --features "$features")
+  PROTOC=/does/not/exist CARGO_INCREMENTAL=0 cargo check "${consumer_args[@]}"
+  dependencies="$(cargo tree "${consumer_args[@]}" --prefix none --edges normal)"
+  case "$features" in
+    remote) forbidden='equihash|orchard|sapling-crypto|zcash_history' ;;
+    history-proofs) forbidden='tokio|rayon|zcash_history' ;;
+    *) forbidden='rayon|zcash_history' ;;
+  esac
+  if grep -E "^($forbidden) " <<< "$dependencies" >&2; then
+    echo >&2 "unexpected runtime dependencies for the packaged SDK with $features"
+    exit 1
+  fi
+done

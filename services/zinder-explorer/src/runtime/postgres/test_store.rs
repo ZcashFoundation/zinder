@@ -59,6 +59,7 @@ pub(super) async fn one_block_store(
         )),
         transaction_blobs: Vec::new(),
         block_blob: None,
+        proof_input: None,
     };
     let plan = CanonicalStoreBuildPlan::complete(
         &schedule,

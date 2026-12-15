@@ -23,9 +23,12 @@ use zinder_source::{
 };
 use zinder_testkit::{BLOCK_FIXTURES, fixture_block_bytes, sample_regtest_upgrade_activations};
 
+use zinder_store::RawBlobRetention;
+
 use super::{
-    CanonicalBlockConstructionError, CommitmentTreeSizes, CompactTransaction, RawBlobPolicy,
-    ShieldedProtocol, compact_transaction_has_payload, prepare_canonical_block,
+    CanonicalBlockConstructionError, CanonicalBlockRetention, CommitmentTreeSizes,
+    CompactTransaction, RawBlobPolicy, ShieldedProtocol, compact_transaction_has_payload,
+    prepare_canonical_block, prepare_canonical_block_for_retention,
 };
 
 #[test]
@@ -49,6 +52,60 @@ fn canonical_replay_is_invariant_across_raw_blob_policies() -> Result<(), Box<dy
         all_blobs.facts.transactions.len()
     );
 
+    Ok(())
+}
+
+/// Reads the Equihash solution that follows the 140-byte block header,
+/// independently of the store's parser.
+pub(crate) fn header_solution_bytes(raw_block: &[u8]) -> Option<&[u8]> {
+    let (start, length) = match *raw_block.get(140)? {
+        0xfd => (
+            143,
+            u16::from_le_bytes([*raw_block.get(141)?, *raw_block.get(142)?]),
+        ),
+        length @ 0..=0xfc => (141, u16::from(length)),
+        _ => return None,
+    };
+    raw_block.get(start..start + usize::from(length))
+}
+
+#[test]
+fn only_lean_history_proof_preparation_keeps_the_header_solution() -> Result<(), Box<dyn Error>> {
+    let source_block = regtest_fixture_block()?;
+    let activations = sample_regtest_upgrade_activations();
+    let prepare = |raw_blobs, light_client_proofs| {
+        prepare_canonical_block_for_retention(
+            &source_block,
+            &activations,
+            CanonicalBlockRetention {
+                raw_blobs,
+                light_client_proofs,
+            },
+        )
+    };
+    let solution = header_solution_bytes(&source_block.raw_block_bytes)
+        .ok_or("fixture block has no header solution")?;
+
+    let lean = prepare(RawBlobRetention::None, true)?;
+    assert_eq!(
+        lean.retained_raw_blobs.header_solution.as_deref(),
+        Some(solution)
+    );
+    assert!(lean.retained_raw_blobs.block_blob.is_none());
+    for (raw_blobs, light_client_proofs) in [
+        (RawBlobRetention::None, false),
+        (RawBlobRetention::All, false),
+        (RawBlobRetention::All, true),
+    ] {
+        let prepared = prepare(raw_blobs, light_client_proofs)?;
+        assert_eq!(prepared.retained_raw_blobs.header_solution, None);
+        assert_eq!(prepared.facts, lean.facts);
+        assert_eq!(prepared.replay_envelope, lean.replay_envelope);
+        assert_eq!(
+            prepared.retained_raw_blobs.block_blob.is_some(),
+            raw_blobs == RawBlobRetention::All
+        );
+    }
     Ok(())
 }
 

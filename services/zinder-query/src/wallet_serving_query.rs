@@ -551,10 +551,12 @@ impl WalletServingQuery<()> {
     #[must_use]
     pub fn from_serving_pair_slot(serving_pair_slot: WalletServingPairSlot) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_wallet_serving_pair(raw_blob_retention)
-                    .with_follow_checkpoints(issues_checkpoints),
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: (),
@@ -583,11 +585,13 @@ impl WalletServingQuery<()> {
     #[must_use]
     pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
                 raw_blob_retention,
             )
-            .with_follow_checkpoints(issues_checkpoints),
+            .with_follow_checkpoints(issues_checkpoints)
+            .with_light_client_proofs(proofs),
             ..Self::from_serving_pair_slot(serving_pair_slot)
         }
     }
@@ -609,11 +613,13 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
         mempool: PostgresLiveMempool,
     ) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention)
-                    .with_follow_checkpoints(issues_checkpoints),
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
             serving_pair_slot: storage_only.serving_pair_slot,
             broadcaster: (),
             native_ingest: mempool,
@@ -667,13 +673,15 @@ impl WalletServingQuery<(), AdmittedIngestControl> {
         ingest_control: AdmittedIngestControl,
     ) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
                     raw_blob_retention,
                     &ingest_control,
                 )
-                .with_follow_checkpoints(issues_checkpoints),
+                .with_follow_checkpoints(issues_checkpoints)
+                .with_light_client_proofs(proofs),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: ingest_control,
@@ -1394,6 +1402,21 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             .map_err(QueryError::canonical_read)
     }
 
+    async fn confirm_history_epoch(
+        pair: Arc<WalletServingReadPair>,
+        at_epoch_id: Option<ChainEpochId>,
+        limit: &crate::history_reads::HistoryReadLimit,
+    ) -> Result<(), QueryError> {
+        if at_epoch_id.is_none() && !pair.has_missing_table_file() {
+            return Ok(());
+        }
+        limit
+            .run(1, async move {
+                Self::confirm_cached_epoch(&pair, at_epoch_id).await
+            })
+            .await
+    }
+
     /// Returns the latest tree-state checkpoint of `pair`, confirming its
     /// epoch as [`Self::confirm_tree_state_epoch`] does.
     ///
@@ -1420,6 +1443,39 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             .map_err(QueryError::canonical_read)?
             .map(|header| BlockId::new(height, header.block_hash))
             .ok_or(QueryError::BlockNotInBestChain)
+    }
+
+    async fn selected_header(
+        pair: &WalletServingReadPair,
+        selector: BlockSelector,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<BlockHeaderAtEpoch, QueryError> {
+        let chain_epoch = Self::chain_epoch(pair, at_epoch_id)?;
+        // A visible height needs no resolution, because the header
+        // read answers whether the height is in the best chain, and
+        // the reader resolves a hash and reads its header in one
+        // read.
+        let block_header = match selector {
+            BlockSelector::Height(height) if height <= chain_epoch.visible_tip_height => {
+                pair.canonical().block_header_at(height).await
+            }
+            BlockSelector::Hash(hash) => pair.canonical().block_header_by_hash(hash).await,
+            BlockSelector::Height(_) => {
+                Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+                return Err(QueryError::BlockNotInBestChain);
+            }
+            _ => return Err(unsupported_block_selector()),
+        }
+        .map_err(QueryError::canonical_read)?
+        .ok_or(QueryError::BlockNotInBestChain)?
+        .into_header();
+        if block_header.block_id.height > chain_epoch.visible_tip_height {
+            return Err(QueryError::BlockNotInBestChain);
+        }
+        Ok(BlockHeaderAtEpoch {
+            chain_epoch,
+            block_header,
+        })
     }
 
     async fn resolve_block_id_by_selector(
@@ -1665,30 +1721,105 @@ where
         serving_read::run(
             "block_header_by_selector",
             self.pin(at_epoch_id),
+            move |pair| async move { Self::selected_header(&pair, selector, at_epoch_id).await },
+        )
+        .await
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(BlockHeaderAtEpoch, Vec<u8>), QueryError> {
+        serving_read::run(
+            "consensus_header_by_selector",
+            self.pin(at_epoch_id),
             move |pair| async move {
+                let limit = self
+                    .serving_pair_slot
+                    .proof_reads(capabilities::CHAIN_READ_CONSENSUS_HEADER_V1)?;
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                // A visible height needs no resolution, because the header
-                // read answers whether the height is in the best chain, and
-                // the reader resolves a hash and reads its header in one
-                // read.
-                let block_header = match selector {
-                    BlockSelector::Height(height) if height <= chain_epoch.visible_tip_height => {
-                        pair.canonical().block_header_at(height).await
+                match selector {
+                    BlockSelector::Height(height) if height > chain_epoch.visible_tip_height => {
+                        Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                        return Err(QueryError::BlockNotInBestChain);
                     }
-                    BlockSelector::Hash(hash) => pair.canonical().block_header_by_hash(hash).await,
-                    BlockSelector::Height(_) => return Err(QueryError::BlockNotInBestChain),
+                    BlockSelector::Hash(_) | BlockSelector::Height(_) => {}
                     _ => return Err(unsupported_block_selector()),
                 }
-                .map_err(QueryError::canonical_read)?
-                .ok_or(QueryError::BlockNotInBestChain)?
-                .into_header();
-                if block_header.block_id.height > chain_epoch.visible_tip_height {
+                let (header, bytes) = limit
+                    .run(1, async move {
+                        pair.canonical()
+                            .consensus_header_by_selector(selector)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                            .ok_or(QueryError::BlockNotInBestChain)
+                    })
+                    .await?;
+                if header.height > chain_epoch.visible_tip_height {
                     return Err(QueryError::BlockNotInBestChain);
                 }
-                Ok(BlockHeaderAtEpoch {
-                    chain_epoch,
-                    block_header,
-                })
+                Ok((
+                    BlockHeaderAtEpoch {
+                        chain_epoch,
+                        block_header: header.into_header(),
+                    },
+                    bytes,
+                ))
+            },
+        )
+        .await
+    }
+
+    async fn history_proof(
+        &self,
+        anchor: BlockId,
+        heights: Vec<BlockHeight>,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(ChainEpoch, zinder_core::history::HistoryProof), QueryError> {
+        use zinder_core::history::HistoryError;
+        use zinder_store::light_client_proofs::HistoryProofPlan;
+
+        serving_read::run(
+            "history_proof",
+            self.pin(at_epoch_id),
+            move |pair| async move {
+                let capability = capabilities::CHAIN_READ_HISTORY_PROOF_V1;
+                let limit = self.serving_pair_slot.proof_reads(capability)?;
+                let epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                if anchor.height > epoch.visible_tip_height
+                    || (anchor.height == epoch.visible_tip_height
+                        && anchor.hash != epoch.visible_tip_hash)
+                {
+                    Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                    return Err(QueryError::HistoryAnchorUnavailable);
+                }
+                let plan =
+                    HistoryProofPlan::new(pair.network_upgrade_activations(), anchor, &heights)
+                        .map_err(|error| {
+                            if error == HistoryError::TooLarge {
+                                QueryError::HistoryProofTooLarge
+                            } else if error == HistoryError::InvalidLeaf {
+                                QueryError::InvalidHistoryProofRequest
+                            } else if error == HistoryError::UnsupportedUpgrade {
+                                QueryError::EndpointCapabilityUnavailable { capability }
+                            } else {
+                                QueryError::ArtifactCorrupt {
+                                    family: ArtifactFamily::BlockHeader,
+                                    reason: error.to_string(),
+                                }
+                            }
+                        })?;
+                let proof = limit
+                    .run(plan.heights().len(), async move {
+                        pair.canonical()
+                            .history_proof(&plan)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                            .ok_or(QueryError::HistoryAnchorUnavailable)
+                    })
+                    .await?;
+                Ok((epoch, proof))
             },
         )
         .await

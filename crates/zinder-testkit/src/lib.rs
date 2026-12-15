@@ -73,6 +73,7 @@ pub mod commitment_tree_fixtures;
 #[cfg(feature = "construction-fixture")]
 pub mod construction_fixture;
 pub mod grpc_web;
+pub mod history_chain;
 pub mod http2_frame_tap;
 pub mod ingest_control_fixture;
 pub mod json_rpc_test_server;

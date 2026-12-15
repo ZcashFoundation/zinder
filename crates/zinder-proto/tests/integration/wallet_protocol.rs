@@ -151,6 +151,79 @@ fn data_coverage_policy_round_trips_through_prost() -> eyre::Result<()> {
 }
 
 #[test]
+fn consensus_header_bytes_are_opt_in_on_the_existing_wire() -> eyre::Result<()> {
+    let legacy = [0x0a, 2, 0x08, 41, 0x10, 7];
+    let mut request = chain::BlockSelectorRequest::decode(legacy.as_slice())?;
+    assert!(!request.include_consensus_header);
+    assert_eq!(request.encode_to_vec(), legacy);
+    request.include_consensus_header = true;
+    assert_eq!(round_trip(&request)?, request);
+    assert_eq!(&request.encode_to_vec()[legacy.len()..], &[0x20, 1]);
+
+    let mut header = chain::BlockHeader::decode([0x40, 4].as_slice())?;
+    assert_eq!(header.version, 4);
+    assert_eq!(header.consensus_header, None);
+    assert_eq!(header.encode_to_vec(), [0x40, 4]);
+    for length in [177, 1487] {
+        header.consensus_header = Some(vec![0xa4; length]);
+        let response = chain::BlockHeaderResponse {
+            chain_view: Some(synthetic_chain_view()),
+            block_header: Some(header.clone()),
+        };
+        assert_eq!(round_trip(&response)?, response);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_proof_round_trips_an_anchor_older_than_the_serving_pin() -> eyre::Result<()> {
+    let epoch = synthetic_chain_epoch();
+    let request = chain::HistoryProofRequest {
+        anchor: Some(chain::BlockId {
+            height: 40,
+            block_hash: "22".repeat(32),
+        }),
+        leaf_heights: vec![39, 38],
+        at_epoch_id: Some(epoch.chain_epoch_id),
+        at_visible_tip: epoch.visible_tip,
+    };
+    assert_eq!(round_trip(&request)?, request);
+
+    let response = chain::HistoryProofResponse {
+        chain_view: Some(synthetic_chain_view()),
+        epochs: vec![chain::HistoryEpochProof {
+            start_height: 38,
+            consensus_branch_id: 0xc2d6_d0b4,
+            node_version: 2,
+            committing_height: 40,
+            consensus_header: vec![0x42; 177],
+            auth_data_root: Some(vec![0x81; 32]),
+            peaks: vec![vec![0x33; 210]],
+            paths: vec![
+                chain::HistoryPath {
+                    height: 38,
+                    leaf: vec![0x11; 210],
+                    siblings: vec![vec![0x22; 210]],
+                },
+                chain::HistoryPath {
+                    height: 39,
+                    leaf: vec![0x22; 210],
+                    siblings: vec![vec![0x11; 210]],
+                },
+            ],
+        }],
+    };
+    let decoded = round_trip(&response)?;
+    assert_eq!(decoded.chain_view, response.chain_view);
+    let proof = zinder_proto::wire::decode_history_proof(decoded.epochs)?;
+    assert_eq!(
+        zinder_proto::wire::encode_history_proof(proof),
+        response.epochs
+    );
+    Ok(())
+}
+
+#[test]
 fn compact_block_round_trips_through_prost() -> eyre::Result<()> {
     let compact_block = chain::CompactBlock {
         height: 42,

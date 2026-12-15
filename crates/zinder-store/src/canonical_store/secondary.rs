@@ -40,7 +40,7 @@ use super::{
     rocksdb::{
         CanonicalStoreAdmissionExpectation, StoredDataAdmission,
         canonical_column_family_descriptors, canonical_store_path, read_admitted_schedule,
-        validate_open_store_control,
+        validate_canonical_column_families, validate_open_store_control,
     },
     settled_segments::{
         SettledSegmentsError, VerifiedDir,
@@ -223,7 +223,7 @@ impl RocksDbCanonicalSecondary {
                 "secondary metadata path must differ from the canonical primary path",
             ));
         }
-        require_exact_primary_column_family_metadata(&primary_path)?;
+        require_exact_primary_column_family_metadata(&primary_path, &resources)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
                 primary_path: &primary_path,
@@ -243,10 +243,10 @@ impl RocksDbCanonicalSecondary {
                 operation: "initial canonical secondary catch-up",
                 source,
             })?;
-        validate_exact_column_families(&primary_path, &mut bounded_open.db.cf_names())?;
         admission.mark(AdmissionPhase::Open);
         let opened_control =
             validate_open_store_control(&bounded_open.db, &primary_path, expectation)?;
+        validate_exact_column_families(&primary_path, &mut bounded_open.db.cf_names())?;
         validate_mempool_lifecycle_admission(
             &bounded_open.db,
             opened_control.network,
@@ -615,12 +615,12 @@ impl RocksDbCanonicalSecondary {
                 operation: "canonical secondary catch-up",
                 source,
             })?;
-        validate_exact_column_families(self.primary_path(), &mut self.bounded_open.db.cf_names())?;
         let opened_control = validate_open_store_control(
             &self.bounded_open.db,
             self.primary_path(),
             &self.expectation,
         )?;
+        validate_exact_column_families(self.primary_path(), &mut self.bounded_open.db.cf_names())?;
         validate_mempool_lifecycle_admission(
             &self.bounded_open.db,
             opened_control.network,
@@ -1162,6 +1162,7 @@ fn live_tail_cache_for(evidence: &CanonicalStoreReadyEvidence) -> LiveTailShield
 
 fn require_exact_primary_column_family_metadata(
     primary_path: &Path,
+    resources: &RocksDbOpenResources,
 ) -> Result<(), CanonicalStoreError> {
     let mut observed = DB::list_cf(&Options::default(), primary_path).map_err(|source| {
         CanonicalStoreError::admission(
@@ -1169,7 +1170,7 @@ fn require_exact_primary_column_family_metadata(
             format!("canonical column-family metadata discovery failed: {source}"),
         )
     })?;
-    validate_exact_column_families(primary_path, &mut observed)
+    validate_canonical_column_families(primary_path, &mut observed, resources.clone())
 }
 
 /// `RocksDB` file in the primary directory that holds its database identity.

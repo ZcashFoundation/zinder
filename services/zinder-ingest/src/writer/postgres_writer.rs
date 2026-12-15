@@ -45,6 +45,7 @@ use zinder_store::{
 use crate::{
     CanonicalFollowError, CanonicalReorgWindowExceeded, CanonicalWriterConfig,
     CanonicalWriterError, HistoricalWorkGate, IngestError, MempoolReadySignal, NodeEndpointMonitor,
+    artifact_builder::CanonicalBlockRetention,
     build_mempool_entry, configured_first_available_height,
     mempool::{StagedMempoolRemovals, record_mempool_hydration_failure},
     mempool_ready_channel,
@@ -184,6 +185,10 @@ pub(crate) async fn probe_postgres_ready_tip(
     ))
     .await
     .map_err(CanonicalWriterError::from)?;
+    crate::runtime::config::require_store_light_client_proofs(
+        runtime_config.light_client_proofs,
+        snapshot.light_client_proofs(),
+    )?;
     Ok(Some(snapshot.chain_epoch().visible_tip_height.value()))
 }
 
@@ -204,6 +209,9 @@ pub(crate) async fn run_postgres_ingest(
     mut params: PostgresRunParams<'_>,
 ) -> (Result<(), CanonicalWriterError>, Option<JoinHandle<()>>) {
     let pg_writer_cfg = match resolve_postgres_writer_config(params.command_config) {
+        Ok(cfg) if params.writer_config.light_client_proofs => {
+            cfg.with_light_client_proofs(&params.activations)
+        }
         Ok(cfg) => cfg,
         Err(error) => return (Err(error), None),
     };
@@ -270,6 +278,14 @@ pub(crate) async fn wait_for_postgres(error: &CanonicalWriterError, readiness: &
         "PostgreSQL connection lost, retrying in one second"
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// Per-block retention of the store a live block extends.
+fn writer_block_retention(writer: &PostgresCanonicalWriter) -> CanonicalBlockRetention {
+    CanonicalBlockRetention {
+        raw_blobs: writer.raw_blob_retention(),
+        light_client_proofs: writer.light_client_proofs(),
+    }
 }
 
 async fn release_postgres_writer(writer: PostgresCanonicalWriter) {
@@ -1718,7 +1734,7 @@ async fn commit_postgres_live_append(
         &state.tip_checkpoint,
         &source_checkpoint,
         activations,
-        writer.raw_blob_retention(),
+        writer_block_retention(writer),
     )?;
     let subtree_roots = renew_lease_while(
         confirm_live_subtree_roots(
@@ -1908,7 +1924,7 @@ async fn apply_postgres_replacement(
             (
                 first_replaced_height,
                 replacement_tip_height,
-                writer.raw_blob_retention(),
+                writer_block_retention(writer),
                 &mut predecessor_cp,
                 &mut source_blocks,
             ),
@@ -2077,10 +2093,10 @@ async fn prepare_postgres_replacement_suffix(
     activations: &NetworkUpgradeActivations,
     cancel: &CancellationToken,
     memory: &mut ReplacementMemory,
-    (first_h, tip_h, raw_retention, predecessor_cp, source_blocks): (
+    (first_h, tip_h, retention, predecessor_cp, source_blocks): (
         BlockHeight,
         BlockHeight,
-        zinder_store::RawBlobRetention,
+        CanonicalBlockRetention,
         &mut CommitmentTreeCheckpoint,
         &mut BTreeMap<BlockHeight, SourceBlock>,
     ),
@@ -2120,13 +2136,8 @@ async fn prepare_postgres_replacement_suffix(
             ),
         )
         .await?;
-        let prepared = prepare_live_block(
-            &src_blk,
-            predecessor_cp,
-            &src_cp,
-            activations,
-            raw_retention,
-        )?;
+        let prepared =
+            prepare_live_block(&src_blk, predecessor_cp, &src_cp, activations, retention)?;
         let roots = confirm_live_subtree_roots(
             nodes,
             config.request_timeout,

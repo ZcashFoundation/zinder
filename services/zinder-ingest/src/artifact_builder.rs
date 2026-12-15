@@ -185,6 +185,14 @@ pub enum CanonicalBlockConstructionError {
         /// Source block byte length.
         block_byte_count: usize,
     },
+
+    /// The header's Equihash solution could not be kept for light-client proofs.
+    #[error("block header solution could not be retained: {source}")]
+    HeaderSolutionInvalid {
+        /// Why the solution was refused.
+        #[source]
+        source: zinder_core::history::HistoryError,
+    },
 }
 
 /// Block identity field whose source/parsed values disagree.
@@ -315,6 +323,34 @@ pub struct RetainedRawBlobs {
     pub block_blob: Option<BlockBlobArtifact>,
     /// Optional serialized consensus transaction artifacts.
     pub transaction_blobs: Vec<TransactionBlobArtifact>,
+    /// Equihash solution kept for light-client proofs when `block_blob` is
+    /// not retained.
+    pub header_solution: Option<Vec<u8>>,
+}
+
+/// Per-block bytes a canonical store keeps beyond the block's facts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CanonicalBlockRetention {
+    /// Raw block and transaction blobs.
+    pub(crate) raw_blobs: RawBlobRetention,
+    /// Consensus headers and history-proof inputs.
+    pub(crate) light_client_proofs: bool,
+}
+
+impl CanonicalBlockRetention {
+    /// Whether the header solution must be kept apart from the block blob.
+    const fn retains_separate_solution(self) -> bool {
+        self.light_client_proofs && !self.raw_blobs.retains_block_blobs()
+    }
+}
+
+impl From<RawBlobRetention> for CanonicalBlockRetention {
+    fn from(raw_blobs: RawBlobRetention) -> Self {
+        Self {
+            raw_blobs,
+            light_client_proofs: false,
+        }
+    }
 }
 
 /// Prepared canonical facts placed at an ordered commitment-tree position.
@@ -346,7 +382,11 @@ pub fn prepare_canonical_block(
     activations: &NetworkUpgradeActivations,
     raw_blob_policy: RawBlobPolicy,
 ) -> Result<PreparedCanonicalBlock, CanonicalBlockConstructionError> {
-    prepare_canonical_block_for_retention(source_block, activations, raw_blob_policy.to_retention())
+    prepare_canonical_block_for_retention(
+        source_block,
+        activations,
+        raw_blob_policy.to_retention().into(),
+    )
 }
 
 #[allow(
@@ -356,8 +396,9 @@ pub fn prepare_canonical_block(
 pub(crate) fn prepare_canonical_block_for_retention(
     source_block: &SourceBlock,
     activations: &NetworkUpgradeActivations,
-    raw_blob_retention: RawBlobRetention,
+    retention: CanonicalBlockRetention,
 ) -> Result<PreparedCanonicalBlock, CanonicalBlockConstructionError> {
+    let raw_blob_retention = retention.raw_blobs;
     validate_source_block_payload(source_block)?;
     let decoded_block =
         measure_canonical_construction_stage("block_parse", || decode_source_block(source_block))?;
@@ -395,6 +436,16 @@ pub(crate) fn prepare_canonical_block_for_retention(
             None
         })
     })?;
+    let header_solution = if retention.retains_separate_solution() {
+        Some(
+            zinder_store::light_client_proofs::extract_solution(&source_block.raw_block_bytes)
+                .map_err(
+                    |source| CanonicalBlockConstructionError::HeaderSolutionInvalid { source },
+                )?,
+        )
+    } else {
+        None
+    };
     let partial_compact_block = CompactBlock::new(
         BlockId::new(source_block.height, source_block.hash),
         source_block.parent_hash,
@@ -428,6 +479,7 @@ pub(crate) fn prepare_canonical_block_for_retention(
         retained_raw_blobs: RetainedRawBlobs {
             block_blob,
             transaction_blobs: prepared_transactions.transaction_blobs,
+            header_solution,
         },
         partial_compact_block,
         tree_size_additions,
@@ -752,4 +804,4 @@ fn count_to_u32(count: usize, field: &'static str) -> Result<u32, CanonicalBlock
 
 #[cfg(test)]
 #[path = "artifact_builder_tests.rs"]
-mod tests;
+pub(crate) mod tests;

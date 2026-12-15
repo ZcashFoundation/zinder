@@ -28,6 +28,12 @@ pub use error_policy::{
 /// advertised capabilities satisfy their requirements.
 pub const CONTRACT_REVISION: u32 = 22;
 
+pub use zinder_core::history::{MAX_HISTORY_PROOF_HEADERS, MAX_HISTORY_PROOF_LEAVES};
+/// Maximum number of encoded nodes, counting repeated nodes on shared paths.
+pub const MAX_HISTORY_PROOF_NODES: usize = 512;
+/// Maximum encoded size of a native history proof response.
+pub const MAX_HISTORY_PROOF_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// Most heights one bounded `ChainIndex` range request may name.
 ///
 /// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and

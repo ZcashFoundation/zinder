@@ -33,6 +33,8 @@ pub(crate) struct PreparedBlockRows {
     pub(crate) live_tail: Option<LiveTailColumns>,
     pub(crate) tx_locations: Vec<PreparedTxLocationRow>,
     pub(crate) checkpoint_frontiers_bytes: Option<Vec<u8>>,
+    /// Encoded ZIP 221 history row, set for every block of a store that keeps light-client proofs.
+    pub(crate) proof_row: Option<Vec<u8>>,
     pub(crate) settled_block: SettledSegmentBlock,
 }
 
@@ -121,6 +123,7 @@ pub(crate) fn prepare_build_block(
         live_tail,
         tx_locations,
         checkpoint_frontiers_bytes,
+        proof_row: None,
         settled_block: SettledSegmentBlock {
             facts: block.facts.clone(),
             compact_block: block.compact_block.clone(),
@@ -334,7 +337,8 @@ fn derive_consensus_tail_slices(
     Ok(slices)
 }
 
-/// Inserts header, live-tail, transaction-location, subtree-root, and tree-checkpoint rows via `UNNEST`.
+/// Inserts header, light-client proof, live-tail, transaction-location, subtree-root, and
+/// tree-checkpoint rows via `UNNEST`.
 pub(crate) async fn insert_prepared_block_batches(
     txn: &Transaction<'_>,
     schema: &str,
@@ -355,6 +359,7 @@ pub(crate) async fn insert_prepared_block_batches_staging_above(
 ) -> Result<(), PostgresStoreError> {
     if !blocks.is_empty() {
         insert_headers_and_live_tail(txn, schema, blocks, stage_live_tail_above).await?;
+        insert_light_client_proof_rows(txn, schema, blocks).await?;
         insert_transaction_locations(txn, schema, blocks).await?;
         insert_tree_state_checkpoints(txn, schema, blocks).await?;
     }
@@ -430,6 +435,45 @@ async fn insert_block_headers(
     )
     .await
     .map_err(|err| PostgresStoreError::sql("inserting block_header rows", &err))?;
+    Ok(())
+}
+
+/// Inserts the history rows a light-client proof store writes with each block's header.
+///
+/// A store without proofs prepares no rows, so this issues no statement.
+async fn insert_light_client_proof_rows(
+    txn: &Transaction<'_>,
+    schema: &str,
+    blocks: &[PreparedBlockRows],
+) -> Result<(), PostgresStoreError> {
+    if blocks.iter().all(|blk| blk.proof_row.is_none()) {
+        return Ok(());
+    }
+    let mut heights = Vec::with_capacity(blocks.len());
+    let mut rows: Vec<&[u8]> = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        let row = blk
+            .proof_row
+            .as_deref()
+            .ok_or_else(|| PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "block {} has no light-client proof row beside proof rows in its batch",
+                    blk.height.value()
+                ),
+            })?;
+        heights.push(i64::from(blk.height.value()));
+        rows.push(row);
+    }
+    let sql = format!(
+        "INSERT INTO {schema}.light_client_proof (height, proof_row) \
+         SELECT * FROM unnest($1::int8[], $2::bytea[])"
+    );
+    txn.execute_typed(
+        &sql,
+        &[(&heights, Type::INT8_ARRAY), (&rows, Type::BYTEA_ARRAY)],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting light_client_proof rows", &err))?;
     Ok(())
 }
 

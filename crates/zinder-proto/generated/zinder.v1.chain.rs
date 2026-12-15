@@ -357,6 +357,10 @@ pub struct BlockSelectorRequest {
     /// name the same epoch. Servers advertise `chain.read.visible_tip_pin_v1`.
     #[prost(message, optional, tag = "3")]
     pub at_visible_tip: ::core::option::Option<BlockTip>,
+    /// On BlockHeaderBySelector, also return the consensus serialization.
+    /// Requires chain.read.consensus_header_v1. Leave false for ordinary reads.
+    #[prost(bool, tag = "4")]
+    pub include_consensus_header: bool,
 }
 /// Block-identity resolver response bound to one chain epoch.
 #[allow(clippy::all)]
@@ -402,6 +406,9 @@ pub struct BlockHeader {
     /// Block version field from the header.
     #[prost(uint32, tag = "8")]
     pub version: u32,
+    /// Exact consensus bytes, including the Equihash solution, only when requested.
+    #[prost(bytes = "vec", optional, tag = "9")]
+    pub consensus_header: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// Block-header read response bound to one chain epoch.
 #[allow(clippy::all)]
@@ -413,6 +420,76 @@ pub struct BlockHeaderResponse {
     /// Block-header read-model value at the resolved selector.
     #[prost(message, optional, tag = "2")]
     pub block_header: ::core::option::Option<BlockHeader>,
+}
+/// Prove one to eight distinct earlier blocks under an independently trusted
+/// anchor. The anchor need not be the visible tip of the serving epoch.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HistoryProofRequest {
+    /// Required exact height and hash. A displaced anchor fails with
+    /// HISTORY_ANCHOR_UNAVAILABLE. The server never substitutes another block.
+    #[prost(message, optional, tag = "1")]
+    pub anchor: ::core::option::Option<BlockId>,
+    /// Each height must be at least Heartwood and strictly below the anchor.
+    #[prost(uint32, repeated, tag = "2")]
+    pub leaf_heights: ::prost::alloc::vec::Vec<u32>,
+    /// Optional serving epoch. Both pins must agree when supplied together.
+    #[prost(uint64, optional, tag = "3")]
+    pub at_epoch_id: ::core::option::Option<u64>,
+    /// Optional portable serving pin, independent of the trust anchor.
+    #[prost(message, optional, tag = "4")]
+    pub at_visible_tip: ::core::option::Option<BlockTip>,
+}
+/// One request's evidence, drawn from a single chain view.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HistoryProofResponse {
+    #[prost(message, optional, tag = "1")]
+    pub chain_view: ::core::option::Option<ChainView>,
+    /// Oldest first, ending with the tree committed by the anchor header.
+    #[prost(message, repeated, tag = "2")]
+    pub epochs: ::prost::alloc::vec::Vec<HistoryEpochProof>,
+}
+/// One ZIP 221 history tree. An activation header closes the previous
+/// upgrade's tree before the activation block enters the new tree.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HistoryEpochProof {
+    #[prost(uint32, tag = "1")]
+    pub start_height: u32,
+    #[prost(uint32, tag = "2")]
+    pub consensus_branch_id: u32,
+    /// ZIP 221 node encoding, 1, 2, or 3 (ZIP 258).
+    #[prost(uint32, tag = "3")]
+    pub node_version: u32,
+    #[prost(uint32, tag = "4")]
+    pub committing_height: u32,
+    /// Exact consensus bytes of the next activation header or the anchor.
+    #[prost(bytes = "vec", tag = "5")]
+    pub consensus_header: ::prost::alloc::vec::Vec<u8>,
+    /// ZIP 244 hashAuthDataRoot of that block, from NU5 onward.
+    /// The verifier supplies the fixed 32-byte zero terminator.
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub auth_data_root: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// Serialized NodeData for all complete peaks, left to right.
+    #[prost(bytes = "vec", repeated, tag = "7")]
+    pub peaks: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Ascending, including a single path for the activation block that
+    /// links to the previous tree when this is not the first tree.
+    #[prost(message, repeated, tag = "8")]
+    pub paths: ::prost::alloc::vec::Vec<HistoryPath>,
+}
+/// One block's ZIP 221 path to its containing peak.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HistoryPath {
+    #[prost(uint32, tag = "1")]
+    pub height: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub leaf: ::prost::alloc::vec::Vec<u8>,
+    /// Serialized NodeData, bottom up. Derive direction from height and span.
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub siblings: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 /// A wallet-facing compact block from one chain epoch.
 #[allow(clippy::all)]
@@ -2588,6 +2665,32 @@ pub mod chain_index_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Prove ancestry and the final note roots under a caller-named anchor.
+        /// Requires chain.read.history_proof_v1.
+        pub async fn history_proof(
+            &mut self,
+            request: impl tonic::IntoRequest<super::HistoryProofRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::HistoryProofResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/zinder.v1.chain.ChainIndex/HistoryProof",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("zinder.v1.chain.ChainIndex", "HistoryProof"));
+            self.inner.unary(req, path, codec).await
+        }
         /// Return one compact block at a given height.
         pub async fn compact_block(
             &mut self,
@@ -3189,6 +3292,15 @@ pub mod chain_index_server {
             tonic::Response<super::BlockHeaderResponse>,
             tonic::Status,
         >;
+        /// Prove ancestry and the final note roots under a caller-named anchor.
+        /// Requires chain.read.history_proof_v1.
+        async fn history_proof(
+            &self,
+            request: tonic::Request<super::HistoryProofRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::HistoryProofResponse>,
+            tonic::Status,
+        >;
         /// Return one compact block at a given height.
         async fn compact_block(
             &self,
@@ -3680,6 +3792,51 @@ pub mod chain_index_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = BlockHeaderBySelectorSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/zinder.v1.chain.ChainIndex/HistoryProof" => {
+                    #[allow(non_camel_case_types)]
+                    struct HistoryProofSvc<T: ChainIndex>(pub Arc<T>);
+                    impl<
+                        T: ChainIndex,
+                    > tonic::server::UnaryService<super::HistoryProofRequest>
+                    for HistoryProofSvc<T> {
+                        type Response = super::HistoryProofResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::HistoryProofRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ChainIndex>::history_proof(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = HistoryProofSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

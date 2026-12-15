@@ -8,6 +8,80 @@ use zinder_testkit::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::test]
+async fn signed_snapshot_preserves_proofs_across_an_activation_and_refuses_a_mismatched_store()
+-> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut source = super::super::light_client_proof_tests::published_proof_store(
+        &root.path().join("publisher"),
+        4096,
+        4096,
+    )?;
+    let anchor = source.event_fence().visible_tip();
+    let activations = source
+        .network_upgrade_activations()
+        .ok_or("missing upgrade schedule")?
+        .clone();
+    let plan = crate::light_client_proofs::HistoryProofPlan::new(
+        &activations,
+        anchor,
+        &[4, 5, 6, 8, 4095].map(BlockHeight::new),
+    )?;
+    let expected = source.history_proof(&plan)?.ok_or("no publisher proof")?;
+    assert_eq!(expected.epochs.len(), 2);
+    let signing_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| "key generation failed")?;
+    let signer =
+        Ed25519KeyPair::from_pkcs8(signing_key.as_ref()).map_err(|_| "key parsing failed")?;
+    let keys = [signer.public_key().as_ref().try_into()?];
+    let key_file = root.path().join("signer.der");
+    fs::write(&key_file, signing_key.as_ref())?;
+    let bundle = root.path().join("bundle");
+    export_edge_snapshot(&mut source, &bundle, &key_file)?;
+    let target = root.path().join("target");
+    let config = |light_client_proofs| EdgeSnapshotStoreConfig {
+        activations: &activations,
+        raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs,
+        reorg_policy: source.reorg_policy(),
+        required_first_available_height: BlockHeight::new(1),
+        resource_budget: RocksDbResourceBudget::for_local_tests(),
+    };
+    let bootstrap = |proofs| {
+        let destination = EdgeSnapshotDestination::reserve(&target, false);
+        let run = EdgeSnapshotBootstrap {
+            source: &bundle,
+            trusted_keys: &keys,
+            spot_check_blocks: DEFAULT_SPOT_CHECK_BLOCKS,
+        };
+        let settings = config(proofs);
+        async move {
+            prepare_bootstrapped_store(destination?, run, settings, |evidence| async move {
+                assert!(
+                    proofs,
+                    "the receiver must reject a mismatch before attestation"
+                );
+                assert_eq!(evidence.checkpoint.block_id, anchor);
+                Ok::<_, EdgeSnapshotError>(())
+            })
+            .await
+        }
+    };
+    assert!(bootstrap(false).await.is_err());
+    assert!(!target.exists());
+    bootstrap(true).await?;
+    let restored = config(true).open(&target)?;
+    assert!(restored.light_client_proofs());
+    assert_eq!(restored.history_proof(&plan)?, Some(expected));
+    for height in [1, 4, 5, 6, 4095, 4096].map(BlockHeight::new) {
+        assert_eq!(
+            restored.consensus_header_at(height)?,
+            source.consensus_header_at(height)?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn publishes_only_after_attestation_and_rotates_cursor_key() -> TestResult {
     let root = tempfile::tempdir()?;
     let (_source_directory, mut source) = admitted_source()?;
@@ -32,6 +106,7 @@ async fn publishes_only_after_attestation_and_rotates_cursor_key() -> TestResult
     let config = || EdgeSnapshotStoreConfig {
         activations: &activations,
         raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
         reorg_policy: source.reorg_policy(),
         required_first_available_height: BlockHeight::new(u32::MAX),
         resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -162,6 +237,7 @@ fn signature_and_paths_are_strict() -> TestResult {
             genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
             activation_fingerprint: [0; 32],
             raw_blob_retention: RawBlobRetention::None,
+            light_client_proofs: false,
             reorg_window_blocks: 2,
             history_floor: block(),
             snapshot: block(),
@@ -250,6 +326,7 @@ fn incompatible_local_manifest_refuses_before_any_payload_is_copied() -> TestRes
     let config = EdgeSnapshotStoreConfig {
         activations: &activations,
         raw_blob_retention: source.raw_blob_retention(),
+        light_client_proofs: source.light_client_proofs(),
         reorg_policy: source.reorg_policy(),
         required_first_available_height: BlockHeight::new(u32::MAX),
         resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -589,6 +666,7 @@ async fn substituted_directories_are_refused_after_attestation() -> TestResult {
         let config = EdgeSnapshotStoreConfig {
             activations,
             raw_blob_retention: source.raw_blob_retention(),
+            light_client_proofs: source.light_client_proofs(),
             reorg_policy: source.reorg_policy(),
             required_first_available_height: BlockHeight::new(u32::MAX),
             resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -837,5 +915,45 @@ fn export_refuses_a_kernel_verified_stride_whose_payload_disagrees_with_its_inde
     );
     assert!(!root.path().join("damaged").exists());
     drop(verity);
+    Ok(())
+}
+
+#[test]
+fn store_identity_includes_light_client_proof_retention() -> TestResult {
+    let activations = super::super::test_network_upgrade_activations(Network::ZcashRegtest)?;
+    let genesis = || BlockId::new(BlockHeight::new(0), Network::ZcashRegtest.genesis_hash()).into();
+    let manifest = |light_client_proofs| EdgeSnapshotManifest {
+        format: FORMAT.into(),
+        anchors: ManifestAnchors {
+            canonical_schema_version: CANONICAL_STORE_SCHEMA_VERSION,
+            network_id: Network::ZcashRegtest.id(),
+            genesis_hash: Network::ZcashRegtest.genesis_hash().as_bytes(),
+            activation_fingerprint: activations
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::CURRENT)
+                .as_bytes(),
+            raw_blob_retention: RawBlobRetention::None,
+            light_client_proofs,
+            reorg_window_blocks: 2,
+            history_floor: genesis(),
+            snapshot: genesis(),
+            trees: [None, None, None],
+        },
+        files: Vec::new(),
+    };
+    for (snapshot, receiver) in [(false, false), (true, true), (false, true), (true, false)] {
+        let config = EdgeSnapshotStoreConfig {
+            activations: &activations,
+            raw_blob_retention: RawBlobRetention::None,
+            light_client_proofs: receiver,
+            reorg_policy: CanonicalReorgPolicy::new(2)?,
+            required_first_available_height: BlockHeight::new(0),
+            resource_budget: RocksDbResourceBudget::for_local_tests(),
+        };
+        assert_eq!(
+            manifest(snapshot).validate_store_config(&config).is_ok(),
+            snapshot == receiver,
+            "snapshot {snapshot}, receiver {receiver}"
+        );
+    }
     Ok(())
 }
