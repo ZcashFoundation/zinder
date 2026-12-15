@@ -17,7 +17,10 @@ use zinder_store::{
     CanonicalBuildBlock, RawBlobRetention,
     light_client_proofs::{ProofInput, extract_solution},
 };
-use zinder_testkit::{Nu8RegtestChain, history_chain::history_chain};
+use zinder_testkit::{
+    Nu8RegtestChain,
+    history_chain::{HistoryChain, history_chain},
+};
 
 /// Tip of the constructed baseline, below the NU7 activation at 25.
 pub(super) const BASELINE_TIP: BlockHeight = BlockHeight::new(24);
@@ -66,7 +69,31 @@ impl BranchBlocks {
 impl HistoryBranches {
     /// Decodes the bundled fixture.
     pub(super) fn load() -> eyre::Result<Self> {
-        let fixture = history_chain()?;
+        Self::from_fixture(history_chain()?)
+    }
+
+    pub(super) fn dense() -> eyre::Result<Self> {
+        use std::io::Read as _;
+
+        let mut fixture = history_chain()?;
+        // Heights 4 through 30 replace the main branch after the shared prefix.
+        fixture.fork_height = BlockHeight::new(3);
+        fixture.replacement.clear();
+        let bytes = include_bytes!("../../fixtures/history-proof/regtest-dense.dat.zst");
+        let mut reader = zstd::stream::read::Decoder::new(&bytes[..])?;
+        for block in &mut fixture.blocks[4..] {
+            let mut size = [0; 4];
+            reader.read_exact(&mut size)?;
+            let len = usize::try_from(u32::from_le_bytes(size))?;
+            ensure!(len <= zinder_core::MAX_RAW_TRANSACTION_BYTES);
+            block.resize(len, 0);
+            reader.read_exact(block)?;
+        }
+        ensure!(reader.read(&mut [0])? == 0);
+        Self::from_fixture(fixture)
+    }
+
+    fn from_fixture(fixture: HistoryChain) -> eyre::Result<Self> {
         let activations = Arc::new(fixture.activations);
         let mut raw_blocks = fixture.blocks.into_iter().enumerate();
         let (_, genesis) = raw_blocks.next().ok_or_eyre("the fixture has no genesis")?;

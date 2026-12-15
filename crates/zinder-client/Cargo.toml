@@ -95,6 +95,7 @@ zinder-segment-store.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
 zinder-testkit.workspace = true
+zstd.workspace = true
 
 [[example]]
 name = "observe_transparent_address"

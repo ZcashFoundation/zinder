@@ -275,6 +275,8 @@ macro_rules! postgres_cases {
 }
 
 postgres_cases!(
+    scans_handle_pin_expiry_between_witness_pages,
+    dense_witness_pages_bind_a_v6_sapling_spend,
     authenticated_scans_follow_the_named_branch,
     authenticated_scans_reject_changed_fields_and_missing_blocks,
     disabled_proofs_do_not_change_ordinary_reads,

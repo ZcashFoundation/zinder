@@ -5,10 +5,18 @@
 //! serving readers it opens. A test reaches it only through its network
 //! endpoint, as an external wallet would.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
+use tonic::{body::Body, codegen::http, service::Routes};
+use tower::ServiceExt as _;
 use zinder_client::{Network, RemoteChainIndex, RemoteOpenOptions};
 use zinder_core::BlockHeight;
 use zinder_ingest::RawBlobPolicy;
@@ -107,6 +115,10 @@ impl<S: HistoryStore> HistoryDeployment<S> {
         &self.listener.endpoint
     }
 
+    pub(super) fn witness_calls(&self) -> &WitnessCalls {
+        &self.listener.witness_calls
+    }
+
     /// Connects the SDK client a wallet uses.
     pub(super) fn connect(&self) -> eyre::Result<RemoteChainIndex> {
         Ok(RemoteChainIndex::connect(RemoteOpenOptions {
@@ -130,6 +142,42 @@ struct ChainIndexListener {
     updater: WalletServingPairUpdater,
     shutdown: CancellationToken,
     server: JoinHandle<std::io::Result<()>>,
+    witness_calls: Arc<WitnessCalls>,
+}
+
+#[derive(Default)]
+pub(super) struct WitnessCalls {
+    pages: AtomicUsize,
+    expire_second: AtomicBool,
+    proofs: AtomicUsize,
+}
+
+impl WitnessCalls {
+    pub(super) fn expire_second_page(&self) {
+        self.expire_second.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns the proof and witness page requests since the previous check.
+    pub(super) fn take_counts(&self) -> (usize, usize) {
+        (
+            self.proofs.swap(0, Ordering::SeqCst),
+            self.pages.swap(0, Ordering::SeqCst),
+        )
+    }
+
+    fn expires(&self, path: &str) -> bool {
+        match path {
+            "/zinder.v1.chain.ChainIndex/HistoryProof" => {
+                self.proofs.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+            "/zinder.v1.chain.ChainIndex/CompactBlockWitnesses" => {
+                self.pages.fetch_add(1, Ordering::SeqCst) == 1
+                    && self.expire_second.swap(false, Ordering::SeqCst)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl ChainIndexListener {
@@ -146,12 +194,33 @@ impl ChainIndexListener {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address: SocketAddr = listener.local_addr()?;
         let shutdown = CancellationToken::new();
+        let witness_calls = Arc::new(WitnessCalls::default());
+        let calls = Arc::clone(&witness_calls);
+        let expiry = tower::layer::layer_fn(move |routes: Routes| {
+            let calls = Arc::clone(&calls);
+            tower::service_fn(move |request: http::Request<Body>| {
+                let expired = calls.expires(request.uri().path());
+                let routes = routes.clone();
+                async move {
+                    if expired {
+                        return Ok(zinder_proto::status_for_reason(
+                            zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
+                            "view retired between witness pages",
+                        )
+                        .into_http());
+                    }
+                    routes.oneshot(request).await
+                }
+            })
+        });
         let server = tokio::spawn(
             zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
+                .layer(expiry)
                 .add_service(servers.chain)
                 .serve_with_incoming_shutdown(listener, shutdown.clone().cancelled_owned()),
         );
         Ok(Self {
+            witness_calls,
             endpoint: format!("http://{address}"),
             updater,
             shutdown,

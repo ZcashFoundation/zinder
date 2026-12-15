@@ -19,6 +19,11 @@ use super::{
     server::{HistoryDeployment, HistoryStore, MAIN_TIP},
 };
 
+mod dense;
+pub(super) use dense::{
+    dense_witness_pages_bind_a_v6_sapling_spend, scans_handle_pin_expiry_between_witness_pages,
+};
+
 /// One leaf in each of the fixture's eight history epochs, scrambled so
 /// results must follow the request order.
 const ONE_LEAF_PER_EPOCH: [u32; 8] = [26, 2, 17, 8, 20, 5, 14, 11];

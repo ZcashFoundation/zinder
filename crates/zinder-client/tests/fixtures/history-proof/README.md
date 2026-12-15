@@ -70,3 +70,31 @@ parent. For 1,687,107 the first sibling is 1,687,106, the second is
 the combined 1,687,104 and 1,687,105 node, and the remaining siblings
 come from the path for 1,687,105. The SDK recomputes the counts and
 transaction IDs from both blocks.
+
+## Dense witness pages and a v6 Sapling spend
+
+`regtest-dense.dat.zst` replaces heights 4 through 30 of the testkit's
+`history-chain.json`. Each decompressed record holds a little-endian
+32-bit byte length followed by a raw block. The test reads the records
+in height order. The uncompressed SHA-256 is
+`c3e20003e3a306f2194b9144108c895673ce366727df356f44210326084c00bb`.
+
+The fixture exercises the production limits without storing large scripts
+in Git. Heights 4, 5, and 7 through 24 each include a transparent transaction
+with a 1,900,000-byte zero-filled unlocking script. The v4 openings at 4
+and 5 exceed the 3.5 MiB response limit together. Later versions send
+digests, so the 32 MiB raw read budget cuts the second cold page after 23.
+
+Heights 7 through 18 reuse the shielded coinbase outputs from 7, and
+19 through 24 reuse those from 19. Each block keeps its own coinbase
+input, expiry height, and branch ID. The rebuilt headers commit to the
+new transaction lists and history trees and have solved Regtest Equihash
+puzzles. The synthetic inputs and repeated coinbase outputs make these
+blocks suitable only for testing the indexer and wallet verifier.
+
+Height 26 includes the second transaction from Testnet block 4,601,108
+(`00002c7ecb5c6204ebe5528e1e4d0a99d8dfd360e9303d9075fa32ca1b32aa81`)
+byte for byte. Zebra's transaction ID for this v6 Sapling spend is
+`5f1982e7418b58e18d6539d3c2c0729e0745081b9f0ca26576ea99197dd21f5b`.
+The two transaction IDs from the original capture reproduce the Testnet
+header's Merkle root.
