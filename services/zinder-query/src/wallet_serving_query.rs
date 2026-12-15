@@ -1790,7 +1790,7 @@ where
                 }
                 let epoch = Self::chain_epoch(&pair, at)?;
                 if range.end > epoch.visible_tip_height {
-                    Self::confirm_cached_epoch(&pair, at).await?;
+                    Self::confirm_history_epoch(pair, at, limit).await?;
                     return Err(QueryError::BlockNotInBestChain);
                 }
                 compact_witnesses::validate(&pair, range)?;

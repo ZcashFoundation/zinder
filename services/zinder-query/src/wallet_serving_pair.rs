@@ -1388,6 +1388,20 @@ mod tests {
         Ok((fixture, pair))
     }
 
+    fn schedule_with_unknown_upgrade(
+        future_height: BlockHeight,
+    ) -> Result<NetworkUpgradeActivations, zinder_core::NetworkUpgradeActivationsError> {
+        use zinder_core::{ConsensusBranchId, NetworkUpgradeActivation};
+
+        let mut upgrades = sample_regtest_upgrade_activations().activations().to_vec();
+        upgrades.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0xdead_beef),
+            activation_height: future_height,
+            name: "Future".to_owned(),
+        });
+        NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn out_of_range_history_reads_limit_pin_checks_before_planning()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1397,24 +1411,21 @@ mod tests {
         };
         use futures_util::FutureExt as _;
         use tokio_util::sync::CancellationToken;
-        use zinder_core::{BlockId, BlockSelector, ConsensusBranchId, NetworkUpgradeActivation};
+        use zinder_core::{BlockHeightRange, BlockId, BlockSelector};
 
         let future_height = BlockHeight::new(1_000);
-        let mut upgrades = sample_regtest_upgrade_activations().activations().to_vec();
-        upgrades.push(NetworkUpgradeActivation {
-            branch_id: ConsensusBranchId::new(0xdead_beef),
-            activation_height: future_height,
-            name: "Future".to_owned(),
-        });
-        let schedule = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
-        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+        let schedule = schedule_with_unknown_upgrade(future_height)?;
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::All)
+            .extend_blocks(3);
         let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
         let (canonical, _wallet) = store.take_readers()?;
         let reader = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
             canonical,
         )?));
         let pair = WalletServingReadPair::canonical_only(reader.clone())?;
-        let pin = Some(pair.chain_epoch().id);
+        let epoch_id = pair.chain_epoch().id;
+        let pin = Some(epoch_id);
         let mut slot = WalletServingPairSlot::new(Arc::new(pair));
         let limit = Arc::new(HistoryReadLimit::new(HistoryReadMode::Async));
         slot.proof_reads = Some(Arc::clone(&limit));
@@ -1423,6 +1434,15 @@ mod tests {
         let anchor = BlockId::new(future_height, BlockHash::from_bytes([1; 32]));
         let proof = |pin| query.history_proof(anchor, vec![BlockHeight::new(2)], pin);
         let header = |pin| query.consensus_header_by_selector(selector, pin);
+        let range = BlockHeightRange::inclusive(future_height, future_height);
+        let witnesses = || query.compact_block_witnesses(range, epoch_id);
+        let pinned_errors = async || {
+            [
+                header(pin).await.err(),
+                proof(pin).await.err(),
+                witnesses().await.err(),
+            ]
+        };
 
         {
             let finish = CancellationToken::new();
@@ -1439,14 +1459,9 @@ mod tests {
                 proof(None).await,
                 Err(QueryError::HistoryAnchorUnavailable)
             ));
-            assert!(matches!(
-                header(pin).await,
-                Err(QueryError::HistoryProofLimitReached)
-            ));
-            assert!(matches!(
-                proof(pin).await,
-                Err(QueryError::HistoryProofLimitReached)
-            ));
+            for error in pinned_errors().await {
+                assert!(matches!(error, Some(QueryError::HistoryProofLimitReached)));
+            }
             finish.cancel();
             tokio::try_join!(first, second)?;
         }
@@ -1458,15 +1473,17 @@ mod tests {
             proof(pin).await,
             Err(QueryError::HistoryAnchorUnavailable)
         ));
+        assert!(matches!(
+            witnesses().await,
+            Err(QueryError::BlockNotInBestChain)
+        ));
         reader.replace_snapshot();
-        assert!(matches!(
-            header(pin).await,
-            Err(QueryError::ChainEpochPinUnavailable { .. })
-        ));
-        assert!(matches!(
-            proof(pin).await,
-            Err(QueryError::ChainEpochPinUnavailable { .. })
-        ));
+        for error in pinned_errors().await {
+            assert!(matches!(
+                error,
+                Some(QueryError::ChainEpochPinUnavailable { .. })
+            ));
+        }
         Ok(())
     }
 
