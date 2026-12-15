@@ -1,0 +1,7 @@
+kind: fixed
+body: On PostgreSQL, an unpinned tree-state read above the settled tip now confirms the serving pair's snapshot before answering from its cache or a joined replay, so a replaced tip cannot serve pre-reorg state. Settled heights keep the fast path, and a replayed state is cached only after its epoch is confirmed.
+time: 2026-12-15T21:02:28Z
+custom:
+    Bump: patch
+    PR: "1358"
+    Upgrade: compatible

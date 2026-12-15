@@ -824,14 +824,17 @@ impl Subscription {
     {
         self.replay_shared(take_permit, read)
             .await
-            .map(|replayed| replayed.map(ReplayedState::into_served))
+            .map(|replayed| replayed.map(|state| self.remember(state).into_served()))
     }
 
+    /// Replays the flight's height and returns the state without keeping it,
+    /// so the caller can confirm the epoch the state answers before
+    /// [`Self::remember`] lets a later read reuse it.
     pub(crate) async fn replay_shared<Read, Reading>(
         &self,
         take_permit: TakeReplayPermit,
         read: Read,
-    ) -> Result<Option<ReplayedState>, QueryError>
+    ) -> Result<Option<ServedTreeState>, QueryError>
     where
         Read: FnOnce(Arc<AtomicBool>) -> Reading,
         Reading: Future<Output = Result<Option<TreeStateReplayOutcome>, StorageReadError>>
@@ -883,14 +886,32 @@ impl Subscription {
             )))
         })
         .await
-        .map(|state| state.map(ReplayedState::into_served))
+        .map(|replayed| replayed.map(|state| self.remember(state).into_served()))
+    }
+
+    /// Keeps `state`, replayed for this flight, in the settled cache when
+    /// its height is settled history, and returns it for serving.
+    pub(crate) fn remember(&self, state: ServedTreeState) -> ReplayedState {
+        let flight = &self.flight;
+        if state.block_id().height != flight.key.height {
+            return ReplayedState::Uncached(state);
+        }
+        let remembered = flight.settled.write().remember_owned(
+            flight.key.settled_anchor(),
+            &flight.generation,
+            state,
+        );
+        match remembered {
+            Ok(cached) => ReplayedState::Cached(cached),
+            Err(unretained) => ReplayedState::Uncached(unretained),
+        }
     }
 
     async fn run<Read, Reading>(
         &self,
         take_permit: TakeReplayPermit,
         read: Read,
-    ) -> Result<Option<ReplayedState>, QueryError>
+    ) -> Result<Option<ServedTreeState>, QueryError>
     where
         Read: FnOnce(OwnedSemaphorePermit, Arc<AtomicBool>) -> Reading,
         Reading: Future<Output = ReplayOutcome> + Send + 'static,
@@ -942,18 +963,7 @@ impl Subscription {
             "stored"
         };
         super::record_tree_state_read(source);
-        if state.block_id().height == flight.key.height {
-            let remembered = flight.settled.write().remember_owned(
-                flight.key.settled_anchor(),
-                &flight.generation,
-                state,
-            );
-            return Ok(Some(match remembered {
-                Ok(cached) => ReplayedState::Cached(cached),
-                Err(unretained) => ReplayedState::Uncached(unretained),
-            }));
-        }
-        Ok(Some(ReplayedState::Uncached(state)))
+        Ok(Some(state))
     }
 }
 
