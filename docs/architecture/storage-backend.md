@@ -385,11 +385,14 @@ each stride.
   the stride. This lets the writer start serving after an upgrade or restore
   without first reading all shielded payloads. If any file lacks kernel
   verification, the writer scans the stride before readiness.
-- `RocksDbCanonicalStore::open_ready` scans unrecorded strides synchronously
-  for the ingest probe, edge snapshot export, and bootstrap. Export signs a
-  fresh checkpoint without the source's record, so it scans every stride
-  before signing. Cold checkpoint admission and certification ignore the
-  record and always scan all strides.
+- The ingest probe checks the READY publication and every referenced segment
+  on one read-only handle. It applies the rolling checks and scans unrecorded
+  strides synchronously. It leaves the verification record and derived
+  manifest unchanged, so probing does not advance the rotation.
+- Edge snapshot export and bootstrap also scan unrecorded strides
+  synchronously. Export signs a fresh checkpoint without the source's record,
+  so it scans every stride before signing. Cold checkpoint admission and
+  certification ignore the record and always scan all strides.
 
 If admission cannot replace the record, it removes the stale file. Failure
 to remove it or sync the directory stops admission, since reusing old scan

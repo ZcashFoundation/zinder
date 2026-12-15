@@ -54,7 +54,9 @@ use super::{
             SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
             sync_segments_manifest_from_db, verify_cold_segments_and_manifest,
         },
-        verification_record::{UnvouchedPayloads, verify_primary_segments_into_cache},
+        verification_record::{
+            UnvouchedPayloads, verify_primary_segments_into_cache, verify_probe_segments_into_cache,
+        },
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -1181,8 +1183,8 @@ impl RocksDbCanonicalStore {
         read_construction_manifest_binding(path.as_ref())
     }
 
-    /// Validates the configured store identity and returns the READY tip
-    /// without opening a primary or repairing segment files.
+    /// Validates the store identity, pinned segments, and READY publication
+    /// on one read-only handle. Leaves the manifest and verification record unchanged.
     #[allow(
         clippy::too_many_arguments,
         reason = "a read-only probe checks the same policies and budget as the writer open"
@@ -1204,12 +1206,26 @@ impl RocksDbCanonicalStore {
         )
         .requiring_light_client_proofs(light_client_proofs);
         let opened = open_canonical_admission_probe(&path, resource_budget)?;
-        let (_, control, _) = admit_open_store(&path, &opened.db, &expectation)?;
-        let CanonicalStoreBuildState::Ready(ready) = control.build_state else {
+        let (database_identity, control, manifest) =
+            admit_open_store(&path, &opened.db, &expectation)?;
+        let (CanonicalStoreBuildState::Ready(ready), Some(manifest)) =
+            (control.build_state, manifest)
+        else {
             return Err(CanonicalStoreError::StoreNotReady { path });
         };
-        let (tip, _) = checked_ready_tips(&opened.db, &path, &ready)?;
-        Ok(tip)
+        let stored_set = control
+            .build_plan
+            .admitted_stored_set(manifest.subtree_root_coverage);
+        let entries = read_admitted_segment_entries(&opened.db, stored_set)?;
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(&path, &entries)?;
+        verify_probe_segments_into_cache(&database_identity, &entries, &cache)?;
+        let ctx = SegmentStoreContext {
+            db: &opened.db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&entries),
+        };
+        validate_ready_publication(ctx, &control.build_plan, policy, &ready)?;
+        Ok(ready.visible_tip)
     }
 
     /// Reads what a canonical writer checks node endpoints against before it
@@ -1559,6 +1575,28 @@ fn verify_opened_primary_control(
     Ok(opened_control)
 }
 
+fn read_admitted_segment_entries(
+    db: &DB,
+    stored_set: super::CanonicalStoredSet,
+) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
+    let entries = read_all_settled_segment_entries(db)?;
+    let expected_modules = segment_modules_for_stored_set(stored_set);
+    for entry in &entries {
+        if entry.modules != expected_modules {
+            return Err(CanonicalStoreError::SettledSegment {
+                reason: format!(
+                    "settled segment {}-{} modules {:?} do not match admitted modules {:?}",
+                    entry.start_height.value(),
+                    entry.end_block.height.value(),
+                    entry.modules,
+                    expected_modules
+                ),
+            });
+        }
+    }
+    Ok(entries)
+}
+
 /// Settled segments a primary admitted, their reader cache, and the payloads
 /// left to the background scan.
 type AdmittedPrimarySegments = (
@@ -1575,21 +1613,7 @@ fn cleanup_primary_segments_and_build_cache(
     unvouched: UnvouchedPayloads,
 ) -> Result<AdmittedPrimarySegments, CanonicalStoreError> {
     cleanup_stale_staging_files(store_path)?;
-    let entries = read_all_settled_segment_entries(db)?;
-    let expected_modules = segment_modules_for_stored_set(stored_set);
-    for entry in &entries {
-        if entry.modules != expected_modules {
-            return Err(CanonicalStoreError::SettledSegment {
-                reason: format!(
-                    "settled segment {}-{} modules {:?} do not match admitted modules {:?}",
-                    entry.start_height.value(),
-                    entry.end_block.height.value(),
-                    entry.modules,
-                    expected_modules
-                ),
-            });
-        }
-    }
+    let entries = read_admitted_segment_entries(db, stored_set)?;
     cleanup_unreferenced_segment_files(store_path, &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
     let database_identity =

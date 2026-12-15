@@ -797,8 +797,8 @@ admission's wall time.
 
 A failed admission records nothing. The writer records its admission only after
 ingest also accepts the store, including the retained history it requires.
-Other opens of the primary record nothing, such as ingest's startup tip probe,
-snapshot and archive restores, and checkpoint verification. A secondary records
+The read-only ingest probe, snapshot and archive restores, and checkpoint
+verification record no admission samples. A secondary records
 once the store admits it with the reader's requirements. A caller that later
 drops the handle for another reason keeps that sample, for example a serving
 pair whose wallet store fails to open.
