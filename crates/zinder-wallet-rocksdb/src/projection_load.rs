@@ -2419,26 +2419,24 @@ fn drain_outpoint_events(
     sorted: &mut SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     targets: &mut OutpointDrainTargets<'_, '_, '_>,
 ) -> Result<bool, RocksDbWalletError> {
-    let mut pending = sorted.next_record()?;
-    while let Some(first) = pending.take() {
+    // One buffer serves every record. When the lookahead read finds the next
+    // outpoint, its value stays in `value_buf` and its key moves to `pending`.
+    let mut value_buf = Vec::new();
+    let mut pending = sorted.next_record_into(&mut value_buf)?;
+    while let Some(first_key) = pending.take() {
         check_build_cancelled(targets.progress)?;
         if targets.aborted.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let outpoint_key = WalletOutpointKey::decode(&first.key[..36])?;
+        let outpoint_key = WalletOutpointKey::decode(&first_key[..36])?;
         let mut events = OutpointEvents::default();
-        accept_outpoint_event(&first.key, &first.encoded_value, &mut events)?;
-        loop {
-            let next = sorted.next_record()?;
-            let Some(next_record) = next else {
-                pending = None;
-                break;
-            };
-            if next_record.key[..36] != first.key[..36] {
-                pending = Some(next_record);
+        accept_outpoint_event(&first_key, &value_buf, &mut events)?;
+        while let Some(next_key) = sorted.next_record_into(&mut value_buf)? {
+            if next_key[..36] != first_key[..36] {
+                pending = Some(next_key);
                 break;
             }
-            accept_outpoint_event(&next_record.key, &next_record.encoded_value, &mut events)?;
+            accept_outpoint_event(&next_key, &value_buf, &mut events)?;
         }
         let (output, spend) = events.into_tracked_output()?;
         let lock_hash = output.lock_hash();
@@ -2584,17 +2582,18 @@ fn drain_address_index(
 ) -> Result<bool, RocksDbWalletError> {
     let mut current_address = None;
     let mut current_balance = 0_u64;
-    while let Some(record) = sorted.next_record()? {
+    let mut value_buf = Vec::new();
+    while let Some(key) = sorted.next_record_into(&mut value_buf)? {
         check_build_cancelled(targets.progress)?;
         if targets.aborted.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if record.encoded_value.len() != 8 {
+        if value_buf.len() != 8 {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "address-index staging value is not an exact u64",
             });
         }
-        let address_key = WalletAddressUnspentOutputKey::decode(&record.key)?;
+        let address_key = WalletAddressUnspentOutputKey::decode(&key)?;
         let address = address_key.lock_hash();
         if current_address.is_some_and(|current| current != address) {
             write_balance(
@@ -2607,7 +2606,7 @@ fn drain_address_index(
             current_balance = 0;
         }
         current_address = Some(address);
-        let value_zat = u64::from_be_bytes(record.encoded_value.try_into().map_err(|_| {
+        let value_zat = u64::from_be_bytes(value_buf.as_slice().try_into().map_err(|_| {
             RocksDbWalletError::AdmissionChanged {
                 reason: "address-index staging value changed after length validation",
             }
@@ -2620,7 +2619,7 @@ fn drain_address_index(
             targets.accumulators,
             targets.evidence,
             WalletProjectionRowFamily::TransparentUnspentOutputByAddress,
-            &record.key,
+            &key,
             &[],
         )?;
     }
@@ -2664,41 +2663,39 @@ fn drain_address_transactions(
     sorted: &mut SortedVariableValues<ADDRESS_TRANSACTION_KEY_BYTES>,
     targets: &mut AddressTransactionTargets<'_, '_>,
 ) -> Result<bool, RocksDbWalletError> {
-    let mut pending = sorted.next_record()?;
-    while let Some(first) = pending.take() {
+    // One buffer serves every record. When the lookahead read finds the next
+    // key, its value stays in `value_buf` and its key moves to `pending`.
+    let mut value_buf = Vec::new();
+    let mut pending = sorted.next_record_into(&mut value_buf)?;
+    while let Some(first_key) = pending.take() {
         check_build_cancelled(targets.progress)?;
         if targets.aborted.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if first.encoded_value.len() != 32 {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "address-transaction staging value is not exact32",
-            });
-        }
-        let mut canonical_value = first.encoded_value;
-        loop {
-            let next = sorted.next_record()?;
-            let Some(next_record) = next else {
-                pending = None;
-                break;
-            };
-            if next_record.key != first.key {
-                pending = Some(next_record);
+        let canonical_value: [u8; 32] =
+            value_buf
+                .as_slice()
+                .try_into()
+                .map_err(|_| RocksDbWalletError::AdmissionChanged {
+                    reason: "address-transaction staging value is not exact32",
+                })?;
+        while let Some(next_key) = sorted.next_record_into(&mut value_buf)? {
+            if next_key != first_key {
+                pending = Some(next_key);
                 break;
             }
-            if next_record.encoded_value != canonical_value {
+            if value_buf != canonical_value {
                 return Err(RocksDbWalletError::AddressTransactionConflict);
             }
-            canonical_value = next_record.encoded_value;
         }
-        let key = WalletAddressTransactionKey::decode(&first.key)?;
+        let key = WalletAddressTransactionKey::decode(&first_key)?;
         WalletAddressTransaction::decode_stored_value(key, &canonical_value)?;
         append_row(
             targets.writer,
             targets.accumulators,
             targets.evidence,
             WalletProjectionRowFamily::TransparentAddressTransaction,
-            &first.key,
+            &first_key,
             &canonical_value,
         )?;
     }
