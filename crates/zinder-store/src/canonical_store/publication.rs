@@ -2657,6 +2657,181 @@ mod tests {
         Ok(())
     }
 
+    /// A committed event at `sequence` chained to `sequence - 1` that appends
+    /// `start..=end` and makes `end` the visible tip.
+    fn appended_event(sequence: u64, start: u32, end: u32) -> DecodedChainEvent {
+        DecodedChainEvent {
+            kind: COMMITTED_EVENT,
+            resulting_epoch_id: ChainEpochId::new(sequence),
+            previous_epoch_id: sequence.wrapping_sub(1),
+            reverted_range: None,
+            committed_range: BlockHeightRange::inclusive(
+                BlockHeight::new(start),
+                BlockHeight::new(end),
+            ),
+            visible_tip: BlockId::new(BlockHeight::new(end), BlockHash::from_bytes([9; 32])),
+            visible_block_count: 1,
+            visible_sequence_digest: [9; 32],
+        }
+    }
+
+    /// Folds `events` from `previous_tip`, returning `(retained_height,
+    /// appended_through)`, or `None` when a step requires full re-derivation.
+    fn fold_events(
+        previous_tip: u32,
+        events: &[(u64, DecodedChainEvent)],
+    ) -> Option<(u32, Option<u32>)> {
+        let mut since = ChainEventsSince::new(BlockHeight::new(previous_tip));
+        for (sequence, event) in events {
+            since = since.through_event(*sequence, event)?;
+        }
+        Some((
+            since.retained_height.value(),
+            since.appended_through.map(BlockHeight::value),
+        ))
+    }
+
+    #[test]
+    fn chained_appends_advance_appended_through_and_keep_retained_height() {
+        assert_eq!(
+            fold_events(20, &[(2, appended_event(2, 21, 21))]),
+            Some((20, Some(21)))
+        );
+        assert_eq!(
+            fold_events(20, &[(2, appended_event(2, 21, 24))]),
+            Some((20, Some(24)))
+        );
+        assert_eq!(
+            fold_events(
+                20,
+                &[
+                    (2, appended_event(2, 21, 21)),
+                    (3, appended_event(3, 22, 25))
+                ]
+            ),
+            Some((20, Some(25)))
+        );
+    }
+
+    #[test]
+    fn mismatched_resulting_epoch_requires_full_rederivation() {
+        let event = DecodedChainEvent {
+            resulting_epoch_id: ChainEpochId::new(3),
+            ..appended_event(2, 21, 21)
+        };
+        assert_eq!(fold_events(20, &[(2, event)]), None);
+    }
+
+    #[test]
+    fn unchained_or_noncontiguous_events_clear_appended_through() {
+        let wrong_previous = DecodedChainEvent {
+            previous_epoch_id: 0,
+            ..appended_event(2, 21, 21)
+        };
+        let first_sequence = appended_event(0, 21, 21);
+        let gap = appended_event(2, 23, 23);
+        let overlap = appended_event(2, 20, 20);
+        let empty = DecodedChainEvent {
+            committed_range: BlockHeightRange::empty_at(BlockHeight::new(20)),
+            visible_tip: BlockId::new(BlockHeight::new(20), BlockHash::from_bytes([9; 32])),
+            ..appended_event(2, 21, 21)
+        };
+        let tip_off_range_end = DecodedChainEvent {
+            visible_tip: BlockId::new(BlockHeight::new(22), BlockHash::from_bytes([9; 32])),
+            ..appended_event(2, 21, 21)
+        };
+        for (name, sequence, event, expected) in [
+            ("wrong previous epoch", 2, wrong_previous, (20, None)),
+            ("sequence zero", 0, first_sequence, (20, None)),
+            ("gap above the tip", 2, gap, (20, None)),
+            ("overlap at the tip", 2, overlap, (19, None)),
+            ("empty committed range", 2, empty, (20, None)),
+            (
+                "visible tip off range end",
+                2,
+                tip_off_range_end,
+                (20, None),
+            ),
+        ] {
+            assert_eq!(
+                fold_events(20, &[(sequence, event)]),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_events_clear_appended_through_for_the_rest_of_the_run() {
+        let reverted = |start, end| {
+            Some(BlockHeightRange::inclusive(
+                BlockHeight::new(start),
+                BlockHeight::new(end),
+            ))
+        };
+        let reorg = DecodedChainEvent {
+            kind: REORG_EVENT,
+            reverted_range: reverted(19, 20),
+            ..appended_event(2, 19, 21)
+        };
+        let reorg_without_reverted = DecodedChainEvent {
+            kind: REORG_EVENT,
+            ..appended_event(2, 21, 21)
+        };
+        let committed_with_reverted = DecodedChainEvent {
+            reverted_range: reverted(21, 21),
+            ..appended_event(2, 21, 21)
+        };
+        for (name, event, retained) in [
+            ("reorg with reverted range", reorg, 18),
+            ("reorg without reverted range", reorg_without_reverted, 20),
+            ("committed with reverted range", committed_with_reverted, 20),
+        ] {
+            assert_eq!(
+                fold_events(20, &[(2, event)]),
+                Some((retained, None)),
+                "{name}"
+            );
+            assert_eq!(
+                fold_events(20, &[(2, event), (3, appended_event(3, 22, 22))]),
+                Some((retained, None)),
+                "{name} then append"
+            );
+        }
+    }
+
+    #[test]
+    fn height_boundaries_fail_closed_without_panicking() {
+        assert_eq!(fold_events(0, &[(2, appended_event(2, 0, 0))]), None);
+        let reverted_from_genesis = DecodedChainEvent {
+            kind: REORG_EVENT,
+            reverted_range: Some(BlockHeightRange::inclusive(
+                BlockHeight::new(0),
+                BlockHeight::new(1),
+            )),
+            ..appended_event(2, 1, 2)
+        };
+        assert_eq!(fold_events(1, &[(2, reverted_from_genesis)]), None);
+
+        let max = u32::MAX;
+        assert_eq!(
+            fold_events(max - 1, &[(2, appended_event(2, max, max))]),
+            Some((max - 1, Some(max)))
+        );
+        let at_max = DecodedChainEvent {
+            committed_range: BlockHeightRange::empty_at(BlockHeight::new(max)),
+            ..appended_event(3, max, max)
+        };
+        assert_eq!(
+            fold_events(max - 1, &[(2, appended_event(2, max, max)), (3, at_max)]),
+            Some((max - 1, None))
+        );
+        assert_eq!(
+            fold_events(max, &[(2, appended_event(2, max, max))]),
+            Some((max - 1, None))
+        );
+    }
+
     #[derive(Clone, Copy)]
     struct SealedSpan {
         start: u32,
