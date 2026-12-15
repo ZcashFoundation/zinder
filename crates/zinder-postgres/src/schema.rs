@@ -7,7 +7,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 10;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 11;
 
 /// [`CANONICAL_SCHEMA_FORMAT_VERSION`] as `u16` for engine fence construction.
 #[allow(
@@ -31,7 +31,7 @@ pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract
     zinder_core::CanonicalReplayContract::new(zinder_core::CANONICAL_CONTRACT_IDENTITY, 5, 5, 1);
 
 const _: () = {
-    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 10);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 11);
     assert!(
         CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
             == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
@@ -508,6 +508,9 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     sequence_digest_version INT4 NOT NULL,
     sequence_block_count INT8 NOT NULL,
     sequence_digest BYTEA NOT NULL,
+    visible_sequence_digest_version INT4 NOT NULL,
+    visible_sequence_block_count INT8 NOT NULL,
+    visible_sequence_digest BYTEA NOT NULL,
     oldest_retained_event_sequence INT8 NOT NULL,
     epoch_created_at_ms INT8 NOT NULL,
     visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
@@ -534,7 +537,10 @@ CREATE TABLE IF NOT EXISTS {schema}.chain_epoch (
     visible_tip_frontiers BYTEA NOT NULL,
     sequence_digest_version INT4 NOT NULL,
     sequence_block_count INT8 NOT NULL,
-    sequence_digest BYTEA NOT NULL
+    sequence_digest BYTEA NOT NULL,
+    visible_sequence_digest_version INT4 NOT NULL,
+    visible_sequence_block_count INT8 NOT NULL,
+    visible_sequence_digest BYTEA NOT NULL
 );
 "
     )

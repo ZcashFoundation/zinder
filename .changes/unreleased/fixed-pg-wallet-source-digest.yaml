@@ -1,0 +1,7 @@
+kind: fixed
+body: |
+    PostgreSQL canonical stores now use `CANONICAL_SCHEMA_FORMAT_VERSION = 11` and persist a full-tip visible source digest (`visible_sequence_digest_version`, `visible_sequence_block_count`, and `visible_sequence_digest`) on `store_metadata` and `chain_epoch` separately from the sealed segment checkpoint (`sequence_digest_*`). `CanonicalEventFence::sequence_digest` now reports the full-tip digest across unsealed live tails and historical `snapshot_at_epoch` admissions so wallet `READY` evidence matches canonical snapshots during serving pair admission, while segment sealing and `settled_segment_catalog` verification continue to use the sealed checkpoint. Existing PostgreSQL schema 8, 9, and 10 stores are refused at open without migration: rebuild the PostgreSQL canonical store and dependent projections on a fresh schema, keeping a backup of the previous schema or deploying the previous release against it to roll back.
+time: 2026-12-15T18:40:00Z
+custom:
+    Bump: minor
+    Upgrade: canonical-rebuild

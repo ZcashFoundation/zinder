@@ -47,9 +47,11 @@ pub use schema::{
 // ADR-0028 Decision 6: keep the PostgreSQL canonical schema version in lockstep
 // with the RocksDB canonical store schema version across shared domain changes.
 // PostgreSQL schema 9 adds sequence digest columns to `chain_epoch` without a
-// RocksDB schema bump (+2 offset over RocksDB schema 7).
+// RocksDB schema bump (+2 offset over RocksDB schema 7); schema 11 adds
+// full-tip `visible_sequence_digest_*` columns to `store_metadata` and
+// `chain_epoch` (+3 offset).
 const _: () = assert!(
-    CANONICAL_SCHEMA_FORMAT_VERSION == (zinder_store::CANONICAL_STORE_SCHEMA_VERSION as i32) + 2
+    CANONICAL_SCHEMA_FORMAT_VERSION == (zinder_store::CANONICAL_STORE_SCHEMA_VERSION as i32) + 3
 );
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};

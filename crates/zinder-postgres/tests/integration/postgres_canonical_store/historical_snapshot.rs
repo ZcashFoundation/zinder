@@ -387,3 +387,161 @@ async fn a_historical_epoch_whose_events_were_pruned_is_refused() -> Result<()> 
 
     env.cleanup().await
 }
+
+fn full_digest_from_digests(
+    digests: &[zinder_core::CanonicalBlockFactsDigest],
+) -> Result<zinder_core::CanonicalBlockFactsSequenceDigest> {
+    let mut builder = zinder_core::CanonicalBlockFactsSequenceDigestBuilder::new(
+        zinder_core::CanonicalBlockFactsSequenceDigestVersion::V1,
+    );
+    for &digest in digests {
+        builder.try_append(digest)?;
+    }
+    Ok(builder.finish())
+}
+
+async fn read_catalog_end_digest(
+    env: &PostgresTestEnv,
+    start_height: u32,
+) -> Result<(i64, Vec<u8>)> {
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let sql = format!(
+        "SELECT end_sequence_block_count, end_sequence_digest \
+         FROM {}.settled_segment_catalog WHERE start_height = $1",
+        env.schema_name
+    );
+    let row = client.query_one(&sql, &[&i64::from(start_height)]).await?;
+    driver.abort();
+    Ok((row.get(0), row.get(1)))
+}
+
+fn wallet_source_with_digest(
+    fence: CanonicalEventFence,
+    epoch: ChainEpoch,
+    digest: zinder_core::CanonicalBlockFactsSequenceDigest,
+) -> WalletCanonicalSourceIdentity {
+    let mut evidence = wallet_ready_evidence_at(fence, epoch);
+    evidence.source_sequence_digest = digest;
+    WalletCanonicalSourceIdentity::from_ready_evidence(&evidence)
+}
+
+async fn build_unsealed_e1_baseline(
+    env: &PostgresTestEnv,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    segment_blocks: u32,
+) -> Result<(
+    PostgresCanonicalWriter,
+    zinder_store::CanonicalEventFence,
+    Vec<zinder_core::CanonicalBlockFactsDigest>,
+)> {
+    let mut chain = build_synthetic_chain(activations.network(), 4, 9, false)?;
+    let block_digests: Vec<_> = chain
+        .iter()
+        .map(|blk| blk.facts.digest(CanonicalBlockFactsDigestVersion::CURRENT))
+        .collect();
+    let e1_tip = BlockId::new(BlockHeight::new(3), chain[2].facts.block_header.block_hash);
+    let e1_settled = BlockId::new(BlockHeight::new(2), chain[1].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        0,
+        e1_tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(5)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("unsealed-digest", segment_blocks, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    let initial: Vec<_> = chain.drain(..3).collect();
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (writer, fence) = builder
+        .finish_baseline(
+            e1_settled,
+            UnixTimestampMillis::new(1_700_000_000_001),
+            activations,
+        )
+        .await?;
+    Ok((writer, fence, block_digests))
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn snapshot_at_epoch_matches_real_wallet_source_and_preserves_sealed_checkpoint() -> Result<()>
+{
+    let env = PostgresTestEnv::setup("hist_unsealed_digest").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let (mut writer, e1_fence, block_digests) =
+        build_unsealed_e1_baseline(&env, &activations, 2).await?;
+
+    // E_1: sealed_tip = 2 < visible_tip = 3.
+    let e1_sealed_digest = full_digest_from_digests(&block_digests[..2])?;
+    let e1_full_digest = full_digest_from_digests(&block_digests[..3])?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(writer.sequence_digest(), e1_sealed_digest);
+    assert_eq!(e1_fence.sequence_digest(), e1_full_digest);
+    assert_eq!(
+        read_catalog_end_digest(&env, 1).await?,
+        (2, e1_sealed_digest.as_bytes().to_vec())
+    );
+    let wallet_e1_source =
+        wallet_source_with_digest(e1_fence, writer.visible_epoch(), e1_full_digest);
+
+    // E_2: append block 4 (settled = 3 -> still unsealed tail: sealed = 2 < visible = 4).
+    let (e2_fence, e2_epoch) =
+        append_block_with_settled_height(&mut writer, &activations, 4, 3, 9).await?;
+    let e2_full_digest = full_digest_from_digests(&block_digests[..4])?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(writer.sequence_digest(), e1_sealed_digest);
+    assert_eq!(e2_fence.sequence_digest(), e2_full_digest);
+    let wallet_e2_source = wallet_source_with_digest(e2_fence, e2_epoch, e2_full_digest);
+
+    // E_3: append block 5 (settled = 4 -> seals segment 3..=4 from the 2-block sealed checkpoint).
+    let _ = append_block_with_settled_height(&mut writer, &activations, 5, 4, 9).await?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(4));
+    assert_eq!(writer.sequence_digest(), e2_full_digest);
+    assert_eq!(
+        read_catalog_end_digest(&env, 3).await?,
+        (4, e2_full_digest.as_bytes().to_vec())
+    );
+
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let (snap_e1, _) = reader.snapshot_at_epoch(ChainEpochId::new(1)).await?;
+    let (snap_e2, _) = reader.snapshot_at_epoch(ChainEpochId::new(2)).await?;
+    assert_eq!(
+        wallet_source_from_canonical(snap_e1.event_fence(), snap_e1.chain_epoch()),
+        wallet_e1_source
+    );
+    assert_eq!(
+        wallet_source_from_canonical(snap_e2.event_fence(), snap_e2.chain_epoch()),
+        wallet_e2_source
+    );
+
+    // Live reorg at height 5 updates the visible full-tip digest while keeping the sealed checkpoint.
+    let fork_blk5 = build_synthetic_block(5, 77, e2_fence.visible_tip().hash, false)?;
+    let mut winning_digests = block_digests[..4].to_vec();
+    winning_digests.push(
+        fork_blk5
+            .facts
+            .digest(CanonicalBlockFactsDigestVersion::CURRENT),
+    );
+    let fork_fence = writer
+        .commit_live_replacement(
+            BlockHeight::new(5),
+            vec![(fork_blk5, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_000_100),
+        )
+        .await?;
+    assert_eq!(
+        fork_fence.sequence_digest(),
+        full_digest_from_digests(&winning_digests)?
+    );
+    assert_eq!(writer.sequence_digest(), e2_full_digest);
+
+    env.cleanup().await
+}

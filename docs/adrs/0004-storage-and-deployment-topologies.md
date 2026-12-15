@@ -126,6 +126,17 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 ## Revision history
 
 - 2026-12-15. Under decision 9, PostgreSQL `CANONICAL_SCHEMA_FORMAT_VERSION`
+  moves from 10 to 11 to add `visible_sequence_digest_version`,
+  `visible_sequence_block_count`, and `visible_sequence_digest` (`NOT NULL`) to
+  `store_metadata` and `chain_epoch`, persisting the full-tip source digest
+  across unsealed live tails and live replacements separately from the sealed
+  segment checkpoint in `sequence_digest_*`. `CanonicalEventFence::sequence_digest`
+  carries the full-tip digest on both live admission and `snapshot_at_epoch`,
+  while segment sealing and `settled_segment_catalog` continue to advance from
+  the sealed checkpoint. Existing schema 8, 9, and 10 stores are refused at
+  open without migration and require a fresh canonical rebuild.
+
+- 2026-12-15. Under decision 9, PostgreSQL `CANONICAL_SCHEMA_FORMAT_VERSION`
   moves from 9 to 10 to add `sequence_digest_version`, `sequence_block_count`, and
   `sequence_digest` (`NOT NULL`) to `chain_epoch`, on top of the released
   schema 9. `PostgresCanonicalReader`

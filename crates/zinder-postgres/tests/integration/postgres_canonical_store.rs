@@ -5014,7 +5014,7 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    for version in [8, 7, 6, 5] {
+    for version in [10, 9, 8, 7, 6, 5] {
         env.execute_sql(&format!(
             "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
         ))

@@ -44,7 +44,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalBlockReplayFormatVersion, ChainEpoch, TransparentUtxoSetCommitment,
     ValidatedCanonicalBlockReplay,
@@ -302,9 +302,6 @@ struct AdmittedCanonicalBuildPlan {
 
 struct BuildProgressState {
     base_evidence: WalletProjectionReadyEvidence,
-    fence_target_block_count: u64,
-    fence_sequence: Option<CanonicalBlockFactsSequenceDigestBuilder>,
-    fence_sequence_at_sealed: Option<CanonicalBlockFactsSequenceDigest>,
     writer_generation: u64,
     expected_parent_hash: BlockHash,
     scanned_block_count: u64,
@@ -343,11 +340,6 @@ impl BuildProgressState {
         };
         Self {
             base_evidence,
-            fence_target_block_count: plan.event_fence.sequence_digest().block_count(),
-            fence_sequence: Some(CanonicalBlockFactsSequenceDigestBuilder::new(
-                plan.event_fence.sequence_digest().version(),
-            )),
-            fence_sequence_at_sealed: None,
             writer_generation: 0,
             expected_parent_hash: plan.predecessor_tip.hash,
             scanned_block_count: 0,
@@ -360,27 +352,8 @@ impl BuildProgressState {
         }
     }
 
-    fn record_replayed_block(
-        &mut self,
-        digest: CanonicalBlockFactsDigest,
-    ) -> Result<(), PostgresWalletBuildError> {
+    const fn record_replayed_block(&mut self) {
         self.scanned_block_count = self.scanned_block_count.saturating_add(1);
-        if let Some(builder) = self.fence_sequence.as_mut() {
-            builder.try_append(digest).map_err(|_| {
-                PostgresWalletBuildError::CanonicalFenceMismatch {
-                    reason: "canonical sequence digest exceeds its block-count domain".to_owned(),
-                }
-            })?;
-        }
-        if self.fence_sequence_at_sealed.is_none()
-            && self.scanned_block_count == self.fence_target_block_count
-        {
-            self.fence_sequence_at_sealed = self
-                .fence_sequence
-                .take()
-                .map(CanonicalBlockFactsSequenceDigestBuilder::finish);
-        }
-        Ok(())
     }
 
     fn into_report(
@@ -801,7 +774,7 @@ async fn load_validated_chunk(
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
         );
-        progress.record_replayed_block(replay.reference_digest())?;
+        progress.record_replayed_block();
         replays.push(replay);
     }
 
@@ -916,7 +889,7 @@ async fn commit_planned_subslice(
     progress.writer_generation = next_gen;
 
     if is_final_slice {
-        verify_final_ready_evidence(ctx.plan, progress, &progress.base_evidence)?;
+        verify_final_ready_evidence(ctx.plan, &progress.base_evidence)?;
         let owned_session = session_slot.take().ok_or_else(|| {
             PostgresWalletBuildError::CanonicalFenceMismatch {
                 reason: "build session missing for final READY publication".to_owned(),
@@ -1055,20 +1028,9 @@ fn build_next_control(
 
 fn verify_final_ready_evidence(
     plan: &AdmittedCanonicalBuildPlan,
-    progress: &BuildProgressState,
     ready: &WalletProjectionReadyEvidence,
 ) -> Result<(), PostgresWalletBuildError> {
-    let fence_digest = plan.event_fence.sequence_digest();
-    // PostgreSQL canonical writers advance `sequence_digest` only when a
-    // segment is sealed, so the admitted fence can cover less than the visible
-    // tip. The replay records the digest at exactly the fence's block count.
-    let sealed_digest = progress.fence_sequence_at_sealed.ok_or_else(|| {
-        PostgresWalletBuildError::CanonicalFenceMismatch {
-            reason: "the admitted canonical fence's sealed height is outside the replayed range"
-                .to_owned(),
-        }
-    })?;
-    if sealed_digest != fence_digest {
+    if ready.source_sequence_digest != plan.event_fence.sequence_digest() {
         return Err(PostgresWalletBuildError::CanonicalFenceMismatch {
             reason: "replayed canonical sequence digest differs from admitted canonical fence"
                 .to_owned(),
@@ -1180,8 +1142,8 @@ mod tests {
 
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigest,
-        CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest, ChainEpoch,
-        ChainEpochId, ChainTipMetadata, UnixTimestampMillis,
+        CanonicalBlockFactsSequenceDigest, ChainEpoch, ChainEpochId, ChainTipMetadata,
+        UnixTimestampMillis,
     };
     use zinder_store::CanonicalEventFence;
     use zinder_wallet_projection::WalletProjectionSourcePosition;
@@ -1233,20 +1195,14 @@ mod tests {
     }
 
     #[test]
-    fn the_fence_digest_is_compared_at_its_block_count_not_at_the_visible_tip()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fence_digest = sequence_digest(12)?;
-        let plan = plan_at_fence(fence_digest);
+    fn the_fence_digest_must_match_the_full_visible_tip() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let full_digest = sequence_digest(16)?;
+        let plan = plan_at_fence(full_digest);
         let mut progress = BuildProgressState::new(&plan);
-        let mut full = CanonicalBlockFactsSequenceDigestBuilder::new(
-            CanonicalBlockFactsSequenceDigestVersion::V1,
-        );
-        for index in 0..16 {
-            let digest = reference_digest(index);
-            full.try_append(digest)?;
-            progress.record_replayed_block(digest)?;
+        for _ in 0..16 {
+            progress.record_replayed_block();
         }
-        assert_eq!(progress.fence_sequence_at_sealed, Some(fence_digest));
 
         let mut ready = progress.base_evidence.clone();
         ready.source_position = WalletProjectionSourcePosition::new(
@@ -1254,13 +1210,13 @@ mod tests {
             plan.event_fence.visible_tip(),
             plan.event_fence.chain_event_sequence(),
         );
-        ready.source_sequence_digest = full.finish();
+        ready.source_sequence_digest = full_digest;
         ready.settled_tip = plan.settled_tip;
-        verify_final_ready_evidence(&plan, &progress, &ready)?;
+        verify_final_ready_evidence(&plan, &ready)?;
 
-        // A fence that does not match the sealed prefix is still refused.
-        let wrong_plan = plan_at_fence(sequence_digest(11)?);
-        assert!(verify_final_ready_evidence(&wrong_plan, &progress, &ready).is_err());
+        // A fence that carries only a sealed prefix (or wrong block count) is refused.
+        let sealed_prefix_plan = plan_at_fence(sequence_digest(12)?);
+        assert!(verify_final_ready_evidence(&sealed_prefix_plan, &ready).is_err());
         Ok(())
     }
 }

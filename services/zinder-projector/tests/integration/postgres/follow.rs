@@ -8,8 +8,8 @@ use zinder_core::{
     TransparentInputFact, TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
 };
 use zinder_postgres::{
-    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresPoolConfig,
-    PostgresStoreError, PostgresWalletStore, render_wallet_schema_ddl,
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
+    PostgresPoolConfig, PostgresStoreError, PostgresWalletStore, render_wallet_schema_ddl,
 };
 use zinder_projector::postgres_build::build_postgres_wallet_from_canonical;
 use zinder_projector::postgres_follow::{
@@ -20,7 +20,10 @@ use zinder_runtime::ReadinessCause;
 use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
 };
-use zinder_wallet_projection::{WalletProjectionRowFamily, WalletTransitionRead};
+use zinder_wallet_projection::{
+    WalletCanonicalSourceIdentity, WalletProjectionRowFamily, WalletProjectionSourcePosition,
+    WalletTransitionRead,
+};
 
 use super::{
     CURSOR_AUTH_KEY, ChainFixture, PgBuildTestEnv, assert_pg_matches_oracle_all_families,
@@ -933,6 +936,92 @@ async fn postgres_follow_restart_resumes_from_last_ready_generation() -> Result<
     .await?;
 
     session_2.close().await?;
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
+fn canonical_identity_from_snapshot(
+    snap: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> WalletCanonicalSourceIdentity {
+    let fence = snap.event_fence();
+    let epoch = snap.chain_epoch();
+    WalletCanonicalSourceIdentity::new(
+        WalletProjectionSourcePosition::new(
+            fence.chain_epoch_id(),
+            fence.visible_tip(),
+            fence.chain_event_sequence(),
+        ),
+        fence.sequence_digest(),
+        BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_wallet_ready_and_follow_pair_with_snapshot_at_epoch_on_unsealed_tail()
+-> Result<()> {
+    let (env, activations, _, mut writer) = Box::pin(setup_baseline_and_wallet(
+        "fpair",
+        FollowLayout {
+            total_blocks: 5,
+            settled_count: 3,
+            segment_blocks: 2,
+            reorg_window: 8,
+            supported_reorg_depth: 16,
+        },
+    ))
+    .await?;
+    let network = activations.network();
+    let fixture = build_rich_chain_fixture(network, 8)?;
+    let (canonical_reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(network)).await?;
+
+    // Wallet was built at E_1 where sealed_tip = 2 < settled_tip = 3 < visible_tip = 5.
+    let wallet_e1 = PostgresWalletStore::open(env.wallet_pool(), network, None).await?;
+    let wallet_e1_source =
+        WalletCanonicalSourceIdentity::from_ready_evidence(wallet_e1.snapshot().ready_evidence()?);
+    let (snap_e1, _) = canonical_reader
+        .snapshot_at_epoch(ChainEpochId::new(1))
+        .await?;
+    assert_eq!(canonical_identity_from_snapshot(&snap_e1), wallet_e1_source);
+    assert_eq!(snap_e1.event_fence().sequence_digest().block_count(), 5);
+    drop(wallet_e1);
+
+    // Append block 6 (E_2), step the wallet follower to E_2, then append block 7 (E_3) so
+    // canonical moves ahead while wallet stays at E_2.
+    let _ = append_canonical_block(
+        &mut writer,
+        &activations,
+        &fixture.facts[5],
+        block_id_of(&fixture.facts[3]),
+    )
+    .await?;
+    let mut session =
+        PostgresWalletFollowSession::open(follow_options(&env, network, "follower-pair")).await?;
+    assert!(matches!(
+        session.step().await?,
+        PostgresWalletFollowStep::Applied {
+            transition_kind: PostgresFollowTransitionKind::Append,
+            ..
+        }
+    ));
+    let wallet_e2_source =
+        WalletCanonicalSourceIdentity::from_ready_evidence(session.ready_evidence()?);
+
+    let _ = append_canonical_block(
+        &mut writer,
+        &activations,
+        &fixture.facts[6],
+        block_id_of(&fixture.facts[4]),
+    )
+    .await?;
+    let (snap_e2, _) = canonical_reader
+        .snapshot_at_epoch(ChainEpochId::new(2))
+        .await?;
+    assert_eq!(canonical_identity_from_snapshot(&snap_e2), wallet_e2_source);
+    assert_eq!(snap_e2.event_fence().sequence_digest().block_count(), 6);
+
+    session.close().await?;
     writer.release_lease().await?;
     env.cleanup().await
 }

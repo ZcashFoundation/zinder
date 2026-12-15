@@ -12,12 +12,12 @@ use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash,
     BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId, BlockSpentOutputValues,
     BlockSpentOutputs, BlockSpentOutputsWithinBudget, CanonicalBlockFacts,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
-    CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainTipMetadata, CommitmentTreeAccumulator,
-    CommitmentTreeCheckpoint, CompactBlock, ConsensusBranchId, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, ShieldedProtocol, StandardFee,
-    SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation, UnixTimestampMillis,
+    CanonicalBlockFactsSequenceDigest, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CompactBlock,
+    ConsensusBranchId, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootHash,
+    SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
+    TransactionLocation, UnixTimestampMillis,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_segment_store::{SegmentBlobKey, SegmentBlobStore};
@@ -37,8 +37,8 @@ use crate::connection::{PostgresClientPool, PostgresPoolConfig, check_read_cance
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
     decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention,
-    decode_served_tree_state, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
-    slice_to_opt_array32, u32_to_i32, u64_to_i64,
+    decode_sequence_digest_parts, decode_served_tree_state, i64_to_u32, i64_to_u64,
+    protocol_to_i16, slice_to_array32, slice_to_opt_array32, u32_to_i32, u64_to_i64,
 };
 use crate::mempool::PostgresMempoolReader;
 use crate::range_continuity::{RangeContinuity, compact_block_link, leading_height};
@@ -3274,7 +3274,9 @@ fn admission_metadata_sql(schema: &str) -> String {
             pg_catalog.pg_is_in_recovery() AS on_standby, \
             (pg_catalog.pg_is_in_recovery() AND COALESCE(\
                 pg_catalog.pg_last_wal_replay_lsn() < $1::text::pg_lsn, TRUE)) \
-                AS standby_behind_admission \
+                AS standby_behind_admission, \
+            visible_sequence_digest_version, visible_sequence_block_count, \
+            visible_sequence_digest \
      FROM {schema}.store_metadata WHERE id = 1"
     )
 }
@@ -3720,7 +3722,12 @@ fn decode_admitted_metadata_row(
         reason = "GREATEST(0.0, ...) bounds metadata_updated_age_ms non-negative"
     )]
     let metadata_updated_age_ms = updated_age_f64.round() as u64;
-    let sequence_digest = decode_sequence_digest_cols(row, 21, 22, 23)?;
+    let _sealed_sequence_digest = decode_sequence_digest_cols(row, 21, 22, 23)?;
+    let sequence_digest = decode_sequence_digest_parts(
+        row.get("visible_sequence_digest_version"),
+        row.get("visible_sequence_block_count"),
+        row.get("visible_sequence_digest"),
+    )?;
     Ok(DecodedAdmittedMetadata {
         schema_version,
         ready,
@@ -3800,6 +3807,9 @@ struct StoredChainEpochRow<'a> {
     sequence_digest_version: i32,
     sequence_block_count: i64,
     sequence_digest: &'a [u8],
+    visible_sequence_digest_version: i32,
+    visible_sequence_block_count: i64,
+    visible_sequence_digest: &'a [u8],
 }
 
 fn decode_historical_chain_epoch_row(
@@ -3849,10 +3859,15 @@ fn decode_historical_chain_epoch_row(
     )?;
     let frontiers =
         decode_frontiers_bytes(stored.visible_tip_frontiers, ArtifactFamily::TreeState)?;
-    let sequence_digest = decode_sequence_digest_parts(
+    let _sealed_sequence_digest = decode_sequence_digest_parts(
         stored.sequence_digest_version,
         stored.sequence_block_count,
         stored.sequence_digest,
+    )?;
+    let sequence_digest = decode_sequence_digest_parts(
+        stored.visible_sequence_digest_version,
+        stored.visible_sequence_block_count,
+        stored.visible_sequence_digest,
     )?;
     let epoch = ChainEpoch {
         id: ChainEpochId::new(parsed_id),
@@ -3880,7 +3895,9 @@ async fn load_target_epoch_in_txn(
         "SELECT epoch_id, visible_tip_height, visible_tip_hash,
                 settled_tip_height, settled_tip_hash, event_sequence,
                 created_at_ms, visible_tip_frontiers,
-                sequence_digest_version, sequence_block_count, sequence_digest
+                sequence_digest_version, sequence_block_count, sequence_digest,
+                visible_sequence_digest_version, visible_sequence_block_count,
+                visible_sequence_digest
          FROM {schema}.chain_epoch WHERE epoch_id = $1"
     );
     let Some(epoch_row) = txn
@@ -3905,6 +3922,9 @@ async fn load_target_epoch_in_txn(
         sequence_digest_version: epoch_row.get(8),
         sequence_block_count: epoch_row.get(9),
         sequence_digest: epoch_row.get(10),
+        visible_sequence_digest_version: epoch_row.get(11),
+        visible_sequence_block_count: epoch_row.get(12),
+        visible_sequence_digest: epoch_row.get(13),
     };
     let (epoch, event_sequence, sequence_digest) =
         decode_historical_chain_epoch_row(expected_network, target_epoch, stored)?;
@@ -3939,39 +3959,6 @@ fn decode_sequence_digest_cols(
     bytes_col: usize,
 ) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
     decode_sequence_digest_parts(row.get(ver_col), row.get(cnt_col), row.get(bytes_col))
-}
-
-fn decode_sequence_digest_parts(
-    seq_ver_raw: i32,
-    seq_cnt_raw: i64,
-    seq_digest_raw: &[u8],
-) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
-    let seq_ver_typed = match seq_ver_raw {
-        1 => CanonicalBlockFactsSequenceDigestVersion::V1,
-        other => {
-            return Err(PostgresStoreError::corrupt(
-                ArtifactFamily::BlockHeader,
-                format!("unsupported sequence_digest_version {other}"),
-            ));
-        }
-    };
-    let seq_block_count = i64_to_u64(
-        seq_cnt_raw,
-        ArtifactFamily::BlockHeader,
-        "sequence_block_count",
-    )?;
-    let seq_digest_bytes = slice_to_array32(
-        seq_digest_raw,
-        ArtifactFamily::BlockHeader,
-        "sequence_digest",
-    )?;
-    Ok(
-        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            seq_ver_typed,
-            seq_block_count,
-            seq_digest_bytes,
-        ),
-    )
 }
 
 async fn read_writer_fence_row(
@@ -5474,6 +5461,7 @@ mod live_page_work;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zinder_core::CanonicalBlockFactsSequenceDigestVersion;
 
     /// Leaves in one completed subtree.
     const SUBTREE_LEAVES: u32 = 1 << 16;
@@ -5921,8 +5909,8 @@ mod tests {
 
     #[test]
     fn canonical_schema_version_pins_its_replay_contract() {
-        assert_eq!(CANONICAL_SCHEMA_FORMAT_VERSION, 10);
-        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 10);
+        assert_eq!(CANONICAL_SCHEMA_FORMAT_VERSION, 11);
+        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 11);
         let contract = crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT;
         assert_eq!(
             contract.contract_identity(),
@@ -5947,6 +5935,7 @@ mod tests {
     -> Result<(), PostgresStoreError> {
         let visible_hash = [0xaa; 32];
         let settled_hash = [0xbb; 32];
+        let sealed_digest_bytes = [0xdd; 32];
         let digest_bytes = [0xcc; 32];
         let frontiers = crate::encoding::encode_frontiers_bytes(
             &zinder_core::CommitmentTreeFrontiers::default(),
@@ -5961,8 +5950,11 @@ mod tests {
             created_at_ms: 1_700_000_003_000,
             visible_tip_frontiers: &frontiers,
             sequence_digest_version: 1,
-            sequence_block_count: 15,
-            sequence_digest: &digest_bytes,
+            sequence_block_count: 12,
+            sequence_digest: &sealed_digest_bytes,
+            visible_sequence_digest_version: 1,
+            visible_sequence_block_count: 15,
+            visible_sequence_digest: &digest_bytes,
         };
         let (epoch, event_sequence, digest) =
             decode_historical_chain_epoch_row(Network::ZcashRegtest, ChainEpochId::new(3), stored)?;
@@ -5990,6 +5982,7 @@ mod tests {
     fn decode_historical_chain_epoch_row_rejects_corrupt_inputs() {
         let visible_hash = [0xaa; 32];
         let settled_hash = [0xbb; 32];
+        let sealed_digest_bytes = [0xdd; 32];
         let digest_bytes = [0xcc; 32];
         let frontiers = crate::encoding::encode_frontiers_bytes(
             &zinder_core::CommitmentTreeFrontiers::default(),
@@ -6004,8 +5997,11 @@ mod tests {
             created_at_ms: 1_700_000_003_000,
             visible_tip_frontiers: &frontiers,
             sequence_digest_version: 1,
-            sequence_block_count: 15,
-            sequence_digest: &digest_bytes,
+            sequence_block_count: 12,
+            sequence_digest: &sealed_digest_bytes,
+            visible_sequence_digest_version: 1,
+            visible_sequence_block_count: 15,
+            visible_sequence_digest: &digest_bytes,
         };
         for invalid in [
             StoredChainEpochRow {
@@ -6022,6 +6018,18 @@ mod tests {
             },
             StoredChainEpochRow {
                 sequence_digest: &[0xdd; 31],
+                ..base
+            },
+            StoredChainEpochRow {
+                visible_sequence_digest_version: 2,
+                ..base
+            },
+            StoredChainEpochRow {
+                visible_sequence_block_count: -1,
+                ..base
+            },
+            StoredChainEpochRow {
+                visible_sequence_digest: &[0xdd; 31],
                 ..base
             },
             StoredChainEpochRow {

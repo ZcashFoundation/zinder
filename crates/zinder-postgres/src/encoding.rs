@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use zinder_core::{
     ArtifactSchemaVersion, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact,
-    BlockHeight, BlockId, CanonicalBlockFacts, ChainEpoch, ChainEpochId, ChainTipMetadata,
+    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprint, ShieldedProtocol, TransparentLock, TransparentOutputFact,
@@ -806,6 +807,39 @@ impl From<&TransparentOutputFact> for PersistedCoinbaseOutput {
             lock,
         }
     }
+}
+
+pub(crate) fn decode_sequence_digest_parts(
+    seq_ver_raw: i32,
+    seq_cnt_raw: i64,
+    seq_digest_raw: &[u8],
+) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
+    let seq_ver_typed = match seq_ver_raw {
+        1 => CanonicalBlockFactsSequenceDigestVersion::V1,
+        other => {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::BlockHeader,
+                format!("unsupported sequence_digest_version {other}"),
+            ));
+        }
+    };
+    let seq_block_count = i64_to_u64(
+        seq_cnt_raw,
+        ArtifactFamily::BlockHeader,
+        "sequence_block_count",
+    )?;
+    let seq_digest_bytes = slice_to_array32(
+        seq_digest_raw,
+        ArtifactFamily::BlockHeader,
+        "sequence_digest",
+    )?;
+    Ok(
+        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            seq_ver_typed,
+            seq_block_count,
+            seq_digest_bytes,
+        ),
+    )
 }
 
 impl From<PersistedCoinbaseOutput> for TransparentOutputFact {
