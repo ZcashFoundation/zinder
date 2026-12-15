@@ -321,9 +321,17 @@ fn consensus_header_refuses_mismatched_requests_without_latching() -> TestOutcom
     };
     assert!(matches!(
         reader.read_consensus_header(&wrong_facts),
-        Err(SettledRawBlockSegmentError::PayloadIntegrity(_))
+        Err(SettledRawBlockSegmentError::ChainLinkage(_))
     ));
-    assert_eq!(row_state(&reader, 1), Some(VALIDATION_INVALID));
+    assert_eq!(row_state(&reader, 1), Some(VALIDATION_UNVALIDATED));
+    assert_eq!(
+        reader.read_raw_block(wrong_facts.height)?,
+        fixtures[0].block.raw_bytes
+    );
+    assert_eq!(
+        reader.read_consensus_header(&fixtures[0].header)?,
+        fixtures[0].consensus_header
+    );
     Ok(())
 }
 
@@ -566,6 +574,19 @@ fn consensus_header_falls_back_to_verified_frame_when_prefix_is_insufficient() -
     );
     assert_eq!(row_state(&reader, 1), Some(VALIDATION_UNVALIDATED));
 
+    let wrong_facts = BlockHeaderArtifact {
+        block_time: i64::MAX,
+        ..fixture.header
+    };
+    assert!(matches!(
+        reader.read_consensus_header(&wrong_facts),
+        Err(SettledRawBlockSegmentError::ChainLinkage(_))
+    ));
+    assert_eq!(row_state(&reader, 1), Some(VALIDATION_VALID));
+    assert_eq!(
+        reader.read_raw_block(fixture.header.height)?,
+        fixture.block.raw_bytes
+    );
     assert_eq!(
         reader.read_consensus_header(&fixture.header)?,
         fixture.consensus_header

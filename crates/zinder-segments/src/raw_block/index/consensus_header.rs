@@ -1,7 +1,9 @@
 //! Header-only reads that decode a bounded prefix of one `Slab 0` frame.
 
 use zinder_core::{
-    BlockHeaderArtifact, history::consensus_header_from_block, wire::encode_internal_block_hash,
+    BlockHeaderArtifact,
+    history::{HistoryError, consensus_header_from_block},
+    wire::encode_internal_block_hash,
 };
 
 use crate::ByteRange;
@@ -69,10 +71,10 @@ impl SettledRawBlockSegmentIndex {
     /// rows, or prefix length do not belong to this segment and range, or the
     /// segment is compressed and the `zstd` feature is disabled.
     /// Returns [`SettledRawBlockSegmentError::ChainLinkage`] when `header`
-    /// names a different block than the planned row. Returns
+    /// disagrees with the row or its authenticated header fields. Returns
     /// [`SettledRawBlockSegmentError::PayloadIntegrity`] when the row already
     /// failed validation, or when malformed framing, a decode failure, or a
-    /// header mismatch latches `VALIDATION_INVALID` on it.
+    /// header hash mismatch latches `VALIDATION_INVALID` on it.
     pub fn verify_consensus_header_prefix(
         &self,
         plan: &RawBlockReadPlan,
@@ -80,38 +82,46 @@ impl SettledRawBlockSegmentIndex {
         prefix: &[u8],
         header: &BlockHeaderArtifact,
     ) -> Result<Option<Vec<u8>>, SettledRawBlockSegmentError> {
-        let row = self.consensus_header_row(plan, verified_rows, prefix)?;
-        let row_entry = verified_rows.entry(plan.row_idx)?;
-        if header.height != plan.height
-            || row_entry.block_hash_wire != encode_internal_block_hash(header.block_hash)
-        {
-            return Err(SettledRawBlockSegmentError::ChainLinkage(
-                "consensus header request names a different block than the segment row".to_owned(),
+        let (row, entry) = self.consensus_header_row(plan, verified_rows, header)?;
+        if prefix.len() != self.consensus_header_range(plan).len {
+            return Err(SettledRawBlockSegmentError::InvalidFormat(
+                "fetched raw block header prefix length disagrees with plan".to_owned(),
             ));
         }
-        let attempt = (|| {
-            let Some(decoded) =
-                self.decode_header_prefix(row, &row_entry, prefix, plan.slab_byte_range.len)?
-            else {
-                return Ok(None);
-            };
-            consensus_header_from_block(header, &decoded)
-                .map(Some)
-                .map_err(|err| {
-                    SettledRawBlockSegmentError::PayloadIntegrity(format!(
-                        "raw block consensus header does not match its block: {err}"
-                    ))
-                })
-        })();
-        attempt.inspect_err(|_| row.mark_invalid())
+        let decoded = self
+            .decode_header_prefix(row, &entry, prefix, plan.slab_byte_range.len)
+            .inspect_err(|_| row.mark_invalid())?;
+        decoded
+            .map(|bytes| checked_header(row, header, &bytes))
+            .transpose()
+    }
+
+    /// Verifies the complete frame when [`Self::verify_consensus_header_prefix`]
+    /// could not decode a whole header.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::verify_and_decode_block`] and
+    /// [`Self::verify_consensus_header_prefix`]. A mismatch in independently
+    /// stored header fields leaves the verified block readable.
+    pub fn verify_consensus_header_frame(
+        &self,
+        plan: &RawBlockReadPlan,
+        verified_rows: VerifiedRawBlockRowIndexSlice<'_>,
+        frame: &[u8],
+        header: &BlockHeaderArtifact,
+    ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
+        let (row, _) = self.consensus_header_row(plan, verified_rows, header)?;
+        let block = self.verify_and_decode_block(plan, verified_rows, frame)?;
+        checked_header(row, header, &block)
     }
 
     fn consensus_header_row(
         &self,
         plan: &RawBlockReadPlan,
         verified_rows: VerifiedRawBlockRowIndexSlice<'_>,
-        prefix: &[u8],
-    ) -> Result<&CompactRawBlockRow, SettledRawBlockSegmentError> {
+        header: &BlockHeaderArtifact,
+    ) -> Result<(&CompactRawBlockRow, DecodedRowIndexEntry), SettledRawBlockSegmentError> {
         if plan.segment_sha256 != self.identity.sha256 {
             return Err(SettledRawBlockSegmentError::InvalidFormat(
                 "raw block read plan belongs to a different segment".to_owned(),
@@ -137,12 +147,15 @@ impl SettledRawBlockSegmentIndex {
                 "raw block segment row previously failed validation".to_owned(),
             ));
         }
-        if prefix.len() != self.consensus_header_range(plan).len {
-            return Err(SettledRawBlockSegmentError::InvalidFormat(
-                "fetched raw block header prefix length disagrees with plan".to_owned(),
+        let entry = verified_rows.entry(plan.row_idx)?;
+        if header.height != plan.height
+            || entry.block_hash_wire != encode_internal_block_hash(header.block_hash)
+        {
+            return Err(SettledRawBlockSegmentError::ChainLinkage(
+                "consensus header request names a different block than the segment row".to_owned(),
             ));
         }
-        Ok(row)
+        Ok((row, entry))
     }
 
     fn decode_header_prefix(
@@ -249,4 +262,20 @@ fn decompress_zstd_header(
     Err(SettledRawBlockSegmentError::InvalidFormat(
         "raw block zstd decompression requires the zstd feature".to_owned(),
     ))
+}
+
+fn checked_header(
+    row: &CompactRawBlockRow,
+    header: &BlockHeaderArtifact,
+    block: &[u8],
+) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
+    consensus_header_from_block(header, block).map_err(|error| {
+        if error == HistoryError::HeaderFieldsMismatch {
+            return SettledRawBlockSegmentError::ChainLinkage(error.to_string());
+        }
+        row.mark_invalid();
+        SettledRawBlockSegmentError::PayloadIntegrity(format!(
+            "raw block consensus header does not match its block: {error}"
+        ))
+    })
 }

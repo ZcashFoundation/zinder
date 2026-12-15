@@ -35,6 +35,12 @@ pub fn consensus_header_from_solution(
     header: &BlockHeaderArtifact,
     solution: &[u8],
 ) -> Result<Vec<u8>, HistoryError> {
+    let bytes = encode_header(header, solution)?;
+    check_hash(header, &bytes)?;
+    Ok(bytes)
+}
+
+fn encode_header(header: &BlockHeaderArtifact, solution: &[u8]) -> Result<Vec<u8>, HistoryError> {
     let size: &[u8] = match solution.len() {
         36 => &[36],
         1344 => &[253, 64, 5],
@@ -51,26 +57,32 @@ pub fn consensus_header_from_solution(
     bytes.extend(header.nonce);
     bytes.extend(size);
     bytes.extend(solution);
-    let hash: [u8; 32] = Sha256::digest(Sha256::digest(&bytes)).into();
+    Ok(bytes)
+}
+
+fn check_hash(header: &BlockHeaderArtifact, bytes: &[u8]) -> Result<(), HistoryError> {
+    let hash: [u8; 32] = Sha256::digest(Sha256::digest(bytes)).into();
     if hash != encode_internal_block_hash(header.block_hash) {
         return Err(HistoryError::InvalidHeader);
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Checks the consensus header prefix of a block against all typed fields.
 ///
 /// # Errors
 ///
-/// Refuses malformed framing, a hash mismatch, or any inconsistent field.
+/// Returns [`HistoryError::InvalidHeader`] for malformed framing or a hash
+/// mismatch. Only an authenticated header can yield [`HistoryError::HeaderFieldsMismatch`].
 pub fn consensus_header_from_block(
     header: &BlockHeaderArtifact,
     block: &[u8],
 ) -> Result<Vec<u8>, HistoryError> {
     let (prefix, solution) = split_header(block)?;
-    let bytes = consensus_header_from_solution(header, solution)?;
+    check_hash(header, prefix)?;
+    let bytes = encode_header(header, solution).map_err(|_| HistoryError::HeaderFieldsMismatch)?;
     if bytes != prefix {
-        return Err(HistoryError::InvalidHeader);
+        return Err(HistoryError::HeaderFieldsMismatch);
     }
     Ok(bytes)
 }
