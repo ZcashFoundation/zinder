@@ -13,6 +13,8 @@ out=$4
 umask 077
 mkdir -- "$out"
 grpcurl=${GRPCURL_BIN:-grpcurl}
+proto_dir="$(cd "$(dirname "$0")/../crates/zinder-proto/proto/compat/lightwalletd" && pwd)"
+contract=(-import-path "$proto_dir" -proto service.proto)
 rpc=cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 tip_rpc=cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock
 "$grpcurl" -version >"$out/grpcurl-version.txt" 2>&1
@@ -22,20 +24,20 @@ timeout 15 openssl s_client -connect "127.0.0.1:$port" -servername localhost \
   -CAfile "$tls/ca.pem" -verify_hostname localhost -verify_return_error -alpn h2 \
   </dev/null 2>&1 | awk '/Verification:|Verified peername:|ALPN protocol:|Verify return code:|Protocol:|verify error/ {print}' >"$out/handshake.log"
 rg -q 'ALPN protocol: h2' "$out/handshake.log"
-"$grpcurl" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
+"$grpcurl" "${contract[@]}" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
   "127.0.0.1:$port" "$rpc" >"$out/trusted.json" 2>"$out/trusted.stderr"
-"$grpcurl" -max-time 10 -plaintext -d '{}' "127.0.0.1:$direct" "$rpc" \
+"$grpcurl" "${contract[@]}" -max-time 10 -plaintext -d '{}' "127.0.0.1:$direct" "$rpc" \
   >"$out/direct.json" 2>"$out/direct.stderr"
-"$grpcurl" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
+"$grpcurl" "${contract[@]}" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
   "127.0.0.1:$port" "$tip_rpc" >"$out/trusted-tip.json" 2>"$out/trusted-tip.stderr"
-"$grpcurl" -max-time 10 -plaintext -d '{}' "127.0.0.1:$direct" "$tip_rpc" \
+"$grpcurl" "${contract[@]}" -max-time 10 -plaintext -d '{}' "127.0.0.1:$direct" "$tip_rpc" \
   >"$out/direct-tip.json" 2>"$out/direct-tip.stderr"
 # Negatives must fail for the intended reason, not just a closed listener.
-if "$grpcurl" -max-time 10 -authority localhost -d '{}' "127.0.0.1:$port" "$rpc" >"$out/untrusted.log" 2>&1; then
+if "$grpcurl" "${contract[@]}" -max-time 10 -authority localhost -d '{}' "127.0.0.1:$port" "$rpc" >"$out/untrusted.log" 2>&1; then
   echo 'untrusted CA accepted' >&2; exit 1
 fi
 rg -qi 'unknown authority|unknown issuer' "$out/untrusted.log"
-if "$grpcurl" -max-time 10 -cacert "$tls/ca.pem" -authority wrong.invalid -d '{}' "127.0.0.1:$port" "$rpc" >"$out/hostname.log" 2>&1; then
+if "$grpcurl" "${contract[@]}" -max-time 10 -cacert "$tls/ca.pem" -authority wrong.invalid -d '{}' "127.0.0.1:$port" "$rpc" >"$out/hostname.log" 2>&1; then
   echo 'wrong hostname accepted' >&2; exit 1
 fi
 # Keep SNI valid so the server supplies its certificate, then independently
@@ -46,13 +48,13 @@ if timeout 15 openssl s_client -connect "127.0.0.1:$port" -servername localhost 
   echo 'wrong certificate hostname accepted' >&2; exit 1
 fi
 rg -qi 'hostname mismatch' "$out/hostname-verification.log"
-if "$grpcurl" -max-time 5 -plaintext -d '{}' "127.0.0.1:$port" "$rpc" >"$out/plaintext.log" 2>&1; then
+if "$grpcurl" "${contract[@]}" -max-time 5 -plaintext -d '{}' "127.0.0.1:$port" "$rpc" >"$out/plaintext.log" 2>&1; then
   echo 'plaintext accepted on TLS listener' >&2; exit 1
 fi
 # Recheck the positive to exclude a dead listener explaining the controls.
-"$grpcurl" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
+"$grpcurl" "${contract[@]}" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
   "127.0.0.1:$port" "$rpc" >"$out/trusted-after.json"
-"$grpcurl" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
+"$grpcurl" "${contract[@]}" -max-time 10 -cacert "$tls/ca.pem" -authority localhost -d '{}' \
   "127.0.0.1:$port" "$tip_rpc" >"$out/trusted-tip-after.json" 2>"$out/trusted-tip-after.stderr"
 python3 - "$out" "$port" "$direct" <<'PY'
 import base64

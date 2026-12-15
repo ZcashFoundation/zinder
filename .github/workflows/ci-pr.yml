@@ -531,8 +531,8 @@ jobs:
       - name: Test native systemd listener defaults
         run: scripts/test-native-systemd-config.sh
 
-      - name: Test compatibility Caddyfile
-        run: scripts/test-compat-lightwalletd-caddyfile.sh
+      - name: Test the NGINX wallet edge
+        run: node scripts/test-compat-lightwalletd-nginx.mjs
 
       - name: Test release image publication
         run: scripts/test-release-image-publication.sh

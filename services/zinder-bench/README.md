@@ -604,15 +604,15 @@ For a two-binary A/B comparison on a private fixture, follow [Wallet performance
 lightwalletd-compatible endpoint the way a real wallet engine does, for many
 simulated wallets at once. The endpoint can be `zinder-compat-lightwalletd`, Go
 lightwalletd, or any other `CompactTxStreamer` server, over `http://` or, through
-a TLS proxy such as the Caddy front of the wallet image, over `https://` with
+the NGINX wallet edge, over `https://` with
 the host's trusted roots. To measure through a proxy that uses a private CA,
 pass `--tls-ca-cert` with the CA's PEM file, which must hold at least one
 usable CA certificate. When the endpoint is a loopback address or an IP, pass
 `--tls-domain-name` with the proxy's site name. The connection dials the
 endpoint's address and sends that name both as the TLS server name and as the
 HTTP/2 `:authority`, with the endpoint's port when it is not 443, so a proxy
-that routes by host, such as the Caddy site in
-[`deploy/compat-lightwalletd.Caddyfile`](../../deploy/compat-lightwalletd.Caddyfile),
+that routes by host, such as the NGINX virtual host in
+[`deploy/compat-lightwalletd.nginx.conf`](../../deploy/compat-lightwalletd.nginx.conf),
 matches the requests. Both flags need an `https://` endpoint. With
 `--tls-ca-cert`, the connection trusts only that CA, not the host's roots, so
 it also works on a host whose platform trust store is empty. Run the same command against each
@@ -746,14 +746,14 @@ instead. Against a server below `v0.5.0`, setup never names Ironwood in
   `GetTaddressBalance` and the unary `GetAddressUtxos` across all of them.
   Each needs at least one `--transparent-address`.
 
-For example, this run reads through a Caddy proxy with a private CA, cycling
+For example, this run reads through NGINX with a private CA, cycling
 across 32 distinct frontiers with a mix of mined, pending, and missing
 transactions:
 
 ```bash
 zinder-bench lightwalletd-wallet-load \
   --endpoint https://127.0.0.1:443 \
-  --tls-ca-cert ./caddy-root.crt \
+  --tls-ca-cert ./ca.pem \
   --tls-domain-name wallet.example \
   --workload point-reads \
   --wallets 16 \

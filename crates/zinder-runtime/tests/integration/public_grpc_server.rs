@@ -1452,7 +1452,7 @@ async fn sixty_four_clients_sending_small_requests_at_once_are_all_served() -> R
 /// Starts a reverse proxy in front of the listener at `upstream` and returns
 /// its address.
 ///
-/// Like the reference Caddy configuration, the proxy forwards every client's
+/// The test proxy forwards every client's
 /// requests over one shared HTTP/2 connection and names each client
 /// connection in [`PROXY_CLIENT_ADDRESS_HEADER`].
 async fn spawn_proxy(upstream: SocketAddr) -> Result<SocketAddr> {
