@@ -487,6 +487,49 @@ fn forge_single_block_zstd_segment(
 }
 
 #[test]
+fn consensus_header_rejects_nonstandard_or_oversized_zstd_windows_before_decode() -> TestOutcome {
+    use std::io::Write as _;
+
+    let fixture = header_fixture(1, block_hash(0), 1344, &[64, 200])?;
+    let frame = |window_log| -> TestOutcome<Vec<u8>> {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        encoder.window_log(window_log)?;
+        encoder.include_contentsize(false)?;
+        encoder.write_all(&fixture.block.raw_bytes)?;
+        encoder.flush()?;
+        Ok(encoder.finish()?)
+    };
+    let open = |payload: &[u8]| -> TestOutcome<SettledRawBlockSegmentReader<Bytes>> {
+        let (segment, identity) = forge_single_block_zstd_segment(&fixture, payload)?;
+        Ok(SettledRawBlockSegmentReader::open_source(
+            Bytes::from(segment),
+            &identity,
+            SettledRawBlockSegmentOpenOptions::default(),
+        )?)
+    };
+    assert_eq!(
+        open(&frame(24)?)?.read_consensus_header(&fixture.header)?,
+        fixture.consensus_header
+    );
+    let skippable = vec![0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+    for payload in [
+        frame(25)?,
+        skippable,
+        vec![0x28, 0xb5, 0x2f, 0xfd],
+        vec![0; 8],
+    ] {
+        let reader = open(&payload)?;
+        assert!(matches!(
+            reader.read_consensus_header(&fixture.header),
+            Err(SettledRawBlockSegmentError::PayloadIntegrity(reason))
+                if reason.contains("zstd frame header")
+        ));
+        assert_eq!(row_state(&reader, 1), Some(VALIDATION_INVALID));
+    }
+    Ok(())
+}
+
+#[test]
 fn consensus_header_falls_back_to_verified_frame_when_prefix_is_insufficient() -> TestOutcome {
     let fixture = header_fixture(1, block_hash(0), 1344, &[64, 200])?;
     let payload = late_content_zstd_frame(&fixture.block.raw_bytes)?;

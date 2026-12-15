@@ -711,12 +711,15 @@ To shed new ranges during runtime saturation, set `max_scheduling_delay_ms` on e
 
 The server counts the elements of every repeated request field before it decodes the request. Without that bound, one 2 MiB request could decode into tens of MiB of empty elements. The count covers every frame of the request and nested lists. The guard scans compressed messages after bounded decompression and before allocating repeated protobuf values.
 
-A request over a bound fails with `INVALID_ARGUMENT` and the message `<Method> request field <field> carries <count> elements; at most <bound> are accepted`. `INVALID_ARGUMENT` fits because the same request can never succeed.
+A request over a list bound fails with `INVALID_ARGUMENT`. For `HistoryProof`, both the guard and the handler return the reason `HISTORY_PROOF_TOO_LARGE`. Split the batch into requests of at most eight heights each.
+
+For other methods, the guard returns the message `<Method> request field <field> carries <count> elements; at most <bound> are accepted`.
 
 A field that its handler also caps gets a bound of twice the cap. A request just over the cap therefore still reaches the handler and gets its typed reason. An enum list that no handler caps gets 1,000 (`zinder_runtime::MAX_UNCAPPED_ENUM_LIST_ELEMENTS`).
 
 | Service | Method | Field | Bound | Handler cap |
 | --- | --- | --- | --- | --- |
+| `ChainIndex` | `HistoryProof` | `leaf_heights` | 16 | 8 |
 | `ChainIndex` | `CompactBlocksInRange`, `CompactNullifiersInRange` | `pool_types` | 8 | 4 |
 | `WalletIndex` | `TransparentAddressChainEvents` | `addresses` | 512 | 256 |
 | `WalletIndex` | `TransparentOutpointSpendStatus` | `outpoints` | 2,048 | 1,024 |

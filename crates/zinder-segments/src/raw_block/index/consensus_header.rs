@@ -208,6 +208,19 @@ fn decompress_zstd_header(
 ) -> Result<Option<Vec<u8>>, SettledRawBlockSegmentError> {
     use std::io::{ErrorKind, Read as _};
 
+    use zstd::zstd_safe::{FrameHeaderStatus, FrameType, get_frame_header};
+
+    // Legacy frames can bypass the streaming decoder's window limit.
+    if !matches!(
+        get_frame_header(payload),
+        Ok(FrameHeaderStatus::Complete(frame))
+            if frame.frameType == FrameType::ZSTD_frame
+                && frame.windowSize <= 1_u64 << ZSTD_MAX_WINDOW_LOG
+    ) {
+        return Err(SettledRawBlockSegmentError::PayloadIntegrity(
+            "invalid raw block zstd frame header or oversized window".to_owned(),
+        ));
+    }
     let decode_failure = |err: std::io::Error| {
         SettledRawBlockSegmentError::PayloadIntegrity(format!(
             "raw block zstd header decompression failed: {err}"

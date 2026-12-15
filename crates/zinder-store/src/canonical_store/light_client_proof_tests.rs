@@ -31,7 +31,7 @@ use super::{
     RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     block_load::encode_block_position,
     publication::column_family,
-    rocksdb::{LIGHT_CLIENT_PROOF_COLUMN_FAMILY, STORE_CONTROL_KEY},
+    rocksdb::{BLOCK_HEADER_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY, STORE_CONTROL_KEY},
 };
 use crate::{
     CanonicalStoreRequirements, RawBlobRetention, RocksDbResourceBudget,
@@ -659,6 +659,35 @@ fn history_proof_returns_the_rows_the_writer_encoded_across_an_upgrade() -> Test
             encode_internal_block_hash(anchor(&store).hash)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn missing_retained_header_is_corrupt_for_header_and_proof_reads() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = published_proof_store(&temporary.path().join("canonical"), 9, 7)?;
+    let height = BlockHeight::new(7);
+    let (header, _) = store
+        .consensus_header_at(height)?
+        .ok_or("missing retained header")?;
+    let plan = HistoryProofPlan::new(
+        &proof_activations()?,
+        BlockId::new(height, header.block_hash),
+        &[BlockHeight::new(4)],
+    )?;
+    let db = &store.bounded_open.db;
+    db.delete_cf(
+        &column_family(db, BLOCK_HEADER_COLUMN_FAMILY)?,
+        encode_block_position(height),
+    )?;
+    assert!(matches!(
+        store.consensus_header_at(height),
+        Err(CanonicalStoreError::ArtifactCorrupt { .. })
+    ));
+    assert!(matches!(
+        store.history_proof(&plan),
+        Err(CanonicalStoreError::ArtifactCorrupt { .. })
+    ));
     Ok(())
 }
 

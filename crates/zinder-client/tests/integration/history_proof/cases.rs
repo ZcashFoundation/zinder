@@ -745,12 +745,14 @@ pub(super) async fn proof_wire_limits_and_pins_are_enforced<S: HistoryStore>() -
             &ErrorReason::InvalidHistoryProofRequest,
         )?;
     }
-    assert_refusal(
-        client
-            .history_proof(wire_request(&chain, (1..=9).collect())?)
-            .await,
-        &ErrorReason::HistoryProofTooLarge,
-    )?;
+    for count in [9, 16, 17] {
+        assert_refusal(
+            client
+                .history_proof(wire_request(&chain, (1..=count).collect())?)
+                .await,
+            &ErrorReason::HistoryProofTooLarge,
+        )?;
+    }
     let mut stale = wire_request(&chain, vec![25])?;
     stale.at_visible_tip = Some(chain::BlockTip {
         height: MAIN_TIP.value(),

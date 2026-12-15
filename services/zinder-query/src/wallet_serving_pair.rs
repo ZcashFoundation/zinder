@@ -1388,6 +1388,83 @@ mod tests {
         Ok((fixture, pair))
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn out_of_range_history_reads_limit_pin_checks_before_planning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            HistoryReadMode, QueryError, WalletQueryApi, WalletServingQuery,
+            history_reads::HistoryReadLimit, observed_canonical_reader::ObservedCanonicalReader,
+        };
+        use std::future::pending;
+        use zinder_core::{BlockId, BlockSelector, ConsensusBranchId, NetworkUpgradeActivation};
+
+        let future_height = BlockHeight::new(1_000);
+        let mut upgrades = sample_regtest_upgrade_activations().activations().to_vec();
+        upgrades.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0xdead_beef),
+            activation_height: future_height,
+            name: "Future".to_owned(),
+        });
+        let schedule = NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+        let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+        let (canonical, _wallet) = store.take_readers()?;
+        let reader = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
+            canonical,
+        )?));
+        let pair = WalletServingReadPair::canonical_only(reader.clone())?;
+        let pin = Some(pair.chain_epoch().id);
+        let mut slot = WalletServingPairSlot::new(Arc::new(pair));
+        let limit = Arc::new(HistoryReadLimit::new(HistoryReadMode::Async));
+        slot.proof_reads = Some(Arc::clone(&limit));
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        let selector = BlockSelector::from_height(future_height);
+        let anchor = BlockId::new(future_height, BlockHash::from_bytes([1; 32]));
+        let proof = |pin| query.history_proof(anchor, vec![BlockHeight::new(2)], pin);
+        let header = |pin| query.consensus_header_by_selector(selector, pin);
+
+        {
+            let mut first = Box::pin(limit.run::<()>(1, pending()));
+            let mut second = Box::pin(limit.run::<()>(1, pending()));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            assert!(matches!(
+                header(None).await,
+                Err(QueryError::BlockNotInBestChain)
+            ));
+            assert!(matches!(
+                proof(None).await,
+                Err(QueryError::HistoryAnchorUnavailable)
+            ));
+            assert!(matches!(
+                header(pin).await,
+                Err(QueryError::HistoryProofLimitReached)
+            ));
+            assert!(matches!(
+                proof(pin).await,
+                Err(QueryError::HistoryProofLimitReached)
+            ));
+        }
+        assert!(matches!(
+            header(pin).await,
+            Err(QueryError::BlockNotInBestChain)
+        ));
+        assert!(matches!(
+            proof(pin).await,
+            Err(QueryError::HistoryAnchorUnavailable)
+        ));
+        reader.replace_snapshot();
+        assert!(matches!(
+            header(pin).await,
+            Err(QueryError::ChainEpochPinUnavailable { .. })
+        ));
+        assert!(matches!(
+            proof(pin).await,
+            Err(QueryError::ChainEpochPinUnavailable { .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn updater_rejects_mismatched_network_and_raw_blob_retention()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -135,16 +135,15 @@ pub(super) fn read_consensus_header_at(
         return Ok(None);
     }
     let db = &store.serving_open().db;
-    let Some(header) = read_rows(
+    let header = read_rows(
         db,
         BLOCK_HEADER_COLUMN_FAMILY,
         &[height],
         &uncached_read_options(),
     )?
     .pop()
-    .and_then(|(_, row)| row) else {
-        return Ok(None);
-    };
+    .and_then(|(_, row)| row)
+    .ok_or_else(|| absent(height, "canonical header"))?;
     let header = decode_block_header(height, &header)?;
     let rows = read_proof_rows(db, &[height], &uncached_read_options())?;
     let bytes = checked_header_bytes(store, &header, &rows)?;
@@ -170,12 +169,7 @@ pub(super) fn read_history_proof(
     .into_iter()
     .filter_map(|(height, row)| row.map(|row| (height, row)))
     .collect::<Rows>();
-    let anchor_matches = headers
-        .get(&anchor.height)
-        .map(|row| decode_block_header(anchor.height, row))
-        .transpose()?
-        .is_some_and(|header| header.block_hash == anchor.hash);
-    if !anchor_matches {
+    if required_header(&headers, anchor.height)?.block_hash != anchor.hash {
         return Ok(None);
     }
     if let Some(&height) = plan
@@ -195,6 +189,16 @@ pub(super) fn read_history_proof(
         .map_err(|source| corrupt(anchor.height, source))
 }
 
+fn required_header(
+    headers: &Rows,
+    height: BlockHeight,
+) -> Result<BlockHeaderArtifact, CanonicalStoreError> {
+    headers
+        .get(&height)
+        .ok_or_else(|| absent(height, "canonical header"))
+        .and_then(|row| decode_block_header(height, row))
+}
+
 /// Rebuilds the consensus header of each height in `heights` from its stored
 /// header, its proof row, and, in a full store, the raw header prefix.
 fn consensus_headers(
@@ -206,10 +210,7 @@ fn consensus_headers(
     heights
         .iter()
         .map(|&height| {
-            let header = headers
-                .get(&height)
-                .ok_or_else(|| absent(height, "canonical header"))
-                .and_then(|row| decode_block_header(height, row))?;
+            let header = required_header(headers, height)?;
             checked_header_bytes(store, &header, rows).map(|bytes| (height, bytes))
         })
         .collect()

@@ -602,6 +602,35 @@ async fn public_network_proofs_keep_activation_headers_and_check_shortened_rows(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_retained_header_is_corrupt_for_header_and_proof_reads() -> Result<()> {
+    let env = PostgresTestEnv::setup("proofs_missing_header").await?;
+    let chain = ProofChain::load()?;
+    let _writer = chain.construct(&env, RawBlobRetention::None, true).await?;
+    let snapshot = open_snapshot(&env, false).await?;
+    let anchor = chain.block_id(Branch::Main, 12)?;
+    let plan = HistoryProofPlan::new(&chain.activations, anchor, &[BlockHeight::new(3)])?;
+    execute_sql(&env, "DELETE FROM {schema}.block_header WHERE height = 12").await??;
+    assert!(matches!(
+        snapshot
+            .consensus_header_by_selector(BlockSelector::from_height(anchor.height))
+            .await,
+        Err(PostgresStoreError::ArtifactCorrupt { .. })
+    ));
+    assert!(matches!(
+        snapshot.history_proof(&plan).await,
+        Err(PostgresStoreError::ArtifactCorrupt { .. })
+    ));
+    assert_eq!(
+        snapshot
+            .consensus_header_by_selector(BlockSelector::from_hash(anchor.hash))
+            .await?,
+        None
+    );
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_displaced_committing_header_is_store_damage() -> Result<()> {
     let env = PostgresTestEnv::setup("proofs_bad_key").await?;
     let chain = ProofChain::load()?;

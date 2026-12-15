@@ -1402,6 +1402,21 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             .map_err(QueryError::canonical_read)
     }
 
+    async fn confirm_history_epoch(
+        pair: Arc<WalletServingReadPair>,
+        at_epoch_id: Option<ChainEpochId>,
+        limit: &crate::history_reads::HistoryReadLimit,
+    ) -> Result<(), QueryError> {
+        if at_epoch_id.is_none() && !pair.has_missing_table_file() {
+            return Ok(());
+        }
+        limit
+            .run(1, async move {
+                Self::confirm_cached_epoch(&pair, at_epoch_id).await
+            })
+            .await
+    }
+
     /// Returns the latest tree-state checkpoint of `pair`, confirming its
     /// epoch as [`Self::confirm_tree_state_epoch`] does.
     ///
@@ -1726,7 +1741,7 @@ where
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 match selector {
                     BlockSelector::Height(height) if height > chain_epoch.visible_tip_height => {
-                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
+                        Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
                         return Err(QueryError::BlockNotInBestChain);
                     }
                     BlockSelector::Hash(_) | BlockSelector::Height(_) => {}
@@ -1772,6 +1787,13 @@ where
                 let capability = capabilities::CHAIN_READ_HISTORY_PROOF_V1;
                 let limit = self.serving_pair_slot.proof_reads(capability)?;
                 let epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                if anchor.height > epoch.visible_tip_height
+                    || (anchor.height == epoch.visible_tip_height
+                        && anchor.hash != epoch.visible_tip_hash)
+                {
+                    Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                    return Err(QueryError::HistoryAnchorUnavailable);
+                }
                 let plan =
                     HistoryProofPlan::new(pair.network_upgrade_activations(), anchor, &heights)
                         .map_err(|error| {
@@ -1788,13 +1810,6 @@ where
                                 }
                             }
                         })?;
-                if anchor.height > epoch.visible_tip_height
-                    || (anchor.height == epoch.visible_tip_height
-                        && anchor.hash != epoch.visible_tip_hash)
-                {
-                    Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
-                    return Err(QueryError::HistoryAnchorUnavailable);
-                }
                 let proof = limit
                     .run(plan.heights().len(), async move {
                         pair.canonical()

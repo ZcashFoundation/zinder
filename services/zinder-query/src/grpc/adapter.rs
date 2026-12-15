@@ -334,6 +334,7 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
         );
         NativeIndexServers {
             chain: RepeatedFieldGuard::new(chain, super::CHAIN_INDEX_FIELD_LIMITS)
+                .with_limit_status(super::request_limits::chain_limit_status)
                 .with_request_compression(),
             wallet: RepeatedFieldGuard::new(wallet, super::WALLET_INDEX_FIELD_LIMITS)
                 .with_request_compression(),

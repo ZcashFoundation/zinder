@@ -37,6 +37,14 @@ struct ProofSources {
     raw: RawHeaderSources,
 }
 
+impl ProofSources {
+    fn header(&self, height: BlockHeight) -> Result<&BlockHeaderArtifact, PostgresStoreError> {
+        self.headers
+            .get(&height)
+            .ok_or_else(|| missing(ArtifactFamily::BlockHeader, height, "block header"))
+    }
+}
+
 /// Where a full-block store holds the raw blocks of the requested headers.
 #[derive(Default)]
 struct RawHeaderSources {
@@ -88,6 +96,9 @@ impl PostgresCanonicalSnapshot {
         };
         let row = &rows[0];
         let Some(encoded) = row.get::<_, Option<&[u8]>>("header_bytes") else {
+            if let BlockSelector::Height(height) = selector {
+                return Err(missing(ArtifactFamily::BlockHeader, height, "block header"));
+            }
             return Ok(None);
         };
         let header = super::decode_block_header_bytes(encoded)?;
@@ -143,12 +154,7 @@ impl PostgresCanonicalSnapshot {
         let sources = self
             .load_proof_sources(plan, omitted_solution_bytes)
             .await?;
-        if sources
-            .headers
-            .get(&anchor.height)
-            .map(|header| header.block_hash)
-            != Some(anchor.hash)
-        {
+        if sources.header(anchor.height)?.block_hash != anchor.hash {
             return Ok(None);
         }
         if let Some(&height) = plan
@@ -246,10 +252,7 @@ impl PostgresCanonicalSnapshot {
         sources: &ProofSources,
         height: BlockHeight,
     ) -> Result<Vec<u8>, PostgresStoreError> {
-        let header = sources
-            .headers
-            .get(&height)
-            .ok_or_else(|| missing(ArtifactFamily::BlockHeader, height, "block header"))?;
+        let header = sources.header(height)?;
         let row = sources
             .rows
             .get(&height)
