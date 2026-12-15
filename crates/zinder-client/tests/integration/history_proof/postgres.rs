@@ -321,6 +321,69 @@ async fn postgres_and_rocksdb_serve_identical_history_evidence() -> eyre::Result
     postgres.shut_down().await
 }
 
+async fn wait_for_both_history_reads(
+    lock: &tokio_postgres::Transaction<'_>,
+    table: &str,
+) -> eyre::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: i64 = lock
+                .query_one(
+                    "SELECT count(DISTINCT pid) FROM pg_locks
+                     WHERE relation = to_regclass($1) AND NOT granted AND mode = 'AccessShareLock'",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            if waiting == 2 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn cancelled_history_calls_still_count_while_their_sql_is_blocked() -> eyre::Result<()> {
+    use zinder_query::{
+        QueryError, WalletQueryApi as _, WalletServingPairSlot, WalletServingQuery,
+        WalletServingReadPair,
+    };
+
+    let chain = HistoryBranches::load()?;
+    let mut store = PostgresHistoryStore::publish(&chain, RawBlobPolicy::None, true).await?;
+    let pair = WalletServingReadPair::canonical_only(store.canonical_reader().await?)?;
+    let query =
+        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
+    let anchor = store.visible_tip();
+    let height = BlockHeight::new(2);
+    let header = || query.consensus_header_by_selector(BlockSelector::from_height(height), None);
+    let proof = || query.history_proof(anchor, vec![height], None);
+
+    let (mut client, connection) =
+        tokio_postgres::connect(&store.schema.database_url, tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    let table = format!("{}.light_client_proof", store.schema.name);
+    lock.batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+        .await?;
+    // Drop both callers only once PostgreSQL has started both statements.
+    tokio::select! {
+        blocked = wait_for_both_history_reads(&lock, &table) => blocked?,
+        result = header() => return Err(eyre!("header returned while locked: {:?}", result.err())),
+        result = proof() => return Err(eyre!("proof returned while locked: {:?}", result.err())),
+    }
+    let third = tokio::time::timeout(Duration::from_secs(3), header()).await;
+    lock.rollback().await?;
+    drop(client);
+    driver.await??;
+    assert!(matches!(third?, Err(QueryError::HistoryProofLimitReached)));
+    tokio::try_join!(header(), proof())?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn displaced_pin_takes_precedence_over_cached_tip_refusals() -> eyre::Result<()> {

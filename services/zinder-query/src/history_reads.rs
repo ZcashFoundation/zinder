@@ -6,6 +6,7 @@ use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     time::{Instant, sleep_until},
 };
+use tracing::Instrument as _;
 
 use crate::QueryError;
 
@@ -14,7 +15,7 @@ use crate::QueryError;
 pub enum HistoryReadMode {
     /// Blocking storage. A started read retains its slot until the worker returns.
     Blocking,
-    /// Asynchronous storage. Cancelling the request also cancels the read.
+    /// Asynchronous storage. An admitted read keeps its slot until the task finishes.
     Async,
 }
 
@@ -85,27 +86,29 @@ impl HistoryReadLimit {
         read: impl Future<Output = Result<T, QueryError>> + Send + 'static,
     ) -> Result<T, QueryError> {
         let permit = self.acquire(rows).await?;
-        match self.mode {
-            HistoryReadMode::Async => read.await,
-            HistoryReadMode::Blocking => {
-                let span = tracing::Span::current();
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    span.in_scope(|| crate::read_on_blocking_thread(read))
-                })
-                .await
-                .map_err(|error| QueryError::BlockingTaskFailed {
-                    reason: error.to_string(),
-                })?
-            }
+        // Dropping a PostgreSQL future cannot confirm that its statement stopped.
+        // The worker owns both permits even when the caller drops the join handle.
+        let worker = async move {
+            let _permit = permit;
+            read.await
         }
+        .in_current_span();
+        let task = match self.mode {
+            HistoryReadMode::Async => tokio::spawn(worker),
+            HistoryReadMode::Blocking => {
+                tokio::task::spawn_blocking(move || crate::read_on_blocking_thread(worker))
+            }
+        };
+        task.await.map_err(|error| QueryError::BlockingTaskFailed {
+            reason: error.to_string(),
+        })?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{future::pending, task::Poll};
+    use std::task::Poll;
     use tokio::sync::oneshot;
 
     #[tokio::test(start_paused = true)]
@@ -193,36 +196,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_async_read_releases_its_slot_immediately() {
-        let limit = HistoryReadLimit::new(HistoryReadMode::Async);
-        let mut read = Box::pin(limit.run(1, pending::<Result<(), QueryError>>()));
-        assert!(futures_util::poll!(&mut read).is_pending());
-        assert_eq!(limit.active.available_permits(), ACTIVE - 1);
-        drop(read);
-        assert_eq!(limit.active.available_permits(), ACTIVE);
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_blocking_read_holds_its_slot_until_the_worker_finishes()
+    async fn cancelled_requests_hold_their_slots_until_the_storage_read_finishes()
     -> Result<(), Box<dyn std::error::Error>> {
-        let limit = HistoryReadLimit::new(HistoryReadMode::Blocking);
-        let (entered, started) = oneshot::channel();
-        let (release, finish) = oneshot::channel::<()>();
-        let mut read = Box::pin(limit.run(1, async move {
-            let _ = entered.send(());
-            let _ = finish.await;
-            Ok(())
-        }));
-        assert!(futures_util::poll!(&mut read).is_pending());
-        started.await?;
-        drop(read);
-        assert_eq!(limit.active.available_permits(), ACTIVE - 1);
-        let _ = release.send(());
-        let _all = tokio::time::timeout(
-            Duration::from_secs(5),
-            limit.active.acquire_many(u32::try_from(ACTIVE)?),
-        )
-        .await??;
+        for mode in [HistoryReadMode::Async, HistoryReadMode::Blocking] {
+            let limit = HistoryReadLimit::new(mode);
+            let (entered, started) = oneshot::channel();
+            let (release, finish) = oneshot::channel::<()>();
+            let mut read = Box::pin(limit.run(1, async move {
+                let _ = entered.send(());
+                let _ = finish.await;
+                Ok(())
+            }));
+            assert!(futures_util::poll!(&mut read).is_pending());
+            started.await?;
+            drop(read);
+            assert_eq!(limit.active.available_permits(), ACTIVE - 1, "{mode:?}");
+            assert_eq!(limit.capacity.available_permits(), ACTIVE + WAITERS - 1);
+            let _ = release.send(());
+            let _all = tokio::time::timeout(
+                Duration::from_secs(5),
+                limit.active.acquire_many(u32::try_from(ACTIVE)?),
+            )
+            .await??;
+            assert_eq!(limit.capacity.available_permits(), ACTIVE + WAITERS);
+        }
         Ok(())
     }
 }

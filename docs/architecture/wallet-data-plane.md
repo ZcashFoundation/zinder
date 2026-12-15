@@ -431,8 +431,11 @@ Reduce the batch on `HISTORY_PROOF_TOO_LARGE`.
 
 Proof and consensus-header reads share a limit across published views of
 one reader. Each reader accepts up to six requests including waiters.
-At most two storage reads run at once. A reader
-shares 16 credits across those requests and recovers one every 5 ms.
+At most two storage reads run at once. Cancelling a waiting request frees
+its place immediately. Once admitted, a read keeps its slot until the
+storage operation finishes, even if the client disconnects.
+
+A reader shares 16 credits across those requests and recovers one every 5 ms.
 A consensus header costs one credit. A proof costs one per 32 distinct
 rows, rounded up and capped at four. Nearby heights can share most of
 their rows. Under sustained load this allows up to 200 small reads or

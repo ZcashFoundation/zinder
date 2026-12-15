@@ -1395,7 +1395,8 @@ mod tests {
             HistoryReadMode, QueryError, WalletQueryApi, WalletServingQuery,
             history_reads::HistoryReadLimit, observed_canonical_reader::ObservedCanonicalReader,
         };
-        use std::future::pending;
+        use futures_util::FutureExt as _;
+        use tokio_util::sync::CancellationToken;
         use zinder_core::{BlockId, BlockSelector, ConsensusBranchId, NetworkUpgradeActivation};
 
         let future_height = BlockHeight::new(1_000);
@@ -1424,8 +1425,10 @@ mod tests {
         let header = |pin| query.consensus_header_by_selector(selector, pin);
 
         {
-            let mut first = Box::pin(limit.run::<()>(1, pending()));
-            let mut second = Box::pin(limit.run::<()>(1, pending()));
+            let finish = CancellationToken::new();
+            let occupy = || limit.run(1, finish.clone().cancelled_owned().map(Ok));
+            let mut first = Box::pin(occupy());
+            let mut second = Box::pin(occupy());
             assert!(futures_util::poll!(&mut first).is_pending());
             assert!(futures_util::poll!(&mut second).is_pending());
             assert!(matches!(
@@ -1444,6 +1447,8 @@ mod tests {
                 proof(pin).await,
                 Err(QueryError::HistoryProofLimitReached)
             ));
+            finish.cancel();
+            tokio::try_join!(first, second)?;
         }
         assert!(matches!(
             header(pin).await,
