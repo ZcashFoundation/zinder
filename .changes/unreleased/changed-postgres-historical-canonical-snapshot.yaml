@@ -1,6 +1,6 @@
 kind: changed
 body: |
-    PostgreSQL canonical stores now use `CANONICAL_SCHEMA_FORMAT_VERSION = 10` so `chain_epoch` persists each epoch's sequence digest (`sequence_digest_version`, `sequence_block_count`, and `sequence_digest`) and `PostgresCanonicalReader` can admit historical snapshots at an older epoch alongside non-zero `retention.chain_event_retention_hours` validation against the serving staleness and epoch-pin window. Existing PostgreSQL schema 8 and 9 stores are refused at open without in-place migration: rebuild the PostgreSQL canonical store and any dependent projections on a fresh schema, keeping a backup of the previous schema or deploying the previous release against it to roll back.
+    PostgreSQL canonical stores now use schema version 10 (`CANONICAL_SCHEMA_FORMAT_VERSION = 10`), persisting per-epoch source digests and full-tip visible source digests separately from sealed segment checkpoints so readers can admit historical snapshots at older epochs (for example, to pair with a lagging wallet projection) and configuration validation refuses non-zero event retention windows shorter than the serving staleness plus epoch-pin window. Existing PostgreSQL schema 8 and 9 stores are refused at open without in-place migration: rebuild the PostgreSQL canonical store and any dependent projections on a fresh schema, keeping a backup of the previous schema or deploying the previous release against it to roll back.
 time: 2026-12-15T08:40:00Z
 custom:
     Bump: minor

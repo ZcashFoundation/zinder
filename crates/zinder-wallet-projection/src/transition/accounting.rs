@@ -27,8 +27,16 @@ pub(crate) const REORG_UNDO_FIXED_VALUE_BYTES: u64 = 32 + 32 + (2 + 8 + 32) * 2 
 /// `reorg_undo` batch prefetching.
 pub(crate) const UNDO_PREFETCH_BUDGET_DIVISOR: u64 = 4;
 
+/// Initial small window length for adaptive `reorg_undo` batch prefetching
+/// before real row sizes are observed.
+pub(crate) const INITIAL_UNDO_PREFETCH_WINDOW: usize = 4;
+
+/// Maximum window length for adaptive `reorg_undo` batch prefetching so a
+/// sudden row-size spike cannot materialize an unbounded batch.
+pub(crate) const MAX_UNDO_PREFETCH_WINDOW: usize = 64;
+
 /// Estimated retained bytes per prefetched `(WalletReorgUndo, Vec<u8>)` entry
-/// used to cap `read_reorg_undos` batches.
+/// used to cap `read_reorg_undos` batches before real rows are seen.
 ///
 /// Accounts for fixed encoded framing
 /// (`BLOCK_HEIGHT_KEY_BYTES + REORG_UNDO_FIXED_VALUE_BYTES`), the in-memory
@@ -36,7 +44,8 @@ pub(crate) const UNDO_PREFETCH_BUDGET_DIVISOR: u64 = 4;
 pub(crate) const ESTIMATED_LOADED_UNDO_PREFETCH_BYTES: u64 = 512;
 
 /// Estimated retained bytes per prefetched `WalletReorgUndo` entry used to cap
-/// `inspect_reorg_undos` lookahead windows during `WalletUndoSuffixCheck::Full`.
+/// `inspect_reorg_undos` lookahead windows during `WalletUndoSuffixCheck::Full`
+/// before real rows are seen.
 pub(crate) const ESTIMATED_INSPECTED_UNDO_PREFETCH_BYTES: u64 = 384;
 
 /// Validates that `max_logical_bytes` does not exceed

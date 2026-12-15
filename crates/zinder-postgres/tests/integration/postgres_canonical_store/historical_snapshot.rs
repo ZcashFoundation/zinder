@@ -545,3 +545,75 @@ async fn snapshot_at_epoch_matches_real_wallet_source_and_preserves_sealed_check
 
     env.cleanup().await
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn live_replacement_on_unsealed_tail_recomputes_visible_digest_and_persists_across_reopen()
+-> Result<()> {
+    let env = PostgresTestEnv::setup("hist_reorg_live_tail").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let (mut writer, _e1_fence, block_digests) =
+        build_unsealed_e1_baseline(&env, &activations, 2).await?;
+
+    let e1_sealed_digest = full_digest_from_digests(&block_digests[..2])?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(writer.sequence_digest(), e1_sealed_digest);
+
+    // Extend live tail to height 5 while keeping sealed_tip at 2 (unsealed tail = 3..=5).
+    let (e2_fence, _) =
+        append_block_with_settled_height(&mut writer, &activations, 4, 2, 9).await?;
+    let _ = append_block_with_settled_height(&mut writer, &activations, 5, 2, 9).await?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(
+        writer.visible_epoch().visible_tip_height,
+        BlockHeight::new(5)
+    );
+
+    // Replace height 5 while sealed_tip = 2 (prefix_end = 4 > sealed_tip = 2).
+    let fork_blk5 = build_synthetic_block(5, 77, e2_fence.visible_tip().hash, false)?;
+    let mut expected_digests = block_digests[..4].to_vec();
+    expected_digests.push(
+        fork_blk5
+            .facts
+            .digest(CanonicalBlockFactsDigestVersion::CURRENT),
+    );
+    let expected_fork_digest = full_digest_from_digests(&expected_digests)?;
+
+    let fork_fence = writer
+        .commit_live_replacement(
+            BlockHeight::new(5),
+            vec![(fork_blk5, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(1_700_000_000_200),
+        )
+        .await?;
+    let fork_epoch = writer.visible_epoch();
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(writer.sequence_digest(), e1_sealed_digest);
+    assert_eq!(fork_fence.sequence_digest(), expected_fork_digest);
+
+    writer.release_lease().await?;
+    let reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("reorg-reopen", 2, Duration::from_secs(30)),
+        activations.network(),
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(5)?,
+        &activations,
+    )
+    .await?;
+    assert_eq!(reopened.event_fence(), fork_fence);
+    assert_eq!(reopened.visible_epoch(), fork_epoch);
+    assert_eq!(reopened.sequence_digest(), e1_sealed_digest);
+    assert_eq!(reopened.visible_sequence_digest(), expected_fork_digest);
+    reopened.release_lease().await?;
+
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let (snap, snap_status) = reader.snapshot_at_epoch(fork_epoch.id).await?;
+    assert_eq!(snap.event_fence(), fork_fence);
+    assert_eq!(snap.chain_epoch(), fork_epoch);
+    assert_eq!(snap_status.fence, fork_fence);
+    assert_eq!(snap_status.epoch, fork_epoch);
+
+    env.cleanup().await
+}

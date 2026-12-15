@@ -29,7 +29,7 @@ use crate::encoding::{
     PersistedDisplacedSummary, decode_frontiers_bytes, decode_raw_blob_retention,
     decode_sequence_digest_parts, encode_block_header_bytes, encode_chain_tip_metadata_bytes,
     encode_frontiers_bytes, encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16,
-    slice_to_array32, u32_to_i32, u64_to_i64,
+    slice_to_array32, u32_to_i32, u64_to_i64, validate_admitted_sequence_digest_counts,
 };
 use crate::reader::PostgresWriterUpgradePark;
 use crate::schema::{
@@ -3508,21 +3508,35 @@ async fn load_ready_writer(
         .query_typed_opt(
             "reading max sealed end_height for writer reopen",
             &format!(
-                "SELECT COALESCE(MAX(end_height), $1)::INT8 FROM {schema}.settled_segment_catalog"
+                "SELECT COALESCE(MAX(end_height), -1)::INT8 FROM {schema}.settled_segment_catalog"
             ),
-            &[(&pred_h, Type::INT8)],
+            &[],
         )
         .await?
         .ok_or_else(|| PostgresStoreError::StoreNotReady {
             schema: schema.clone(),
         })?;
-    let sealed_tip_height = BlockHeight::new(i64_to_u32(
-        sealed_row.get(0),
-        ArtifactFamily::CompactBlock,
-        "sealed_tip_height",
-    )?);
+    let sealed_tip_raw: i64 = sealed_row.get(0);
+    let sealed_tip_height = if sealed_tip_raw == -1 {
+        BlockHeight::new(i64_to_u32(
+            pred_h,
+            ArtifactFamily::CompactBlock,
+            "history_predecessor_height",
+        )?)
+    } else {
+        BlockHeight::new(i64_to_u32(
+            sealed_tip_raw,
+            ArtifactFamily::CompactBlock,
+            "sealed_tip_height",
+        )?)
+    };
     let effective_reorg = params.expected_reorg;
-    let writer = decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)?;
+    let writer = decode_ready_writer_from_row(
+        params,
+        effective_reorg,
+        (sealed_tip_height, sealed_tip_raw),
+        &row,
+    )?;
     Ok(LoadedReadyWriter {
         writer,
         raises_reorg_window,
@@ -3688,7 +3702,7 @@ fn decode_ready_history_bounds(
 fn decode_ready_writer_from_row(
     params: ReadyWriterOpenParams,
     effective_reorg: CanonicalReorgPolicy,
-    sealed_tip_height: BlockHeight,
+    (sealed_tip_height, sealed_tip_raw): (BlockHeight, i64),
     row: &tokio_postgres::Row,
 ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
     let history_bounds = decode_ready_history_bounds(row)?;
@@ -3720,6 +3734,13 @@ fn decode_ready_writer_from_row(
     let sequence_digest = decode_sequence_digest_parts(row.get(17), row.get(18), row.get(19))?;
     let visible_sequence_digest =
         decode_sequence_digest_parts(row.get(20), row.get(21), row.get(22))?;
+    validate_admitted_sequence_digest_counts(
+        history_bounds.first_available_height(),
+        visible_epoch.visible_tip_height,
+        visible_sequence_digest.block_count(),
+        sealed_tip_raw,
+        sequence_digest.block_count(),
+    )?;
     let oldest_retained_event_sequence = i64_to_u64(
         row.get(23),
         ArtifactFamily::BlockHeader,

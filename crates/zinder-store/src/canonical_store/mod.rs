@@ -176,6 +176,15 @@ pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
 /// (adding `LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT = 1 << 3`) for compact
 /// post-quantum transparent inputs and outputs.
 pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 8;
+
+// Independent compile-time pin binding `RocksDB`'s physical schema version
+// to the canonical replay contract versions it can hold.
+const _: () = {
+    assert!(CANONICAL_STORE_SCHEMA_VERSION == 8);
+    assert!(CanonicalBlockReplayFormatVersion::CURRENT.value() == 5);
+    assert!(CanonicalBlockFactsDigestVersion::CURRENT.value() == 5);
+    assert!(CanonicalBlockFactsSequenceDigestVersion::CURRENT.value() == 1);
+};
 /// Durable artifact schema version written by this binary.
 ///
 /// The current artifact contract includes structured compact blocks and shared

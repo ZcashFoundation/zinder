@@ -947,7 +947,7 @@ canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
 database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
-`CANONICAL_SCHEMA_FORMAT_VERSION` (11).
+`CANONICAL_SCHEMA_FORMAT_VERSION` (10).
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 
@@ -1086,7 +1086,7 @@ To pair a canonical snapshot with a lagging wallet projection at an older epoch
 displaced `E_w`'s tip), rebuilds `ChainEpoch` and `CanonicalEventFence` from
 `chain_epoch`'s stored `visible_sequence_digest_version`,
 `visible_sequence_block_count`, and `visible_sequence_digest` (separate from
-the sealed checkpoint in `sequence_digest_*`) under PostgreSQL schema 11, and
+the sealed checkpoint in `sequence_digest_*`) under PostgreSQL schema 10, and
 reads the current
 `settled_segment_catalog` (because sealed segments are immutable and blocks
 from `E_w`'s live tail may have since been sealed and pruned). `chain_epoch`,

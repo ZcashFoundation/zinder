@@ -37,8 +37,9 @@ use crate::connection::{PostgresClientPool, PostgresPoolConfig, check_read_cance
 use crate::encoding::{
     PersistedActivationJournal, decode_block_header_bytes, decode_canonical_replay_for_block,
     decode_chain_tip_metadata_bytes, decode_frontiers_bytes, decode_raw_blob_retention,
-    decode_sequence_digest_parts, decode_served_tree_state, i64_to_u32, i64_to_u64,
-    protocol_to_i16, slice_to_array32, slice_to_opt_array32, u32_to_i32, u64_to_i64,
+    decode_sequence_digest_parts, decode_served_tree_state, expected_block_count_through,
+    i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32, slice_to_opt_array32, u32_to_i32,
+    u64_to_i64, validate_admitted_sequence_digest_counts,
 };
 use crate::mempool::PostgresMempoolReader;
 use crate::range_continuity::{RangeContinuity, compact_block_link, leading_height};
@@ -3397,7 +3398,10 @@ async fn load_admitted_state_at_epoch(
                         &schema_owned,
                         &row,
                         expected_network,
-                        target_epoch_id,
+                        (
+                            target_epoch_id,
+                            decoded.history_bounds.first_available_height(),
+                        ),
                     )
                     .await?;
                     decoded.epoch = epoch;
@@ -3722,12 +3726,22 @@ fn decode_admitted_metadata_row(
         reason = "GREATEST(0.0, ...) bounds metadata_updated_age_ms non-negative"
     )]
     let metadata_updated_age_ms = updated_age_f64.round() as u64;
-    let _sealed_sequence_digest = decode_sequence_digest_cols(row, 21, 22, 23)?;
+    let sealed_sequence_digest = decode_sequence_digest_cols(row, 21, 22, 23)?;
     let sequence_digest = decode_sequence_digest_parts(
         row.get("visible_sequence_digest_version"),
         row.get("visible_sequence_block_count"),
         row.get("visible_sequence_digest"),
     )?;
+    if ready {
+        let sealed_tip_raw: i64 = row.get("sealed_tip");
+        validate_admitted_sequence_digest_counts(
+            history_bounds.first_available_height(),
+            epoch.visible_tip_height,
+            sequence_digest.block_count(),
+            sealed_tip_raw,
+            sealed_sequence_digest.block_count(),
+        )?;
+    }
     Ok(DecodedAdmittedMetadata {
         schema_version,
         ready,
@@ -3815,6 +3829,7 @@ struct StoredChainEpochRow<'a> {
 fn decode_historical_chain_epoch_row(
     expected_network: Network,
     expected_epoch_id: ChainEpochId,
+    first_available: BlockHeight,
     stored: StoredChainEpochRow<'_>,
 ) -> Result<(ChainEpoch, u64, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
     let parsed_id = i64_to_u64(stored.epoch_id, ArtifactFamily::BlockHeader, "epoch_id")?;
@@ -3859,7 +3874,7 @@ fn decode_historical_chain_epoch_row(
     )?;
     let frontiers =
         decode_frontiers_bytes(stored.visible_tip_frontiers, ArtifactFamily::TreeState)?;
-    let _sealed_sequence_digest = decode_sequence_digest_parts(
+    let sealed_sequence_digest = decode_sequence_digest_parts(
         stored.sequence_digest_version,
         stored.sequence_block_count,
         stored.sequence_digest,
@@ -3868,6 +3883,18 @@ fn decode_historical_chain_epoch_row(
         stored.visible_sequence_digest_version,
         stored.visible_sequence_block_count,
         stored.visible_sequence_digest,
+    )?;
+    let expected_visible = expected_block_count_through(
+        first_available,
+        visible_tip_height,
+        "visible_sequence_block_count",
+    )?;
+    validate_historical_epoch_digest_counts(
+        first_available,
+        settled_tip_height,
+        expected_visible,
+        sequence_digest.block_count(),
+        sealed_sequence_digest.block_count(),
     )?;
     let epoch = ChainEpoch {
         id: ChainEpochId::new(parsed_id),
@@ -3883,12 +3910,48 @@ fn decode_historical_chain_epoch_row(
     Ok((epoch, event_sequence, sequence_digest))
 }
 
+fn validate_historical_epoch_digest_counts(
+    first_available: BlockHeight,
+    settled_tip_height: BlockHeight,
+    expected_visible: u64,
+    visible_block_count: u64,
+    sealed_block_count: u64,
+) -> Result<(), PostgresStoreError> {
+    if visible_block_count != expected_visible {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "chain_epoch visible_sequence_block_count {visible_block_count} != expected {expected_visible}"
+            ),
+        ));
+    }
+    if sealed_block_count > visible_block_count {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "chain_epoch sealed sequence_block_count {sealed_block_count} exceeds visible_sequence_block_count {visible_block_count}"
+            ),
+        ));
+    }
+    let settled_span =
+        expected_block_count_through(first_available, settled_tip_height, "settled_tip_height")?;
+    if sealed_block_count > settled_span {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "chain_epoch sealed sequence_block_count {sealed_block_count} exceeds settled span {settled_span}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn load_target_epoch_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
     row: &Row,
     expected_network: Network,
-    target_epoch: ChainEpochId,
+    (target_epoch, first_available): (ChainEpochId, BlockHeight),
 ) -> Result<(ChainEpoch, u64, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
     let eid = u64_to_i64(target_epoch.value(), "epoch_id")?;
     let sql = format!(
@@ -3927,7 +3990,7 @@ async fn load_target_epoch_in_txn(
         visible_sequence_digest: epoch_row.get(13),
     };
     let (epoch, event_sequence, sequence_digest) =
-        decode_historical_chain_epoch_row(expected_network, target_epoch, stored)?;
+        decode_historical_chain_epoch_row(expected_network, target_epoch, first_available, stored)?;
     let oldest_retained_event_sequence = i64_to_u64(
         row.get("oldest_retained_event_sequence"),
         ArtifactFamily::BlockHeader,
@@ -5909,8 +5972,8 @@ mod tests {
 
     #[test]
     fn canonical_schema_version_pins_its_replay_contract() {
-        assert_eq!(CANONICAL_SCHEMA_FORMAT_VERSION, 11);
-        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 11);
+        assert_eq!(CANONICAL_SCHEMA_FORMAT_VERSION, 10);
+        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 10);
         let contract = crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT;
         assert_eq!(
             contract.contract_identity(),
@@ -5956,8 +6019,12 @@ mod tests {
             visible_sequence_block_count: 15,
             visible_sequence_digest: &digest_bytes,
         };
-        let (epoch, event_sequence, digest) =
-            decode_historical_chain_epoch_row(Network::ZcashRegtest, ChainEpochId::new(3), stored)?;
+        let (epoch, event_sequence, digest) = decode_historical_chain_epoch_row(
+            Network::ZcashRegtest,
+            ChainEpochId::new(3),
+            BlockHeight::new(1),
+            stored,
+        )?;
         assert_eq!(epoch.id, ChainEpochId::new(3));
         assert_eq!(epoch.network, Network::ZcashRegtest);
         assert_eq!(epoch.visible_tip_height, BlockHeight::new(15));
@@ -6033,6 +6100,14 @@ mod tests {
                 ..base
             },
             StoredChainEpochRow {
+                visible_sequence_block_count: 14,
+                ..base
+            },
+            StoredChainEpochRow {
+                sequence_block_count: 13,
+                ..base
+            },
+            StoredChainEpochRow {
                 visible_tip_hash: &[0xaa; 31],
                 ..base
             },
@@ -6044,11 +6119,60 @@ mod tests {
             let outcome = decode_historical_chain_epoch_row(
                 Network::ZcashRegtest,
                 ChainEpochId::new(3),
+                BlockHeight::new(1),
                 invalid,
             );
             assert!(
                 matches!(outcome, Err(PostgresStoreError::ArtifactCorrupt { .. })),
                 "expected ArtifactCorrupt, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_admitted_sequence_digest_counts_accepts_consistent_and_rejects_mismatches() {
+        assert!(
+            validate_admitted_sequence_digest_counts(
+                BlockHeight::new(1),
+                BlockHeight::new(5),
+                5,
+                2,
+                2,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_admitted_sequence_digest_counts(
+                BlockHeight::new(100),
+                BlockHeight::new(105),
+                6,
+                -1,
+                0,
+            )
+            .is_ok()
+        );
+        for (first, visible, vis_cnt, sealed_raw, sealed_cnt) in [
+            // visible_block_count != visible_tip - first_available + 1
+            (1, 5, 4, 2, 2),
+            // sealed_block_count != sealed_tip - first_available + 1
+            (1, 5, 5, 2, 3),
+            // unsealed (-1) with non-zero sealed_block_count
+            (1, 5, 5, -1, 1),
+            // sealed_block_count > visible_block_count (even if sealed_tip > visible_tip)
+            (1, 5, 5, 6, 6),
+            // corrupt negative sealed_tip != -1
+            (1, 5, 5, -2, 0),
+        ] {
+            let outcome = validate_admitted_sequence_digest_counts(
+                BlockHeight::new(first),
+                BlockHeight::new(visible),
+                vis_cnt,
+                sealed_raw,
+                sealed_cnt,
+            );
+            assert!(
+                matches!(outcome, Err(PostgresStoreError::ArtifactCorrupt { .. })),
+                "expected ArtifactCorrupt for ({first}, {visible}, {vis_cnt}, {sealed_raw}, {sealed_cnt}), got {outcome:?}"
             );
         }
     }
