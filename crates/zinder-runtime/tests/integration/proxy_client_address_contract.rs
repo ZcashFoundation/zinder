@@ -162,10 +162,10 @@ fn the_nginx_template_replaces_the_header_the_listener_reads() -> Result<()> {
 }
 
 #[test]
-fn the_nginx_readiness_gate_reuses_a_bounded_pool_for_status_only_probes() {
+fn the_nginx_readiness_gate_does_not_cap_concurrent_probes() {
     for directive in [
         "worker_processes 1;",
-        "server 127.0.0.1:9108 max_conns=16;",
+        "server 127.0.0.1:9108;",
         "keepalive 16;",
         "keepalive_timeout 5s;",
         "auth_request /_ready;",
