@@ -1320,6 +1320,7 @@ pub(super) struct CanonicalColumnFamilyOptions {
     hot: Options,
     filtered_hot: Options,
     cold: Options,
+    checkpoints: Options,
     uncompressed: Options,
 }
 
@@ -1335,23 +1336,26 @@ impl CanonicalColumnFamilyOptions {
         cold.set_bottommost_compression_type(DBCompressionType::Zstd);
         cold.set_bottommost_compression_options(-14, 3, 0, 0, true);
 
+        let point_lookup_table = build_point_lookup_block_based_table_factory(block_cache);
+        let mut checkpoints = cold.clone();
+        checkpoints.set_block_based_table_factory(&point_lookup_table);
+
         let mut uncompressed = hot.clone();
         uncompressed.set_compression_type(DBCompressionType::None);
-        uncompressed.set_block_based_table_factory(&build_point_lookup_block_based_table_factory(
-            block_cache,
-        ));
+        uncompressed.set_block_based_table_factory(&point_lookup_table);
         Self {
             hot,
             filtered_hot,
             cold,
+            checkpoints,
             uncompressed,
         }
     }
 
     pub(super) fn for_family(&self, name: &str) -> &Options {
         match name {
-            TREE_STATE_CHECKPOINT_COLUMN_FAMILY
-            | DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
+            TREE_STATE_CHECKPOINT_COLUMN_FAMILY => &self.checkpoints,
+            DISPLACED_BLOCK_FACTS_COLUMN_FAMILY
             | LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY
             | BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY
             | BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY => &self.cold,
@@ -1816,13 +1820,16 @@ mod tests {
     use super::*;
     use crate::{
         BlockHashLookup, CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION,
-        CanonicalLiveAppend, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
-        CanonicalStoreRequirements, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
-        RocksDbOpenResources, SharedBlockCache,
+        CanonicalLiveAppend, CanonicalLiveReplacement, CanonicalReorgPolicy,
+        CanonicalStoreBuildPlan, CanonicalStoreRequirements, RocksDbCanonicalBuilder,
+        RocksDbCanonicalSecondary, RocksDbOpenResources, SharedBlockCache,
         canonical_store::{
+            block_load::encode_block_position,
             live_replacement_tests::{
                 published_store, published_store_with_retention, replacement_block,
+                replacement_suffix,
             },
+            publication::column_family,
             stored_set_tests::STORED_SET_COMPOSITIONS,
         },
     };
@@ -2481,6 +2488,70 @@ mod tests {
         for family_name in [CHAIN_EPOCH_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY] {
             assert_full_bloom_filter_table_properties(&store.bounded_open, family_name, 2)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_filter_rejects_an_absent_height_between_stored_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let tip = BlockHeight::new(102);
+        let store = published_store(&temporary.path().join("canonical"), 2, tip, tip)?;
+        let db = &store.bounded_open.db;
+        let family = column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?;
+
+        // Both the bulk-loaded SST and the flushed SST must span the gap at 101.
+        for height in [BlockHeight::new(100), tip] {
+            let key = encode_block_position(height);
+            let row = db.get_cf(&family, key)?.ok_or("missing checkpoint")?;
+            db.put_cf(&family, key, row)?;
+        }
+        db.flush_cf(&family)?;
+        assert_filter_table_properties(
+            &store.bounded_open,
+            TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
+            4,
+            true,
+        )?;
+        let hits = store.rocksdb_ticker_count(Ticker::BlockCacheDataHit);
+        assert_filter_skips_data_blocks(&store.bounded_open, || {
+            Ok(store.stored_tree_state_at(BlockHeight::new(101))?.is_none())
+        })?;
+        assert_eq!(store.rocksdb_ticker_count(Ticker::BlockCacheDataHit), hits);
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_filter_does_not_hide_a_replacement_at_a_previously_absent_height()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let old_tip = BlockHeight::new(4);
+        let store = published_store(
+            &temporary.path().join("canonical"),
+            2,
+            old_tip,
+            BlockHeight::new(2),
+        )?;
+        let height = BlockHeight::new(3);
+        assert_eq!(store.stored_tree_state_at(height)?, None);
+        let replacement = CanonicalLiveReplacement::new(
+            store.event_fence(),
+            replacement_suffix(3, 3, [2; 32], 30)?,
+            UnixTimestampMillis::new(1_750_000_000_002),
+        );
+        let activations = super::super::test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let (store, outcome) = store.commit_live_replacement(replacement, &activations)?;
+        let db = &store.bounded_open.db;
+        db.flush_cf(&column_family(db, TREE_STATE_CHECKPOINT_COLUMN_FAMILY)?)?;
+
+        let checkpoint = store
+            .stored_tree_state_at(height)?
+            .ok_or("missing replacement")?;
+        assert_eq!(checkpoint.block_id(), outcome.visible_tip());
+        assert_eq!(
+            store.tree_state_checkpoint_at_or_before(old_tip)?,
+            Some(checkpoint)
+        );
         Ok(())
     }
 
