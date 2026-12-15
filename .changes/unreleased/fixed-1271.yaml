@@ -1,5 +1,5 @@
 kind: fixed
-body: PostgreSQL readers now return `UNAVAILABLE` with `STORAGE_UNAVAILABLE` when a compact block range reaches a missing block in retained history. Older readers could skip the missing height and serve blocks beyond it. Upgrade or roll back by restarting the reader with the same store and configuration.
+body: PostgreSQL compact block ranges stop at the first missing height in either direction. A missing settled segment returns `DATA_LOSS` with `ARTIFACT_CORRUPT`. A missing live block within retained history returns `UNAVAILABLE` with `STORAGE_UNAVAILABLE`. Older readers could send blocks past a gap and report a reorg. Upgrade or roll back with a reader restart. No migration or additional downtime is required.
 time: 2026-12-14T00:15:43.259042704Z
 custom:
     Bump: patch

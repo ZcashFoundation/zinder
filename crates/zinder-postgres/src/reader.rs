@@ -4681,7 +4681,8 @@ async fn stream_settled_sections<'a>(
     loop {
         check_cancel()?;
         let next = sections.next();
-        let budget = section.following_budget(acc.remaining_bytes());
+        let budget =
+            next.and_then(|(_, range)| section.following_budget(acc.remaining_bytes(), range));
         let append = async {
             let fetched = match prefetched.take() {
                 Some(fetched) => fetched,
@@ -4712,7 +4713,10 @@ async fn stream_settled_sections<'a>(
         let (true, Some((_, next_range))) = (complete, next) else {
             return Ok(complete);
         };
-        let (true, Some((planned, fetched))) = (acc.reaches(next_range)?, following?) else {
+        if !acc.reaches(next_range)? {
+            return Ok(false);
+        }
+        let Some((planned, fetched)) = following? else {
             return Ok(false);
         };
         section = planned;

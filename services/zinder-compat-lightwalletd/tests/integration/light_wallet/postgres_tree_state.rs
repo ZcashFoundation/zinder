@@ -1,5 +1,6 @@
 use prost::Message as _;
 use tokio_postgres::NoTls;
+use tonic::transport::Channel;
 use zinder_core::{
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers, CompactBlock,
@@ -10,6 +11,7 @@ use zinder_core::{
 use zinder_postgres::{
     PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresWriterConfig,
 };
+use zinder_proto::compat::lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient;
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
@@ -195,6 +197,175 @@ async fn assert_get_block_by_hash_outcomes(
             );
         }
     }
+    Ok(())
+}
+
+/// Ranges that close before the settled segment holding heights 3 and 4.
+const BEFORE_GAP: [(u64, u64); 2] = [(1, 2), (6, 5)];
+/// Ranges across that segment, with the first height each order reaches in it.
+const ACROSS_GAP: [((u64, u64), u64); 2] = [((1, 6), 3), ((6, 1), 4)];
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_block_ranges_refuse_a_missing_settled_segment() -> Result<()> {
+    let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let schema = format!("zpg_range_gap_{}", std::process::id());
+    let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let segments = tempfile::tempdir()?;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segments.path())?);
+    let pool = PostgresPoolConfig::new(url.into(), &schema);
+    let schedule = one_upgrade_per_height()?;
+    let mut config = PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "range-gap");
+    // Two blocks per segment, so one catalog row covers heights 3 and 4.
+    config.segment_blocks = 2;
+    build_sparse_store(config, &schedule).await?;
+    let outcome =
+        assert_ranges_stop_at_missing_segment(&client, &schema, (pool, blobs), schedule.network())
+            .await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await?;
+    driver.abort();
+    outcome
+}
+
+async fn assert_ranges_stop_at_missing_segment(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    (pool, blobs): (PostgresPoolConfig, Arc<dyn SegmentBlobStore>),
+    network: Network,
+) -> Result<()> {
+    let healthy = open_adapter(pool.clone(), Arc::clone(&blobs), network).await?;
+    let before_gap = super::served_view::with_served_view_client(healthy, async |mut wire| {
+        let mut before_gap = Vec::new();
+        for nullifiers in [false, true] {
+            for range in [(1, 6), (6, 1)].into_iter().chain(BEFORE_GAP) {
+                let (blocks, ending) = streamed_range(&mut wire, nullifiers, range).await;
+                ending?;
+                assert_eq!(
+                    block_heights(&blocks),
+                    range_heights(range),
+                    "nullifiers={nullifiers} {range:?}"
+                );
+                if BEFORE_GAP.contains(&range) {
+                    before_gap.push(blocks);
+                }
+            }
+        }
+        Ok(before_gap)
+    })
+    .await?;
+    let deleted = client
+        .execute(
+            &format!(
+                "DELETE FROM {schema}.settled_segment_catalog
+                 WHERE start_height = 3 AND end_height = 4"
+            ),
+            &[],
+        )
+        .await?;
+    assert_eq!(deleted, 1);
+    let damaged = open_adapter(pool, blobs, network).await?;
+    super::served_view::with_served_view_client(damaged, async |mut wire| {
+        let mut healthy_pages = before_gap.iter();
+        for nullifiers in [false, true] {
+            for range in BEFORE_GAP {
+                let (blocks, ending) = streamed_range(&mut wire, nullifiers, range).await;
+                ending?;
+                assert_eq!(
+                    Some(&blocks),
+                    healthy_pages.next(),
+                    "nullifiers={nullifiers} {range:?}"
+                );
+            }
+            for (range, missing) in ACROSS_GAP {
+                let (blocks, ending) = streamed_range(&mut wire, nullifiers, range).await;
+                assert!(
+                    blocks.is_empty(),
+                    "nullifiers={nullifiers} {range:?} sent {:?}",
+                    block_heights(&blocks)
+                );
+                assert_missing_settled_block(ending, missing)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Streams `start..=end` through `GetBlockRangeNullifiers` when `nullifiers`
+/// is set, and through `GetBlockRange` otherwise, returning the blocks sent
+/// and how the stream ended.
+#[expect(
+    deprecated,
+    reason = "GetBlockRangeNullifiers is deprecated in the lightwalletd contract, but wallets still call it."
+)]
+async fn streamed_range(
+    wire: &mut CompactTxStreamerClient<Channel>,
+    nullifiers: bool,
+    (start, end): (u64, u64),
+) -> (Vec<lightwalletd::CompactBlock>, Result<(), Status>) {
+    let block_id = |height| lightwalletd::BlockId {
+        height,
+        hash: Vec::new(),
+    };
+    let request = lightwalletd::BlockRange {
+        start: Some(block_id(start)),
+        end: Some(block_id(end)),
+        pool_types: Vec::new(),
+    };
+    let opened = if nullifiers {
+        wire.get_block_range_nullifiers(request).await
+    } else {
+        wire.get_block_range(request).await
+    };
+    let mut blocks = Vec::new();
+    let ending = async {
+        let mut stream = opened?.into_inner();
+        while let Some(block) = stream.message().await? {
+            blocks.push(block);
+        }
+        Ok::<(), Status>(())
+    }
+    .await;
+    (blocks, ending)
+}
+
+fn block_heights(blocks: &[lightwalletd::CompactBlock]) -> Vec<u64> {
+    blocks.iter().map(|block| block.height).collect()
+}
+
+fn range_heights((start, end): (u64, u64)) -> Vec<u64> {
+    if start <= end {
+        (start..=end).collect()
+    } else {
+        (end..=start).rev().collect()
+    }
+}
+
+fn assert_missing_settled_block(ending: Result<(), Status>, missing: u64) -> Result<()> {
+    let status = ending
+        .err()
+        .ok_or_else(|| eyre!("served a range across missing settled height {missing}"))?;
+    assert_eq!(status.code(), Code::DataLoss, "{status}");
+    assert_eq!(
+        status
+            .get_error_details()
+            .error_info()
+            .map(|detail| detail.reason.as_str()),
+        Some("ARTIFACT_CORRUPT"),
+        "{status}"
+    );
+    let detail = status
+        .message()
+        .strip_prefix("CompactBlock artifact is corrupt: ")
+        .ok_or_else(|| eyre!("not a corrupt compact block: {status}"))?;
+    let missing = missing.to_string();
+    assert!(
+        detail.split_whitespace().any(|word| word == missing),
+        "{status}"
+    );
     Ok(())
 }
 

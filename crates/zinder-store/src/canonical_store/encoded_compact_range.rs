@@ -1250,7 +1250,10 @@ mod tests {
                 sealer::{
                     SettledSegmentBlockInput, SettledSegmentSealer, SettledSegmentSealerConfig,
                 },
-                store_access::{open_replay_segment_readers, reconstruct_segment_compact_range},
+                store_access::{
+                    open_replay_segment_readers, read_all_settled_segment_entries,
+                    reconstruct_segment_compact_range,
+                },
             },
             stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
         },
@@ -1789,6 +1792,88 @@ mod tests {
         assert!(cache.open_count(SettledSegmentKind::Shielded) >= 3);
         assert_eq!(cache.open_count(SettledSegmentKind::Supplement), 0);
         assert_eq!(cache.open_count(SettledSegmentKind::RawBlock), 0);
+        Ok(())
+    }
+
+    /// Admission rejects a gap in the index. Inject one after admission to
+    /// check the range reader independently.
+    #[test]
+    fn range_reads_refuse_a_missing_settled_segment_in_both_orders() -> TestOutcome {
+        let dir = TempDir::new()?;
+        // Segments hold heights 1-2, 3-4, 5-6, and 7-8. The index loses 3-4.
+        let (db, mut entries, cache, _) = seed_multi_segment_store(dir.path(), 8, 2, &[])?;
+        let gap_start = BlockHeight::new(3);
+        entries.retain(|entry| entry.start_height != gap_start);
+        assert_eq!(entries.len(), 3);
+        let index_cf = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("missing settled_segment_index cf")?;
+        db.delete_cf(&index_cf, encode_height_key_ascending(gap_start))?;
+        drop(index_cf);
+        assert!(matches!(
+            read_all_settled_segment_entries(&db),
+            Err(CanonicalStoreError::SettledSegment { reason })
+                if reason.contains("non-contiguous segment entries")
+        ));
+
+        let heights = |start, end| {
+            BlockHeightRange::inclusive(BlockHeight::new(start), BlockHeight::new(end))
+        };
+        for sealed_segments in [Some(entries.as_slice()), None] {
+            let ctx = SegmentStoreContext {
+                db: &db,
+                segment_cache: Some(&cache),
+                sealed_segments,
+            };
+            for (order, missing, kept_height) in [
+                (HeightOrder::Ascending, 3, 1),
+                (HeightOrder::Descending, 4, 6),
+            ] {
+                let request = EncodedCompactBlockRangeRequest {
+                    range: heights(1, 6),
+                    order,
+                    selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                    include_transparent: false,
+                    include_pq_transparent: false,
+                    output: EncodedCompactBlockOutput::Blocks,
+                    max_bytes: usize::MAX,
+                    enforce_wire_fee_limit: true,
+                };
+                let refusal = encoded_compact_block_range_for_context(ctx, request, None);
+                assert!(
+                    matches!(
+                        &refusal,
+                        Err(CanonicalStoreError::PublicationRefused { reason })
+                            if *reason == format!("compact block at height {missing} is absent")
+                    ),
+                    "{order:?} {:?}: {refusal:?}",
+                    sealed_segments.map(<[_]>::len)
+                );
+                let page = encoded_compact_block_range_for_context(
+                    ctx,
+                    EncodedCompactBlockRangeRequest {
+                        max_bytes: 1,
+                        ..request
+                    },
+                    None,
+                )?
+                .ok_or("expected the page before the gap")?;
+                assert_eq!(page.covered, heights(kept_height, kept_height));
+                for healthy in [heights(1, 2), heights(5, 6)] {
+                    let served = encoded_compact_block_range_for_context(
+                        ctx,
+                        EncodedCompactBlockRangeRequest {
+                            range: healthy,
+                            ..request
+                        },
+                        None,
+                    )?
+                    .ok_or("expected a range beside the gap")?;
+                    assert_eq!(served.covered, healthy);
+                    assert_eq!(served.block_count, 2);
+                }
+            }
+        }
         Ok(())
     }
 

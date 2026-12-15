@@ -1239,9 +1239,19 @@ impl<'a> PlannedEncodedSection<'a> {
         }))
     }
 
-    pub(crate) fn following_budget(&self, remaining: usize) -> Option<ShieldedRangeByteBudget> {
+    pub(crate) fn following_budget(
+        &self,
+        remaining: usize,
+        next: BlockHeightRange,
+    ) -> Option<ShieldedRangeByteBudget> {
         let remaining = remaining.checked_sub(self.bounded.kept_native_bytes)?;
-        (self.complete() && remaining > 0).then_some(ShieldedRangeByteBudget {
+        // Do not start a speculative blob read across a catalog gap. The
+        // accumulator reports the gap once it has accepted this section.
+        let adjacent = match self.request.order {
+            HeightOrder::Ascending => self.bounded.highest_height.next() == Some(next.start),
+            HeightOrder::Descending => next.end.next() == Some(self.bounded.lowest_height),
+        };
+        (adjacent && remaining > 0).then_some(ShieldedRangeByteBudget {
             max_bytes: remaining,
             allow_oversized_first: false,
             enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
@@ -1871,7 +1881,7 @@ impl EncodedRangeAccumulator {
 
     pub(crate) fn segment_budget(&self) -> ShieldedRangeByteBudget {
         ShieldedRangeByteBudget {
-            max_bytes: self.remaining_bytes().max(1),
+            max_bytes: self.remaining_bytes(),
             allow_oversized_first: self.block_count == 0,
             enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
         }

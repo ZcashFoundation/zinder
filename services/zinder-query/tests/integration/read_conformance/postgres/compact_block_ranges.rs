@@ -7,7 +7,7 @@
 //! before the missing height keeps the earlier page.
 
 use eyre::{ensure, eyre};
-use tonic::{Code, Status};
+use tonic::Code;
 use zinder_core::BlockHeight;
 use zinder_postgres::PostgresStoreError;
 use zinder_proto::v1::{chain, ops::ErrorReason};
@@ -23,7 +23,7 @@ use super::super::{
     canonical::{chain, range},
 };
 use super::{
-    PostgresReaderHarness,
+    PostgresReaderHarness, UnbuiltStore,
     chain_index_mempool::{MempoolEndpoint, assert_reason},
 };
 
@@ -42,9 +42,12 @@ async fn a_missing_live_tail_block_fails_every_range_that_reaches_it() -> eyre::
     for (order, kept) in [(HeightOrder::Ascending, 2), (HeightOrder::Descending, 4)] {
         assert_budget_keeps_the_page_before_the_gap(&mut harness, order, kept).await?;
     }
-    assert_first_page_fails(&mut harness, (2, 4)).await?;
-    assert_first_page_fails(&mut harness, (4, 2)).await?;
-    Ok(())
+    assert_first_page_fails(
+        &mut harness,
+        Code::Unavailable,
+        ErrorReason::StorageUnavailable,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -58,9 +61,29 @@ async fn a_missing_block_above_a_settled_segment_fails_the_range() -> eyre::Resu
     for (order, kept) in [(HeightOrder::Ascending, 2), (HeightOrder::Descending, 4)] {
         assert_budget_keeps_the_page_before_the_gap(&mut harness, order, kept).await?;
     }
-    assert_first_page_fails(&mut harness, (2, 4)).await?;
-    assert_first_page_fails(&mut harness, (4, 2)).await?;
-    Ok(())
+    assert_first_page_fails(
+        &mut harness,
+        Code::Unavailable,
+        ErrorReason::StorageUnavailable,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_missing_settled_segment_refuses_both_chain_index_ranges() -> eyre::Result<()> {
+    let chain = chain(RawBlobRetention::None);
+    let baseline = CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(4));
+    let mut harness = UnbuiltStore::create()?.build_with_segment_blocks(
+        &baseline,
+        &sample_regtest_upgrade_activations(),
+        1,
+    )?;
+    let deleted = harness.execute(
+        "DELETE FROM {schema}.settled_segment_catalog WHERE start_height = 3 AND end_height = 3",
+    )?;
+    assert_eq!(deleted, 1);
+    assert_first_page_fails(&mut harness, Code::DataLoss, ErrorReason::ArtifactCorrupt).await
 }
 
 /// Publishes the five-block conformance chain settled through
@@ -185,59 +208,39 @@ fn is_absent_at<T>(outcome: &Result<T, StorageReadError>, height: u32) -> bool {
     )
 }
 
-/// The opening read fits all three heights in one page, even across the
-/// settled tip. Only later reads split at that boundary.
+/// All three heights fit the opening page, even across the settled tip.
+/// A failed page must not open either stream.
 async fn assert_first_page_fails(
     harness: &mut PostgresReaderHarness,
-    (start, end): (u32, u32),
+    code: Code,
+    reason: ErrorReason,
 ) -> eyre::Result<()> {
     let mut endpoint = MempoolEndpoint::serve(harness).await?;
-    let (streamed, failure) = stream_range(&mut endpoint, start, end).await;
-    endpoint.shut_down().await?;
-    ensure!(
-        streamed.is_empty(),
-        "{start} to {end} streamed {streamed:?} from a failed first page"
-    );
-    let status = failure.ok_or_else(|| eyre!("{start} to {end} ended successfully"))?;
-    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-    assert_reason(&status, ErrorReason::StorageUnavailable);
-    Ok(())
-}
-
-/// Returns the heights `ChainIndex.CompactBlocksInRange` streamed and the
-/// status that ended the stream, if any.
-async fn stream_range(
-    endpoint: &mut MempoolEndpoint,
-    start: u32,
-    end: u32,
-) -> (Vec<u32>, Option<Status>) {
-    let request = chain::CompactBlocksInRangeRequest {
-        start_height: start,
-        end_height: end,
-        ..chain::CompactBlocksInRangeRequest::default()
-    };
-    let mut stream = match endpoint
-        .clients
-        .chain
-        .compact_blocks_in_range(request)
-        .await
-    {
-        Ok(response) => response.into_inner(),
-        Err(status) => return (Vec::new(), Some(status)),
-    };
-    let mut streamed = Vec::new();
-    loop {
-        match stream.message().await {
-            Ok(Some(chunk)) => streamed.extend(item_height(chunk)),
-            Ok(None) => return (streamed, None),
-            Err(status) => return (streamed, Some(status)),
+    for (start_height, end_height) in [(2, 4), (4, 2)] {
+        let blocks = endpoint
+            .clients
+            .chain
+            .compact_blocks_in_range(chain::CompactBlocksInRangeRequest {
+                start_height,
+                end_height,
+                ..chain::CompactBlocksInRangeRequest::default()
+            })
+            .await;
+        let nullifiers = endpoint
+            .clients
+            .chain
+            .compact_nullifiers_in_range(chain::CompactNullifiersInRangeRequest {
+                start_height,
+                end_height,
+                ..chain::CompactNullifiersInRangeRequest::default()
+            })
+            .await;
+        for failure in [blocks.err(), nullifiers.err()] {
+            let status =
+                failure.ok_or_else(|| eyre!("{start_height} to {end_height} opened a stream"))?;
+            assert_eq!(status.code(), code, "{status:?}");
+            assert_reason(&status, reason);
         }
     }
-}
-
-fn item_height(chunk: chain::CompactBlocksInRangeChunk) -> Option<u32> {
-    match chunk.body {
-        Some(chain::compact_blocks_in_range_chunk::Body::Item(block)) => Some(block.height),
-        Some(chain::compact_blocks_in_range_chunk::Body::Header(_)) | None => None,
-    }
+    endpoint.shut_down().await
 }

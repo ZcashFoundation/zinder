@@ -195,8 +195,8 @@ is therefore caught only by a `zinder-store` test, so put the assertion that
 kills a mutant in the crate that owns the mutated file.
 
 Append `--list` to the mutation command to inspect the selected functions and
-mutations. The selection lists 1,012 mutants. CI splits them across eight
-shards of about 127 mutants, tests three mutants at a time with `--jobs 3`,
+mutations. The selection lists 1,222 mutants. CI splits them across eight
+shards of about 153 mutants, tests three mutants at a time with `--jobs 3`,
 and gives each shard a 180-minute job timeout. If a shard approaches the
 timeout, increase the workflow matrix and the `--shard` denominator together.
 Use `--shard 0/8` to run one shard locally.
@@ -241,6 +241,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-source/src/decode/transaction.rs \
   --file crates/zinder-source/src/decode/error.rs \
   --file crates/zinder-source/src/decode/v7_refusal.rs \
+  --file crates/zinder-postgres/src/range_continuity.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
   --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
@@ -257,6 +258,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-wallet-projection/src/rows.rs \
   --file crates/zinder-wallet-rocksdb/src/transition.rs \
   --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
+  --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
   --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
   --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
   --re 'variable_value_sort\.rs:.*\b(next_record|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
