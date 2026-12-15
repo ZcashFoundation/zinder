@@ -26,6 +26,8 @@ mod read;
 mod write;
 
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
@@ -242,7 +244,8 @@ impl PostgresWalletSnapshot {
                 let key_vec = key_vec.clone();
                 let target = target.clone();
                 Box::pin(async move {
-                    let encoded = read_encoded_in_txn(&txn, &target, family, &key_vec)
+                    let ctx = target.read_ctx(&txn, None);
+                    let encoded = read_encoded_in_txn(ctx, None, family, &key_vec)
                         .await
                         .map_err(|err| match err {
                             WalletTransitionError::Store(store_err) => store_err,
@@ -272,10 +275,7 @@ impl PostgresWalletSnapshot {
         &self,
         operation: &'static str,
         body: impl for<'a> FnOnce(
-            &'a Transaction<'a>,
-            &'a str,
-            Network,
-            BlockId,
+            read::ReadTxnContext<'a>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<T, PostgresStoreError>> + Send + 'a>,
         > + Clone
@@ -290,7 +290,14 @@ impl PostgresWalletSnapshot {
                 let schema = schema.clone();
                 let body = body.clone();
                 Box::pin(async move {
-                    let outcome = body(&txn, &schema, expected_network, pinned_tip).await?;
+                    let ctx = read::ReadTxnContext {
+                        txn: &txn,
+                        schema: &schema,
+                        expected_network,
+                        pinned_tip,
+                        statement_count: None,
+                    };
+                    let outcome = body(ctx).await?;
                     Ok((txn, outcome))
                 })
             }))
@@ -304,71 +311,70 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
         &self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletUnspentOutput>, Self::Error> {
-        self.run_read(
-            "reading wallet unspent output",
-            move |txn, schema, net, pin| {
-                Box::pin(read::read_unspent_output_in_txn(txn, schema, net, pin, key))
-            },
-        )
+        self.run_read("reading wallet unspent output", move |ctx| {
+            Box::pin(read::read_unspent_output_in_txn(
+                ctx,
+                read::ForkQuery::Recursive,
+                key,
+            ))
+        })
     }
 
     fn read_unspent_output_by_address(
         &self,
         key: WalletAddressUnspentOutputKey,
     ) -> Result<bool, Self::Error> {
-        self.run_read(
-            "reading wallet address unspent output",
-            move |txn, schema, net, pin| {
-                Box::pin(read::read_unspent_output_by_address_in_txn(
-                    txn, schema, net, pin, key,
-                ))
-            },
-        )
+        self.run_read("reading wallet address unspent output", move |ctx| {
+            Box::pin(read::read_unspent_output_by_address_in_txn(
+                ctx,
+                read::ForkQuery::Recursive,
+                key,
+            ))
+        })
     }
 
     fn read_spent_output(
         &self,
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletSpentOutput>, Self::Error> {
-        self.run_read(
-            "reading wallet spent output",
-            move |txn, schema, net, pin| {
-                Box::pin(read::read_spent_output_in_txn(txn, schema, net, pin, key))
-            },
-        )
+        self.run_read("reading wallet spent output", move |ctx| {
+            Box::pin(read::read_spent_output_in_txn(
+                ctx,
+                read::ForkQuery::Recursive,
+                key,
+            ))
+        })
     }
 
     fn read_address_transaction(
         &self,
         key: WalletAddressTransactionKey,
     ) -> Result<Option<TransactionId>, Self::Error> {
-        self.run_read(
-            "reading wallet address transaction",
-            move |txn, schema, net, pin| {
-                Box::pin(read::read_address_transaction_in_txn(
-                    txn, schema, net, pin, key,
-                ))
-            },
-        )
+        self.run_read("reading wallet address transaction", move |ctx| {
+            Box::pin(read::read_address_transaction_in_txn(
+                ctx,
+                read::ForkQuery::Recursive,
+                key,
+            ))
+        })
     }
 
     fn read_address_balance(
         &self,
         address: TransparentLockHash,
     ) -> Result<Option<WalletAddressBalance>, Self::Error> {
-        self.run_read(
-            "reading wallet address balance",
-            move |txn, schema, net, pin| {
-                Box::pin(read::read_address_balance_in_txn(
-                    txn, schema, net, pin, address,
-                ))
-            },
-        )
+        self.run_read("reading wallet address balance", move |ctx| {
+            Box::pin(read::read_address_balance_in_txn(
+                ctx,
+                read::ForkQuery::Recursive,
+                address,
+            ))
+        })
     }
 
     fn read_reorg_undo(&self, height: BlockHeight) -> Result<Option<WalletReorgUndo>, Self::Error> {
-        self.run_read("reading wallet reorg undo", move |txn, schema, net, pin| {
-            Box::pin(read::read_reorg_undo_in_txn(txn, schema, net, pin, height))
+        self.run_read("reading wallet reorg undo", move |ctx| {
+            Box::pin(read::read_reorg_undo_in_txn(ctx, None, height))
         })
     }
 
@@ -381,35 +387,41 @@ impl WalletTransitionRead for PostgresWalletSnapshot {
     }
 
     fn reorg_undo_logical_bytes(&self) -> Result<u64, Self::Error> {
-        self.run_read(
-            "computing wallet reorg undo bytes",
-            move |txn, schema, net, pin| {
-                Box::pin(read::reorg_undo_logical_bytes_in_txn(txn, schema, net, pin))
-            },
-        )
+        self.run_read("computing wallet reorg undo bytes", move |ctx| {
+            Box::pin(read::reorg_undo_logical_bytes_in_txn(ctx, None))
+        })
     }
 
     fn read_block_hash(&self, height: BlockHeight) -> Result<Option<WalletBlockHash>, Self::Error> {
-        self.run_read("reading wallet block hash", move |txn, schema, net, pin| {
-            Box::pin(read::read_block_hash_in_txn(txn, schema, net, pin, height))
+        self.run_read("reading wallet block hash", move |ctx| {
+            Box::pin(read::read_block_hash_in_txn(
+                ctx,
+                read::ForkQuery::Recursive,
+                height,
+            ))
         })
     }
 
     fn read_control(&self) -> Result<WalletStoreControlRecord, Self::Error> {
         let admitted = self.admitted_control.clone();
-        self.run_read("reading wallet control", move |txn, schema, net, pin| {
-            Box::pin(
-                async move { read::read_control_in_txn(txn, schema, net, pin, &admitted).await },
-            )
+        self.run_read("reading wallet control", move |ctx| {
+            Box::pin(async move {
+                read::read_control_in_txn(ctx, read::ForkQuery::Recursive, &admitted).await
+            })
         })
     }
 }
 
 /// Single-transaction [`WalletTransitionRead`] view bound to one active
 /// `REPEATABLE READ READ ONLY` [`Transaction`].
+///
+/// Caches the validated pinned fork's block hashes once per transaction while
+/// continuing to validate `wallet_control` and `pinned_tip` in every SQL
+/// statement.
 pub struct PostgresWalletReadTxn<'txn> {
     cmd_tx: tokio_mpsc::UnboundedSender<TxnReadCommand>,
     pinned_tip: BlockId,
+    statement_count: Arc<AtomicU64>,
     _lifetime: PhantomData<fn(&'txn ()) -> &'txn ()>,
 }
 
@@ -451,6 +463,24 @@ enum TxnReadCommand {
     Control(std_mpsc::SyncSender<Result<WalletStoreControlRecord, PostgresStoreError>>),
 }
 
+struct BridgedTxnState<'a> {
+    ctx: read::ReadTxnContext<'a>,
+    control: &'a WalletStoreControlRecord,
+    cached_fork: Option<Arc<read::CachedPinnedFork>>,
+}
+
+impl BridgedTxnState<'_> {
+    async fn ensure_fork(&mut self) -> Result<Arc<read::CachedPinnedFork>, PostgresStoreError> {
+        if self.cached_fork.is_none() {
+            let collected = read::collect_pinned_fork_in_txn(self.ctx).await?;
+            self.cached_fork = Some(Arc::new(collected));
+        }
+        self.cached_fork
+            .clone()
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing cached pinned fork"))
+    }
+}
+
 async fn run_bridged_read_txn<T, F>(
     txn: &Transaction<'_>,
     target: &ForkTarget,
@@ -464,16 +494,24 @@ where
 {
     let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
     let pinned_tip = target.pinned_tip;
+    let statement_count = Arc::new(AtomicU64::new(0));
+    let view_statement_count = Arc::clone(&statement_count);
     let body_task = runtime.spawn_blocking(move || {
         let view = PostgresWalletReadTxn {
             cmd_tx,
             pinned_tip,
+            statement_count: view_statement_count,
             _lifetime: PhantomData,
         };
         body(&view)
     });
+    let mut state = BridgedTxnState {
+        ctx: target.read_ctx(txn, Some(&statement_count)),
+        control,
+        cached_fork: None,
+    };
     while let Some(cmd) = cmd_rx.recv().await {
-        dispatch_txn_command(txn, target, control, cmd).await;
+        dispatch_txn_command(&mut state, cmd).await;
     }
     body_task
         .await
@@ -482,61 +520,84 @@ where
         })?
 }
 
-async fn dispatch_txn_command(
-    txn: &Transaction<'_>,
-    target: &ForkTarget,
+async fn dispatch_txn_command(state: &mut BridgedTxnState<'_>, cmd: TxnReadCommand) {
+    if let TxnReadCommand::Encoded(family, key, reply) = cmd {
+        let _ = reply
+            .send(read_encoded_in_txn(state.ctx, Some(&mut state.cached_fork), family, &key).await);
+        return;
+    }
+    let ctx = state.ctx;
+    let control = state.control;
+    let fork_res = state.ensure_fork().await;
+    match (fork_res, cmd) {
+        (Err(err), TxnReadCommand::UnspentOutput(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::UnspentOutputByAddress(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::SpentOutput(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::AddressTransaction(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::AddressBalance(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::ReorgUndo(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::ReorgUndoLogicalBytes(reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::BlockHash(_, reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::Control(reply)) => {
+            let _ = reply.send(Err(err));
+        }
+        (Ok(fork), cmd) => dispatch_fork_validated_command(ctx, control, &fork, cmd).await,
+        (_, TxnReadCommand::Encoded(..)) => {}
+    }
+}
+
+async fn dispatch_fork_validated_command(
+    ctx: read::ReadTxnContext<'_>,
     control: &WalletStoreControlRecord,
+    fork: &read::CachedPinnedFork,
     cmd: TxnReadCommand,
 ) {
-    let schema = &target.schema;
-    let network = target.expected_network;
-    let pinned_tip = target.pinned_tip;
+    let fq = read::ForkQuery::Cached(fork);
     match cmd {
         TxnReadCommand::UnspentOutput(key, reply) => {
-            let _ = reply.send(
-                read::read_unspent_output_in_txn(txn, schema, network, pinned_tip, key).await,
-            );
+            let _ = reply.send(read::read_unspent_output_in_txn(ctx, fq, key).await);
         }
         TxnReadCommand::UnspentOutputByAddress(key, reply) => {
-            let _ = reply.send(
-                read::read_unspent_output_by_address_in_txn(txn, schema, network, pinned_tip, key)
-                    .await,
-            );
+            let _ = reply.send(read::read_unspent_output_by_address_in_txn(ctx, fq, key).await);
         }
         TxnReadCommand::SpentOutput(key, reply) => {
-            let _ = reply
-                .send(read::read_spent_output_in_txn(txn, schema, network, pinned_tip, key).await);
+            let _ = reply.send(read::read_spent_output_in_txn(ctx, fq, key).await);
         }
         TxnReadCommand::AddressTransaction(key, reply) => {
-            let _ = reply.send(
-                read::read_address_transaction_in_txn(txn, schema, network, pinned_tip, key).await,
-            );
+            let _ = reply.send(read::read_address_transaction_in_txn(ctx, fq, key).await);
         }
         TxnReadCommand::AddressBalance(address, reply) => {
-            let _ = reply.send(
-                read::read_address_balance_in_txn(txn, schema, network, pinned_tip, address).await,
-            );
+            let _ = reply.send(read::read_address_balance_in_txn(ctx, fq, address).await);
         }
         TxnReadCommand::ReorgUndo(height, reply) => {
-            let _ = reply
-                .send(read::read_reorg_undo_in_txn(txn, schema, network, pinned_tip, height).await);
-        }
-        TxnReadCommand::Encoded(family, key, reply) => {
-            let _ = reply.send(read_encoded_in_txn(txn, target, family, &key).await);
+            let _ = reply.send(read::read_reorg_undo_in_txn(ctx, Some(fork), height).await);
         }
         TxnReadCommand::ReorgUndoLogicalBytes(reply) => {
-            let _ = reply.send(
-                read::reorg_undo_logical_bytes_in_txn(txn, schema, network, pinned_tip).await,
-            );
+            let _ = reply.send(read::reorg_undo_logical_bytes_in_txn(ctx, Some(fork)).await);
         }
         TxnReadCommand::BlockHash(height, reply) => {
-            let _ = reply
-                .send(read::read_block_hash_in_txn(txn, schema, network, pinned_tip, height).await);
+            let _ = reply.send(read::read_block_hash_in_txn(ctx, fq, height).await);
         }
         TxnReadCommand::Control(reply) => {
-            let _ = reply
-                .send(read::read_control_in_txn(txn, schema, network, pinned_tip, control).await);
+            let _ = reply.send(read::read_control_in_txn(ctx, fq, control).await);
         }
+        TxnReadCommand::Encoded(..) => {}
     }
 }
 
@@ -559,6 +620,14 @@ impl PostgresWalletReadTxn<'_> {
     #[must_use]
     pub const fn pinned_tip(&self) -> BlockId {
         self.pinned_tip
+    }
+
+    /// Returns the number of SQL statements executed so far in this read
+    /// transaction.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn statement_count(&self) -> u64 {
+        self.statement_count.load(Ordering::Relaxed)
     }
 }
 
@@ -938,19 +1007,51 @@ struct ForkTarget {
     pinned_tip: BlockId,
 }
 
+impl ForkTarget {
+    fn read_ctx<'a>(
+        &'a self,
+        txn: &'a Transaction<'a>,
+        statement_count: Option<&'a AtomicU64>,
+    ) -> read::ReadTxnContext<'a> {
+        read::ReadTxnContext {
+            txn,
+            schema: &self.schema,
+            expected_network: self.expected_network,
+            pinned_tip: self.pinned_tip,
+            statement_count,
+        }
+    }
+}
+
+async fn resolve_fork_for_encoded<'a>(
+    ctx: read::ReadTxnContext<'_>,
+    cached_fork: Option<&'a mut Option<Arc<read::CachedPinnedFork>>>,
+) -> Result<Option<&'a read::CachedPinnedFork>, WalletTransitionError<PostgresStoreError>> {
+    let Some(slot) = cached_fork else {
+        return Ok(None);
+    };
+    if slot.is_none() {
+        let collected = read::collect_pinned_fork_in_txn(ctx)
+            .await
+            .map_err(WalletTransitionError::Store)?;
+        *slot = Some(Arc::new(collected));
+    }
+    Ok(slot.as_deref())
+}
+
 async fn read_encoded_in_txn(
-    txn: &Transaction<'_>,
-    target: &ForkTarget,
+    ctx: read::ReadTxnContext<'_>,
+    cached_fork: Option<&mut Option<Arc<read::CachedPinnedFork>>>,
     family: WalletProjectionRowFamily,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, WalletTransitionError<PostgresStoreError>> {
-    let schema = &target.schema;
-    let net = target.expected_network;
-    let tip = target.pinned_tip;
     match family {
         WalletProjectionRowFamily::TransparentUnspentOutput => {
             let outpoint_key = WalletOutpointKey::decode(key)?;
-            read::read_unspent_output_in_txn(txn, schema, net, tip, outpoint_key)
+            let fork = resolve_fork_for_encoded(ctx, cached_fork)
+                .await?
+                .map_or(read::ForkQuery::Recursive, read::ForkQuery::Cached);
+            read::read_unspent_output_in_txn(ctx, fork, outpoint_key)
                 .await
                 .map_err(WalletTransitionError::Store)?
                 .map(|row| row.encode_value().map_err(Into::into))
@@ -958,8 +1059,11 @@ async fn read_encoded_in_txn(
         }
         WalletProjectionRowFamily::TransparentUnspentOutputByAddress => {
             let address_key = WalletAddressUnspentOutputKey::decode(key)?;
+            let fork = resolve_fork_for_encoded(ctx, cached_fork)
+                .await?
+                .map_or(read::ForkQuery::Recursive, read::ForkQuery::Cached);
             Ok(
-                read::read_unspent_output_by_address_in_txn(txn, schema, net, tip, address_key)
+                read::read_unspent_output_by_address_in_txn(ctx, fork, address_key)
                     .await
                     .map_err(WalletTransitionError::Store)?
                     .then(Vec::new),
@@ -967,35 +1071,39 @@ async fn read_encoded_in_txn(
         }
         WalletProjectionRowFamily::TransparentSpentOutput => {
             let outpoint_key = WalletOutpointKey::decode(key)?;
-            Ok(
-                read::read_spent_output_in_txn(txn, schema, net, tip, outpoint_key)
-                    .await
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|row| row.encode_value()),
-            )
+            let fork = resolve_fork_for_encoded(ctx, cached_fork)
+                .await?
+                .map_or(read::ForkQuery::Recursive, read::ForkQuery::Cached);
+            Ok(read::read_spent_output_in_txn(ctx, fork, outpoint_key)
+                .await
+                .map_err(WalletTransitionError::Store)?
+                .map(|row| row.encode_value()))
         }
         WalletProjectionRowFamily::TransparentAddressTransaction => {
             let tx_key = WalletAddressTransactionKey::decode(key)?;
-            Ok(
-                read::read_address_transaction_in_txn(txn, schema, net, tip, tx_key)
-                    .await
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|txid| txid.as_bytes().to_vec()),
-            )
+            let fork = resolve_fork_for_encoded(ctx, cached_fork)
+                .await?
+                .map_or(read::ForkQuery::Recursive, read::ForkQuery::Cached);
+            Ok(read::read_address_transaction_in_txn(ctx, fork, tx_key)
+                .await
+                .map_err(WalletTransitionError::Store)?
+                .map(|txid| txid.as_bytes().to_vec()))
         }
         WalletProjectionRowFamily::TransparentAddressBalance => {
             let lock_hash = decode_lock_hash_key(key).map_err(map_postgres_or_contract_error)?;
-            Ok(
-                read::read_address_balance_in_txn(txn, schema, net, tip, lock_hash)
-                    .await
-                    .map_err(WalletTransitionError::Store)?
-                    .map(|balance| balance.encode_value().to_vec()),
-            )
+            let fork = resolve_fork_for_encoded(ctx, cached_fork)
+                .await?
+                .map_or(read::ForkQuery::Recursive, read::ForkQuery::Cached);
+            Ok(read::read_address_balance_in_txn(ctx, fork, lock_hash)
+                .await
+                .map_err(WalletTransitionError::Store)?
+                .map(|balance| balance.encode_value().to_vec()))
         }
         WalletProjectionRowFamily::ReorgUndo => {
             let height =
                 decode_height_key(key, "reorg_undo key").map_err(map_postgres_or_contract_error)?;
-            read::read_reorg_undo_in_txn(txn, schema, net, tip, height)
+            let fork = resolve_fork_for_encoded(ctx, cached_fork).await?;
+            read::read_reorg_undo_in_txn(ctx, fork, height)
                 .await
                 .map_err(WalletTransitionError::Store)?
                 .map(|undo| undo.encode_value().map_err(Into::into))
@@ -1004,7 +1112,10 @@ async fn read_encoded_in_txn(
         WalletProjectionRowFamily::BlockHashByHeight => {
             let height = decode_height_key(key, "block_hash_by_height key")
                 .map_err(map_postgres_or_contract_error)?;
-            Ok(read::read_block_hash_in_txn(txn, schema, net, tip, height)
+            let fork = resolve_fork_for_encoded(ctx, cached_fork)
+                .await?
+                .map_or(read::ForkQuery::Recursive, read::ForkQuery::Cached);
+            Ok(read::read_block_hash_in_txn(ctx, fork, height)
                 .await
                 .map_err(WalletTransitionError::Store)?
                 .map(|block_hash| block_hash.encode_value().to_vec()))

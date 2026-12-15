@@ -1,6 +1,6 @@
-kind: fixed
-body: Enforce current-tip pins on `PostgresWalletSnapshot::read_control`, require a writer fence for `PostgresWalletStore::initialize_checkpointed`, add fenced `prune_displaced_live_blocks` pruning for settled displaced blocks, and optimize settled address-transaction chunk lookups in the `zinder-postgres` wallet projection adapter (roll back by redeploying the previous binary against the same PostgreSQL wallet schema).
+kind: added
+body: The PostgreSQL wallet projection store now serves the native wallet contract from PostgreSQL. Reads are pinned to one admitted canonical fork and reconstruct the exact logical wallet rows for all seven families; writes are fenced by an owned wallet writer lease, compare-and-swap the writer generation, fold settlement and prune displaced blocks. This is additive and changes nothing for existing deployments until the wallet preset is enabled on PostgreSQL. To roll back, redeploy the previous binary against the same PostgreSQL wallet schema; the canonical store is untouched.
 time: 2026-12-15T10:15:00Z
 custom:
-    Bump: patch
-    Upgrade: compatible
+    Bump: minor
+    Upgrade: additive-schema

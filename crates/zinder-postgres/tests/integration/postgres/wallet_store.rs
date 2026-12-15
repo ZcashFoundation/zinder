@@ -1893,6 +1893,398 @@ async fn verify_prune_semantics(
     Ok(())
 }
 
+fn build_seed_512_block(
+    height: u32,
+    parent_hash: [u8; 32],
+    block_hash: [u8; 32],
+) -> (ValidatedCanonicalBlockReplay, Vec<TransparentOutPoint>) {
+    let mut outputs = Vec::with_capacity(512);
+    let mut outpoints = Vec::with_capacity(512);
+    let txid = TransactionId::from_bytes([0x41; 32]);
+    let values = [50_u64, 500, 20_000, 3_000_000, 500_000_000, 50_000_000_000];
+    for idx in 0_u32..512 {
+        let value_zat = values[usize::try_from(idx).unwrap_or(0) % values.len()];
+        let script = match idx % 3 {
+            0 => p2pkh_script(u8::try_from(idx % 251).unwrap_or(1)),
+            1 => p2sh_script(u8::try_from(idx % 251).unwrap_or(2)),
+            _ => vec![0x51, u8::try_from(idx % 200 + 1).unwrap_or(1)],
+        };
+        outputs.push(TransparentOutputFact::script(idx, value_zat, script));
+        outpoints.push(TransparentOutPoint::new(txid, idx));
+    }
+    let tx = test_tx(
+        txid,
+        true,
+        vec![TransparentInputFact::new(
+            0,
+            TransparentOutPoint::COINBASE_SENTINEL,
+        )],
+        Vec::new(),
+        outputs,
+    );
+    (
+        test_replay_block(height, parent_hash, block_hash, vec![tx]),
+        outpoints,
+    )
+}
+
+fn build_1024_outpoint_block(
+    height: u32,
+    parent_hash: [u8; 32],
+    block_hash: [u8; 32],
+    spent_outpoints: &[TransparentOutPoint],
+) -> ValidatedCanonicalBlockReplay {
+    let mut inputs = Vec::with_capacity(spent_outpoints.len());
+    for (idx, outpoint) in spent_outpoints.iter().enumerate() {
+        inputs.push(TransparentInputFact::new(
+            u32::try_from(idx).unwrap_or(u32::MAX),
+            *outpoint,
+        ));
+    }
+    let mut outputs = Vec::with_capacity(512);
+    for idx in 0_u32..512 {
+        outputs.push(TransparentOutputFact::script(
+            idx,
+            1_000,
+            p2pkh_script(u8::try_from((idx % 16) + 1).unwrap_or(1)),
+        ));
+    }
+    let mut txid_bytes = [0x88_u8; 32];
+    txid_bytes[..4].copy_from_slice(&height.to_be_bytes());
+    let tx = test_tx(
+        TransactionId::from_bytes(txid_bytes),
+        false,
+        inputs,
+        Vec::new(),
+        outputs,
+    );
+    test_replay_block(height, parent_hash, block_hash, vec![tx])
+}
+
+fn window_block_hash(height: u32) -> [u8; 32] {
+    let mut hash = [0xaa_u8; 32];
+    hash[..4].copy_from_slice(&height.to_be_bytes());
+    hash
+}
+
+fn build_1000_block_window_tail(mut prev_hash: [u8; 32]) -> Vec<ValidatedCanonicalBlockReplay> {
+    let tx_102_a = TransactionId::from_bytes([0x62; 32]);
+    let tx_102_b = TransactionId::from_bytes([0x63; 32]);
+    let out_102_pq = TransparentOutputFact {
+        output_index: 0,
+        value_zat: 12_345_678,
+        lock: TransparentLock::PostQuantum {
+            format: 1,
+            scheme: 2,
+            commitment: [0x55; 32],
+        },
+    };
+    let out_102_same = TransparentOutputFact::script(1, 250, p2pkh_script(0x42));
+    let hash_102 = window_block_hash(102);
+    let block_102 = test_replay_block(
+        102,
+        prev_hash,
+        hash_102,
+        vec![
+            test_tx(
+                tx_102_a,
+                false,
+                Vec::new(),
+                Vec::new(),
+                vec![out_102_pq, out_102_same],
+            ),
+            test_tx(
+                tx_102_b,
+                false,
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::new(tx_102_a, 1),
+                )],
+                Vec::new(),
+                vec![TransparentOutputFact::script(0, 200, p2sh_script(0x43))],
+            ),
+        ],
+    );
+    let hash_103 = window_block_hash(103);
+    let block_103 = test_replay_block(
+        103,
+        hash_102,
+        hash_103,
+        vec![test_tx(
+            TransactionId::from_bytes([0x64; 32]),
+            false,
+            Vec::new(),
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::new(tx_102_a, 0),
+            )],
+            vec![TransparentOutputFact::script(
+                0,
+                9_000_000,
+                p2pkh_script(0x44),
+            )],
+        )],
+    );
+    let mut blocks = Vec::with_capacity(999);
+    blocks.push(block_102);
+    blocks.push(block_103);
+    prev_hash = hash_103;
+    for height in 104_u32..=1100 {
+        let next_hash = window_block_hash(height);
+        blocks.push(test_replay_block(height, prev_hash, next_hash, Vec::new()));
+        prev_hash = next_hash;
+    }
+    blocks
+}
+
+async fn plan_1024_outpoint_block_with_statement_count(
+    snap: PostgresWalletSnapshot,
+    control: WalletStoreControlRecord,
+    candidate_block: ValidatedCanonicalBlockReplay,
+    seq_digest: CanonicalBlockFactsSequenceDigest,
+    epoch_id: ChainEpochId,
+) -> Result<u64> {
+    let candidate_tip = replay_block_id(&candidate_block);
+    let candidate_height = candidate_block.facts().block_header.height;
+    let limits = transition_limits()?.with_max_undo_bytes(64 * 1024 * 1024);
+    tokio::task::spawn_blocking(move || -> Result<u64> {
+        let stmts = snap.read_transaction(move |txn_view| {
+            let WalletProjectionBuildState::Ready(ready) = &control.build_state else {
+                return Err(PostgresStoreError::StoreNotReady {
+                    schema: String::new(),
+                });
+            };
+            let _planned = plan_wallet_transition(
+                txn_view,
+                &control,
+                ready,
+                WalletTransitionRequest {
+                    rollback_range: None,
+                    replay_range: BlockHeightRange::inclusive(candidate_height, candidate_height),
+                    replay_rows: [Ok(candidate_block)],
+                    expected_tip: candidate_tip,
+                    expected_sequence_digest: seq_digest,
+                    resulting_settled_tip: ready.settled_tip,
+                    resulting_source_position: WalletProjectionSourcePosition::new(
+                        epoch_id,
+                        candidate_tip,
+                        control.writer_generation + 1,
+                    ),
+                    undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+                    limits,
+                },
+            )
+            .map_err(|err| PostgresStoreError::Config {
+                reason: err.to_string(),
+            })?;
+            Ok(txn_view.statement_count())
+        })?;
+        Ok(stmts)
+    })
+    .await?
+}
+
+async fn verify_cached_reorg_undo_bytes_statement_count(
+    snap: PostgresWalletSnapshot,
+    expected_bytes: u64,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        snap.read_transaction(move |txn_view| {
+            let first = txn_view.reorg_undo_logical_bytes()?;
+            let after_first = txn_view.statement_count();
+            let second = txn_view.reorg_undo_logical_bytes()?;
+            let after_second = txn_view.statement_count();
+            if first != expected_bytes || second != expected_bytes {
+                return Err(PostgresStoreError::Config {
+                    reason: format!(
+                        "reorg_undo_logical_bytes mismatch: first={first}, second={second}, expected={expected_bytes}"
+                    ),
+                });
+            }
+            if after_first != 2 || after_second != 3 {
+                return Err(PostgresStoreError::Config {
+                    reason: format!(
+                        "expected 2 statements for first reorg_undo_logical_bytes and 1 for second, got ({after_first}, {after_second})"
+                    ),
+                });
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn planning_pass_statement_count_is_independent_of_live_window_width() -> Result<()> {
+    let harness_w1 = PgStoreHarness::setup("perf_w1").await?;
+    let harness_w1000 = PgStoreHarness::setup("perf_w1000").await?;
+    let epoch_id = ChainEpochId::new(1);
+    let limits = transition_limits()?.with_max_undo_bytes(64 * 1024 * 1024);
+
+    let checkpoint = test_replay_block(100, [0x99; 32], [0xa0; 32], Vec::new());
+    let checkpoint_tip = replay_block_id(&checkpoint);
+    let checkpoint_seq = sequence_digest_of(&[&checkpoint])?;
+    let hash_101 = window_block_hash(101);
+    let (block_101, seed_outpoints) = build_seed_512_block(101, [0xa0; 32], hash_101);
+
+    let stmts_w1 = run_w1_planning_probe(
+        &harness_w1,
+        &checkpoint,
+        &block_101,
+        &seed_outpoints,
+        (epoch_id, checkpoint_tip, checkpoint_seq, limits),
+    )
+    .await?;
+
+    let stmts_w1000 = run_w1000_planning_probe(
+        &harness_w1000,
+        &checkpoint,
+        &block_101,
+        &seed_outpoints,
+        (epoch_id, checkpoint_tip, checkpoint_seq, limits),
+    )
+    .await?;
+
+    // Planning pass SQL statements at W=1,000 match W=1 identically and stay
+    // strictly bounded by the block's outpoint reads + 2 (fork walk + undo bytes).
+    assert_eq!(stmts_w1000, stmts_w1);
+    assert!(
+        stmts_w1000 <= 4 * 1024 + 64,
+        "expected fixed statement bound independent of W=1000, got {stmts_w1000}"
+    );
+
+    harness_w1.cleanup().await?;
+    harness_w1000.cleanup().await
+}
+
+async fn run_w1_planning_probe(
+    harness: &PgStoreHarness,
+    checkpoint: &ValidatedCanonicalBlockReplay,
+    block_101: &ValidatedCanonicalBlockReplay,
+    seed_outpoints: &[TransparentOutPoint],
+    meta: (
+        ChainEpochId,
+        BlockId,
+        CanonicalBlockFactsSequenceDigest,
+        WalletTransitionPlanLimits,
+    ),
+) -> Result<u64> {
+    let (epoch_id, checkpoint_tip, checkpoint_seq, limits) = meta;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 1_024)?;
+    let mut pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(101)),
+            blocks: vec![block_101.clone()],
+            prefix_for_digest: &[checkpoint, block_101],
+            settled_tip: checkpoint_tip,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+    let second_block = build_1024_outpoint_block(
+        102,
+        replay_block_id(block_101).hash.as_bytes(),
+        window_block_hash(9_001),
+        seed_outpoints,
+    );
+    let seq_102 = sequence_digest_of(&[checkpoint, block_101, &second_block])?;
+    plan_1024_outpoint_block_with_statement_count(
+        pg_store.snapshot().clone(),
+        pg_store.snapshot().control().clone(),
+        second_block,
+        seq_102,
+        epoch_id,
+    )
+    .await
+}
+
+async fn run_w1000_planning_probe(
+    harness: &PgStoreHarness,
+    checkpoint: &ValidatedCanonicalBlockReplay,
+    block_101: &ValidatedCanonicalBlockReplay,
+    seed_outpoints: &[TransparentOutPoint],
+    meta: (
+        ChainEpochId,
+        BlockId,
+        CanonicalBlockFactsSequenceDigest,
+        WalletTransitionPlanLimits,
+    ),
+) -> Result<u64> {
+    let (epoch_id, checkpoint_tip, checkpoint_seq, limits) = meta;
+    let pool_cfg = harness.pool_config();
+    let fence =
+        PostgresWalletStore::claim_writer_fence(&pool_cfg, "projector-1", Duration::from_secs(60))
+            .await?;
+    let mut ref_store =
+        ReferenceWalletStore::new_checkpointed(epoch_id, checkpoint_tip, checkpoint_seq, 1_024)?;
+    let mut pg_store =
+        PostgresWalletStore::initialize_checkpointed(pool_cfg, ref_store.read_control()?, fence)
+            .await?;
+
+    let mut window_blocks = Vec::with_capacity(1_000);
+    window_blocks.push(block_101.clone());
+    window_blocks.extend(build_1000_block_window_tail(
+        replay_block_id(block_101).hash.as_bytes(),
+    ));
+    let mut prefix: Vec<&ValidatedCanonicalBlockReplay> = Vec::with_capacity(1_001);
+    prefix.push(checkpoint);
+    prefix.extend(window_blocks.iter());
+    pg_store = run_transition_step(
+        pg_store,
+        &mut ref_store,
+        TransitionStep {
+            epoch_id,
+            rollback_range: None,
+            replay_range: BlockHeightRange::inclusive(
+                BlockHeight::new(101),
+                BlockHeight::new(1100),
+            ),
+            blocks: window_blocks.clone(),
+            prefix_for_digest: &prefix,
+            settled_tip: checkpoint_tip,
+            source_gen: 2,
+            undo_suffix_check: zinder_wallet_projection::WalletUndoSuffixCheck::Incremental,
+            limits,
+        },
+    )
+    .await?;
+    let ref_bytes = ref_store.reorg_undo_logical_bytes()?;
+    verify_cached_reorg_undo_bytes_statement_count(pg_store.snapshot().clone(), ref_bytes).await?;
+
+    let candidate_block = build_1024_outpoint_block(
+        1101,
+        window_block_hash(1100),
+        window_block_hash(9_002),
+        seed_outpoints,
+    );
+    prefix.push(&candidate_block);
+    let seq_1101 = sequence_digest_of(&prefix)?;
+    plan_1024_outpoint_block_with_statement_count(
+        pg_store.snapshot().clone(),
+        pg_store.snapshot().control().clone(),
+        candidate_block,
+        seq_1101,
+        epoch_id,
+    )
+    .await
+}
+
 async fn assert_live_block_and_deltas_present(
     client: &Client,
     schema: &str,

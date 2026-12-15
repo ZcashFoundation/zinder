@@ -1208,7 +1208,11 @@ deletes only displaced rows at `height <= settled_tip_height` past the grace
 period). Every read runs in a `REPEATABLE READ READ ONLY` transaction that
 verifies the pinned fork back to `settled_tip`; separate snapshot calls do not
 share one database snapshot, so multi-read planning must go through
-`read_transaction` (which can retry once on `SQLSTATE 40001`). `read_control`
+`read_transaction` (which caches the pinned fork's block hashes once per
+transaction, passes `block_hash = ANY(...)` to queries, aggregates
+`reorg_undo_logical_bytes` in one query, continues to validate `wallet_control`
+and `pinned_tip` on every SQL statement, and can retry once on `SQLSTATE
+40001`). `read_control`
 supports only snapshots admitted at the current tip and refuses historical pins
 with `PostgresStoreError::InvalidRequest`. Wallet adapter failures surface as
 `PostgresStoreError::WalletContract`, `WalletSnapshotInvalidated`,
