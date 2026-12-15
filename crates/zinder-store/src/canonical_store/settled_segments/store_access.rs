@@ -110,6 +110,54 @@ pub(in crate::canonical_store) fn read_all_settled_segment_entries(
     Ok(entries)
 }
 
+/// Reads the entries of `settled_segment_index` after `held`, the entries a
+/// reader already admitted, when the index still starts with exactly `held`.
+///
+/// Each row of the held prefix is decoded and compared with its held entry,
+/// without validating it again: an equal entry passed every check when the
+/// reader admitted it, and the held entries are contiguous. The rows after
+/// the prefix are validated, together with their link to the last held entry,
+/// as [`read_all_settled_segment_entries`] validates every row. Returns `None`
+/// when a prefix row is absent, unreadable, or differs, so that the caller
+/// reads the whole index and reports what changed.
+pub(in crate::canonical_store) fn read_settled_segment_entries_after(
+    db: &DB,
+    held: &[SettledSegmentIndexEntry],
+) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
+    let Some(last_held) = held.last() else {
+        return Ok(None);
+    };
+    let family = db
+        .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or_else(|| CanonicalStoreError::SettledSegment {
+            reason: "settled_segment_index column family is absent".to_owned(),
+        })?;
+    let mut rows = db.iterator_cf(&family, IteratorMode::Start);
+    for held_entry in held {
+        let Some(Ok((key, encoded))) = rows.next() else {
+            return Ok(None);
+        };
+        let matches = decode_height_key_ascending(&key)
+            .is_ok_and(|height| height == held_entry.start_height)
+            && SettledSegmentIndexEntry::decode_v1_unvalidated(&encoded)
+                .is_ok_and(|entry| entry == *held_entry);
+        if !matches {
+            return Ok(None);
+        }
+    }
+    let mut linked = vec![last_held.clone()];
+    for row in rows {
+        let (key, encoded) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "settled segment index scan",
+            source,
+        })?;
+        linked.push(decode_and_check_index_row(&key, &encoded)?);
+    }
+    let _network = validate_contiguous_index_entries(&linked)?;
+    linked.remove(0);
+    Ok(Some(linked))
+}
+
 /// Resolves the [`SettledSegmentIndexEntry`] covering `height` from `settled_segment_index`.
 pub(in crate::canonical_store) fn find_settled_segment_for_height(
     db: &DB,
@@ -984,6 +1032,31 @@ pub(in crate::canonical_store) fn read_raw_block_split(
     stored_set: CanonicalStoredSet,
     height: BlockHeight,
 ) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
+    read_raw_block_section(ctx, stored_set, height, |reader| {
+        reader.read_raw_block(height)
+    })
+}
+
+/// Settled reads need only the authenticated header prefix. A live row
+/// already contains the full block and is checked as a unit.
+pub(in crate::canonical_store) fn read_raw_header_source(
+    ctx: SegmentStoreContext<'_>,
+    stored_set: CanonicalStoredSet,
+    header: &BlockHeaderArtifact,
+) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
+    read_raw_block_section(ctx, stored_set, header.height, |reader| {
+        reader.read_consensus_header(header)
+    })
+}
+
+fn read_raw_block_section(
+    ctx: SegmentStoreContext<'_>,
+    stored_set: CanonicalStoredSet,
+    height: BlockHeight,
+    read_settled: impl FnOnce(
+        &SettledRawBlockSegmentReader,
+    ) -> Result<Vec<u8>, SettledRawBlockSegmentError>,
+) -> Result<Option<Vec<u8>>, CanonicalStoreError> {
     if !stored_set.contains(CanonicalStoredData::BlockBodies) {
         return Ok(None);
     }
@@ -991,9 +1064,7 @@ pub(in crate::canonical_store) fn read_raw_block_split(
         let Some(raw_reader) = open_raw_block_reader(ctx.db, ctx.segment_cache, &entry)? else {
             return Ok(None);
         };
-        let raw_bytes = raw_reader
-            .read_raw_block(height)
-            .map_err(|err| CanonicalStoreError::from(SettledSegmentsError::RawBlock(err)))?;
+        let raw_bytes = read_settled(&raw_reader).map_err(SettledSegmentsError::RawBlock)?;
         return Ok(Some(raw_bytes));
     }
     Ok(read_live_tail_raw_block(ctx.db, height)?.map(|raw_block| raw_block.raw_block_bytes))
@@ -1692,6 +1763,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         let build_block = CanonicalBuildBlock {
+            proof_input: None,
             facts,
             replay_envelope,
             compact_block,

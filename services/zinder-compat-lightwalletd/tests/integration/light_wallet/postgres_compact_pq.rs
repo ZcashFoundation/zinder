@@ -112,6 +112,7 @@ async fn postgres_and_rocksdb_serve_identical_nu8_height_133_pq_compact_blocks()
                 tree_state_checkpoint: checkpoints.remove(&height),
                 transaction_blobs: positioned.retained_raw_blobs.transaction_blobs,
                 block_blob: positioned.retained_raw_blobs.block_blob,
+                proof_input: None,
             });
         }
         pg_builder

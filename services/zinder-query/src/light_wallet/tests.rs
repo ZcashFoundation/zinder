@@ -395,6 +395,7 @@ fn postgres_tree_state_blocks(
         )?;
         trees.append_block_commitments(block.height, &[], &[], &[])?;
         blocks.push(zinder_store::CanonicalBuildBlock {
+            proof_input: None,
             compact_block: CompactBlock::empty(
                 block_id,
                 facts.block_header.parent_hash,

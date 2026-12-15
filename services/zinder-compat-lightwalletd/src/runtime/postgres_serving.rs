@@ -1147,6 +1147,7 @@ mod tests {
             transactions: Vec::new(),
         };
         Ok(zinder_store::CanonicalBuildBlock {
+            proof_input: None,
             replay_envelope: zinder_core::encode_canonical_block_replay(
                 &facts,
                 zinder_core::CanonicalBlockReplayFormatVersion::CURRENT,

@@ -28,6 +28,25 @@ pub use error_policy::{
 /// advertised capabilities satisfy their requirements.
 pub const CONTRACT_REVISION: u32 = 22;
 
+pub use zinder_core::history::{MAX_HISTORY_PROOF_HEADERS, MAX_HISTORY_PROOF_LEAVES};
+/// Maximum number of encoded nodes, counting repeated nodes on shared paths.
+pub const MAX_HISTORY_PROOF_NODES: usize = 512;
+/// Maximum encoded size of a native history proof response.
+pub const MAX_HISTORY_PROOF_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Maximum inclusive span of one compact witness page.
+pub const MAX_COMPACT_WITNESS_PAGE_BLOCKS: u32 = 128;
+/// Maximum encoded size of a page, including its chain view.
+pub const MAX_COMPACT_WITNESS_PAGE_BYTES: usize = 7 * 512 * 1024;
+
+/// Whether the inclusive range fits a single compact witness request.
+#[must_use]
+pub const fn valid_compact_witness_range(range: zinder_core::BlockHeightRange) -> bool {
+    let start = range.start.value();
+    let end = range.end.value();
+    start > 0 && end >= start && end - start < MAX_COMPACT_WITNESS_PAGE_BLOCKS
+}
+
 /// Most heights one bounded `ChainIndex` range request may name.
 ///
 /// From [`CONTRACT_REVISION`] 17, `CompactNullifiersInRange` and

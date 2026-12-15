@@ -1,0 +1,208 @@
+//! Rebuild every transaction ID, including transactions with no scan fields.
+//! No opaque Merkle subtree can substitute for transaction slots.
+
+use super::{
+    super::{
+        header::ConsensusHeader,
+        reader::{Malformed, Reader},
+    },
+    legacy,
+};
+use crate::{
+    CompactBlock, CompactShieldedAction, CompactTransactionData as Fields,
+    MAX_RAW_TRANSACTION_BYTES, NetworkUpgradeActivations, TransactionId,
+    history::{CompactBlockWitness, header::split_header},
+};
+use blake2b_simd::{Params, State};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+
+type Hash = [u8; 32];
+const V4: &[u8; 8] = b"\x04\x00\x00\x80\x85\x20\x2f\x89";
+const V5: &[u8; 8] = b"\x05\x00\x00\x80\x0a\x27\xa7\x26";
+const V6: &[u8; 8] = b"\x06\x00\x00\x80\x98\xb6\x84\xd8";
+const MAX_SLOTS: usize = 65_536;
+
+pub(super) fn sha256d(bytes: &[u8]) -> Hash {
+    Sha256::digest(Sha256::digest(bytes)).into()
+}
+
+fn start(tag: &[u8; 16]) -> State {
+    Params::new().hash_length(32).personal(tag).to_state()
+}
+
+fn finish(state: &State) -> Hash {
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(state.finalize().as_bytes());
+    bytes
+}
+
+fn digest(tag: &[u8; 16], pieces: &[&[u8]]) -> Hash {
+    let mut state = start(tag);
+    for piece in pieces {
+        state.update(piece);
+    }
+    finish(&state)
+}
+
+fn sapling(reader: &mut Reader<'_>, fields: &Fields) -> Result<Hash, Malformed> {
+    let (spends, outputs) = (&fields.sapling_spends, &fields.sapling_outputs);
+    if spends.is_empty() && outputs.is_empty() {
+        return Ok(digest(b"ZTxIdSaplingHash", &[]));
+    }
+    let balance = reader.bytes(8)?;
+    let mut spend = start(b"ZTxIdSSpendsHash");
+    if !spends.is_empty() {
+        let mut compact = start(b"ZTxIdSSpendCHash");
+        for s in spends {
+            compact.update(&s.nullifier);
+        }
+        spend.update(&finish(&compact)).update(reader.bytes(32)?);
+    }
+    let mut output = start(b"ZTxIdSOutputHash");
+    if !outputs.is_empty() {
+        let mut compact = start(b"ZTxIdSOutC__Hash");
+        for o in outputs {
+            compact
+                .update(&o.commitment)
+                .update(&o.ephemeral_key)
+                .update(&o.ciphertext);
+        }
+        output.update(&finish(&compact)).update(reader.bytes(64)?);
+    }
+    Ok(digest(
+        b"ZTxIdSaplingHash",
+        &[&finish(&spend), &finish(&output), balance],
+    ))
+}
+
+fn actions(
+    reader: &mut Reader<'_>,
+    actions: &[CompactShieldedAction],
+    v6: bool,
+    ironwood: bool,
+) -> Result<Hash, Malformed> {
+    let tag = if ironwood {
+        b"ZTxIdIronwd_H_v6"
+    } else if v6 {
+        b"ZTxIdOrchardH_v6"
+    } else {
+        b"ZTxIdOrchardHash"
+    };
+    if actions.is_empty() {
+        return Ok(digest(tag, &[]));
+    }
+    let mut compact = start(if ironwood {
+        b"ZTxIdIrnActCH_v6"
+    } else {
+        b"ZTxIdOrcActCHash"
+    });
+    for a in actions {
+        compact
+            .update(&a.nullifier)
+            .update(&a.commitment)
+            .update(&a.ephemeral_key)
+            .update(&a.ciphertext);
+    }
+    Ok(digest(
+        tag,
+        &[&finish(&compact), reader.bytes(if v6 { 73 } else { 105 })?],
+    ))
+}
+
+fn effects_id(reader: &mut Reader<'_>, fields: &Fields, branch: u32) -> Result<Hash, Malformed> {
+    let head = reader.bytes(20)?;
+    let v6 = head.starts_with(V6);
+    if (!v6 && (!head.starts_with(V5) || !fields.ironwood_actions.is_empty()))
+        || head[8..12] != branch.to_le_bytes()
+    {
+        return Err(Malformed);
+    }
+    let transparent = reader.bytes(32)?;
+    let sapling_digest = sapling(reader, fields)?;
+    let orchard = actions(reader, &fields.orchard_actions, v6, false)?;
+    let mut domain = *b"ZcashTxHash_\0\0\0\0";
+    domain[12..].copy_from_slice(&branch.to_le_bytes());
+    let mut tx = start(&domain);
+    tx.update(&digest(b"ZTxIdHeadersHash", &[head]))
+        .update(transparent)
+        .update(&sapling_digest)
+        .update(&orchard);
+    if v6 {
+        tx.update(&actions(reader, &fields.ironwood_actions, true, true)?);
+    }
+    Ok(finish(&tx))
+}
+
+pub(super) fn check(
+    schedule: &NetworkUpgradeActivations,
+    block: &CompactBlock,
+    witness: &CompactBlockWitness,
+) -> Result<(), Malformed> {
+    let bytes = witness.transactions.as_slice();
+    let (prefix, _) = split_header(bytes).map_err(|_| Malformed)?;
+    let header = ConsensusHeader::parse(schedule.network(), prefix)?;
+    let mut reader = Reader::new(&bytes[prefix.len()..]);
+    let count = reader.len_prefix(MAX_SLOTS)?;
+    if count == 0 || count > reader.remaining().len() / 12 {
+        return Err(Malformed);
+    }
+    let branch = schedule.consensus_branch_id_at(block.height()).value();
+    let mut ids = Vec::with_capacity(count);
+    let mut seen = HashSet::with_capacity(count);
+    let mut legacy = Vec::new();
+    let mut entries = block.transactions().iter().peekable();
+    let empty = Fields::default();
+    for index in 0..count {
+        let entry = entries.next_if(|tx| tx.index == index as u64);
+        let fields = entry.map_or(&empty, |tx| &tx.data);
+        let id = if reader.remaining().first() == Some(&4) {
+            reader.bytes(1)?;
+            let len = reader.len_prefix(MAX_RAW_TRANSACTION_BYTES)?;
+            let raw = reader.bytes(len)?;
+            // A 64-byte SHA256d preimage could also represent two child hashes.
+            if len == 64 || !raw.starts_with(V4) {
+                return Err(Malformed);
+            }
+            legacy.push((raw, fields, index == 0));
+            sha256d(raw)
+        } else {
+            effects_id(&mut reader, fields, branch)?
+        };
+        if !seen.insert(id)
+            || entry.is_some_and(|tx| tx.transaction_id != TransactionId::from_bytes(id))
+        {
+            return Err(Malformed);
+        }
+        ids.push(id);
+    }
+    reader.finish()?;
+    if entries.next().is_some()
+        || header.bits() != witness.bits
+        || !header.matches_scan(block, &merkle_root(ids)?)
+    {
+        return Err(Malformed);
+    }
+    // Parse V4 only after its full byte string is authenticated by the header.
+    for (raw, fields, coinbase) in legacy {
+        legacy::check_v4(raw, fields, coinbase)?;
+    }
+    Ok(())
+}
+
+fn merkle_root(mut level: Vec<Hash>) -> Result<Hash, Malformed> {
+    while level.len() > 1 {
+        let width = level.len().div_ceil(2);
+        for i in 0..width {
+            let left = &level[2 * i];
+            let right = level.get(2 * i + 1).unwrap_or(left);
+            let digest = Sha256::new()
+                .chain_update(left)
+                .chain_update(right)
+                .finalize();
+            level[i] = Sha256::digest(digest).into();
+        }
+        level.truncate(width);
+    }
+    level.pop().ok_or(Malformed)
+}

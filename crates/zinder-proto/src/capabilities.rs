@@ -27,6 +27,12 @@ pub const CHAIN_READ_SETTLED_TIP_BLOCK_V1: &str = "chain.read.settled_tip_block_
 pub const CHAIN_READ_BLOCK_ID_BY_SELECTOR_V1: &str = "chain.read.block_id_by_selector_v1";
 /// Capability advertised for `ChainIndex.BlockHeaderBySelector`.
 pub const CHAIN_READ_BLOCK_HEADER_BY_SELECTOR_V1: &str = "chain.read.block_header_by_selector_v1";
+/// Exact consensus bytes on a requested block-header read.
+pub const CHAIN_READ_CONSENSUS_HEADER_V1: &str = "chain.read.consensus_header_v1";
+/// Batched ZIP 221 paths to an exact caller-selected anchor.
+pub const CHAIN_READ_HISTORY_PROOF_V1: &str = "chain.read.history_proof_v1";
+/// Evidence for shielded compact scans under a caller-selected anchor.
+pub const CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1: &str = "chain.read.compact_block_witnesses_v1";
 /// Capability advertised for `ChainIndex.CompactBlock`.
 pub const CHAIN_READ_COMPACT_BLOCK_AT_V2: &str = "chain.read.compact_block_at_v2";
 /// Capability advertised for `ChainIndex.CompactBlocksInRange`.
@@ -663,6 +669,10 @@ pub enum AdvertisePolicy {
     /// Wallet: requires a store that retains full block blobs (ingest
     /// `raw_blob_policy = all`).
     RequiresBlockBlobs,
+    /// Requires a canonical store built with checked light-client proof rows.
+    RequiresLightClientProofs,
+    /// Requires checked history and retained raw blocks in the same store.
+    RequiresProofsAndBlockBlobs,
     /// Wallet: requires a store that retains transaction bodies itself
     /// (ingest `raw_blob_policy = all`).
     RequiresTransactionBlobs,
@@ -729,6 +739,8 @@ impl AdvertisePolicy {
             | Self::RequiresChainEvents
             | Self::Unserved
             | Self::RequiresBlockBlobs
+            | Self::RequiresLightClientProofs
+            | Self::RequiresProofsAndBlockBlobs
             | Self::RequiresTransactionBlobs
             | Self::RequiresTransactionBodies
             | Self::RequiresTransparentAddressHistory => false,
@@ -756,6 +768,8 @@ impl AdvertisePolicy {
             | Self::RequiresMaterializedViewStoreChainIndexAndCanonicalStore
             | Self::RequiresPrevoutResolution
             | Self::RequiresBlockBlobs
+            | Self::RequiresLightClientProofs
+            | Self::RequiresProofsAndBlockBlobs
             | Self::RequiresTransactionBlobs
             | Self::RequiresTransactionBodies
             | Self::RequiresTransparentAddressHistory
@@ -862,6 +876,24 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         CapabilitySurface::Chain,
         Some("zinder.v1.chain.ChainIndex.BlockHeaderBySelector"),
         AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        CHAIN_READ_CONSENSUS_HEADER_V1,
+        CapabilitySurface::Chain,
+        None,
+        AdvertisePolicy::RequiresLightClientProofs,
+    ),
+    CapabilitySpec::new(
+        CHAIN_READ_HISTORY_PROOF_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.HistoryProof"),
+        AdvertisePolicy::RequiresLightClientProofs,
+    ),
+    CapabilitySpec::new(
+        CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1,
+        CapabilitySurface::Chain,
+        Some("zinder.v1.chain.ChainIndex.CompactBlockWitnesses"),
+        AdvertisePolicy::RequiresProofsAndBlockBlobs,
     ),
     CapabilitySpec::new(
         CHAIN_READ_COMPACT_BLOCK_AT_V2,

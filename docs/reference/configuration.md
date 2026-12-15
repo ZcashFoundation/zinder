@@ -35,6 +35,24 @@ Set `deployment.profile` on each participating runtime, or pass `--preset` to `z
 | `wallet` | `ZSHRNG02` + `ZSTSUP01` | None (or All with `ZSBLKB01` / `live_tail_raw_block` when `storage.full_blocks = true`) | Ingest, projector, native query, and wallet compatibility |
 | `explorer` | `ZSHRNG02` + `ZSTSUP01` | None (or All with `ZSBLKB01` / `live_tail_raw_block` when `storage.full_blocks = true`) | Ingest, projector, materializer (Explorer views), native query, wallet compatibility, Explorer, and Cipherscan compat |
 
+To serve [verified tree states](../architecture/wallet-data-plane.md#verify-a-historical-tree-state),
+set `storage.light_client_proofs = true` on the writer before building the
+canonical store from genesis. The default is `false`. A checkpoint bootstrap
+lacks the earlier history and cannot enable proofs. Both RocksDB and
+PostgreSQL require a rebuild to change this setting. Query readers discover
+proof support from the store they open.
+
+Expose a native `ChainIndex` endpoint for proof requests. The `wallet` and
+`explorer` presets do this on RocksDB. On PostgreSQL, use `light-wallet`.
+The RocksDB `light-wallet` preset serves only the compatibility API, so
+enabling storage alone there gives wallets no way to request proofs.
+
+An enabled writer calculates and checks the history commitment at every
+block from Heartwood. Sparse builds also need the intermediate tree roots.
+Allow disk space for history nodes and authorization roots. Unless you retain
+full blocks, also allow 1,344 bytes per Mainnet or Testnet block for the
+Equihash solution before database overhead and compression.
+
 All profiles build complete canonical history, and changing retention requires a new store. `light-wallet` and `wallet` forward mined transaction body reads (plus address history in `light-wallet`) to `[node]` through a bounded call budget, wait queue, and verified byte cache (`forwarded_read_*` and `forwarded_transaction_cache_bytes` under `[query]` or `[compat]`; see [Node-forwarded reads](lightwalletd-compatibility.md#node-forwarded-reads)). When your node is remote, pruning, or shared, or under heavy public traffic, add `storage.full_blocks = true` (`--full-blocks`, resolving `storage.raw_blob_policy = "all"`), which stores single-copy full consensus blocks in `ZSBLKB01` / `live_tail_raw_block` without duplicate transaction copies. `storage.raw_blob_policy = "transactions"` is not a valid value and fails startup.
 
 ## Light-wallet profile
@@ -369,6 +387,7 @@ See [Tree-state densification](../architecture/chain-ingestion.md#tree-state-den
 | `ZINDER_INGEST__SOURCE` | zinder-ingest | Required | `ingest.source` | Source-adapter selector (`"zebra-json-rpc"` or `"zebra-indexer-grpc"`; default `"zebra-json-rpc"`). Lives on `[ingest]` (not `[node]`) because the choice is a writer-private implementation decision: `[node]` describes the upstream node itself, `[ingest].source` describes which adapter ingest uses to talk to it. Selecting `"zebra-indexer-grpc"` requires `indexer_grpc_addr` on `[node]` and every `[node_fallbacks.N]`. See [ADR-0006](../adrs/0006-node-source-boundary.md). |
 | `ZINDER_STORAGE__DATA_DIR` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.data_dir` | Base storage directory from which unset canonical, wallet, and explorer paths are derived (`<data_dir>/canonical`, `<data_dir>/canonical-secondary/<service>`, `<data_dir>/wallet`, `<data_dir>/wallet-secondary/<service>`, and `<data_dir>/explorer`). Defaults to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are configured. Explicit paths take precedence. |
 | `ZINDER_STORAGE__FULL_BLOCKS` | zinder-ingest, zinder-projector, zinder-query, zinder-compat-lightwalletd | Optional | `storage.full_blocks` | Opts any deployment preset (`light-wallet`, `wallet`, or `explorer`) or manual storage configuration into retaining full serialized blocks (`storage.raw_blob_policy = "all"`). |
+| `ZINDER_STORAGE__LIGHT_CLIENT_PROOFS` | zinder-ingest | Optional | `storage.light_client_proofs` | Opts the canonical writer into retaining consensus headers and ZIP 221 history proofs for light clients. Defaults to `false`. Requires a store built from genesis, so it refuses `ingest.run_overrides.checkpoint_height` above zero, and an edge snapshot bootstraps only from a store with the same setting. Changing it for an existing canonical store requires a rebuild. |
 | `ZINDER_STORAGE__RAW_BLOB_POLICY` | zinder-ingest, zinder-projector, zinder-query, zinder-compat-lightwalletd | Optional | `storage.raw_blob_policy` | The raw-blob policy accepts `none` or `all`; any other value, including `transactions`, is refused. The ingest writer and consumer presets default to `none`, or `all` when `storage.full_blocks = true`. Projector, query, and compatibility readers use the value as a minimum retention requirement. Full-block serving requires `all`. Changing the retention of an existing canonical store requires a rebuild. |
 | `ZINDER_INGEST__REORG_WINDOW_BLOCKS` | zinder-ingest | Optional | `ingest.reorg_window_blocks` | Chain-truth invariant: how deep the live reorg window extends. Bounds settlement, classifier default, and replacement traversal. Must be greater than zero. Defaults to 1000, Zebra's maximum finalization depth. A larger value raises the stored window in place. The writer refuses a smaller value. After a raise, set the query and compatibility windows to match and restart the readers. PostgreSQL Explorer adopts the new window on restart. |
 | `ZINDER_INGEST__MEMPOOL__MAX_TRANSACTION_COUNT` | zinder-ingest | Optional | `ingest.mempool.max_transaction_count` | Maximum number of transactions admitted into one coherent live mempool. Exceeding the bound withdraws the serving generation and retries source hydration. Must be greater than zero. Defaults to 8000. |
@@ -692,12 +711,15 @@ To shed new ranges during runtime saturation, set `max_scheduling_delay_ms` on e
 
 The server counts the elements of every repeated request field before it decodes the request. Without that bound, one 2 MiB request could decode into tens of MiB of empty elements. The count covers every frame of the request and nested lists. The guard scans compressed messages after bounded decompression and before allocating repeated protobuf values.
 
-A request over a bound fails with `INVALID_ARGUMENT` and the message `<Method> request field <field> carries <count> elements; at most <bound> are accepted`. `INVALID_ARGUMENT` fits because the same request can never succeed.
+A request over a list bound fails with `INVALID_ARGUMENT`. For `HistoryProof`, both the guard and the handler return the reason `HISTORY_PROOF_TOO_LARGE`. Split the batch into requests of at most eight heights each.
+
+For other methods, the guard returns the message `<Method> request field <field> carries <count> elements; at most <bound> are accepted`.
 
 A field that its handler also caps gets a bound of twice the cap. A request just over the cap therefore still reaches the handler and gets its typed reason. An enum list that no handler caps gets 1,000 (`zinder_runtime::MAX_UNCAPPED_ENUM_LIST_ELEMENTS`).
 
 | Service | Method | Field | Bound | Handler cap |
 | --- | --- | --- | --- | --- |
+| `ChainIndex` | `HistoryProof` | `leaf_heights` | 16 | 8 |
 | `ChainIndex` | `CompactBlocksInRange`, `CompactNullifiersInRange` | `pool_types` | 8 | 4 |
 | `WalletIndex` | `TransparentAddressChainEvents` | `addresses` | 512 | 256 |
 | `WalletIndex` | `TransparentOutpointSpendStatus` | `outpoints` | 2,048 | 1,024 |

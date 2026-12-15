@@ -34,6 +34,8 @@ use crate::MAX_DECODING_MESSAGE_BYTES;
 /// big-endian `u32` message length.
 const GRPC_FRAME_HEADER_BYTES: usize = 5;
 
+type LimitStatus = fn(&str, &str) -> Option<Status>;
+
 /// How the elements of a bounded repeated field are encoded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepeatedElementEncoding {
@@ -118,9 +120,12 @@ impl RepeatedFieldLimit {
         self.max_elements
     }
 
-    fn check(&self, method: &str, message: &[u8]) -> Result<(), Status> {
+    fn check(&self, method: &str, message: &[u8], limit_status: LimitStatus) -> Result<(), Status> {
         let element_count = count_repeated_elements(message, self.field_path, self.encoding);
         if element_count > self.max_elements {
+            if let Some(status) = limit_status(method, self.field_name) {
+                return Err(status);
+            }
             return Err(Status::invalid_argument(format!(
                 "{method} request field {} carries {element_count} elements; at most {} are accepted",
                 self.field_name, self.max_elements,
@@ -157,10 +162,10 @@ impl MethodFieldLimits {
         self.fields
     }
 
-    fn check(&self, message: &[u8]) -> Result<(), Status> {
+    fn check(&self, message: &[u8], limit_status: LimitStatus) -> Result<(), Status> {
         self.fields
             .iter()
-            .try_for_each(|field| field.check(self.method, message))
+            .try_for_each(|field| field.check(self.method, message, limit_status))
     }
 }
 
@@ -178,6 +183,7 @@ impl MethodFieldLimits {
 pub struct RepeatedFieldGuard<S> {
     inner: S,
     method_limits: &'static [MethodFieldLimits],
+    limit_status: LimitStatus,
     request_compression: bool,
 }
 
@@ -188,8 +194,17 @@ impl<S> RepeatedFieldGuard<S> {
         Self {
             inner,
             method_limits,
+            limit_status: |_, _| None,
             request_compression: false,
         }
+    }
+
+    /// Returns the handler's typed refusal for a method and dotted field name.
+    /// Return `None` to keep the default `INVALID_ARGUMENT` message.
+    #[must_use]
+    pub const fn with_limit_status(mut self, status: fn(&str, &str) -> Option<Status>) -> Self {
+        self.limit_status = status;
+        self
     }
 
     /// Decompress gzip and zstd requests under the message cap before scanning.
@@ -246,7 +261,12 @@ where
         self.inner.call(request.map(|body| {
             let body = TonicBody::new(body);
             if limits.is_some() || compression.is_some() {
-                TonicBody::new(BoundedRequestBody::new(body, limits, compression))
+                TonicBody::new(BoundedRequestBody::new(
+                    body,
+                    limits,
+                    compression,
+                    self.limit_status,
+                ))
             } else {
                 body
             }
@@ -340,6 +360,7 @@ fn invalid_compressed_message() -> Status {
 struct BoundedRequestBody {
     inner: TonicBody,
     limits: Option<&'static MethodFieldLimits>,
+    limit_status: LimitStatus,
     compression: Option<RequestCompression>,
     pending: BytesMut,
     state: BodyState,
@@ -389,10 +410,12 @@ impl BoundedRequestBody {
         inner: TonicBody,
         limits: Option<&'static MethodFieldLimits>,
         compression: Option<RequestCompression>,
+        limit_status: LimitStatus,
     ) -> Self {
         Self {
             inner,
             limits,
+            limit_status,
             compression,
             pending: BytesMut::new(),
             state: BodyState::Scanning,
@@ -443,7 +466,7 @@ impl BoundedRequestBody {
             _ => frame,
         };
         if let Some(limits) = self.limits {
-            limits.check(&frame[GRPC_FRAME_HEADER_BYTES..])?;
+            limits.check(&frame[GRPC_FRAME_HEADER_BYTES..], self.limit_status)?;
         }
         Ok(frame)
     }
@@ -767,6 +790,7 @@ mod tests {
             TonicBody::empty(),
             Some(&BALANCE_LIMITS),
             Some(RequestCompression::Zstd),
+            |_, _| None,
         )
         .scan_frame(frame.into())
     }
@@ -897,7 +921,7 @@ mod tests {
     fn refuses_a_field_over_its_limit_with_invalid_argument() {
         let limits = MethodFieldLimits::new("GetTaddressBalance", &[ADDRESSES]);
         let message = [key(1, 2), 0, key(1, 2), 0, key(1, 2), 0];
-        let refusal = limits.check(&message).err();
+        let refusal = limits.check(&message, |_, _| None).err();
         assert_eq!(
             refusal.as_ref().map(Status::code),
             Some(tonic::Code::InvalidArgument),
@@ -908,7 +932,7 @@ mod tests {
                 "GetTaddressBalance request field addresses carries 3 elements; at most 2 are accepted"
             ),
         );
-        assert!(limits.check(&message[..4]).is_ok());
+        assert!(limits.check(&message[..4], |_, _| None).is_ok());
     }
 
     const BALANCE_LIMITS: MethodFieldLimits =
@@ -982,6 +1006,7 @@ mod tests {
             TonicBody::new(ScriptedBody(script)),
             Some(&BALANCE_LIMITS),
             compression,
+            |_, _| None,
         );
         let mut drained = Drained {
             bytes: Vec::new(),
@@ -1006,7 +1031,8 @@ mod tests {
     #[test]
     fn buffering_a_frame_never_reserves_past_its_declared_size() {
         let frame = grpc_frame(&vec![0; 600_000]);
-        let mut body = BoundedRequestBody::new(TonicBody::empty(), Some(&BALANCE_LIMITS), None);
+        let mut body =
+            BoundedRequestBody::new(TonicBody::empty(), Some(&BALANCE_LIMITS), None, |_, _| None);
         for chunk in frame.chunks(16 * 1024) {
             body.buffer(chunk);
             assert!(

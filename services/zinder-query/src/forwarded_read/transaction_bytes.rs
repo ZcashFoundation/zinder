@@ -2,10 +2,7 @@
 //! cache and one node fetch per transaction, digest, and admission kind at a
 //! time.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use futures_util::{
     FutureExt as _,
@@ -165,46 +162,4 @@ fn record_lookup(outcome: &'static str) {
     metrics::counter!(CACHE_LOOKUPS_COUNTER, "outcome" => outcome).increment(1);
 }
 
-/// Verified bytes by transaction and digest, evicted least recently used
-/// first once their total exceeds the capacity.
-#[derive(Default)]
-pub(super) struct TransactionCache {
-    entries: HashMap<CacheKey, (u64, Arc<[u8]>)>,
-    lru: BTreeMap<u64, CacheKey>,
-    clock: u64,
-    bytes: usize,
-}
-
-impl TransactionCache {
-    pub(super) fn get(&mut self, key: CacheKey) -> Option<Arc<[u8]>> {
-        let (tick, bytes) = self.entries.get_mut(&key)?;
-        self.lru.remove(tick);
-        self.clock += 1;
-        *tick = self.clock;
-        self.lru.insert(*tick, key);
-        Some(Arc::clone(bytes))
-    }
-
-    pub(super) fn insert(&mut self, key: CacheKey, bytes: Arc<[u8]>, capacity: usize) {
-        if bytes.len() > capacity || self.get(key).is_some() {
-            return;
-        }
-        while self.bytes + bytes.len() > capacity {
-            let Some((_, oldest)) = self.lru.pop_first() else {
-                break;
-            };
-            if let Some((_, removed)) = self.entries.remove(&oldest) {
-                self.bytes -= removed.len();
-            }
-        }
-        self.clock += 1;
-        self.bytes += bytes.len();
-        self.lru.insert(self.clock, key);
-        self.entries.insert(key, (self.clock, bytes));
-    }
-
-    #[cfg(test)]
-    pub(super) const fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
+pub(super) type TransactionCache = crate::byte_cache::ByteCache<CacheKey>;

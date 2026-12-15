@@ -530,7 +530,8 @@ impl PersistedConstructionManifest {
         let stored_set = super::CanonicalStoredSet::new(
             self.build_plan.raw_blob_retention,
             BlockHeight::new(self.build_plan.first_available_height),
-        );
+        )
+        .with_light_client_proofs(self.build_plan.light_client_proofs);
         if let Some(family) = self.family_evidence.iter().find(|family| {
             family.row_count != 0 && !stored_set.permits_construction_rows(&family.family)
         }) {
@@ -558,6 +559,7 @@ struct PersistedBuildPlan {
     network_upgrade_activations_fingerprint_version: u16,
     network_upgrade_activations_fingerprint: [u8; 32],
     raw_blob_retention: crate::RawBlobRetention,
+    light_client_proofs: bool,
     reorg_window_blocks: u32,
     first_available_height: u32,
     history_predecessor: PersistedCheckpoint,
@@ -577,6 +579,7 @@ impl PersistedBuildPlan {
                 .network_upgrade_activations_fingerprint()
                 .as_bytes(),
             raw_blob_retention: plan.raw_blob_retention(),
+            light_client_proofs: plan.light_client_proofs(),
             reorg_window_blocks: plan.reorg_policy().reorg_window_blocks(),
             first_available_height: plan.first_retained_height().value(),
             history_predecessor: PersistedCheckpoint::from_checkpoint(plan.history_predecessor()),
@@ -612,6 +615,7 @@ impl PersistedBuildPlan {
         digest.update(self.network_upgrade_activations_fingerprint);
         digest.update(self.raw_blob_retention.as_kebab_case().as_bytes());
         digest.update([0]);
+        digest.update([u8::from(self.light_client_proofs)]);
         digest.update(self.reorg_window_blocks.to_le_bytes());
         digest.update(self.first_available_height.to_le_bytes());
         digest.update(self.history_predecessor.digest_sha256);
@@ -1000,7 +1004,8 @@ fn validate_persisted_source_evidence(
     subtree_evidence: &PersistedSubtreeEvidence,
 ) -> Result<(), CanonicalStoreError> {
     use super::rocksdb::{
-        BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+        BLOCK_HASH_INDEX_COLUMN_FAMILY, BLOCK_HEADER_COLUMN_FAMILY,
+        LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
         LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
         SUBTREE_ROOT_COLUMN_FAMILY, TRANSACTION_LOCATION_COLUMN_FAMILY,
     };
@@ -1021,6 +1026,7 @@ fn validate_persisted_source_evidence(
     let segment_index = require(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)?;
     let transaction_location = require(TRANSACTION_LOCATION_COLUMN_FAMILY)?;
     let subtree = require(SUBTREE_ROOT_COLUMN_FAMILY)?;
+    let light_client_proof = require(LIGHT_CLIENT_PROOF_COLUMN_FAMILY)?;
     let staged_logical_bytes =
         canonical_staged_sst_families()
             .into_iter()
@@ -1052,6 +1058,20 @@ fn validate_persisted_source_evidence(
     {
         return Err(CanonicalStoreError::publication(
             "construction manifest source evidence does not match family evidence",
+        ));
+    }
+    // Proof and header rows share dense height keys, so equal counts and
+    // bounds prove one proof row per retained header without a scan.
+    let proof_rows_match = if stored_set.light_client_proofs() {
+        light_client_proof.row_count == header.row_count
+            && light_client_proof.first_key == header.first_key
+            && light_client_proof.last_key == header.last_key
+    } else {
+        light_client_proof.row_count == 0
+    };
+    if !proof_rows_match {
+        return Err(CanonicalStoreError::publication(
+            "construction manifest light-client proof rows do not cover the retained headers",
         ));
     }
     Ok(())
@@ -1298,6 +1318,73 @@ mod tests {
     }
 
     #[test]
+    fn manifest_and_control_reject_light_client_proof_tampering_in_both_directions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let without = test_build_plan(crate::RawBlobRetention::None)?;
+        let with =
+            test_build_plan(crate::RawBlobRetention::None)?.with_light_client_proofs(true)?;
+        let persisted_without = PersistedBuildPlan::from_plan(&without);
+        let persisted_with = PersistedBuildPlan::from_plan(&with);
+        assert_ne!(persisted_without.digest(), persisted_with.digest());
+
+        for (manifest_plan, control_plan) in
+            [(&persisted_without, &with), (&persisted_with, &without)]
+        {
+            let error =
+                validate_manifest_control_parts(temporary.path(), manifest_plan, control_plan)
+                    .err()
+                    .ok_or("manifest/control proof retention mismatch must fail closed")?;
+            assert!(error.to_string().contains("differs from store control"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_refuses_proof_rows_that_do_not_cover_the_retained_headers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::{
+            block_load::encode_block_position, rocksdb::LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+        };
+
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        drop(super::super::light_client_proof_tests::published_proof_store(&path, 9, 7)?);
+        let (mut manifest, _) = read_construction_manifest(&path)?;
+        manifest.validate()?;
+
+        // Drop the first proof row consistently from the family and its SST,
+        // so only the header comparison can notice the gap.
+        let second_key = encode_block_position(BlockHeight::new(2)).to_vec();
+        let family = manifest
+            .family_evidence
+            .iter_mut()
+            .find(|family| family.family == LIGHT_CLIENT_PROOF_COLUMN_FAMILY)
+            .ok_or("published manifest lacks proof family evidence")?;
+        family.row_count = family.row_count.checked_sub(1).ok_or("no proof rows")?;
+        family.first_key = Some(second_key.clone());
+        let staged = manifest
+            .staged_ssts
+            .iter_mut()
+            .find(|staged| staged.family == LIGHT_CLIENT_PROOF_COLUMN_FAMILY)
+            .ok_or("published manifest lacks a proof SST")?;
+        staged.entry_count = staged.entry_count.checked_sub(1).ok_or("empty proof SST")?;
+        staged.first_key = second_key;
+
+        let error = manifest
+            .validate()
+            .err()
+            .ok_or("manifest accepted proof rows that skip a retained header")?;
+        assert!(
+            error
+                .to_string()
+                .contains("light-client proof rows do not cover the retained headers"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     #[allow(
         clippy::too_many_lines,
         reason = "one published store exercises acceptance of bound bytes and both admission failures"
@@ -1402,7 +1489,10 @@ mod tests {
     #[test]
     fn manifest_refuses_rows_outside_the_construction_stored_set()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::super::rocksdb::{CHAIN_EVENT_COLUMN_FAMILY, LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY};
+        use super::super::rocksdb::{
+            CHAIN_EVENT_COLUMN_FAMILY, LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+            LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
+        };
 
         let temporary = TempDir::new()?;
         let path = temporary.path().join("canonical");
@@ -1413,7 +1503,11 @@ mod tests {
             BlockHeight::new(2),
             crate::RawBlobRetention::None,
         )?;
-        for name in [LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, CHAIN_EVENT_COLUMN_FAMILY] {
+        for name in [
+            LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
+            CHAIN_EVENT_COLUMN_FAMILY,
+            LIGHT_CLIENT_PROOF_COLUMN_FAMILY,
+        ] {
             let (mut manifest, _) = read_construction_manifest(&path)?;
             let family = manifest
                 .family_evidence

@@ -7,7 +7,7 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 11;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 12;
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -15,6 +15,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "chain_epoch",
     "settled_segment_catalog",
     "block_header",
+    "light_client_proof",
     "live_tail_block",
     "transaction_location",
     "subtree_root",
@@ -159,7 +160,7 @@ pub(crate) async fn require_empty_store(
     Ok(())
 }
 
-async fn verify_required_tables_present(
+pub(crate) async fn verify_required_tables_present(
     pool: &PostgresClientPool,
     schema: &str,
 ) -> Result<(), PostgresStoreError> {
@@ -458,6 +459,7 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     schema_version INT4 NOT NULL,
     network TEXT NOT NULL,
     raw_blob_retention TEXT NOT NULL,
+    light_client_proofs BOOLEAN NOT NULL,
     reorg_window_blocks INT4 NOT NULL,
     history_first_height INT8 NOT NULL,
     history_predecessor_height INT8 NOT NULL,
@@ -486,7 +488,9 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     oldest_retained_event_sequence INT8 NOT NULL,
     epoch_created_at_ms INT8 NOT NULL,
     visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT light_client_proofs_need_complete_history
+        CHECK (NOT light_client_proofs OR history_predecessor_height = 0)
 );
 
 CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_fence (
@@ -544,6 +548,11 @@ CREATE TABLE IF NOT EXISTS {schema}.block_header (
     previous_block_hash BYTEA NOT NULL,
     block_time INT8 NOT NULL,
     header_bytes BYTEA NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS {schema}.light_client_proof (
+    height INT8 PRIMARY KEY,
+    proof_row BYTEA NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS {schema}.live_tail_block (

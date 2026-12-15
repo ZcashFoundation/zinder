@@ -18,10 +18,13 @@ include = [
 
 [features]
 default = ["commitment-tree-codec"]
-commitment-tree-codec = [
+history-writer = ["dep:primitive-types", "dep:zcash_history"]
+authenticated-scan = ["history-verification", "dep:zcash_primitives"]
+history-verification = ["dep:equihash", "dep:primitive-types"]
+commitment-tree-codec = ["commitment-tree-frontier", "dep:rayon"]
+commitment-tree-frontier = [
     "dep:incrementalmerkletree",
     "dep:orchard",
-    "dep:rayon",
     "dep:sapling",
     "dep:zcash_primitives",
 ]
@@ -31,10 +34,12 @@ base16ct.workspace = true
 bech32.workspace = true
 blake2b_simd.workspace = true
 chacha20.workspace = true
+equihash = { workspace = true, optional = true }
 f4jumble.workspace = true
 hex.workspace = true
 incrementalmerkletree = { workspace = true, features = ["legacy-api"], optional = true }
 orchard = { workspace = true, default-features = false, optional = true }
+primitive-types = { workspace = true, optional = true }
 prost.workspace = true
 rayon = { workspace = true, optional = true }
 sapling = { workspace = true, optional = true }
@@ -42,12 +47,14 @@ sha2.workspace = true
 thiserror.workspace = true
 zcash_primitives = { workspace = true, features = ["std"], optional = true }
 zcash_address = { workspace = true, features = ["std"] }
+zcash_history = { workspace = true, optional = true }
 zcash_protocol = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 eyre.workspace = true
 pasta_curves.workspace = true
 serde_json.workspace = true
+zcash_history.workspace = true
 
 [lints]
 workspace = true

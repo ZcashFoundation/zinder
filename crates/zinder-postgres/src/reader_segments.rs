@@ -2,7 +2,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use lru::LruCache;
@@ -24,13 +25,13 @@ use zinder_segments::supplement::{
     splice_chunk_rows_ordered, transparent_supplement_from_compact,
 };
 use zinder_segments::{
-    ByteRange, IndexPageIntegrity, RawBlockRowIndexSlice, RawBlockSegmentHeader,
+    ByteRange, IndexPageIntegrity, RawBlockReadPlan, RawBlockRowIndexSlice, RawBlockSegmentHeader,
     RawBlockSegmentIdentity, RawBlockTxTableSlice, SettledRawBlockSegmentIndex,
     SettledShieldedSegmentIndex, SettledSupplementSegmentIndex, ShieldedFetchedSlab,
     ShieldedIndexSlice, ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedReadScratch,
     ShieldedSegmentHeader, ShieldedSegmentIdentity, ShieldedSlabDecodeRequest,
     SupplementRowIndexSlice, SupplementSegmentHeader, SupplementSegmentIdentity,
-    project_shielded_block_wire, reconstruct_canonical_block_facts,
+    VerifiedRawBlockRowIndexSlice, project_shielded_block_wire, reconstruct_canonical_block_facts,
     reconstruct_compact_block_artifact,
 };
 use zinder_store::{
@@ -302,11 +303,50 @@ impl<V: Send + Sync> IndexCache<V> {
     }
 }
 
+struct HeaderCache {
+    entries: Mutex<LruCache<(SegmentBlobKey, BlockId), Vec<u8>>>,
+    decoders: Arc<tokio::sync::Semaphore>,
+}
+
+impl HeaderCache {
+    fn new() -> Self {
+        let capacity =
+            NonZeroUsize::new(zinder_proto::MAX_HISTORY_PROOF_HEADERS).unwrap_or(NonZeroUsize::MIN);
+        Self {
+            entries: Mutex::new(LruCache::new(capacity)),
+            decoders: Arc::new(tokio::sync::Semaphore::new(4)),
+        }
+    }
+
+    async fn decode<T: Send + 'static>(
+        &self,
+        decode: impl FnOnce() -> Result<T, PostgresStoreError> + Send + 'static,
+    ) -> Result<T, PostgresStoreError> {
+        // Cancelling a proof drops its async reads, but a started zstd
+        // worker must count against the decode limit until it exits.
+        let permit = Arc::clone(&self.decoders)
+            .acquire_owned()
+            .await
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("raw header decode admission failed: {err}"),
+            })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode()
+        })
+        .await
+        .map_err(|err| PostgresStoreError::SegmentCodec {
+            reason: format!("raw header decode worker failed: {err}"),
+        })?
+    }
+}
+
 /// Bounded in-memory cache of cold-admitted settled segment indexes.
 pub(crate) struct SegmentIndexCache {
     shielded: IndexCache<SettledShieldedSegmentIndex>,
     supplement: IndexCache<SettledSupplementSegmentIndex>,
     raw_block: IndexCache<SettledRawBlockSegmentIndex>,
+    headers: OnceLock<HeaderCache>,
     ranges: Arc<RangeCache>,
 }
 
@@ -316,6 +356,7 @@ impl SegmentIndexCache {
             shielded: IndexCache::new(max_entries_per_kind, 64 * MIB),
             supplement: IndexCache::new(max_entries_per_kind, 24 * MIB),
             raw_block: IndexCache::new(max_entries_per_kind, 12 * MIB),
+            headers: OnceLock::new(),
             ranges: Arc::new(RangeCache::new(SETTLED_RANGE_CACHE_BYTES)),
         }
     }
@@ -1725,53 +1766,151 @@ pub(crate) async fn read_settled_replay_facts_section(
     })?
 }
 
+struct RawBlockFrame {
+    index: Arc<ResidentIndex<SettledRawBlockSegmentIndex>>,
+    plan: RawBlockReadPlan,
+    pin: RawBlockSegmentPin,
+}
+
+impl RawBlockFrame {
+    async fn plan(
+        target: SegmentReadTarget<'_>,
+        height: BlockHeight,
+    ) -> Result<Self, PostgresStoreError> {
+        let index = target
+            .cache
+            .raw_block_index(target.blob_store, target.network, target.desc)
+            .await?;
+        let plan = index
+            .plan_block_read(height)
+            .map_err(|error| raw_block_corrupt(&error))?;
+        let pin = target.desc.raw_block_pin().ok_or_else(|| {
+            PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, "missing raw-block segment pin")
+        })?;
+        Ok(Self { index, plan, pin })
+    }
+
+    async fn fetch(
+        &self,
+        target: SegmentReadTarget<'_>,
+        range: ByteRange,
+    ) -> Result<CoalescedRuns, PostgresStoreError> {
+        fetch_coalesced_ranges(
+            (target.cache, target.blob_store),
+            self.pin.key,
+            self.pin.byte_len,
+            &[range],
+            ArtifactFamily::BlockBlob,
+        )
+        .await
+    }
+
+    fn checked_block(&self, runs: &CoalescedRuns) -> Result<Vec<u8>, PostgresStoreError> {
+        let frame_bytes = runs.slice(self.plan.slab_byte_range(), ArtifactFamily::BlockBlob)?;
+        let block = self
+            .index
+            .verify_and_decode_block(&self.plan, self.verified_rows()?, frame_bytes)
+            .map_err(|error| raw_block_corrupt(&error))?;
+        runs.admit_verified()?;
+        Ok(block)
+    }
+
+    fn verified_rows(&self) -> Result<VerifiedRawBlockRowIndexSlice<'_>, PostgresStoreError> {
+        let range = self.plan.row_index_byte_range();
+        let rows = self.index.slice(range, ArtifactFamily::BlockBlob)?;
+        self.index
+            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(range.offset, rows))
+            .map_err(|error| raw_block_corrupt(&error))
+    }
+}
+
+fn raw_block_corrupt(error: &zinder_segments::SettledRawBlockSegmentError) -> PostgresStoreError {
+    let family = if matches!(
+        error,
+        zinder_segments::SettledRawBlockSegmentError::ChainLinkage(_)
+    ) {
+        ArtifactFamily::BlockHeader
+    } else {
+        ArtifactFamily::BlockBlob
+    };
+    PostgresStoreError::corrupt(family, error.to_string())
+}
+
+/// A header hash authenticates only the header. Never admit a fetched prefix
+/// as a verified block range, even if it happened to cover the entire frame.
+pub(crate) async fn read_settled_consensus_header(
+    target: SegmentReadTarget<'_>,
+    header: &BlockHeaderArtifact,
+) -> Result<Vec<u8>, PostgresStoreError> {
+    let frame = RawBlockFrame::plan(target, header.height).await?;
+    // Cross-upgrade proofs reuse activation headers. Plan first so that a
+    // previously rejected row cannot be served from the header cache.
+    let cache = target.cache.headers.get_or_init(HeaderCache::new);
+    let key = (
+        frame.pin.key,
+        BlockId::new(header.height, header.block_hash),
+    );
+    let cached = cache.entries.lock().get(&key).cloned();
+    if let Some(bytes) = cached {
+        return Ok(bytes);
+    }
+    let range = frame.index.consensus_header_range(&frame.plan);
+    let runs = frame.fetch(target, range).await?;
+    let expected = header.clone();
+    let (frame, prefix) = cache
+        .decode(move || {
+            let bytes = runs.slice(range, ArtifactFamily::BlockBlob)?;
+            let prefix = frame
+                .index
+                .verify_consensus_header_prefix(
+                    &frame.plan,
+                    frame.verified_rows()?,
+                    bytes,
+                    &expected,
+                )
+                .map_err(|error| raw_block_corrupt(&error))?;
+            Ok((frame, prefix))
+        })
+        .await?;
+    let bytes = if let Some(bytes) = prefix {
+        bytes
+    } else {
+        let runs = frame.fetch(target, frame.plan.slab_byte_range()).await?;
+        let expected = header.clone();
+        cache
+            .decode(move || {
+                let bytes = runs.slice(frame.plan.slab_byte_range(), ArtifactFamily::BlockBlob)?;
+                let header = frame
+                    .index
+                    .verify_consensus_header_frame(
+                        &frame.plan,
+                        frame.verified_rows()?,
+                        bytes,
+                        &expected,
+                    )
+                    .map_err(|error| raw_block_corrupt(&error))?;
+                runs.admit_verified()?;
+                Ok(header)
+            })
+            .await?
+    };
+    let _ = cache.entries.lock().put(key, bytes.clone());
+    Ok(bytes)
+}
+
 /// Decodes one consensus raw block blob from a `ZSBLKB01` settled segment.
 pub(crate) async fn read_settled_block_blob(
     target: SegmentReadTarget<'_>,
     header: &BlockHeaderArtifact,
 ) -> Result<BlockBlobArtifact, PostgresStoreError> {
-    let raw_idx = target
-        .cache
-        .raw_block_index(target.blob_store, target.network, target.desc)
-        .await?;
-    let plan = raw_idx
-        .plan_block_read(header.height)
-        .map_err(|err| PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string()))?;
-    let Some(pin) = target.desc.raw_block_pin() else {
-        return Err(PostgresStoreError::corrupt(
-            ArtifactFamily::BlockBlob,
-            "missing raw-block segment pin",
-        ));
-    };
-    let ranges = [plan.slab_byte_range()];
-    let runs = fetch_coalesced_ranges(
-        (target.cache, target.blob_store),
-        pin.key,
-        pin.byte_len,
-        &ranges,
-        ArtifactFamily::BlockBlob,
-    )
-    .await?;
+    let frame = RawBlockFrame::plan(target, header.height).await?;
+    let range = frame.plan.slab_byte_range();
+    let runs = frame.fetch(target, range).await?;
     let expected_height = header.height;
     let expected_hash = header.block_hash;
     let expected_parent = header.parent_hash;
     tokio::task::spawn_blocking(move || {
-        let row_bytes = raw_idx.slice(plan.row_index_byte_range(), ArtifactFamily::BlockBlob)?;
-        let frame_bytes = runs.slice(plan.slab_byte_range(), ArtifactFamily::BlockBlob)?;
-        let verified_rows = raw_idx
-            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
-                plan.row_index_byte_range().offset,
-                row_bytes,
-            ))
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
-            })?;
-        let raw_block_bytes = raw_idx
-            .verify_and_decode_block(&plan, verified_rows, frame_bytes)
-            .map_err(|err| {
-                PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
-            })?;
-        runs.admit_verified()?;
+        let raw_block_bytes = frame.checked_block(&runs)?;
         Ok(BlockBlobArtifact {
             height: expected_height,
             block_hash: expected_hash,
@@ -2187,6 +2326,31 @@ mod tests {
     };
 
     type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn cancelled_proof_holds_its_running_header_decoder() -> TestOutcome {
+        let cache = std::sync::Arc::new(super::HeaderCache::new());
+        let before = cache.decoders.available_permits();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, finish) = tokio::sync::oneshot::channel();
+        let worker = std::sync::Arc::clone(&cache);
+        let query = tokio::spawn(async move {
+            worker
+                .decode(move || {
+                    let _ = entered.send(());
+                    let _ = finish.blocking_recv();
+                    Ok(())
+                })
+                .await
+        });
+        started.await?;
+        query.abort();
+        assert!(query.await.is_err());
+        assert_eq!(cache.decoders.available_permits(), before - 1);
+        let _ = release.send(());
+        let _all = cache.decoders.acquire_many(u32::try_from(before)?).await?;
+        Ok(())
+    }
 
     /// Encodes a shielded payload whose transactions carry `indexes`, each
     /// with one Sapling output whose commitment is filled with its index.

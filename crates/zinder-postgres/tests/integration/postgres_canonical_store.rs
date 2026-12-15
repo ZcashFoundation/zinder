@@ -43,6 +43,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod chain_event_retention;
 mod fee_commit_proxy;
+mod light_client_proofs;
 mod memory_seal_parity;
 mod mempool_membership;
 mod reorg_window_admission;
@@ -264,6 +265,7 @@ fn build_synthetic_block(
         },
     );
     Ok(CanonicalBuildBlock {
+        proof_input: None,
         compact_block,
         replay_envelope,
         tip_metadata: ChainTipMetadata::new(0, 0, 0),

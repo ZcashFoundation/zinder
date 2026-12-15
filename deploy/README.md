@@ -18,7 +18,7 @@ With `storage.engine = "postgres"`, one `zinder index` writer and any number of 
 
 ## Personal-node Compose
 
-**Do not start a new sync with the v0.40.1 personal bundle.** Both the standard and portable files pin Zebra 7.3.0. It stops after Mainnet block 3,676,768 and follows a different chain on [public Testnet after NU8](../docs/runbooks/upgrading-the-node.md#public-testnet-after-nu8). [Connect Zinder to a synced node](../docs/runbooks/deploying.md#personal-node-compose) instead.
+**Do not start a new sync with a personal bundle that pins Zebra 7.3.0.** That node stops after Mainnet block 3,676,768 and follows a different chain on [public Testnet after NU8](../docs/runbooks/upgrading-the-node.md#public-testnet-after-nu8). [Connect Zinder to a synced node](../docs/runbooks/deploying.md#personal-node-compose) instead.
 
 [personal/compose.yaml](personal/compose.yaml) shows how the bundled setup runs an archive Zebra node alongside `zinder serve` with the `light-wallet` preset. It limits Zinder to 8 GiB by default and publishes the wallet and operations ports on loopback. Check the [node’s support window](../docs/runbooks/upgrading-the-node.md#check-mainnet-support) before using any release bundle.
 

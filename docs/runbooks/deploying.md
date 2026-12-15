@@ -4,9 +4,9 @@
 
 To connect a wallet without installing anything, [use a public server](../reference/public-endpoints.md). If you run a synced node, [start a local wallet server](#personal-node-compose). For an app or a hosted service, [choose a preset](#step-1-choose-a-preset).
 
-**Check your node before you start.** The personal Compose files from v0.40.1 through v0.41.1 pin Zebra 7.3.0, which stops after Mainnet block 3,676,768. [Check Mainnet support](upgrading-the-node.md#check-mainnet-support) or [verify the Testnet chain](upgrading-the-node.md#public-testnet-after-nu8).
+**Check your node before you start.** Confirm that it [supports Mainnet](upgrading-the-node.md#check-mainnet-support) or [follows the correct Testnet chain](upgrading-the-node.md#public-testnet-after-nu8).
 
-Zinder is in alpha. Pin an exact release. The native API descriptions below follow [`main`](../reference/integration-surfaces.md#match-your-client-to-the-server). Moving from v0.40.1 to `main` requires a [fresh index](deploying-on-a-vm.md#upgrade-restart-and-roll-back).
+Zinder is in alpha. Pin an exact release, [match your client to the server](../reference/integration-surfaces.md#match-your-client-to-the-server), and [check whether you need a fresh index](deploying-on-a-vm.md#upgrade-restart-and-roll-back) before upgrading.
 
 <a id="choose-a-profile"></a>
 
@@ -20,13 +20,19 @@ Choose for the data your clients need. Set `--preset` on the command line or `ZI
 | `wallet` (default) | Lightwalletd, local transparent indexes, and the [native wallet API](../reference/integration-surfaces.md#match-your-client-to-the-server). |
 | `explorer` | Everything in `wallet` plus `ExplorerQuery`, materialized views for analytics, and the Cipherscan adapter. Some queries need [the views to catch up](../architecture/explorer-plane.md). |
 
-On `main`, [PostgreSQL readers](#stateless-readers-on-postgresql) have a different set of roles. For example, `light-wallet` runs `zinder-query` for `ChainIndex` alongside lightwalletd on PostgreSQL. On RocksDB it runs only the lightwalletd reader.
+The `light-wallet` preset also serves native `ChainIndex` queries on [PostgreSQL](#stateless-readers-on-postgresql). On RocksDB it serves only lightwalletd.
 
 **Decide whether to keep full blocks before the first sync.** By default Zinder fetches mined transaction bodies from the node and checks them against the index. Add `--full-blocks` to store blocks and transaction bodies locally. Changing retention later requires a rebuild. See [disk requirements](#mainnet-disk) and [deployment settings](../reference/configuration.md#deployment-profiles).
 
 Use the `wallet` preset for public Slipstream endpoints. See [UTXO streaming and tip consistency](../reference/lightwalletd-compatibility.md#getaddressutxos-and-getaddressutxosstream).
 
 First sync time depends on writer cores, node throughput, and disk speed; see [Initial sync](initial-sync.md) and [Bulk catch-up resource tuning](bulk-catchup-resource-tuning.md).
+
+### Wallet verification
+
+A wallet can check a [historical tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) against a later block it trusts. Set `ZINDER_STORAGE__LIGHT_CLIENT_PROOFS=true` on the writer before indexing from genesis. To let wallets [verify shielded scans](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) too, also enable `--full-blocks` before the build.
+
+Serve these requests through [`ChainIndex`](../reference/configuration.md#deployment-profiles) with `wallet` or `explorer` on RocksDB, or `light-wallet` on PostgreSQL. Changing either storage setting requires a rebuild.
 
 <a id="choose-a-deployment"></a>
 
@@ -75,9 +81,11 @@ write endpoint. Leave ingest running while PostgreSQL recovers. Check that
 another block. If ingest exits with a lost fence, check for a competing
 writer before restarting it. See [PostgreSQL engine](../architecture/storage-backend.md#postgresql-engine).
 
-**Before restarting a v0.40.1 writer**, confirm that a populated store still has its `store_metadata` row. If it is missing, keep the writer stopped and preserve the database. Starting that release can erase existing rows. The [writer on `main`](../architecture/storage-backend.md#postgresql-engine) refuses to rebuild over those rows.
+**Before restarting a writer**, confirm that a populated store still has its `store_metadata` row. If it is missing, keep the writer stopped and preserve the database.
 
-The topology supports the `light-wallet` preset. In v0.40.1 it serves lightwalletd only. On `main`, its readers run `zinder-compat-lightwalletd` and a `zinder-query` that serves native `ChainIndex` reads from the canonical store and the writer's mempool tables, without `WalletIndex` ([Capabilities by preset](../reference/capabilities.md#capabilities-by-preset)). Under the `explorer` preset it runs only `zinder-explorer` for canonical `ExplorerQuery` reads, without materialized views or Cipherscan. Zinder refuses the `wallet` preset on `postgres`, because the wallet projection runs only on `rocksdb`. Use `rocksdb` for the `wallet` preset and for the full `explorer` preset.
+If a fork exceeds the configured reorg window, PostgreSQL readers refuse requests and close affected streams with [`REORG_WINDOW_EXCEEDED`](../reference/error-vocabulary.md#failed_precondition). The halt survives a restart and ends when the writer confirms the stored tip or commits a valid replacement.
+
+On PostgreSQL, [`light-wallet`](../reference/capabilities.md#capabilities-by-preset) serves lightwalletd and `ChainIndex`, including mempool queries. The `explorer` preset serves only canonical `ExplorerQuery` reads. Use RocksDB for `WalletIndex`, materialized views, or Cipherscan.
 
 A reader can face a managed load balancer without a reverse proxy beside it. Bind `compat.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `compat.public_status = true` to serve `GET /status` on that port, `compat.grpc_reflection = false` to keep the schema undiscoverable, `compat.trust_proxy_client_address = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.
 
@@ -166,7 +174,7 @@ Builds with less sort memory, and `--full-blocks` builds, have not been measured
 
 If you already run a synced archive Zebra node, use the `light-wallet` preset to serve a wallet on the same computer. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
 
-**Do not start a new sync with the personal Compose bundle from v0.40.1 through v0.41.1.** These files pin Zebra 7.3.0. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
+**Check the Zebra image in your Compose file.** Don’t start a new sync with Zebra 7.3.0. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
 
 ### Start Zinder with an existing node
 
@@ -283,14 +291,14 @@ Use this path to connect Zinder to an **existing, synced Testnet node**. You nee
      cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
    ```
 
-   With `wallet` or `explorer` on v0.40.1, also check the native service.
+   With `wallet` or `explorer`, also check the native service.
 
    ```bash
    grpcurl -plaintext -d '{}' 127.0.0.1:19102 \
-     zinder.v1.wallet.WalletQuery/ServerInfo
+     zinder.v1.chain.ChainIndex/ServerInfo
    ```
 
-   Look for `zcash-testnet` in `info.common.network` and `19` in `info.common.contractRevision`. For a build from `main`, call `zinder.v1.chain.ChainIndex/ServerInfo` instead. See [how to match client and server](../reference/integration-surfaces.md#match-your-client-to-the-server).
+   Look for `zcash-testnet` in `info.common.network` and [check that your client supports the server’s contract revision](../reference/integration-surfaces.md#match-your-client-to-the-server).
 
 <a id="build-from-source"></a>
 

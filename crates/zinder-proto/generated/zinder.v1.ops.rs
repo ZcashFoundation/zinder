@@ -700,6 +700,16 @@ pub enum ErrorReason {
     /// submitting the transaction. Resending it after the grpc-retry-pushback-ms
     /// delay is safe.
     ServedViewChanged = 62,
+    /// FAILED_PRECONDITION. The named height and hash do not identify a
+    /// block in this view. Recheck the anchor with the trusted source.
+    HistoryAnchorUnavailable = 66,
+    /// INVALID_ARGUMENT. Supply distinct leaf heights from Heartwood through
+    /// the anchor's parent and a complete anchor identity.
+    InvalidHistoryProofRequest = 67,
+    /// INVALID_ARGUMENT. Reduce the number of requested heights.
+    HistoryProofTooLarge = 68,
+    /// RESOURCE_EXHAUSTED. The proof reader is busy. Retry with backoff.
+    HistoryProofLimitReached = 69,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -774,6 +784,10 @@ impl ErrorReason {
             Self::BlockRangeAdmissionRefused => "BLOCK_RANGE_ADMISSION_REFUSED",
             Self::TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
             Self::ServedViewChanged => "SERVED_VIEW_CHANGED",
+            Self::HistoryAnchorUnavailable => "HISTORY_ANCHOR_UNAVAILABLE",
+            Self::InvalidHistoryProofRequest => "INVALID_HISTORY_PROOF_REQUEST",
+            Self::HistoryProofTooLarge => "HISTORY_PROOF_TOO_LARGE",
+            Self::HistoryProofLimitReached => "HISTORY_PROOF_LIMIT_REACHED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -853,6 +867,10 @@ impl ErrorReason {
             "BLOCK_RANGE_ADMISSION_REFUSED" => Some(Self::BlockRangeAdmissionRefused),
             "TRANSACTION_BODY_UNAVAILABLE" => Some(Self::TransactionBodyUnavailable),
             "SERVED_VIEW_CHANGED" => Some(Self::ServedViewChanged),
+            "HISTORY_ANCHOR_UNAVAILABLE" => Some(Self::HistoryAnchorUnavailable),
+            "INVALID_HISTORY_PROOF_REQUEST" => Some(Self::InvalidHistoryProofRequest),
+            "HISTORY_PROOF_TOO_LARGE" => Some(Self::HistoryProofTooLarge),
+            "HISTORY_PROOF_LIMIT_REACHED" => Some(Self::HistoryProofLimitReached),
             _ => None,
         }
     }

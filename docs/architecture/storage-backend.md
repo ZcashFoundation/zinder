@@ -36,20 +36,21 @@ changes its default.
 
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
-`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 8` versions its layout
-(`Canonical Schema v8`). Callers use domain operations; column family names and
+`canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 9` versions its layout
+(`Canonical Schema v9`). Callers use domain operations; column family names and
 keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
 (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
 authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
-Schema v8 separates compact hot indexes and unsealed recent blocks (in RocksDB)
+Schema v9 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
 under `<store_root>/segments/`:
 
 | Column family | Contents |
 | --- | --- |
-| `default` | Store control (`store_control`: identity, schema `v8`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
+| `default` | Store control (`store_control`: identity, schema `v9`, network, activation binding, retention, reorg window, manifest binding, READY evidence, cursor auth key) |
 | `block_header` | Fixed `184`-byte header (including `32`-byte `commitment_bytes`) keyed by height BE |
+| `light_client_proof` | One row per height when enabled. Stores the history leaf, internal nodes completed at that height, authorization root from NU5, and the solution if full blocks are absent. Before Heartwood only header material is needed. |
 | `block_hash_index` | `4`-byte height BE keyed by `32`-byte block hash |
 | `transaction_location` | `72`-byte location and serialized-transaction SHA-256 digest keyed by `32`-byte txid |
 | `live_tail_block` | Versioned `ZSLVTL01` (`V3`) record for unsealed heights `> sealed_tip`: pre-encoded `DEFAULT_RANGE` shielded wire payload, `PoolPresenceMask`, optional Tag-1/Tag-2 supplement, and optional `CanonicalBlockFacts` |
@@ -64,6 +65,64 @@ under `<store_root>/segments/`:
 | `block_spent_outputs` | The output each input of a block spends, without scripts, one row per block keyed by height BE (see [Spent outputs](#spent-outputs)) |
 | `block_spent_output_scripts` | The scripts of those outputs, in chunks keyed by height BE and chunk index BE |
 
+RocksDB schema 9 and PostgreSQL schema 12 add `light_client_proof`.
+Build a fresh canonical store and dependent projections when upgrading,
+even with proofs disabled. With `storage.light_client_proofs = false` the
+family or table stays empty. An enabled store binds proof retention to the
+canonical build. It checks each history commitment before publishing the
+block. A reorg replaces proof rows above the fork together with the blocks.
+The writer caches the peaks for the current tip. After a restart or reorg,
+it restores one peak per set bit in the surviving upgrade's leaf count.
+PostgreSQL checks the writer fence and the surviving block hash in the
+transaction that reads the peaks.
+
+Both engines check the schema version before they require the proof family
+or table. The RocksDB control record and construction manifest record the
+proof setting. An enabled build must have one row per retained height from
+genesis, with the same first and last heights as the header family.
+PostgreSQL enforces the genesis requirement in store metadata. An edge
+snapshot must match the new store's proof setting.
+
+Both readers check the named anchor before fetching proof material. A
+request can still use a retained view of an earlier branch. They deduplicate
+the heights needed across all paths and share the [history read limits](wallet-data-plane.md#verify-a-historical-tree-state).
+
+RocksDB uses a two-level index for `light_client_proof`. It can read a
+small index partition instead of the entire index of each file a path
+touches. The family has a row at every retained height, so it needs no
+membership filter.
+
+Most historical leaves see little reuse. A row completing a subtree of
+at least 2,048 blocks can serve many paths. RocksDB reads those rows in
+one sorted batch that can populate the existing block cache. It reads
+the remaining rows in a second batch that can reuse cached blocks but
+adds none. When free space is at or below 16 MiB or one eighth of the
+cache, whichever is larger, one batch reads all rows without adding any.
+This check counts evictable blocks as occupied space. On a busy reader
+the cache can remain full indefinitely. Such readers, and all readers
+with at most 16 MiB of cache, rely on the smaller index reads alone.
+There is no reserved proof cache. Concurrent reads can still evict
+wallet data.
+
+PostgreSQL pipelines the branch check, headers, proof rows, and raw
+block locations in one repeatable-read transaction. On Mainnet and
+Testnet both writers require 1,344-byte Equihash solutions in lean proof
+rows. PostgreSQL returns them only for rows that supply a committing
+header. The reader checks the length of
+every shorter row against the encoded solution length. Regtest returns
+complete rows because its header producers use two solution sizes.
+
+With full blocks enabled, both readers reconstruct the consensus header
+from the raw block. A settled read starts with at most 1,491 bytes of an
+uncompressed frame or 131,104 bytes of a zstd frame, including the frame
+length. If a valid compressed prefix cannot yield the header, the reader
+checks the complete frame. A matching block hash authenticates the header
+alone. PostgreSQL separately caches up to 16 checked settled headers by
+segment and block identity, so repeated proofs can reuse activation headers
+without fetching the same object ranges. A later body read still requires
+full verification. Up to four header decoders run at once per reader cache.
+A cancelled request retains its decoder slot until the worker finishes.
+
 `ZSLVTL01` records in the header whether the supplement has a fee wider
 than the lightwalletd `u32` field (`1 << 4`) and whether Tag 1 carries
 post-quantum transparent inputs or outputs (`1 << 3`). A shielded read
@@ -77,8 +136,8 @@ the transaction has a post-quantum input or a lockbox deposit, by the lists of
 them. Earlier transactions have no presence byte, and the codec refuses these
 facts on them and refuses a present but empty list pair.
 
-At `READY` publication, fresh construction stages SSTs for the seven bulk
-families (`block_hash_index`, `block_header`, `live_tail_block`,
+At `READY` publication, fresh construction stages SSTs for the eight bulk
+families (`block_hash_index`, `block_header`, `light_client_proof`, `live_tail_block`,
 `live_tail_raw_block`, `settled_segment_index`, `transaction_location`,
 `tree_state_checkpoint`), verifies `canonical-construction-manifest.v2.json`
 (`CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION = 2`), and verifies zero
@@ -86,7 +145,7 @@ initial rows across the six post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`,
 `block_spent_outputs`, `block_spent_output_scripts`).
 
-Canonical Schema v8 retains the `72`-byte value for each `32`-byte transaction
+Canonical Schema v9 retains the `72`-byte value for each `32`-byte transaction
 ID in `transaction_location`: `4`-byte big-endian block height, `32`-byte block
 hash, `4`-byte big-endian transaction index, and the `32`-byte SHA-256 digest of
 the exact serialized transaction bytes. A location lookup returns this digest
@@ -200,6 +259,29 @@ reopen, crash recovery cleans stale `segments/.staging` files and any
 unreferenced segment files, then resynchronizes `segments-manifest.json` from
 `settled_segment_index`. [Chain ingestion](chain-ingestion.md) describes
 construction and following.
+
+### Compact witness reads
+
+A reader with full blocks and light-client proofs can serve
+[authenticated shielded scans](wallet-data-plane.md#authenticate-a-shielded-scan).
+There is no additional persisted witness or writer setting. The existing
+canonical commit publishes the proof row and raw block together, including
+during a suffix replacement.
+
+For each page, RocksDB reads the proof rows in one sorted batch without
+filling the block cache. PostgreSQL reads them in height order and checks
+the pinned branch in the same repeatable-read transaction. The first
+history node at each height supplies the block identity and per-pool
+transaction counts. Blocks with no shielded activity require no raw read.
+
+The reader loads consecutive missing blocks in batches of up to eight,
+allowing at most 32 MiB of raw block payload per page. Hashing and
+decompression run off the asynchronous worker threads. A reader shares
+up to 16 MiB of transaction opening bytes across its published views,
+evicting the least recently used entries first. The cache starts empty.
+Each lookup takes the height and hash from a freshly pinned history leaf.
+A hit can skip reading the raw block. It cannot replace pin validation,
+provide the pool roots, or answer for a different block at that height.
 
 ### External settled segments and cache
 
@@ -326,11 +408,14 @@ each stride.
   the stride. This lets the writer start serving after an upgrade or restore
   without first reading all shielded payloads. If any file lacks kernel
   verification, the writer scans the stride before readiness.
-- `RocksDbCanonicalStore::open_ready` scans unrecorded strides synchronously
-  for the ingest probe, edge snapshot export, and bootstrap. Export signs a
-  fresh checkpoint without the source's record, so it scans every stride
-  before signing. Cold checkpoint admission and certification ignore the
-  record and always scan all strides.
+- The ingest probe checks the READY publication and every referenced segment
+  on one read-only handle. It applies the rolling checks and scans unrecorded
+  strides synchronously. It leaves the verification record and derived
+  manifest unchanged, so probing does not advance the rotation.
+- Edge snapshot export and bootstrap also scan unrecorded strides
+  synchronously. Export signs a fresh checkpoint without the source's record,
+  so it scans every stride before signing. Cold checkpoint admission and
+  certification ignore the record and always scan all strides.
 
 If admission cannot replace the record, it removes the stale file. Failure
 to remove it or sync the directory stops admission, since reusing old scan
@@ -846,7 +931,7 @@ read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
 differ from what the process expects:
 
-- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 8`);
+- the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 9`);
 - the canonical replay format (`5`) and facts digest (`5`), which canonical
   READY evidence records. The wallet store's control record binds them as
   `REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION` and
@@ -859,11 +944,11 @@ differ from what the process expects:
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
 
-Canonical Schema v8 requires all 13 data column families plus `default` listed
+Canonical Schema v9 requires all 15 data column families plus `default` listed
 above, `canonical-construction-manifest.v2.json`, and `segments-manifest.json`
 together with every `settled_segment_index`-referenced external segment file
 (`ZSHRNG02`, plus `ZSTSUP01` and `ZSBLKB01` according to the admitted
-modules). The construction manifest must bind the same raw-blob retention and
+modules). The construction manifest must bind the same raw-blob and proof retention and
 build plan as the control record and carry evidence for the full family
 inventory, including zero-row checks on post-publication families (`chain_epoch`,
 `chain_event`, `mempool_event`, `displaced_block_facts`, `block_spent_outputs`,
@@ -933,7 +1018,7 @@ canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
 database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
-`CANONICAL_SCHEMA_FORMAT_VERSION` (11). The probe, reader, writer, and builder
+`CANONICAL_SCHEMA_FORMAT_VERSION` (12). The probe, reader, writer, and builder
 refuse other versions before any schema change or lease acquisition.
 The required `canonical_writer_reorg_halt` table keeps a deep-fork halt
 across a writer restart or lease takeover. A missing table fails the read.
@@ -945,7 +1030,8 @@ store and any dependent projections. Keep the previous schema, segment
 blobs, and projections together for rollback. Schedule downtime to drain
 traffic, switch the writer and readers together, and check readiness before
 restoring traffic. Roll back by switching all roles to the previous binaries
-and their matching stores. RocksDB deployments keep their current stores.
+and their matching stores. RocksDB deployments also need a fresh
+store for canonical schema 9.
 
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.

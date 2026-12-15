@@ -125,6 +125,7 @@ pub(crate) async fn epoch_block(
     let block_id = within_wallet_query_deadline(
         "BlockIdBySelector",
         chain_client.block_id_by_selector(Request::new(BlockSelectorRequest {
+            include_consensus_header: false,
             selector: Some(BlockSelector {
                 selector: Some(selector),
             }),

@@ -17,8 +17,6 @@ Check which privacy services your wallet supports. Entering a [public server add
 
 If a payment is missing, [check how far the PIR service has synced](../runbooks/private-wallet-lookup.md) before retrying. A lookup without PIR can reveal the address or transaction ID.
 
-The `zinder pir check` command compares coverage in v0.41.0 and is unavailable in v0.40.1.
-
 <a id="hide-your-ip-address-from-the-wallet-server"></a>
 <a id="use-ohttp-for-wallet-sync"></a>
 
@@ -28,4 +26,4 @@ The `zinder pir check` command compares coverage in v0.41.0 and is unavailable i
 
 Check the PIR connection separately because the [sync gateway](../runbooks/oblivious-http-gateway.md) doesn’t route PIR requests. [Tor](../runbooks/tor-onion-service.md#privacy-boundary-matrix) can also hide your IP address from the destination.
 
-Before offering OHTTP to wallets, [test your public route](../runbooks/oblivious-http-gateway.md#qualify-a-route). The v0.40.1 Testnet check used a simulated relay.
+Before offering OHTTP to wallets, [test your public route](../runbooks/oblivious-http-gateway.md#qualify-a-route). The Testnet check used a simulated relay.

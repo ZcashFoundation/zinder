@@ -40,11 +40,12 @@ use zinder_proto::{
     wire::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message},
 };
 use zinder_query::{
-    ArtifactKey, ChainEpochHold, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction,
-    QueryError, StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
-    TransactionStatus, TransactionsInOrder, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, WalletQueryApi,
-    WalletServingQuery, parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
+    ArtifactKey, ChainEpochHold, EncodedCompactBlockRangeRead,
+    MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError, StorageReadError,
+    SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus, TransactionsInOrder,
+    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
+    TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery,
+    parse_transparent_lock, parse_transparent_lookup, status_from_query_error,
 };
 use zinder_runtime::{Readiness, RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{NodeCapability, SourceError, TransparentReceiver, parse_transparent_receiver};
@@ -756,29 +757,13 @@ where
             };
         }
         // A captured view goes back as the fallback, so it holds its epoch
-        // until the fallback read ends too.
-        let (read_at, at_epoch_id, fallback_view) = match view {
-            ChunkView::Captured(view) => {
-                (view.chain_epoch, Some(view.id), ChunkView::Captured(view))
-            }
-            ChunkView::Current => {
-                let epoch = match self.capture_ephemeral_view().await {
-                    Ok(view) => view.chain_epoch,
-                    Err(status) => {
-                        return EncodedChunkReadOutcome::Failed {
-                            read_duration: None,
-                            failure: ChunkReadFailure::Failed(status),
-                        };
-                    }
-                };
-                if !view_reaches(&epoch, request.range) {
-                    return EncodedChunkReadOutcome::Failed {
-                        read_duration: None,
-                        failure: ChunkReadFailure::TipBelowChunk(epoch),
-                    };
-                }
-                (epoch, None, ChunkView::Current)
-            }
+        // until the fallback read ends too. A current read checks its reach
+        // at the epoch it reads, which the query names in its answer, so a
+        // tip lowered under the read ends the chunk as below the tip rather
+        // than as missing rows.
+        let (at_epoch_id, fallback_view) = match view {
+            ChunkView::Captured(view) => (Some(view.id), ChunkView::Captured(view)),
+            ChunkView::Current => (None, ChunkView::Current),
         };
         let started_at = Instant::now();
         let outcome = self
@@ -786,7 +771,16 @@ where
             .await;
         let read_duration = started_at.elapsed();
         match outcome {
-            Ok(Some(range)) => {
+            Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange { chain_epoch })) => {
+                EncodedChunkReadOutcome::Failed {
+                    read_duration: None,
+                    failure: ChunkReadFailure::TipBelowChunk(chain_epoch),
+                }
+            }
+            Ok(Some(EncodedCompactBlockRangeRead::Read {
+                chain_epoch: read_at,
+                range,
+            })) => {
                 if cancel.load(Ordering::Acquire) {
                     EncodedChunkReadOutcome::Failed {
                         read_duration: Some(read_duration),

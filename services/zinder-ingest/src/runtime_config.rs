@@ -85,6 +85,9 @@ pub struct IngestRuntimeConfig {
     pub segment_store: Option<zinder_runtime::ResolvedSegmentStoreSettings>,
     /// Optional raw-byte blob write policy for canonical ingest.
     pub raw_blob_policy: RawBlobPolicy,
+    /// Whether the canonical store keeps consensus headers and history-proof
+    /// rows (`storage.light_client_proofs`).
+    pub light_client_proofs: bool,
     /// Number of near-tip blocks the canonical store keeps replaceable by a
     /// reorg.
     pub reorg_window_blocks: u32,

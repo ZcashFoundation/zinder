@@ -1,5 +1,8 @@
 //! Remote gRPC implementation of the chain-index contract.
 
+#[cfg(feature = "history-proofs")]
+mod authenticated_scan;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -1038,6 +1041,74 @@ impl RemoteChainIndex {
         server_info_from_message(self.network, wallet_info, self.required.as_deref())
     }
 
+    async fn history_proof_with_epoch(
+        &self,
+        anchor: BlockId,
+        heights: &[BlockHeight],
+        at_epoch: Option<ChainEpochPin>,
+        required: &[Capability],
+    ) -> Result<(ChainEpoch, crate::HistoryProof), IndexerError> {
+        crate::chain_index::check_history_heights(anchor, heights)?;
+        let admitted = self.require_capabilities_channel(required).await?;
+        let (_, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                required,
+                chain::HistoryProofRequest {
+                    anchor: Some(chain::BlockId {
+                        height: anchor.height.value(),
+                        block_hash: encode_rpc_block_hash_hex(anchor.hash),
+                    }),
+                    leaf_heights: heights.iter().map(|height| height.value()).collect(),
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                },
+                async |client, request| {
+                    client
+                        .chain
+                        .max_decoding_message_size(zinder_proto::MAX_HISTORY_PROOF_RESPONSE_BYTES)
+                        .history_proof(request)
+                        .await
+                },
+            )
+            .await
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let response = response.into_inner();
+        let epoch =
+            chain_epoch_from_chain_view_with_pin(self.network, at_epoch, response.chain_view)?;
+        if anchor.height > epoch.visible_tip_height
+            || (anchor.height == epoch.visible_tip_height && anchor.hash != epoch.visible_tip_hash)
+        {
+            return Err(IndexerError::malformed(
+                "history_proof.anchor",
+                "anchor outside the served chain view",
+            ));
+        }
+        zinder_proto::wire::decode_history_proof(response.epochs)
+            .map(|proof| (epoch, proof))
+            .map_err(|error| IndexerError::malformed("history_proof", error.to_string()))
+    }
+
+    #[cfg(feature = "history-proofs")]
+    async fn verified_states_in_view(
+        &self,
+        heights: &[BlockHeight],
+        anchor: &crate::HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
+        const REQUIRED: &[Capability] = &[
+            Capability::HistoryProof,
+            Capability::TreeState,
+            Capability::VisibleTipPin,
+        ];
+        let (epoch, proof) = self
+            .history_proof_with_epoch(anchor.block(), heights, at_epoch, REQUIRED)
+            .await?;
+        anchor
+            .verify_states_in_view(self, epoch.pin(), heights, proof)
+            .await
+    }
+
     /// Reads one request-sized batch of outpoint spend statuses.
     async fn transparent_outpoint_spend_status_batch(
         &self,
@@ -1270,6 +1341,7 @@ impl ChainIndex for RemoteChainIndex {
             .read_pinned_rpc(
                 at_epoch.is_some(),
                 chain::BlockSelectorRequest {
+                    include_consensus_header: false,
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
                     at_visible_tip: at_epoch.map(chain_epoch_pin_message),
@@ -1290,6 +1362,7 @@ impl ChainIndex for RemoteChainIndex {
             .read_pinned_rpc(
                 at_epoch.is_some(),
                 chain::BlockSelectorRequest {
+                    include_consensus_header: false,
                     selector: Some(block_selector_to_message(selector)?),
                     at_epoch_id: None,
                     at_visible_tip: at_epoch.map(chain_epoch_pin_message),
@@ -1299,6 +1372,100 @@ impl ChainIndex for RemoteChainIndex {
             .await
             .map_err(|failure| self.map_slot_rpc_failure(failure))?;
         block_header_from_selector_response(self.network, at_epoch, selector, response.into_inner())
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<Vec<u8>, IndexerError> {
+        let required = pinned_capabilities(&[Capability::ConsensusHeader], at_epoch.is_some());
+        let admitted = self.require_capabilities_channel(&required).await?;
+        let (_, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                &required,
+                chain::BlockSelectorRequest {
+                    selector: Some(block_selector_to_message(selector)?),
+                    include_consensus_header: true,
+                    at_epoch_id: None,
+                    at_visible_tip: at_epoch.map(chain_epoch_pin_message),
+                },
+                async |mut client, request| client.chain.block_header_by_selector(request).await,
+            )
+            .await
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        let mut response = response.into_inner();
+        let field = "block_header.consensus_header";
+        let bytes = response
+            .block_header
+            .as_mut()
+            .and_then(|header| header.consensus_header.take())
+            .ok_or_else(|| IndexerError::malformed(field, "requested header absent"))?;
+        let header =
+            block_header_from_selector_response(self.network, at_epoch, selector, response)?;
+        let checked = zinder_core::history::consensus_header_from_block(
+            &zinder_core::BlockHeaderArtifact::from_header(header),
+            &bytes,
+        )
+        .map_err(|error| IndexerError::malformed(field, error.to_string()))?;
+        if checked.len() != bytes.len() {
+            return Err(IndexerError::malformed(
+                field,
+                "trailing bytes in consensus header",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn history_proof(
+        &self,
+        anchor: BlockId,
+        heights: &[BlockHeight],
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<crate::HistoryProof, IndexerError> {
+        let required = pinned_capabilities(&[Capability::HistoryProof], at_epoch.is_some());
+        self.history_proof_with_epoch(anchor, heights, at_epoch, &required)
+            .await
+            .map(|(_, proof)| proof)
+    }
+
+    #[cfg(feature = "history-proofs")]
+    async fn authenticated_scan(
+        &self,
+        range: BlockHeightRange,
+        anchor: &crate::HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<crate::AuthenticatedScan, IndexerError> {
+        let heights = crate::history::scan_boundaries(range)?;
+        anchor.check_request(self.network, &heights)?;
+        match self.scan_in_view(range, heights, anchor, at_epoch).await {
+            Err(IndexerError::ChainEpochPinUnavailable) if at_epoch.is_none() => {
+                self.scan_in_view(range, heights, anchor, None).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    #[cfg(feature = "history-proofs")]
+    async fn verified_tree_states_at(
+        &self,
+        heights: &[BlockHeight],
+        anchor: &crate::HistoryAnchor,
+        at_epoch: Option<ChainEpochPin>,
+    ) -> Result<Vec<crate::VerifiedTreeState>, IndexerError> {
+        anchor.check_request(self.network, heights)?;
+        // A failed pin invalidates every state in the batch, including any
+        // reads that finished before expiry. The anchor stays fixed.
+        match self
+            .verified_states_in_view(heights, anchor, at_epoch)
+            .await
+        {
+            Err(IndexerError::ChainEpochPinUnavailable) if at_epoch.is_none() => {
+                self.verified_states_in_view(heights, anchor, None).await
+            }
+            outcome => outcome,
+        }
     }
 
     async fn compact_block_at(
@@ -4480,6 +4647,7 @@ mod tests {
         chain::BlockHeaderResponse {
             chain_view: Some(chain_view),
             block_header: Some(chain::BlockHeader {
+                consensus_header: None,
                 block_id: Some(block_id),
                 previous_block_hash: "55".repeat(32),
                 merkle_root_hash: "66".repeat(32),

@@ -480,6 +480,7 @@ impl NodelessQuery {
         let header = ChainIndexService::block_header_by_selector(
             &self.adapter,
             Request::new(chain::BlockSelectorRequest {
+                include_consensus_header: false,
                 selector: Some(chain::BlockSelector {
                     selector: Some(chain::block_selector::Selector::Height(height.value())),
                 }),

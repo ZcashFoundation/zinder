@@ -83,6 +83,7 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
             | QueryError::TransactionBodyReadTimedOut
             | QueryError::Node(SourceError::NodeRateLimited { .. })
             | QueryError::TreeStateReplayLimitReached { .. }
+            | QueryError::HistoryProofLimitReached
     ) {
         RetryPushback::Backoff.apply(status)
     } else {
@@ -97,6 +98,8 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
 fn typed_detail_for(error: &QueryError) -> ErrorDetails {
     match error {
         QueryError::InvalidBlockRange { .. }
+        | QueryError::InvalidHistoryProofRequest
+        | QueryError::HistoryProofTooLarge
         | QueryError::BlockRangeTooLarge { .. }
         | QueryError::SubtreeRootRangeTooLarge { .. }
         | QueryError::ChainEventCursorInvalid { .. }
@@ -107,6 +110,7 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         | QueryError::TransparentOutpointCountOutOfRange { .. }
         | QueryError::BroadcastTransactionTooLarge { .. } => bad_request_details(error),
         QueryError::EndpointCapabilityUnavailable { .. }
+        | QueryError::HistoryAnchorUnavailable
         | QueryError::ChainEventCursorExpired { .. }
         | QueryError::ChainEventStoreReplaced { .. }
         | QueryError::ResnapshotRequired { .. }
@@ -128,6 +132,19 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
 )]
 fn bad_request_details(error: &QueryError) -> ErrorDetails {
     match error {
+        QueryError::InvalidHistoryProofRequest => ErrorDetails::with_bad_request(vec![
+            FieldViolation::new("anchor", "use a trusted height and block hash"),
+            FieldViolation::new(
+                "leaf_heights",
+                "supply distinct heights from Heartwood through the anchor's parent",
+            ),
+        ]),
+        QueryError::HistoryProofTooLarge => {
+            ErrorDetails::with_bad_request(vec![FieldViolation::new(
+                "leaf_heights",
+                "request fewer heights per proof",
+            )])
+        }
         QueryError::InvalidBlockRange {
             start_height,
             end_height,
@@ -199,6 +216,11 @@ fn bad_request_details(error: &QueryError) -> ErrorDetails {
 )]
 fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
     match error {
+        QueryError::HistoryAnchorUnavailable => ErrorDetails::with_precondition_failure_violation(
+            "HISTORY_ANCHOR_UNAVAILABLE",
+            "anchor",
+            "the selected chain view does not contain this height and hash",
+        ),
         QueryError::EndpointCapabilityUnavailable { capability } => {
             ErrorDetails::with_precondition_failure_violation(
                 "ENDPOINT_CAPABILITY_UNAVAILABLE",
@@ -267,6 +289,42 @@ mod tests {
     use zinder_core::{BlockHeight, MAX_SUBTREE_ROOTS_PER_REQUEST};
 
     use super::*;
+
+    #[test]
+    fn history_proof_refusals_carry_field_or_anchor_details_and_backoff() {
+        let invalid = status_from_query_error(&QueryError::InvalidHistoryProofRequest);
+        let large = status_from_query_error(&QueryError::HistoryProofTooLarge);
+        for status in [invalid, large] {
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(
+                status
+                    .get_error_details()
+                    .bad_request()
+                    .is_some_and(|details| {
+                        details
+                            .field_violations
+                            .iter()
+                            .any(|violation| violation.field == "leaf_heights")
+                    })
+            );
+        }
+        let missing = status_from_query_error(&QueryError::HistoryAnchorUnavailable);
+        assert_eq!(missing.code(), Code::FailedPrecondition);
+        assert!(
+            missing
+                .get_error_details()
+                .precondition_failure()
+                .is_some_and(|details| {
+                    details.violations.iter().any(|violation| {
+                        violation.subject == "anchor"
+                            && violation.r#type == "HISTORY_ANCHOR_UNAVAILABLE"
+                    })
+                })
+        );
+        let busy = status_from_query_error(&QueryError::HistoryProofLimitReached);
+        assert_eq!(busy.code(), Code::ResourceExhausted);
+        assert!(busy.metadata().contains_key("grpc-retry-pushback-ms"));
+    }
 
     /// A changed compact-range tail travels as `CHAIN_EPOCH_PIN_UNAVAILABLE`
     /// whose metadata reports the header epoch's settled tip.

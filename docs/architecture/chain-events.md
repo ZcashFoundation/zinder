@@ -2,8 +2,7 @@
 
 Use chain events to keep a wallet or payment service in sync. Each event identifies the blocks that changed. If a fork replaces blocks, it also tells you what to undo. Save the cursor with your changes so you can resume after a disconnect.
 
-- **[v0.40.1](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/architecture/chain-events.md#start-a-stream)** serves `WalletQuery.ChainEvents`.
-- **`main`** serves `ChainIndex.ChainEvents` and the address-filtered `WalletIndex.TransparentAddressChainEvents`. When moving to revision 21, [replace earlier cursors](../reference/integration-surfaces.md#match-your-client-to-the-server).
+Use `ChainIndex.ChainEvents` for the whole chain or `WalletIndex.TransparentAddressChainEvents` to follow specific transparent addresses.
 
 Ingest records each event in the same atomic write as the blocks. Fetch the [block data](wallet-data-plane.md) separately.
 
@@ -86,7 +85,7 @@ A payment service can miss a deposit if it finishes a scan and then subscribes t
 <details>
 <summary>Try it on a local server with grpcurl and jq</summary>
 
-Use the `wallet` preset on `main` with reflection enabled. These commands watch the visible chain without changing it.
+Use the `wallet` preset with reflection enabled. These commands watch the visible chain without changing it.
 
 ```bash
 server=127.0.0.1:9102

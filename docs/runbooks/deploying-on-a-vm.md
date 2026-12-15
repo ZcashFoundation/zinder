@@ -218,7 +218,9 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
-**Moving from v0.40.1 to `main` requires a rebuild.** Keep the old stores for rollback. Build the canonical store on fresh storage, then rebuild the wallet projection and any Explorer views. On PostgreSQL, start with a fresh database or schema and upgrade the writer before the readers. [Upgrade native clients and replace saved event cursors](../reference/integration-surfaces.md#match-your-client-to-the-server) before resuming traffic.
+When the canonical layout changes, build a fresh store and its dependent projections even if [wallet verification](deploying.md#wallet-verification) is disabled. Keep the old binaries and matching stores for rollback. On [PostgreSQL](../architecture/storage-backend.md#postgresql-engine), drain traffic and switch all readers and the writer together.
+
+If an upgrade invalidates event cursors, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking.
 
 Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
 
@@ -389,14 +391,14 @@ keeps the dependent units waiting during the automatic retry. The first sync
 can take hours. While a service is syncing, systemd shows it as `activating`.
 Check progress using [Initial sync](initial-sync.md).
 
-The native check below uses `WalletQuery` from v0.40.1. On `main`, replace its method path with `zinder.v1.chain.ChainIndex/ServerInfo`. [Check your API version](../reference/integration-surfaces.md#match-your-client-to-the-server) if the call returns `UNIMPLEMENTED`.
+If the native check returns `UNIMPLEMENTED`, [check which services your endpoint offers](../reference/integration-surfaces.md#match-your-client-to-the-server).
 
 ```bash
 systemctl status 'zinder-native-*'
 for port in 9105 9110 9106 9107; do
   /usr/local/bin/zinder healthcheck --ready --addr "127.0.0.1:$port"
 done
-grpcurl -plaintext -d '{}' 127.0.0.1:9102 zinder.v1.wallet.WalletQuery/ServerInfo
+grpcurl -plaintext -d '{}' 127.0.0.1:9102 zinder.v1.chain.ChainIndex/ServerInfo
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 

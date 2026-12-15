@@ -8,12 +8,14 @@ use rust_rocksdb::{
 use zinder_core::{
     BlockHeight, BlockId, CanonicalHistoryBounds, Network, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,
+    history::HistoryTree,
 };
 
 use crate::{
-    BoundedRocksDbOpen, RawBlobRetention, RocksDbIoMode, RocksDbOpenRole, RocksDbResourceBudget,
-    StoreRole, build_block_based_table_factory, build_point_lookup_block_based_table_factory,
-    keep_blocks_of_dropped_table_files, kv::build_uncached_block_based_table_factory,
+    BoundedRocksDbOpen, RawBlobRetention, RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole,
+    RocksDbResourceBudget, StoreRole, build_block_based_table_factory,
+    build_point_lookup_block_based_table_factory, keep_blocks_of_dropped_table_files,
+    kv::{build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory},
     open_bounded_rocksdb, open_bounded_rocksdb_read_only_probe,
 };
 
@@ -30,6 +32,7 @@ use super::{
     control::{
         ActivationScheduleBinding, ControlRevisions, DecodedStoreControl, decode_store_control,
         encode_building_store_control, encode_ready_store_control_with_revisions,
+        validate_store_control_header,
     },
     event_lifecycle::{
         PROJECTION_BUILD_LEASE_GENERATION_KEY, RETENTION_FLOOR_KEY, is_projection_build_lease_key,
@@ -51,7 +54,9 @@ use super::{
             SegmentStoreContext, read_all_settled_segment_entries, segment_modules_for_stored_set,
             sync_segments_manifest_from_db, verify_cold_segments_and_manifest,
         },
-        verification_record::{UnvouchedPayloads, verify_primary_segments_into_cache},
+        verification_record::{
+            UnvouchedPayloads, verify_primary_segments_into_cache, verify_probe_segments_into_cache,
+        },
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -213,6 +218,7 @@ pub(super) const MEMPOOL_EVENT_COLUMN_FAMILY: &str = "mempool_event";
 pub(super) const DISPLACED_BLOCK_FACTS_COLUMN_FAMILY: &str = "displaced_block_facts";
 pub(super) const BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY: &str = "block_spent_outputs";
 pub(super) const BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY: &str = "block_spent_output_scripts";
+pub(super) const LIGHT_CLIENT_PROOF_COLUMN_FAMILY: &str = "light_client_proof";
 
 #[derive(Clone)]
 pub(super) struct CanonicalStoreAdmissionExpectation {
@@ -220,6 +226,8 @@ pub(super) struct CanonicalStoreAdmissionExpectation {
     activations: ActivationAdmission,
     allow_schedule_update: bool,
     stored_data: StoredDataAdmission,
+    /// Exact light-client proof retention, or `None` to admit either.
+    light_client_proofs: Option<bool>,
     reorg_policy: ReorgPolicyAdmission,
 }
 
@@ -262,6 +270,7 @@ impl CanonicalStoreAdmissionExpectation {
             activations: ActivationAdmission::NodeObserved(activations.clone()),
             allow_schedule_update: false,
             stored_data,
+            light_client_proofs: None,
             reorg_policy: ReorgPolicyAdmission::Exact(reorg_policy),
         }
     }
@@ -278,6 +287,7 @@ impl CanonicalStoreAdmissionExpectation {
             activations: ActivationAdmission::WriterAdmitted,
             allow_schedule_update: false,
             stored_data,
+            light_client_proofs: None,
             reorg_policy: ReorgPolicyAdmission::Exact(reorg_policy),
         }
     }
@@ -295,6 +305,7 @@ impl CanonicalStoreAdmissionExpectation {
             ),
             allow_schedule_update: false,
             stored_data: StoredDataAdmission::Exact(build_plan.raw_blob_retention()),
+            light_client_proofs: Some(build_plan.light_client_proofs()),
             reorg_policy: ReorgPolicyAdmission::Exact(effective_reorg_policy),
         }
     }
@@ -308,6 +319,12 @@ impl CanonicalStoreAdmissionExpectation {
             stored_set.require(path, requirements)?;
         }
         Ok(())
+    }
+
+    /// Refuses a store whose persisted light-client proof retention differs.
+    pub(super) const fn requiring_light_client_proofs(mut self, enabled: bool) -> Self {
+        self.light_client_proofs = Some(enabled);
+        self
     }
 
     pub(super) fn allowing_schedule_update(mut self) -> Self {
@@ -365,6 +382,10 @@ pub struct RocksDbCanonicalStore {
     pub(super) segment_cache: Arc<SettledSegmentReaderCache>,
     /// Contiguous ascending settled-segment entries cached in memory for `O(log N)` routing.
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
+    /// The ZIP 221 tree through the visible tip, kept by the last verified
+    /// live commit so the next append does not reread its peaks. Valid only
+    /// while its block is still the visible tip.
+    pub(super) light_client_history: Option<(BlockId, HistoryTree)>,
     pending_admission: Option<Box<PendingAdmission>>,
     payload_scan: Option<DeferredPayloadScanHandle>,
 }
@@ -418,6 +439,7 @@ impl RocksDbCanonicalStore {
             sealed_segments,
             pending_admission: None,
             payload_scan: None,
+            light_client_history: None,
         }
     }
 
@@ -465,6 +487,34 @@ impl RocksDbCanonicalStore {
         )
     }
 
+    /// Opens like [`Self::open_ready`] and also requires the exact persisted
+    /// light-client proof retention before the primary is opened.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "exact admission names every construction-fixed policy"
+    )]
+    pub fn open_ready_with_light_client_proofs(
+        path: &Path,
+        expected_network_upgrade_activations: &NetworkUpgradeActivations,
+        expected_raw_blob_retention: RawBlobRetention,
+        expected_reorg_policy: super::CanonicalReorgPolicy,
+        resource_budget: RocksDbResourceBudget,
+        light_client_proofs: bool,
+    ) -> Result<Self, CanonicalStoreError> {
+        let expectation = CanonicalStoreAdmissionExpectation::from_activations(
+            expected_network_upgrade_activations,
+            StoredDataAdmission::Exact(expected_raw_blob_retention),
+            expected_reorg_policy,
+        )
+        .requiring_light_client_proofs(light_client_proofs);
+        Self::open_ready_with_expectation(
+            path,
+            &expectation,
+            resource_budget,
+            UnvouchedPayloads::Stream,
+        )
+    }
+
     /// Opens the primary as the canonical writer, admits the node's current
     /// schedule as a writer-owned future-only revision, and raises the
     /// effective reorg window to `reorg_policy` when it is larger.
@@ -485,16 +535,80 @@ impl RocksDbCanonicalStore {
         reorg_policy: super::CanonicalReorgPolicy,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, CanonicalStoreError> {
-        let expectation = CanonicalStoreAdmissionExpectation::from_activations(
+        let expectation = Self::writer_expectation(
+            observed_activations,
+            expected_raw_blob_retention,
+            reorg_policy,
+        );
+        Self::open_ready_as_writer(
+            path.as_ref(),
+            observed_activations,
+            reorg_policy,
+            resource_budget,
+            &expectation,
+        )
+    }
+
+    /// Opens the primary as the canonical writer like
+    /// [`Self::open_ready_with_network_upgrade_schedule`], and also requires
+    /// the store to retain light-client proofs exactly when
+    /// `light_client_proofs` is set.
+    ///
+    /// The retention check runs during the read-only admission probe, so a
+    /// mismatched store is refused before any schedule, reorg-window, or
+    /// segment change. Proof retention is fixed at construction; changing it
+    /// needs a rebuild.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the writer open names every construction-fixed policy it must admit exactly"
+    )]
+    pub fn open_ready_for_writer(
+        path: impl AsRef<Path>,
+        observed_activations: &NetworkUpgradeActivations,
+        expected_raw_blob_retention: RawBlobRetention,
+        reorg_policy: super::CanonicalReorgPolicy,
+        resource_budget: RocksDbResourceBudget,
+        light_client_proofs: bool,
+    ) -> Result<Self, CanonicalStoreError> {
+        let expectation = Self::writer_expectation(
+            observed_activations,
+            expected_raw_blob_retention,
+            reorg_policy,
+        )
+        .requiring_light_client_proofs(light_client_proofs);
+        Self::open_ready_as_writer(
+            path.as_ref(),
+            observed_activations,
+            reorg_policy,
+            resource_budget,
+            &expectation,
+        )
+    }
+
+    fn writer_expectation(
+        observed_activations: &NetworkUpgradeActivations,
+        expected_raw_blob_retention: RawBlobRetention,
+        reorg_policy: super::CanonicalReorgPolicy,
+    ) -> CanonicalStoreAdmissionExpectation {
+        CanonicalStoreAdmissionExpectation::from_activations(
             observed_activations,
             StoredDataAdmission::Exact(expected_raw_blob_retention),
             reorg_policy,
         )
         .allowing_schedule_update()
-        .allowing_reorg_policy_raise();
+        .allowing_reorg_policy_raise()
+    }
+
+    fn open_ready_as_writer(
+        path: &Path,
+        observed_activations: &NetworkUpgradeActivations,
+        reorg_policy: super::CanonicalReorgPolicy,
+        resource_budget: RocksDbResourceBudget,
+        expectation: &CanonicalStoreAdmissionExpectation,
+    ) -> Result<Self, CanonicalStoreError> {
         let mut store = Self::open_ready_with_expectation(
-            path.as_ref(),
-            &expectation,
+            path,
+            expectation,
             resource_budget,
             UnvouchedPayloads::DeferKernelVerified,
         )?;
@@ -838,6 +952,7 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            light_client_history: None,
             pending_admission: matches!(mode, PrimarySegmentOpenMode::HealPrimary(_)).then(|| {
                 Box::new(PendingAdmission {
                     timing: admission,
@@ -1068,6 +1183,51 @@ impl RocksDbCanonicalStore {
         read_construction_manifest_binding(path.as_ref())
     }
 
+    /// Validates the store identity, pinned segments, and READY publication
+    /// on one read-only handle. Leaves the manifest and verification record unchanged.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a read-only probe checks the same policies and budget as the writer open"
+    )]
+    pub fn probe_ready_tip(
+        path: &Path,
+        activations: &NetworkUpgradeActivations,
+        retention: RawBlobRetention,
+        policy: super::CanonicalReorgPolicy,
+        resource_budget: RocksDbResourceBudget,
+        light_client_proofs: bool,
+    ) -> Result<BlockId, CanonicalStoreError> {
+        validate_resource_budget(resource_budget)?;
+        let path = canonical_store_path(path)?;
+        let expectation = CanonicalStoreAdmissionExpectation::from_activations(
+            activations,
+            StoredDataAdmission::Exact(retention),
+            policy,
+        )
+        .requiring_light_client_proofs(light_client_proofs);
+        let opened = open_canonical_admission_probe(&path, resource_budget)?;
+        let (database_identity, control, manifest) =
+            admit_open_store(&path, &opened.db, &expectation)?;
+        let (CanonicalStoreBuildState::Ready(ready), Some(manifest)) =
+            (control.build_state, manifest)
+        else {
+            return Err(CanonicalStoreError::StoreNotReady { path });
+        };
+        let stored_set = control
+            .build_plan
+            .admitted_stored_set(manifest.subtree_root_coverage);
+        let entries = read_admitted_segment_entries(&opened.db, stored_set)?;
+        let cache = SettledSegmentReaderCache::with_admitted_corpus(&path, &entries)?;
+        verify_probe_segments_into_cache(&database_identity, &entries, &cache)?;
+        let ctx = SegmentStoreContext {
+            db: &opened.db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&entries),
+        };
+        validate_ready_publication(ctx, &control.build_plan, policy, &ready)?;
+        Ok(ready.visible_tip)
+    }
+
     /// Reads what a canonical writer checks node endpoints against before it
     /// opens the store, without opening a `RocksDB` primary.
     ///
@@ -1085,7 +1245,11 @@ impl RocksDbCanonicalStore {
         }
         let mut column_families = DB::list_cf(&Options::default(), path)
             .map_err(|source| ready_summary_open_error(path, "column-family discovery", source))?;
-        validate_exact_column_families(path, &mut column_families)?;
+        validate_canonical_column_families(
+            path,
+            &mut column_families,
+            RocksDbResourceBudget::read_only_probe_defaults(),
+        )?;
         let bounded_open = open_bounded_rocksdb_read_only_probe(
             path,
             &column_families,
@@ -1104,13 +1268,7 @@ impl RocksDbCanonicalStore {
         let CanonicalStoreBuildState::Ready(ready_evidence) = control.build_state else {
             return Ok(None);
         };
-        let (visible_tip, settled_tip) = read_chain_epoch_tips(db, ready_evidence.visible_epoch)?;
-        if visible_tip != ready_evidence.visible_tip {
-            return Err(CanonicalStoreError::admission(
-                path,
-                "visible chain epoch does not match the READY fence",
-            ));
-        }
+        let (visible_tip, settled_tip) = checked_ready_tips(db, path, &ready_evidence)?;
         let admitted_activations = read_admitted_schedule(db, path, &control)?
             .map(|schedule| schedule.activations().clone());
         let reorg_policy = control.effective_reorg_policy();
@@ -1319,6 +1477,7 @@ const EPOCH_EVENT_BLOOM_FILTER_BITS_PER_KEY: f64 = 10.0;
 pub(super) struct CanonicalColumnFamilyOptions {
     hot: Options,
     filtered_hot: Options,
+    proof: Options,
     cold: Options,
     checkpoints: Options,
     uncompressed: Options,
@@ -1331,6 +1490,12 @@ impl CanonicalColumnFamilyOptions {
         let mut epoch_event_table = build_block_based_table_factory(block_cache);
         epoch_event_table.set_bloom_filter(EPOCH_EVENT_BLOOM_FILTER_BITS_PER_KEY, false);
         filtered_hot.set_block_based_table_factory(&epoch_event_table);
+
+        // Every retained height has a proof row, so a membership filter cannot skip a read.
+        let mut proof = hot.clone();
+        proof.set_block_based_table_factory(&build_partitioned_block_based_table_factory(
+            block_cache,
+        ));
 
         let mut cold = hot.clone();
         cold.set_bottommost_compression_type(DBCompressionType::Zstd);
@@ -1346,6 +1511,7 @@ impl CanonicalColumnFamilyOptions {
         Self {
             hot,
             filtered_hot,
+            proof,
             cold,
             checkpoints,
             uncompressed,
@@ -1363,6 +1529,7 @@ impl CanonicalColumnFamilyOptions {
                 &self.uncompressed
             }
             CHAIN_EPOCH_COLUMN_FAMILY | CHAIN_EVENT_COLUMN_FAMILY => &self.filtered_hot,
+            LIGHT_CLIENT_PROOF_COLUMN_FAMILY => &self.proof,
             _ => &self.hot,
         }
     }
@@ -1408,6 +1575,28 @@ fn verify_opened_primary_control(
     Ok(opened_control)
 }
 
+fn read_admitted_segment_entries(
+    db: &DB,
+    stored_set: super::CanonicalStoredSet,
+) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
+    let entries = read_all_settled_segment_entries(db)?;
+    let expected_modules = segment_modules_for_stored_set(stored_set);
+    for entry in &entries {
+        if entry.modules != expected_modules {
+            return Err(CanonicalStoreError::SettledSegment {
+                reason: format!(
+                    "settled segment {}-{} modules {:?} do not match admitted modules {:?}",
+                    entry.start_height.value(),
+                    entry.end_block.height.value(),
+                    entry.modules,
+                    expected_modules
+                ),
+            });
+        }
+    }
+    Ok(entries)
+}
+
 /// Settled segments a primary admitted, their reader cache, and the payloads
 /// left to the background scan.
 type AdmittedPrimarySegments = (
@@ -1424,21 +1613,7 @@ fn cleanup_primary_segments_and_build_cache(
     unvouched: UnvouchedPayloads,
 ) -> Result<AdmittedPrimarySegments, CanonicalStoreError> {
     cleanup_stale_staging_files(store_path)?;
-    let entries = read_all_settled_segment_entries(db)?;
-    let expected_modules = segment_modules_for_stored_set(stored_set);
-    for entry in &entries {
-        if entry.modules != expected_modules {
-            return Err(CanonicalStoreError::SettledSegment {
-                reason: format!(
-                    "settled segment {}-{} modules {:?} do not match admitted modules {:?}",
-                    entry.start_height.value(),
-                    entry.end_block.height.value(),
-                    entry.modules,
-                    expected_modules
-                ),
-            });
-        }
-    }
+    let entries = read_admitted_segment_entries(db, stored_set)?;
     cleanup_unreferenced_segment_files(store_path, &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
     let database_identity =
@@ -1550,6 +1725,21 @@ pub(super) fn admit_existing_store(
     admit_open_store(path, &opened.db, expectation)
 }
 
+fn checked_ready_tips(
+    db: &DB,
+    path: &Path,
+    ready: &CanonicalStoreReadyEvidence,
+) -> Result<(BlockId, BlockId), CanonicalStoreError> {
+    let tips = read_chain_epoch_tips(db, ready.visible_epoch)?;
+    if tips.0 != ready.visible_tip {
+        return Err(CanonicalStoreError::admission(
+            path,
+            "visible chain epoch does not match the READY fence",
+        ));
+    }
+    Ok(tips)
+}
+
 fn open_canonical_admission_probe(
     path: &Path,
     resource_budget: RocksDbResourceBudget,
@@ -1557,10 +1747,32 @@ fn open_canonical_admission_probe(
     let mut column_families = DB::list_cf(&Options::default(), path).map_err(|source| {
         CanonicalStoreError::admission(path, format!("column-family discovery failed: {source}"))
     })?;
-    validate_exact_column_families(path, &mut column_families)?;
+    validate_canonical_column_families(path, &mut column_families, resource_budget)?;
     open_bounded_rocksdb_read_only_probe(path, &column_families, resource_budget).map_err(
         |source| CanonicalStoreError::admission(path, format!("read-only open failed: {source}")),
     )
+}
+
+/// Requires the exact canonical column-family set, after the control header.
+///
+/// A store of another schema can hold another family set. On a mismatch, a
+/// read-only probe of the families that exist reads the header, so such a
+/// store is refused by its schema version rather than by its families.
+pub(super) fn validate_canonical_column_families(
+    path: &Path,
+    observed: &mut [String],
+    resources: impl Into<RocksDbOpenResources>,
+) -> Result<(), CanonicalStoreError> {
+    let Err(mismatch) = validate_exact_column_families(path, observed) else {
+        return Ok(());
+    };
+    // Without a readable header, the family mismatch is the precise refusal.
+    if let Ok(probe) = open_bounded_rocksdb_read_only_probe(path, observed, resources)
+        && let Ok(Some(encoded)) = probe.db.get(STORE_CONTROL_KEY)
+    {
+        validate_store_control_header(path, &encoded)?;
+    }
+    Err(mismatch)
 }
 
 fn admit_open_store(
@@ -1596,6 +1808,17 @@ fn validate_stored_data(
     expectation: &CanonicalStoreAdmissionExpectation,
     persisted: &DecodedStoreControl,
 ) -> Result<(), CanonicalStoreError> {
+    if let Some(expected) = expectation.light_client_proofs
+        && persisted.build_plan.light_client_proofs() != expected
+    {
+        return Err(CanonicalStoreError::admission(
+            path,
+            format!(
+                "persisted light-client proof retention {} does not equal requested retention {expected}; rebuild the canonical store to change it",
+                persisted.build_plan.light_client_proofs()
+            ),
+        ));
+    }
     let StoredDataAdmission::Exact(retention) = expectation.stored_data else {
         return Ok(());
     };
@@ -1849,6 +2072,8 @@ mod tests {
     #[test]
     fn canonical_compression_profiles_apply_to_external_ssts()
     -> Result<(), Box<dyn std::error::Error>> {
+        use rust_rocksdb::DBCompressionType::{Lz4, Zstd};
+
         let temporary = TempDir::new()?;
         let options = CanonicalColumnFamilyOptions::new(
             &Cache::new_lru_cache(1024 * 1024),
@@ -1866,39 +2091,16 @@ mod tests {
                 DBCompressionType::None,
                 None,
             ),
-            (BLOCK_HEADER_COLUMN_FAMILY, DBCompressionType::Lz4, None),
-            (SUBTREE_ROOT_COLUMN_FAMILY, DBCompressionType::Lz4, None),
-            (LIVE_TAIL_BLOCK_COLUMN_FAMILY, DBCompressionType::Lz4, None),
-            (
-                SETTLED_SEGMENT_INDEX_COLUMN_FAMILY,
-                DBCompressionType::Lz4,
-                None,
-            ),
-            (
-                LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
-                DBCompressionType::Lz4,
-                Some(DBCompressionType::Zstd),
-            ),
-            (
-                TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
-                DBCompressionType::Lz4,
-                Some(DBCompressionType::Zstd),
-            ),
-            (
-                DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
-                DBCompressionType::Lz4,
-                Some(DBCompressionType::Zstd),
-            ),
-            (
-                BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
-                DBCompressionType::Lz4,
-                Some(DBCompressionType::Zstd),
-            ),
-            (
-                BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY,
-                DBCompressionType::Lz4,
-                Some(DBCompressionType::Zstd),
-            ),
+            (BLOCK_HEADER_COLUMN_FAMILY, Lz4, None),
+            (LIGHT_CLIENT_PROOF_COLUMN_FAMILY, Lz4, None),
+            (SUBTREE_ROOT_COLUMN_FAMILY, Lz4, None),
+            (LIVE_TAIL_BLOCK_COLUMN_FAMILY, Lz4, None),
+            (SETTLED_SEGMENT_INDEX_COLUMN_FAMILY, Lz4, None),
+            (LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, Lz4, Some(Zstd)),
+            (TREE_STATE_CHECKPOINT_COLUMN_FAMILY, Lz4, Some(Zstd)),
+            (DISPLACED_BLOCK_FACTS_COLUMN_FAMILY, Lz4, Some(Zstd)),
+            (BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY, Lz4, Some(Zstd)),
+            (BLOCK_SPENT_OUTPUT_SCRIPTS_COLUMN_FAMILY, Lz4, Some(Zstd)),
         ] {
             let options = options.for_family(family);
             assert_eq!(options.get_compression_type(), Some(upper), "{family}");
@@ -1941,6 +2143,7 @@ mod tests {
             "chain_event",
             "default",
             "displaced_block_facts",
+            "light_client_proof",
             "live_tail_block",
             "live_tail_raw_block",
             "mempool_event",
@@ -1950,15 +2153,21 @@ mod tests {
             "tree_state_checkpoint",
         ];
         expected.sort_unstable();
-        for retention in STORED_SET_COMPOSITIONS {
-            let path = temporary.path().join(format!("{retention}"));
+        for (retention, light_client_proofs) in STORED_SET_COMPOSITIONS
+            .into_iter()
+            .flat_map(|retention| [(retention, false), (retention, true)])
+        {
+            let path = temporary
+                .path()
+                .join(format!("{retention}-{light_client_proofs}"));
             let build_plan = CanonicalStoreBuildPlan::complete(
                 &activations,
                 0,
                 BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32])),
                 retention,
                 CanonicalReorgPolicy::new(100)?,
-            )?;
+            )?
+            .with_light_client_proofs(light_client_proofs)?;
             drop(RocksDbCanonicalBuilder::create_fresh(
                 &path,
                 build_plan,
@@ -2236,8 +2445,9 @@ mod tests {
                     matches!(
                         &refusal,
                         CanonicalStoreError::AdmissionRefused { reason, .. }
-                            if reason.contains("do not exactly match required canonical set")
-                                && reason.contains("compact_block")
+                            if reason.contains(
+                                "store schema version 1 does not equal required version 9"
+                            )
                     ),
                     "{open_path} / {retention}: {refusal:?}"
                 );
@@ -2280,7 +2490,7 @@ mod tests {
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
         for retention in STORED_SET_COMPOSITIONS {
-            for version in [7_u16, 9] {
+            for version in [7_u16, 8, 10] {
                 let path = temporary
                     .path()
                     .join(format!("schema-{version}-{retention}"));
@@ -2418,7 +2628,7 @@ mod tests {
     #[test]
     fn contract_identity_and_schema_are_exact() {
         assert_eq!(CANONICAL_STORE_IDENTITY, "canonical");
-        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 8);
+        assert_eq!(CANONICAL_STORE_SCHEMA_VERSION, 9);
     }
 
     fn read_control(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -2552,6 +2762,25 @@ mod tests {
             store.tree_state_checkpoint_at_or_before(old_tip)?,
             Some(checkpoint)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn proof_tables_have_partitioned_indexes_without_filters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let store = crate::canonical_store::light_client_proof_tests::published_proof_store(
+            &temporary.path().join("canonical"),
+            9,
+            7,
+        )?;
+        let property = |field| {
+            aggregated_table_property(&store.bounded_open, LIGHT_CLIENT_PROOF_COLUMN_FAMILY, field)
+        };
+        assert_eq!(property("# entries")?, Some(9));
+        assert_eq!(property("filter block size")?, Some(0));
+        assert_eq!(property("# entries for filter")?, Some(0));
+        assert!(property("# index partitions")? > Some(0));
         Ok(())
     }
 

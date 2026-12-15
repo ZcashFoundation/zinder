@@ -82,7 +82,7 @@ half. It logs `source_chain_segment_split`.
 
 ## Decoding blocks and transactions
 
-`zinder_source::decode` is the one decoder of record for consensus bytes.
+`zinder_source::decode` is the indexer’s decoder of record for consensus bytes.
 Ingest construction, following, and reorg replacement, the mempool, snapshot
 attestation, broadcast transaction ID recovery, Darkside fixtures, and the
 Cipherscan coinbase reader all decode through it.
@@ -161,8 +161,8 @@ The `decoder_containment` integration test in `zinder-source` reads each
 workspace member's production code: its `src/` tree and `build.rs`, less the
 items compiled only for tests. It fails in three cases:
 
-- Production code outside `zinder_source::decode` names a decode type or
-  decode function from a parsing library: `zebra-chain`, `zcash_primitives`,
+- Production code outside `zinder_source::decode` and the portable wallet
+  check below names a decode type or function from a parsing library: `zebra-chain`, `zcash_primitives`,
   `zcash_transparent`, `orchard`, or `sapling-crypto`.
 - Production code names another item from a parsing library that the test's
   allowlist does not list for that file with its reason, such as deriving a
@@ -170,7 +170,22 @@ items compiled only for tests. It fails in three cases:
   allowlist entry that no file still needs also fails.
 - A crate lists `zinder-testkit` or `zinder-bench` as a normal dependency.
   They build test blocks and benchmark forks, so they are the only crates that
-  decode outside the decode module.
+  decode blocks and arbitrary transactions outside the decode module.
+
+### Compact scan transaction bytes
+
+The indexer derives `compact_transaction_openings` from blocks that already
+passed admission. Zebra reads the header and transaction count. The pinned
+librustzcash byte reader supplies the transaction fields for hashing without
+a second pass over curve points. This projection cannot admit a block or
+change the transaction IDs stored by ingest.
+
+On the wallet side, a version 4 transaction ID covers its serialized bytes.
+The [scan verifier](wallet-data-plane.md#authenticate-a-shielded-scan) checks
+the header and Merkle root before reading those bytes. The containment test
+permits only `zcash_primitives::transaction::bytes::TransactionBytes::read`
+and its type in the portable verifier's `scan/legacy.rs`. It rejects the
+same call elsewhere and rejects other decode entry points in that file.
 
 ## Transparent address lookups
 

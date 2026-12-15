@@ -21,7 +21,7 @@ If you need transparent balances while the node is offline, choose a server that
 
 | Wallet server | Compact blocks and transparent balances |
 | --- | --- |
-| <a id="zinder"></a>[Zinder v0.40.1](https://github.com/ZcashFoundation/zinder/releases/tag/v0.40.1) | All presets store [compact blocks](../architecture/wallet-data-plane.md#compact-blocks). [`wallet` and `explorer`](../features.md#deployment-profiles) answer balances locally. `light-wallet` asks the node. |
+| <a id="zinder"></a>[Zinder](../features.md) | All presets store [compact blocks](../architecture/wallet-data-plane.md#compact-blocks). [`wallet` and `explorer`](../features.md#deployment-profiles) answer balances locally. `light-wallet` asks the node. |
 | <a id="go-lightwalletd"></a>[Go lightwalletd v0.6.3](https://github.com/zcash/lightwalletd/blob/v0.6.3/README.md#block-cache) | Caches compact blocks on disk. [Asks the node](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L725) for balances. |
 | <a id="zaino"></a>[Zaino 0.11.0](https://github.com/umbriel-sys/zaino/blob/zainod-0.11.0/docs/architecture.md#indexes) | By default, Zaino stores compact blocks and [asks the node for balances](https://github.com/umbriel-sys/zaino/blob/zainod-0.11.0/docs/rpc_api.md). Use `full` for both locally. |
 | <a id="zingod"></a>[Zingod v1.2.0](https://github.com/zingolabs/zingod/blob/v1.2.0/book/src/operators/zingod.toml#L162-L181) | Uses [separate indexes](https://github.com/zingolabs/zingod/blob/v1.2.0/packages/zingod-grpc/usage.md) for compact blocks and addresses. Disabling an index disables its queries. |
@@ -48,22 +48,22 @@ If all nodes go offline, Zinder can serve indexed history while its writer runs.
 
 - **Zaino** serves [JSON-RPC alongside lightwalletd](https://github.com/umbriel-sys/zaino/blob/zainod-0.11.0/docs/rpc_api.md).
 - **ztreamer** can [run Zakura inside the wallet server](https://github.com/zcashlabs/ztreamer/blob/v0.3.1/README.md#embedded). The bundled version stops after [Mainnet block 3,678,627](../runbooks/upgrading-the-node.md#check-mainnet-support).
-- **Zinder** can serve wallets, [track payments](../use-cases.md#payment-and-deposit-tracking), and [run an explorer](../architecture/explorer-plane.md) from one index. For light wallet deployments, it can [serve wallets across regions](../runbooks/deploying.md#stateless-readers-on-postgresql). On [`main`](integration-surfaces.md#match-your-client-to-the-server), apps can [resume after importing payments](../architecture/chain-events.md#start-from-a-snapshot) and [follow blocks through forks](../architecture/wallet-data-plane.md#follow-blocks).
+- **Zinder** can serve wallets, [track payments](../use-cases.md#payment-and-deposit-tracking), and [run an explorer](../architecture/explorer-plane.md) from one index. For light wallet deployments, it can [serve wallets across regions](../runbooks/deploying.md#stateless-readers-on-postgresql). Apps can [resume after importing payments](../architecture/chain-events.md#start-from-a-snapshot) and [follow blocks through forks](../architecture/wallet-data-plane.md#follow-blocks).
 
 ## Wallet privacy
 
 A wallet can [scan blocks locally](https://github.com/zingolabs/zingod/blob/v1.2.0/book/src/wallets/methods.md) to avoid sending a transparent address to the server.
 
-- **Private information retrieval (PIR)** hides which record the wallet requests from a [separate lookup service](https://github.com/valargroup/wallet-pir). On `main`, [`zinder pir check`](../runbooks/private-wallet-lookup.md) checks whether the service covers the same chain as Zinder.
-- **Oblivious HTTP (OHTTP)** hides the wallet’s IP address from the sync server. Zinder v0.40.1 worked behind a [gateway](../runbooks/oblivious-http-gateway.md) with a simulated relay. A public route still needs testing.
+- **Private information retrieval (PIR)** hides which record the wallet requests from a [separate lookup service](https://github.com/valargroup/wallet-pir). [`zinder pir check`](../runbooks/private-wallet-lookup.md) checks whether the service covers the same chain as Zinder.
+- **Oblivious HTTP (OHTTP)** hides the wallet’s IP address from the sync server. Zinder was tested behind a [gateway](../runbooks/oblivious-http-gateway.md) with a simulated relay. A public route still needs testing.
 
 We found no equivalent pairing check or gateway test in the other releases’ documentation. [Check what your wallet supports](wallet-privacy.md) before choosing a service.
 
 ## Post-quantum addresses
 
-A server can answer post-quantum address lookups even when its compact blocks omit those payments.
+Check address lookups and compact scans separately. A wallet can scan blocks for payments without sending the server an address.
 
-- [Zinder v0.40.1](lightwalletd-compatibility.md#post-quantum-addresses) supports lookups on RocksDB when the `wallet` preset reports `pqTransparentSupport`. Its compact blocks omit post-quantum inputs and outputs. The Foundation’s public servers support neither operation.
+- [Zinder](lightwalletd-compatibility.md#post-quantum-addresses) can include post-quantum inputs and outputs in both `light-wallet` and `wallet` when `pqCompactSupport` is true. For address lookups, use `wallet` on RocksDB and check `pqTransparentSupport`.
 - [Zaino 0.12.0-pre.1](https://github.com/umbriel-sys/zaino/blob/zainod-0.12.0-pre.1/docs/rpc_api.md#nu8-v7-transactions-and-pq-transparent-coins) advertises both in its prerelease protocol.
 - [ztreamer v0.4.3-nu8](https://github.com/zcashlabs/ztreamer/blob/v0.4.3-nu8/crates/service/src/compact/mod.rs#L230) advertises lookups with a compatible backend. [Later source](https://github.com/zcashlabs/ztreamer/blob/121360607b4a5a15a5bfff57fd558a1f10d9a80e/README.md#protocol-compatibility) adds optional compact data. Neither is in v0.3.1.
 
@@ -93,4 +93,4 @@ Use [wallet restores](https://perf.zinder.zfnd.org/#restore) to estimate recover
 
 <a id="source-revisions"></a>
 
-Reviewed December 14, 2026. Project links identify the versions compared. Development features refer to [Zinder `main`](https://github.com/ZcashFoundation/zinder/tree/e15e4635fbf2a550f7c6e7ed9734720e996a3355).
+See the [Zinder release](https://github.com/ZcashFoundation/zinder/releases/tag/v0.41.1) and the project links above for the implementations compared.

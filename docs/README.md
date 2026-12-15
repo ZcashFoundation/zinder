@@ -33,7 +33,7 @@ Zinder is in alpha. Pin a release and check the [upgrade instructions](runbooks/
 
 On RocksDB, choose `wallet` for [payment tracking](architecture/chain-events.md) or `explorer` to add [explorer queries](architecture/explorer-plane.md).
 
-The [Rust quickstart](reference/integration-surfaces.md#quickstart) targets the native APIs in v0.41.0 and on `main`. For v0.40.1, [use the matching client](reference/integration-surfaces.md#match-your-client-to-the-server).
+Try the [Rust quickstart](reference/integration-surfaces.md#quickstart) to read the chain tip, or [choose an API](reference/integration-surfaces.md#choose-a-protocol) for your app.
 
 <a id="reference"></a>
 <a id="architecture-adrs--contribute"></a>

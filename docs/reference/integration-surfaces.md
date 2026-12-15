@@ -8,16 +8,9 @@ If you have a lightwalletd wallet, [connect to a public server](public-endpoints
 
 ## Match your client to the server
 
-The native examples on this page use the split services introduced in v0.41.0. Check the service name and `ServerInfo.contract_revision` before generating bindings. A development build can report the same package version as a release.
+Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find which transaction spent an output.
 
-| Server | Native API |
-| --- | --- |
-| [v0.40.1](https://github.com/ZcashFoundation/zinder/blob/v0.40.1/docs/reference/integration-surfaces.md#native-grpc-clients) · revision 19 | [Generate bindings from that release](#generate-bindings-from-a-pinned-release) for `WalletQuery`. |
-| [v0.41.0](https://github.com/ZcashFoundation/zinder/releases/tag/v0.41.0) · revision 22 | Use `ChainIndex` for blocks, events, mempool, and broadcast. Use `WalletIndex` for transparent address and spend queries. |
-
-**Upgrading from v0.40.1 to v0.41.0 or later?** [Rebuild the stores](../runbooks/deploying-on-a-vm.md#upgrade-restart-and-roll-back), regenerate native bindings, and check the new [capability names](capabilities.md). A `WalletQuery` client cannot call the split services. The lightwalletd protocol is separate.
-
-Upgrade `zinder-client` with the server before following settled events. Revision 21 adds `CursorAdvanced` and rejects old event cursors. [Take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot), rebuild your local state through the returned block, then resume after it.
+[Generate bindings](#generate-bindings-from-a-pinned-release) from the release your server runs. Check `ServerInfo` for the network, contract revision, and [capabilities](capabilities.md#native-index-capabilities) your app needs.
 
 ## Choose a path
 
@@ -70,7 +63,7 @@ issuance, HTTP/3, and per-client request-rate limits.
 **Native capability discovery.** When connecting to a native endpoint, call `ServerInfo` and check the following.
 
 1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
-2. `contract_revision` meets your client’s minimum. The Rust client on `main` accepts revision 20 or later. Check capabilities before using newer methods.
+2. `contract_revision` meets your client’s minimum. The Rust client accepts revision 20 or later. Check capabilities before using newer methods.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
 On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
@@ -140,7 +133,7 @@ grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
   zinder.v1.chain.ChainIndex/CompactBlocksInRange
 ```
 
-Check `info.common.network` and `info.common.contractRevision` in the first reply. Zinder v0.41.0 reports `22`. For a build from source, check the constant in [`zinder-proto`](../../crates/zinder-proto/src/lib.rs). The second call returns one header for the snapshot, then ten items at heights 1 through 10.
+Check `info.common.network` and `info.common.contractRevision` in the first reply. The second call returns one header for the snapshot, then ten items at heights 1 through 10.
 
 The listener also serves [gRPC health](readiness.md#grpc-health). The Foundation’s [public endpoints](public-endpoints.md) serve neither reflection nor health.
 
@@ -169,7 +162,7 @@ Opening the TCP and TLS connection also has a 10-second limit. The client then s
 
 ### Quickstart
 
-This program checks the server’s network and prints the chain tip from one snapshot. You need Rust 1.100 or later and a native server built from the same `main` checkout. The personal Compose file and public servers expose only lightwalletd.
+This program checks the server’s network and prints the chain tip from one snapshot. You need Rust 1.100 or later and a native server built from the same checkout. The personal Compose file and public servers expose only lightwalletd.
 
 Start in the directory containing your `zinder` checkout. Use the local client so the example and server share the same protocol.
 
@@ -289,6 +282,8 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 `zinder-client` speaks the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` protocol, which `zinder-query` serves. It does not speak lightwalletd's `CompactTxStreamer` protocol, which `zinder-compat-lightwalletd` serves on a different address. A lightwalletd URL does not work with `zinder-client`, and a lightwalletd client does not work against a native endpoint. If you have an existing lightwalletd client, keep it and follow [Lightwalletd clients](#lightwalletd-clients).
 
 ### Beyond the quickstart
+
+To check wallet data against a later block you trust, enable the Rust SDK’s `history-proofs` feature and check the server’s [proof capabilities](capabilities.md#native-index-capabilities). Use [`verified_tree_state_at`](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) for a historical tree state or [`authenticated_scan`](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) for shielded payments and spends.
 
 - Use `ChainIndex` for chain reads and live updates. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
 - `compact_blocks_in_range` accepts any range inside retained history.
@@ -412,7 +407,7 @@ its signed checksum manifest in an empty directory. This example uses a
 signed-in GitHub CLI, Cosign, and `sha256sum`. Set `tag` to the release you run.
 
 ```bash
-tag=v0.40.1
+read -r -p "Zinder release tag: " tag
 archive="zinder-api-docs-${tag}.tar.gz"
 gh release download "$tag" --repo ZcashFoundation/zinder \
   --pattern "$archive" \
@@ -439,19 +434,15 @@ buf generate
 ```
 
 For Python, install your project’s pinned `grpcio-tools` in a virtual
-environment. The following command generates the v0.40.1 `WalletQuery`
-client and messages. That release has no `chain/chain.proto`.
+environment. Generate the `ChainIndex` and `WalletIndex` clients together.
 
 ```bash
 mkdir -p gen/grpc-python
 python3 -m grpc_tools.protoc -I proto \
   --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
-  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/wallet/wallet.proto
+  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
+  proto/zinder/v1/wallet/wallet.proto
 ```
-
-For the split services on `main`, run the same command from
-`crates/zinder-proto/` in the matching checkout and include
-`proto/zinder/v1/chain/chain.proto` with the other inputs.
 
 For other languages, pin the Protobuf and gRPC plugins in your own template
 and pass it to `buf generate --template`. Use `--path proto/zinder` to limit

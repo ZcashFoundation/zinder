@@ -245,6 +245,7 @@ fn lifecycle_build_block(
         transactions: Vec::new(),
     };
     Ok(CanonicalBuildBlock {
+        proof_input: None,
         replay_envelope: encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,

@@ -30,10 +30,10 @@ package registry. At runtime, allow outbound HTTPS to the two publisher
 origins. The first download is large. Transparent history and transaction
 details alone accounted for about 82 GiB in December 2026.
 
-For the pairing check, use `zinder pir check` from `main`. Zinder v0.40.1 does not include that command. The
-replica image contains its own encrypted probe. It does not install
-Zinder on the host. You can run the pairing check on the replica host
-or from another machine once you have [set up HTTPS](#connect-a-wallet-over-https).
+The replica image includes an encrypted probe. To compare the replica’s
+coverage with Zinder, run [`zinder pir check`](../../docs/runbooks/private-wallet-lookup.md)
+on a host with the Zinder CLI. You can also run the check remotely after
+you [set up HTTPS](#connect-a-wallet-over-https).
 
 ## Start the replica
 

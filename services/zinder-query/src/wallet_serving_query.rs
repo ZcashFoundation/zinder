@@ -26,8 +26,8 @@ use zinder_proto::capabilities::{
 use zinder_source::TransactionBroadcaster;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, ChainEventStreamFamily, ChainEventStreamResume,
-    ChainEventsResumePoint, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
-    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
+    ChainEventsResumePoint, EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder,
+    RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -37,7 +37,7 @@ use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
     COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlockAtEpoch,
     CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
-    DEFAULT_MAX_FULL_BLOCK_RANGE, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
+    DEFAULT_MAX_FULL_BLOCK_RANGE, EncodedCompactBlockRangeRead, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
     NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
     ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, SpendStatusReadEnd, SubtreeRoots,
@@ -206,6 +206,8 @@ fn validate_transparent_history_cursor_key(
 
 #[cfg(test)]
 mod subtree_root_tests;
+
+mod compact_witnesses;
 
 #[cfg(test)]
 mod tests {
@@ -551,10 +553,12 @@ impl WalletServingQuery<()> {
     #[must_use]
     pub fn from_serving_pair_slot(serving_pair_slot: WalletServingPairSlot) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_wallet_serving_pair(raw_blob_retention)
-                    .with_follow_checkpoints(issues_checkpoints),
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: (),
@@ -583,11 +587,13 @@ impl WalletServingQuery<()> {
     #[must_use]
     pub fn chain_index_only(serving_pair_slot: WalletServingPairSlot) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities: NativeWalletEndpointCapabilities::for_chain_index(
                 raw_blob_retention,
             )
-            .with_follow_checkpoints(issues_checkpoints),
+            .with_follow_checkpoints(issues_checkpoints)
+            .with_light_client_proofs(proofs),
             ..Self::from_serving_pair_slot(serving_pair_slot)
         }
     }
@@ -609,11 +615,13 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
         mempool: PostgresLiveMempool,
     ) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_postgres_chain_index(raw_blob_retention)
-                    .with_follow_checkpoints(issues_checkpoints),
+                    .with_follow_checkpoints(issues_checkpoints)
+                    .with_light_client_proofs(proofs),
             serving_pair_slot: storage_only.serving_pair_slot,
             broadcaster: (),
             native_ingest: mempool,
@@ -667,13 +675,15 @@ impl WalletServingQuery<(), AdmittedIngestControl> {
         ingest_control: AdmittedIngestControl,
     ) -> Self {
         let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let proofs = serving_pair_slot.light_client_proofs();
         Self {
             native_endpoint_capabilities:
                 NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
                     raw_blob_retention,
                     &ingest_control,
                 )
-                .with_follow_checkpoints(issues_checkpoints),
+                .with_follow_checkpoints(issues_checkpoints)
+                .with_light_client_proofs(proofs),
             serving_pair_slot,
             broadcaster: (),
             native_ingest: ingest_control,
@@ -1394,6 +1404,21 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             .map_err(QueryError::canonical_read)
     }
 
+    async fn confirm_history_epoch(
+        pair: Arc<WalletServingReadPair>,
+        at_epoch_id: Option<ChainEpochId>,
+        limit: &crate::history_reads::HistoryReadLimit,
+    ) -> Result<(), QueryError> {
+        if at_epoch_id.is_none() && !pair.has_missing_table_file() {
+            return Ok(());
+        }
+        limit
+            .run(1, async move {
+                Self::confirm_cached_epoch(&pair, at_epoch_id).await
+            })
+            .await
+    }
+
     /// Returns the latest tree-state checkpoint of `pair`, confirming its
     /// epoch as [`Self::confirm_tree_state_epoch`] does.
     ///
@@ -1420,6 +1445,39 @@ impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
             .map_err(QueryError::canonical_read)?
             .map(|header| BlockId::new(height, header.block_hash))
             .ok_or(QueryError::BlockNotInBestChain)
+    }
+
+    async fn selected_header(
+        pair: &WalletServingReadPair,
+        selector: BlockSelector,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<BlockHeaderAtEpoch, QueryError> {
+        let chain_epoch = Self::chain_epoch(pair, at_epoch_id)?;
+        // A visible height needs no resolution, because the header
+        // read answers whether the height is in the best chain, and
+        // the reader resolves a hash and reads its header in one
+        // read.
+        let block_header = match selector {
+            BlockSelector::Height(height) if height <= chain_epoch.visible_tip_height => {
+                pair.canonical().block_header_at(height).await
+            }
+            BlockSelector::Hash(hash) => pair.canonical().block_header_by_hash(hash).await,
+            BlockSelector::Height(_) => {
+                Self::confirm_cached_epoch(pair, at_epoch_id).await?;
+                return Err(QueryError::BlockNotInBestChain);
+            }
+            _ => return Err(unsupported_block_selector()),
+        }
+        .map_err(QueryError::canonical_read)?
+        .ok_or(QueryError::BlockNotInBestChain)?
+        .into_header();
+        if block_header.block_id.height > chain_epoch.visible_tip_height {
+            return Err(QueryError::BlockNotInBestChain);
+        }
+        Ok(BlockHeaderAtEpoch {
+            chain_epoch,
+            block_header,
+        })
     }
 
     async fn resolve_block_id_by_selector(
@@ -1665,30 +1723,139 @@ where
         serving_read::run(
             "block_header_by_selector",
             self.pin(at_epoch_id),
+            move |pair| async move { Self::selected_header(&pair, selector, at_epoch_id).await },
+        )
+        .await
+    }
+
+    async fn consensus_header_by_selector(
+        &self,
+        selector: BlockSelector,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(BlockHeaderAtEpoch, Vec<u8>), QueryError> {
+        serving_read::run(
+            "consensus_header_by_selector",
+            self.pin(at_epoch_id),
             move |pair| async move {
+                let limit = self
+                    .serving_pair_slot
+                    .proof_reads(capabilities::CHAIN_READ_CONSENSUS_HEADER_V1)?;
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                // A visible height needs no resolution, because the header
-                // read answers whether the height is in the best chain, and
-                // the reader resolves a hash and reads its header in one
-                // read.
-                let block_header = match selector {
-                    BlockSelector::Height(height) if height <= chain_epoch.visible_tip_height => {
-                        pair.canonical().block_header_at(height).await
+                match selector {
+                    BlockSelector::Height(height) if height > chain_epoch.visible_tip_height => {
+                        Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                        return Err(QueryError::BlockNotInBestChain);
                     }
-                    BlockSelector::Hash(hash) => pair.canonical().block_header_by_hash(hash).await,
-                    BlockSelector::Height(_) => return Err(QueryError::BlockNotInBestChain),
+                    BlockSelector::Hash(_) | BlockSelector::Height(_) => {}
                     _ => return Err(unsupported_block_selector()),
                 }
-                .map_err(QueryError::canonical_read)?
-                .ok_or(QueryError::BlockNotInBestChain)?
-                .into_header();
-                if block_header.block_id.height > chain_epoch.visible_tip_height {
+                let (header, bytes) = limit
+                    .run(1, async move {
+                        pair.canonical()
+                            .consensus_header_by_selector(selector)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                            .ok_or(QueryError::BlockNotInBestChain)
+                    })
+                    .await?;
+                if header.height > chain_epoch.visible_tip_height {
                     return Err(QueryError::BlockNotInBestChain);
                 }
-                Ok(BlockHeaderAtEpoch {
-                    chain_epoch,
-                    block_header,
-                })
+                Ok((
+                    BlockHeaderAtEpoch {
+                        chain_epoch,
+                        block_header: header.into_header(),
+                    },
+                    bytes,
+                ))
+            },
+        )
+        .await
+    }
+
+    async fn compact_block_witnesses(
+        &self,
+        range: BlockHeightRange,
+        at_epoch_id: ChainEpochId,
+    ) -> Result<(ChainEpoch, Vec<zinder_core::history::CompactBlockWitness>), QueryError> {
+        let at = Some(at_epoch_id);
+        serving_read::run(
+            "compact_block_witnesses",
+            self.pin(at),
+            move |pair| async move {
+                let capability = capabilities::CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1;
+                let limit = self.serving_pair_slot.proof_reads(capability)?;
+                if !pair.raw_blob_retention().retains_block_blobs() {
+                    return Err(unavailable(capability));
+                }
+                let epoch = Self::chain_epoch(&pair, at)?;
+                if range.end > epoch.visible_tip_height {
+                    Self::confirm_history_epoch(pair, at, limit).await?;
+                    return Err(QueryError::BlockNotInBestChain);
+                }
+                compact_witnesses::validate(&pair, range)?;
+                // Each page can read and hash multiple full blocks.
+                let page = limit
+                    .run_blocking(
+                        zinder_proto::MAX_COMPACT_WITNESS_PAGE_BLOCKS as usize,
+                        compact_witnesses::page(pair, range, Arc::clone(&limit.openings)),
+                    )
+                    .await?;
+                Ok((epoch, page))
+            },
+        )
+        .await
+    }
+
+    async fn history_proof(
+        &self,
+        anchor: BlockId,
+        heights: Vec<BlockHeight>,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(ChainEpoch, zinder_core::history::HistoryProof), QueryError> {
+        use zinder_core::history::HistoryError;
+        use zinder_store::light_client_proofs::HistoryProofPlan;
+
+        serving_read::run(
+            "history_proof",
+            self.pin(at_epoch_id),
+            move |pair| async move {
+                let capability = capabilities::CHAIN_READ_HISTORY_PROOF_V1;
+                let limit = self.serving_pair_slot.proof_reads(capability)?;
+                let epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                if anchor.height > epoch.visible_tip_height
+                    || (anchor.height == epoch.visible_tip_height
+                        && anchor.hash != epoch.visible_tip_hash)
+                {
+                    Self::confirm_history_epoch(pair, at_epoch_id, limit).await?;
+                    return Err(QueryError::HistoryAnchorUnavailable);
+                }
+                let plan =
+                    HistoryProofPlan::new(pair.network_upgrade_activations(), anchor, &heights)
+                        .map_err(|error| {
+                            if error == HistoryError::TooLarge {
+                                QueryError::HistoryProofTooLarge
+                            } else if error == HistoryError::InvalidLeaf {
+                                QueryError::InvalidHistoryProofRequest
+                            } else if error == HistoryError::UnsupportedUpgrade {
+                                QueryError::EndpointCapabilityUnavailable { capability }
+                            } else {
+                                QueryError::ArtifactCorrupt {
+                                    family: ArtifactFamily::BlockHeader,
+                                    reason: error.to_string(),
+                                }
+                            }
+                        })?;
+                let proof = limit
+                    .run(plan.heights().len(), async move {
+                        pair.canonical()
+                            .history_proof(&plan)
+                            .await
+                            .map_err(QueryError::canonical_read)?
+                            .ok_or(QueryError::HistoryAnchorUnavailable)
+                    })
+                    .await?;
+                Ok((epoch, proof))
             },
         )
         .await
@@ -1791,7 +1958,7 @@ where
         request: EncodedCompactBlockRangeRequest,
         at_epoch_id: Option<ChainEpochId>,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<EncodedCompactBlockRange>, QueryError> {
+    ) -> Result<Option<EncodedCompactBlockRangeRead>, QueryError> {
         if request.range.start > request.range.end {
             return Err(QueryError::InvalidBlockRange {
                 start_height: request.range.start,
@@ -1803,11 +1970,24 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| {
                 let cancel = cancel.clone();
                 async move {
-                    let _ = Self::chain_epoch(&pair, at_epoch_id)?;
-                    pair.canonical()
+                    // The reach check reads the epoch the canonical read runs
+                    // at, so a tip lowered since the caller looked answers
+                    // here rather than as rows missing above it.
+                    let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
+                    if chain_epoch.visible_tip_height < request.range.end {
+                        return Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange {
+                            chain_epoch,
+                        }));
+                    }
+                    let range = pair
+                        .canonical()
                         .encoded_compact_block_range_up_to(request, cancel)
                         .await
-                        .map_err(QueryError::canonical_read)
+                        .map_err(QueryError::canonical_read)?;
+                    Ok(
+                        range
+                            .map(|range| EncodedCompactBlockRangeRead::Read { chain_epoch, range }),
+                    )
                 }
             })
             .await

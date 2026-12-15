@@ -1129,6 +1129,20 @@ impl ChainIndex for ScriptedWalletQuery {
         unused_wallet_method()
     }
 
+    async fn history_proof(
+        &self,
+        _request: Request<chain::HistoryProofRequest>,
+    ) -> Result<Response<chain::HistoryProofResponse>, Status> {
+        unused_wallet_method()
+    }
+
+    async fn compact_block_witnesses(
+        &self,
+        _request: Request<chain::CompactBlockWitnessesRequest>,
+    ) -> Result<Response<chain::CompactBlockWitnessesResponse>, Status> {
+        unused_wallet_method()
+    }
+
     async fn tree_state_at_height(
         &self,
         _request: Request<chain::TreeStateAtHeightRequest>,

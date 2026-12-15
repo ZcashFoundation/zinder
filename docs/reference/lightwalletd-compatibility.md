@@ -407,6 +407,11 @@ Every `ZSHRNG02` segment read validates frame lengths and authenticates each pay
 
 Native `ChainIndex` tree-state reads return pre-activation states with inactive pools absent.
 
+The lightwalletd API does not include a history proof. Enabling
+`storage.light_client_proofs` leaves `CompactBlock.header` empty and preserves
+the compatibility response. To check a frontier against an independently
+trusted block, use the [native tree-state verification API](../architecture/wallet-data-plane.md#verify-a-historical-tree-state).
+
 A positive `height` takes precedence and ignores `hash`, as in Go lightwalletd. A request with both fields therefore returns the tree state at that height on the current chain, even when `hash` names a block that a reorg displaced. An empty hash at height zero is an unspecified selector and returns `INVALID_ARGUMENT`. The genesis hash returns the pre-Sapling error even when retained history starts at a later checkpoint. With `height = 0`, send the 32 bytes obtained by hex-decoding `TreeState.hash` in RPC byte order. A wallet starting from `CompactBlock.prevHash` reverses those bytes once to request the predecessor’s tree state. A hash outside the best chain and a height above the visible tip, once the [tip wait](#waiting-for-a-height-just-past-the-tip) ends, both return `INVALID_ARGUMENT`, matching lightwalletd's status for a failed `z_gettreestate` lookup. A refused rebuild returns `UNAVAILABLE`. Other height lookup statuses follow [Wallet data plane](../architecture/wallet-data-plane.md#tree-states-and-subtree-roots).
 
 A tree-state read whose pinned epoch becomes unavailable returns `UNAVAILABLE` with `SERVED_TIP_MISMATCH`. Retry on the same server after the [retry pushback](error-vocabulary.md#retry-pushback) delay.

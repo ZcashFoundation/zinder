@@ -77,6 +77,8 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         ErrorReason::Unspecified => ReasonPolicy::new(Code::Internal, NonRetryable),
 
         ErrorReason::InvalidBlockRange
+        | ErrorReason::InvalidHistoryProofRequest
+        | ErrorReason::HistoryProofTooLarge
         | ErrorReason::BlockRangeTooLarge
         | ErrorReason::SubtreeRootRangeTooLarge
         | ErrorReason::ChainEventCursorInvalid
@@ -96,6 +98,7 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         }
 
         ErrorReason::ChainEventCursorExpired
+        | ErrorReason::HistoryAnchorUnavailable
         | ErrorReason::MempoolEventCursorExpired
         | ErrorReason::SnapshotPageCursorExpired
         | ErrorReason::ChainEpochPinUnavailable
@@ -149,6 +152,7 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         ErrorReason::ExplorerMethodDisabled => ReasonPolicy::new(Code::Unimplemented, NonRetryable),
 
         ErrorReason::TreeStateReplayLimitReached
+        | ErrorReason::HistoryProofLimitReached
         | ErrorReason::CompactBlockStreamLimitReached
         | ErrorReason::ForwardedReadLimitReached => {
             ReasonPolicy::new(Code::ResourceExhausted, RetryAfterBackoff)

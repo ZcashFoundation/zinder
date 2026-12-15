@@ -196,6 +196,7 @@ fn empty_block(
     };
     let compact = block.compact_block_artifact();
     Ok(CanonicalBuildBlock {
+        proof_input: None,
         replay_envelope: encode_canonical_block_replay(
             &facts,
             CanonicalBlockReplayFormatVersion::CURRENT,

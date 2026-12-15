@@ -156,6 +156,32 @@ impl NativeWalletEndpointCapabilities {
         }
     }
 
+    pub(crate) fn with_light_client_proofs(self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let full_blocks = self
+            .ordered
+            .contains(&capabilities::CHAIN_READ_FULL_BLOCK_RANGE_V1);
+        let ordered = native_index_capabilities()
+            .filter(|spec| {
+                self.ordered.contains(&spec.string)
+                    || (full_blocks
+                        && matches!(
+                            spec.policy,
+                            capabilities::AdvertisePolicy::RequiresProofsAndBlockBlobs
+                        ))
+                    || matches!(
+                        spec.policy,
+                        capabilities::AdvertisePolicy::RequiresLightClientProofs
+                    )
+            })
+            .map(|spec| spec.string)
+            .collect::<Vec<_>>()
+            .into();
+        Self { ordered, ..self }
+    }
+
     /// Adds transaction broadcast and the standard fee for a query with a
     /// configured node endpoint, and chain value pools for a query whose
     /// writer does not publish them.

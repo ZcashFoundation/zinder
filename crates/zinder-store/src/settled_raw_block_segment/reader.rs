@@ -3,7 +3,7 @@
 use std::{fs::File, ops::Deref, path::Path};
 
 use sha2::{Digest, Sha256};
-use zinder_core::{BlockHash, BlockHeight, SerializedBytesDigest};
+use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, SerializedBytesDigest};
 use zinder_segments::raw_block::{
     format::{DecodedRowIndexEntry, STAGING_CHUNK},
     index::{decode_wire_hash, slice_and_verify_tx, verify_index_digest},
@@ -535,6 +535,48 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         })?;
         self.index
             .verify_and_decode_block(&plan, verified_rows, &frame)
+    }
+
+    /// Reads and authenticates the consensus header of `header.height`.
+    ///
+    /// Reads a bounded prefix of the block frame first and falls back to the
+    /// complete, verified frame only when that prefix cannot hold the header.
+    /// The returned bytes hash to `header.block_hash`, which must equal the
+    /// authenticated row hash, and match every typed field of `header`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError`] on height, I/O, decompression,
+    /// or integrity errors, or when `header` names a different block.
+    pub fn read_consensus_header(
+        &self,
+        header: &BlockHeaderArtifact,
+    ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
+        let plan = self.index.plan_block_read(header.height)?;
+        let latch = || self.index.mark_row_invalid(plan.row_idx());
+        let raw_rows = read_range_or_latch(&self.source, plan.row_index_byte_range(), latch)?;
+        let verified_rows = self
+            .index
+            .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
+                plan.row_index_byte_range().offset,
+                &raw_rows,
+            ))
+            .inspect_err(|_| latch())?;
+        let prefix = read_range_or_latch(
+            &self.source,
+            self.index.consensus_header_range(&plan),
+            latch,
+        )?;
+        if let Some(consensus_header) =
+            self.index
+                .verify_consensus_header_prefix(&plan, verified_rows, &prefix, header)?
+        {
+            return Ok(consensus_header);
+        }
+        let frame = read_range_or_latch(&self.source, plan.slab_byte_range(), latch)?;
+        self.index
+            .verify_consensus_header_frame(&plan, verified_rows, &frame, header)
+            .map_err(Into::into)
     }
 
     /// Reads and verifies the containing block once, reads the transaction slice

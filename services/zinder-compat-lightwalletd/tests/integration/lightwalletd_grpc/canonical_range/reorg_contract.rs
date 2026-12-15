@@ -14,7 +14,7 @@ use zinder_core::{
     wire::{encode_internal_block_hash, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex},
 };
 use zinder_proto::compat::lightwalletd;
-use zinder_query::WalletServingQuery;
+use zinder_query::{WalletQueryApi as _, WalletServingQuery};
 use zinder_store::{
     CanonicalBuildSubtreeRoot, CanonicalReorgPolicy, RawBlobRetention, TreeStateCheckpointSelection,
 };
@@ -120,6 +120,54 @@ async fn range_aborts_with_an_exact_prefix_when_its_last_sent_block_is_replaced(
 #[tokio::test]
 async fn range_ends_out_of_range_when_a_fork_above_the_prefix_lowers_the_tip() -> Result<()> {
     stream_through_replacement(CHUNK_END + 1, TIP - 1, Some(Code::OutOfRange)).await
+}
+
+/// A replacement that lowers the tip after a later chunk last looked at it
+/// ends the stream `OUT_OF_RANGE` at the tip the read ran at, never
+/// `NOT_FOUND` for the rows the lowered tip no longer holds.
+#[tokio::test]
+async fn range_ends_out_of_range_at_the_read_tip_when_the_tip_lowers_under_a_chunk_read()
+-> Result<()> {
+    let chain = chain_with_coinbases(CHUNK_END, TIP)?;
+    let lowered_tip = TIP - 1;
+    let replacement = chain
+        .fork_at(BlockHeight::new(CHUNK_END + 1))?
+        .extend_blocks(lowered_tip - CHUNK_END);
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(CHUNK_END - 1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
+    writer.replace_live_blocks(&replacement, BlockHeight::new(CHUNK_END + 1))?;
+    let after = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+    let lowered_epoch = after.query.visible_tip_block(None).await?.chain_epoch;
+    assert_eq!(
+        lowered_epoch.visible_tip_height,
+        BlockHeight::new(lowered_tip)
+    );
+
+    // The second chunk sees `before` until its read, which runs at `after`.
+    let recorder = direct_recorder(before.query.clone())
+        .with_later_views(vec![before.query, after.query])
+        .replacing_before_next_current_encoded_read();
+    let mut endpoint = Endpoint::start(
+        Server::builder().add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
+    )
+    .await?;
+    let request = block_range_request(1, u64::from(TIP));
+    let stream = endpoint.client.get_block_range(request).await?.into_inner();
+    let drained = drain_slowly(stream).await;
+
+    assert_stream_ended_with(drained.ending.as_ref(), Code::OutOfRange);
+    let message = drained
+        .ending
+        .as_ref()
+        .map_or_else(String::new, |status| status.message().to_owned());
+    assert!(
+        message.contains(&format!("latest block {lowered_tip}")),
+        "{message}"
+    );
+    assert_branch(&drained.blocks, &chain, 1, CHUNK_END)
 }
 
 #[tokio::test]

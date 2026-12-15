@@ -187,6 +187,10 @@ fn every_error_reason_round_trips_through_proto_str_name() {
         WireErrorReason::ServedTipMismatch,
         WireErrorReason::TransactionBodyUnavailable,
         WireErrorReason::ServedViewChanged,
+        WireErrorReason::HistoryAnchorUnavailable,
+        WireErrorReason::InvalidHistoryProofRequest,
+        WireErrorReason::HistoryProofTooLarge,
+        WireErrorReason::HistoryProofLimitReached,
     ];
 
     for reason in reasons {

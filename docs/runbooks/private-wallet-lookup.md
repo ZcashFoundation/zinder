@@ -6,13 +6,13 @@
 
 Use this check when a wallet syncs with Zinder but a payment is missing from its private history. A separate [private information retrieval (PIR) service](../reference/wallet-privacy.md#private-lookups-with-pir) can be online and still a few blocks behind.
 
-**Use a Zinder CLI built from `main`.** The v0.40.1 release has no `pir` command. Run `zinder pir check --help` to check your binary. The command needs only the public addresses of the two services. It sends no wallet address or transaction ID.
+`zinder pir check` compares the two services using only their public endpoints. It sends no wallet address or transaction ID.
 
 Use a compatible provider or [run a Mainnet PIR replica](../../deploy/pir/README.md) separately. Zinder continues to serve compact blocks either way.
 
 ## Check the two endpoints
 
-If you need the CLI, run `cargo build --locked --package zinder --bin zinder` at the root of a `main` checkout. With Cargo’s default target directory, use `./target/debug/zinder` in the command below.
+If you need the CLI, [download a release](https://github.com/ZcashFoundation/zinder/releases) for your platform.
 
 Use the lightwalletd listener of a [Zinder deployment](deploying.md) and
 the HTTPS origin of the PIR service. Replace both example hosts with the addresses the wallet uses.

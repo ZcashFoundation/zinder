@@ -172,6 +172,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         | "cipherscan.listen_addr" => "127.0.0.1:9100",
         "security.allow_public_bind"
         | "storage.full_blocks"
+        | "storage.light_client_proofs"
         | "ingest.tree_state_densification.enabled"
         | "ingest.tree_state_densification.during_construction"
         | "ingest.tree_state_verification.enabled"

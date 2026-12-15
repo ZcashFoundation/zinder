@@ -27,16 +27,17 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_query::{
     BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch, CompactBlockRange,
-    FullBlock, FullBlockStream, NativeWalletEndpointCapabilities, QueryError,
-    RocksDbCanonicalReader, RocksDbWalletReader, ServedTipSnapshot, SettledTipBlock, SubtreeRoots,
-    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
-    TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
-    WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    EncodedCompactBlockRangeRead, FullBlock, FullBlockStream, NativeWalletEndpointCapabilities,
+    QueryError, RocksDbCanonicalReader, RocksDbWalletReader, ServedTipSnapshot, SettledTipBlock,
+    SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
+    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
+    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
+    UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
 };
 use zinder_store::{
-    ChainEventStreamFamily, ChainEventStreamResume, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
+    ChainEventStreamFamily, ChainEventStreamResume, EncodedCompactBlockRangeRequest,
+    EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
@@ -164,7 +165,7 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         _request: EncodedCompactBlockRangeRequest,
         _at_epoch_id: Option<ChainEpochId>,
         _cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<EncodedCompactBlockRange>, QueryError> {
+    ) -> Result<Option<EncodedCompactBlockRangeRead>, QueryError> {
         Ok(None)
     }
 

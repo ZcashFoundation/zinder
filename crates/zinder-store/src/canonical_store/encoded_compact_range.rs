@@ -391,6 +391,7 @@ fn stream_ascending(
     cancel: Option<&AtomicBool>,
     acc: &mut RangeAccumulator<'_>,
 ) -> Result<(), CanonicalStoreError> {
+    let sealed_tip = sealed_tip(ctx)?;
     let mut cursor = request.range.start;
     while cursor <= request.range.end && !acc.is_budget_spent() {
         check_cancelled(cancel)?;
@@ -417,6 +418,11 @@ fn stream_ascending(
             };
             cursor = next;
         } else {
+            // A height the sealed segments cover has no live-tail row to
+            // fall back to: an unpruned row there is stale, not canonical.
+            if sealed_tip.is_some_and(|tip| cursor <= tip.height) {
+                return Err(missing_compact_block_row(cursor));
+            }
             let live_span = BlockHeightRange::inclusive(cursor, request.range.end);
             let _ = read_live_tail_span(ctx, live_span, request, cancel, acc)?;
             break;
@@ -431,10 +437,7 @@ fn stream_descending(
     cancel: Option<&AtomicBool>,
     acc: &mut RangeAccumulator<'_>,
 ) -> Result<(), CanonicalStoreError> {
-    let sealed_tip = match ctx.sealed_segments {
-        Some(entries) => entries.last().map(|entry| entry.end_block),
-        None => read_sealed_tip(ctx.db)?,
-    };
+    let sealed_tip = sealed_tip(ctx)?;
     let mut cursor = Some(request.range.end);
     if let Some(live_start) = descending_live_tail_start(request.range, sealed_tip)
         && let Some(high) = cursor
@@ -473,6 +476,16 @@ fn stream_descending(
         cursor = prev_height_in_range(sub_start, request.range.start);
     }
     Ok(())
+}
+
+/// Last block the sealed segments cover, read once per range.
+fn sealed_tip(
+    ctx: SegmentStoreContext<'_>,
+) -> Result<Option<zinder_core::BlockId>, CanonicalStoreError> {
+    ctx.sealed_segments.map_or_else(
+        || read_sealed_tip(ctx.db),
+        |entries| Ok(entries.last().map(|entry| entry.end_block)),
+    )
 }
 
 fn descending_live_tail_start(
@@ -1795,8 +1808,45 @@ mod tests {
         Ok(())
     }
 
+    /// Deletes the index entry of the segment starting at `segment_start` and
+    /// leaves live-tail rows at `heights`, as a prune that has not run yet
+    /// does after the heights were sealed.
+    fn forget_settled_segment_keeping_live_rows(
+        db: &DB,
+        segment_start: BlockHeight,
+        heights: impl IntoIterator<Item = u32>,
+    ) -> TestOutcome {
+        let index_cf = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("missing settled_segment_index cf")?;
+        db.delete_cf(&index_cf, encode_height_key_ascending(segment_start))?;
+        drop(index_cf);
+        let live_cf = db
+            .cf_handle(LIVE_TAIL_BLOCK_COLUMN_FAMILY)
+            .ok_or("missing live_tail_block cf")?;
+        for height in heights {
+            let (compact, facts) = shielded_block_fixture(
+                height,
+                FixtureShape {
+                    sapling: true,
+                    orchard: false,
+                    transparent: false,
+                    wide_fee: false,
+                },
+            )?;
+            let record = LiveTailBlockRecord::from_compact_block(&compact, true, Some(facts))?;
+            db.put_cf(
+                &live_cf,
+                encode_height_key_ascending(BlockHeight::new(height)),
+                record.encode_v1()?,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Admission rejects a gap in the index. Inject one after admission to
-    /// check the range reader independently.
+    /// check the range reader independently. Unpruned live-tail rows at the
+    /// gap are stale, so neither order serves them in its place.
     #[test]
     fn range_reads_refuse_a_missing_settled_segment_in_both_orders() -> TestOutcome {
         let dir = TempDir::new()?;
@@ -1805,11 +1855,7 @@ mod tests {
         let gap_start = BlockHeight::new(3);
         entries.retain(|entry| entry.start_height != gap_start);
         assert_eq!(entries.len(), 3);
-        let index_cf = db
-            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
-            .ok_or("missing settled_segment_index cf")?;
-        db.delete_cf(&index_cf, encode_height_key_ascending(gap_start))?;
-        drop(index_cf);
+        forget_settled_segment_keeping_live_rows(&db, gap_start, [3, 4])?;
         assert!(matches!(
             read_all_settled_segment_entries(&db),
             Err(CanonicalStoreError::SettledSegment { reason })
@@ -1839,16 +1885,22 @@ mod tests {
                     max_bytes: usize::MAX,
                     enforce_wire_fee_limit: true,
                 };
-                let refusal = encoded_compact_block_range_for_context(ctx, request, None);
-                assert!(
-                    matches!(
-                        &refusal,
-                        Err(CanonicalStoreError::PublicationRefused { reason })
-                            if *reason == format!("compact block at height {missing} is absent")
-                    ),
-                    "{order:?} {:?}: {refusal:?}",
-                    sealed_segments.map(<[_]>::len)
-                );
+                for range in [heights(1, 6), heights(3, 4)] {
+                    let refusal = encoded_compact_block_range_for_context(
+                        ctx,
+                        EncodedCompactBlockRangeRequest { range, ..request },
+                        None,
+                    );
+                    assert!(
+                        matches!(
+                            &refusal,
+                            Err(CanonicalStoreError::PublicationRefused { reason })
+                                if *reason == format!("compact block at height {missing} is absent")
+                        ),
+                        "{order:?} {range:?} {:?}: {refusal:?}",
+                        sealed_segments.map(<[_]>::len)
+                    );
+                }
                 let page = encoded_compact_block_range_for_context(
                     ctx,
                     EncodedCompactBlockRangeRequest {

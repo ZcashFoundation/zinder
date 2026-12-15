@@ -156,7 +156,7 @@ macro_rules! delegate_wallet_query_api {
                 request: zinder_store::EncodedCompactBlockRangeRequest,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
                 cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-            ) -> Result<Option<zinder_store::EncodedCompactBlockRange>, zinder_query::QueryError> {
+            ) -> Result<Option<zinder_query::EncodedCompactBlockRangeRead>, zinder_query::QueryError> {
                 self.$field
                     .encoded_compact_block_range_up_to(request, at_epoch_id, cancel)
                     .await

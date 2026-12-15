@@ -4530,6 +4530,7 @@ mod tests {
             CanonicalBlockFactsDigestVersion::CURRENT,
         )?;
         Ok(crate::CanonicalBuildBlock {
+            proof_input: None,
             compact_block: CompactBlock::empty(
                 zinder_core::BlockId::new(height, facts.block_header.block_hash),
                 facts.block_header.parent_hash,

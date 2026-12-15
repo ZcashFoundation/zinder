@@ -6,7 +6,7 @@
 
 Run Zinder as the lightwalletd backend for a separate Oblivious HTTP (OHTTP) gateway such as `zodl-ohttp`. The wallet sends encrypted requests through a relay. The gateway opens them and asks Zinder for data it needs. [Wallet privacy](../reference/wallet-privacy.md#sync-with-ohttp) explains what each service sees.
 
-**Test your route before offering it to wallets.** Zinder v0.40.1 served a [Testnet payment](../reference/lightwalletd-compatibility.md#live-testnet-payment-with-the-vizor-wallet-engine) through a simulated relay. Some [dense Mainnet ranges](../reference/lightwalletd-compatibility.md#mainnet-range-results) exceeded the client’s size limit. [Qualify your own route](#qualify-a-route) with independent operators and a released wallet.
+**Test your route before offering it to wallets.** Zinder served a [Testnet payment](../reference/lightwalletd-compatibility.md#live-testnet-payment-with-the-vizor-wallet-engine) through a simulated relay. Some [dense Mainnet ranges](../reference/lightwalletd-compatibility.md#mainnet-range-results) exceeded the client’s size limit. [Qualify your own route](#qualify-a-route) with independent operators and a released wallet.
 
 ## Before you start
 

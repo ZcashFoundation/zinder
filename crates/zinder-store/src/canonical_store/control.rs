@@ -23,6 +23,8 @@ const COMPLETE_HISTORY: u8 = 0;
 const CHECKPOINTED_HISTORY: u8 = 1;
 const NO_RAW_BLOB_RETENTION: u8 = 0;
 const ALL_RAW_BLOB_RETENTION: u8 = 2;
+const NO_LIGHT_CLIENT_PROOFS: u8 = 0;
+const LIGHT_CLIENT_PROOFS: u8 = 1;
 const FRONTIER_ABSENT: u8 = 0;
 const FRONTIER_PRESENT: u8 = 1;
 const ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH: usize = 2 + 32;
@@ -35,6 +37,7 @@ const STORE_CONTROL_MINIMUM_LENGTH: usize = CANONICAL_STORE_IDENTITY.len()
     + 2
     + 4
     + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH
+    + 1
     + 1
     + 4
     + HISTORY_FIXED_FIELDS_LENGTH
@@ -171,6 +174,11 @@ fn encode_store_control_prefix(
         RawBlobRetention::None => NO_RAW_BLOB_RETENTION,
         RawBlobRetention::All => ALL_RAW_BLOB_RETENTION,
     });
+    encoded.push(if build_plan.light_client_proofs() {
+        LIGHT_CLIENT_PROOFS
+    } else {
+        NO_LIGHT_CLIENT_PROOFS
+    });
     encoded.extend_from_slice(
         &build_plan
             .reorg_policy()
@@ -237,6 +245,15 @@ fn encode_predecessor_frontiers(
     Ok(())
 }
 
+/// Refuses another store identity or schema version from the control header
+/// alone, before anything whose layout depends on the schema.
+pub(super) fn validate_store_control_header(
+    path: &std::path::Path,
+    encoded: &[u8],
+) -> Result<(), CanonicalStoreError> {
+    Decoder::new(path, encoded).read_header()
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "decodes the ordered, versioned control contract without partial admission"
@@ -246,22 +263,7 @@ pub(super) fn decode_store_control(
     encoded: &[u8],
 ) -> Result<DecodedStoreControl, CanonicalStoreError> {
     let mut decoder = Decoder::new(path, encoded);
-    let identity = decoder.read_bytes(CANONICAL_STORE_IDENTITY.len(), "identity")?;
-    if identity != CANONICAL_STORE_IDENTITY.as_bytes() {
-        return Err(CanonicalStoreError::admission(
-            path,
-            format!("store identity must be exactly {CANONICAL_STORE_IDENTITY:?}"),
-        ));
-    }
-    let schema_version = decoder.read_u16("schema version")?;
-    if schema_version != CANONICAL_STORE_SCHEMA_VERSION {
-        return Err(CanonicalStoreError::admission(
-            path,
-            format!(
-                "store schema version {schema_version} does not equal required version {CANONICAL_STORE_SCHEMA_VERSION}"
-            ),
-        ));
-    }
+    decoder.read_header()?;
     let network_id = decoder.read_u32("network")?;
     let network = Network::from_id(network_id).ok_or_else(|| {
         CanonicalStoreError::admission(
@@ -272,6 +274,16 @@ pub(super) fn decode_store_control(
     let network_upgrade_activations_fingerprint =
         decode_network_upgrade_activations_fingerprint(&mut decoder)?;
     let raw_blob_retention = decode_raw_blob_retention(&mut decoder)?;
+    let light_client_proofs = match decoder.read_u8("light-client proofs")? {
+        NO_LIGHT_CLIENT_PROOFS => false,
+        LIGHT_CLIENT_PROOFS => true,
+        flag => {
+            return Err(CanonicalStoreError::admission(
+                path,
+                format!("store control contains unknown light-client proof flag {flag}"),
+            ));
+        }
+    };
     let reorg_policy =
         super::CanonicalReorgPolicy::new(decoder.read_u32("reorg window blocks")?)
             .map_err(|source| CanonicalStoreError::admission(path, source.to_string()))?;
@@ -281,6 +293,7 @@ pub(super) fn decode_store_control(
         BlockHash::from_bytes(decoder.read_array::<32>("build tip hash")?),
     );
     let build_plan = CanonicalStoreBuildPlan {
+        light_client_proofs,
         network,
         network_upgrade_activations_fingerprint,
         raw_blob_retention,
@@ -298,7 +311,7 @@ pub(super) fn decode_store_control(
             CanonicalStoreBuildState::Building
         }
         READY_STATE => CanonicalStoreBuildState::Ready(decoder.decode_ready_evidence(
-            schema_version,
+            CANONICAL_STORE_SCHEMA_VERSION,
             history_bounds,
             build_tip,
         )?),
@@ -523,6 +536,26 @@ impl<'encoded> Decoder<'encoded> {
             encoded,
             position: 0,
         }
+    }
+
+    fn read_header(&mut self) -> Result<(), CanonicalStoreError> {
+        let identity = self.read_bytes(CANONICAL_STORE_IDENTITY.len(), "identity")?;
+        if identity != CANONICAL_STORE_IDENTITY.as_bytes() {
+            return Err(CanonicalStoreError::admission(
+                self.path,
+                format!("store identity must be exactly {CANONICAL_STORE_IDENTITY:?}"),
+            ));
+        }
+        let schema_version = self.read_u16("schema version")?;
+        if schema_version != CANONICAL_STORE_SCHEMA_VERSION {
+            return Err(CanonicalStoreError::admission(
+                self.path,
+                format!(
+                    "store schema version {schema_version} does not equal required version {CANONICAL_STORE_SCHEMA_VERSION}"
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn decode_ready_evidence(
@@ -839,6 +872,7 @@ mod tests {
             + 4
             + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH
             + 1
+            + 1
             + 4
             + HISTORY_FIXED_FIELDS_LENGTH
             + BUILD_TIP_FIELDS_LENGTH
@@ -941,7 +975,8 @@ mod tests {
         let activations_fingerprint_version = network_start + 4;
         let raw_blob_retention_offset =
             activations_fingerprint_version + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH;
-        let history_kind = raw_blob_retention_offset + 1 + 4;
+        let light_client_proof_offset = raw_blob_retention_offset + 1;
+        let history_kind = light_client_proof_offset + 1 + 4;
         let sapling_frontier_presence = history_kind + 1 + 4 + 32 + 4;
         let build_tip = history_kind + HISTORY_FIXED_FIELDS_LENGTH;
         let cursor_auth_key = build_tip + BUILD_TIP_FIELDS_LENGTH;
@@ -958,7 +993,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&2_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 2 does not equal required version 8",
+                    "store schema version 2 does not equal required version 9",
                 )
             },
             {
@@ -966,7 +1001,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&3_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 3 does not equal required version 8",
+                    "store schema version 3 does not equal required version 9",
                 )
             },
             {
@@ -974,7 +1009,7 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&4_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 4 does not equal required version 8",
+                    "store schema version 4 does not equal required version 9",
                 )
             },
             {
@@ -982,15 +1017,23 @@ mod tests {
                 encoded[identity_end..identity_end + 2].copy_from_slice(&7_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 7 does not equal required version 8",
+                    "store schema version 7 does not equal required version 9",
                 )
             },
             {
                 let mut encoded = base.clone();
-                encoded[identity_end..identity_end + 2].copy_from_slice(&9_u16.to_le_bytes());
+                encoded[identity_end..identity_end + 2].copy_from_slice(&8_u16.to_le_bytes());
                 (
                     encoded,
-                    "store schema version 9 does not equal required version 8",
+                    "store schema version 8 does not equal required version 9",
+                )
+            },
+            {
+                let mut encoded = base.clone();
+                encoded[identity_end..identity_end + 2].copy_from_slice(&10_u16.to_le_bytes());
+                (
+                    encoded,
+                    "store schema version 10 does not equal required version 9",
                 )
             },
             {
@@ -1019,6 +1062,11 @@ mod tests {
                 let mut encoded = base.clone();
                 encoded[raw_blob_retention_offset] = 99;
                 (encoded, "unknown raw blob retention 99")
+            },
+            {
+                let mut encoded = base.clone();
+                encoded[light_client_proof_offset] = 2;
+                (encoded, "unknown light-client proof flag 2")
             },
             {
                 let mut encoded = base.clone();
@@ -1070,8 +1118,13 @@ mod tests {
         let history_bounds = CanonicalHistoryBounds::checkpointed(checkpoint)?;
         let build_plan = checkpointed_build_plan(checkpoint, history_bounds)?;
         let encoded = encode_building_store_control(&build_plan, CURSOR_AUTH_KEY)?;
-        let history_kind =
-            CANONICAL_STORE_IDENTITY.len() + 2 + 4 + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH + 1 + 4;
+        let history_kind = CANONICAL_STORE_IDENTITY.len()
+            + 2
+            + 4
+            + ACTIVATIONS_FINGERPRINT_FIELDS_LENGTH
+            + 1
+            + 1
+            + 4;
         let sapling_presence = history_kind + 1 + 4 + 32 + 4;
         assert_eq!(encoded[sapling_presence], FRONTIER_PRESENT);
         let sapling_root = sapling_presence + 1;
@@ -1103,6 +1156,7 @@ mod tests {
         encoded.extend_from_slice(&ACTIVATIONS_FINGERPRINT.version().value().to_le_bytes());
         encoded.extend_from_slice(&ACTIVATIONS_FINGERPRINT.as_bytes());
         encoded.push(ALL_RAW_BLOB_RETENTION);
+        encoded.push(NO_LIGHT_CLIENT_PROOFS);
         encoded.extend_from_slice(&1_u32.to_le_bytes());
         encoded.push(COMPLETE_HISTORY);
         encoded.extend_from_slice(&0_u32.to_le_bytes());
@@ -1170,8 +1224,12 @@ mod tests {
             return Err("the READY fixture must carry READY evidence".into());
         };
         let mut seen = Vec::new();
-        for retention in STORED_SET_COMPOSITIONS {
+        for (retention, light_client_proofs) in STORED_SET_COMPOSITIONS
+            .into_iter()
+            .flat_map(|retention| [(retention, false), (retention, true)])
+        {
             let build_plan = CanonicalStoreBuildPlan {
+                light_client_proofs,
                 raw_blob_retention: retention,
                 ..complete_build_plan(Network::ZcashTestnet)
             };
@@ -1241,6 +1299,7 @@ mod tests {
 
     fn complete_build_plan(network: Network) -> CanonicalStoreBuildPlan {
         CanonicalStoreBuildPlan {
+            light_client_proofs: false,
             network,
             network_upgrade_activations_fingerprint: ACTIVATIONS_FINGERPRINT,
             raw_blob_retention: RawBlobRetention::All,
@@ -1262,6 +1321,7 @@ mod tests {
         history_bounds: CanonicalHistoryBounds,
     ) -> Result<CanonicalStoreBuildPlan, zinder_core::CommitmentTreeFrontiersError> {
         Ok(CanonicalStoreBuildPlan {
+            light_client_proofs: false,
             network: Network::ZcashTestnet,
             network_upgrade_activations_fingerprint: ACTIVATIONS_FINGERPRINT,
             raw_blob_retention: RawBlobRetention::All,

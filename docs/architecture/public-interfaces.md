@@ -71,8 +71,8 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 
 Native services advertise network contract revision 22. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
-RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 8`, and PostgreSQL requires
-`CANONICAL_SCHEMA_FORMAT_VERSION = 11`.
+RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 9`, and PostgreSQL requires
+`CANONICAL_SCHEMA_FORMAT_VERSION = 12`.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 5) have
 their own versions.
@@ -112,6 +112,11 @@ stores. Capture state bundles and recovery archives again after rebuilding.
 | Term | Plain meaning | Where it lives |
 | --- | --- | --- |
 | `ChainIndex` | The consumer trait for stored chain reads and for calls that need a live endpoint, such as server info, broadcast, chain events, and mempool reads. | `zinder-client` |
+| `HistoryAnchor` | A later block identified by height and hash, plus its network upgrade schedule. The wallet supplies both independently of the proof server. | `zinder-client` with `history-proofs` |
+| `HistoryProof` | The unverified headers and history paths returned for one or more requested heights below an anchor. | `zinder-core`, `zinder-client` |
+| `VerifiedHistoryBlock` | The identity, time, and final note commitment roots of a block proven to be an ancestor of the caller's anchor. | `zinder-client` with `history-proofs` |
+| `VerifiedTreeState` | A [tree state](wallet-data-plane.md#verify-a-historical-tree-state) whose block, timestamp, and active pool roots match a verified history block. | `zinder-client` with `history-proofs` |
+| `AuthenticatedScan` | A [shielded scan](wallet-data-plane.md#authenticate-a-shielded-scan) with a verified prior state, contiguous compact blocks, and verified end state under one independent anchor. | `zinder-client` |
 | `ChainSnapshot` | A view whose canonical reads all use one captured `ChainEpoch`, generic over the handle it reads through. `ChainIndex::snapshot` returns the borrowed, `Copy` form `ChainSnapshot<&I>`. It has no mempool surface. | `zinder-client` |
 | `OwnedChainSnapshot` | The alias for `ChainSnapshot<Arc<I>>`, the cloneable form for callers that keep a `'static` view. | `zinder-client` |
 | `MempoolSnapshotView` | One page of the live pool with a resume cursor, the canonical epoch captured before the read, and a source tip equal to that epoch's visible tip. | `zinder-client` |
@@ -240,6 +245,15 @@ listener's address source.
   advertises `chain.read.network_upgrade_activations_v1`.
 - Network-upgrade activations live on `ChainIndex` itself, not on a
   snapshot.
+- A wallet can call `verified_tree_state_at` with its own `HistoryAnchor`.
+  For up to eight states, `verified_tree_states_at` uses one proof and
+  returns the entire batch in request order. The anchor establishes trust
+  in the ancestry. The epoch pin keeps all the reads consistent. A displaced
+  anchor requires a new decision by the caller.
+- `ChainIndex::authenticated_scan` checks the compact fields needed to find
+  shielded notes and spends as well as both boundary states. Its snapshot
+  form uses the captured pin. The SDK returns no blocks before all checks
+  pass. The wallet applies them and checks its ending roots and sizes.
 - A snapshot removes the epoch argument from every pinnable canonical read and
   always forwards its captured epoch id. Mempool state, event subscriptions,
   broadcast, and current address history stay on their own traits and are
