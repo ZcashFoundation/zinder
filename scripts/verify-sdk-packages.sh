@@ -2,12 +2,12 @@
 set -euo pipefail
 
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$repository_root"
 packages=(zinder-core zinder-proto zinder-client)
-metadata="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repository_root/Cargo.toml")"
+metadata="$(cargo metadata --format-version 1 --no-deps)"
 version="$(jq -r '.packages[] | select(.name == "zinder-core") | .version' <<< "$metadata")"
 target_dir="$(jq -r '.target_directory' <<< "$metadata")"
 
-cd "$repository_root"
 scripts/check-sdk-package-policy.sh
 python3 -B scripts/check-dependency-boundary.py
 
