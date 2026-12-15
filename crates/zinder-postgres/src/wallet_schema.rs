@@ -12,7 +12,7 @@
 //! `owner_id`, `lease_term`, and `lease_expires_at` before mutating or deleting
 //! rows (matching `canonical_writer_fence` in [`crate::schema`]). Any schema
 //! admission check must verify `wallet_writer_fence` exists via `to_regclass`,
-//! while empty-store initialization checks exclude `wallet_writer_fence` because
+//! while [`require_empty_wallet_store`] excludes `wallet_writer_fence` because
 //! a lease claim commits independently before initial construction.
 //!
 //! No separate reader-lease table is included: the least-privilege `reader`
@@ -20,7 +20,43 @@
 //! connections (`READ ONLY`). Displaced `live_block` rows remain readable for
 //! concurrent pinned snapshots via `displaced = TRUE` and `displaced_at` grace
 //! retention rather than reader-written lease rows.
+//!
+//! # Logical Evidence Row Counts and `projection_digest`
+//!
+//! The seven count columns on `wallet_control` store **logical** projection row
+//! counts matching `zinder_wallet_projection::WalletProjectionFamilyRowCounts`,
+//! not raw physical PostgreSQL table row counts. Across `settled_*` and active
+//! `live_*` rows (joined with `live_block.displaced = FALSE`), each logical
+//! count is computed as:
+//!
+//! - `transparent_unspent_output_count`: settled unspent outputs not spent in
+//!   active live blocks plus active live created outputs not spent in active
+//!   live blocks (`settled_unspent_output` + active `live_created_output` minus
+//!   active `live_spent_output`).
+//! - `transparent_unspent_output_by_address_count`: equal to
+//!   `transparent_unspent_output_count` (in PostgreSQL, backed by the address
+//!   indexes on `settled_unspent_output` and `live_created_output` rather than
+//!   a separate duplicated table).
+//! - `transparent_spent_output_count`: `settled_spent_output` row count plus
+//!   active `live_spent_output` row count.
+//! - `transparent_address_transaction_count`: `COALESCE(SUM(entry_count), 0)`
+//!   across `settled_address_tx_chunk` (logical packed entries, not physical
+//!   chunk rows) plus active `live_address_transaction` row count.
+//! - `transparent_address_balance_count`: count of `lock_hash` keys whose net
+//!   balance across `settled_address_balance` and active
+//!   `live_address_balance_delta` is strictly positive (`> 0`).
+//! - `reorg_undo_count`: count of active `live_block` rows (`displaced = FALSE`),
+//!   equal to `source_tip_height - settled_tip_height`.
+//! - `block_hash_by_height_count`: `settled_block_hash` row count plus active
+//!   `live_block` row count (`displaced = FALSE`), equal to
+//!   `source_sequence_block_count`.
+//!
+//! `WalletProjectionReadyEvidence::projection_digest` is omitted from
+//! `wallet_control` and derived on read via
+//! `WalletProjectionAccumulator::display_digest()`, preventing unverified
+//! split-brain divergence between a stored digest and `projection_accumulator`.
 
+use tokio_postgres::Transaction;
 use zinder_core::{Network, UTXO_SET_COMMITMENT_LEN, UtxoSetCommitmentScheme};
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
@@ -31,7 +67,7 @@ use zinder_wallet_projection::{
 };
 
 use crate::PostgresStoreError;
-use crate::schema::validate_schema_name;
+use crate::schema::{schema_has_non_fence_rows, validate_schema_name};
 
 /// Durable PostgreSQL physical wallet schema version identifier.
 pub const WALLET_SCHEMA_FORMAT_VERSION: i32 = 6;
@@ -123,7 +159,10 @@ pub const WALLET_REQUIRED_TABLES: &[&str] = &[
 
 /// Suffixes of required secondary and partial indexes in a wallet projection schema.
 ///
-/// Each rendered index name is prefixed with `idx_{wallet_schema}_`.
+/// Each rendered index name is schema-scoped inside `{wallet_schema}` and
+/// prefixed only with `idx_` (no schema name embedded), keeping every identifier
+/// strictly within PostgreSQL's 63-byte `NAMEDATALEN - 1` limit for any valid
+/// schema name.
 pub const WALLET_REQUIRED_INDEX_SUFFIXES: &[&str] = &[
     "settled_unspent_output_address",
     "live_block_active_height",
@@ -134,6 +173,14 @@ pub const WALLET_REQUIRED_INDEX_SUFFIXES: &[&str] = &[
     "live_address_transaction_address",
     "live_address_balance_delta_address",
 ];
+
+const _: () = {
+    let mut index = 0;
+    while index < WALLET_REQUIRED_INDEX_SUFFIXES.len() {
+        assert!("idx_".len() + WALLET_REQUIRED_INDEX_SUFFIXES[index].len() <= 63);
+        index += 1;
+    }
+};
 
 /// Canonical tables that the least-privilege `wallet_writer` role reads.
 pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
@@ -260,11 +307,43 @@ pub fn validate_postgres_identifier<'a>(
 
 /// Returns the rendered index names required in `wallet_schema`.
 pub fn wallet_required_index_names(wallet_schema: &str) -> Result<Vec<String>, PostgresStoreError> {
-    let schema = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
+    let _ = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
     Ok(WALLET_REQUIRED_INDEX_SUFFIXES
         .iter()
-        .map(|suffix| format!("idx_{schema}_{suffix}"))
+        .map(|suffix| format!("idx_{suffix}"))
         .collect())
+}
+
+/// Verifies that no non-fence wallet projection table holds rows before
+/// initial construction writes `wallet_control` row 1.
+///
+/// Matches the canonical `require_empty_store` check: `wallet_writer_fence` is
+/// exempt because a lease claim commits independently before initial
+/// construction.
+/// Refuses a wallet schema that holds rows other than the writer fence.
+///
+/// This is the admission check the wallet writer runs before its first
+/// construction, so the integration suite calls it through the public crate
+/// surface.
+pub async fn require_empty_wallet_store(
+    txn: &Transaction<'_>,
+    wallet_schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
+    if schema_has_non_fence_rows(
+        txn,
+        wallet,
+        WALLET_REQUIRED_TABLES,
+        "wallet_writer_fence",
+        "checking for existing wallet projection rows",
+    )
+    .await?
+    {
+        return Err(PostgresStoreError::admission(format!(
+            "wallet schema '{wallet}' contains wallet projection rows without wallet_control row 1"
+        )));
+    }
+    Ok(())
 }
 
 /// Renders the idempotent PostgreSQL DDL for the wallet projection schema
@@ -291,8 +370,13 @@ pub fn render_wallet_schema_ddl(
     ))
 }
 
-/// Renders least-privilege `GRANT` and ownership statements for `roles` over
-/// validated `wallet_schema` and `canonical_schema`.
+/// Renders least-privilege `GRANT`, ownership, and `ALTER DEFAULT PRIVILEGES`
+/// statements for `roles` over validated `wallet_schema` and `canonical_schema`.
+///
+/// `ALTER DEFAULT PRIVILEGES FOR ROLE {schema_owner} IN SCHEMA {wallet_schema}`
+/// ensures any future tables created by `schema_owner` in `wallet_schema` inherit
+/// the same DML grants for `wallet_writer` and `SELECT`-only grants for `reader`
+/// without granting DDL authority.
 pub fn render_wallet_role_grants_ddl(
     wallet_schema: &str,
     canonical_schema: &str,
@@ -304,6 +388,14 @@ pub fn render_wallet_role_grants_ddl(
     let writer = validate_postgres_identifier(roles.wallet_writer, "wallet_writer role")?;
     let reader = validate_postgres_identifier(roles.reader, "reader role")?;
     let wallet_tables = join_qualified_tables(wallet, WALLET_REQUIRED_TABLES);
+    let reader_wallet_tables = join_qualified_tables(
+        wallet,
+        &WALLET_REQUIRED_TABLES
+            .iter()
+            .copied()
+            .filter(|table| *table != "wallet_writer_fence")
+            .collect::<Vec<_>>(),
+    );
     let writer_canonical = join_qualified_tables(canonical, WALLET_WRITER_CANONICAL_READ_TABLES);
     let reader_canonical = join_qualified_tables(canonical, WALLET_READER_CANONICAL_READ_TABLES);
 
@@ -313,7 +405,9 @@ pub fn render_wallet_role_grants_ddl(
          GRANT ALL PRIVILEGES ON SCHEMA {wallet} TO {owner};\n\
          GRANT USAGE ON SCHEMA {wallet} TO {writer}, {reader};\n\
          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON {wallet_tables} TO {writer};\n\
-         GRANT SELECT ON {wallet_tables} TO {reader};\n\
+         GRANT SELECT ON {reader_wallet_tables} TO {reader};\n\
+         ALTER DEFAULT PRIVILEGES FOR ROLE {owner} IN SCHEMA {wallet} \
+             GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO {writer};\n\
          GRANT USAGE ON SCHEMA {canonical} TO {writer}, {reader};\n\
          GRANT SELECT ON {writer_canonical} TO {writer};\n\
          GRANT SELECT ON {reader_canonical} TO {reader};\n"
@@ -325,7 +419,7 @@ pub fn render_wallet_role_grants_ddl(
 ///
 /// Must execute before [`admit_live_block_sql`] re-admits blocks at overlapping
 /// heights in the same transaction so the partial unique index
-/// `idx_{wallet_schema}_live_block_active_height` stays satisfied.
+/// `idx_live_block_active_height` stays satisfied.
 pub fn displace_live_blocks_sql(wallet_schema: &str) -> Result<String, PostgresStoreError> {
     let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
     Ok(format!(
@@ -342,6 +436,16 @@ pub fn displace_live_blocks_sql(wallet_schema: &str) -> Result<String, PostgresS
 /// the first time and its per-block delta rows must be written, and
 /// `inserted_fresh = FALSE` when an existing `displaced = TRUE` row with
 /// matching `height` and `parent_hash` was restored to `displaced = FALSE`.
+///
+/// When `block_hash` already exists and is either already active
+/// (`displaced = FALSE`) or has a mismatched `height` or `parent_hash`, the
+/// `ON CONFLICT (block_hash) DO UPDATE ... WHERE` predicate evaluates to false,
+/// so PostgreSQL updates no row and returns **zero rows** (`query_opt` returns
+/// `None`). Callers must use `query_opt` and treat zero rows as a storage-integrity
+/// error or an explicit idempotent no-op after verifying the existing row, never
+/// assuming a row is always returned. Admitting a different `block_hash` at an
+/// already-active `height` fails with a unique-index violation on
+/// `idx_live_block_active_height`.
 pub fn admit_live_block_sql(wallet_schema: &str) -> Result<String, PostgresStoreError> {
     let wallet = validate_postgres_identifier(wallet_schema, "wallet schema name")?;
     Ok(format!(
@@ -462,7 +566,6 @@ fn render_control_and_fence_ddl(wallet: &str) -> String {
     source_sequence_block_count INT8 NULL CHECK (source_sequence_block_count >= 1),
     source_sequence_digest BYTEA NULL CHECK (octet_length(source_sequence_digest) = 32),
     accumulator_version INT4 NULL CHECK (accumulator_version = {WALLET_ACCUMULATOR_VERSION}),
-    projection_digest BYTEA NULL CHECK (octet_length(projection_digest) = 32),
     projection_accumulator BYTEA NULL CHECK (octet_length(projection_accumulator) = {WALLET_ACCUMULATOR_LEN}),
     transparent_unspent_output_count INT8 NULL CHECK (transparent_unspent_output_count >= 0),
     transparent_unspent_output_by_address_count INT8 NULL CHECK (transparent_unspent_output_by_address_count >= 0),
@@ -516,7 +619,6 @@ fn render_control_ready_null_check(cursor_seq_expr: &str) -> String {
             AND source_sequence_block_count IS NULL
             AND source_sequence_digest IS NULL
             AND accumulator_version IS NULL
-            AND projection_digest IS NULL
             AND projection_accumulator IS NULL
             AND transparent_unspent_output_count IS NULL
             AND transparent_unspent_output_by_address_count IS NULL
@@ -539,7 +641,6 @@ fn render_control_ready_null_check(cursor_seq_expr: &str) -> String {
             AND source_sequence_block_count IS NOT NULL
             AND source_sequence_digest IS NOT NULL
             AND accumulator_version IS NOT NULL
-            AND projection_digest IS NOT NULL
             AND projection_accumulator IS NOT NULL
             AND transparent_unspent_output_count IS NOT NULL
             AND transparent_unspent_output_by_address_count IS NOT NULL
@@ -578,7 +679,7 @@ fn encoded_lock_check_sql(col: &str) -> String {
         "CHECK (
             CASE
                 WHEN octet_length({col}) = 0 THEN FALSE
-                WHEN get_byte({col}, 0) = {SCRIPT_KIND_RAW} THEN octet_length({col}) >= 1
+                WHEN get_byte({col}, 0) = {SCRIPT_KIND_RAW} THEN octet_length({col}) >= 2
                 WHEN get_byte({col}, 0) IN ({SCRIPT_KIND_P2PKH}, {SCRIPT_KIND_P2SH}) THEN octet_length({col}) = {ENCODED_LOCK_SCRIPT_HASH_LEN}
                 WHEN get_byte({col}, 0) = {LOCK_KIND_POST_QUANTUM} THEN octet_length({col}) = {ENCODED_LOCK_POST_QUANTUM_LEN}
                 ELSE FALSE
@@ -604,7 +705,7 @@ fn render_settled_tables_ddl(wallet: &str) -> String {
     PRIMARY KEY (creating_txid, output_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_settled_unspent_output_address
+CREATE INDEX IF NOT EXISTS idx_settled_unspent_output_address
     ON {wallet}.settled_unspent_output (lock_hash, creating_height, creating_txid, output_index);
 
 CREATE TABLE IF NOT EXISTS {wallet}.settled_spent_output (
@@ -667,10 +768,10 @@ fn render_live_block_and_output_deltas_ddl(wallet: &str) -> String {
     CHECK ((displaced = FALSE AND displaced_at IS NULL) OR (displaced = TRUE AND displaced_at IS NOT NULL))
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_{wallet}_live_block_active_height
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_block_active_height
     ON {wallet}.live_block (height) WHERE displaced = FALSE;
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_live_block_displaced_at
+CREATE INDEX IF NOT EXISTS idx_live_block_displaced_at
     ON {wallet}.live_block (displaced_at) WHERE displaced = TRUE;
 
 CREATE TABLE IF NOT EXISTS {wallet}.live_created_output (
@@ -685,10 +786,10 @@ CREATE TABLE IF NOT EXISTS {wallet}.live_created_output (
     PRIMARY KEY (block_hash, creating_txid, output_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_live_created_output_address
+CREATE INDEX IF NOT EXISTS idx_live_created_output_address
     ON {wallet}.live_created_output (block_hash, lock_hash, creating_height, creating_txid, output_index);
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_live_created_output_outpoint
+CREATE INDEX IF NOT EXISTS idx_live_created_output_outpoint
     ON {wallet}.live_created_output (creating_txid, output_index) INCLUDE (block_hash);
 
 CREATE TABLE IF NOT EXISTS {wallet}.live_spent_output (
@@ -703,7 +804,7 @@ CREATE TABLE IF NOT EXISTS {wallet}.live_spent_output (
     PRIMARY KEY (block_hash, creating_txid, output_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_live_spent_output_outpoint
+CREATE INDEX IF NOT EXISTS idx_live_spent_output_outpoint
     ON {wallet}.live_spent_output (creating_txid, output_index) INCLUDE (block_hash);"
     )
 }
@@ -719,7 +820,7 @@ fn render_live_address_deltas_ddl(wallet: &str) -> String {
     PRIMARY KEY (block_hash, lock_hash, block_height, tx_index_in_block)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_live_address_transaction_address
+CREATE INDEX IF NOT EXISTS idx_live_address_transaction_address
     ON {wallet}.live_address_transaction (lock_hash, block_height, tx_index_in_block) INCLUDE (block_hash, transaction_id);
 
 CREATE TABLE IF NOT EXISTS {wallet}.live_address_balance_delta (
@@ -729,7 +830,7 @@ CREATE TABLE IF NOT EXISTS {wallet}.live_address_balance_delta (
     PRIMARY KEY (block_hash, lock_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{wallet}_live_address_balance_delta_address
+CREATE INDEX IF NOT EXISTS idx_live_address_balance_delta_address
     ON {wallet}.live_address_balance_delta (lock_hash) INCLUDE (block_hash, balance_delta);"
     )
 }
@@ -776,7 +877,6 @@ mod tests {
         source_sequence_block_count: i64,
         source_sequence_digest: Vec<u8>,
         accumulator_version: i32,
-        projection_digest: Vec<u8>,
         projection_accumulator: Vec<u8>,
         transparent_unspent_output_count: i64,
         transparent_unspent_output_by_address_count: i64,
@@ -871,7 +971,6 @@ mod tests {
             || ready.source_sequence_block_count < 1
             || ready.source_sequence_digest.len() != 32
             || ready.accumulator_version != i32::from(WALLET_ACCUMULATOR_VERSION)
-            || ready.projection_digest.len() != 32
             || ready.projection_accumulator.len() != WALLET_ACCUMULATOR_LEN
             || ready.utxo_commitment_scheme_id
                 != i32::try_from(WALLET_UTXO_COMMITMENT_SCHEME_ID).unwrap_or(-1)
@@ -975,7 +1074,6 @@ mod tests {
             source_sequence_block_count: to_i64(evidence.source_sequence_digest.block_count())?,
             source_sequence_digest: evidence.source_sequence_digest.as_bytes().to_vec(),
             accumulator_version: i32::from(WALLET_ACCUMULATOR_VERSION),
-            projection_digest: evidence.projection_digest.as_bytes().to_vec(),
             projection_accumulator: evidence.projection_accumulator.as_bytes().to_vec(),
             transparent_unspent_output_count: to_i64(
                 evidence.row_counts.transparent_unspent_output_count,
@@ -1058,7 +1156,7 @@ mod tests {
             return false;
         };
         match kind {
-            SCRIPT_KIND_RAW => !encoded.is_empty(),
+            SCRIPT_KIND_RAW => encoded.len() >= 2,
             SCRIPT_KIND_P2PKH | SCRIPT_KIND_P2SH => encoded.len() == ENCODED_LOCK_SCRIPT_HASH_LEN,
             LOCK_KIND_POST_QUANTUM => encoded.len() == ENCODED_LOCK_POST_QUANTUM_LEN,
             _ => false,
@@ -1176,6 +1274,26 @@ mod tests {
     }
 
     #[test]
+    fn max_length_schema_names_keep_all_index_names_within_postgres_limit()
+    -> Result<(), PostgresStoreError> {
+        let max_wallet = "w".repeat(63);
+        let max_canonical = "c".repeat(63);
+        let ddl = render_wallet_schema_ddl(&max_wallet, &max_canonical)?;
+        let index_names = wallet_required_index_names(&max_wallet)?;
+        assert_eq!(index_names.len(), WALLET_REQUIRED_INDEX_SUFFIXES.len());
+        for index_name in &index_names {
+            assert!(
+                index_name.len() <= 63,
+                "index name {index_name} exceeds PostgreSQL 63-byte limit"
+            );
+            assert!(!index_name.contains(&max_wallet));
+            assert!(ddl.contains(&format!("INDEX IF NOT EXISTS {index_name}")));
+        }
+        assert!(!ddl.contains(&format!("idx_{max_wallet}_")));
+        Ok(())
+    }
+
+    #[test]
     fn no_schema_name_is_hardcoded_and_identifiers_are_validated() -> Result<(), PostgresStoreError>
     {
         let wallet_schema = "alpha_proj_store";
@@ -1255,7 +1373,23 @@ mod tests {
         assert!(grants.contains("GRANT USAGE ON SCHEMA proj_s TO w_writer, w_reader;"));
         assert!(grants.contains("GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON"));
         assert!(grants.contains("TO w_writer;"));
+        assert!(grants.contains("GRANT SELECT ON"));
         assert!(grants.contains("TO w_reader;"));
+        assert!(
+            grants.contains(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE w_owner IN SCHEMA proj_s GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLES TO w_writer;"
+            )
+        );
+        assert!(!grants.contains("GRANT SELECT ON TABLES TO w_reader;"));
+        let reader_tables = join_qualified_tables(
+            "proj_s",
+            &WALLET_REQUIRED_TABLES
+                .iter()
+                .copied()
+                .filter(|table| *table != "wallet_writer_fence")
+                .collect::<Vec<_>>(),
+        );
+        assert!(grants.contains(&format!("GRANT SELECT ON {reader_tables} TO w_reader;")));
         assert!(!grants.contains("CREATE ON SCHEMA proj_s TO w_writer"));
         assert!(!grants.contains("CREATE ON SCHEMA proj_s TO w_reader"));
         assert!(
@@ -1366,7 +1500,7 @@ mod tests {
     fn encoded_lock_checks_enforce_per_kind_lengths() -> Result<(), PostgresStoreError> {
         let ddl = render_wallet_schema_ddl("w_s", "c_s")?;
         assert!(ddl.contains("octet_length(encoded_lock) = 0 THEN FALSE"));
-        assert!(ddl.contains("get_byte(encoded_lock, 0) = 0 THEN octet_length(encoded_lock) >= 1"));
+        assert!(ddl.contains("get_byte(encoded_lock, 0) = 0 THEN octet_length(encoded_lock) >= 2"));
         assert!(
             ddl.contains(
                 "get_byte(encoded_lock, 0) IN (1, 2) THEN octet_length(encoded_lock) = 21"
@@ -1376,7 +1510,8 @@ mod tests {
         assert!(!ddl.contains("octet_length(encoded_lock) >= 21"));
 
         assert!(!check_encoded_lock(&[]));
-        assert!(check_encoded_lock(&[0]));
+        assert!(!check_encoded_lock(&[0]));
+        assert!(check_encoded_lock(&[0, 0]));
         assert!(check_encoded_lock(&[0, 0x51]));
         assert!(check_encoded_lock(&[0; 10]));
         assert!(check_encoded_lock(&[1; 21]));

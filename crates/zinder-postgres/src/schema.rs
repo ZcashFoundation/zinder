@@ -168,22 +168,40 @@ async fn initialize_empty_schema(
     .await
 }
 
-pub(crate) async fn require_empty_store(
+pub(crate) async fn schema_has_non_fence_rows(
     txn: &Transaction<'_>,
     schema: &str,
-) -> Result<(), PostgresStoreError> {
+    tables: &[&str],
+    exempt_fence_table: &str,
+    sql_context: &'static str,
+) -> Result<bool, PostgresStoreError> {
     // The fence commits separately and can survive an interrupted first construction.
-    let rows = REQUIRED_TABLES
+    let rows = tables
         .iter()
-        .filter(|table| **table != "canonical_writer_fence")
+        .filter(|table| **table != exempt_fence_table)
         .map(|table| format!("SELECT 1 FROM {schema}.{table}"))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     let populated = txn
         .query_typed_one(&format!("SELECT EXISTS ({rows})"), &[])
         .await
-        .map_err(|err| PostgresStoreError::sql("checking for existing canonical rows", &err))?;
-    if populated.get(0) {
+        .map_err(|err| PostgresStoreError::sql(sql_context, &err))?;
+    Ok(populated.get(0))
+}
+
+pub(crate) async fn require_empty_store(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    if schema_has_non_fence_rows(
+        txn,
+        schema,
+        REQUIRED_TABLES,
+        "canonical_writer_fence",
+        "checking for existing canonical rows",
+    )
+    .await?
+    {
         return Err(PostgresStoreError::admission(format!(
             "schema '{schema}' contains canonical rows without store_metadata row 1"
         )));
@@ -577,7 +595,7 @@ CREATE TABLE IF NOT EXISTS {schema}.transaction_location (
     serialized_digest BYTEA NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_{schema}_transaction_location_height
+CREATE INDEX IF NOT EXISTS idx_transaction_location_height
     ON {schema}.transaction_location (block_height);
 "
     )
@@ -617,7 +635,7 @@ CREATE TABLE IF NOT EXISTS {schema}.displaced_block (
     PRIMARY KEY (displacement_event_sequence, block_height, block_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{schema}_displaced_block_hash
+CREATE INDEX IF NOT EXISTS idx_displaced_block_hash
     ON {schema}.displaced_block (block_hash, displacement_event_sequence DESC);
 
 CREATE TABLE IF NOT EXISTS {schema}.displaced_root (
@@ -660,4 +678,19 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_event (
 );
 "
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_index_names_stay_within_postgres_identifier_limit_for_max_schema() {
+        let max_schema = "s".repeat(63);
+        assert!(validate_schema_name(&max_schema).is_ok());
+        let ddl = render_schema_ddl(&max_schema);
+        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_transaction_location_height"));
+        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_displaced_block_hash"));
+        assert!(!ddl.contains(&format!("idx_{max_schema}_")));
+    }
 }

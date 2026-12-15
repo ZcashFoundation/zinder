@@ -58,8 +58,9 @@ pub use wallet_schema::{
     WALLET_WRITER_CANONICAL_READ_TABLES, WalletRolePrivilegeSpec, WalletSchemaRole,
     WalletSchemaRoles, admit_live_block_sql, displace_live_blocks_sql,
     prune_displaced_live_blocks_sql, render_wallet_role_grants_ddl, render_wallet_schema_ddl,
-    settled_outpoint_spend_status_sql, settled_unspent_outputs_by_address_sql,
-    validate_postgres_identifier, wallet_required_index_names,
+    require_empty_wallet_store, settled_outpoint_spend_status_sql,
+    settled_unspent_outputs_by_address_sql, validate_postgres_identifier,
+    wallet_required_index_names,
 };
 pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
