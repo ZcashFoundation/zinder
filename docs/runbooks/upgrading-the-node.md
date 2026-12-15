@@ -10,12 +10,13 @@ Check the last block your node supports before you start a sync. A node can answ
 
 | Node | Last supported Mainnet block |
 | --- | ---: |
-| [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0), bundled with Zinder v0.40.1 | 3,676,768 |
+| [Zebra 7.3.0](https://github.com/ZcashFoundation/zebra/releases/tag/v7.3.0), bundled with Zinder v0.40.1 and v0.41.0 | 3,676,768 |
 | [Zakura 1.9.x](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,678,627 |
 | [Zebra 8.0.0-rc.1](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0-rc.1) | 3,680,355 |
+| [Zebra 8.0.0](https://github.com/ZcashFoundation/zebra/releases/tag/v8.0.0) | 3,777,123 |
 | [Zakura 1.10.0](https://github.com/zakura-core/zakura/releases/tag/v1.10.0) | 3,728,739 |
 
-The first three stop before Mainnet NU8 at block 3,685,000. Zakura 1.10.0 includes the activation height. Zinder’s [node qualification](#before-you-start) still covers only Zebra 7.3.0 and Zakura 1.9.1. Test a newer pair on separate storage before directing wallets to it. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
+Zebra 7.3.0, Zebra 8.0.0-rc.1, and Zakura 1.9.x stop before Mainnet NU8 at block 3,685,000. Zebra 8.0.0 and Zakura 1.10.0 include the activation height. Zinder’s [node qualification](#before-you-start) still covers only Zebra 7.3.0 and Zakura 1.9.1. Test a newer pair on separate storage before directing wallets to it. When you need a working wallet connection without running a node, [use a public server](../reference/public-endpoints.md).
 
 ## Public Testnet after NU8
 
@@ -23,7 +24,7 @@ Public Testnet activated NU8 at block **4,726,000**. Zebra 7.x and Zebra 8.0.0-r
 
 If your node finalized blocks on the wrong chain, follow the node’s recovery instructions first. Keep the old index separate. If the upgrade table changed at or below Zinder’s stored tip, [build a fresh index](initial-sync.md) from the corrected node.
 
-The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use the Zebra release candidate. They do not certify every deployment on public Testnet. For wallet development, you can [use the public Testnet server](../reference/public-endpoints.md#hosts).
+The [NU8 Regtest checks](testing.md#nu8-regtest-verification) use stable Zebra 8.0.0. Qualify your Zinder and node versions together before switching a public Testnet deployment. For wallet development, you can [use the public Testnet server](../reference/public-endpoints.md#hosts).
 
 ## Before you start
 
