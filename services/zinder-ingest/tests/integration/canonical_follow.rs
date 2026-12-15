@@ -529,6 +529,7 @@ struct CheckpointBesideBlockSource {
     block_read_waited_alone: Arc<Mutex<bool>>,
     moved_tip_once: Arc<Mutex<Option<BlockId>>>,
     failing_block_and_stalled_checkpoint: Arc<Mutex<bool>>,
+    tip_checkpoint_once: Arc<Mutex<Option<CommitmentTreeCheckpoint>>>,
 }
 
 impl CheckpointBesideBlockSource {
@@ -539,6 +540,7 @@ impl CheckpointBesideBlockSource {
             block_read_waited_alone: Arc::new(Mutex::new(false)),
             moved_tip_once: Arc::new(Mutex::new(None)),
             failing_block_and_stalled_checkpoint: Arc::new(Mutex::new(false)),
+            tip_checkpoint_once: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -595,6 +597,13 @@ impl NodeSource for CheckpointBesideBlockSource {
         self.checkpoint_started.notify_one();
         if *self.failing_block_and_stalled_checkpoint.lock() {
             std::future::pending::<()>().await;
+        }
+        let served = self
+            .tip_checkpoint_once
+            .lock()
+            .take_if(|checkpoint| checkpoint.block_id == block_id);
+        if let Some(checkpoint) = served {
+            return Ok(checkpoint);
         }
         self.inner
             .fetch_chain_checkpoint_for_block(block_id, network_upgrade_activations)
@@ -679,6 +688,59 @@ async fn the_tip_block_and_its_checkpoint_are_read_together()
             SourceCall::Tip,
             SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Block(BlockHeight::new(3)),
+        ]
+    );
+    Ok(())
+}
+
+/// The node answers the tip's checkpoint for the tip it reported, then the
+/// block read returns a sibling at the same height: the follower reads the
+/// sibling's own checkpoint and appends the sibling.
+#[tokio::test]
+async fn a_tip_checkpoint_for_another_block_than_the_one_read_is_not_used()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let (activations, blocks, inner, store) =
+        store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
+    let reported_tip = block_id(&blocks, 3)?;
+    let reported_checkpoint = checkpoints_for_parseable_chain(&blocks, &activations)?
+        .remove(&BlockHeight::new(3))
+        .ok_or("the fixture has a checkpoint at height 3")?;
+    let sibling_chain = forked_parseable_chain(&blocks, 3, 3, 61)?;
+    let sibling = block_id(&sibling_chain, 3)?;
+    assert_ne!(sibling, reported_tip);
+    inner.replace_chain(
+        sibling_chain.clone(),
+        checkpoints_for_parseable_chain(&sibling_chain, &activations)?,
+        BlockHeight::new(3),
+    );
+    inner.clear_calls();
+    let source = CheckpointBesideBlockSource::new(inner.clone());
+    *source.moved_tip_once.lock() = Some(reported_tip);
+    *source.tip_checkpoint_once.lock() = Some(reported_checkpoint);
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to_target(
+        &source,
+        &activations,
+        BlockHeight::new(3),
+        &readiness,
+        &cancel,
+    );
+    let store = tokio::time::timeout(
+        Duration::from_secs(20),
+        follow_canonical_tip(store, follower),
+    )
+    .await??;
+
+    assert_eq!(store.event_fence().visible_tip(), sibling);
+    assert!(source.tip_checkpoint_once.lock().is_none());
+    assert_eq!(
+        inner.calls(),
+        vec![
+            SourceCall::Tip,
+            SourceCall::Block(BlockHeight::new(3)),
+            SourceCall::Checkpoint(BlockHeight::new(3)),
         ]
     );
     Ok(())
