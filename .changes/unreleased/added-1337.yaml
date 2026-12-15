@@ -1,0 +1,7 @@
+kind: added
+body: Support compact post-quantum transparent inputs and outputs (`pqVin`, `pqVout`, `CompactPqTxOut`, `PoolType.PQ_TRANSPARENT`, and `LightdInfo.pqCompactSupport`) across `CompactTransactionData` (contract revision 22), settled supplement Tag 1 V2 (`ROW_FLAG_HAS_PQ_TRANSPARENT`), live-tail V3 (`LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT`), PostgreSQL, and `lightwalletd` compatibility RPCs against `lightwallet-protocol` `v0.7.0` (`CANONICAL_STORE_SCHEMA_VERSION` 8, `CANONICAL_SCHEMA_FORMAT_VERSION` 9), while deprecating `LIGHTWALLETD_POOL_TYPE_POST_QUANTUM` in favor of `PoolType::PqTransparent`. Rebuild the canonical store and dependent projections when upgrading; keep the previous stores or a matching backup for rollback.
+time: 2026-12-15T05:25:00Z
+custom:
+    Bump: minor
+    Upgrade: canonical-rebuild
+    PR: 1337
