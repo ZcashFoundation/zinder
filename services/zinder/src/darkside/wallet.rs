@@ -130,6 +130,11 @@ impl ScanShape {
             }
             use_default = false;
         }
+        if !nullifiers && shape.pools[PoolType::PqTransparent as usize] {
+            return Err(Status::unimplemented(
+                "post-quantum compact block projection is not supported",
+            ));
+        }
         if use_default {
             shape.pools = [false, false, true, true, true, false];
         }
@@ -739,6 +744,35 @@ mod tests {
         assert!(shape.project(&mut tx));
         assert_eq!(tx.spends, [spend]);
         assert_eq!(tx.vout, Vec::<TxOut>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn non_nullifier_pq_selection_returns_unimplemented() -> eyre::Result<()> {
+        let pq = PoolType::PqTransparent as i32;
+        for mempool in [false, true] {
+            let status = ScanShape::select(&[pq], false, mempool)
+                .err()
+                .ok_or_else(|| {
+                    eyre::eyre!("non-nullifier PQ selection must return UNIMPLEMENTED")
+                })?;
+            assert_eq!(status.code(), tonic::Code::Unimplemented);
+        }
+        let invalid = ScanShape::select(&[pq, PoolType::Invalid as i32], false, false)
+            .err()
+            .ok_or_else(|| eyre::eyre!("invalid pool must still be rejected"))?;
+        assert_eq!(invalid.code(), tonic::Code::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn nullifier_pq_selection_is_ignored() -> eyre::Result<()> {
+        let pq = PoolType::PqTransparent as i32;
+        let shape = ScanShape::select(&[pq], true, false)?;
+        assert_eq!(shape.pools, [false, false, true, true, true, false]);
+
+        let combined = ScanShape::select(&[pq, PoolType::Sapling as i32], true, false)?;
+        assert_eq!(combined.pools, [false, false, true, false, false, false]);
         Ok(())
     }
 }

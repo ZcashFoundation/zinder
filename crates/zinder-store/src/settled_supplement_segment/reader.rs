@@ -612,6 +612,21 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(self.index.as_portable().has_transparent_at(row_idx))
     }
 
+    /// Returns `true` if `height` carries Tag-1 post-quantum transparent supplement data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] if `height` is out of bounds or
+    /// that row/chunk previously entered sticky invalid state.
+    pub fn has_pq_transparent_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<bool, SettledSupplementSegmentError> {
+        let row_idx = self.index.row_index_for(height)?;
+        self.index.ensure_row_not_invalid(row_idx)?;
+        Ok(self.index.as_portable().has_pq_transparent_at(row_idx))
+    }
+
     /// Returns `true` if `height` records any transaction fee exceeding `u32::MAX`.
     ///
     /// # Errors
