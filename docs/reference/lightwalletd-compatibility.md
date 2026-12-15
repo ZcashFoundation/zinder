@@ -282,7 +282,7 @@ Go lightwalletd v0.6.3 leaves `CompactTx.fee` unset for every transaction. A cli
 
 ### `CompactTx` field 10
 
-`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48), and it [appends issuance note commitments](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L467-L481) to the Orchard tree after each transaction's actions. That build can read post-quantum inputs as issuances, which would shift the positions of later notes. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises only on networks where NU8 is active.
+`lightwallet-protocol` `v0.7.0` assigns `CompactTx` field 10 to `pqVin`. Zkool's ZSA build already uses field 10 for [`issuances`](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/protos/compact_formats.proto#L48). It decodes each post-quantum input as an issuance with an empty issuer key, and its scanner then [stops with an invalid issuer key error](https://github.com/hhanh00/zkool2/blob/4ec0b5cb35ec60aac3c96550c79d9e2f01c4b55a/rust/src/warp/sync/shielded.rs#L336-L337), so that build cannot sync past a block whose compact data includes `pqVin`. Zinder writes field 10 only for version 7 transactions with post-quantum inputs, so the conflict arises only on networks where NU8 is active.
 
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
