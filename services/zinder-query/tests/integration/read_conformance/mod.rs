@@ -103,6 +103,9 @@ pub(crate) enum ReplacedFence {
     /// [`StorageReadError::ReaderInvalidated`] and a request pinned to its
     /// epoch fails with `CHAIN_EPOCH_PIN_UNAVAILABLE`.
     ///
+    /// On PostgreSQL, settlement advancing past the pinned tip ends the
+    /// reader the same way even when no reorg replaced it.
+    ///
     /// [`StorageReadError::ReaderInvalidated`]: zinder_query::StorageReadError::ReaderInvalidated
     Invalidated,
 }
@@ -111,6 +114,10 @@ pub(crate) enum ReplacedFence {
 pub(crate) trait WalletReaderHarness: ReaderHarness {
     /// Wallet projection reader of this engine.
     type Wallet: WalletProjectionReader;
+
+    /// How a wallet reader this harness opened answers after a reorg replaces
+    /// blocks of its source fence.
+    const WALLET_REPLACED_FENCE: ReplacedFence;
 
     /// Projects the wallet store at the current fence and opens a wallet
     /// reader over it.
@@ -315,10 +322,11 @@ macro_rules! shared_reader_conformance {
 }
 
 /// Instantiates every wallet conformance case as a test against
-/// `$harness`.
+/// `$harness`, each ignored with `$reason` when given.
 macro_rules! wallet_reader_conformance {
-    ($harness:ty) => {
+    ($(#[ignore = $reason:literal])? $harness:ty) => {
         $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
             $harness,
             wallet,
             wallet_source_matches_the_canonical_fence,

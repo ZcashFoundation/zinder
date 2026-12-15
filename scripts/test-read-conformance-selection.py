@@ -19,6 +19,7 @@ SHARED = {
 }
 # Families only the persistent engines register, with one case each.
 PERSISTENT = {
+    "wallet_cases": "pages_outputs",
     "sealed_segment_cases": "seals_a_segment",
     "store_lineage_cases": "refuses_a_replaced_store_cursor",
     "spent_output_cases": "reads_spent_outputs",
@@ -26,7 +27,6 @@ PERSISTENT = {
 }
 SCOPED = [f"{engine}::{family}::{case}" for family, case in PERSISTENT.items()
           for engine in ("rocksdb", "postgres")] + [
-    "rocksdb::wallet_cases::pages_outputs",
     "rocksdb::stateless_serving_cases::continues_a_cursor",
     "postgres::chain_index_mempool::serves_the_writer_mempool",
     # A test directly in an engine's module checks that engine alone.
@@ -131,12 +131,12 @@ class SelectionCheck(unittest.TestCase):
 
     def test_scoped_families_stay_on_their_engines(self):
         inventory, lanes = suite()
-        leaked = "in_memory::wallet_cases::pages_outputs"
+        leaked = "in_memory::stateless_serving_cases::continues_a_cursor"
         self.assert_faults(inventory | {leaked}, dict(lanes, ci=lanes["ci"] | {leaked}),
-                           "in_memory registers wallet_cases, which runs only on rocksdb")
-        dropped = "rocksdb::wallet_cases::pages_outputs"
+                           "in_memory registers stateless_serving_cases, which runs only on rocksdb")
+        dropped = "rocksdb::stateless_serving_cases::continues_a_cursor"
         self.assert_faults(inventory - {dropped}, dict(lanes, ci=lanes["ci"] - {dropped}),
-                           "No engine registers a wallet_cases case")
+                           "No engine registers a stateless_serving_cases case")
 
     def test_both_persistent_engines_must_exercise_segment_sealing(self):
         inventory, lanes = suite()

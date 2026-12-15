@@ -29,12 +29,18 @@ use zinder_core::{
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalSnapshot, PostgresCanonicalWriter,
     PostgresMempoolReader, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
-    PostgresSpentOutputSource, PostgresSslMode, PostgresWriterConfig,
-    PostgresWriterFreshnessPublisher,
+    PostgresSpentOutputSource, PostgresSslMode, PostgresWalletSnapshot, PostgresWriterConfig,
+    PostgresWriterFreshnessPublisher, WALLET_REQUIRED_TABLES, render_wallet_schema_ddl,
+};
+use zinder_projector::{
+    postgres_build::{PostgresWalletBuildOptions, build_postgres_wallet_from_canonical},
+    postgres_follow::{
+        PostgresWalletFollowOptions, PostgresWalletFollowSession, PostgresWalletFollowStep,
+    },
 };
 use zinder_query::{
-    NativeIndexGrpcAdapter, PostgresCanonicalReader, PostgresLiveMempool, WalletEndpointMetadata,
-    WalletServingPairSlot, WalletServingQuery,
+    NativeIndexGrpcAdapter, PostgresCanonicalReader, PostgresLiveMempool, PostgresWalletReader,
+    WalletEndpointMetadata, WalletServingPairSlot, WalletServingQuery,
 };
 use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
 use zinder_testkit::{
@@ -44,13 +50,13 @@ use zinder_testkit::{
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
 
 use super::{
-    ReaderHarness, ReplacedFence,
+    ReaderHarness, ReplacedFence, WalletReaderHarness,
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
     follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
-    store_lineage_conformance,
+    store_lineage_conformance, wallet_reader_conformance,
 };
 
 mod transaction_work;
@@ -67,6 +73,7 @@ pub(crate) struct PostgresReaderHarness {
     activations: NetworkUpgradeActivations,
     blob_store: Arc<dyn SegmentBlobStore>,
     segments: TempDir,
+    wallet_built: bool,
     // Declared last, so the writer's connections close before the schema is
     // dropped.
     schema: TestSchema,
@@ -114,6 +121,9 @@ impl ReaderHarness for PostgresReaderHarness {
             },
             &self.activations,
         ))?;
+        if self.wallet_built {
+            self.sync_wallet_store()?;
+        }
         Ok(())
     }
 
@@ -144,6 +154,9 @@ impl ReaderHarness for PostgresReaderHarness {
             &self.activations,
             created_at,
         ))?;
+        if self.wallet_built {
+            self.sync_wallet_store()?;
+        }
         Ok(())
     }
 
@@ -179,6 +192,120 @@ impl SpentOutputHarness for PostgresReaderHarness {
             block_on(spent_output_writer.commit_spent_outputs(run))?;
         }
         Ok(())
+    }
+}
+
+impl WalletReaderHarness for PostgresReaderHarness {
+    type Wallet = PostgresWalletReader;
+
+    // Every PostgresWalletReader validates on read that its pinned fork has not
+    // been displaced by a reorg, so a reorg replacing its tip invalidates it.
+    const WALLET_REPLACED_FENCE: ReplacedFence = ReplacedFence::Invalidated;
+
+    fn wallet_reader(&mut self) -> eyre::Result<PostgresWalletReader> {
+        self.ensure_wallet_synced()?;
+        let snapshot = block_on(PostgresWalletSnapshot::open(
+            self.schema.wallet_reader_pool_config()?,
+            self.activations.network(),
+        ))?;
+        Ok(PostgresWalletReader::new(snapshot)?)
+    }
+}
+
+impl PostgresReaderHarness {
+    /// Opens a `PostgreSQL` wallet reader pinned at an explicit tip.
+    pub(crate) fn wallet_reader_at_tip(
+        &mut self,
+        pinned_tip: BlockId,
+    ) -> eyre::Result<PostgresWalletReader> {
+        self.ensure_wallet_synced()?;
+        let snapshot = block_on(PostgresWalletSnapshot::open_at_tip(
+            self.schema.wallet_reader_pool_config()?,
+            self.activations.network(),
+            pinned_tip,
+        ))?;
+        Ok(PostgresWalletReader::new(snapshot)?)
+    }
+
+    fn ensure_wallet_synced(&mut self) -> eyre::Result<()> {
+        if self.wallet_built {
+            self.sync_wallet_store()
+        } else {
+            self.build_wallet_store()
+        }
+    }
+
+    fn build_wallet_store(&mut self) -> eyre::Result<()> {
+        let canonical_snapshot = self.snapshot()?;
+        let wallet_schema = self.schema.wallet_schema_name();
+        let ddl = render_wallet_schema_ddl(&wallet_schema, &self.schema.name)?;
+        let role = self.schema.reader_role();
+        let readable_tables = WALLET_REQUIRED_TABLES
+            .iter()
+            .copied()
+            .filter(|table| *table != "wallet_writer_fence")
+            .map(|table| format!("{wallet_schema}.{table}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let grants = format!(
+            "DO $$ BEGIN CREATE ROLE {role}; \
+             EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
+             GRANT {role} TO CURRENT_USER; \
+             GRANT USAGE ON SCHEMA {wallet_schema} TO {role}; \
+             GRANT SELECT ON {readable_tables} TO {role}; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA {wallet_schema} GRANT SELECT ON TABLES TO {role};"
+        );
+        block_on(self.schema.execute_batch(&format!("{ddl}\n{grants}")))?;
+
+        let reader_config = PostgresReaderConfig::new(
+            self.schema.pool_config(),
+            Arc::clone(&self.blob_store),
+            self.activations.network(),
+        );
+        let options = PostgresWalletBuildOptions::new(
+            reader_config,
+            self.schema.wallet_pool_config(),
+            "read-conformance-wallet-builder",
+            canonical_snapshot.reorg_window_blocks(),
+        );
+        block_on(build_postgres_wallet_from_canonical(options))?;
+        self.wallet_built = true;
+        Ok(())
+    }
+
+    fn sync_wallet_store(&self) -> eyre::Result<()> {
+        let reader_config = PostgresReaderConfig::new(
+            self.schema.pool_config(),
+            Arc::clone(&self.blob_store),
+            self.activations.network(),
+        );
+        let mut options = PostgresWalletFollowOptions::new(
+            reader_config,
+            self.schema.wallet_pool_config(),
+            "read-conformance-wallet-follower",
+        );
+        options.secondary_catchup_interval = Duration::from_millis(10);
+        block_on(async {
+            let mut session = PostgresWalletFollowSession::open(options).await?;
+            loop {
+                match session.step().await? {
+                    PostgresWalletFollowStep::CaughtUp { .. } => break,
+                    PostgresWalletFollowStep::Applied { .. }
+                    | PostgresWalletFollowStep::Reconverge => {}
+                    #[allow(
+                        clippy::wildcard_enum_match_arm,
+                        reason = "PostgresWalletFollowStep is #[non_exhaustive]"
+                    )]
+                    other @ (PostgresWalletFollowStep::ParkedLogicalByteLimit { .. }
+                    | PostgresWalletFollowStep::Cancelled)
+                    | other => {
+                        return Err(eyre!("unexpected wallet follow step: {other:?}"));
+                    }
+                }
+            }
+            session.close().await?;
+            Ok(())
+        })
     }
 }
 
@@ -309,6 +436,7 @@ impl UnbuiltStore {
             activations: activations.clone(),
             blob_store,
             segments,
+            wallet_built: false,
             schema,
         })
     }
@@ -411,8 +539,19 @@ impl TestSchema {
         key
     }
 
+    fn wallet_schema_name(&self) -> String {
+        format!("{}_wallet", self.name)
+    }
+
     fn pool_config(&self) -> PostgresPoolConfig {
         let mut pool = PostgresPoolConfig::new(self.database_url.clone().into(), &self.name);
+        pool.ssl_mode = PostgresSslMode::Prefer;
+        pool
+    }
+
+    fn wallet_pool_config(&self) -> PostgresPoolConfig {
+        let mut pool =
+            PostgresPoolConfig::new(self.database_url.clone().into(), self.wallet_schema_name());
         pool.ssl_mode = PostgresSslMode::Prefer;
         pool
     }
@@ -421,6 +560,16 @@ impl TestSchema {
     /// `SELECT` on the tables it has now.
     fn reader_pool_config(&self) -> eyre::Result<PostgresPoolConfig> {
         let mut pool = PostgresPoolConfig::new(self.reader_database_url()?.into(), &self.name);
+        pool.ssl_mode = PostgresSslMode::Prefer;
+        Ok(pool)
+    }
+
+    /// Pool settings of a least-privilege wallet reader (`USAGE` + `SELECT`).
+    fn wallet_reader_pool_config(&self) -> eyre::Result<PostgresPoolConfig> {
+        let mut pool = PostgresPoolConfig::new(
+            self.reader_database_url()?.into(),
+            self.wallet_schema_name(),
+        );
         pool.ssl_mode = PostgresSslMode::Prefer;
         Ok(pool)
     }
@@ -458,12 +607,14 @@ impl TestSchema {
         let (client, connection) =
             tokio_postgres::connect(&self.database_url, tokio_postgres::NoTls).await?;
         let driver = tokio::spawn(connection);
+        let wallet_dropped = drop_test_schema(&client, &self.wallet_schema_name()).await;
         let dropped = drop_test_schema(&client, &self.name).await;
         let role_dropped = client
             .batch_execute(&format!("DROP ROLE IF EXISTS {}", self.reader_role()))
             .await;
         drop(client);
         driver.abort();
+        wallet_dropped?;
         dropped?;
         Ok(role_dropped?)
     }
@@ -543,6 +694,7 @@ mod live_pages;
 mod served_runtime;
 mod stalled_open;
 mod store_damage;
+mod wallet_reader;
 
 shared_reader_conformance!(
     #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
@@ -572,6 +724,13 @@ mod sealed_segment_cases {
 
 mod follow_blocks_cases {
     super::follow_blocks_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
+
+mod wallet_cases {
+    super::wallet_reader_conformance!(
         #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
         super::PostgresReaderHarness
     );

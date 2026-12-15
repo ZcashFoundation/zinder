@@ -10,11 +10,11 @@ use zinder_core::{
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
     REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION, REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
-    StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance, WalletOutpointKey,
-    WalletProjectionAccumulator, WalletProjectionBuildPlan, WalletProjectionBuildState,
-    WalletProjectionEventCursor, WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
-    WalletProjectionSourcePosition, WalletStoreControlRecord, WalletStoredTransactionPosition,
-    WalletUtxoSetSummary,
+    StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
+    WalletAddressTransactionKey, WalletOutpointKey, WalletProjectionAccumulator,
+    WalletProjectionBuildPlan, WalletProjectionBuildState, WalletProjectionEventCursor,
+    WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence, WalletProjectionSourcePosition,
+    WalletStoreControlRecord, WalletStoredTransactionPosition, WalletUtxoSetSummary,
 };
 
 use crate::PostgresStoreError;
@@ -225,12 +225,10 @@ pub(crate) fn decode_outpoint_keys(
     Ok(keys)
 }
 
-pub(crate) fn find_txid_in_chunk(
+fn chunk_slices(
     entries: &[u8],
     entry_count: i16,
-    target_height: u32,
-    target_tx_index: u32,
-) -> Result<Option<TransactionId>, PostgresStoreError> {
+) -> Result<&[[u8; WALLET_PACKED_ENTRY_BYTES]], PostgresStoreError> {
     let count = usize::try_from(entry_count).map_err(|_| {
         PostgresStoreError::wallet_corrupt(format!("negative chunk entry_count {entry_count}"))
     })?;
@@ -244,6 +242,16 @@ pub(crate) fn find_txid_in_chunk(
         )));
     }
     let (chunks, _) = entries.as_chunks::<WALLET_PACKED_ENTRY_BYTES>();
+    Ok(chunks)
+}
+
+pub(crate) fn find_txid_in_chunk(
+    entries: &[u8],
+    entry_count: i16,
+    target_height: u32,
+    target_tx_index: u32,
+) -> Result<Option<TransactionId>, PostgresStoreError> {
+    let chunks = chunk_slices(entries, entry_count)?;
     let found = chunks.binary_search_by_key(&(target_height, target_tx_index), |entry| {
         let height = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
         let tx_index = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
@@ -259,6 +267,59 @@ pub(crate) fn find_txid_in_chunk(
         }
         Err(_) => Ok(None),
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ChunkRangeFilter {
+    pub(crate) lock_hash: TransparentLockHash,
+    pub(crate) settled_height: BlockHeight,
+    pub(crate) min_pos: (u32, u32),
+    pub(crate) max_pos: (u32, u32),
+    pub(crate) max_take: usize,
+}
+
+pub(crate) fn decode_chunk_entries_in_range(
+    entries: &[u8],
+    entry_count: i16,
+    filter: ChunkRangeFilter,
+    out: &mut Vec<(WalletAddressTransactionKey, TransactionId)>,
+) -> Result<(), PostgresStoreError> {
+    let chunks = chunk_slices(entries, entry_count)?;
+    let mut prev_pos: Option<(u32, u32)> = None;
+    for entry in chunks {
+        let height = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let tx_index = u32::from_be_bytes([entry[4], entry[5], entry[6], entry[7]]);
+        let pos = (height, tx_index);
+        if let Some(prev) = prev_pos
+            && pos <= prev
+        {
+            return Err(PostgresStoreError::wallet_corrupt(
+                "settled_address_tx_chunk entries are not strictly ordered",
+            ));
+        }
+        prev_pos = Some(pos);
+        if height > filter.settled_height.value() {
+            return Err(PostgresStoreError::wallet_corrupt(format!(
+                "settled_address_tx_chunk entry height {height} exceeds settled_tip {}",
+                filter.settled_height.value()
+            )));
+        }
+        if pos < filter.min_pos {
+            continue;
+        }
+        if pos > filter.max_pos || out.len() >= filter.max_take {
+            break;
+        }
+        let txid = TransactionId::from_bytes(slice_to_32(
+            &entry[8..40],
+            "packed address_transaction txid",
+        )?);
+        out.push((
+            WalletAddressTransactionKey::new(filter.lock_hash, BlockHeight::new(height), tx_index),
+            txid,
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn encode_packed_tx_entry(

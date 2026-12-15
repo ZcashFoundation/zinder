@@ -6928,6 +6928,7 @@ dependencies = [
  "zebra-chain",
  "zinder-core",
  "zinder-postgres",
+ "zinder-projector",
  "zinder-proto",
  "zinder-runtime",
  "zinder-segment-store",

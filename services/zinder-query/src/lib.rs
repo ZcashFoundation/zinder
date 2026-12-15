@@ -105,8 +105,8 @@ pub use postgres_mempool_feed::{
     PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
 };
 pub use postgres_serving_readers::{
-    PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
-    map_postgres_store_error,
+    PostgresCanonicalReader, PostgresWalletReader, build_postgres_pool_config,
+    build_segment_blob_store, map_postgres_store_error,
 };
 pub use rocksdb_serving_readers::{
     MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,

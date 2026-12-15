@@ -23,9 +23,12 @@
 
 mod codec;
 mod read;
+mod serving_read;
 mod write;
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -34,13 +37,17 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_postgres::Transaction;
-use zinder_core::{BlockHeight, BlockId, Network, TransactionId, TransparentLockHash};
+use zinder_core::{
+    BlockHeight, BlockHeightRange, BlockId, Network, TransactionId, TransparentLockHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
+};
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
-    WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletBlockHash, WalletOutpointKey,
-    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletProjectionRowFamily,
-    WalletReorgUndo, WalletStoreControlRecord, WalletTransitionError, WalletTransitionPublication,
-    WalletTransitionRead, WalletTransitionStore,
+    WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
+    WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletBlockHash,
+    WalletOutpointKey, WalletProjectionBuildState, WalletProjectionReadyEvidence,
+    WalletProjectionRowFamily, WalletReorgUndo, WalletStoreControlRecord, WalletTransitionError,
+    WalletTransitionPublication, WalletTransitionRead, WalletTransitionStore,
 };
 
 use crate::PostgresStoreError;
@@ -468,6 +475,34 @@ enum TxnReadCommand {
         std_mpsc::SyncSender<Result<Option<WalletBlockHash>, PostgresStoreError>>,
     ),
     Control(std_mpsc::SyncSender<Result<WalletStoreControlRecord, PostgresStoreError>>),
+    ValidatePin {
+        active_only: bool,
+        reply: std_mpsc::SyncSender<Result<(), PostgresStoreError>>,
+    },
+    UnspentOutputsPage {
+        lock_hash: TransparentLockHash,
+        start_height: BlockHeight,
+        after: Option<WalletAddressUnspentOutputKey>,
+        page_size: NonZeroU16,
+        reply: std_mpsc::SyncSender<Result<WalletAddressUnspentOutputsPage, PostgresStoreError>>,
+    },
+    AddressTransactionHistoryPage {
+        lock_hash: TransparentLockHash,
+        height_range: BlockHeightRange,
+        after: Option<WalletAddressTransactionKey>,
+        page_size: NonZeroU16,
+        reply:
+            std_mpsc::SyncSender<Result<WalletAddressTransactionHistoryPage, PostgresStoreError>>,
+    },
+    AddressBalances {
+        addresses: Vec<TransparentLockHash>,
+        reply: std_mpsc::SyncSender<Result<BTreeMap<TransparentLockHash, u64>, PostgresStoreError>>,
+    },
+    OutpointSpendStatuses {
+        outpoints: Vec<TransparentOutPoint>,
+        reply:
+            std_mpsc::SyncSender<Result<Vec<TransparentOutpointSpendStatus>, PostgresStoreError>>,
+    },
 }
 
 struct BridgedTxnState<'a> {
@@ -564,6 +599,21 @@ async fn dispatch_txn_command(state: &mut BridgedTxnState<'_>, cmd: TxnReadComma
         (Err(err), TxnReadCommand::Control(reply)) => {
             let _ = reply.send(Err(err));
         }
+        (Err(err), TxnReadCommand::ValidatePin { reply, .. }) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::UnspentOutputsPage { reply, .. }) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::AddressTransactionHistoryPage { reply, .. }) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::AddressBalances { reply, .. }) => {
+            let _ = reply.send(Err(err));
+        }
+        (Err(err), TxnReadCommand::OutpointSpendStatuses { reply, .. }) => {
+            let _ = reply.send(Err(err));
+        }
         (Ok(fork), cmd) => dispatch_fork_validated_command(ctx, control, &fork, cmd).await,
         (_, TxnReadCommand::Encoded(..)) => {}
     }
@@ -604,7 +654,88 @@ async fn dispatch_fork_validated_command(
         TxnReadCommand::Control(reply) => {
             let _ = reply.send(read::read_control_in_txn(ctx, fq, control).await);
         }
-        TxnReadCommand::Encoded(..) => {}
+        cmd @ (TxnReadCommand::Encoded(..)
+        | TxnReadCommand::ValidatePin { .. }
+        | TxnReadCommand::UnspentOutputsPage { .. }
+        | TxnReadCommand::AddressTransactionHistoryPage { .. }
+        | TxnReadCommand::AddressBalances { .. }
+        | TxnReadCommand::OutpointSpendStatuses { .. }) => {
+            dispatch_serving_read_command(ctx, fork, cmd).await;
+        }
+    }
+}
+
+async fn dispatch_serving_read_command(
+    ctx: read::ReadTxnContext<'_>,
+    fork: &read::CachedPinnedFork,
+    cmd: TxnReadCommand,
+) {
+    match cmd {
+        TxnReadCommand::ValidatePin { active_only, reply } => {
+            let outcome = if active_only && fork.any_displaced() {
+                Err(PostgresStoreError::wallet_snapshot_invalidated(
+                    ctx.pinned_tip.height,
+                    "pinned fork includes a displaced live block",
+                ))
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(outcome);
+        }
+        TxnReadCommand::UnspentOutputsPage {
+            lock_hash,
+            start_height,
+            after,
+            page_size,
+            reply,
+        } => {
+            let req = serving_read::UnspentPageRequest {
+                lock_hash,
+                start_height,
+                after,
+                page_size,
+            };
+            let _ = reply.send(
+                serving_read::read_unspent_outputs_page_from_height_in_txn(ctx, fork, req).await,
+            );
+        }
+        TxnReadCommand::AddressTransactionHistoryPage {
+            lock_hash,
+            height_range,
+            after,
+            page_size,
+            reply,
+        } => {
+            let req = serving_read::HistoryRangePageRequest {
+                lock_hash,
+                height_range,
+                after,
+                page_size,
+            };
+            let _ = reply.send(
+                serving_read::read_address_transaction_history_range_page_in_txn(ctx, fork, req)
+                    .await,
+            );
+        }
+        TxnReadCommand::AddressBalances { addresses, reply } => {
+            let _ =
+                reply.send(serving_read::read_address_balances_in_txn(ctx, fork, &addresses).await);
+        }
+        TxnReadCommand::OutpointSpendStatuses { outpoints, reply } => {
+            let _ = reply.send(
+                serving_read::read_outpoint_spend_statuses_in_txn(ctx, fork, &outpoints).await,
+            );
+        }
+        TxnReadCommand::UnspentOutput(..)
+        | TxnReadCommand::UnspentOutputByAddress(..)
+        | TxnReadCommand::SpentOutput(..)
+        | TxnReadCommand::AddressTransaction(..)
+        | TxnReadCommand::AddressBalance(..)
+        | TxnReadCommand::ReorgUndo(..)
+        | TxnReadCommand::Encoded(..)
+        | TxnReadCommand::ReorgUndoLogicalBytes(_)
+        | TxnReadCommand::BlockHash(..)
+        | TxnReadCommand::Control(_) => {}
     }
 }
 
@@ -635,6 +766,130 @@ impl PostgresWalletReadTxn<'_> {
     #[must_use]
     pub fn statement_count(&self) -> u64 {
         self.statement_count.load(Ordering::Relaxed)
+    }
+
+    /// Validates that the snapshot's pinned tip `(V, hash_V)` still links back
+    /// to `wallet_control.settled_tip` in this transaction's snapshot.
+    pub fn validate_pin(&self) -> Result<(), PostgresStoreError> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::ValidatePin {
+                active_only: false,
+                reply,
+            },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    /// Validates that the snapshot's pinned tip `(V, hash_V)` links back to
+    /// `wallet_control.settled_tip` and has not been marked displaced by a
+    /// reorg in this transaction's snapshot.
+    pub fn validate_active_pin(&self) -> Result<(), PostgresStoreError> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::ValidatePin {
+                active_only: true,
+                reply,
+            },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    /// Reads at most `page_size` unspent outputs of `lock_hash` created at or
+    /// above `start_height`, after `after`, in ascending `(height, outpoint)`
+    /// order as of the pinned fork.
+    pub fn address_unspent_outputs_page_from_height(
+        &self,
+        lock_hash: TransparentLockHash,
+        start_height: BlockHeight,
+        after: Option<WalletAddressUnspentOutputKey>,
+        page_size: NonZeroU16,
+    ) -> Result<WalletAddressUnspentOutputsPage, PostgresStoreError> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::UnspentOutputsPage {
+                lock_hash,
+                start_height,
+                after,
+                page_size,
+                reply,
+            },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    /// Reads at most `page_size` transactions touching `lock_hash` within
+    /// `height_range`, after `after`, in ascending `(height, tx_index)` order
+    /// as of the pinned fork.
+    pub fn address_transaction_history_range_page(
+        &self,
+        lock_hash: TransparentLockHash,
+        height_range: BlockHeightRange,
+        after: Option<WalletAddressTransactionKey>,
+        page_size: NonZeroU16,
+    ) -> Result<WalletAddressTransactionHistoryPage, PostgresStoreError> {
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::AddressTransactionHistoryPage {
+                lock_hash,
+                height_range,
+                after,
+                page_size,
+                reply,
+            },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    /// Reads the non-zero reconstructed confirmed balances for the unique
+    /// addresses in `addresses` as of the pinned fork.
+    pub fn read_address_balances(
+        &self,
+        addresses: &[TransparentLockHash],
+    ) -> Result<BTreeMap<TransparentLockHash, u64>, PostgresStoreError> {
+        let addresses = addresses.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::AddressBalances { addresses, reply },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
+    }
+
+    /// Reads the spend status of one outpoint as of the pinned fork.
+    pub fn outpoint_spend_status(
+        &self,
+        outpoint: TransparentOutPoint,
+    ) -> Result<TransparentOutpointSpendStatus, PostgresStoreError> {
+        let mut statuses = self.outpoint_spend_statuses(&[outpoint])?;
+        statuses.pop().ok_or_else(|| {
+            PostgresStoreError::wallet_corrupt("single outpoint spend status returned zero items")
+        })
+    }
+
+    /// Reads the spend status of each outpoint in `outpoints`, in request
+    /// order, as of the pinned fork.
+    pub fn outpoint_spend_statuses(
+        &self,
+        outpoints: &[TransparentOutPoint],
+    ) -> Result<Vec<TransparentOutpointSpendStatus>, PostgresStoreError> {
+        let outpoints = outpoints.to_vec();
+        send_txn_query(
+            &self.cmd_tx,
+            |reply| TxnReadCommand::OutpointSpendStatuses { outpoints, reply },
+            |msg| PostgresStoreError::Config {
+                reason: msg.to_owned(),
+            },
+        )
     }
 }
 

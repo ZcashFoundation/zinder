@@ -40,8 +40,9 @@ REQUIRED_FAMILIES = ("canonical_cases", "chain_event_cases", "chain_index_cases"
 # Families that only some engines can run, which must not be empty either.
 # Any other family must hold the same cases on every engine.
 SCOPED_FAMILIES = {
-    # These read a wallet projection, which only RocksDB builds.
-    "wallet_cases": {"rocksdb"},
+    # Both persistent engines build a wallet projection.
+    "wallet_cases": {"postgres", "rocksdb"},
+    # Stateless serving cases remain RocksDB-only until PostgreSQL serving mounts wallet endpoints.
     "stateless_serving_cases": {"rocksdb"},
     # The in-memory reference never seals segments, keeps one store lineage,
     # records no spent outputs, and has no writer attestation to follow.

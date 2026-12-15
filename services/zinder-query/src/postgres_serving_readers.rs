@@ -8,7 +8,7 @@
 use std::{
     borrow::Borrow,
     collections::VecDeque,
-    num::NonZeroU32,
+    num::{NonZeroU16, NonZeroU32},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -19,10 +19,12 @@ use zinder_core::{
     CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CompactBlock,
     DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot, Network,
     NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionId, TransactionLocation,
+    TransactionId, TransactionLocation, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
 };
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode, PostgresStoreError,
+    PostgresWalletSnapshot,
 };
 use zinder_runtime::{
     PostgresSslModeSetting, ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings,
@@ -41,10 +43,14 @@ use zinder_store::{
     EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
     ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
 };
+use zinder_wallet_projection::{
+    WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
+    WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletProjectionReadyEvidence,
+};
 
 use crate::{
     ArtifactKey, CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup,
-    IndexedTransaction, StorageReadError,
+    IndexedTransaction, SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
 };
 
 const POSTGRES_REPLAY_FACT_BATCH_SIZE: usize = 8;
@@ -603,6 +609,152 @@ impl CanonicalReader for PostgresCanonicalReader {
     }
 }
 
+/// A pinned [`WalletProjectionReader`] backed by one admitted `PostgreSQL`
+/// wallet snapshot.
+///
+/// Every read method executes inside a single `REPEATABLE READ READ ONLY`
+/// transaction via [`PostgresWalletSnapshot::read_transaction_async`],
+/// validates that the snapshot's pinned tip remains on the active best chain,
+/// and delegates logical as-of reconstruction to `zinder-postgres`.
+#[derive(Clone)]
+pub struct PostgresWalletReader {
+    snapshot: PostgresWalletSnapshot,
+    ready_evidence: WalletProjectionReadyEvidence,
+}
+
+impl PostgresWalletReader {
+    /// Wraps one admitted READY `PostgreSQL` wallet snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageReadError`] when the snapshot does not carry READY
+    /// evidence.
+    pub fn new(snapshot: PostgresWalletSnapshot) -> Result<Self, StorageReadError> {
+        let ready_evidence = snapshot
+            .ready_evidence()
+            .map_err(map_postgres_store_error)?
+            .clone();
+        Ok(Self {
+            snapshot,
+            ready_evidence,
+        })
+    }
+
+    /// Returns the underlying admitted `PostgreSQL` wallet snapshot.
+    #[must_use]
+    pub const fn snapshot(&self) -> &PostgresWalletSnapshot {
+        &self.snapshot
+    }
+}
+
+#[async_trait]
+impl WalletProjectionReader for PostgresWalletReader {
+    fn network(&self) -> Network {
+        self.snapshot.network()
+    }
+
+    fn ready_evidence(&self) -> &WalletProjectionReadyEvidence {
+        &self.ready_evidence
+    }
+
+    async fn address_unspent_outputs_page_from_height(
+        &self,
+        lock_hash: TransparentLockHash,
+        start_height: BlockHeight,
+        after: Option<WalletAddressUnspentOutputKey>,
+        page_size: NonZeroU16,
+    ) -> Result<WalletAddressUnspentOutputsPage, StorageReadError> {
+        self.snapshot
+            .read_transaction_async(move |txn| {
+                txn.validate_active_pin()?;
+                txn.address_unspent_outputs_page_from_height(
+                    lock_hash,
+                    start_height,
+                    after,
+                    page_size,
+                )
+            })
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn address_transaction_history_range_page(
+        &self,
+        lock_hash: TransparentLockHash,
+        height_range: BlockHeightRange,
+        after: Option<WalletAddressTransactionKey>,
+        page_size: NonZeroU16,
+    ) -> Result<WalletAddressTransactionHistoryPage, StorageReadError> {
+        self.snapshot
+            .read_transaction_async(move |txn| {
+                txn.validate_active_pin()?;
+                txn.address_transaction_history_range_page(
+                    lock_hash,
+                    height_range,
+                    after,
+                    page_size,
+                )
+            })
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn total_address_balance(
+        &self,
+        addresses: Vec<TransparentLockHash>,
+    ) -> Result<u64, StorageReadError> {
+        self.snapshot
+            .read_transaction_async(move |txn| {
+                txn.validate_active_pin()?;
+                if addresses.is_empty() {
+                    return Ok(0);
+                }
+                let balances = txn.read_address_balances(&addresses)?;
+                Ok(addresses.iter().fold(0_u64, |total, address| {
+                    let address_balance = balances.get(address).copied().unwrap_or(0);
+                    total.saturating_add(address_balance)
+                }))
+            })
+            .await
+            .map_err(map_postgres_store_error)
+    }
+
+    async fn outpoint_spend_statuses(
+        &self,
+        outpoints: Vec<TransparentOutPoint>,
+        end: SpendStatusReadEnd,
+    ) -> Result<Vec<TransparentOutpointSpendStatus>, StorageReadError> {
+        self.snapshot
+            .read_transaction_async(move |txn| {
+                txn.validate_active_pin()?;
+                if outpoints.is_empty() {
+                    return Ok(Vec::new());
+                }
+                match end {
+                    SpendStatusReadEnd::AllOutpoints => txn.outpoint_spend_statuses(&outpoints),
+                    SpendStatusReadEnd::FirstNotFound => {
+                        // One bounded batch per chunk keeps the read to a few
+                        // statements; the returned statuses stop at the first
+                        // NotFound even when a batch looked further ahead.
+                        const FIRST_NOT_FOUND_CHUNK: usize = 128;
+                        let mut statuses = Vec::with_capacity(outpoints.len());
+                        'chunks: for chunk in outpoints.chunks(FIRST_NOT_FOUND_CHUNK) {
+                            for status in txn.outpoint_spend_statuses(chunk)? {
+                                statuses.push(status);
+                                if status == TransparentOutpointSpendStatus::NotFound {
+                                    break 'chunks;
+                                }
+                            }
+                        }
+                        Ok(statuses)
+                    }
+                }
+            })
+            .await
+            .map_err(map_postgres_store_error)
+    }
+}
+
 fn into_indexed_transaction(
     located: zinder_postgres::LocatedMinedTransaction,
 ) -> IndexedTransaction {
@@ -714,9 +866,12 @@ where
     E: Borrow<PostgresStoreError> + std::error::Error + Send + Sync + 'static,
 {
     match error.borrow() {
-        PostgresStoreError::SnapshotInvalidated { .. } => StorageReadError::ReaderInvalidated {
-            source: Box::new(error),
-        },
+        PostgresStoreError::SnapshotInvalidated { .. }
+        | PostgresStoreError::WalletSnapshotInvalidated { .. } => {
+            StorageReadError::ReaderInvalidated {
+                source: Box::new(error),
+            }
+        }
         PostgresStoreError::ArtifactUnavailable { family, height } => {
             StorageReadError::ArtifactUnavailable {
                 family: *family,

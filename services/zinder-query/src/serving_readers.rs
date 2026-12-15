@@ -610,7 +610,10 @@ pub trait CanonicalReader: Send + Sync + 'static {
 /// The accessors return what the reader admitted and never read storage.
 /// Every other method reads storage and keeps that work off the async
 /// runtime. An implementation never follows the projector: a caller that
-/// holds the reader reads the same source for as long as it holds it.
+/// holds the reader reads the same source for as long as it holds it. On
+/// PostgreSQL, settlement advancing past the held source ends the reader with
+/// [`StorageReadError::ReaderInvalidated`] even without a reorg, so the caller
+/// reopens it.
 #[async_trait]
 pub trait WalletProjectionReader: Send + Sync + 'static {
     /// Returns the network admitted with this reader.
@@ -664,8 +667,9 @@ pub trait WalletProjectionReader: Send + Sync + 'static {
     /// proves an absence only when the canonical history the projection
     /// covers starts at height 1, which the caller checks. A caller that
     /// cannot prove an absence fails the request at the first `NotFound`, so
-    /// it passes [`SpendStatusReadEnd::FirstNotFound`] and the read reads no
-    /// outpoint after it.
+    /// it passes [`SpendStatusReadEnd::FirstNotFound`] and the returned
+    /// statuses end at the first `NotFound`. An engine may look ahead within
+    /// one bounded batch, but never returns a status after it.
     async fn outpoint_spend_statuses(
         &self,
         outpoints: Vec<TransparentOutPoint>,
@@ -679,7 +683,8 @@ pub enum SpendStatusReadEnd {
     /// The read classifies every requested outpoint.
     AllOutpoints,
     /// The read ends with the first `NotFound` status, which is then its
-    /// last status, and reads no outpoint after it.
+    /// last returned status. An engine may read a bounded batch ahead, but
+    /// returns nothing after it.
     FirstNotFound,
 }
 

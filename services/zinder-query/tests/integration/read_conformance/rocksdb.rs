@@ -292,6 +292,8 @@ impl FollowHarness for RocksDbReaderHarness {
 impl WalletReaderHarness for RocksDbReaderHarness {
     type Wallet = RocksDbWalletReader;
 
+    const WALLET_REPLACED_FENCE: ReplacedFence = ReplacedFence::Kept;
+
     fn wallet_reader(&mut self) -> eyre::Result<RocksDbWalletReader> {
         // The serving fixture shares the writer's directory, so its readers
         // stay valid after the fixture is dropped.

@@ -27,14 +27,24 @@ use crate::wallet_store::codec::{
 #[derive(Clone, Debug)]
 pub(crate) struct CachedPinnedFork {
     settled_tip_height: i64,
+    settled_tip_height_u32: BlockHeight,
     settled_tip_hash: Vec<u8>,
     fork_hashes: Vec<Vec<u8>>,
     height_to_hash: BTreeMap<BlockHeight, [u8; 32]>,
+    any_displaced: bool,
 }
 
 impl CachedPinnedFork {
-    fn hash_at(&self, height: BlockHeight) -> Option<&[u8]> {
+    pub(super) fn hash_at(&self, height: BlockHeight) -> Option<&[u8]> {
         self.height_to_hash.get(&height).map(<[u8; 32]>::as_slice)
+    }
+
+    pub(super) const fn settled_tip_height(&self) -> BlockHeight {
+        self.settled_tip_height_u32
+    }
+
+    pub(super) const fn any_displaced(&self) -> bool {
+        self.any_displaced
     }
 }
 
@@ -64,7 +74,7 @@ pub(crate) struct ReadTxnContext<'a> {
 }
 
 impl ReadTxnContext<'_> {
-    async fn query_typed(
+    pub(super) async fn query_typed(
         self,
         operation: &'static str,
         sql: &str,
@@ -79,7 +89,7 @@ impl ReadTxnContext<'_> {
             .map_err(|err| PostgresStoreError::sql(operation, &err))
     }
 
-    async fn query_typed_opt(
+    pub(super) async fn query_typed_opt(
         self,
         operation: &'static str,
         sql: &str,
@@ -94,7 +104,7 @@ impl ReadTxnContext<'_> {
             .map_err(|err| PostgresStoreError::sql(operation, &err))
     }
 
-    async fn query_one_checked(
+    pub(super) async fn query_one_checked(
         self,
         operation: &'static str,
         sql: &str,
@@ -115,7 +125,7 @@ impl ReadTxnContext<'_> {
         Ok(first)
     }
 
-    fn validate_row(self, row: &Row) -> Result<BlockHeight, PostgresStoreError> {
+    pub(super) fn validate_row(self, row: &Row) -> Result<BlockHeight, PostgresStoreError> {
         validate_fork_row(
             row,
             self.schema,
@@ -157,14 +167,14 @@ impl ForkQuery<'_> {
     }
 }
 
-struct ForkPrefixBindings<'a> {
-    pinned_height: i64,
-    pinned_hash: &'a [u8],
-    fork: ForkQuery<'a>,
+pub(super) struct ForkPrefixBindings<'a> {
+    pub(super) pinned_height: i64,
+    pub(super) pinned_hash: &'a [u8],
+    pub(super) fork: ForkQuery<'a>,
 }
 
 impl ForkPrefixBindings<'_> {
-    fn push_to<'b>(&'b self, params: &mut Vec<(&'b (dyn ToSql + Sync), Type)>) {
+    pub(super) fn push_to<'b>(&'b self, params: &mut Vec<(&'b (dyn ToSql + Sync), Type)>) {
         params.push((&self.pinned_height, Type::INT8));
         params.push((&self.pinned_hash, Type::BYTEA));
         if let ForkQuery::Cached(cached) = self.fork {
@@ -199,7 +209,7 @@ fn fork_cte_sql(schema: &str, expected: ExpectedBuildState) -> String {
         "WITH RECURSIVE
          {ctrl_cte},
          pinned_fork AS (
-             SELECT lb.block_hash, lb.height, lb.parent_hash,
+             SELECT lb.block_hash, lb.height, lb.parent_hash, lb.displaced,
                     ctrl.settled_tip_height, ctrl.settled_tip_hash
              FROM {schema}.live_block AS lb
              CROSS JOIN ctrl
@@ -209,7 +219,7 @@ fn fork_cte_sql(schema: &str, expected: ExpectedBuildState) -> String {
                AND lb.block_hash = $2
                AND lb.height = $1
              UNION ALL
-             SELECT parent.block_hash, parent.height, parent.parent_hash,
+             SELECT parent.block_hash, parent.height, parent.parent_hash, parent.displaced,
                     child.settled_tip_height, child.settled_tip_hash
              FROM {schema}.live_block AS parent
              JOIN pinned_fork AS child
@@ -253,7 +263,7 @@ fn fork_cte_sql(schema: &str, expected: ExpectedBuildState) -> String {
     )
 }
 
-fn fork_statement_check_sql(schema: &str, expected: ExpectedBuildState) -> String {
+pub(super) fn fork_statement_check_sql(schema: &str, expected: ExpectedBuildState) -> String {
     let ctrl_cte = ctrl_cte_sql(schema);
     let expected_state = expected.sql_value();
     format!(
@@ -456,7 +466,7 @@ pub(crate) async fn collect_pinned_fork_in_txn(
         "{} SELECT
              fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
              fv.network_id, fv.build_state, fv.settled_tip_height, fv.settled_tip_hash, fv.is_valid,
-             pf.height AS fork_height, pf.block_hash AS fork_hash
+             pf.height AS fork_height, pf.block_hash AS fork_hash, pf.displaced AS fork_displaced
          FROM fork_valid AS fv
          LEFT JOIN pinned_fork AS pf ON fv.is_valid
          ORDER BY pf.height ASC",
@@ -504,6 +514,7 @@ fn decode_collected_fork_rows(
     let mut fork_hashes = Vec::with_capacity(expected_len);
     let mut height_to_hash = BTreeMap::new();
     let mut expected_height = settled_height.value().saturating_add(1);
+    let mut any_displaced = false;
 
     for row in rows {
         let Some(height_raw): Option<i64> = row.get("fork_height") else {
@@ -521,6 +532,10 @@ fn decode_collected_fork_rows(
             })?,
             "live_block.block_hash",
         )?;
+        let displaced = row
+            .get::<_, Option<bool>>("fork_displaced")
+            .ok_or_else(|| PostgresStoreError::wallet_corrupt("missing live_block.displaced"))?;
+        any_displaced |= displaced;
         fork_hashes.push(hash_bytes.to_vec());
         height_to_hash.insert(BlockHeight::new(height_val), hash_bytes);
         expected_height = expected_height.saturating_add(1);
@@ -535,10 +550,38 @@ fn decode_collected_fork_rows(
 
     Ok(CachedPinnedFork {
         settled_tip_height: u32_to_i64(settled_height.value()),
+        settled_tip_height_u32: settled_height,
         settled_tip_hash: settled_hash_bytes.to_vec(),
         fork_hashes,
         height_to_hash,
+        any_displaced,
     })
+}
+
+pub(super) async fn validate_fork_statement_in_txn(
+    ctx: ReadTxnContext<'_>,
+    fork: &CachedPinnedFork,
+) -> Result<(), PostgresStoreError> {
+    let sql = format!(
+        "{} SELECT
+             fv.ctrl_present, fv.schema_version, fv.value_encoding_version,
+             fv.network_id, fv.build_state, fv.settled_tip_height, fv.is_valid
+         FROM fork_valid AS fv",
+        fork_statement_check_sql(ctx.schema, ctx.expected_build_state)
+    );
+    let pinned_hash = ctx.pinned_tip.hash.as_bytes();
+    let prefix = ForkPrefixBindings {
+        pinned_height: u32_to_i64(ctx.pinned_tip.height.value()),
+        pinned_hash: &pinned_hash,
+        fork: ForkQuery::Cached(fork),
+    };
+    let mut params = Vec::with_capacity(5);
+    prefix.push_to(&mut params);
+    let row = ctx
+        .query_one_checked("verifying wallet pinned fork", &sql, &params)
+        .await?;
+    let _ = ctx.validate_row(&row)?;
+    Ok(())
 }
 
 pub(crate) async fn read_unspent_output_in_txn(
