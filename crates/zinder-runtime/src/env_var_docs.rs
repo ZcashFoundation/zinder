@@ -1965,7 +1965,13 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Chain-event retention window in hours, enforced by `zinder-ingest`. \
-                      Defaults to 168 (7 days). `0` disables eviction.",
+                      Defaults to 168 (7 days). `0` disables eviction. When loaded alongside \
+                      `[storage]` and `[query]`, non-zero values shorter than \
+                      `storage.serving_pair_staleness_ceiling_ms + \
+                      query.epoch_pin_retention_seconds` are rejected so retained chain events \
+                      cover active serving pins; on separated PostgreSQL writer and reader \
+                      processes, operators must keep this window at least as long as the reader \
+                      serving and pin window until cross-writer pruning leases are added.",
     },
     EnvVarDoc {
         name: "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_CHECK_INTERVAL_MS",

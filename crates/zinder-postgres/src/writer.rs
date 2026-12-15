@@ -960,8 +960,8 @@ async fn commit_baseline_ready_txn(
         verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
         let epoch_sql = format!(
             "INSERT INTO {schema}.chain_epoch \
-             (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers) \
-             VALUES (1, $1, $2, $3, $4, 1, $5, $6)"
+             (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers, sequence_digest_version, sequence_block_count, sequence_digest) \
+             VALUES (1, $1, $2, $3, $4, 1, $5, $6, $7, $8, $9)"
         );
         txn.execute_typed(
             &epoch_sql,
@@ -972,6 +972,9 @@ async fn commit_baseline_ready_txn(
                 (&settled_hash.as_slice(), Type::BYTEA),
                 (&created_ms, Type::INT8),
                 (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
+                (&seq_ver, Type::INT4),
+                (&seq_cnt, Type::INT8),
+                (&seq_digest.as_slice(), Type::BYTEA),
             ],
         )
         .await
@@ -2140,8 +2143,8 @@ async fn insert_epoch_and_event_txn(
 ) -> Result<(), PostgresStoreError> {
     let epoch_sql = format!(
         "INSERT INTO {schema}.chain_epoch \
-         (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
+         (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers, sequence_digest_version, sequence_block_count, sequence_digest) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
     );
     txn.execute_typed(
         &epoch_sql,
@@ -2154,6 +2157,9 @@ async fn insert_epoch_and_event_txn(
             (&row.evt_seq_i64, Type::INT8),
             (&row.created_ms, Type::INT8),
             (&row.frontiers_bytes.as_slice(), Type::BYTEA),
+            (&row.seq_ver, Type::INT4),
+            (&row.seq_cnt, Type::INT8),
+            (&row.seq_bytes.as_slice(), Type::BYTEA),
         ],
     )
     .await

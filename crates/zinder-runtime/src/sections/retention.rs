@@ -19,6 +19,9 @@ use zinder_store::MempoolEventRetentionStepBudget;
 use crate::ConfigError;
 
 const DEFAULT_CHAIN_EVENT_RETENTION_HOURS: u64 = 168;
+/// Default `query.epoch_pin_retention_seconds` used when validating event
+/// retention against the serving pin window.
+pub const DEFAULT_EPOCH_PIN_RETENTION_SECONDS: u64 = 60;
 const DEFAULT_CHAIN_EVENT_RETENTION_CHECK_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_CURSOR_AT_RISK_WARNING_HOURS: u64 = 24;
 const DEFAULT_MEMPOOL_MINED_RETENTION_MINUTES: u64 = 60;
@@ -244,6 +247,42 @@ pub fn resolve_retention(section: RetentionSection) -> Result<ResolvedRetention,
     Ok(resolved)
 }
 
+/// Refuses a non-zero `retention.chain_event_retention_hours` window shorter
+/// than `serving_pair_staleness_ceiling + epoch_pin_retention`.
+///
+/// When eviction is disabled (`retention.chain_event_window()` is `None`),
+/// validation succeeds.
+pub fn validate_chain_event_retention_covers_serving_window(
+    retention: ResolvedRetention,
+    serving_pair_staleness_ceiling: Duration,
+    epoch_pin_retention: Duration,
+) -> Result<(), ConfigError> {
+    let Some(retention_window) = retention.chain_event_window() else {
+        return Ok(());
+    };
+    let required_window = serving_pair_staleness_ceiling
+        .checked_add(epoch_pin_retention)
+        .ok_or_else(|| {
+            ConfigError::invalid(
+                "storage.serving_pair_staleness_ceiling_ms plus query.epoch_pin_retention_seconds \
+                 overflows Duration",
+            )
+        })?;
+    if retention_window < required_window {
+        return Err(ConfigError::invalid(format!(
+            "retention.chain_event_retention_hours ({}h = {}ms) must be 0 or at least \
+             storage.serving_pair_staleness_ceiling_ms ({}ms) + \
+             query.epoch_pin_retention_seconds ({}s) = {}ms",
+            retention.chain_event_retention_hours,
+            retention_window.as_millis(),
+            serving_pair_staleness_ceiling.as_millis(),
+            epoch_pin_retention.as_secs(),
+            required_window.as_millis(),
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +351,40 @@ mod tests {
                 Err(ConfigError::Invalid { .. })
             ));
         }
+    }
+
+    #[test]
+    fn chain_event_retention_shorter_than_serving_pin_window_is_rejected() -> Result<(), ConfigError>
+    {
+        let one_hour = resolve_retention(RetentionSection {
+            chain_event_retention_hours: Some(1),
+            cursor_at_risk_warning_hours: Some(0),
+            ..RetentionSection::default()
+        })?;
+        // 59m + 60s == 1 hour: allowed.
+        validate_chain_event_retention_covers_serving_window(
+            one_hour,
+            Duration::from_mins(59),
+            Duration::from_secs(60),
+        )?;
+        // 1h + 60s > 1 hour: refused.
+        let rejected = validate_chain_event_retention_covers_serving_window(
+            one_hour,
+            Duration::from_hours(1),
+            Duration::from_secs(60),
+        );
+        assert!(matches!(rejected, Err(ConfigError::Invalid { .. })));
+
+        // Eviction disabled (`0`) always passes.
+        let disabled = resolve_retention(RetentionSection {
+            chain_event_retention_hours: Some(0),
+            ..RetentionSection::default()
+        })?;
+        validate_chain_event_retention_covers_serving_window(
+            disabled,
+            Duration::from_hours(24),
+            Duration::from_secs(300),
+        )?;
+        Ok(())
     }
 }

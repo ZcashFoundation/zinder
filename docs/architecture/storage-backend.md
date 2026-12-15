@@ -924,7 +924,7 @@ values of the same constant.
 Both engines enforce ZIP 317 Revision 3 input-size splits and
 schedule-independent [canonical fee facts](#canonical-fee-facts) in live and
 settled history. RocksDB refuses schemas below 7 and PostgreSQL refuses schemas
-below 8 at open, before reading those records. Rebuild the canonical store, the
+below 9 at open, before reading those records. Rebuild the canonical store, the
 wallet projection, and any Explorer materialized views on fresh storage. Capture
 new state bundles and edge snapshots after the rebuild.
 
@@ -945,7 +945,7 @@ canonical and mempool data in PostgreSQL, and settled segments in the
 deployment's `SegmentBlobStore`. One fenced `zinder index` writer commits, and
 stateless `light-wallet` and canonical Explorer readers serve from the
 database and the segment store. Readers and writers require `store_metadata.schema_version` to equal
-`CANONICAL_SCHEMA_FORMAT_VERSION` (8).
+`CANONICAL_SCHEMA_FORMAT_VERSION` (9).
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.
 
@@ -1049,6 +1049,27 @@ A replica in the same generation that has yet to replay the pinned epoch
 returns a retryable error. A reorg can return to the same tip hash under
 a later epoch, so even a matching hash cannot confirm that epoch. The
 original pin remains usable once the replica catches up.
+
+To pair a canonical snapshot with a lagging wallet projection at an older epoch
+`E_w`, `PostgresCanonicalReader` also provides `open_at_epoch`,
+`open_at_epoch_with_reorg_policy`, and `snapshot_at_epoch`. In one
+`REPEATABLE READ` transaction, the reader checks `store_metadata` and
+`chain_epoch` at `E_w` (returning `StoreNotReady` when `E_w` exceeds
+`visible_epoch_id`, and `SnapshotInvalidated` when the row is absent or a reorg
+displaced `E_w`'s tip), rebuilds `ChainEpoch` and `CanonicalEventFence` from
+`chain_epoch`'s stored `sequence_digest_version`, `sequence_block_count`, and
+`sequence_digest` under PostgreSQL schema 9, and reads the current
+`settled_segment_catalog` (because sealed segments are immutable and blocks
+from `E_w`'s live tail may have since been sealed and pruned). `chain_epoch`,
+`block_header`, settled-segment catalog, checkpoint, subtree-root,
+transaction-location, and spent-output rows are never pruned by time-based event
+retention, so `E_w` remains readable as long as its branch stays canonical.
+Chain-event pruning (`retention.chain_event_retention_hours`) deletes only
+`chain_event`, `displaced_block`, and `displaced_root` rows; config validation
+refuses non-zero windows shorter than
+`storage.serving_pair_staleness_ceiling_ms + query.epoch_pin_retention_seconds`
+when those sections are loaded together, while cross-writer pruning leases for
+independently configured writer and reader processes remain a later slice.
 
 Retained mempool handles check readiness, generation, and cursor key before reading.
 Mempool snapshot, point, and event reads require certification for the

@@ -72,7 +72,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 Native services advertise network contract revision 21. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
 RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 7`, and PostgreSQL requires
-`CANONICAL_SCHEMA_FORMAT_VERSION = 8`.
+`CANONICAL_SCHEMA_FORMAT_VERSION = 9`.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 5) have
 their own versions.

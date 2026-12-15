@@ -184,7 +184,8 @@ pub use runtime_supervision::{
 };
 pub use sections::{
     CipherscanSection, CompatSection, CompatServing, DEFAULT_ALLOW_PUBLIC_BIND,
-    DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS, DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
+    DEFAULT_EPOCH_PIN_RETENTION_SECONDS, DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS,
+    DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
     DEFAULT_POSTGRES_STATEMENT_TIMEOUT_MS, DEFAULT_SEGMENT_STORE_REGION,
     DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, DeploymentProfile, DeploymentSection,
     ExplorerSection, IngestConstructionSection, IngestControlSection, IngestCoverage,
@@ -211,7 +212,8 @@ pub use sections::{
     resolve_postgres_writer_storage, resolve_projector_control,
     resolve_projector_control_with_data_dir, resolve_retention, resolve_secondary_storage,
     resolve_segment_store_settings, resolve_wallet_projection_reader_rocksdb_budget,
-    resolve_wallet_projection_writer_rocksdb_budget, validate_optional_data_dir,
+    resolve_wallet_projection_writer_rocksdb_budget,
+    validate_chain_event_retention_covers_serving_window, validate_optional_data_dir,
 };
 pub use service_identity::{INGEST_SERVICE_NAME, ServiceIdentity};
 pub use startup_phase::{StartupPhase, StartupPhaseGuard};

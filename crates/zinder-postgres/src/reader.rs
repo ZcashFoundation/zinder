@@ -245,12 +245,12 @@ pub async fn probe_ready_store_summary(
         return Ok(None);
     }
     let pool = PostgresClientPool::new(pool_config.clone())?;
-    let state = load_admitted_state(
+    let state = load_admitted_state_at_epoch(
         &pool,
         pool.schema_name(),
         expected_network,
-        zinder_core::wire::encode_zinder_native_chain_name(expected_network),
         CatalogRead::Skip,
+        None,
     )
     .await?;
     if !state.ready {
@@ -375,7 +375,7 @@ impl PostgresCanonicalReader {
         config: PostgresReaderConfig,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
-        Self::open_admitting(config, None).await
+        Self::open_admitting(config, None, None).await
     }
 
     /// Opens like [`Self::open`], but admits only a store whose reorg window
@@ -388,26 +388,51 @@ impl PostgresCanonicalReader {
         reorg_policy: zinder_store::CanonicalReorgPolicy,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
-        Self::open_admitting(config, Some(reorg_policy)).await
+        Self::open_admitting(config, Some(reorg_policy), None).await
+    }
+
+    /// Opens the pool, verifies schema identity and READY admission, and captures
+    /// the pinned historical canonical snapshot at `epoch_id`.
+    ///
+    /// Fails with [`PostgresStoreError::StoreNotReady`] when `epoch_id` is
+    /// ahead of `store_metadata.visible_epoch_id`, and with
+    /// [`PostgresStoreError::SnapshotInvalidated`] when the epoch row is
+    /// absent or a reorg replaced its tip.
+    pub async fn open_at_epoch(
+        config: PostgresReaderConfig,
+        epoch_id: ChainEpochId,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, None, Some(epoch_id)).await
+    }
+
+    /// Opens like [`Self::open_at_epoch`], admitting only a store whose reorg
+    /// window equals `reorg_policy`'s.
+    pub async fn open_at_epoch_with_reorg_policy(
+        config: PostgresReaderConfig,
+        reorg_policy: zinder_store::CanonicalReorgPolicy,
+        epoch_id: ChainEpochId,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, Some(reorg_policy), Some(epoch_id)).await
     }
 
     async fn open_admitting(
         config: PostgresReaderConfig,
         reorg_policy: Option<zinder_store::CanonicalReorgPolicy>,
+        target_epoch: Option<ChainEpochId>,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         let schema = validate_schema_name(pool.schema_name())?.to_owned();
-        let expected_net =
-            zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
         require_store_relation(&pool, &schema).await?;
 
-        let init = load_admitted_state(
+        let init = load_admitted_state_at_epoch(
             &pool,
             &schema,
             config.expected_network,
-            expected_net,
             CatalogRead::Open,
+            target_epoch,
         )
         .await?;
         if !init.ready {
@@ -470,26 +495,46 @@ impl PostgresCanonicalReader {
     pub async fn refresh_snapshot(
         &self,
     ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
-        let outcome = self.refresh_admitted_snapshot().await;
+        let outcome = self.refresh_admitted_snapshot_at_epoch(None).await;
         if let Err(error) = &outcome {
             self.shared.pool.latch_admission_refusal(error);
         }
         outcome
     }
 
-    async fn refresh_admitted_snapshot(
+    /// Captures the historical canonical epoch `epoch_id` and writer fence
+    /// status from PostgreSQL.
+    ///
+    /// Fails with [`PostgresStoreError::StoreNotReady`] when `epoch_id` is
+    /// ahead of `store_metadata.visible_epoch_id`, and with
+    /// [`PostgresStoreError::SnapshotInvalidated`] when the epoch row is
+    /// absent or a reorg replaced its tip.
+    pub async fn snapshot_at_epoch(
         &self,
+        epoch_id: ChainEpochId,
+    ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
+        let outcome = self
+            .refresh_admitted_snapshot_at_epoch(Some(epoch_id))
+            .await;
+        if let Err(error) = &outcome {
+            self.shared.pool.latch_admission_refusal(error);
+        }
+        outcome
+    }
+
+    async fn refresh_admitted_snapshot_at_epoch(
+        &self,
+        target_epoch: Option<ChainEpochId>,
     ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
         self.shared.pool.check_admission()?;
         let schema = self.shared.pool.schema_name().to_owned();
-        let expected_net = zinder_core::wire::encode_zinder_native_chain_name(self.shared.network);
         let mut catalog = self.shared.catalog.lock().await;
-        let mut state = load_admitted_state(
+        let mut state = load_admitted_state_at_epoch(
             &self.shared.pool,
             &schema,
             self.shared.network,
-            expected_net,
             CatalogRead::Refresh(Arc::clone(&catalog), Arc::clone(&self.shared.admission)),
+            target_epoch,
         )
         .await?;
         if !state.ready {
@@ -511,7 +556,9 @@ impl PostgresCanonicalReader {
                 "store cursor authentication key changed while the reader was open",
             ));
         }
-        *catalog = Arc::clone(&state.catalog);
+        if target_epoch.is_none() || state.sealed_tip > catalog.sealed_tip {
+            *catalog = Arc::clone(&state.catalog);
+        }
         drop(catalog);
         let snapshot = PostgresCanonicalSnapshot {
             catalog: state.catalog,
@@ -3238,14 +3285,84 @@ fn admission_metadata_sql(schema: &str) -> String {
     )
 }
 
-async fn load_admitted_state(
+enum RefreshAdmissionOutcome {
+    Proceed,
+    ConfirmStandbyReplacement,
+}
+
+async fn read_admission_rows_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    catalog_read: &CatalogRead,
+) -> Result<
+    (
+        Option<Row>,
+        (Option<String>, Option<u64>, bool, i64),
+        Option<PostgresWriterUpgradePark>,
+        ObservedVerification,
+    ),
+    PostgresStoreError,
+> {
+    let admission_lsn = match catalog_read {
+        CatalogRead::Refresh(_, admission) => Some(admission.wal_lsn.as_str()),
+        CatalogRead::Skip | CatalogRead::Open => None,
+    };
+    let meta_sql = admission_metadata_sql(schema);
+    // Responses arrive in statement order, and a failed statement fails every
+    // later one in the transaction. Polling in order reports the statement
+    // that failed first.
+    tokio::try_join!(
+        biased;
+        async {
+            txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
+                .await
+                .map_err(|err| {
+                    PostgresStoreError::sql("reading store_metadata admission row", &err)
+                })
+        },
+        read_writer_fence_row(txn, schema),
+        read_writer_upgrade_park_row(txn, schema),
+        crate::tree_state_verification::read_observed_verification(txn, schema),
+    )
+}
+
+fn check_refresh_admission_row(
+    row: &Row,
+    schema: &str,
+    catalog_read: &CatalogRead,
+    admission_pool: &PostgresClientPool,
+) -> Result<RefreshAdmissionOutcome, PostgresStoreError> {
+    if let CatalogRead::Refresh(_, admission) = catalog_read {
+        if !row.get::<_, bool>("ready") {
+            return Err(PostgresStoreError::StoreNotReady {
+                schema: schema.to_owned(),
+            });
+        }
+        if let Some(error) = admission.mismatch(row)? {
+            if row.get::<_, bool>("standby_behind_admission") {
+                return Err(PostgresStoreError::StoreNotReady {
+                    schema: schema.to_owned(),
+                });
+            }
+            if row.get::<_, bool>("on_standby") {
+                return Ok(RefreshAdmissionOutcome::ConfirmStandbyReplacement);
+            }
+            admission_pool.latch_admission_refusal(&error);
+            return Err(error);
+        }
+    }
+    Ok(RefreshAdmissionOutcome::Proceed)
+}
+
+async fn load_admitted_state_at_epoch(
     pool: &PostgresClientPool,
     schema: &str,
     expected_network: Network,
-    expected_net_name: &'static str,
     catalog_read: CatalogRead,
+    target_epoch: Option<ChainEpochId>,
 ) -> Result<AdmittedStoreState, PostgresStoreError> {
     let schema_owned = schema.to_owned();
+    let expected_net_name = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
     let standby_admission = match &catalog_read {
         CatalogRead::Refresh(_, admission) => Some(Arc::clone(admission)),
         CatalogRead::Skip | CatalogRead::Open => None,
@@ -3255,54 +3372,42 @@ async fn load_admitted_state(
         .with_read_transaction("reading postgres canonical admission state", move |txn| {
             let catalog_read = catalog_read.clone();
             Box::pin(async move {
-                let admission_lsn = match &catalog_read {
-                    CatalogRead::Refresh(_, admission) => Some(admission.wal_lsn.as_str()),
-                    CatalogRead::Skip | CatalogRead::Open => None,
-                };
-                let meta_sql = admission_metadata_sql(&schema_owned);
-                // Responses arrive in statement order, and a failed statement
-                // fails every later one in the transaction. Polling in order
-                // reports the statement that failed first.
-                let (row_opt, fence, upgrade_park, verification) = tokio::try_join!(
-                    biased;
-                    async {
-                        txn.query_typed_opt(&meta_sql, &[(&admission_lsn, Type::TEXT)])
-                            .await
-                            .map_err(|err| {
-                                PostgresStoreError::sql(
-                                    "reading store_metadata admission row",
-                                    &err,
-                                )
-                            })
-                    },
-                    read_writer_fence_row(&txn, &schema_owned),
-                    read_writer_upgrade_park_row(&txn, &schema_owned),
-                    crate::tree_state_verification::read_observed_verification(&txn, &schema_owned),
-                )?;
+                let (row_opt, fence, upgrade_park, verification) =
+                    read_admission_rows_in_txn(&txn, &schema_owned, &catalog_read).await?;
                 let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
                     schema: schema_owned.clone(),
                 })?;
-                if let CatalogRead::Refresh(_, admission) = &catalog_read {
-                    if !row.get::<_, bool>("ready") {
+                if matches!(
+                    check_refresh_admission_row(
+                        &row,
+                        &schema_owned,
+                        &catalog_read,
+                        &admission_pool,
+                    )?,
+                    RefreshAdmissionOutcome::ConfirmStandbyReplacement
+                ) {
+                    return Ok((txn, None));
+                }
+                let mut decoded =
+                    decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
+                if let Some(target_epoch_id) = target_epoch {
+                    if !decoded.ready || target_epoch_id > decoded.epoch.id {
                         return Err(PostgresStoreError::StoreNotReady {
                             schema: schema_owned,
                         });
                     }
-                    if let Some(error) = admission.mismatch(&row)? {
-                        if row.get::<_, bool>("standby_behind_admission") {
-                            return Err(PostgresStoreError::StoreNotReady {
-                                schema: schema_owned,
-                            });
-                        }
-                        if row.get::<_, bool>("on_standby") {
-                            return Ok((txn, None));
-                        }
-                        admission_pool.latch_admission_refusal(&error);
-                        return Err(error);
-                    }
+                    let (epoch, event_sequence, sequence_digest) = load_target_epoch_in_txn(
+                        &txn,
+                        &schema_owned,
+                        &row,
+                        expected_network,
+                        target_epoch_id,
+                    )
+                    .await?;
+                    decoded.epoch = epoch;
+                    decoded.visible_event_sequence = event_sequence;
+                    decoded.sequence_digest = sequence_digest;
                 }
-                let decoded =
-                    decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
                 let sealed_tip = row.get("sealed_tip");
                 let mut state = build_admitted_store_state(
                     decoded,
@@ -3310,7 +3415,14 @@ async fn load_admitted_state(
                     (upgrade_park, verification),
                     sealed_tip,
                 );
-                load_ready_catalog(&txn, &schema_owned, &row, catalog_read, &mut state).await?;
+                load_ready_catalog(
+                    &txn,
+                    &schema_owned,
+                    &row,
+                    (catalog_read, target_epoch.is_some()),
+                    &mut state,
+                )
+                .await?;
                 Ok((txn, Some(state)))
             })
         })
@@ -3330,14 +3442,26 @@ async fn load_ready_catalog(
     txn: &Transaction<'_>,
     schema: &str,
     row: &Row,
-    catalog_read: CatalogRead,
+    (catalog_read, historical): (CatalogRead, bool),
     state: &mut AdmittedStoreState,
 ) -> Result<(), PostgresStoreError> {
     let sealed_tip = state.sealed_tip;
     if state.ready && !matches!(catalog_read, CatalogRead::Skip) {
         let epoch_id = state.fence_status.epoch.id.value();
         state.catalog = if let CatalogRead::Refresh(catalog, _) = catalog_read {
-            refresh_segment_catalog(txn, schema, catalog, epoch_id, sealed_tip).await?
+            if historical {
+                // Historical epoch snapshots read the current sealed-segment
+                // catalog: sealed segments are immutable, and live-tail rows
+                // below sealed_tip may have been pruned since E_w committed.
+                Arc::new(SettledSegmentCatalog {
+                    epoch_id,
+                    sealed_tip,
+                    cache_id: catalog.cache_id,
+                    descriptors: read_catalog_rows(txn, schema, -1, sealed_tip).await?.into(),
+                })
+            } else {
+                refresh_segment_catalog(txn, schema, catalog, epoch_id, sealed_tip).await?
+            }
         } else {
             state.admission = Some(Arc::new(StoreAdmission {
                 reorg_window_blocks: state.reorg_window_blocks,
@@ -3669,13 +3793,165 @@ fn decode_admitted_epoch(
     })
 }
 
+#[derive(Clone, Copy)]
+struct StoredChainEpochRow<'a> {
+    epoch_id: i64,
+    visible_tip_height: i64,
+    visible_tip_hash: &'a [u8],
+    settled_tip_height: i64,
+    settled_tip_hash: &'a [u8],
+    event_sequence: i64,
+    created_at_ms: i64,
+    visible_tip_frontiers: &'a [u8],
+    sequence_digest_version: i32,
+    sequence_block_count: i64,
+    sequence_digest: &'a [u8],
+}
+
+fn decode_historical_chain_epoch_row(
+    expected_network: Network,
+    expected_epoch_id: ChainEpochId,
+    stored: StoredChainEpochRow<'_>,
+) -> Result<(ChainEpoch, u64, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+    let parsed_id = i64_to_u64(stored.epoch_id, ArtifactFamily::BlockHeader, "epoch_id")?;
+    if parsed_id != expected_epoch_id.value() {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "chain_epoch row epoch_id {parsed_id} != requested {}",
+                expected_epoch_id.value()
+            ),
+        ));
+    }
+    let visible_tip_height = BlockHeight::new(i64_to_u32(
+        stored.visible_tip_height,
+        ArtifactFamily::BlockHeader,
+        "visible_tip_height",
+    )?);
+    let visible_tip_hash = BlockHash::from_bytes(slice_to_array32(
+        stored.visible_tip_hash,
+        ArtifactFamily::BlockHeader,
+        "visible_tip_hash",
+    )?);
+    let settled_tip_height = BlockHeight::new(i64_to_u32(
+        stored.settled_tip_height,
+        ArtifactFamily::BlockHeader,
+        "settled_tip_height",
+    )?);
+    let settled_tip_hash = BlockHash::from_bytes(slice_to_array32(
+        stored.settled_tip_hash,
+        ArtifactFamily::BlockHeader,
+        "settled_tip_hash",
+    )?);
+    let event_sequence = i64_to_u64(
+        stored.event_sequence,
+        ArtifactFamily::BlockHeader,
+        "event_sequence",
+    )?;
+    let created_ms = i64_to_u64(
+        stored.created_at_ms,
+        ArtifactFamily::BlockHeader,
+        "created_at_ms",
+    )?;
+    let frontiers =
+        decode_frontiers_bytes(stored.visible_tip_frontiers, ArtifactFamily::TreeState)?;
+    let sequence_digest = decode_sequence_digest_parts(
+        stored.sequence_digest_version,
+        stored.sequence_block_count,
+        stored.sequence_digest,
+    )?;
+    let epoch = ChainEpoch {
+        id: ChainEpochId::new(parsed_id),
+        network: expected_network,
+        visible_tip_height,
+        visible_tip_hash,
+        settled_tip_height,
+        settled_tip_hash,
+        artifact_schema_version: ArtifactSchemaVersion::new(1),
+        tip_metadata: frontiers.tip_metadata(),
+        created_at: UnixTimestampMillis::new(created_ms),
+    };
+    Ok((epoch, event_sequence, sequence_digest))
+}
+
+async fn load_target_epoch_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    row: &Row,
+    expected_network: Network,
+    target_epoch: ChainEpochId,
+) -> Result<(ChainEpoch, u64, CanonicalBlockFactsSequenceDigest), PostgresStoreError> {
+    let eid = u64_to_i64(target_epoch.value(), "epoch_id")?;
+    let sql = format!(
+        "SELECT epoch_id, visible_tip_height, visible_tip_hash,
+                settled_tip_height, settled_tip_hash, event_sequence,
+                created_at_ms, visible_tip_frontiers,
+                sequence_digest_version, sequence_block_count, sequence_digest
+         FROM {schema}.chain_epoch WHERE epoch_id = $1"
+    );
+    let Some(epoch_row) = txn
+        .query_typed_opt(&sql, &[(&eid, Type::INT8)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("reading historical chain_epoch", &err))?
+    else {
+        return Err(PostgresStoreError::SnapshotInvalidated {
+            epoch_id: target_epoch.value(),
+            reason: PostgresSnapshotInvalidation::MissingEpoch,
+        });
+    };
+    let stored = StoredChainEpochRow {
+        epoch_id: epoch_row.get(0),
+        visible_tip_height: epoch_row.get(1),
+        visible_tip_hash: epoch_row.get(2),
+        settled_tip_height: epoch_row.get(3),
+        settled_tip_hash: epoch_row.get(4),
+        event_sequence: epoch_row.get(5),
+        created_at_ms: epoch_row.get(6),
+        visible_tip_frontiers: epoch_row.get(7),
+        sequence_digest_version: epoch_row.get(8),
+        sequence_block_count: epoch_row.get(9),
+        sequence_digest: epoch_row.get(10),
+    };
+    let (epoch, event_sequence, sequence_digest) =
+        decode_historical_chain_epoch_row(expected_network, target_epoch, stored)?;
+    let oldest_retained_event_sequence = i64_to_u64(
+        row.get("oldest_retained_event_sequence"),
+        ArtifactFamily::BlockHeader,
+        "oldest_retained_event_sequence",
+    )?;
+    if oldest_retained_event_sequence > event_sequence.saturating_add(1) {
+        return Err(PostgresStoreError::SnapshotInvalidated {
+            epoch_id: target_epoch.value(),
+            reason: PostgresSnapshotInvalidation::EventsPruned {
+                epoch_event_sequence: event_sequence,
+                oldest_retained_event_sequence,
+            },
+        });
+    }
+    let generation: Arc<str> = Arc::from(ready_store_generation(row)?);
+    let pin = SnapshotPin {
+        epoch_id: epoch.id.value(),
+        tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+        generation,
+    };
+    verify_pinned_branch_in_txn(txn, schema, &pin).await?;
+    Ok((epoch, event_sequence, sequence_digest))
+}
+
 fn decode_sequence_digest_cols(
     row: &tokio_postgres::Row,
     ver_col: usize,
     cnt_col: usize,
     bytes_col: usize,
 ) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
-    let seq_ver_raw: i32 = row.get(ver_col);
+    decode_sequence_digest_parts(row.get(ver_col), row.get(cnt_col), row.get(bytes_col))
+}
+
+fn decode_sequence_digest_parts(
+    seq_ver_raw: i32,
+    seq_cnt_raw: i64,
+    seq_digest_raw: &[u8],
+) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
     let seq_ver_typed = match seq_ver_raw {
         1 => CanonicalBlockFactsSequenceDigestVersion::V1,
         other => {
@@ -3686,12 +3962,12 @@ fn decode_sequence_digest_cols(
         }
     };
     let seq_block_count = i64_to_u64(
-        row.get(cnt_col),
+        seq_cnt_raw,
         ArtifactFamily::BlockHeader,
         "sequence_block_count",
     )?;
     let seq_digest_bytes = slice_to_array32(
-        row.get(bytes_col),
+        seq_digest_raw,
         ArtifactFamily::BlockHeader,
         "sequence_digest",
     )?;
@@ -3747,7 +4023,8 @@ fn build_admitted_store_state(
         meta.visible_event_sequence,
         BlockId::new(meta.epoch.visible_tip_height, meta.epoch.visible_tip_hash),
         meta.sequence_digest,
-    );
+    )
+    .with_replay_contract(crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT);
     AdmittedStoreState {
         admission: None,
         sealed_tip,
@@ -5501,5 +5778,131 @@ mod tests {
             contract.sequence_digest_version(),
             CanonicalBlockFactsSequenceDigestVersion::V1.value()
         );
+    }
+
+    #[test]
+    fn canonical_schema_version_pins_schema_9_and_replay_contract() {
+        assert_eq!(CANONICAL_SCHEMA_FORMAT_VERSION, 9);
+        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 9);
+        let contract = crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT;
+        assert_eq!(
+            contract.contract_identity(),
+            zinder_wallet_projection::REQUIRED_CANONICAL_CONTRACT_IDENTITY
+        );
+        assert_eq!(
+            contract.replay_format_version(),
+            zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION
+        );
+        assert_eq!(
+            contract.block_digest_version(),
+            zinder_wallet_projection::REQUIRED_CANONICAL_FACTS_DIGEST_VERSION
+        );
+        assert_eq!(
+            contract.sequence_digest_version(),
+            zinder_wallet_projection::REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION
+        );
+    }
+
+    #[test]
+    fn decode_historical_chain_epoch_row_reconstructs_epoch_and_digest()
+    -> Result<(), PostgresStoreError> {
+        let visible_hash = [0xaa; 32];
+        let settled_hash = [0xbb; 32];
+        let digest_bytes = [0xcc; 32];
+        let frontiers = crate::encoding::encode_frontiers_bytes(
+            &zinder_core::CommitmentTreeFrontiers::default(),
+        );
+        let stored = StoredChainEpochRow {
+            epoch_id: 3,
+            visible_tip_height: 15,
+            visible_tip_hash: &visible_hash,
+            settled_tip_height: 12,
+            settled_tip_hash: &settled_hash,
+            event_sequence: 7,
+            created_at_ms: 1_700_000_003_000,
+            visible_tip_frontiers: &frontiers,
+            sequence_digest_version: 1,
+            sequence_block_count: 15,
+            sequence_digest: &digest_bytes,
+        };
+        let (epoch, event_sequence, digest) =
+            decode_historical_chain_epoch_row(Network::ZcashRegtest, ChainEpochId::new(3), stored)?;
+        assert_eq!(epoch.id, ChainEpochId::new(3));
+        assert_eq!(epoch.network, Network::ZcashRegtest);
+        assert_eq!(epoch.visible_tip_height, BlockHeight::new(15));
+        assert_eq!(epoch.visible_tip_hash, BlockHash::from_bytes(visible_hash));
+        assert_eq!(epoch.settled_tip_height, BlockHeight::new(12));
+        assert_eq!(epoch.settled_tip_hash, BlockHash::from_bytes(settled_hash));
+        assert_eq!(
+            epoch.created_at,
+            UnixTimestampMillis::new(1_700_000_003_000)
+        );
+        assert_eq!(event_sequence, 7);
+        assert_eq!(
+            digest.version(),
+            CanonicalBlockFactsSequenceDigestVersion::V1
+        );
+        assert_eq!(digest.block_count(), 15);
+        assert_eq!(digest.as_bytes(), digest_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_historical_chain_epoch_row_rejects_corrupt_inputs() {
+        let visible_hash = [0xaa; 32];
+        let settled_hash = [0xbb; 32];
+        let digest_bytes = [0xcc; 32];
+        let frontiers = crate::encoding::encode_frontiers_bytes(
+            &zinder_core::CommitmentTreeFrontiers::default(),
+        );
+        let base = StoredChainEpochRow {
+            epoch_id: 3,
+            visible_tip_height: 15,
+            visible_tip_hash: &visible_hash,
+            settled_tip_height: 12,
+            settled_tip_hash: &settled_hash,
+            event_sequence: 7,
+            created_at_ms: 1_700_000_003_000,
+            visible_tip_frontiers: &frontiers,
+            sequence_digest_version: 1,
+            sequence_block_count: 15,
+            sequence_digest: &digest_bytes,
+        };
+        for invalid in [
+            StoredChainEpochRow {
+                epoch_id: 4,
+                ..base
+            },
+            StoredChainEpochRow {
+                sequence_digest_version: 2,
+                ..base
+            },
+            StoredChainEpochRow {
+                sequence_block_count: -1,
+                ..base
+            },
+            StoredChainEpochRow {
+                sequence_digest: &[0xdd; 31],
+                ..base
+            },
+            StoredChainEpochRow {
+                visible_tip_hash: &[0xaa; 31],
+                ..base
+            },
+            StoredChainEpochRow {
+                visible_tip_frontiers: &[0xff],
+                ..base
+            },
+        ] {
+            let outcome = decode_historical_chain_epoch_row(
+                Network::ZcashRegtest,
+                ChainEpochId::new(3),
+                invalid,
+            );
+            assert!(
+                matches!(outcome, Err(PostgresStoreError::ArtifactCorrupt { .. })),
+                "expected ArtifactCorrupt, got {outcome:?}"
+            );
+        }
     }
 }

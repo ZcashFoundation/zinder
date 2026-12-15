@@ -61,6 +61,19 @@ pub enum PostgresSnapshotInvalidation {
         /// Height of the pinned tip.
         pinned_height: BlockHeight,
     },
+    /// The historical chain epoch row is absent from `chain_epoch`.
+    #[error("pinned chain epoch row is absent")]
+    MissingEpoch,
+    /// The event stream after the pinned epoch is no longer retained.
+    #[error(
+        "events after pinned epoch event {epoch_event_sequence} were pruned; oldest retained is {oldest_retained_event_sequence}"
+    )]
+    EventsPruned {
+        /// Event sequence of the pinned epoch.
+        epoch_event_sequence: u64,
+        /// Oldest event sequence the store still retains.
+        oldest_retained_event_sequence: u64,
+    },
 }
 
 /// Failure initializing, writing, or reading the `PostgreSQL` + object-storage canonical store.

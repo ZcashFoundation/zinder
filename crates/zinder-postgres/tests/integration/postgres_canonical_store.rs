@@ -43,6 +43,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod chain_event_retention;
 mod fee_commit_proxy;
+mod historical_snapshot;
 mod memory_seal_parity;
 mod mempool_membership;
 mod reorg_window_admission;
@@ -4761,7 +4762,7 @@ async fn previous_canonical_schema_is_refused_without_acquiring_the_writer_lease
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
     let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    for version in [7, 6, 5] {
+    for version in [8, 7, 6, 5] {
         env.execute_sql(&format!(
             "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
         ))

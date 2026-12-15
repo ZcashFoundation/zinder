@@ -28,7 +28,10 @@ pub use projector_control::{
     ProjectorControlSection, ResolvedProjectorControl, resolve_projector_control,
     resolve_projector_control_with_data_dir,
 };
-pub use retention::{ResolvedRetention, RetentionSection, resolve_retention};
+pub use retention::{
+    DEFAULT_EPOCH_PIN_RETENTION_SECONDS, ResolvedRetention, RetentionSection, resolve_retention,
+    validate_chain_event_retention_covers_serving_window,
+};
 pub use roles::{
     CipherscanSection, CompatSection, CompatServing, ExplorerSection, IngestConstructionSection,
     IngestCoverage, IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,

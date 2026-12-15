@@ -50,6 +50,23 @@ pub(super) fn build_supervision_plan(
     validate_storage_engine_topology(scope, profile, storage_engine)?;
     let active_roles = active_roles_for(scope.mode, profile, scope.readers_only, storage_engine)?;
     validate_combined_query_listener(&base_config, &active_roles)?;
+    if active_roles.contains(&ServiceRole::Ingest) {
+        let retention = zinder_runtime::resolve_retention(base_config.retention)?;
+        let staleness_ceiling = base_config
+            .storage
+            .resolve_serving_pair_staleness_ceiling()?;
+        let epoch_pin_retention = std::time::Duration::from_secs(
+            base_config
+                .query
+                .epoch_pin_retention_seconds
+                .unwrap_or(zinder_runtime::DEFAULT_EPOCH_PIN_RETENTION_SECONDS),
+        );
+        zinder_runtime::validate_chain_event_retention_covers_serving_window(
+            retention,
+            staleness_ceiling,
+            epoch_pin_retention,
+        )?;
+    }
     let wiring = derive_wiring(
         scope,
         &base_config,
