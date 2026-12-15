@@ -79,6 +79,8 @@ where
         resume.cursor,
         move |cursor| {
             let reader = reader.clone();
+            // Stop the producer even when backpressure keeps the consumer
+            // from polling its writer-park guard.
             let writer_halt = traffic_readiness.as_ref().and_then(writer_halt_status);
             async move {
                 if let Some(status) = writer_halt {

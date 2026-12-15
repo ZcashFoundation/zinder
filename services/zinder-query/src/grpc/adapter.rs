@@ -35,8 +35,7 @@ use zinder_proto::{
     },
 };
 use zinder_runtime::{
-    Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer,
-    end_chain_tip_stream_on_upgrade_hold,
+    Readiness, RepeatedFieldGuard, ResponseCompression, WalletRpcMetricsLayer, WriterParkWatch,
 };
 
 use crate::record_proxy_outcome;
@@ -259,9 +258,11 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     /// Shares the readiness behind the traffic gate with open event streams.
     ///
     /// The gate only rejects new requests. With this readiness, an open
-    /// `ChainEvents` stream ends with the same typed `REORG_WINDOW_EXCEEDED`
-    /// status once the canonical writer parks, instead of idling on a chain
-    /// that no longer advances. An open `MempoolEvents` stream ends with the
+    /// `ChainEvents` or `FollowBlocks` stream ends with the same typed
+    /// `REORG_WINDOW_EXCEEDED` status once the canonical writer halts, instead
+    /// of idling on a chain that no longer advances. Both keep following the
+    /// last decodable chain through an upgrade hold. An open `MempoolEvents`
+    /// stream ends with the same `REORG_WINDOW_EXCEEDED` status, and with the
     /// gate's `upgrade_not_decodable` refusal once the writer holds at an
     /// upgrade, because the mempool builds on a tip the held view no longer
     /// reaches.
@@ -281,6 +282,14 @@ impl<QueryApi: WalletQueryApi> NativeIndexGrpcAdapter<QueryApi> {
     pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
         self.shutdown = Some(shutdown);
         self
+    }
+
+    fn watch_writer_park(&self, method: &'static str) -> WriterParkWatch {
+        WriterParkWatch::new(
+            self.traffic_readiness.as_ref(),
+            WalletRpcMetricsLayer::NativeIndex,
+            method,
+        )
     }
 
     fn server_stream<Message: Send + 'static>(
@@ -877,7 +886,7 @@ where
     ) -> Result<Response<Self::ChainEventsStream>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_EVENTS_CHAIN_V1)?;
         let request = request.into_inner();
-        self.open_chain_events("chain_events", request.start, request.family, Vec::new())
+        self.open_chain_events(request.start, request.family, Vec::new())
             .await
     }
 
@@ -916,6 +925,7 @@ where
             None => return Err(Status::invalid_argument("start must be set")),
         };
         let started_at = Instant::now();
+        let watch = self.watch_writer_park("FollowBlocks");
         let outcome = open_follow_blocks(
             self.query_api.clone(),
             FollowRequest {
@@ -927,7 +937,7 @@ where
             self.compact_block_streams.clone(),
         )
         .await
-        .map(|steps| self.server_stream(Box::pin(steps) as FollowBlocksStream))
+        .map(|steps| self.server_stream(watch.guard(Box::pin(steps))))
         .map_err(query_status);
         record_proxy_outcome("follow_blocks", started_at, &outcome);
         outcome
@@ -957,13 +967,9 @@ where
         self.require_endpoint_capability(capabilities::CHAIN_EVENTS_MEMPOOL_V3)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
+            let watch = self.watch_writer_park("MempoolEvents");
             let events = self.query_api.mempool_events(request.into_inner()).await?;
-            Ok(self.server_stream(end_chain_tip_stream_on_upgrade_hold(
-                events,
-                self.traffic_readiness.as_ref(),
-                WalletRpcMetricsLayer::NativeIndex,
-                "MempoolEvents",
-            )))
+            Ok(self.server_stream(watch.guard(events)))
         }
         .await;
         record_proxy_outcome("mempool_events", started_at, &outcome);
@@ -1196,13 +1202,8 @@ where
         let request = request.into_inner();
         let address_filter = decode_address_filter(request.addresses, self.server_info_network()?)
             .map_err(query_status)?;
-        self.open_chain_events(
-            "transparent_address_chain_events",
-            request.start,
-            request.family,
-            address_filter,
-        )
-        .await
+        self.open_chain_events(request.start, request.family, address_filter)
+            .await
     }
 }
 
@@ -1290,7 +1291,6 @@ where
     /// `address_filter` admits, or every envelope when it is empty.
     async fn open_chain_events(
         &self,
-        operation: &'static str,
         start: Option<chain::EventStreamStart>,
         family: i32,
         address_filter: Vec<TransparentLockHash>,
@@ -1299,9 +1299,18 @@ where
         QueryApi: WriterReads,
     {
         let started_at = Instant::now();
+        let (operation, method) = if address_filter.is_empty() {
+            ("chain_events", "ChainEvents")
+        } else {
+            (
+                "transparent_address_chain_events",
+                "TransparentAddressChainEvents",
+            )
+        };
         let outcome: Result<Response<ChainEventsStream>, Status> = async {
             let start = event_stream_start_from_request(start)?;
             let requested_family = chain_event_stream_family_from_request(family)?;
+            let watch = self.watch_writer_park(method);
             let resume = self
                 .query_api
                 .resolve_chain_events_start(start, requested_family)
@@ -1328,7 +1337,7 @@ where
                     }
                 },
             );
-            let mut response = self.server_stream(Box::pin(stream));
+            let mut response = self.server_stream(watch.guard(Box::pin(stream)));
             if family == ChainEventStreamFamily::Settled {
                 response.metadata_mut().insert(
                     CHAIN_EVENT_FAMILY_HEADER,

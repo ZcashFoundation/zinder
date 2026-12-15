@@ -524,6 +524,21 @@ wallet-serving readers do. A PostgreSQL reader whose writer recorded the hold
 with an unconfirmed tip reports `canonical_tip_unconfirmed` and refuses
 traffic, as a RocksDB reader does.
 
+PostgreSQL light-wallet and native `ChainIndex` readers check for a recorded
+reorg halt when they open the store and at each refresh. During a halt, new
+requests fail with `FAILED_PRECONDITION` and `REORG_WINDOW_EXCEEDED`.
+Open `ChainEvents`, `TransparentAddressChainEvents`, `FollowBlocks`,
+`MempoolEvents`, and `GetMempoolStream` calls end with that reason, even
+if the halt clears during the opening read or between two polls.
+A failed refresh, an expired lease, or a switch to an older replica leaves
+the refusal in place. A reader opening for the first time on a standby can
+only see a halt once the standby has replayed it.
+
+A writer clears the halt after its node confirms the stored tip or the writer
+commits a valid replacement within the reorg window. Readers can resume
+serving on the first accepted refresh that observes the cleared record.
+See [Chain ingestion](../architecture/chain-ingestion.md#reorgs-and-the-reorg-window).
+
 See [During a node outage](#during-a-node-outage) for how the `node_source`
 dependency affects calls.
 
@@ -603,6 +618,7 @@ probe.
 | `storage_unavailable` | Any other canonical catch-up failure. |
 | `upgrade_not_decodable` | The canonical writer holds below a block this release cannot decode. A RocksDB Explorer learns it from the `ChainIndex` it calls, which it asks every five seconds; a PostgreSQL Explorer reads it from the store at each catch-up. Traffic stays admitted. |
 | `canonical_tip_unconfirmed` | A PostgreSQL writer recorded its hold with an unconfirmed tip, or the `ChainIndex` a RocksDB Explorer calls refuses with `canonical_tip_unconfirmed`. The hold stays recorded. |
+| `reorg_window_exceeded` | PostgreSQL Explorer checks for a recorded reorg halt at each catch-up. Every `ExplorerQuery` call fails with `REORG_WINDOW_EXCEEDED` until a successful catch-up observes that the writer cleared the halt. |
 
 With a canonical store, the canonical catch-up is a required readiness input
 of the Explorer, named `canonical_catchup`. On a canonical catch-up failure,

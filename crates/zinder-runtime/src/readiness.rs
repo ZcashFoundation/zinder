@@ -729,26 +729,72 @@ pub struct Readiness {
     traffic: watch::Sender<TrafficAdmission>,
 }
 
-/// Whether the runtime admits traffic, how many times that has changed, and
-/// the canonical writer's upgrade hold.
-///
-/// Every change is published while the state lock is held, so a subscriber
-/// that counts `changes` or `upgrade_holds_begun` can tell how many changes
-/// it did not observe one by one.
+/// The traffic gate and the writer observations published under its state lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrafficAdmission {
     pub(crate) permits_traffic: bool,
     /// Counts changes of `permits_traffic` alone.
     pub(crate) changes: u64,
-    /// The block the canonical writer holds below, published in the same
-    /// update as the admission and cause.
-    pub(crate) upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
-    /// Counts the holds that began: each time `upgrade_hold` becomes `Some`
-    /// or names another block.
-    pub(crate) upgrade_holds_begun: u64,
-    /// The hold that began last, kept after it ends, so a subscriber that
-    /// missed a hold between two observations can still report it.
-    pub(crate) latest_upgrade_hold: Option<ops_proto::UpgradeNotDecodableDetail>,
+    upgrade_hold: WriterParkHistory<ops_proto::UpgradeNotDecodableDetail>,
+    reorg_halt: WriterParkHistory<ops_proto::ReorgWindowExceededDetail>,
+}
+
+/// A slow stream must see a park that began and ended between two polls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WriterParkHistory<T> {
+    current: Option<T>,
+    latest: Option<T>,
+    begun: u64,
+}
+
+impl<T: Copy + Eq> WriterParkHistory<T> {
+    const fn new(current: Option<T>) -> Self {
+        Self {
+            current,
+            latest: current,
+            begun: 0,
+        }
+    }
+
+    fn observe(&mut self, current: Option<T>) -> bool {
+        if self.current == current {
+            return false;
+        }
+        self.current = current;
+        if current.is_some() {
+            self.latest = current;
+            self.begun = self.begun.wrapping_add(1);
+        }
+        true
+    }
+
+    fn since(&self, opening: &Self) -> Option<T> {
+        if self.begun == opening.begun {
+            opening.current
+        } else {
+            self.latest
+        }
+    }
+}
+
+impl TrafficAdmission {
+    pub(crate) fn writer_park_since(
+        &self,
+        opening: &Self,
+        method: crate::public_grpc_server::WalletRpcMethod,
+    ) -> Option<ReadinessCause> {
+        self.reorg_halt
+            .since(&opening.reorg_halt)
+            .map(ReadinessCause::from)
+            .or_else(|| {
+                if !method.answers_with_chain_tip() {
+                    return None;
+                }
+                self.upgrade_hold
+                    .since(&opening.upgrade_hold)
+                    .map(ReadinessCause::upgrade_not_decodable)
+            })
+    }
 }
 
 /// One lock covers the state and the dependency causes a composition
@@ -782,9 +828,8 @@ impl Readiness {
         let (traffic, _) = watch::channel(TrafficAdmission {
             permits_traffic,
             changes: 0,
-            upgrade_hold,
-            upgrade_holds_begun: 0,
-            latest_upgrade_hold: upgrade_hold,
+            upgrade_hold: WriterParkHistory::new(upgrade_hold),
+            reorg_halt: WriterParkHistory::new(state.cause.reorg_window_exceeded_detail()),
         });
         Self {
             inner: Arc::new(Mutex::new(RuntimeReadiness {
@@ -808,14 +853,14 @@ impl Readiness {
     }
 
     /// Subscribes to changes of whether the runtime admits traffic and of
-    /// the canonical writer's upgrade hold.
+    /// the canonical writer's upgrade hold and reorg halt.
     pub(crate) fn subscribe_traffic_admission(&self) -> watch::Receiver<TrafficAdmission> {
         self.traffic.subscribe()
     }
 
-    /// Publishes the admission of `state` and `upgrade_hold` to traffic
-    /// subscribers when either changed. Callers hold the state lock, so
-    /// publications keep its order.
+    /// Publishes the admission of `state`, its reorg halt, and
+    /// `upgrade_hold` to traffic subscribers when any changed. Callers hold
+    /// the state lock, so publications keep its order.
     fn publish_traffic_admission(
         &self,
         state: &ReadinessState,
@@ -826,24 +871,16 @@ impl Readiness {
         if self.admission_bits.load(Ordering::Relaxed) != next_bits {
             self.admission_bits.store(next_bits, Ordering::Release);
         }
+        let reorg_halt = state.cause.reorg_window_exceeded_detail();
         self.traffic.send_if_modified(|admission| {
             let admission_changed = admission.permits_traffic != permits_traffic;
-            let hold_changed = admission.upgrade_hold != upgrade_hold;
-            if !admission_changed && !hold_changed {
-                return false;
-            }
+            let hold_changed = admission.upgrade_hold.observe(upgrade_hold);
+            let halt_changed = admission.reorg_halt.observe(reorg_halt);
             if admission_changed {
                 admission.permits_traffic = permits_traffic;
                 admission.changes = admission.changes.wrapping_add(1);
             }
-            if hold_changed {
-                if upgrade_hold.is_some() {
-                    admission.upgrade_holds_begun = admission.upgrade_holds_begun.wrapping_add(1);
-                    admission.latest_upgrade_hold = upgrade_hold;
-                }
-                admission.upgrade_hold = upgrade_hold;
-            }
-            true
+            admission_changed || hold_changed || halt_changed
         });
     }
 
@@ -996,7 +1033,7 @@ impl Readiness {
     /// cause.
     #[must_use]
     pub fn upgrade_not_decodable(&self) -> Option<ops_proto::UpgradeNotDecodableDetail> {
-        self.traffic.borrow().upgrade_hold
+        self.traffic.borrow().upgrade_hold.current
     }
 
     /// Refuses a wallet call whose answer depends on the chain tip while the
@@ -1071,9 +1108,10 @@ fn served_epoch_age_seconds(committed_at: UnixTimestampMillis) -> u64 {
 ///
 /// The interceptor samples readiness once when a request begins. Existing streaming
 /// requests keep their established immutable view and may drain after readiness changes,
-/// except a chain-tip stream wrapped by
-/// [`end_chain_tip_stream_on_upgrade_hold`](crate::end_chain_tip_stream_on_upgrade_hold),
-/// which ends with the hold's refusal once the hold begins.
+/// except event streams wrapped by
+/// [`WriterParkWatch`](crate::WriterParkWatch).
+/// A reorg halt ends these streams. An upgrade hold ends only the ones
+/// that depend on the chain tip.
 /// Warning states that explicitly permit traffic remain admitted, except that
 /// a recorded upgrade hold ([`ReadinessReport::upgrade_hold`]) refuses the
 /// wallet calls whose every answer depends on the chain tip with
