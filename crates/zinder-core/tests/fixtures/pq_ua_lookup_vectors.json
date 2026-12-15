@@ -1,5 +1,5 @@
 {
-  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). Written by an independent encoder from the specifications, not from this crate.",
+  "description": "PQ lookup-string vectors: ZIP 316 Revision 2 `tu` addresses holding one post-quantum receiver (typecode 0x04, provisional, data = scheme byte || 32-byte commitment). Unified Address validity (ua_valid) is derived from zcash_address 0.15.0 parsing rules and tests; lookup eligibility (lookup_eligible) follows lightwallet-protocol v0.7.0 / zcash/zips#1530 (single 0x04 receiver plus optional valid metadata).",
   "max_lookup_length": 256,
   "probe": {
     "main": "tu1jkjhp9mzx0r5t78qpljzgr3s20uyhzdhnthx9mq9xh872zk30fds4tne43ftp89ac3z5cw2yxllvq27pnv7q9kax",
@@ -77,7 +77,7 @@
       "format": 0,
       "scheme": 1,
       "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-      "note": "BIP 350 accepts an all-uppercase string, and the canonical form is lowercase. Upstream zcash_address 0.14 rejects it (UnknownPrefix), so a parser built on it lowercases first."
+      "note": "BIP 350 and zcash_address 0.15.0 accept an all-uppercase Bech32m string, and the canonical form is lowercase."
     },
     {
       "name": "pq_only",
@@ -149,7 +149,7 @@
       "format": 0,
       "scheme": 1,
       "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-      "note": "BIP 350 accepts an all-uppercase string, and the canonical form is lowercase. Upstream zcash_address 0.14 rejects it (UnknownPrefix), so a parser built on it lowercases first."
+      "note": "BIP 350 and zcash_address 0.15.0 accept an all-uppercase Bech32m string, and the canonical form is lowercase."
     },
     {
       "name": "pq_only",
@@ -221,7 +221,7 @@
       "format": 0,
       "scheme": 1,
       "commitment_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-      "note": "BIP 350 accepts an all-uppercase string, and the canonical form is lowercase. Upstream zcash_address 0.14 rejects it (UnknownPrefix), so a parser built on it lowercases first."
+      "note": "BIP 350 and zcash_address 0.15.0 accept an all-uppercase Bech32m string, and the canonical form is lowercase."
     },
     {
       "name": "pq_unknown_scheme",
@@ -247,9 +247,9 @@
       "name": "pq_and_unknown_receiver",
       "network": "main",
       "address": "tu1lmyt6mvgyxln5c96hsg7qnt4lrvw49yfn2s3lzy9nhu8zw70njktv2jxqzyh9xdjpv4uv5n6nkaumjk5v6z500n7g8rl4p9ypsftjysm4h5tc049tls7kjm6udqu9ql9y989w036e7vu2y",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "An address with a PQ receiver rejects unknown companion receivers under the companion allowlist."
+      "note": "zcash_address 0.15.0 accepts unknown companion receivers beside 0x04, while lightwallet-protocol v0.7.0 / zcash/zips#1530 rejects any companion receiver for a lookup string."
     },
     {
       "name": "orchard_and_pq",
@@ -271,9 +271,9 @@
       "name": "pq_and_unknown_receiver",
       "network": "test",
       "address": "tutest1kqxfutxg6lraym233la2ff2294fnj2mrnwyc3sxmwtkzn8ystckw4r3f409x00p22tqj9d3fng3qatqwy0lf7479qc2unrzkjssre597yx3lu97gqatclw08g8k7y506u2jelnquc8uu06",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "An address with a PQ receiver rejects unknown companion receivers under the companion allowlist."
+      "note": "zcash_address 0.15.0 accepts unknown companion receivers beside 0x04, while lightwallet-protocol v0.7.0 / zcash/zips#1530 rejects any companion receiver for a lookup string."
     },
     {
       "name": "orchard_and_pq",
@@ -295,9 +295,9 @@
       "name": "pq_and_unknown_receiver",
       "network": "regtest",
       "address": "turegtest19xdgau8kredxn7qr7dkfa2yz47hgyjs792n7cmyzuegcr749l4sm2tzf5n4af2qvnpc03nthudyde0qny885nlam02vvqdttedvpsvmcj8lh9ha35s89rs2h80u3tuzkk9cm4lfc9kj2fr",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "An address with a PQ receiver rejects unknown companion receivers under the companion allowlist."
+      "note": "zcash_address 0.15.0 accepts unknown companion receivers beside 0x04, while lightwallet-protocol v0.7.0 / zcash/zips#1530 rejects any companion receiver for a lookup string."
     },
     {
       "name": "orchard_and_pq",
@@ -335,9 +335,9 @@
       "name": "orchard_pq_and_unknown_receiver",
       "network": "main",
       "address": "tu13hyw3huz0z7h2us4zjdje98egp04xeljpjq98k8dxs5ymlkr0uh93m8738a9tmpn8hheeqg0g9z2dmcj5vspkkekgdwwjc65nsg54mty7v2vpn6mxdss8adjkwczgzejmcx59chxxnxeg749aecf54dc6267fmx0xes2zs42ddyn92au6dddmygawyq9232mgqr6tmpmweq5wzvl6x2qet",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "Orchard plus a PQ receiver plus an unknown receiver is invalid; catches validators that stop after finding an allowed pair."
+      "note": "zcash_address 0.15.0 accepts Orchard plus 0x04 plus an unknown receiver, while lightwallet-protocol v0.7.0 / zcash/zips#1530 rejects any companion receiver for a lookup string."
     },
     {
       "name": "orchard_and_pq_with_metadata",
@@ -377,7 +377,7 @@
       "address": "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7dn8lxcn6a8s2zwyv5qh8peleq78su54xwa84l43v4pmvkv47svg08xvuxf8fsxfhupp480u5wd06uuhttsxkhgqru9p437gpn9twkawtj4m4m27wznmjvl3vgh5",
       "ua_valid": true,
       "lookup_eligible": false,
-      "note": "A Revision 0 payment address with a PQ receiver. Lookups take only `tu`. Whether Revision 0 may carry 0x04 at all is open with the ZIP Editors."
+      "note": "A Revision 0 payment address with Orchard and a PQ receiver. zcash_address 0.15.0 decodes it as a consumer (producers cannot construct it); lookups take only Revision 2 `tu`."
     },
     {
       "name": "pq_over_length_cap",
@@ -490,6 +490,14 @@
       "ua_valid": false,
       "lookup_eligible": false,
       "note": "0x04 is transparent, so it is barred from `zu` beside a shielded receiver too."
+    },
+    {
+      "name": "pq_and_unknown_receiver_revision_0",
+      "network": "main",
+      "address": "u1leed6jdzp56cy8jnx6tfmhxk2636wttt5c2k0349fx7gq39r9f0xptg53hggczmvgawc08jgm2alfna66f9gp9paptx92g",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Revision 0 address needs a Sapling or Orchard receiver; an unrecognized receiver beside 0x04 does not satisfy it (zcash_address 0.15.0 OnlyTransparent)."
     },
     {
       "name": "duplicate_pq",
@@ -617,7 +625,15 @@
       "address": "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwpxvtmsk",
       "ua_valid": false,
       "lookup_eligible": false,
-      "note": "The 57-byte payload leaves 4 padding bits in the last 5-bit word, and they must be zero (BIP 173). Upstream zcash_address 0.14 does not check them, so a parser built on it must."
+      "note": "The 57-byte payload leaves 4 padding bits in the last 5-bit word, and they must be zero (BIP 173 / ZIP 316). zcash_address 0.15.0 and Zinder's lookup parser both reject nonzero padding bits."
+    },
+    {
+      "name": "excess_padding_bits",
+      "network": "main",
+      "address": "tu1yweadkt6xp0s309relwhm44njehv35xdy64edhdmt9kwezxzyl3ecd6xnr3tapsgwqfv8u3j4dserc6h8cqz6yvk6",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Appends an extra 5-bit zero group (7 trailing padding bits, above the 4-bit BIP 173 / ZIP 316 maximum). Rejected by zcash_address 0.15.0 and Zinder's lookup parser."
     },
     {
       "name": "bech32_checksum",

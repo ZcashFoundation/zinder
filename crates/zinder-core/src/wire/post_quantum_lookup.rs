@@ -5,21 +5,23 @@
 //! `tutest1…` on Testnet, and `turegtest1…` on Regtest.
 //! [`parse_post_quantum_lookup`] states which strings name a key.
 //!
-//! The receiver and strict single-receiver lookup rule follow
-//! `lightwallet-protocol` v0.7.0 and [zcash/zips#1530] (amending [zcash/zips#1518]):
-//! only a single post-quantum receiver (`0x04`) plus valid metadata may be
-//! present. Companion Orchard or unrecognized data receivers are refused
-//! alongside P2PKH, P2SH, and Sapling.
+//! The receiver and strict single-receiver lookup rule follow `zcash_address`
+//! 0.15.0 (`zcash/librustzcash`) and `lightwallet-protocol` v0.7.0 /
+//! [zcash/zips#1530]: only a single post-quantum receiver (`0x04`) plus valid
+//! metadata may be present. Companion Orchard or unrecognized data receivers are
+//! refused alongside P2PKH, P2SH, and Sapling.
 //!
-//! `zcash_address` decodes the receiver and refuses a P2PKH, P2SH, or Sapling
-//! receiver beside it. It still accepts the receiver under a `zu` prefix,
-//! permits companion Orchard or unrecognized data receivers at container
-//! parse time, and skips the Bech32m padding bits, so this module enforces
-//! those lookup rules on top. The typecode is provisional; lookup strings change
-//! when the ZIP process assigns one.
+//! `zcash_address` 0.15.0 decodes the receiver, validates Bech32m padding bits
+//! and all-uppercase strings, rejects `0x04` under a `zu` prefix, and refuses
+//! P2PKH, P2SH, or Sapling receivers beside `0x04`. It still accepts `0x04`
+//! in Revision 0 addresses beside Orchard and permits companion Orchard or
+//! unrecognized data receivers at container parse time, so this module enforces
+//! the strict `tu` Revision 2 single-receiver lookup rule (and validates Bech32m
+//! padding bits directly while the `zebra-chain` cohort pins `0.15.0-pre.1`).
+//! The typecode is provisional; lookup strings change when the ZIP process
+//! assigns one.
 //!
 //! [ZIP 316]: https://zips.z.cash/zip-0316
-//! [zcash/zips#1518]: https://github.com/zcash/zips/pull/1518
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
 use bech32::Hrp;

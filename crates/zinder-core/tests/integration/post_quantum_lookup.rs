@@ -1,10 +1,14 @@
 //! Post-quantum lookup strings against the shared lookup vectors.
 //!
-//! `tests/fixtures/pq_ua_lookup_vectors.json` follows the `lightwallet-protocol`
-//! v0.7.0 / [zcash/zips#1530] strict single-receiver lookup rule (`lookup_eligible`):
-//! a lookup string contains only a single post-quantum receiver (`0x04`) plus
-//! valid metadata. Companion Orchard or unrecognized receivers are refused
-//! alongside P2PKH, P2SH, and Sapling receivers.
+//! Upstream `zcash_address` 0.15.0 (`zcash/librustzcash`) no longer ships a
+//! standalone `pq_ua_lookup_vectors.json` file; `tests/fixtures/pq_ua_lookup_vectors.json`
+//! derives its Unified Address parsing verdicts (`ua_valid`) from `zcash_address`
+//! 0.15.0's own parsing rules and tests, and its lookup eligibility
+//! (`lookup_eligible`) from `lightwallet-protocol` v0.7.0 / [zcash/zips#1530]'s
+//! strict single-receiver lookup rule: a lookup string contains only a single
+//! post-quantum receiver (`0x04`) plus valid metadata. Companion Orchard or
+//! unrecognized data receivers are refused alongside P2PKH, P2SH, and Sapling
+//! receivers.
 //!
 //! [zcash/zips#1530]: https://github.com/zcash/zips/pull/1530
 
@@ -56,7 +60,7 @@ fn lookup_matches_every_shared_vector() -> Result<()> {
     let cases = vectors["cases"]
         .as_array()
         .ok_or_else(|| eyre!("cases is not an array"))?;
-    assert_eq!(cases.len(), 74);
+    assert_eq!(cases.len(), 76);
     for case in cases {
         let name = text(case, "name")?;
         let network = network(text(case, "network")?)?;
@@ -139,19 +143,25 @@ fn refusals_name_the_rule_the_string_breaks() -> Result<()> {
             .err()
             .ok_or_else(|| eyre!("{wanted} parsed"))
     };
-    assert_eq!(
-        refusal("nonzero_padding_bits")?,
-        PostQuantumLookupError::InvalidPadding
-    );
+    for invalid_padding in ["nonzero_padding_bits", "excess_padding_bits"] {
+        assert_eq!(
+            refusal(invalid_padding)?,
+            PostQuantumLookupError::InvalidPadding,
+            "{invalid_padding}"
+        );
+    }
     assert_eq!(refusal("mixed_case")?, PostQuantumLookupError::MixedCase);
-    assert_eq!(
-        refusal("pq_in_zu")?,
-        PostQuantumLookupError::NotTransparentRevision2
-    );
-    assert_eq!(
-        refusal("pq_only_revision_0")?,
-        PostQuantumLookupError::NotTransparentRevision2
-    );
+    for not_tu_r2 in [
+        "pq_in_zu",
+        "pq_only_revision_0",
+        "pq_and_unknown_receiver_revision_0",
+    ] {
+        assert_eq!(
+            refusal(not_tu_r2)?,
+            PostQuantumLookupError::NotTransparentRevision2,
+            "{not_tu_r2}"
+        );
+    }
     for (vector_name, typecode) in [
         ("pq_and_p2pkh", 0x00),
         ("pq_and_p2sh", 0x01),
