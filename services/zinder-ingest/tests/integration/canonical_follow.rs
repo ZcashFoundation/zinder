@@ -517,6 +517,203 @@ impl NodeSource for HashKeyedTreeStateSource {
     }
 }
 
+/// Answers like [`HashKeyedTreeStateSource`], and holds each block read until
+/// a tree-state read for the same height has started, for at most two seconds.
+///
+/// It can also report the tip at its height under another hash, once, as a
+/// node does when its tip moves between the tip read and the block read.
+#[derive(Clone)]
+struct CheckpointBesideBlockSource {
+    inner: HashKeyedTreeStateSource,
+    checkpoint_started: Arc<Notify>,
+    block_read_waited_alone: Arc<Mutex<bool>>,
+    moved_tip_once: Arc<Mutex<Option<BlockId>>>,
+}
+
+impl CheckpointBesideBlockSource {
+    fn new(inner: RecordingParseableSource) -> Self {
+        Self {
+            inner: HashKeyedTreeStateSource(inner),
+            checkpoint_started: Arc::new(Notify::new()),
+            block_read_waited_alone: Arc::new(Mutex::new(false)),
+            moved_tip_once: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[async_trait]
+impl NodeSource for CheckpointBesideBlockSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        self.inner.fetch_storage_mode().await
+    }
+
+    fn capabilities(&self) -> NodeCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        if tokio::time::timeout(Duration::from_secs(2), self.checkpoint_started.notified())
+            .await
+            .is_err()
+        {
+            *self.block_read_waited_alone.lock() = true;
+        }
+        self.inner.fetch_block_at(height).await
+    }
+
+    async fn fetch_chain_segment(
+        &self,
+        limits: SourceChainSegmentLimits,
+    ) -> Result<SourceChainSegment, SourceError> {
+        self.inner.fetch_chain_segment(limits).await
+    }
+
+    async fn fetch_chain_checkpoint(
+        &self,
+        height: BlockHeight,
+        network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
+        self.inner
+            .fetch_chain_checkpoint(height, network_upgrade_activations)
+            .await
+    }
+
+    async fn fetch_chain_checkpoint_for_block(
+        &self,
+        block_id: BlockId,
+        network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
+        self.checkpoint_started.notify_one();
+        self.inner
+            .fetch_chain_checkpoint_for_block(block_id, network_upgrade_activations)
+            .await
+    }
+
+    async fn tip_id(&self) -> Result<BlockId, SourceError> {
+        let tip = self.inner.tip_id().await?;
+        Ok(self.moved_tip_once.lock().take().unwrap_or(tip))
+    }
+
+    async fn fetch_subtree_root_range(
+        &self,
+        range: SubtreeRootRange,
+    ) -> Result<SourceSubtreeRoots, SourceError> {
+        self.inner.fetch_subtree_root_range(range).await
+    }
+}
+
+/// A two-block store under a node whose tip is the next block.
+async fn store_one_block_below_the_tip(
+    store_path: &Path,
+) -> Result<
+    (
+        Arc<NetworkUpgradeActivations>,
+        BTreeMap<BlockHeight, SourceBlock>,
+        RecordingParseableSource,
+        zinder_store::RocksDbCanonicalStore,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let blocks = parseable_chain(3)?;
+    let checkpoints = checkpoints_for_parseable_chain(&blocks, &activations)?;
+    let source = RecordingParseableSource::new(blocks.clone(), checkpoints, BlockHeight::new(2));
+    let stored = blocks
+        .range(..=BlockHeight::new(2))
+        .map(|(height, block)| (*height, block.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let store = publish_parseable_store(
+        &source,
+        &stored,
+        Arc::clone(&activations),
+        store_path,
+        2,
+        BlockHeight::new(1),
+    )
+    .await?;
+    source.set_tip_height(BlockHeight::new(3));
+    source.clear_calls();
+    Ok((activations, blocks, source, store))
+}
+
+/// The follower reads the node's tip block and that block's checkpoint
+/// together, instead of the checkpoint only after the block arrived.
+#[tokio::test]
+async fn the_tip_block_and_its_checkpoint_are_read_together()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let (activations, blocks, inner, store) =
+        store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
+    let source = CheckpointBesideBlockSource::new(inner.clone());
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to_target(
+        &source,
+        &activations,
+        BlockHeight::new(3),
+        &readiness,
+        &cancel,
+    );
+    let store = follow_canonical_tip(store, follower).await?;
+
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 3)?);
+    assert!(
+        !*source.block_read_waited_alone.lock(),
+        "the tip block read must not wait for its checkpoint read to start"
+    );
+    assert_eq!(
+        inner.calls(),
+        vec![
+            SourceCall::Tip,
+            SourceCall::Checkpoint(BlockHeight::new(3)),
+            SourceCall::Block(BlockHeight::new(3)),
+        ]
+    );
+    Ok(())
+}
+
+/// A tip that moved before the block read leaves the tip's checkpoint unused.
+///
+/// The node refuses that checkpoint read for the hash it no longer serves,
+/// and the follower reads the checkpoint of the block it read instead, then
+/// appends that block.
+#[tokio::test]
+async fn a_tip_that_moved_before_the_block_read_appends_with_the_blocks_own_checkpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = tempdir()?;
+    let (activations, blocks, inner, store) =
+        store_one_block_below_the_tip(&temporary.path().join("canonical")).await?;
+    let source = CheckpointBesideBlockSource::new(inner.clone());
+    *source.moved_tip_once.lock() = Some(BlockId::new(
+        BlockHeight::new(3),
+        zinder_core::BlockHash::from_bytes([0x5a; 32]),
+    ));
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = follower_to_target(
+        &source,
+        &activations,
+        BlockHeight::new(3),
+        &readiness,
+        &cancel,
+    );
+    let store = follow_canonical_tip(store, follower).await?;
+
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 3)?);
+    assert_eq!(
+        inner.calls(),
+        vec![
+            SourceCall::Tip,
+            SourceCall::Checkpoint(BlockHeight::new(3)),
+            SourceCall::Block(BlockHeight::new(3)),
+            SourceCall::Checkpoint(BlockHeight::new(3)),
+        ]
+    );
+    Ok(())
+}
+
 /// Proves settlement moves from 1 to the *locally stored* block 2 only when
 /// the next visible height reaches 4 under a two-block reorg window.
 #[tokio::test]
@@ -2625,11 +2822,15 @@ async fn append_sibling_after_one_recovery<Source: NodeSource>(
         "{}",
         outage.last_reason
     );
+    // The tip's checkpoint, read beside its block, answers for the branch the
+    // node switched to and is dropped; the block's own checkpoint read then
+    // finds the changed view.
     assert_eq!(
         source.calls(),
         vec![
             SourceCall::Tip,
             SourceCall::Block(BlockHeight::new(3)),
+            SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Checkpoint(BlockHeight::new(3)),
             SourceCall::Tip,
             SourceCall::Block(BlockHeight::new(3)),
@@ -2713,9 +2914,12 @@ async fn best_chain_switch_during_replacement_reobserves_and_replaces_with_the_n
         "{}",
         outage.last_reason
     );
+    // The tip's checkpoint is read beside the tip block, before the block
+    // shows that the local chain must be replaced.
     let discovery_through_first_tree_state = [
         SourceCall::Tip,
         SourceCall::Block(BlockHeight::new(4)),
+        SourceCall::Checkpoint(BlockHeight::new(4)),
         SourceCall::Block(BlockHeight::new(3)),
         SourceCall::Block(BlockHeight::new(2)),
         SourceCall::Checkpoint(BlockHeight::new(3)),
@@ -3030,6 +3234,7 @@ async fn best_chain_switch_before_a_replacement_subtree_root_read_replaces_with_
     let attempt = [
         SourceCall::Tip,
         SourceCall::Block(fork_tip),
+        SourceCall::Checkpoint(fork_tip),
         SourceCall::Block(SUBTREE_COMPLETION_HEIGHT),
         SourceCall::Checkpoint(SUBTREE_COMPLETION_HEIGHT),
         SourceCall::Subtree(orchard_subtree_zero()),

@@ -1620,12 +1620,8 @@ where
         .await;
     }
     let settled_tip = next_append_settled_tip(store, &anchor, next_height)?;
-    let source_block = source_request(
-        config.request_timeout,
-        cancel,
-        source.fetch_block_at(next_height),
-    )
-    .await?;
+    let (source_block, tip_checkpoint) =
+        fetch_next_block_and_tip_checkpoint(follower, observed_tip, next_height).await?;
     if source_block.parent_hash != local_tip.hash {
         metrics::counter!("zinder_ingest_canonical_fork_trigger_block_reads_total").increment(1);
         status.withdraw_tip();
@@ -1648,15 +1644,21 @@ where
     // The node's block at the next height extends the visible tip, so a
     // refusal of that block holds with the tip confirmed.
     *tip_evidence = TipConfirmation::Confirmed;
-    let source_checkpoint = source_request(
-        config.request_timeout,
-        cancel,
-        source.fetch_chain_checkpoint_for_block(
-            BlockId::new(next_height, source_block.hash),
-            network_upgrade_activations.as_ref(),
-        ),
-    )
-    .await?;
+    let source_checkpoint = match tip_checkpoint.filter(|_| source_block.hash == observed_tip.hash)
+    {
+        Some(checkpoint) => checkpoint,
+        None => {
+            source_request(
+                config.request_timeout,
+                cancel,
+                source.fetch_chain_checkpoint_for_block(
+                    BlockId::new(next_height, source_block.hash),
+                    network_upgrade_activations.as_ref(),
+                ),
+            )
+            .await?
+        }
+    };
     let predecessor_checkpoint = anchor.tip_checkpoint().clone();
     let raw_blob_retention = store.raw_blob_retention();
     let preparation_started = std::time::Instant::now();
@@ -2489,6 +2491,43 @@ fn live_subtree_root_ranges(
         }
     }
     Ok(ranges)
+}
+
+/// Reads the block at `next_height` and, when that height is the observed
+/// tip, the tip's checkpoint beside it.
+///
+/// The node answers the checkpoint read for the observed tip's hash, so it is
+/// the checkpoint of the block read only when that block has the hash; the
+/// caller uses it only then. A failed checkpoint read is dropped here, and the
+/// caller then reads the checkpoint of the block it read, as it does for any
+/// height below the tip.
+async fn fetch_next_block_and_tip_checkpoint<Source>(
+    follower: &CanonicalFollower<'_, Source>,
+    observed_tip: BlockId,
+    next_height: BlockHeight,
+) -> Result<(SourceBlock, Option<CommitmentTreeCheckpoint>), CanonicalFollowError>
+where
+    Source: NodeSource,
+{
+    let (source, config, cancel) = (follower.source, &follower.config, follower.cancel);
+    let block = source_request(
+        config.request_timeout,
+        cancel,
+        source.fetch_block_at(next_height),
+    );
+    if next_height != observed_tip.height {
+        return Ok((block.await?, None));
+    }
+    let checkpoint = source_request(
+        config.request_timeout,
+        cancel,
+        source.fetch_chain_checkpoint_for_block(
+            observed_tip,
+            follower.network_upgrade_activations.as_ref(),
+        ),
+    );
+    let (block, checkpoint) = tokio::join!(block, checkpoint);
+    Ok((block?, checkpoint.ok()))
 }
 
 pub(crate) async fn source_request<T>(
