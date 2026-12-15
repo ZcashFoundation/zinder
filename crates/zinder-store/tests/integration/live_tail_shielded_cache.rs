@@ -161,77 +161,177 @@ fn read_frames(
     Ok((frames, multigets))
 }
 
-#[test]
-fn settled_unsealed_frames_survive_tip_only_catch_up_until_a_reorg() -> TestOutcome {
-    let activations = sample_regtest_upgrade_activations();
-    let settled_tip = BlockHeight::new(39);
-    let initial_tip = BlockHeight::new(41);
-    let appended_tip = BlockHeight::new(42);
-    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(appended_tip.value());
-    let appended_hash = chain.block_at(appended_tip).ok_or("absent tip")?.hash;
-    let chain = chain.with_transaction_rows(FixtureTransactionRows::coinbase(
-        TransactionId::from_bytes([42; 32]),
-        appended_tip,
-        appended_hash,
-        vec![42],
-    ));
-    let baseline = CanonicalBaseline::new(&chain)
-        .through(initial_tip)
-        .with_settled_tip(settled_tip);
-    let mut writer = CanonicalWriterFixture::publish(&baseline, &activations)?;
-    let dir = TempDir::new()?;
-    let mut resources = RocksDbResourceBudget::for_local_tests();
-    resources.statistics_level = RocksDbStatisticsLevel::Tickers;
-    let mut reader = RocksDbCanonicalSecondary::open_ready(
-        writer.canonical_primary_path(),
-        dir.path().join("secondary"),
-        &activations,
-        CanonicalStoreRequirements::default(),
-        CanonicalReorgPolicy::new(100)?,
-        resources,
-    )?;
-    assert!(reader.sealed_segment_ends().is_empty());
-    // No stride is sealed, so every settled block is served from the live tail.
-    let settled = BlockHeightRange::inclusive(BlockHeight::new(2), settled_tip);
+// Declared before `_dir` so the reader closes before its directory is removed.
+struct SettledFixture {
+    chain: ChainFixture,
+    writer: CanonicalWriterFixture,
+    reader: RocksDbCanonicalSecondary,
+    _dir: TempDir,
+}
 
-    let (cold, cold_multigets) = read_frames(&reader, settled)?;
+const SETTLED_TIP: BlockHeight = BlockHeight::new(39);
+const INITIAL_TIP: BlockHeight = BlockHeight::new(41);
+
+impl SettledFixture {
+    /// Publishes blocks through 41, settled through 39, with blocks through
+    /// `chain_tip` left to append, and opens a reader. The writer and reader
+    /// share `reorg_window`.
+    fn open(chain_tip: u32, reorg_window: u32) -> TestOutcome<Self> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(chain_tip);
+        let mut with_rows = chain.clone();
+        for height in INITIAL_TIP.value() + 1..=chain_tip {
+            let height = BlockHeight::new(height);
+            let hash = chain.block_at(height).ok_or("absent appended block")?.hash;
+            let marker = u8::try_from(height.value())?;
+            with_rows = with_rows.with_transaction_rows(FixtureTransactionRows::coinbase(
+                TransactionId::from_bytes([marker; 32]),
+                height,
+                hash,
+                vec![marker],
+            ));
+        }
+        let chain = with_rows;
+        let reorg_policy = CanonicalReorgPolicy::new(reorg_window)?;
+        let baseline = CanonicalBaseline::new(&chain)
+            .through(INITIAL_TIP)
+            .with_settled_tip(SETTLED_TIP)
+            .with_reorg_policy(reorg_policy);
+        let writer = CanonicalWriterFixture::publish(&baseline, &activations)?;
+        let dir = TempDir::new()?;
+        let mut resources = RocksDbResourceBudget::for_local_tests();
+        resources.statistics_level = RocksDbStatisticsLevel::Tickers;
+        let reader = RocksDbCanonicalSecondary::open_ready(
+            writer.canonical_primary_path(),
+            dir.path().join("secondary"),
+            &activations,
+            CanonicalStoreRequirements::default(),
+            reorg_policy,
+            resources,
+        )?;
+        assert!(reader.sealed_segment_ends().is_empty());
+        Ok(Self {
+            chain,
+            writer,
+            reader,
+            _dir: dir,
+        })
+    }
+
+    /// Appends the next block and settles `settled_height` with it.
+    fn append_settling(&mut self, settled_height: u32) -> TestOutcome {
+        let settled = self
+            .chain
+            .block_at(BlockHeight::new(settled_height))
+            .ok_or("absent settled block")?;
+        self.writer.append_live_block_with_settled_tip(
+            &self.chain,
+            zinder_core::BlockId::new(settled.height, settled.hash),
+        )?;
+        Ok(())
+    }
+}
+
+// No stride is sealed, so every settled block is served from the live tail.
+fn settled_range() -> BlockHeightRange {
+    BlockHeightRange::inclusive(BlockHeight::new(2), SETTLED_TIP)
+}
+
+/// Reads the settled range cold and then warm, returning the cold frames and
+/// the `MultiGet` calls the cold read performed.
+fn read_settled_cold_then_warm(
+    reader: &RocksDbCanonicalSecondary,
+) -> TestOutcome<(Vec<zinder_proto::compat::lightwalletd::EncodedBlock>, u64)> {
+    let (cold, cold_multigets) = read_frames(reader, settled_range())?;
     assert!(cold_multigets > 0);
-    let (warm, warm_multigets) = read_frames(&reader, settled)?;
+    let (warm, warm_multigets) = read_frames(reader, settled_range())?;
     assert_eq!(warm, cold);
     assert_eq!(
         warm_multigets, 0,
         "warm settled range performs zero MultiGets"
     );
+    Ok((cold, cold_multigets))
+}
 
-    // A tip-only catch-up settles one more block and keeps the settled prefix.
-    let settled_after_append = chain.block_at(BlockHeight::new(40)).ok_or("absent block")?;
-    writer.append_live_block_with_settled_tip(
-        &chain,
-        zinder_core::BlockId::new(settled_after_append.height, settled_after_append.hash),
-    )?;
-    reader.try_catch_up()?;
-    let (after_append, append_multigets) = read_frames(&reader, settled)?;
-    assert_eq!(after_append, cold);
-    assert_eq!(
-        append_multigets, 0,
-        "tip-only catch-up retains immutable settled frames"
-    );
-    for (cold_frame, kept_frame) in cold.iter().zip(&after_append) {
+fn assert_settled_frames_retained(
+    reader: &RocksDbCanonicalSecondary,
+    cold: &[zinder_proto::compat::lightwalletd::EncodedBlock],
+) -> TestOutcome {
+    let (kept, multigets) = read_frames(reader, settled_range())?;
+    assert_eq!(kept, cold);
+    assert_eq!(multigets, 0, "catch-up retains immutable settled frames");
+    for (cold_frame, kept_frame) in cold.iter().zip(&kept) {
         assert_eq!(
             cold_frame.as_length_prefixed().as_ptr(),
             kept_frame.as_length_prefixed().as_ptr()
         );
     }
+    Ok(())
+}
+
+fn assert_settled_frames_cleared(
+    reader: &RocksDbCanonicalSecondary,
+    cold: &[zinder_proto::compat::lightwalletd::EncodedBlock],
+    cold_multigets: u64,
+) -> TestOutcome {
+    let (reread, multigets) = read_frames(reader, settled_range())?;
+    assert_eq!(reread, cold);
+    assert_eq!(multigets, cold_multigets, "catch-up discards the cache");
+    for (cold_frame, reread_frame) in cold.iter().zip(&reread) {
+        assert_ne!(
+            cold_frame.as_length_prefixed().as_ptr(),
+            reread_frame.as_length_prefixed().as_ptr()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn settled_unsealed_frames_survive_tip_only_catch_up_until_a_reorg() -> TestOutcome {
+    let mut fixture = SettledFixture::open(42, 100)?;
+    let (cold, cold_multigets) = read_settled_cold_then_warm(&fixture.reader)?;
+
+    // A tip-only catch-up settles one more block and keeps the settled prefix.
+    fixture.append_settling(40)?;
+    fixture.reader.try_catch_up()?;
+    assert_settled_frames_retained(&fixture.reader, &cold)?;
 
     // A replacement starts an empty cache even below the replaced height.
-    let fork = chain.fork_at(appended_tip)?.extend_blocks(1);
-    writer.replace_live_blocks(&fork, appended_tip)?;
-    reader.try_catch_up()?;
-    let (after_reorg, reorg_multigets) = read_frames(&reader, settled)?;
-    assert_eq!(after_reorg, cold);
-    assert_eq!(
-        reorg_multigets, cold_multigets,
-        "a reorg discards the cache"
-    );
-    Ok(())
+    let appended_tip = BlockHeight::new(42);
+    let fork = fixture.chain.fork_at(appended_tip)?.extend_blocks(1);
+    fixture.writer.replace_live_blocks(&fork, appended_tip)?;
+    fixture.reader.try_catch_up()?;
+    assert_settled_frames_cleared(&fixture.reader, &cold, cold_multigets)
+}
+
+#[test]
+fn catch_up_over_an_append_and_its_replacement_discards_settled_frames() -> TestOutcome {
+    let mut fixture = SettledFixture::open(42, 100)?;
+    let (cold, cold_multigets) = read_settled_cold_then_warm(&fixture.reader)?;
+
+    // The reader catches up once over an append and a replacement of only
+    // the appended block, so every event left the previous tip unchanged.
+    fixture.append_settling(40)?;
+    let appended_tip = BlockHeight::new(42);
+    let fork = fixture.chain.fork_at(appended_tip)?.extend_blocks(1);
+    fixture.writer.replace_live_blocks(&fork, appended_tip)?;
+    let caught_up = fixture.reader.try_catch_up()?;
+    assert_eq!(caught_up.after().visible_tip().height, appended_tip);
+    assert_settled_frames_cleared(&fixture.reader, &cold, cold_multigets)
+}
+
+#[test]
+fn periodic_full_authentication_catch_up_discards_settled_frames() -> TestOutcome {
+    // With a two-block window, the third catch-up re-derives the replay tail.
+    let mut fixture = SettledFixture::open(44, 2)?;
+    let (cold, cold_multigets) = read_settled_cold_then_warm(&fixture.reader)?;
+
+    for settled_height in [40, 41] {
+        fixture.append_settling(settled_height)?;
+        fixture.reader.try_catch_up()?;
+        assert_settled_frames_retained(&fixture.reader, &cold)?;
+    }
+    fixture.append_settling(42)?;
+    fixture.reader.try_catch_up()?;
+    assert_settled_frames_cleared(&fixture.reader, &cold, cold_multigets)
 }

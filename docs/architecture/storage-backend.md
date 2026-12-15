@@ -415,14 +415,19 @@ unsealed heights `> sealed_tip`):
   `live_tail_block`, verifying frame lengths, digests, and `(height, block_hash,
   previous_block_hash)` linkage across segment and tail boundaries. Each
   secondary lazily caches validated shielded frames above `sealed_tip` for
-  its current READY generation. The cache retains up to 5 MiB and serves
-  admitted rows without another MultiGet. When it is full, a new frame
-  displaces the lowest cached frames at or below `settled_tip` that sit
-  below its own height; frames above `settled_tip` are never displaced. A
-  catch-up whose chain events only appended keeps the frames that were
-  already at or below the previous `settled_tip` and above the new
-  `sealed_tip`. Any other READY change, including a replacement, a
-  re-derived replay tail, or a reopen, starts with an empty cache. Before
+  its current READY generation. The cache retains up to 5 MiB, counting
+  each frame and an upper bound on its height-ordered map's node memory,
+  and serves admitted rows without another MultiGet. When it is full, a new
+  frame displaces the lowest cached frames at or below `settled_tip` that
+  sit below its own height; frames above `settled_tip` are never displaced,
+  and a frame that would not fit leaves the cache unchanged. A catch-up
+  whose chain events each committed blocks directly above the tip before
+  them, reverting none, and whose replay tail followed them incrementally
+  keeps the frames that were already at or below the previous
+  `settled_tip` and above the new `sealed_tip`. Any other READY change,
+  including a replacement (even of a block appended since the previous
+  view), the replay tail's periodic full authentication, an unreadable
+  event, a failed catch-up, or a reopen, starts with an empty cache. Before
   row sizes are known, encoded range reads request up to 16 rows in their
   first batch.
 - Settled `zinder_core::CompactBlock` reads combine `ZSHRNG02` and `ZSTSUP01`.

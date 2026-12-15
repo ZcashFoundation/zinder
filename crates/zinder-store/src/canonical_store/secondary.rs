@@ -601,7 +601,8 @@ impl RocksDbCanonicalSecondary {
             let bounds = live_tail_cache_bounds(&self.ready_evidence, &self.sealed_segments);
             // Only an unchanged view keeps unsettled frames. An append keeps
             // the frames that were already settled, because no chain event
-            // can replace a block at or below a settled tip.
+            // can replace a block at or below a settled tip. Any other
+            // change, and a failed catch-up, starts an empty cache.
             let keep_through = match change {
                 ReadyViewChange::Unchanged => Some(previous_ready.visible_tip.height),
                 ReadyViewChange::Appended => {
@@ -719,7 +720,8 @@ impl RocksDbCanonicalSecondary {
         }
     }
 
-    /// Returns whether every chain event since the previous view only appended.
+    /// Returns whether every chain event since the previous view only appended
+    /// and the replay tail followed them incrementally.
     fn authenticate_catch_up_tail(
         &mut self,
         ready_evidence: &CanonicalStoreReadyEvidence,
@@ -1181,9 +1183,13 @@ fn segment_ends(entries: &[SettledSegmentIndexEntry]) -> Arc<[BlockId]> {
 enum ReadyViewChange {
     /// READY evidence did not change.
     Unchanged,
-    /// Every intervening chain event only appended above the previous tip.
+    /// Every intervening chain event committed blocks directly above the tip
+    /// before it, replacing none, and the replay tail followed them
+    /// incrementally.
     Appended,
-    /// The view was re-derived, replaced blocks, or reopened.
+    /// An intervening event replaced blocks or could not be read, the replay
+    /// tail was derived again in full, including its periodic full
+    /// authentication, or the reader reopened.
     Rederived,
 }
 
