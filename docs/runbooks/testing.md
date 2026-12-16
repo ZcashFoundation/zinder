@@ -454,13 +454,19 @@ All workflows follow these rules:
   `~/.cargo/bin`. To bump a tool, change its version, URL, and checksum
   together. The lock has x86_64 assets only, because no tool-installing job
   runs on arm64.
-- **`ci-pr` pulls Docker Hub images through `mirror.gcr.io`.** Anonymous
-  pulls from hosted runners hit Docker Hub's token rate limit, and service
-  containers start before any step runs. The PostgreSQL 18 and 17, PgBouncer,
-  and NGINX references in `ci-pr` name Google's mirror with the same pinned
-  digest. Local defaults keep the Docker Hub reference. Deployment admission
-  rejects a direct pull, a missing digest, or a digest that differs from the
-  default.
+- **Pull request CI pulls Docker Hub images through `mirror.gcr.io`.**
+  Anonymous pulls from hosted runners hit Docker Hub's token rate limit, and
+  service containers start before any step runs. The PostgreSQL 18 and 17,
+  PgBouncer, NGINX, and Prometheus references in `ci-pr` name Google's mirror
+  with a pinned digest. The live and parity Regtest steps keep each node's and
+  the reference lightwalletd's Docker Hub pin and run
+  `mirror.gcr.io/${image#docker.io/}`. The NU8 verifier's PostgreSQL runs
+  from the mirror at the verifier's default tag with a digest. The image and
+  archive builds start BuildKit from the mirror, resolve `docker.io` base
+  images through it, and smoke the archive and personal Compose Zebra from it.
+  `release.yml` and local defaults keep the Docker Hub references. Deployment
+  admission rejects a direct pull, a missing digest, or a digest that differs
+  from the default.
 - **External actions are pinned to commit SHAs.**
   `scripts/test-workflow-action-pins.sh` checks every `uses:` in the
   workflows, the composite actions under `.github/actions/`, and

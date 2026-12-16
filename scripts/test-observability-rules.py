@@ -2,6 +2,7 @@
 """Exercise the shipped scrape jobs, rule files, and Grafana query with promtool."""
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -15,6 +16,16 @@ SMOKE_ROLES = ["zinder-ingest", "zinder-projector", "zinder-query", "zinder-comp
 
 def output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True)
+
+
+def mirrored(image):
+    """Return the CI mirror override for IMAGE, which may only add a registry and digest."""
+    override = os.environ.get("ZINDER_TEST_PROMETHEUS_IMAGE")
+    if not override:
+        return image
+    if not re.fullmatch(r"[\w.-]+(?::\d+)?/" + re.escape(image) + r"@sha256:[0-9a-f]{64}", override):
+        raise ValueError(f"ZINDER_TEST_PROMETHEUS_IMAGE must name a registry mirror of {image} by digest")
+    return override
 
 
 def promql_labels(labels):
@@ -78,7 +89,7 @@ def check(compose_args, service, roles, panel):
     for mount in prometheus["volumes"]:
         if mount["type"] == "bind":
             command.extend(["-v", f"{mount['source']}:{mount['target']}:ro"])
-    image = prometheus["image"]
+    image = mirrored(prometheus["image"])
     validation = output(*command, image, "check", "config", CONFIG)
     rule_files = re.findall(r"^Checking (.+)$", validation, flags=re.MULTILINE)[1:]
     if not rule_files:

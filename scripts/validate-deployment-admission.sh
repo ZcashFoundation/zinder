@@ -8,7 +8,7 @@ Usage:
   validate-deployment-admission.sh --release-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH] [--image-packager PATH]
   validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--runtime-smoke PATH] [--archive-workflow PATH]
   validate-deployment-admission.sh --edge-images-workflow PATH [--release-images-catalog PATH]
-  validate-deployment-admission.sh --ci-pr-workflow PATH [--ci-pr-edits-workflow PATH]
+  validate-deployment-admission.sh --ci-pr-workflow PATH [--ci-pr-edits-workflow PATH] [--live-tests-workflow PATH] [--parity-workflow PATH]
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --nginx-config PATH
@@ -30,6 +30,8 @@ runtime_smoke="$repository_root/scripts/test-runtime-images.sh"
 edge_images_workflow=""
 ci_pr_workflow=""
 ci_pr_edits_workflow="$repository_root/.github/workflows/ci-pr-edits.yml"
+live_tests_workflow="$repository_root/.github/workflows/live-tests.yml"
+parity_workflow="$repository_root/.github/workflows/parity-compat.yml"
 release_images_catalog="$repository_root/deploy/release-images.json"
 dockerfile="$repository_root/deploy/Dockerfile"
 image_packager="$repository_root/scripts/package-release-images.sh"
@@ -85,6 +87,16 @@ while [[ $# -gt 0 ]]; do
     --ci-pr-edits-workflow)
       [[ $# -ge 2 ]] || usage
       ci_pr_edits_workflow="$2"
+      shift 2
+      ;;
+    --live-tests-workflow)
+      [[ $# -ge 2 ]] || usage
+      live_tests_workflow="$2"
+      shift 2
+      ;;
+    --parity-workflow)
+      [[ $# -ge 2 ]] || usage
+      parity_workflow="$2"
       shift 2
       ;;
     --release-images-catalog)
@@ -338,6 +350,37 @@ if [[ -n "$ci_pr_workflow" ]]; then
     echo "CI admission rejected: pull digest-pinned Docker Hub images through mirror.gcr.io at the default digests" >&2
     exit 1
   fi
+  # Both Compose files run one Prometheus tag; CI adds only the mirror and the
+  # digest that tag resolves to.
+  prometheus_default="$(sed -nE 's/^    image: (prom\/prometheus:[^[:space:]@]+)$/\1/p' \
+    "$repository_root/deploy/docker-compose.yml" \
+    "$repository_root/deploy/bench/docker-compose.observability.yml" | sort -u)"
+  # The NU8 verifier's PostgreSQL keeps the verifier's default tag and adds the
+  # mirror and a digest.
+  nu8_postgres_default="$(sed -nE 's/^postgres_image="\$\{VERIFY_NU8_POSTGRES_IMAGE:-([^}]+)\}"$/\1/p' \
+    "$repository_root/scripts/verify-nu8-regtest.sh")"
+  # Each live and parity Regtest node step names its Docker Hub pin, which
+  # check-zcash-upstream-alignment.sh reads, and runs the mirror of it.
+  node_pin='^ +(nu8_zebra|zebra|zakura)_image=docker\.io/[^[:space:]@]+@sha256:[0-9a-f]{64}$'
+  node_run='^ +"mirror\.gcr\.io/\$\{(nu8_zebra|zebra|zakura)_image#docker\.io/\}"( \\)?$'
+  live_node_pins="$(grep -cE "$node_pin" "$live_tests_workflow" || true)"
+  live_node_runs="$(grep -cE "$node_run" "$live_tests_workflow" || true)"
+  parity_node_pins="$(grep -cE "$node_pin" "$parity_workflow" || true)"
+  parity_node_runs="$(grep -cE "$node_run" "$parity_workflow" || true)"
+  if [[ "$(grep -c . <<< "$prometheus_default")" -ne 1 ]] \
+    || ! grep -Eq "^          ZINDER_TEST_PROMETHEUS_IMAGE: mirror\.gcr\.io/${prometheus_default//./\\.}@sha256:[0-9a-f]{64}\$" "$ci_pr_workflow" \
+    || [[ ! "$nu8_postgres_default" =~ ^postgres:[^[:space:]@]+$ ]] \
+    || [[ "$(grep -c 'VERIFY_NU8_POSTGRES_IMAGE' "$live_tests_workflow")" -ne 1 ]] \
+    || ! grep -Eq "^          VERIFY_NU8_POSTGRES_IMAGE: mirror\.gcr\.io/library/${nu8_postgres_default//./\\.}@sha256:[0-9a-f]{64}\$" "$live_tests_workflow" \
+    || [[ "$live_node_pins" -ne 3 || "$live_node_runs" -ne 3 ]] \
+    || [[ "$parity_node_pins" -ne 2 || "$parity_node_runs" -ne 2 ]] \
+    || grep -Eq '^ +docker\.io/(zfnd/zebra|zakuracore/zakura):' "$live_tests_workflow" "$parity_workflow" \
+    || ! grep -Eq '^  REFERENCE_LIGHTWALLETD_IMAGE: docker\.io/electriccoinco/lightwalletd:[^[:space:]@]+@sha256:[0-9a-f]{64}$' "$parity_workflow" \
+    || [[ "$(grep -c 'REFERENCE_LIGHTWALLETD_IMAGE' "$parity_workflow")" -ne 2 ]] \
+    || ! grep -Fxq '            "mirror.gcr.io/${REFERENCE_LIGHTWALLETD_IMAGE#docker.io/}" \' "$parity_workflow"; then
+    echo "CI admission rejected: pull the Prometheus, Regtest node, and NU8 verifier PostgreSQL images through mirror.gcr.io" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -573,6 +616,23 @@ release admission rejected: the pull-request image workflow must build and run
 non-root CLI and healthcheck smokes for the validated release image catalog on
 native amd64 and arm64 runners without legacy single-volume or TOML references.
 EOF
+    exit 1
+  fi
+  # Hosted runners hit Docker Hub's anonymous pull limit. Every CI BuildKit
+  # builder, base image, and smoke container comes through mirror.gcr.io at
+  # the same pin; release.yml keeps pulling Docker Hub directly.
+  personal_zebra="$(sed -nE 's/^    image: docker\.io\/(zfnd\/zebra:[^[:space:]@]+@sha256:[0-9a-f]{64})$/\1/p' \
+    "$repository_root/deploy/personal/compose.yaml")"
+  buildx_setups="$(cat "$build_images_workflow" "$archive_workflow" | grep -c 'uses: docker/setup-buildx-action@' || true)"
+  buildx_settings="$(cat "$build_images_workflow" "$archive_workflow" | grep -A7 'uses: docker/setup-buildx-action@')"
+  buildkit_mirrors="$(grep -Fxc '          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1' <<< "$buildx_settings" || true)"
+  registry_mirrors="$(grep -Fxc '              mirrors = ["mirror.gcr.io"]' <<< "$buildx_settings" || true)"
+  if [[ -z "$personal_zebra" || "$buildx_setups" -lt 3 \
+    || "$buildkit_mirrors" -ne "$buildx_setups" || "$registry_mirrors" -ne "$buildx_setups" ]] \
+    || grep -Eq '^ +debian:' "$archive_workflow" \
+    || ! grep -Fxq "          ZINDER_TEST_ZEBRA_IMAGE: mirror.gcr.io/$personal_zebra" "$build_images_workflow" \
+    || ! grep -Fxq "          ZINDER_TEST_ZEBRA_IMAGE: mirror.gcr.io/$personal_zebra" "$archive_workflow"; then
+    echo "CI admission rejected: CI image builds and smokes must pull Docker Hub images through mirror.gcr.io" >&2
     exit 1
   fi
   exit 0
