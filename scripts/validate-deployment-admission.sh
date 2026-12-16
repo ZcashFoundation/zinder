@@ -204,7 +204,8 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Eq '^    types: .*[, ]synchronize(,|])' "$ci_pr_workflow" \
     || grep -Eq '^    types: .*[, ]edited(,|])' "$ci_pr_workflow" \
     || ! grep -Fxq '  group: ci-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}' "$ci_pr_workflow" \
-    || ! grep -Fxq "  cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci_pr_workflow" \
+    || ! grep -Fxq "  cancel-in-progress: \${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}" "$ci_pr_workflow" \
+    || ! grep -Fxq "  queue: \${{ github.event.action == 'edited' && 'max' || 'single' }}" "$ci_pr_workflow" \
     || ! grep -Fxq '        uses: ./.github/actions/read-pr-declaration' <<< "$ci_changes" \
     || ! grep -Fxq '          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}' <<< "$ci_changes" \
     || ! grep -Fxq '    types: [edited]' "$ci_pr_edits_workflow" \

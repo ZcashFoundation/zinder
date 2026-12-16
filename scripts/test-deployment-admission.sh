@@ -111,6 +111,7 @@ for pattern in 'workflow_call:' 'cancel-in-progress:' 'if: needs.changes.outputs
     --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
 done
 for mutation in 's/github.event.pull_request.number || github.run_id/github.run_id/' \
+  "s/ && github.event.action != 'edited'//" '/^  queue:/d' \
   's/group: ci-pr-/group: ${{ github.workflow }}-/' 's/converted_to_draft]/converted_to_draft, edited]/'; do
   sed "$mutation" "$ci_pr_workflow" > "$temporary_directory/wrong-ci-group.yml"
   expect_rejected_because "isolated recovery or disruptive metadata edit" "retain per-PR cancellation" \

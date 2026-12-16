@@ -20,9 +20,11 @@ permissions:
   contents: read
 
 concurrency:
-  # The workflow name belongs to the caller on a waiver recovery.
+  # A newer push can arrive between the edit workflow's PR read and this
+  # call. An edit must neither cancel a running push nor replace a pending one.
   group: ci-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
+  queue: ${{ github.event.action == 'edited' && 'max' || 'single' }}
 
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key, so
 # jobs that share a cache key must keep this block identical, and tool versions
