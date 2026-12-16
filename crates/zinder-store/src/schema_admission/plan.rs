@@ -47,14 +47,101 @@ impl Estimate {
     }
 }
 
-/// Something outside the store that a step reads. A step whose input the
-/// actor does not have is refused; it never fetches or rebuilds the input.
+/// Something outside the store that a step or a derived rebuild reads. Work
+/// whose input the actor does not have is refused; it never fetches or
+/// rebuilds the input.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RequiredInput {
     /// The configured node's JSON-RPC endpoint.
     Node,
+    /// The admitted canonical store a derived store is built from. Every
+    /// derived rebuild reads it.
+    CanonicalStore,
+}
+
+/// What building a derived store's data needs from the actor that builds
+/// it: the sources it reads and the space it adds where it writes.
+///
+/// The same requirements apply to a first population, a resumed rebuild,
+/// and a replacement, on both engines. Every derived store is built from
+/// the canonical store, so [`RequiredInput::CanonicalStore`] is always
+/// required. The space stays [`Estimate::Unknown`] until the engine
+/// measures it for this store; an unknown estimate never blocks and never
+/// becomes zero in a report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RebuildRequirements {
+    space_bytes: Estimate,
+    other_inputs: Vec<RequiredInput>,
+}
+
+impl RebuildRequirements {
+    /// Requirements that read the canonical store and whose space is not
+    /// measured.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            space_bytes: Estimate::Unknown,
+            other_inputs: Vec::new(),
+        }
+    }
+
+    /// Sets the space the rebuild adds, measured for this store.
+    #[must_use]
+    pub const fn with_space_bytes(mut self, space_bytes: Estimate) -> Self {
+        self.space_bytes = space_bytes;
+        self
+    }
+
+    /// Declares another source the rebuild reads.
+    #[must_use]
+    pub fn requiring(mut self, input: RequiredInput) -> Self {
+        if input != RequiredInput::CanonicalStore && !self.other_inputs.contains(&input) {
+            self.other_inputs.push(input);
+        }
+        self
+    }
+
+    /// Returns the space the rebuild adds, unknown until measured.
+    #[must_use]
+    pub const fn space_bytes(&self) -> Estimate {
+        self.space_bytes
+    }
+
+    /// Returns every source the rebuild reads, without repeats, starting
+    /// with [`RequiredInput::CanonicalStore`].
+    #[must_use]
+    pub fn required_inputs(&self) -> Vec<RequiredInput> {
+        let mut inputs = vec![RequiredInput::CanonicalStore];
+        inputs.extend_from_slice(&self.other_inputs);
+        inputs
+    }
+
+    /// The measured space, or zero when unmeasured: the least the actor
+    /// needs free.
+    pub(super) fn measured_space_bytes(&self) -> u128 {
+        match self.space_bytes {
+            Estimate::AtMost(bytes) => u128::from(bytes),
+            Estimate::Unknown => 0,
+        }
+    }
+}
+
+impl Default for RebuildRequirements {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Serialize for RebuildRequirements {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut fields = serializer.serialize_struct("RebuildRequirements", 2)?;
+        fields.serialize_field("space_bytes", &self.space_bytes)?;
+        fields.serialize_field("required_inputs", &self.required_inputs())?;
+        fields.end()
+    }
 }
 
 /// Whether `to` is the schema right after `from`. Schema `u16::MAX` has no
@@ -161,7 +248,8 @@ impl MigrationStep {
 /// What one binary supports for one store lineage on one engine.
 ///
 /// It holds the binary's schema (B), the floor it writes into a fresh store,
-/// and its contiguous chain of adjacent steps ending at B. Each engine
+/// and its contiguous chain of adjacent steps ending at B. A derived store
+/// declares its [`RebuildRequirements`] instead of steps. Each engine
 /// numbers its schemas independently.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemaSupport {
@@ -170,6 +258,7 @@ pub struct SchemaSupport {
     schema: SchemaVersion,
     compat_floor: SchemaVersion,
     steps: Vec<MigrationStep>,
+    rebuild: Option<RebuildRequirements>,
 }
 
 impl SchemaSupport {
@@ -177,7 +266,8 @@ impl SchemaSupport {
     /// most the schema and the steps form one contiguous chain that ends at
     /// the schema, with floors that never decrease and a last floor equal to
     /// the fresh floor. A derived store declares no steps: its writer
-    /// rebuilds it.
+    /// rebuilds it, with [`RebuildRequirements::new`] until
+    /// [`Self::with_rebuild_requirements`] declares measured ones.
     #[must_use]
     pub fn new(
         engine: StoreEngine,
@@ -201,12 +291,13 @@ impl SchemaSupport {
             && chained
             && ends_at_binary
             && (steps.is_empty() || !identity.is_derived());
-        valid.then_some(Self {
+        valid.then(|| Self {
             engine,
             identity,
             schema,
             compat_floor,
             steps,
+            rebuild: Self::default_rebuild(identity),
         })
     }
 
@@ -219,7 +310,34 @@ impl SchemaSupport {
             schema: SchemaVersion::BASELINE,
             compat_floor: SchemaVersion::BASELINE,
             steps: Vec::new(),
+            rebuild: Self::default_rebuild(identity),
         }
+    }
+
+    const fn default_rebuild(identity: StoreIdentity) -> Option<RebuildRequirements> {
+        if identity.is_derived() {
+            Some(RebuildRequirements::new())
+        } else {
+            None
+        }
+    }
+
+    /// Declares what rebuilding this derived store needs, as the engine
+    /// measured it for this store. Returns `None` for the canonical store,
+    /// which is migrated and never rebuilt.
+    #[must_use]
+    pub fn with_rebuild_requirements(mut self, requirements: RebuildRequirements) -> Option<Self> {
+        let derived = self.identity.is_derived();
+        derived.then(|| {
+            self.rebuild = Some(requirements);
+            self
+        })
+    }
+
+    /// The requirements of a derived store's rebuild, or `None` for the
+    /// canonical store.
+    pub(super) const fn rebuild_requirements(&self) -> Option<&RebuildRequirements> {
+        self.rebuild.as_ref()
     }
 
     pub(super) const fn engine(&self) -> StoreEngine {

@@ -3,11 +3,12 @@
 use zinder_core::Network;
 
 use crate::schema_admission::{
-    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, Estimate, HeaderDefect,
-    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
-    RebuildState, RefusalReason, Remedy, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment,
-    SchemaSupport, SchemaVersion, SchemaWork, StepProgress, StoreContents, StoreEngine,
-    StoreHeader, StoreIdentity, StoreObservation, UpgradePlan,
+    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, Estimate,
+    GenerationObservation, HeaderDefect, JournalConflict, JournalState, MigrationJournal,
+    MigrationStep, ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RefusalReason,
+    Remedy, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion,
+    SchemaWork, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
+    StoreObservation, UpgradePlan,
 };
 
 type TestResult<T = ()> = Result<T, String>;
@@ -612,11 +613,10 @@ fn assert_postgres_derived_rebuild(
         }
     )));
 
-    // The owner provisioned the staged generation at the target header; its
-    // writer has not marked it READY.
-    let prepared = context.assess(
-        StoreObservation::new(StoreContents::Header(target)).with_rebuild(RebuildState::Unfinished),
-    );
+    // The owner provisioned the staged generation at the target header
+    // beside the READY active one; its writer has not marked it READY.
+    let active = header(identity, 1, 1)?;
+    let prepared = context.assess(staged_beside(active, target));
     assert_eq!(prepared.code(), Some(ReasonCode::RebuildRequired));
     assert_eq!(
         prepared.decision(),
@@ -639,13 +639,13 @@ fn assert_postgres_derived_rebuild(
     };
     assert_eq!(admitted.store(), target);
     assert!(json(&prepared)?.contains(concat!(
-        r#""rebuild":{"state":"unfinished"},"staged":null,"outcome":"pending","#,
+        r#""rebuild":{"state":"unfinished"}},"outcome":"pending","#,
         r#""code":"REBUILD_REQUIRED","actor":"derived_writer","command":null,"#,
         r#""work":"rebuild_derived""#
     )));
 
-    // The writer verified the staged generation and switched the pointer
-    // to it at READY.
+    // The writer verified the staged generation and, in one guarded
+    // transaction, marked it READY and switched the pointer to it.
     let rebuilt = assess(context, StoreContents::Header(target));
     for role in SERVING_ROLES {
         assert!(
@@ -755,6 +755,7 @@ fn assert_older_binary_waits_for_the_rebuild(
                 r#""outcome":"blocked","code":"REBUILD_REQUIRED","actor":"{}","#,
                 r#""command":null,"work":"rebuild_derived","#,
                 r#""target":{{"schema":2,"compat_floor":1}},"plan":null,"#,
+                r#""rebuild_requirements":{{"space_bytes":null,"required_inputs":["canonical_store"]}},"#,
                 r#""unmet":[{{"code":"REBUILD_REQUIRED","remedy":"run_rebuild_schema","#,
                 r#""rebuild_schema":2}}],"remedy":"run_rebuild_schema","#,
                 r#""refusal":{{"rebuild_schema":2}}"#
@@ -922,10 +923,12 @@ fn unreadable_readiness_is_refused_at_every_schema() -> TestResult {
     Ok(())
 }
 
-/// An unfinished staged store older than the binary is stale. The newer
-/// binary never resumes it; it starts its own rebuild at its own header.
+/// An unfinished generation older than the binary is stale.
+///
+/// The newer binary never resumes it; it starts its own rebuild at its own
+/// header beside it, which on PostgreSQL the owner stages.
 #[test]
-fn a_newer_binary_replaces_a_stale_unfinished_staged_store() -> TestResult {
+fn a_newer_binary_replaces_a_stale_unfinished_generation() -> TestResult {
     for engine in ENGINES {
         for identity in DERIVED {
             let binary = support(engine, identity, 2, 2, Vec::new())?;
@@ -948,7 +951,7 @@ fn a_newer_binary_replaces_a_stale_unfinished_staged_store() -> TestResult {
             assert_eq!(
                 assessment.disposition(AdmissionRole::SchemaOwner),
                 Disposition::Perform(work),
-                "{engine:?} {identity:?}: the schema-1 staged store is never resumed"
+                "{engine:?} {identity:?}: the unfinished schema-1 generation is never resumed"
             );
             assert_eq!(
                 assessment.disposition(AdmissionRole::Reader),
@@ -1250,7 +1253,7 @@ fn an_older_binary_never_passes_an_unfinished_step() -> TestResult {
             concat!(
                 r#""outcome":"blocked","code":"MIGRATION_IN_PROGRESS","actor":"{}","#,
                 r#""command":null,"work":"finish_recorded_step","#,
-                r#""target":{{"schema":4,"compat_floor":2}},"plan":null,"unmet":null,"#,
+                r#""target":{{"schema":4,"compat_floor":2}},"plan":null,"rebuild_requirements":null,"unmet":null,"#,
                 r#""remedy":"resolve_recorded_step","refusal":{{"cause":"unknown_step","#,
                 r#""journal":{{"from":3,"to":4,"compat_floor":2,"checksum":"#
             ),
@@ -1388,7 +1391,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
         "0202020202020202020202020202020202020202020202020202020202020202",
         r#"","space_bytes":4096,"duration_seconds":null,"required_inputs":["node"]}],"#,
         r#""space_bytes":4096,"downtime_seconds":null,"required_inputs":["node"]},"#,
-        r#""unmet":null,"remedy":null,"refusal":null}"#,
+        r#""rebuild_requirements":null,"unmet":null,"remedy":null,"refusal":null}"#,
     ]
     .concat();
     assert_eq!(upgrade, expected);
@@ -1403,7 +1406,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
         r#""rebuild":{"state":"absent"},"staged":null,"outcome":"pending","#,
         r#""code":"STORE_UNINITIALIZED","#,
         r#""actor":"owner_command","command":"zinder migrate apply","work":"initialize","#,
-        r#""target":{"schema":3,"compat_floor":3},"plan":null,"unmet":null,"remedy":null,"#,
+        r#""target":{"schema":3,"compat_floor":3},"plan":null,"rebuild_requirements":null,"unmet":null,"remedy":null,"#,
         r#""refusal":null}"#
     );
     assert_eq!(owner, expected);
@@ -1421,7 +1424,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
         "0202020202020202020202020202020202020202020202020202020202020202",
         r#"","space_bytes":4096,"duration_seconds":null,"required_inputs":["node"]}],"#,
         r#""space_bytes":4096,"downtime_seconds":null,"required_inputs":["node"]},"#,
-        r#""unmet":[{"code":"INSUFFICIENT_SPACE","remedy":"free_space","#,
+        r#""rebuild_requirements":null,"unmet":[{"code":"INSUFFICIENT_SPACE","remedy":"free_space","#,
         r#""required_bytes":4096,"available_bytes":1}],"remedy":"free_space","#,
         r#""refusal":{"required_bytes":4096,"available_bytes":1}}"#,
     ]
@@ -1440,7 +1443,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
         r#""journal":{"state":"absent"},"rebuild":{"state":"absent"},"staged":null,"#,
         r#""outcome":"refused","#,
         r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
-        r#""plan":null,"unmet":null,"#,
+        r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
         r#""remedy":"rebuild_on_fresh_path","#,
         r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"length","found":3}}}}"#,
     ]
@@ -1639,22 +1642,48 @@ fn a_differing_known_step_is_a_mismatch_even_without_a_plan() -> TestResult {
     Ok(())
 }
 
+/// An unfinished staged generation at `staged` beside a READY active one.
 fn staged_beside(active: StoreHeader, staged: StoreHeader) -> StoreObservation {
-    StoreObservation::new(StoreContents::Header(active)).with_staged_generation(staged)
+    StoreObservation::new(StoreContents::Header(active)).with_staged_generation(unfinished(staged))
 }
+
+fn unfinished(header: StoreHeader) -> GenerationObservation {
+    GenerationObservation::new(StoreContents::Header(header)).with_rebuild(RebuildState::Unfinished)
+}
+
+/// The actor that builds derived data on `engine`, and its report name.
+const fn data_writer(engine: StoreEngine) -> (Actor, &'static str) {
+    match engine {
+        StoreEngine::RocksDb => (Actor::StoreWriter, "store_writer"),
+        StoreEngine::Postgres => (Actor::DerivedWriter, "derived_writer"),
+    }
+}
+
+fn derived_context(
+    engine: StoreEngine,
+    identity: StoreIdentity,
+    binary: u16,
+    floor: u16,
+) -> TestResult<AdmissionContext> {
+    Ok(AdmissionContext::new(
+        support(engine, identity, binary, floor, Vec::new())?,
+        NETWORK,
+    ))
+}
+
+const DEFAULT_REQUIREMENTS: &str =
+    r#""rebuild_requirements":{"space_bytes":null,"required_inputs":["canonical_store"]},"#;
 
 /// A reader waits on the writer building a staged generation.
 ///
 /// Its active derived store is obsolete and the staged generation is at its
-/// own schema, so it waits on that writer and never on owner work that is already done. The staged data is never
-/// admitted to it.
+/// own schema, so it waits on that writer and never on owner work that is
+/// already done. The staged data is never admitted to it, and every role
+/// sees the same pair.
 #[test]
 fn readers_beside_a_staged_generation_wait_on_its_writer() -> TestResult {
     for engine in ENGINES {
-        let writer = match engine {
-            StoreEngine::RocksDb => (Actor::StoreWriter, "store_writer"),
-            StoreEngine::Postgres => (Actor::DerivedWriter, "derived_writer"),
-        };
+        let writer = data_writer(engine);
         for identity in DERIVED {
             let binary = support(engine, identity, 2, 2, Vec::new())?;
             for context in engine_contexts(&binary, engine) {
@@ -1670,6 +1699,11 @@ fn readers_beside_a_staged_generation_wait_on_its_writer() -> TestResult {
                     "{engine:?} {identity:?}"
                 );
                 assert_eq!(
+                    assessment.disposition(AdmissionRole::Writer),
+                    Disposition::Perform(SchemaWork::RebuildDerived(staged)),
+                    "the writer resumes the staged generation"
+                );
+                assert_eq!(
                     assessment.disposition(AdmissionRole::Reader),
                     Disposition::Wait(ReasonCode::RebuildRequired),
                     "the unfinished staged data is never admitted"
@@ -1677,15 +1711,17 @@ fn readers_beside_a_staged_generation_wait_on_its_writer() -> TestResult {
                 let document = json(&assessment)?;
                 let expected = format!(
                     concat!(
-                        r#""rebuild":{{"state":"absent"}},"staged":{{"identity":"{}","#,
-                        r#""network":"zcash-regtest","schema":2,"compat_floor":2}},"#,
+                        r#""rebuild":{{"state":"absent"}},"staged":{{"store":{{"state":"header","#,
+                        r#""identity":"{}","network":"zcash-regtest","schema":2,"compat_floor":2}},"#,
+                        r#""journal":{{"state":"absent"}},"rebuild":{{"state":"unfinished"}}}},"#,
                         r#""outcome":"pending","code":"REBUILD_REQUIRED","actor":"{}","#,
                         r#""command":null,"work":"rebuild_derived","#,
-                        r#""target":{{"schema":2,"compat_floor":2}},"plan":null,"#,
+                        r#""target":{{"schema":2,"compat_floor":2}},"plan":null,{}"#,
                         r#""unmet":null,"remedy":null,"refusal":null}}"#
                     ),
                     identity.as_str(),
-                    writer.1
+                    writer.1,
+                    DEFAULT_REQUIREMENTS,
                 );
                 assert!(document.ends_with(&expected), "{document}");
                 assert!(!document.contains("prepare_rebuild"));
@@ -1715,24 +1751,24 @@ fn assert_staged_generation_edges(
     identity: StoreIdentity,
     writer: Actor,
 ) -> TestResult {
-    let at = |binary, floor| -> TestResult<AdmissionContext> {
-        Ok(AdmissionContext::new(
-            support(engine, identity, binary, floor, Vec::new())?,
-            NETWORK,
-        ))
-    };
     let active = header(identity, 1, 1)?;
 
-    // An active store the binary admits keeps serving it.
-    let serving = at(1, 1)?.assess(staged_beside(active, header(identity, 2, 1)?));
-    let Disposition::Open(admitted) = serving.disposition(AdmissionRole::Reader) else {
-        return Err(format!("{engine:?} {identity:?}: the active store serves"));
-    };
-    assert_eq!(admitted.store(), active);
+    // An active store the binary admits keeps serving every role.
+    let serving = derived_context(engine, identity, 1, 1)?
+        .assess(staged_beside(active, header(identity, 2, 1)?));
+    for role in SERVING_ROLES {
+        let Disposition::Open(admitted) = serving.disposition(role) else {
+            return Err(format!(
+                "{engine:?} {identity:?} {role:?}: the active store serves"
+            ));
+        };
+        assert_eq!(admitted.store(), active);
+    }
 
     // A stale staged generation is replaced at this binary's header.
     let target = header(identity, 3, 3)?;
-    let stale = at(3, 3)?.assess(staged_beside(active, header(identity, 2, 2)?));
+    let stale = derived_context(engine, identity, 3, 3)?
+        .assess(staged_beside(active, header(identity, 2, 2)?));
     let replacement = match engine {
         StoreEngine::RocksDb => SchemaWork::RebuildDerived(target),
         StoreEngine::Postgres => SchemaWork::PrepareRebuild(target),
@@ -1740,11 +1776,19 @@ fn assert_staged_generation_edges(
     assert!(
         matches!(stale.decision(), AdmissionDecision::Pending { work, .. } if *work == replacement)
     );
+    let owner_role = match engine {
+        StoreEngine::RocksDb => AdmissionRole::Writer,
+        StoreEngine::Postgres => AdmissionRole::SchemaOwner,
+    };
+    assert_eq!(
+        stale.disposition(owner_role),
+        Disposition::Perform(replacement)
+    );
 
     // A newer staged generation that will admit this binary blocks it.
     let newer = header(identity, 3, 1)?;
-    let blocked = at(2, 1)?.assess(staged_beside(active, newer));
-    let unfinished = RefusalReason::RebuildUnfinished {
+    let blocked = derived_context(engine, identity, 2, 1)?.assess(staged_beside(active, newer));
+    let unfinished_rebuild = RefusalReason::RebuildUnfinished {
         rebuild_schema: schema(3),
     };
     assert_eq!(
@@ -1752,7 +1796,7 @@ fn assert_staged_generation_edges(
         &AdmissionDecision::Blocked {
             actor: writer,
             work: SchemaWork::RebuildDerived(newer),
-            unmet: vec![unfinished.clone()],
+            unmet: vec![unfinished_rebuild.clone()],
         }
     );
     assert_eq!(
@@ -1761,64 +1805,619 @@ fn assert_staged_generation_edges(
     );
     assert_eq!(
         blocked.disposition(AdmissionRole::Writer),
-        Disposition::Refuse(unfinished)
+        Disposition::Refuse(unfinished_rebuild)
     );
 
     // One that will exclude it refuses.
     assert_refused_everywhere(
-        &at(2, 1)?.assess(staged_beside(active, header(identity, 3, 3)?)),
+        &derived_context(engine, identity, 2, 1)?
+            .assess(staged_beside(active, header(identity, 3, 3)?)),
         ReasonCode::StoreNewerThanBinary,
         Remedy::UseCompatibleBinary,
     );
-    assert_staged_generation_contradictions(engine, identity)
+    Ok(())
 }
 
-fn assert_staged_generation_contradictions(
+/// Both generations' identity and network are validated before any role
+/// writes or serves, whatever the other generation holds, on both engines.
+#[test]
+fn both_generations_are_validated_before_any_write() -> TestResult {
+    let at = |identity, network, store, floor| {
+        StoreHeader::new(identity, network, schema(store), schema(floor))
+            .ok_or_else(|| "invalid header".to_owned())
+    };
+    for engine in ENGINES {
+        for identity in DERIVED {
+            let other = if identity == StoreIdentity::Wallet {
+                StoreIdentity::MaterializedViews
+            } else {
+                StoreIdentity::Wallet
+            };
+            let binary = support(engine, identity, 2, 2, Vec::new())?;
+            let mainnet = AdmissionContext::new(binary.clone(), Network::ZcashMainnet);
+            // A valid mainnet stage that this writer would otherwise build
+            // and promote, beside an active generation from testnet.
+            let stage = at(identity, Network::ZcashMainnet, 2, 2)?;
+            for (ready, rebuild) in [
+                (true, RebuildState::Absent),
+                (false, RebuildState::Unfinished),
+            ] {
+                let foreign_active = StoreObservation::from(
+                    GenerationObservation::new(StoreContents::Header(at(
+                        identity,
+                        Network::ZcashTestnet,
+                        1,
+                        1,
+                    )?))
+                    .with_rebuild(rebuild),
+                )
+                .with_staged_generation(unfinished(stage));
+                let assessment = mainnet.assess(foreign_active);
+                assert_eq!(
+                    assessment.decision(),
+                    &AdmissionDecision::Refused(RefusalReason::ChainEpochNetworkMismatch {
+                        found: Network::ZcashTestnet
+                    }),
+                    "{engine:?} {identity:?} ready={ready}"
+                );
+                assert_refused_everywhere(
+                    &assessment,
+                    ReasonCode::ChainEpochNetworkMismatch,
+                    Remedy::CheckStorePath,
+                );
+            }
+
+            // A foreign stage refuses even binaries the READY active
+            // generation admits, before they write it.
+            let context = AdmissionContext::new(binary, NETWORK);
+            let active = header(identity, 2, 2)?;
+            for (stage, code) in [
+                (
+                    at(identity, Network::ZcashTestnet, 3, 3)?,
+                    ReasonCode::ChainEpochNetworkMismatch,
+                ),
+                (header(other, 3, 3)?, ReasonCode::StoreIdentityMismatch),
+            ] {
+                assert_refused_everywhere(
+                    &context.assess(staged_beside(active, stage)),
+                    code,
+                    Remedy::CheckStorePath,
+                );
+                // Damage elsewhere never hides the foreign stage.
+                let damaged = StoreObservation::new(StoreContents::Header(active))
+                    .with_staged_generation(
+                        unfinished(stage).with_journal(JournalState::Unreadable),
+                    );
+                assert_eq!(context.assess(damaged).code(), Some(code));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A newer staged generation supersedes an unfinished first generation.
+///
+/// A PostgreSQL first generation is initialized active and unfinished. A
+/// newer binary's owner may then stage a replacement beside it before the
+/// first population finishes. Every role waits on the writer built for the
+/// staged schema, nothing serves the unfinished active generation, and the
+/// superseded writer never finishes it.
+#[test]
+fn a_superseded_first_generation_waits_on_the_staged_writer() -> TestResult {
+    for engine in ENGINES {
+        let writer = data_writer(engine).0;
+        for identity in DERIVED {
+            let first = header(identity, 1, 1)?;
+            let first_unfinished = StoreObservation::from(unfinished(first));
+
+            // The transition: a schema-2 binary finds the first generation
+            // unfinished and stages a replacement beside it.
+            let newer = derived_context(engine, identity, 2, 1)?;
+            let staging = newer.assess(first_unfinished);
+            let replacement = match engine {
+                StoreEngine::RocksDb => SchemaWork::RebuildDerived(header(identity, 2, 1)?),
+                StoreEngine::Postgres => SchemaWork::PrepareRebuild(header(identity, 2, 1)?),
+            };
+            assert!(
+                matches!(staging.decision(), AdmissionDecision::Pending { work, .. } if *work == replacement),
+                "{engine:?} {:?}",
+                staging.decision()
+            );
+            assert_eq!(
+                staging.disposition(AdmissionRole::Reader),
+                Disposition::Wait(ReasonCode::RebuildRequired)
+            );
+
+            for floor in [1, 2] {
+                let staged = header(identity, 2, floor)?;
+                let pair = first_unfinished.with_staged_generation(unfinished(staged));
+                let rebuilding = derived_context(engine, identity, 2, floor)?.assess(pair);
+                assert_eq!(
+                    rebuilding.disposition(AdmissionRole::Writer),
+                    Disposition::Perform(SchemaWork::RebuildDerived(staged)),
+                    "{engine:?} {identity:?}: the schema-2 writer builds the stage"
+                );
+                assert_eq!(
+                    rebuilding.disposition(AdmissionRole::Reader),
+                    Disposition::Wait(ReasonCode::RebuildRequired)
+                );
+                assert_superseded_writer_never_finishes(engine, identity, writer, pair, staged)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_superseded_writer_never_finishes(
     engine: StoreEngine,
     identity: StoreIdentity,
+    writer: Actor,
+    pair: StoreObservation,
+    staged: StoreHeader,
 ) -> TestResult {
-    let context = AdmissionContext::new(support(engine, identity, 2, 2, Vec::new())?, NETWORK);
-    let active = header(identity, 1, 1)?;
-    let other = if identity == StoreIdentity::Wallet {
-        StoreIdentity::MaterializedViews
-    } else {
-        StoreIdentity::Wallet
-    };
-    let testnet = StoreHeader::new(identity, Network::ZcashTestnet, schema(2), schema(2))
-        .ok_or("invalid header")?;
-    assert_refused_everywhere(
-        &context.assess(staged_beside(active, header(other, 2, 2)?)),
-        ReasonCode::StoreIdentityMismatch,
-        Remedy::CheckStorePath,
-    );
-    assert_refused_everywhere(
-        &context.assess(staged_beside(active, testnet)),
-        ReasonCode::ChainEpochNetworkMismatch,
-        Remedy::CheckStorePath,
-    );
-    let staged = header(identity, 2, 2)?;
-    let canonical_context = AdmissionContext::new(canonical_v3(engine)?, NETWORK);
-    for (context, observation) in [
-        (
-            &context,
-            staged_beside(active, staged).with_rebuild(RebuildState::Unfinished),
-        ),
-        (
-            &context,
-            StoreObservation::new(StoreContents::Empty).with_staged_generation(staged),
-        ),
-        (
-            &canonical_context,
-            staged_beside(header(StoreIdentity::Canonical, 3, 3)?, staged),
-        ),
-    ] {
+    let mut contexts = vec![derived_context(engine, identity, 1, 1)?];
+    if engine == StoreEngine::Postgres {
+        contexts.push(derived_context(engine, identity, 1, 1)?.with_owner_job());
+    }
+    for context in contexts {
+        let superseded = context.assess(pair);
+        if staged.compat_floor() > schema(1) {
+            assert_refused_everywhere(
+                &superseded,
+                ReasonCode::StoreNewerThanBinary,
+                Remedy::UseCompatibleBinary,
+            );
+            continue;
+        }
+        let reason = RefusalReason::RebuildUnfinished {
+            rebuild_schema: schema(2),
+        };
         assert_eq!(
-            context.assess(observation).decision(),
-            &AdmissionDecision::Refused(RefusalReason::RebuildRequired {
-                cause: RebuildCause::UnexpectedRebuild
-            }),
-            "{engine:?} {identity:?} {observation:?}"
+            superseded.decision(),
+            &AdmissionDecision::Blocked {
+                actor: writer,
+                work: SchemaWork::RebuildDerived(staged),
+                unmet: vec![reason.clone()],
+            },
+            "{engine:?} {identity:?}"
         );
+        assert_eq!(
+            superseded.disposition(AdmissionRole::Writer),
+            Disposition::Refuse(reason.clone()),
+            "the schema-1 writer never finishes its superseded generation"
+        );
+        assert_eq!(
+            superseded.disposition(AdmissionRole::Reader),
+            Disposition::Wait(ReasonCode::RebuildRequired),
+            "nothing serves the unfinished active generation"
+        );
+        match (engine, superseded.disposition(AdmissionRole::SchemaOwner)) {
+            (StoreEngine::RocksDb, Disposition::Refuse(refused)) => assert_eq!(refused, reason),
+            (StoreEngine::Postgres, Disposition::Open(admitted)) => {
+                assert_eq!(admitted.store(), staged, "the owner's work is done");
+            }
+            (_, other) => return Err(format!("{engine:?} schema owner: {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Every way a staged generation can be damaged or contradict the active
+/// one, with the cause it is refused with.
+fn damaged_stages(
+    identity: StoreIdentity,
+) -> TestResult<Vec<(GenerationObservation, RebuildCause)>> {
+    let stage = unfinished(header(identity, 2, 2)?);
+    let defect = HeaderDefect::Length { found: 3 };
+    Ok(vec![
+        (
+            stage.with_rebuild(RebuildState::Unreadable),
+            RebuildCause::UnreadableReadiness,
+        ),
+        (
+            stage.with_journal(JournalState::Unreadable),
+            RebuildCause::UnexpectedJournal,
+        ),
+        (
+            stage.with_journal(JournalState::Recorded(journal(1, 2, 1)?)),
+            RebuildCause::UnexpectedJournal,
+        ),
+        (
+            stage.with_rebuild(RebuildState::Absent),
+            RebuildCause::ReadyStagedGeneration,
+        ),
+        (
+            unfinished(header(identity, 1, 1)?),
+            RebuildCause::StagedNotNewer,
+        ),
+        (
+            GenerationObservation::new(StoreContents::Empty).with_rebuild(RebuildState::Unfinished),
+            RebuildCause::MissingHeader,
+        ),
+        (
+            GenerationObservation::new(StoreContents::InvalidHeader { defect }),
+            RebuildCause::InvalidHeader { defect },
+        ),
+        (
+            GenerationObservation::new(StoreContents::PreBaseline),
+            RebuildCause::PreBaseline,
+        ),
+        (
+            GenerationObservation::new(StoreContents::Unrecognized),
+            RebuildCause::Unrecognized,
+        ),
+    ])
+}
+
+/// A damaged staged generation refuses only the roles that depend on it.
+///
+/// Those roles include readers, and they refuse before any actor builds or
+/// promotes the staged generation. Readers and writers that the READY active generation admits keep
+/// serving from it.
+#[test]
+fn damaged_staged_generations_refuse_only_the_roles_that_depend_on_them() -> TestResult {
+    for engine in ENGINES {
+        for identity in DERIVED {
+            let active = header(identity, 1, 1)?;
+            for (stage, cause) in damaged_stages(identity)? {
+                let reason = RefusalReason::StagedGenerationUnusable { cause };
+                let beside_ready = StoreObservation::new(StoreContents::Header(active))
+                    .with_staged_generation(stage);
+                let beside_unfinished =
+                    StoreObservation::from(unfinished(active)).with_staged_generation(stage);
+                for (binary, pair) in [
+                    (2, beside_ready),
+                    (1, beside_unfinished),
+                    (2, beside_unfinished),
+                ] {
+                    for context in engine_contexts(
+                        &support(engine, identity, binary, binary, Vec::new())?,
+                        engine,
+                    ) {
+                        let dependent = context.assess(pair);
+                        assert_eq!(
+                            dependent.decision(),
+                            &AdmissionDecision::Refused(reason.clone()),
+                            "{engine:?} {identity:?} B={binary} {pair:?}"
+                        );
+                        assert_refused_everywhere(
+                            &dependent,
+                            ReasonCode::RebuildRequired,
+                            Remedy::RetireStagedGeneration,
+                        );
+                    }
+                }
+                let compatible = derived_context(engine, identity, 1, 1)?.assess(beside_ready);
+                for role in SERVING_ROLES {
+                    assert!(
+                        matches!(compatible.disposition(role), Disposition::Open(admitted) if admitted.store() == active),
+                        "{engine:?} {identity:?} {role:?} {cause:?}: the READY active generation keeps serving"
+                    );
+                }
+            }
+        }
+    }
+    let document = json(
+        &derived_context(StoreEngine::Postgres, StoreIdentity::Wallet, 2, 2)?.assess(
+            staged_beside(
+                header(StoreIdentity::Wallet, 1, 1)?,
+                header(StoreIdentity::Wallet, 2, 2)?,
+            )
+            .with_staged_generation(
+                unfinished(header(StoreIdentity::Wallet, 2, 2)?)
+                    .with_journal(JournalState::Unreadable),
+            ),
+        ),
+    )?;
+    assert!(
+        document.contains(concat!(
+            r#""journal":{"state":"unreadable"},"rebuild":{"state":"unfinished"}},"#,
+            r#""outcome":"refused","code":"REBUILD_REQUIRED","#
+        )),
+        "{document}"
+    );
+    assert!(
+        document.ends_with(concat!(
+            r#""remedy":"retire_staged_generation","#,
+            r#""refusal":{"cause":{"kind":"unexpected_journal"}}}"#
+        )),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// A READY active generation's floor answers a binary it excludes.
+///
+/// No staged generation, healthy or damaged, at a floor that admits the
+/// binary or one that excludes it, makes an older binary usable, so every
+/// role is refused at the active floor with `use_compatible_binary`, never
+/// told to retire the stage or to wait on its writer. Identity and network
+/// are still checked first.
+#[test]
+fn a_ready_active_floor_refuses_an_older_binary_whatever_is_staged() -> TestResult {
+    for engine in ENGINES {
+        for identity in DERIVED {
+            let active = header(identity, 2, 2)?;
+            let mut stages = vec![
+                unfinished(header(identity, 3, 3)?),
+                unfinished(header(identity, 3, 1)?),
+            ];
+            stages.extend(
+                damaged_stages(identity)?
+                    .into_iter()
+                    .map(|(stage, _)| stage),
+            );
+            let binary = support(engine, identity, 1, 1, Vec::new())?;
+            for context in engine_contexts(&binary, engine) {
+                for stage in &stages {
+                    let pair = StoreObservation::new(StoreContents::Header(active))
+                        .with_staged_generation(*stage);
+                    let assessment = context.assess(pair);
+                    assert_eq!(
+                        assessment.decision(),
+                        &AdmissionDecision::Refused(RefusalReason::StoreNewerThanBinary {
+                            minimum_schema: schema(2),
+                        }),
+                        "{engine:?} {identity:?} {stage:?}"
+                    );
+                    assert_refused_everywhere(
+                        &assessment,
+                        ReasonCode::StoreNewerThanBinary,
+                        Remedy::UseCompatibleBinary,
+                    );
+                    let document = json(&assessment)?;
+                    assert!(
+                        document
+                            .contains(r#""outcome":"refused","code":"STORE_NEWER_THAN_BINARY","#),
+                        "{document}"
+                    );
+                    assert!(
+                        document.ends_with(concat!(
+                            r#""remedy":"use_compatible_binary","#,
+                            r#""refusal":{"minimum_schema":2}}"#
+                        )),
+                        "{document}"
+                    );
+                }
+                // Without a stage the floor refuses the same way.
+                assert_refused_everywhere(
+                    &assess(&context, StoreContents::Header(active)),
+                    ReasonCode::StoreNewerThanBinary,
+                    Remedy::UseCompatibleBinary,
+                );
+                // A foreign stage still refuses first.
+                let foreign =
+                    StoreHeader::new(identity, Network::ZcashTestnet, schema(3), schema(3))
+                        .ok_or_else(|| "invalid header".to_owned())?;
+                assert_refused_everywhere(
+                    &context.assess(staged_beside(active, foreign)),
+                    ReasonCode::ChainEpochNetworkMismatch,
+                    Remedy::CheckStorePath,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_generations_never_appear_where_none_can_exist() -> TestResult {
+    for engine in ENGINES {
+        for identity in DERIVED {
+            let context = derived_context(engine, identity, 2, 2)?;
+            let staged = unfinished(header(identity, 2, 2)?);
+            let canonical_context = AdmissionContext::new(canonical_v3(engine)?, NETWORK);
+            for (context, observation) in [
+                (
+                    &context,
+                    StoreObservation::new(StoreContents::Empty).with_staged_generation(staged),
+                ),
+                (
+                    &canonical_context,
+                    StoreObservation::new(canonical(3, 3)?).with_staged_generation(unfinished(
+                        header(StoreIdentity::Canonical, 4, 3)?,
+                    )),
+                ),
+            ] {
+                assert_eq!(
+                    context.assess(observation).decision(),
+                    &AdmissionDecision::Refused(RefusalReason::RebuildRequired {
+                        cause: RebuildCause::UnexpectedRebuild
+                    }),
+                    "{engine:?} {identity:?} {observation:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Requirements a measured rebuild cannot meet in a process that lacks the
+/// canonical store and has 99 bytes free.
+fn short_rebuild_context(
+    engine: StoreEngine,
+    identity: StoreIdentity,
+    binary: u16,
+) -> TestResult<AdmissionContext> {
+    let requirements = RebuildRequirements::new()
+        .with_space_bytes(Estimate::AtMost(100))
+        .requiring(RequiredInput::Node);
+    let support = support(engine, identity, binary, 1, Vec::new())?
+        .with_rebuild_requirements(requirements)
+        .ok_or("derived stores declare rebuild requirements")?;
+    Ok(AdmissionContext::new(support, NETWORK)
+        .with_available_inputs([RequiredInput::Node])
+        .with_free_bytes(99))
+}
+
+fn rebuild_shortfalls() -> Vec<RefusalReason> {
+    vec![
+        RefusalReason::UpgradeInputMissing {
+            missing: vec![RequiredInput::CanonicalStore],
+        },
+        RefusalReason::InsufficientSpace {
+            required_bytes: 100,
+            available_bytes: 99,
+        },
+    ]
+}
+
+/// Rebuild requirements block only the data actor.
+///
+/// The data actor checks its rebuild's sources and measured space before
+/// a first population, a resume, or a replacement, on both engines. Only
+/// the actor refuses; readers keep waiting, and a PostgreSQL owner keeps
+/// its own work, which reads no canonical data.
+#[test]
+fn rebuild_requirements_block_only_the_data_actor() -> TestResult {
+    for engine in ENGINES {
+        let (writer, writer_name) = data_writer(engine);
+        for identity in DERIVED {
+            let first = header(identity, 1, 1)?;
+            let stage = header(identity, 2, 1)?;
+            let mut cases = vec![
+                // A first population and a resumed staged rebuild.
+                (
+                    1,
+                    StoreObservation::from(unfinished(first)),
+                    SchemaWork::RebuildDerived(first),
+                ),
+                (
+                    2,
+                    staged_beside(first, stage),
+                    SchemaWork::RebuildDerived(stage),
+                ),
+            ];
+            if engine == StoreEngine::RocksDb {
+                // A replacement beside a READY active store, and a fresh
+                // store, which the `RocksDB` writer populates itself.
+                cases.push((
+                    2,
+                    StoreObservation::new(StoreContents::Header(first)),
+                    SchemaWork::RebuildDerived(stage),
+                ));
+                cases.push((
+                    2,
+                    StoreObservation::new(StoreContents::Empty),
+                    SchemaWork::Initialize(stage),
+                ));
+            }
+            for (binary, observation, work) in cases {
+                let blocked = short_rebuild_context(engine, identity, binary)?.assess(observation);
+                assert_eq!(
+                    blocked.decision(),
+                    &AdmissionDecision::Blocked {
+                        actor: writer,
+                        work: work.clone(),
+                        unmet: rebuild_shortfalls(),
+                    },
+                    "{engine:?} {identity:?} {observation:?}"
+                );
+                assert_eq!(
+                    blocked.disposition(AdmissionRole::Writer),
+                    Disposition::Refuse(rebuild_shortfalls()[0].clone())
+                );
+                assert_eq!(
+                    blocked.disposition(AdmissionRole::Reader),
+                    Disposition::Wait(work.code())
+                );
+                let owner = blocked.disposition(AdmissionRole::SchemaOwner);
+                assert!(
+                    match engine {
+                        StoreEngine::RocksDb =>
+                            owner == Disposition::Refuse(rebuild_shortfalls()[0].clone()),
+                        StoreEngine::Postgres => matches!(owner, Disposition::Open(_)),
+                    },
+                    "{engine:?} owner: {owner:?}"
+                );
+                assert_rebuild_shortfall_document(&blocked, &work, writer_name)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_rebuild_shortfall_document(
+    blocked: &SchemaAssessment,
+    work: &SchemaWork,
+    writer_name: &str,
+) -> TestResult {
+    let document = json(blocked)?;
+    assert!(
+        document.contains(&format!(
+            r#""outcome":"blocked","code":"{}","actor":"{}","command":null,"#,
+            work.code(),
+            writer_name
+        )),
+        "{document}"
+    );
+    assert!(
+        document.contains(concat!(
+            r#""rebuild_requirements":{"space_bytes":100,"#,
+            r#""required_inputs":["canonical_store","node"]},"#,
+            r#""unmet":[{"code":"UPGRADE_INPUT_MISSING","remedy":"provide_inputs","#,
+            r#""missing":["canonical_store"]},{"code":"INSUFFICIENT_SPACE","#,
+            r#""remedy":"free_space","required_bytes":100,"available_bytes":99}],"#,
+            r#""remedy":"provide_inputs","refusal":{"missing":["canonical_store"]}"#
+        )),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// Owner work reports rebuild requirements without being blocked by them.
+///
+/// A PostgreSQL owner initializing or preparing a generation reads no
+/// canonical data, so the data actor's shortfall never blocks it, while
+/// the report still names what the rebuild will need. An unmeasured space
+/// never blocks, and the canonical store never declares a rebuild.
+#[test]
+fn rebuild_requirements_are_reported_without_blocking_owner_work() -> TestResult {
+    for identity in DERIVED {
+        for (observation, work) in [
+            (
+                StoreObservation::new(StoreContents::Empty),
+                SchemaWork::Initialize(header(identity, 2, 1)?),
+            ),
+            (
+                StoreObservation::new(StoreContents::Header(header(identity, 1, 1)?)),
+                SchemaWork::PrepareRebuild(header(identity, 2, 1)?),
+            ),
+        ] {
+            let assessment =
+                short_rebuild_context(StoreEngine::Postgres, identity, 2)?.assess(observation);
+            assert_eq!(
+                assessment.disposition(AdmissionRole::SchemaOwner),
+                Disposition::Perform(work)
+            );
+            assert!(json(&assessment)?.contains(concat!(
+                r#""plan":null,"rebuild_requirements":{"space_bytes":100,"#,
+                r#""required_inputs":["canonical_store","node"]},"unmet":null,"#
+            )));
+        }
+        for engine in ENGINES {
+            let unmeasured =
+                AdmissionContext::new(support(engine, identity, 1, 1, Vec::new())?, NETWORK)
+                    .with_free_bytes(0)
+                    .with_available_inputs([RequiredInput::CanonicalStore]);
+            let first = header(identity, 1, 1)?;
+            assert_eq!(
+                unmeasured
+                    .assess(StoreObservation::from(unfinished(first)))
+                    .disposition(AdmissionRole::Writer),
+                Disposition::Perform(SchemaWork::RebuildDerived(first)),
+                "{engine:?}: an unmeasured rebuild never blocks on space"
+            );
+        }
+    }
+    for engine in ENGINES {
+        assert_eq!(
+            canonical_v3(engine)?.with_rebuild_requirements(RebuildRequirements::new()),
+            None
+        );
+        let canonical_open = AdmissionContext::new(canonical_v3(engine)?, NETWORK)
+            .assess(StoreObservation::new(canonical(3, 3)?));
+        assert_eq!(canonical_open.rebuild_requirements(), None);
     }
     Ok(())
 }
