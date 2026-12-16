@@ -1797,7 +1797,9 @@ mod tests {
                 &archive,
                 zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
             )?;
-            let linked = archive.join(manifest_name);
+            // Inspection reports paths under the canonical archive root, which
+            // differs from `archive` when the temporary directory is a symlink.
+            let linked = fs::canonicalize(&archive)?.join(manifest_name);
             let outside = temporary.path().join("outside.json");
             fs::rename(&linked, &outside)?;
             let refuses = |reason_fragment: &str| -> Result<bool, Box<dyn std::error::Error>> {
