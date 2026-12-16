@@ -10,7 +10,7 @@ use std::{
 use parking_lot::Mutex;
 use rust_rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DB, DBCompressionType,
-    DEFAULT_COLUMN_FAMILY_NAME, LruCacheOptions, Options, WriteBufferManager,
+    DBRecoveryMode, DEFAULT_COLUMN_FAMILY_NAME, LruCacheOptions, Options, WriteBufferManager,
     statistics::{StatsLevel, Ticker},
 };
 
@@ -246,9 +246,30 @@ pub struct RocksDbOpenResources {
     block_cache: BlockCacheSource,
     secondary_options: Option<Arc<Options>>,
     settled_segment_readers: Option<SharedSettledSegmentReaders>,
+    schema_inspection: bool,
 }
 
 impl RocksDbOpenResources {
+    /// Resources for a read-only probe that inspects a store's schema records.
+    ///
+    /// The probe fails on a damaged record in the middle of a write-ahead
+    /// log instead of replaying only the records before it, as `RocksDB`'s
+    /// default point-in-time recovery does. An incomplete record at the end
+    /// of any log file still ends that file's replay, because a live writer
+    /// may be appending it or an unclean stop may have torn it, so a record
+    /// cut short there is observed as absent. Absolute consistency would
+    /// refuse that torn tail, and a writer that recovered with it could
+    /// never reopen a store a crash left mid-append. The open also skips
+    /// loading table-file properties for compaction statistics, which a probe
+    /// never uses. Other opens ignore this setting.
+    #[must_use]
+    pub(crate) fn for_schema_inspection(budget: RocksDbResourceBudget) -> Self {
+        Self {
+            schema_inspection: true,
+            ..Self::from(budget)
+        }
+    }
+
     /// Resources that open an instance on `block_cache` instead of a cache of
     /// its own.
     ///
@@ -321,6 +342,7 @@ impl From<&SharedSecondaryResources> for RocksDbOpenResources {
             block_cache: BlockCacheSource::Shared(resources.block_cache.clone()),
             secondary_options: Some(Arc::clone(&resources.options)),
             settled_segment_readers: Some(resources.settled_segment_readers.clone()),
+            schema_inspection: false,
         }
     }
 }
@@ -332,6 +354,7 @@ impl From<RocksDbResourceBudget> for RocksDbOpenResources {
             block_cache: BlockCacheSource::Private,
             secondary_options: None,
             settled_segment_readers: None,
+            schema_inspection: false,
         }
     }
 }
@@ -545,6 +568,7 @@ pub fn open_bounded_rocksdb(
         block_cache,
         secondary_options,
         settled_segment_readers: _,
+        schema_inspection,
     } = resources.into();
     if matches!(
         role,
@@ -567,6 +591,7 @@ pub fn open_bounded_rocksdb(
         write_buffer_manager: &write_buffer_manager,
         build_column_families: &build_column_families,
         secondary_options: secondary_options.as_deref(),
+        schema_inspection,
     };
     let (db, statistics, io_mode) = open_with_preferred_io_mode(&open_attempt)?;
     record_rocksdb_io_mode(role, io_mode);
@@ -656,6 +681,7 @@ where
     block_cache: &'attempt Cache,
     write_buffer_manager: &'attempt WriteBufferManager,
     build_column_families: &'attempt BuildColumnFamilies,
+    schema_inspection: bool,
 }
 
 fn open_bounded_rocksdb_once<BuildColumnFamilies>(
@@ -681,10 +707,10 @@ where
             open_attempt.rocksdb_resource_budget,
             open_attempt.block_cache,
         ),
-        RocksDbOpenRole::ReadOnlyProbe { .. } => build_secondary_db_options(
-            None,
+        RocksDbOpenRole::ReadOnlyProbe { .. } => build_read_only_probe_db_options(
             open_attempt.rocksdb_resource_budget,
             open_attempt.block_cache,
+            open_attempt.schema_inspection,
         ),
     };
     if let Some(max_background_jobs) = open_attempt
@@ -1151,6 +1177,25 @@ fn build_secondary_db_options(
     db_options
 }
 
+/// Options for a read-only probe. A schema inspection fails on a damaged
+/// write-ahead log record; see [`RocksDbOpenResources::for_schema_inspection`].
+fn build_read_only_probe_db_options(
+    rocksdb_resource_budget: RocksDbResourceBudget,
+    cache: &Cache,
+    schema_inspection: bool,
+) -> Options {
+    let mut options = build_secondary_db_options(None, rocksdb_resource_budget, cache);
+    if schema_inspection {
+        // Point-in-time recovery would stop at a damaged record and open the
+        // store without it. This mode still treats an incomplete record at
+        // the end of each log file as that file's end, so a torn record there
+        // reads as absent.
+        options.set_wal_recovery_mode(DBRecoveryMode::TolerateCorruptedTailRecords);
+        options.set_skip_stats_update_on_db_open(true);
+    }
+    options
+}
+
 /// Allocates the bounded LRU block cache shared by every column family.
 ///
 /// The cache holds data and index blocks, plus filter blocks for any family
@@ -1284,21 +1329,23 @@ fn is_missing_table_file_status(kind: &rust_rocksdb::ErrorKind, message: &str) -
     is_missing_file_status(kind, message, names_table_file)
 }
 
-/// Reports whether a `RocksDB` status says a numbered `MANIFEST-*` or table
-/// file is absent from disk.
+/// Reports whether a `RocksDB` status says a numbered `MANIFEST-*`, table, or
+/// write-ahead log file is absent from disk.
 ///
 /// A live writer deletes its previous manifest once `CURRENT` names the next
-/// one, and deletes the table files its compaction replaced, so a read-only
-/// open that started from the older file can find it gone. The same status
-/// reports a manifest or table file that is lost for good; the text cannot
-/// tell the two apart. `CURRENT`, write-ahead logs, and every other file
-/// return `false`, as do statuses other than an absent file.
-pub(crate) fn is_missing_manifest_or_table_file_status(
+/// one, deletes the table files its compaction replaced, and deletes a
+/// write-ahead log once a flush covers it, so a read-only open that listed
+/// the older file can find it gone. The same status reports a file that is
+/// lost for good; the text cannot tell the two apart. `CURRENT` and every
+/// other file return `false`, as do statuses other than an absent file.
+pub(crate) fn is_missing_rotated_file_status(
     kind: &rust_rocksdb::ErrorKind,
     message: &str,
 ) -> bool {
     is_missing_file_status(kind, message, |status_part| {
-        names_table_file(status_part) || names_manifest_file(status_part)
+        names_table_file(status_part)
+            || names_manifest_file(status_part)
+            || names_numbered_file(status_part, ".log")
     })
 }
 
@@ -1331,10 +1378,16 @@ fn names_manifest_file(status_part: &str) -> bool {
 /// Reports whether `status_part`, one `": "`-separated part of a `RocksDB`
 /// status, is a path whose file name is a table file `RocksDB` numbered.
 fn names_table_file(status_part: &str) -> bool {
+    names_numbered_file(status_part, ".sst")
+}
+
+/// Reports whether `status_part` is a path whose file name is a number
+/// followed by `suffix`, such as `000124.log`.
+fn names_numbered_file(status_part: &str, suffix: &str) -> bool {
     Path::new(status_part)
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
-        .and_then(|file_name| file_name.strip_suffix(".sst"))
+        .and_then(|file_name| file_name.strip_suffix(suffix))
         .is_some_and(|file_number| {
             !file_number.is_empty() && file_number.bytes().all(|byte| byte.is_ascii_digit())
         })
@@ -1452,10 +1505,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_absent_manifest_or_table_file_is_a_missing_store_file() {
-        let missing = |message| {
-            is_missing_manifest_or_table_file_status(&rust_rocksdb::ErrorKind::IOError, message)
-        };
+    fn only_an_absent_manifest_table_or_log_file_is_a_missing_rotated_file() {
+        let missing =
+            |message| is_missing_rotated_file_status(&rust_rocksdb::ErrorKind::IOError, message);
         assert!(missing(
             "IO error: No such file or directory: While opening a file for sequentially \
              reading: /canonical/MANIFEST-000123: No such file or directory"
@@ -1464,11 +1516,17 @@ mod tests {
             "IO error: No such file or directory: While open a file for random read: \
              /canonical/000199.sst: No such file or directory"
         ));
+        assert!(missing(
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/000124.log: No such file or directory"
+        ));
         for message in [
             "IO error: No such file or directory: While opening a file for sequentially \
              reading: /canonical/CURRENT: No such file or directory",
             "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/000124.log: No such file or directory",
+             reading: /canonical/server.log: No such file or directory",
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/.log: No such file or directory",
             "IO error: No such file or directory: While opening a file for sequentially \
              reading: /canonical/MANIFEST-: No such file or directory",
             "IO error: No such file or directory: /data/MANIFEST-000123/OPTIONS-000007",
@@ -1477,7 +1535,7 @@ mod tests {
         ] {
             assert!(!missing(message), "{message}");
         }
-        assert!(!is_missing_manifest_or_table_file_status(
+        assert!(!is_missing_rotated_file_status(
             &rust_rocksdb::ErrorKind::Corruption,
             "Corruption: No such file or directory: /canonical/MANIFEST-000123"
         ));

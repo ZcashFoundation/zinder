@@ -11,5 +11,5 @@ pub use rocksdb::{
 };
 pub(crate) use rocksdb::{
     build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory,
-    is_missing_manifest_or_table_file_status,
+    is_missing_rotated_file_status,
 };

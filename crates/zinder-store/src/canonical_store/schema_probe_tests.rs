@@ -18,6 +18,7 @@ use super::{
     rocksdb::STORE_CONTROL_KEY,
     schema_probe::{
         MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, decode_header, decode_journal, encode_journal,
+        read_current,
     },
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
@@ -104,6 +105,58 @@ fn observe_failure(path: &Path) -> TestResult<CanonicalStoreError> {
     }
 }
 
+/// Requires that observing `path` fails before the open with a path error of
+/// `kind` naming a path that ends in `failed`, leaves the files unchanged, and
+/// returns the error.
+fn observe_path_failure(
+    path: &Path,
+    kind: std::io::ErrorKind,
+    failed: &str,
+) -> TestResult<CanonicalStoreError> {
+    let before = snapshot(path)?;
+    let outcome = RocksDbCanonicalStore::observe_schema(path);
+    assert_eq!(
+        snapshot(path)?,
+        before,
+        "the failed probe changed the store"
+    );
+    match outcome {
+        Err(error @ CanonicalStoreError::PathUnavailable { .. }) => {
+            assert!(
+                matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
+                    if path.ends_with(failed) && source.kind() == kind),
+                "expected {kind:?} on {failed}, found {error:?}"
+            );
+            Ok(error)
+        }
+        other => Err(format!("expected a path error, found {other:?}").into()),
+    }
+}
+
+/// Seeds a closed canonical store at `path` whose header is flushed.
+fn seeded_store(path: &Path) -> TestResult<PathBuf> {
+    seed_closed(
+        path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    Ok(path.to_path_buf())
+}
+
+/// The manifest the store's `CURRENT` names.
+fn current_manifest(path: &Path) -> TestResult<PathBuf> {
+    Ok(path.join(std::fs::read_to_string(path.join("CURRENT"))?.trim_end()))
+}
+
+fn baseline_header_observation() -> TestResult<StoreObservation> {
+    Ok(StoreObservation::new(StoreContents::Header(header(
+        StoreIdentity::Canonical,
+        NETWORK,
+        1,
+        1,
+    )?)))
+}
+
 fn seed_closed(path: &Path, families: &[&str], records: &[(&[u8], Vec<u8>)]) -> TestResult {
     drop(seed(path, families, records)?);
     Ok(())
@@ -112,19 +165,32 @@ fn seed_closed(path: &Path, families: &[&str], records: &[(&[u8], Vec<u8>)]) -> 
 /// A file's length, content digest, and mtime.
 type FileState = (u64, [u8; 32], SystemTime);
 
-/// Every file under `path` with its state.
+/// Every file under `path` with its state. A symbolic link is recorded by
+/// its target and a special file by its type, so neither is read.
 fn snapshot(path: &Path) -> TestResult<BTreeMap<PathBuf, FileState>> {
     let mut files = BTreeMap::new();
     let mut pending = vec![path.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
+            // `DirEntry::metadata` does not follow a symbolic link.
             let metadata = entry.metadata()?;
             if metadata.is_dir() {
                 pending.push(entry.path());
                 continue;
             }
-            let digest: [u8; 32] = Sha256::digest(std::fs::read(entry.path())?).into();
+            let digest: [u8; 32] = if metadata.is_symlink() {
+                Sha256::digest(
+                    std::fs::read_link(entry.path())?
+                        .as_os_str()
+                        .as_encoded_bytes(),
+                )
+                .into()
+            } else if metadata.is_file() {
+                Sha256::digest(std::fs::read(entry.path())?).into()
+            } else {
+                [0; 32]
+            };
             files.insert(
                 entry.path().strip_prefix(path)?.to_path_buf(),
                 (metadata.len(), digest, metadata.modified()?),
@@ -503,7 +569,7 @@ fn unreadable_rocksdb_stores_are_errors_never_observations() -> TestResult {
 
     let torn_current = store("torn-current")?;
     std::fs::write(torn_current.join("CURRENT"), b"MANIFEST-000001")?;
-    let error = observe_failure(&torn_current)?;
+    let error = observe_path_failure(&torn_current, std::io::ErrorKind::InvalidData, "CURRENT")?;
     assert!(!error.is_transient_read_failure(), "{error:?}");
 
     // A manifest `CURRENT` names but the disk lacks is what a probe sees when
@@ -512,7 +578,11 @@ fn unreadable_rocksdb_stores_are_errors_never_observations() -> TestResult {
     // retry ends in a permanent failure.
     let lost_manifest = store("lost-manifest")?;
     std::fs::write(lost_manifest.join("CURRENT"), b"MANIFEST-999999\n")?;
-    let error = observe_failure(&lost_manifest)?;
+    let error = observe_path_failure(
+        &lost_manifest,
+        std::io::ErrorKind::NotFound,
+        "MANIFEST-999999",
+    )?;
     assert!(error.is_transient_read_failure(), "{error:?}");
 
     let corrupt_manifest = store("corrupt-manifest")?;
@@ -588,6 +658,11 @@ fn only_known_transient_rocksdb_statuses_are_retried() {
             "IO error: No such file or directory: While open a file for random read: \
              /canonical/000199.sst: No such file or directory",
         ),
+        (
+            ErrorKind::IOError,
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/000124.log: No such file or directory",
+        ),
     ] {
         assert!(is_transient_rocksdb_status(&kind, message), "{message}");
     }
@@ -621,7 +696,11 @@ fn only_known_transient_rocksdb_statuses_are_retried() {
         (
             ErrorKind::IOError,
             "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/000124.log: No such file or directory",
+             reading: /canonical/LOG: No such file or directory",
+        ),
+        (
+            ErrorKind::Corruption,
+            "Corruption: checksum mismatch: /canonical/000124.log",
         ),
         (
             ErrorKind::IOError,
@@ -734,10 +813,20 @@ fn unreadable_current_and_manifest_are_permanent() -> TestResult {
         let error = outcome
             .err()
             .ok_or_else(|| format!("an unreadable {unreadable} must not be observed"))?;
-        assert!(
-            matches!(error, CanonicalStoreError::RocksDbOperation { .. }),
-            "{error:?}"
-        );
+        // The probe reads `CURRENT` itself before the open, and only checks
+        // the manifest's type, so `RocksDB` reports the unreadable manifest.
+        if unreadable == "CURRENT" {
+            assert!(
+                matches!(&error, CanonicalStoreError::PathUnavailable { source, .. }
+                    if source.kind() == std::io::ErrorKind::PermissionDenied),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, CanonicalStoreError::RocksDbOperation { .. }),
+                "{error:?}"
+            );
+        }
         assert!(
             !error.is_transient_read_failure(),
             "{unreadable}: {error:?}"
@@ -1523,5 +1612,337 @@ fn oversized_records_in_a_live_writer_s_log_are_bounded_without_mutation() -> Te
     writer.put(b"after-probe", [1])?;
     drop(writer);
     assert_eq!(observe_unchanged(&path)?, expected);
+    Ok(())
+}
+
+/// The write-ahead log under `path` that holds `needle`, with its contents
+/// and the offset of `needle` in them. Exactly one log may hold it.
+fn log_holding(path: &Path, needle: &[u8]) -> TestResult<(PathBuf, Vec<u8>, usize)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let log = entry?.path();
+        if log.extension().is_none_or(|extension| extension != "log") {
+            continue;
+        }
+        let contents = std::fs::read(&log)?;
+        if let Some(offset) = contents
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            found.push((log, contents, offset));
+        }
+    }
+    match <[_; 1]>::try_from(found) {
+        Ok([only]) => Ok(only),
+        Err(found) => Err(format!("{} logs hold the record", found.len()).into()),
+    }
+}
+
+/// Seeds a store whose header is flushed to a table file and whose journal
+/// is only in the write-ahead log, then closes its writer.
+fn seed_flushed_header_and_logged_journal(path: &Path, trailing: bool) -> TestResult {
+    let writer = seed(
+        path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    writer.put(MIGRATION_JOURNAL_KEY, encode_journal(journal(1, 2, 1)?))?;
+    if trailing {
+        writer.put(b"after-journal", [5_u8; 32])?;
+    }
+    // A writer that logs every write does not flush when it closes.
+    drop(writer);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_unflushed_journal_fails_closed_beside_a_flushed_header() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_flushed_header_and_logged_journal(&path, true)?;
+    assert_eq!(
+        observe_unchanged(&path)?,
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?)),
+        "the intact log must yield the journal"
+    );
+
+    // Damage the journal record in the middle of the log. Point-in-time
+    // recovery would stop there and report the header with no journal.
+    let (log, mut contents, offset) = log_holding(&path, b"ZNDRMJNL")?;
+    let byte = contents.get_mut(offset).ok_or("journal offset")?;
+    *byte ^= 0xFF;
+    std::fs::write(&log, &contents)?;
+    let error = observe_failure(&path)?;
+    assert!(
+        matches!(&error, CanonicalStoreError::RocksDbOperation { source, .. }
+            if source.kind() == rust_rocksdb::ErrorKind::Corruption),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+#[test]
+fn a_torn_record_at_the_end_of_a_log_still_ends_the_replay() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_flushed_header_and_logged_journal(&path, false)?;
+    // A live writer may be appending the last record while the probe reads
+    // it, so a record cut short at the end of the log is not damage. An
+    // unflushed journal torn this way is observed as absent, which is why an
+    // observation alone cannot authorize destructive work.
+    let (log, contents, offset) = log_holding(&path, b"ZNDRMJNL")?;
+    let torn = contents.get(..offset + 4).ok_or("journal offset")?;
+    std::fs::write(&log, torn)?;
+    assert_eq!(observe_unchanged(&path)?, baseline_header_observation()?);
+    Ok(())
+}
+
+#[test]
+fn a_flushed_journal_survives_a_torn_record_after_it() -> TestResult {
+    const TRAILING: &[u8] = b"ZNDRTRAILINGRECORD";
+
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = seed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (STORE_HEADER_KEY, canonical_header(1, 1)?),
+            (MIGRATION_JOURNAL_KEY, encode_journal(journal(1, 2, 1)?)),
+        ],
+    )?;
+    writer.put(b"after-journal", [TRAILING, &[5_u8; 32]].concat())?;
+    drop(writer);
+
+    // Only the record after the flushed journal is in the log; tearing it
+    // ends the replay there and leaves the journal's table file untouched.
+    let (log, contents, offset) = log_holding(&path, TRAILING)?;
+    let torn = contents.get(..offset + 4).ok_or("trailing offset")?;
+    std::fs::write(&log, torn)?;
+    assert_eq!(
+        observe_unchanged(&path)?,
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?))
+    );
+    Ok(())
+}
+
+#[test]
+fn current_must_name_a_manifest_before_the_open() -> TestResult {
+    let temporary = TempDir::new()?;
+    for (name, current) in [
+        ("no-newline", b"MANIFEST-000001".to_vec()),
+        ("words", b"MANIFEST-current\n".to_vec()),
+        ("other-file", b"OPTIONS-000001\n".to_vec()),
+        ("bare-prefix", b"MANIFEST-\n".to_vec()),
+        ("two-lines", b"MANIFEST-000001\n\n".to_vec()),
+        (
+            "number-overflow",
+            b"MANIFEST-99999999999999999999\n".to_vec(),
+        ),
+        ("path", b"../MANIFEST-000001\n".to_vec()),
+        (
+            "oversized",
+            [b"MANIFEST-".as_slice(), &[b'0'; 4096], b"\n"].concat(),
+        ),
+    ] {
+        let path = seeded_store(&temporary.path().join(name))?;
+        std::fs::write(path.join("CURRENT"), current)?;
+        let error = observe_path_failure(&path, std::io::ErrorKind::InvalidData, "CURRENT")?;
+        assert!(!error.is_transient_read_failure(), "{name}: {error:?}");
+    }
+    // The largest file number fits.
+    let path = seeded_store(&temporary.path().join("largest"))?;
+    std::fs::write(path.join("CURRENT"), b"MANIFEST-18446744073709551615\n")?;
+    observe_path_failure(
+        &path,
+        std::io::ErrorKind::NotFound,
+        "MANIFEST-18446744073709551615",
+    )?;
+
+    let path = seeded_store(&temporary.path().join("manifest-directory"))?;
+    let manifest = current_manifest(&path)?;
+    std::fs::remove_file(&manifest)?;
+    std::fs::create_dir(&manifest)?;
+    let name = manifest.file_name().ok_or("manifest name")?;
+    let error = observe_path_failure(
+        &path,
+        std::io::ErrorKind::InvalidData,
+        &name.to_string_lossy(),
+    )?;
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_current_and_manifest_are_followed_and_special_files_refused() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let elsewhere = temporary.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+
+    // Links to regular files are followed.
+    let path = seeded_store(&temporary.path().join("linked"))?;
+    let manifest = current_manifest(&path)?;
+    let name = manifest.file_name().ok_or("manifest name")?.to_owned();
+    std::fs::rename(&manifest, elsewhere.join(&name))?;
+    symlink(elsewhere.join(&name), &manifest)?;
+    std::fs::rename(path.join("CURRENT"), elsewhere.join("CURRENT"))?;
+    symlink(elsewhere.join("CURRENT"), path.join("CURRENT"))?;
+    assert_eq!(observe_unchanged(&path)?, baseline_header_observation()?);
+
+    // A manifest link whose target is missing is retried, like a manifest a
+    // live writer deleted.
+    let path = seeded_store(&temporary.path().join("dangling-manifest"))?;
+    let manifest = current_manifest(&path)?;
+    let name = manifest.file_name().ok_or("manifest name")?.to_owned();
+    std::fs::remove_file(&manifest)?;
+    symlink(temporary.path().join("missing"), &manifest)?;
+    let error = observe_path_failure(&path, std::io::ErrorKind::NotFound, &name.to_string_lossy())?;
+    assert!(error.is_transient_read_failure(), "{error:?}");
+
+    // A FIFO manifest, directly or through a link, is refused unopened, so
+    // the probe returns instead of blocking.
+    for linked in [false, true] {
+        let path = seeded_store(&temporary.path().join(format!("fifo-manifest-{linked}")))?;
+        let manifest = current_manifest(&path)?;
+        let name = manifest.file_name().ok_or("manifest name")?.to_owned();
+        std::fs::remove_file(&manifest)?;
+        let fifo = if linked {
+            symlink(elsewhere.join(format!("fifo-{linked}")), &manifest)?;
+            elsewhere.join(format!("fifo-{linked}"))
+        } else {
+            manifest
+        };
+        if !make_fifo(&fifo) {
+            return Ok(());
+        }
+        let error = observe_path_failure(
+            &path,
+            std::io::ErrorKind::InvalidData,
+            &name.to_string_lossy(),
+        )?;
+        assert!(!error.is_transient_read_failure(), "{error:?}");
+    }
+
+    // A link from `CURRENT` to a FIFO is refused by the directory scan,
+    // which follows the link and finds no regular file, so the probe never
+    // opens it. `read_current_refuses_a_fifo_without_blocking` covers the
+    // read that guards a FIFO swapped in after the scan.
+    let path = seeded_store(&temporary.path().join("fifo-current"))?;
+    std::fs::remove_file(path.join("CURRENT"))?;
+    if make_fifo(&elsewhere.join("current-fifo")) {
+        symlink(elsewhere.join("current-fifo"), path.join("CURRENT"))?;
+        let error = observe_path_failure(&path, std::io::ErrorKind::InvalidData, "CURRENT")?;
+        assert!(!error.is_transient_read_failure(), "{error:?}");
+    }
+    Ok(())
+}
+
+/// `read_current` refuses a FIFO by its open descriptor without blocking.
+///
+/// `observe_schema` rejects a FIFO `CURRENT` during its directory scan, so
+/// only a direct call reaches the descriptor check that guards a FIFO
+/// swapped in after the scan. The read runs on its own thread with a bounded
+/// wait, so a regression to a blocking open fails instead of hanging.
+#[cfg(unix)]
+#[test]
+fn read_current_refuses_a_fifo_without_blocking() -> TestResult {
+    let temporary = TempDir::new()?;
+    let fifo = temporary.path().join("CURRENT");
+    if !make_fifo(&fifo) {
+        return Ok(());
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader_path = fifo.clone();
+    std::thread::spawn(move || {
+        // The receiver is gone only when the test already failed.
+        let _ignored = sender.send(read_current(&reader_path));
+    });
+    let outcome = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "reading a FIFO CURRENT blocked")?;
+    match outcome {
+        Err(error @ CanonicalStoreError::PathUnavailable { .. }) => {
+            assert!(
+                matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
+                    if path == &fifo && source.kind() == std::io::ErrorKind::InvalidData),
+                "{error:?}"
+            );
+            assert!(!error.is_transient_read_failure(), "{error:?}");
+            Ok(())
+        }
+        other => Err(format!("expected a path error, found {other:?}").into()),
+    }
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) -> bool {
+    std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_numbered_files_beside_a_missing_current_are_evidence() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let target = temporary.path().join("target");
+    std::fs::write(&target, b"")?;
+    for evidence in ["MANIFEST-000007", "000004.log", "000012.sst"] {
+        let directory = temporary.path().join(format!("linked-{evidence}"));
+        std::fs::create_dir(&directory)?;
+        symlink(&target, directory.join(evidence))?;
+        let error = observe_failure(&directory)?;
+        assert!(format!("{error:?}").contains("CURRENT"), "{error:?}");
+        assert!(!error.is_transient_read_failure(), "{error:?}");
+    }
+
+    // A numbered link whose target is missing is an error naming the link,
+    // even beside regular evidence.
+    let directory = temporary.path().join("dangling");
+    std::fs::create_dir(&directory)?;
+    std::fs::write(directory.join("MANIFEST-000001"), b"")?;
+    symlink(
+        temporary.path().join("missing"),
+        directory.join("000004.log"),
+    )?;
+    let error = observe_path_failure(&directory, std::io::ErrorKind::NotFound, "000004.log")?;
+    assert!(error.is_transient_read_failure(), "{error:?}");
+
+    // Links that are not numbered, or reach no regular file, are not
+    // evidence.
+    let directory = temporary.path().join("not-evidence");
+    std::fs::create_dir(&directory)?;
+    symlink(
+        temporary.path().join("missing"),
+        directory.join("server.log"),
+    )?;
+    symlink(temporary.path(), directory.join("MANIFEST-000001"))?;
+    assert_eq!(
+        observe_unchanged(&directory)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_ahead_log_missing_mid_open_is_retried() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let path = seeded_store(&temporary.path().join("canonical"))?;
+    // `RocksDB` lists this log and then finds no file behind it, which is
+    // what a probe sees when a live writer deletes a log a flush covered.
+    symlink(temporary.path().join("missing"), path.join("999999.log"))?;
+    let error = observe_failure(&path)?;
+    assert!(format!("{error:?}").contains("999999.log"), "{error:?}");
+    assert!(error.is_transient_read_failure(), "{error:?}");
     Ok(())
 }

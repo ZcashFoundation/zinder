@@ -9,16 +9,20 @@
 //! [`schema_admission`](crate::schema_admission) decision runs on what it
 //! reports; only an admitted store has its column-family inventory checked.
 
-use std::{fs::Metadata, io, path::Path};
+use std::{
+    fs::{File, Metadata},
+    io::{self, Read},
+    path::Path,
+};
 
-use rust_rocksdb::{DB, DEFAULT_COLUMN_FAMILY_NAME, Options};
+use rust_rocksdb::{DB, DEFAULT_COLUMN_FAMILY_NAME, Options, ReadOptions};
 
 use super::{
     CANONICAL_STORE_IDENTITY, CanonicalStoreError, RocksDbCanonicalStore,
     rocksdb::STORE_CONTROL_KEY, stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
 use crate::{
-    RocksDbResourceBudget, open_bounded_rocksdb_read_only_probe,
+    RocksDbOpenResources, RocksDbResourceBudget, open_bounded_rocksdb_read_only_probe,
     schema_admission::{
         AdmittedSchema, HeaderDefect, JournalState, MigrationJournal, STORE_HEADER_MAGIC,
         SchemaSupport, SchemaVersion, StepProgress, StoreContents, StoreEngine, StoreHeader,
@@ -81,9 +85,13 @@ impl RocksDbCanonicalStore {
     /// of its parents, is an error, never a missing path.
     ///
     /// A directory that lost its `CURRENT` file but still holds a numbered
-    /// `RocksDB` file, such as a `MANIFEST-<n>`, is an incomplete store: the
-    /// read-only open reports it as an error, never as
-    /// [`StoreContents::Unrecognized`].
+    /// `RocksDB` file, such as a `MANIFEST-<n>`, directly or through a link,
+    /// is an incomplete store: the read-only open reports it as an error,
+    /// never as [`StoreContents::Unrecognized`]. A numbered link whose target
+    /// is missing is an error. Before the open, the probe reads `CURRENT`
+    /// without blocking and requires that it and the manifest it names are
+    /// regular files, so it never opens a FIFO or device the directory holds
+    /// in their place.
     ///
     /// In a `RocksDB` store, a header decides the contents. Without one, a
     /// migration journal, readable or not, is 1.x metadata, so the store is
@@ -98,13 +106,22 @@ impl RocksDbCanonicalStore {
     /// The probe opens only the `default` family through
     /// [`open_bounded_rocksdb_read_only_probe`], so it writes no file, not
     /// even an info log, takes no lock, and runs beside a live writer, whose
-    /// unflushed writes it reads from the write-ahead log. It reads each
-    /// record through a pinned `RocksDB` buffer, one at a time, and never
-    /// copies one: a header or journal longer than its frozen shape allows is
-    /// a defect without being decoded, and only the identity and schema
-    /// prefix of a control record is read. `RocksDB` still loads each record
-    /// it returns, so those bounds limit the probe's own work, not the
-    /// memory `RocksDB` allocates to serve a read.
+    /// unflushed writes it reads from the write-ahead log. A damaged record
+    /// in the middle of a log fails the open instead of ending the replay.
+    /// An incomplete record at the end of a log file, any log file and not
+    /// only the newest, still ends that file's replay, as when the writer is
+    /// appending it, so a journal whose logged record was cut short there is
+    /// observed as absent. An observation therefore cannot by itself
+    /// authorize destructive work. A runner that mutates data on its
+    /// strength must first durably sync the log and flush the `default`
+    /// family's journal to a table file, then observe again while it holds
+    /// writer exclusivity; no runtime does this yet. The probe reads each record through a pinned `RocksDB` buffer, one
+    /// at a time, without filling the block cache, and never copies one: a
+    /// header or journal longer than its frozen shape allows is a defect
+    /// without being decoded, and only the identity and schema prefix of a
+    /// control record is read. `RocksDB` still loads each record it returns
+    /// and replays the `default` family's logged writes into memory, so these
+    /// bounds limit the probe's own work, not the memory `RocksDB` allocates.
     ///
     /// # Errors
     ///
@@ -126,7 +143,9 @@ impl RocksDbCanonicalStore {
         let probe = open_bounded_rocksdb_read_only_probe(
             path,
             &[DEFAULT_COLUMN_FAMILY_NAME],
-            RocksDbResourceBudget::read_only_probe_defaults(),
+            RocksDbOpenResources::for_schema_inspection(
+                RocksDbResourceBudget::read_only_probe_defaults(),
+            ),
         )
         .map_err(|source| rocksdb_error("schema probe read-only open", source))?;
         let db = &probe.db;
@@ -248,15 +267,12 @@ enum Location {
 
 /// Classifies the filesystem location without opening `RocksDB`.
 ///
-/// A directory with a regular `CURRENT` file is a `RocksDB` store. One whose
-/// `CURRENT` is missing but that still holds numbered `RocksDB` files is an
-/// incomplete store, never an unrecognized one, so it goes to the read-only
-/// open, which reports the missing `CURRENT` as a read error.
+/// A directory with a regular `CURRENT` file is a `RocksDB` store, once
+/// `CURRENT` names a manifest that is a regular file. One whose `CURRENT` is
+/// missing but that still holds numbered `RocksDB` files is an incomplete
+/// store, never an unrecognized one, so it goes to the read-only open, which
+/// reports the missing `CURRENT` as a read error.
 fn location_contents(path: &Path) -> Result<Location, CanonicalStoreError> {
-    let unavailable = |path: &Path| {
-        let path = path.to_path_buf();
-        move |source| CanonicalStoreError::PathUnavailable { path, source }
-    };
     let Some(metadata) = existing_metadata(path).map_err(unavailable(path))? else {
         return Ok(Location::Empty);
     };
@@ -276,31 +292,113 @@ fn location_contents(path: &Path) -> Result<Location, CanonicalStoreError> {
     let current_path = path.join("CURRENT");
     let current = existing_metadata(&current_path).map_err(unavailable(&current_path))?;
     if current.as_ref().is_some_and(Metadata::is_file) {
+        check_current_manifest(path)?;
         return Ok(Location::RocksDb);
     }
-    if !holds_numbered_rocksdb_file(path).map_err(unavailable(path))? {
+    if !holds_numbered_rocksdb_file(path)? {
         return Ok(Location::Unrecognized);
     }
     match current {
         None => Ok(Location::RocksDb),
         // `RocksDB` would open a FIFO or device named `CURRENT` and could
         // block on it, so the probe stops before the open.
-        Some(_) => Err(unavailable(&current_path)(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Some(_) => Err(invalid_data(
+            &current_path,
             "CURRENT of a RocksDB directory is not a regular file",
-        ))),
+        )),
     }
+}
+
+fn unavailable(path: &Path) -> impl FnOnce(io::Error) -> CanonicalStoreError {
+    let path = path.to_path_buf();
+    move |source| CanonicalStoreError::PathUnavailable { path, source }
+}
+
+fn invalid_data(path: &Path, reason: &'static str) -> CanonicalStoreError {
+    unavailable(path)(io::Error::new(io::ErrorKind::InvalidData, reason))
+}
+
+/// The longest `CURRENT` `RocksDB` writes: `MANIFEST-`, the twenty digits of
+/// the largest u64 file number, and the newline.
+const CURRENT_MAXIMUM_LENGTH: usize = "MANIFEST-".len() + 20 + 1;
+const CURRENT_READ_LIMIT: u64 = CURRENT_MAXIMUM_LENGTH as u64 + 1;
+
+/// Checks, before `RocksDB` opens anything, that `CURRENT` names a manifest
+/// and that both are regular files, following symbolic links.
+///
+/// `CURRENT` is opened without blocking and checked through the open handle,
+/// so a FIFO or device swapped in after the directory scan is refused
+/// instead of blocking the probe, and at most [`CURRENT_MAXIMUM_LENGTH`]
+/// bytes of it are read. The manifest is only checked by type, never
+/// opened. A manifest that is missing, or a link to one, fails with
+/// [`io::ErrorKind::NotFound`], which a caller retries: a live writer deletes
+/// its previous manifest once `CURRENT` names the next one. Every other
+/// defect is permanent.
+fn check_current_manifest(path: &Path) -> Result<(), CanonicalStoreError> {
+    let current_path = path.join("CURRENT");
+    let current = read_current(&current_path)?;
+    let manifest = current
+        .strip_suffix(b"\n")
+        .and_then(|name| std::str::from_utf8(name).ok())
+        .filter(|name| {
+            name.strip_prefix("MANIFEST-")
+                .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
+        })
+        .ok_or_else(|| invalid_data(&current_path, "CURRENT does not name a RocksDB manifest"))?;
+    let manifest_path = path.join(manifest);
+    let metadata = std::fs::metadata(&manifest_path).map_err(unavailable(&manifest_path))?;
+    if !metadata.is_file() {
+        return Err(invalid_data(
+            &manifest_path,
+            "the manifest CURRENT names is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the `CURRENT` file at `path`, refusing anything but a regular file
+/// and any file longer than [`CURRENT_MAXIMUM_LENGTH`].
+pub(super) fn read_current(path: &Path) -> Result<Vec<u8>, CanonicalStoreError> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let file = File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|errno| unavailable(path)(io::Error::from(errno)))?,
+    );
+    if !file.metadata().map_err(unavailable(path))?.is_file() {
+        return Err(invalid_data(path, "CURRENT is not a regular file"));
+    }
+    let mut contents = Vec::with_capacity(CURRENT_MAXIMUM_LENGTH + 1);
+    // Reading one byte past the limit tells a longer file from one that
+    // fits exactly.
+    file.take(CURRENT_READ_LIMIT)
+        .read_to_end(&mut contents)
+        .map_err(unavailable(path))?;
+    if contents.len() > CURRENT_MAXIMUM_LENGTH {
+        return Err(invalid_data(path, "CURRENT is longer than a manifest name"));
+    }
+    Ok(contents)
+}
+
+fn is_decimal(digits: &str) -> bool {
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Reports whether the directory at `path` holds a numbered `RocksDB` file.
 ///
 /// Those are the regular files named `MANIFEST-<n>`, `OPTIONS-<n>`, or
-/// `<n>.sst`, `<n>.log`, or `<n>.blob`. Entries are judged by name and type
-/// alone; none is opened.
-fn holds_numbered_rocksdb_file(path: &Path) -> io::Result<bool> {
-    let numbered = |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
+/// `<n>.sst`, `<n>.log`, or `<n>.blob`, reached directly or through a
+/// symbolic link. Entries are judged by name and type alone; none is opened.
+/// A numbered link whose target is missing is an error naming the link,
+/// whatever else the directory holds.
+fn holds_numbered_rocksdb_file(path: &Path) -> Result<bool, CanonicalStoreError> {
+    let mut found = false;
+    for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
+        let entry = entry.map_err(unavailable(path))?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -313,13 +411,23 @@ fn holds_numbered_rocksdb_file(path: &Path) -> io::Result<bool> {
                     .into_iter()
                     .find_map(|suffix| name.strip_suffix(suffix))
             })
-            .is_some_and(numbered);
-        // `DirEntry::file_type` does not follow a symbolic link.
-        if rocksdb_name && entry.file_type()?.is_file() {
-            return Ok(true);
+            .is_some_and(is_decimal);
+        if !rocksdb_name {
+            continue;
         }
+        // `DirEntry::file_type` does not follow a symbolic link.
+        let entry_path = entry.path();
+        let file_type = entry.file_type().map_err(unavailable(&entry_path))?;
+        let regular = if file_type.is_symlink() {
+            std::fs::metadata(&entry_path)
+                .map_err(unavailable(&entry_path))?
+                .is_file()
+        } else {
+            file_type.is_file()
+        };
+        found |= regular;
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Returns the metadata `path` resolves to, or `None` when nothing, not even
@@ -389,14 +497,19 @@ const PRE_BASELINE_CONTROL_PREFIX_LENGTH: usize = CANONICAL_STORE_IDENTITY.len()
 /// Reads `key` from the `default` family into `RocksDB`'s pinned buffer,
 /// passes the bytes to `inspect` without copying them, and releases the
 /// buffer before returning.
+///
+/// The read does not fill the block cache, so a table block that held an
+/// oversized record is released with the buffer instead of staying cached.
 fn read_pinned<T>(
     db: &DB,
     key: &[u8],
     operation: &'static str,
     inspect: impl FnOnce(&[u8]) -> T,
 ) -> Result<Option<T>, CanonicalStoreError> {
+    let mut read_options = ReadOptions::default();
+    read_options.fill_cache(false);
     let pinned = db
-        .get_pinned(key)
+        .get_pinned_opt(key, &read_options)
         .map_err(|source| rocksdb_error(operation, source))?;
     Ok(pinned.map(|encoded| inspect(&encoded)))
 }

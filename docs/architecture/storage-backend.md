@@ -1090,27 +1090,49 @@ and total units as big-endian u64s. Any other journal record is `unreadable`.
 keys and opens only the `default` family through the bounded read-only
 admission probe, so it creates no file, writes no info log, takes no lock, and
 runs beside a live writer, reading that writer's unflushed records from its
-write-ahead log. It reads each key through a pinned RocksDB buffer, one key at
-a time, and copies none of them. A header longer than the 272 bytes its frozen
+write-ahead log. A damaged record in the middle of a log fails the open as
+corruption instead of ending the replay, as RocksDB's default point-in-time
+recovery would. A record cut short at the end of a log file, any log file and
+not only the newest, still ends that file's replay, because the writer may be
+appending it or an unclean stop may have torn it, so an unflushed journal cut
+short there appears absent beside a flushed header. The probe keeps this
+tail tolerance because absolute consistency would refuse the torn tail, and a
+writer opened that way could never recover a store a crash left mid-append.
+An observation alone therefore never authorizes destructive work. A future
+upgrade runner must durably sync the log and flush the `default` family's
+journal to a table file before it mutates data, then observe again while it
+holds writer exclusivity; no runtime provides that guarantee yet. It reads each key through a pinned RocksDB
+buffer, one key at a time, without filling the block cache, and copies none
+of them. A header longer than the 272 bytes its frozen
 shape allows takes the defect the decoder reports for it, the missing magic
 first and then the length, without being decoded. A journal longer than its
 63-byte maximum is `unreadable`, and only the identity and schema at the start
 of a `store_control` record are read. These bounds limit the probe's own
 work. They do not limit memory: RocksDB still loads every record it returns,
-and replays the write-ahead log into memory as it opens. Only a missing path
+and replays the `default` family's logged writes into memtables as it opens.
+A read-only open cannot flush, and RocksDB skips write-buffer enforcement
+during read-only recovery, so that memory follows the writer's unflushed
+`default` writes. Only a missing path
 and an empty directory are empty. A path is missing only when its last
 component is absent from a directory, or from a parent that is missing the
 same way. A RocksDB store is never empty, even one with no records, and
 neither is a directory holding anything else. The probe follows symbolic
 links. A link whose target is missing is a read error, never a missing path,
 whether it is the path itself, a parent such as `volume` in
-`volume/canonical`, or the last component of `volume/`. A directory whose
+`volume/canonical`, or the last component of `volume/`. Before the open, the
+probe reads at most the 30 bytes of the longest `CURRENT`, opened without
+blocking and checked as a regular file through the open handle, and requires
+that it name a `MANIFEST-<n>` that is a regular file, following links. A
+`CURRENT` that names anything else, or a manifest that is not a regular file,
+is a permanent error, so the probe never opens a FIFO or device in their
+place. A missing manifest, or a link to one, is transient. A directory whose
 `CURRENT` file is gone but that still holds a numbered RocksDB file, a
 `MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.log`, or `<n>.blob`
-regular file, is an incomplete store. The read-only open reports it as a
-permanent read error, never as unrecognized. When `CURRENT` there is not a
-regular file, the probe stops with a permanent error before the open, so it
-never opens a FIFO or device. A journal,
+regular file, directly or through a link, is an incomplete store. The
+read-only open reports it as a permanent read error, never as unrecognized. A
+numbered link there whose target is missing is a transient read error naming
+the link. When `CURRENT` there is not a regular file, the probe stops with a
+permanent error before the open. A journal,
 readable or not, is 1.x metadata, so a journal without a header is the
 `missing_header` header defect and keeps its journal state, whatever
 `store_control` record the store also holds. With neither key, a
@@ -1125,11 +1147,11 @@ incomplete, or unsupported one, is an error and never an observation;
 bounded retry can help. Only a short list is transient: an interrupted,
 timed-out, would-block, or busy filesystem call, a symbolic link whose target
 is missing, a busy, timed-out, or try-again RocksDB status, and a
-`MANIFEST-*` or table file RocksDB reports missing. A live writer deletes its
-previous manifest once `CURRENT` names the next one, and deletes the table
-files its compaction replaced, so a probe beside it can lose that race. A
-manifest, table file, or link target that is gone for good fails the same
-way, so a caller retries a fixed number of times and then reports the
+`MANIFEST-*`, table, or numbered `<n>.log` file RocksDB reports missing. A
+live writer deletes its previous manifest once `CURRENT` names the next one,
+deletes the table files its compaction replaced, and deletes a log once a
+flush covers it, so a probe beside it can lose that race. A manifest, table,
+log, or link target that is gone for good fails the same way, so a caller retries a fixed number of times and then reports the
 failure as permanent. Everything else stops the caller, including corruption,
 an invalid or unsupported format, a denied permission on the path or on
 `CURRENT` or the manifest, a filesystem loop, a path component of the wrong

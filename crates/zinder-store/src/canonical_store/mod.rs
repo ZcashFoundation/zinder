@@ -1371,7 +1371,7 @@ fn is_transient_rocksdb_status(kind: &rust_rocksdb::ErrorKind, message: &str) ->
         rust_rocksdb::ErrorKind::Busy
             | rust_rocksdb::ErrorKind::TimedOut
             | rust_rocksdb::ErrorKind::TryAgain
-    ) || crate::kv::is_missing_manifest_or_table_file_status(kind, message)
+    ) || crate::kv::is_missing_rotated_file_status(kind, message)
 }
 
 impl CanonicalStoreError {
@@ -1396,12 +1396,13 @@ impl CanonicalStoreError {
     /// Only these are transient: an interrupted, timed-out, would-block, or
     /// busy filesystem call; a symbolic link whose target is missing, as when
     /// its volume is not mounted yet; a busy, timed-out, or try-again
-    /// `RocksDB` status; and a `MANIFEST-*` or table file that `RocksDB`
-    /// reports missing. A live writer deletes its previous manifest once
-    /// `CURRENT` names the next one and deletes the table files its
-    /// compaction replaced, so a read-only open beside it can lose that race
-    /// and succeed on the next attempt. The same failures also report a link
-    /// target, manifest, or table file that is gone for good, and one failure
+    /// `RocksDB` status; and a `MANIFEST-*`, table, or numbered write-ahead
+    /// log file that `RocksDB` reports missing. A live writer deletes its
+    /// previous manifest once `CURRENT` names the next one, deletes the table
+    /// files its compaction replaced, and deletes a log once a flush covers
+    /// it, so a read-only open beside it can lose that race and succeed on
+    /// the next attempt. The same failures also report a link target,
+    /// manifest, table, or log file that is gone for good, and one failure
     /// cannot tell the two apart. A caller therefore retries a small, fixed
     /// number of times and then reports the failure as permanent.
     ///
