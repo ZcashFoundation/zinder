@@ -283,15 +283,51 @@ class Selection(unittest.TestCase):
     def test_target_specific_sources_select_packaging(self):
         source = "crates/zinder-client/src/allocator.rs"
         test = "crates/zinder-client/tests/integration/allocator.rs"
-        for marker in ('#[cfg(target_os = "linux")]', "#[cfg(all(unix, not(miri)))]",
-                       'unsafe extern "C" { fn f(); }', "if cfg!(windows) {}"):
+        for marker in (
+            '#[cfg(target_os = "linux")]', "#[cfg(all(unix, not(miri)))]",
+            '#[cfg(all(feature = "x", unix))]', '#[cfg_attr(unix, allow(dead_code))]',
+            'if cfg!(any(feature = "x",\n    windows)) {}',
+            'unsafe extern "C" { fn f(); }', "if cfg!(windows) {}",
+            "fn identity(stat: &rustix::fs::Stat) {}", "use std::os::unix::fs::MetadataExt;",
+        ):
             with self.subTest(marker=marker):
                 repo = self.fixture({source: "pub fn edited() {}\n"}, {source: marker})
                 self.assert_selected(repo, {"rust", "policy", "nodes", "packaging"})
+        self.assert_selected(self.fixture({source: "use rustix::fs::Stat;"}),
+                             {"rust", "policy", "nodes", "packaging"})
+        self.assert_selected(self.fixture({source: "fn scan(bytes: &[u8]) { bytes.windows(2); }"}),
+                             {"rust", "policy", "nodes"})
         self.assert_selected(self.fixture({source: None}, {source: "#[cfg(target_arch = \"x86_64\")]"}),
                              {"rust", "policy", "nodes", "packaging"})
         self.assert_selected(self.fixture({test: "edited"}, {test: '#[cfg(target_os = "macos")]'}),
                              {"rust", "policy", "nodes"})
+
+    def test_platform_gates_apply_to_the_declared_module_and_its_descendants(self):
+        src = "crates/zinder-client/src"
+        parent = f"{src}/spent_outputs.rs"
+        child = f"{src}/spent_outputs/pacing.rs"
+        sibling = f"{src}/spent_outputs/reader.rs"
+        base = {
+            f"{src}/lib.rs": "mod spent_outputs;",
+            parent: '#[cfg(target_os = "linux")]\nmod pacing;\nmod reader;',
+            child: "mod nested;\nfn initial() {}",
+            sibling: "fn read() {}",
+        }
+        code = {"rust", "policy", "nodes"}
+        for change in ({child: "fn updated() {}"}, {child: None},
+                       {f"{src}/spent_outputs/pacing/nested.rs": "fn added() {}"}):
+            with self.subTest(change=change):
+                self.assert_selected(self.fixture(change, base), code | {"packaging"})
+        self.assert_selected(self.fixture({sibling: "fn edited() {}"}, base), code)
+        gated_file = base | {parent: "#![cfg(unix)]\nmod pacing;\nmod reader;"}
+        self.assert_selected(self.fixture({sibling: "fn edited() {}"}, gated_file), code | {"packaging"})
+
+        for root in ("lib.rs", "main.rs", "outer/mod.rs"):
+            directory = (Path(src) / root).parent
+            with self.subTest(root=root):
+                gate = '#[cfg(all(feature = "x", unix))]\n#[allow(dead_code)]\npub(crate) mod gated;'
+                repo = self.fixture({f"{directory}/gated/mod.rs": "fn added() {}"}, {f"{src}/{root}": gate})
+                self.assert_selected(repo, code | {"packaging"})
 
     def test_cpu_parity_follows_normal_dependencies(self):
         client = "crates/zinder-client/src/lib.rs"

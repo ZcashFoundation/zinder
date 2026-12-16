@@ -38,10 +38,13 @@ PACKAGED_SOURCE = re.compile(
     r"|(crates|services|tools)/.+\.(c|cc|cpp|h|hpp|s|S|asm)"
 )
 TARGET_SPECIFIC = re.compile(
-    r"\btarget_(arch|os|env|family|feature|vendor|pointer_width|endian)\b"
-    r"|\bcfg!?\(\s*((all|any|not)\(\s*)*(unix|windows)\b"
+    r"\btarget_(arch|os|env|family|feature|vendor|pointer_width|endian|abi|has_atomic)\b"
+    r"|\bcfg(?:_attr|!)?\s*\([^\];{}]*\b(?:unix|windows)\b"
+    r"|\b(?:rustix|libc|winapi|windows_sys|os|arch)\s*::"
     r'|\basm!|\bextern\s+"C"|#\[link\b'
 )
+GATED_MODULE = re.compile(r"(#\s*\[\s*cfg(?:_attr)?\b[^;{}]*?)\bmod\s+(\w+)\s*[;{]")
+INNER_CFG = re.compile(r"#!\s*\[\s*cfg(?:_attr)?\b[^\]]*\]")
 NODES = (
     "crates/**", "services/**", ".config/nextest.toml", "deploy/systemd/**",
     "deploy/zakura/**", "deploy/zebra/**",
@@ -230,14 +233,40 @@ def is_doc(path):
     return matches(path, DOCS) and not matches(path, NOT_DOCS) or path == ".changes/README.md"
 
 
-def target_specific(repo, base, head, path, status):
-    if not re.fullmatch(r"(crates|services|tools)/[^/]+/src/.+\.rs", path):
+def target_specific(repo, rev, paths):
+    """Check source markers and the declarations of each enclosing Rust module."""
+    parents = {}
+    for path in paths:
+        if not re.fullmatch(r"(crates|services|tools)/[^/]+/src/.+\.rs", path):
+            continue
+        if TARGET_SPECIFIC.search(git(repo, "show", f"{rev}:{path}")):
+            return True
+
+        # Both foo.rs and foo/mod.rs can declare children under foo/.
+        parts = path.removesuffix("/mod.rs").removesuffix(".rs").split("/")
+        for i in range(3, len(parts)):
+            directory = "/".join(parts[:i])
+            if i == 3:
+                candidates = (f"{directory}/lib.rs", f"{directory}/main.rs")
+            else:
+                candidates = (f"{directory}.rs", f"{directory}/mod.rs")
+            for parent in candidates:
+                parents.setdefault(parent, set()).add(parts[i])
+
+    if not parents:
         return False
-    versions = {"A": (head,), "D": (base,), "M": (base, head)}
-    return any(TARGET_SPECIFIC.search(git(repo, "show", f"{rev}:{path}")) for rev in versions[status])
+    present = git(repo, "--literal-pathspecs", "ls-tree", "-z", "--name-only", rev, "--", *parents)
+    for parent in filter(None, present.split("\0")):
+        source = git(repo, "show", f"{rev}:{parent}")
+        if any(TARGET_SPECIFIC.search(attr) for attr in INNER_CFG.findall(source)):
+            return True
+        for attributes, name in GATED_MODULE.findall(source):
+            if name in parents[parent] and TARGET_SPECIFIC.search(attributes):
+                return True
+    return False
 
 
-def file_needs(repo, base, head, path, status, cpu_dirs):
+def file_needs(path, cpu_dirs):
     """The jobs a changed non-documentation file selects."""
     if fnmatchcase(path, NOTES):
         return set()
@@ -248,8 +277,7 @@ def file_needs(repo, base, head, path, status, cpu_dirs):
     needs = {"rust", "policy"}
     if matches(path, BUILD):
         needs |= {"packaging", "nodes", "cpu"}
-    if (matches(path, PACKAGING) or PACKAGED_SOURCE.fullmatch(path)
-            or target_specific(repo, base, head, path, status)):
+    if matches(path, PACKAGING) or PACKAGED_SOURCE.fullmatch(path):
         needs.add("packaging")
     if path.endswith(".md"):
         return needs
@@ -276,14 +304,20 @@ def select(repo, base, head):
     consumers = doc_consumers(repo, head, [path for path in docs if path not in ROOT_DOCS])
     cpu_dirs = cpu_crates(repo, head)
     needs = set()
-    for path, status in changes.items():
+    for path in changes:
         if path in ROOT_DOCS:
             needs |= ROOT_DOCS[path]
         elif path in consumers:
             for consumer in consumers[path]:
                 needs |= consumer_needs(consumer)
         else:
-            needs |= file_needs(repo, base, head, path, status, cpu_dirs)
+            needs |= file_needs(path, cpu_dirs)
+    if "packaging" not in needs:
+        for rev, absent in ((base, "A"), (head, "D")):
+            paths = (path for path, status in changes.items() if status != absent)
+            if target_specific(repo, rev, paths):
+                needs.add("packaging")
+                break
     return needs
 
 
