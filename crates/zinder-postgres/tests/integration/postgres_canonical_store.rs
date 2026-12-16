@@ -50,6 +50,7 @@ mod mempool_membership;
 mod reorg_window_admission;
 mod replay_facts_batch;
 mod replica_admission;
+mod schema_inspection;
 mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;

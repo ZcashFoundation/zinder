@@ -1281,6 +1281,88 @@ The displaced-block summary stores coinbase outputs in a single ordered list
 of output indices, amounts, and tagged locks. Each lock carries the script
 bytes or the post-quantum format, scheme, and commitment.
 
+### PostgreSQL schema admission inspection
+
+`inspect_canonical_store(&PostgresPoolConfig)` and
+`PostgresProbePool::inspect_canonical_store()` report a canonical schema as a
+`StoreObservation` for [header admission](#header-admission).
+`canonical_schema_support()` gives this binary's support: the 1.x baseline,
+with no steps. Today no runtime, owner job, or CLI calls these functions, and
+no release provisions the header table or the ledger. The readers and writers
+above still check `store_metadata.schema_version`. The tables below are the
+shape that 1.x owner provisioning must create and that inspection reads now.
+
+Inspection runs in one repeatable-read, read-only transaction. It reads the
+system catalogs, the header table, and the ledger. It never takes the writer
+lease, runs DDL, writes a row, or reads writer control records.
+
+The header table `store_header` holds one row. The ledger
+`schema_migrations` holds one row per schema step. Inspection matches each
+column by name and catalog type and ignores added columns:
+
+| Table | Column | Type | Meaning |
+| --- | --- | --- | --- |
+| `store_header` | `identity` | `text` | Store lineage, such as `canonical`. |
+| `store_header` | `network` | `text` | Zinder-native chain name. |
+| `store_header` | `schema_version` | `integer` | The store's schema, S. |
+| `store_header` | `compat_floor` | `integer` | The compatibility floor, F. |
+| `schema_migrations` | `from_schema`, `to_schema` | `integer` | The step's source and target schema. |
+| `schema_migrations` | `compat_floor` | `integer` | The floor the store records when the step finishes. |
+| `schema_migrations` | `step_checksum` | `bytea` | The step definition's 32-byte checksum. |
+| `schema_migrations` | `completed_units`, `total_units` | `bigint` | Progress. Both are null, or both are set. |
+| `schema_migrations` | `finished_at` | `timestamp with time zone` | Null while the step is unfinished. |
+
+Inspection classifies the schema in this order:
+
+1. A missing schema, or one with no relation, function, or type, is `Empty`.
+2. A schema with no relation named `store_header` or `schema_migrations` is
+   `PreBaseline` when it has a 0.x `store_metadata` table with
+   `canonical_identity`, `schema_version`, and `network` columns. Any other
+   schema is `Unrecognized`.
+3. A relation of any kind named `store_header` or `schema_migrations` marks a
+   1.x store, even beside a 0.x `store_metadata` table. Such a store is
+   `Unrecognized` when `store_header` is not a table, lacks a header column,
+   or holds zero or two rows.
+4. A header row that fails `StoreHeader::from_postgres_row` is
+   `InvalidHeader` with its first defect.
+5. A valid header is reported as `Header`, whatever its identity. The
+   decision then refuses a derived or foreign-network header with
+   `check_store_path` before it reads any journal. A derived header reports
+   no journal. If a ledger relation exists beside it, the journal is
+   unreadable.
+6. A canonical header without a `schema_migrations` table that has the
+   ledger columns has an unreadable journal. The store refuses with
+   `MIGRATION_IN_PROGRESS` and `recover_journal`.
+
+For a canonical header, inspection reads the whole ledger and checks it.
+The journal is unreadable when any of these holds:
+
+- A row has a null or out-of-range schema, `from_schema` not below
+  `to_schema`, a floor above `to_schema`, a checksum that is not exactly 32
+  bytes, or progress that is one-sided, negative, or past its total.
+- A finished row's progress is not complete.
+- The finished rows do not form one contiguous chain. A duplicate, gap, or
+  overlap breaks the chain, and so does a floor that decreases.
+- The last finished row does not end at the header's S and F.
+- More than one row is unfinished.
+
+A store the owner provisioned directly at its schema has no finished rows,
+and that is valid at any schema. One well-formed unfinished row is reported
+as the recorded journal. The decision refuses it as inconsistent with the
+header when it does not continue S and F. Because the finished history ends
+at the header, that check also covers an unfinished row that repeats or
+skips history.
+
+Every read is bounded. Header text is read up to 64 characters, which is
+longer than every known name. The ledger read returns at most S + 1 rows,
+because a consistent ledger holds at most S − 1 finished rows and one
+unfinished row. A checksum is fetched only when it is exactly 32 bytes.
+
+The inspecting role needs `USAGE` on the schema and `SELECT` on
+`store_header` and `schema_migrations`. Every role can read the catalogs. A
+missing grant or any other read failure is a `PostgresStoreError`, never an
+observation.
+
 ### PostgreSQL spent outputs
 
 The `block_spent_output` table holds the [spent-output](#spent-outputs) row of
