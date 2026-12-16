@@ -114,8 +114,8 @@ def find_step(lines, name, job_name):
         raise SelectionError(f"step {name!r} must run in {job_name}")
     job = lines[jobs[-1]:block_end(lines, jobs[-1], 2)]
     conditions = [line for key, line in mapping_fields(job, 4) if key in {"if", "continue-on-error"}]
-    required = [] if job_name == "dependencies" else ["    if: needs.changes.outputs.rust_needed == 'true'"]
-    if conditions != required:
+    scope = "policy" if job_name == "dependencies" else "rust"
+    if conditions != [f"    if: needs.changes.outputs.{scope}_needed == 'true'"]:
         raise SelectionError(f"job {job_name} must keep its CI scope and fail on errors")
     return step, job
 

@@ -1,5 +1,6 @@
 """Run CI selection against real PR merge commits and shallow checkouts."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,12 @@ import textwrap
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("ci-pr-scope.py")
-ALL = {"rust", "packaging", "nodes", "darkside"}
+ALL = {"rust", "packaging", "nodes", "darkside", "cpu", "policy"}
+# What a non-PR event, or a push without a complete diff, runs.
+MAIN = {"rust", "cpu", "policy"}
+PREP = {"rust", "packaging", "policy"}
 ROOT = """[workspace]
-members = ["crates/zinder-core", "crates/zinder-proto", "crates/zinder-client"]
+members = ["crates/zinder-core", "crates/zinder-proto", "crates/zinder-client", "crates/zinder-runtime"]
 [workspace.package]
 version = "0.40.0"
 [workspace.dependencies]
@@ -37,6 +41,16 @@ dependencies = ["zinder-core", "zinder-proto"]
 name = "zinder-proto"
 version = "0.40.0"
 dependencies = ["zinder-core"]
+[[package]]
+name = "zinder-runtime"
+version = "0.40.0"
+dependencies = ["zinder-core"]
+"""
+RUNTIME = """[package]
+name = "zinder-runtime"
+version.workspace = true
+[dependencies]
+zinder-core.workspace = true
 """
 BASE = {
     "Cargo.toml": ROOT,
@@ -46,6 +60,8 @@ BASE = {
     "crates/zinder-core/Cargo.toml": '[package]\nname = "zinder-core"\n',
     "crates/zinder-core/src/lib.rs": "pub fn f() {}\n",
     "crates/zinder-core/tests/integration/wire.rs": "fn original() {}\n",
+    "crates/zinder-runtime/Cargo.toml": RUNTIME,
+    "crates/zinder-runtime/src/lib.rs": "pub fn g() {}\n",
 }
 for crate in ("zinder-client", "zinder-proto"):
     BASE[f"crates/{crate}/Cargo.toml"] = f"""[package]
@@ -54,6 +70,17 @@ version.workspace = true
 [dependencies]
 zinder-core = {{ version = "0.40.0", path = "../zinder-core" }}
 """
+# Files that read, or only mention, documentation.
+CONSUMERS = {
+    "crates/zinder-proto/tests/integration/docs.rs":
+        'const DOC: &str = include_str!("../../../../docs/runbooks/testing.md");\n',
+    "scripts/check-metrics.py": 'text = (ROOT / "docs/reference/metrics.md").read_text()\n',
+    ".github/workflows/live-tests.yml": "      - run: scripts/check.sh docs/runbooks/live.md\n",
+    "scripts/release-wallet-tests.py": 'runbook = "scripts/release-wallet-roundtrip.md"\n',
+    "crates/zinder-client/src/doc.rs": "//! See docs/architecture/overview.md.\n",
+    "scripts/hint.sh": 'echo "see docs/reference/links.md#anchor"\n# reads docs/reference/commented.md\n',
+    "scripts/build-docs-site.sh": "cp docs/SUMMARY.md docs/runbooks/site-only.md out/\n",
+}
 
 
 def git(repo, *args):
@@ -84,8 +111,16 @@ def prepare(version="0.40.1"):
     }
 
 
+def load_selector():
+    spec = importlib.util.spec_from_file_location("ci_pr_scope", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Selection(unittest.TestCase):
     def fixture(self, changes, base=None):
+        """A PR test merge of one commit per `changes` mapping onto `base`."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         repo = Path(tmp.name) / "repo"
@@ -95,27 +130,37 @@ class Selection(unittest.TestCase):
         git(repo, "config", "user.name", "CI Test")
         commit(repo, BASE | (base or {}))
         git(repo, "checkout", "-b", "pr")
-        commit(repo, changes)
+        for step in changes if isinstance(changes, list) else [changes]:
+            commit(repo, step)
         git(repo, "checkout", "main")
         git(repo, "merge", "--no-ff", "pr", "-m", "test merge")
         return repo
 
-    def assert_selected(self, repo, expected, event="pull_request", before=""):
+    def assert_selected(self, repo, expected, event="pull_request", before="", draft=False):
         result = subprocess.run(
             [sys.executable, "-I", str(SCRIPT)], cwd=repo, check=True,
-            env=dict(os.environ, GITHUB_EVENT_NAME=event, BEFORE=before),
+            env=dict(os.environ, GITHUB_EVENT_NAME=event, BEFORE=before, PR_DRAFT=str(draft).lower()),
             text=True, capture_output=True,
         )
+        if "rust" in expected:
+            expected = expected | {"fmt"}
         self.assertEqual(
             sorted(result.stdout.splitlines()),
-            sorted(f"{job}_needed={str(job in expected).lower()}" for job in ALL),
+            sorted(f"{job}_needed={str(job in expected).lower()}" for job in ALL | {"fmt"}),
             result.stderr,
         )
 
+    def test_only_draft_pull_requests_defer_compilation(self):
+        repo = self.fixture({"Cargo.lock": LOCK + "# change\n"})
+        self.assert_selected(repo, {"fmt"}, draft=True)
+        self.assert_selected(repo, ALL)
+        self.assert_selected(repo, MAIN, "push", git(repo, "rev-parse", "HEAD^1"), draft=True)
+        self.assert_selected(self.fixture({"docs/SUMMARY.md": "index"}), set(), draft=True)
+
     def test_release_preparation_and_shallow_history(self):
         repo = self.fixture(prepare())
-        self.assert_selected(repo, {"rust"})
-        for depth, expected in ((2, {"rust"}), (1, ALL)):
+        self.assert_selected(repo, PREP)
+        for depth, expected in ((2, PREP), (1, ALL)):
             shallow = repo.parent / str(depth)
             git(repo, "clone", f"--depth={depth}", repo.as_uri(), str(shallow))
             self.assert_selected(shallow, expected)
@@ -125,7 +170,7 @@ class Selection(unittest.TestCase):
 
     def test_graduating_prerelease(self):
         path = ".changes/v0.41.0-rc.1.md"
-        self.assert_selected(self.fixture(prepare("0.41.0") | {path: None}, {path: "RC"}), {"rust"})
+        self.assert_selected(self.fixture(prepare("0.41.0") | {path: None}, {path: "RC"}), PREP)
 
     def test_preparation_with_other_changes(self):
         prep = prepare()
@@ -144,50 +189,205 @@ class Selection(unittest.TestCase):
                 self.assert_selected(self.fixture(prep | {path: contents}), ALL)
 
     def test_path_selection(self):
+        code = {"rust", "policy"}
         for path, expected in (
-            ("deploy/Dockerfile", {"rust", "packaging"}),
-            ("deploy/zebra/regtest.toml", {"rust", "nodes"}),
-            ("scripts/verify-nu8-regtest.sh", {"rust", "nodes"}),
-            ("scripts/load-nu8-regtest-chain.sh", {"rust", "nodes"}),
+            # Documentation and release notes that no check reads.
             ("docs/architecture/wallet.md", set()),
-            ("docs/runbooks/testing.md", {"rust"}),
-            ("README.md", {"packaging"}),
+            ("docs/adrs/0099-new.md", set()),
+            ("docs/SUMMARY.md", set()),
+            ("docs/runbooks/testing.md", set()),
+            ("docs/architecture/diagram.svg", set()),
+            ("site/index.html", set()),
+            ("book.toml", set()),
+            ("book-assets/docs.css", set()),
+            ("scripts/wallet-clients/roundtrip.md", set()),
+            ("deploy/storage-benchmark.md", set()),
+            ("AGENTS.md", set()),
+            ("CLAUDE.md", set()),
+            (".changes/README.md", set()),
+            (".changes/unreleased/added-1.yaml", set()),
+            ("README.md", {"policy"}),
+            # Release and pull request metadata that tooling reads.
+            ("CHANGELOG.md", code),
+            (".changes/header.tpl.md", code),
+            (".changes/v0.40.1.md", code),
+            (".changie.yaml", code),
+            (".github/pull_request_template.md", {"policy"}),
+            ("clippy.toml", code),
+            # Ordinary Rust leaves the platform archives to the nightly run.
+            ("services/zinder-materializer/src/lib.rs", code | {"nodes"}),
+            ("crates/zinder-client/src/lib.rs", code | {"nodes"}),
+            ("crates/zinder-core/src/lib.rs", code | {"nodes", "cpu"}),
+            ("crates/zinder-runtime/src/pasta.rs", code | {"nodes", "cpu"}),
+            ("crates/zinder-core/tests/integration/wire.rs", code | {"nodes"}),
+            ("crates/zinder-core/benches/hash.rs", code | {"nodes"}),
+            ("services/zinder-ingest/tests/live/basic.rs", code | {"nodes"}),
+            ("crates/zinder-core/tests/fixtures/helper.rs", code | {"nodes"}),
+            ("crates/zinder-proto/README.md", code),
+            ("crates/zinder-proto/proto/compat/lightwalletd/UPSTREAM.md", code),
+            # Packaging, native, and toolchain inputs.
+            ("crates/zinder-client/Cargo.toml", code | {"nodes", "packaging"}),
+            ("crates/zinder-core/Cargo.toml", code | {"nodes", "packaging", "cpu"}),
+            ("crates/zinder-core/build.rs", code | {"nodes", "packaging", "cpu"}),
+            ("crates/zinder-core/src/native/hash.S", code | {"nodes", "packaging", "cpu"}),
+            ("tools/zinder-proto-codegen/src/main.rs", code | {"packaging"}),
+            ("deploy/Dockerfile", code | {"packaging"}),
+            (".github/actions/buildkit-cargo-cache/cache_key.py", code | {"packaging"}),
+            (".github/workflows/binary-archives.yml", code | {"packaging"}),
+            ("scripts/release-binary-platform.sh", code | {"packaging", "nodes"}),
+            ("scripts/build-release-binary-archive.sh", code | {"packaging", "nodes"}),
+            ("Cargo.lock", ALL),
+            ("rust-toolchain.toml", ALL),
+            (".cargo/config.toml", ALL),
+            ("Cross.toml", ALL),
             ("scripts/ci-pr-scope.py", ALL),
-            ("services/zinder-materializer/src/lib.rs", {"rust", "packaging", "nodes"}),
-            ("services/zinder/tests/integration/darkside.rs", {"rust", "nodes", "darkside"}),
-            ("crates/zinder-testkit/src/grpc_web.rs", ALL),
-            (".github/workflows/darkside-macos.yml", {"rust", "darkside"}),
-            ("crates/zinder-core/tests/integration/wire.rs", {"rust", "nodes"}),
-            ("services/zinder-ingest/tests/live/basic.rs", {"rust", "nodes"}),
-            ("crates/zinder-core/tests/fixtures/helper.rs", {"rust", "packaging", "nodes"}),
-            ("services/zinder/tests/integration/fixtures/data.rs", {"rust", "packaging", "nodes"}),
+            (".github/workflows/ci-pr.yml", ALL),
+            ("Cargo.toml", code | {"packaging", "nodes", "cpu"}),
+            # Node, Darkside, and CPU parity inputs.
+            ("deploy/zebra/regtest.toml", code | {"nodes"}),
+            ("scripts/verify-nu8-regtest.sh", code | {"nodes"}),
+            ("scripts/load-nu8-regtest-chain.sh", code | {"nodes"}),
+            (".config/nextest.toml", code | {"nodes"}),
+            ("services/zinder/tests/integration/darkside.rs", code | {"nodes", "darkside"}),
+            ("crates/zinder-testkit/src/grpc_web.rs", code | {"nodes", "darkside"}),
+            (".github/workflows/darkside-macos.yml", code | {"darkside"}),
+            ("scripts/test-lthash16-backends.sh", code | {"cpu"}),
+            ("scripts/test-changelog.sh", {"policy"}),
+            ("scripts/test-mutations.sh", {"policy"}),
+            ("scripts/wallet-clients/test-wallet-roundtrip.py", {"policy"}),
+            ("scripts/validate-deployment-admission.sh", {"policy"}),
+            ("scripts/validate-storage-benchmark-campaign.sh", code),
         ):
             with self.subTest(path=path):
-                self.assert_selected(self.fixture({path: "changed\n"}), expected)
+                # Manifests must stay parseable to reach their own selection.
+                self.assert_selected(self.fixture({path: BASE.get(path, "") + "# changed\n"}), expected)
 
-    def test_references_or_mixed_sources_keep_packaging(self):
-        test = "crates/zinder-core/tests/integration/wire.rs"
-        source = "crates/zinder-core/src/lib.rs"
-        expected = {"rust", "packaging", "nodes"}
-        for reference in (
-            '#[path = "../tests/integration/wire.rs"] mod wire;',
-            'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/integration/wire.rs"));',
-            '#[path = "../tests/integration.rs"] mod integration;',
+    def test_documents_select_the_jobs_that_read_them(self):
+        for path, expected in (
+            ("docs/runbooks/testing.md", {"rust"}),
+            ("docs/reference/metrics.md", {"policy"}),
+            ("docs/runbooks/live.md", {"policy", "nodes"}),
+            ("scripts/release-wallet-roundtrip.md", {"policy"}),
+            ("docs/architecture/overview.md", set()),
+            ("docs/reference/links.md", set()),
+            ("docs/reference/commented.md", set()),
+            ("docs/SUMMARY.md", set()),
+            ("docs/runbooks/site-only.md", set()),
         ):
-            with self.subTest(reference=reference):
-                self.assert_selected(self.fixture({test: "new"}, {source: reference}), expected)
-        self.assert_selected(self.fixture({test: "new", source: "new"}), expected)
+            with self.subTest(path=path):
+                self.assert_selected(self.fixture({path: "changed\n"}, CONSUMERS), expected)
+        # A document a check reads is still an input when it is added or deleted.
+        self.assert_selected(self.fixture({"docs/reference/metrics.md": None},
+                                          CONSUMERS | {"docs/reference/metrics.md": "old"}), {"policy"})
 
-    def test_main_skips_rust_only_for_a_complete_prose_diff(self):
-        repo = self.fixture({"AGENTS.md": "prose"})
+    def test_target_specific_sources_select_packaging(self):
+        source = "crates/zinder-client/src/allocator.rs"
+        test = "crates/zinder-client/tests/integration/allocator.rs"
+        for marker in ('#[cfg(target_os = "linux")]', "#[cfg(all(unix, not(miri)))]",
+                       'unsafe extern "C" { fn f(); }', "if cfg!(windows) {}"):
+            with self.subTest(marker=marker):
+                repo = self.fixture({source: "pub fn edited() {}\n"}, {source: marker})
+                self.assert_selected(repo, {"rust", "policy", "nodes", "packaging"})
+        self.assert_selected(self.fixture({source: None}, {source: "#[cfg(target_arch = \"x86_64\")]"}),
+                             {"rust", "policy", "nodes", "packaging"})
+        self.assert_selected(self.fixture({test: "edited"}, {test: '#[cfg(target_os = "macos")]'}),
+                             {"rust", "policy", "nodes"})
+
+    def test_cpu_parity_follows_normal_dependencies(self):
+        client = "crates/zinder-client/src/lib.rs"
+        depends = RUNTIME + 'zinder-client = { path = "../zinder-client" }\n'
+        self.assert_selected(self.fixture({client: "edited"}, {"crates/zinder-runtime/Cargo.toml": depends}),
+                             {"rust", "policy", "nodes", "cpu"})
+        for section in ("dev-dependencies", "target.'cfg(unix)'.dev-dependencies"):
+            with self.subTest(section=section):
+                manifest = RUNTIME + f'[{section}]\nzinder-client = {{ path = "../zinder-client" }}\n'
+                self.assert_selected(self.fixture({client: "edited"}, {"crates/zinder-runtime/Cargo.toml": manifest}),
+                                     {"rust", "policy", "nodes"})
+        target = RUNTIME + "[target.'cfg(unix)'.dependencies]\nzinder-client = { path = \"../zinder-client\" }\n"
+        self.assert_selected(self.fixture({client: "edited"}, {"crates/zinder-runtime/Cargo.toml": target}),
+                             {"rust", "policy", "nodes", "cpu"})
+
+    def test_mixed_and_multi_commit_changes_take_the_union(self):
+        doc, notes, code = "docs/adrs/0001.md", ".changes/unreleased/fixed-1.yaml", "crates/zinder-client/src/lib.rs"
+        self.assert_selected(self.fixture({doc: "x", notes: "kind: fixed", "README.md": "x"}), {"policy"})
+        self.assert_selected(self.fixture({doc: "x", "docs/runbooks/testing.md": "x"}, CONSUMERS), {"rust"})
+        self.assert_selected(self.fixture({doc: "x", code: "x"}), {"rust", "policy", "nodes"})
+        # The last commit holds only prose, but the merge still carries the code.
+        self.assert_selected(self.fixture([{code: "x"}, {doc: "x", notes: "kind: fixed"}]),
+                             {"rust", "policy", "nodes"})
+        self.assert_selected(self.fixture([{"Cargo.lock": LOCK + "\n"}, {"Cargo.lock": LOCK}, {doc: "x"}]), set())
+
+    def test_incomplete_data_selects_broad_coverage(self):
+        runtime = "crates/zinder-runtime/Cargo.toml"
+        for changes in (
+            {runtime: "[package"},
+            {runtime: None, "Cargo.toml": ROOT.replace(', "crates/zinder-runtime"', "")},
+            {"crates/zinder-core/Cargo.toml": "[package]\n"},
+        ):
+            with self.subTest(changes=changes):
+                self.assert_selected(self.fixture(changes), ALL)
+        repo = self.fixture({"docs/a.md": "x"}, {"docs/link.md": "old"})
+        git(repo, "checkout", "pr")
+        (repo / "docs/link.md").unlink()
+        (repo / "docs/link.md").symlink_to("a.md")
+        commit(repo, {})
+        git(repo, "checkout", "main")
+        git(repo, "merge", "--no-ff", "pr", "-m", "type change")
+        self.assert_selected(repo, ALL)
+
+    def test_main_skips_rust_only_for_a_complete_documentation_diff(self):
+        repo = self.fixture({"AGENTS.md": "prose", "docs/reference/metrics.md": "x"}, CONSUMERS)
         before = git(repo, "rev-parse", "HEAD^1")
-        self.assert_selected(repo, set(), "push", before)
-        self.assert_selected(repo, {"rust"}, "push", "0" * 40)
-        self.assert_selected(repo, {"rust"}, "workflow_dispatch")
-        self.assert_selected(repo, {"rust"}, "schedule")
+        self.assert_selected(repo, {"policy"}, "push", before)
+        self.assert_selected(repo, MAIN, "push", "0" * 40)
+        self.assert_selected(repo, MAIN, "workflow_dispatch")
+        self.assert_selected(repo, MAIN, "schedule")
         commit(repo, {"crates/zinder-core/src/lib.rs": "runtime change"})
         commit(repo, {"AGENTS.md": "more prose"})
-        self.assert_selected(repo, {"rust"}, "push", before)
+        self.assert_selected(repo, MAIN, "push", before)
+        self.assert_selected(repo, set(), "push", git(repo, "rev-parse", "HEAD^1"))
+        for path in ("crates/zinder-client/src/lib.rs", "docs/runbooks/testing.md", "Cargo.lock"):
+            with self.subTest(path=path):
+                repo = self.fixture({path: "x"}, CONSUMERS)
+                self.assert_selected(repo, MAIN, "push", git(repo, "rev-parse", "HEAD^1"))
+        repo = self.fixture(prepare())
+        self.assert_selected(repo, MAIN, "push", git(repo, "rev-parse", "HEAD^1"))
+
+
+class History(unittest.TestCase):
+    """Replays merged pull requests from this repository's main history."""
+
+    COMMITS = {
+        # ADRs and the book index.
+        "152e4e3b24066a7c0c716748cf22e93063200b04": set(),
+        # Release notes only.
+        "59fc85332d739b68ba70d44886cc2f115373e330": set(),
+        # Runbook and reference pages with a script-checked runtime pin.
+        "7ab38d91f3caf737b59c1f52d86d8f8cceae12f0": {"policy"},
+        # Protocol provenance a Rust test reads, beside a reference page.
+        "206ec92798dd22289b0a37473ed76043e2b9a2fa": {"rust", "policy"},
+        # Deployment profiles and configuration reference.
+        "547e0cfbfd11154cc699cfaca7f06cf7fef03b5e": {"rust", "policy"},
+        # Version-only release preparation.
+        "d9fceb301d66c332cd526d8d865a87d8cfdd40fc": PREP,
+        # A Rust contract test, NGINX configuration, and a runbook.
+        "5eb49437a4574509028f3241c7c79d8e14a671dc": {"rust", "policy", "nodes"},
+        # Store sources in the CPU parity dependency closure.
+        "013480afa2a9e418c3906a3288a2495fe0add24b": {"rust", "policy", "nodes", "cpu"},
+        # Code with a lockfile change.
+        "41ab761931438ab7e70c60e928126eda07087aa6": ALL,
+    }
+
+    def test_merged_pull_requests(self):
+        repo = SCRIPT.parents[1]
+        selector = load_selector()
+        for commit_id, expected in self.COMMITS.items():
+            with self.subTest(commit=commit_id):
+                present = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{commit_id}^1^{{commit}}"],
+                                         cwd=repo, capture_output=True)
+                if present.returncode != 0:
+                    self.skipTest("the checkout lacks the main history")
+                self.assertEqual(selector.select(repo, f"{commit_id}^", commit_id), expected)
 
 
 class Gate(unittest.TestCase):
@@ -197,10 +397,14 @@ class Gate(unittest.TestCase):
         script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
         needs = {
             "changes": {"result": "success", "outputs": {
-                "rust_needed": "true", "packaging_needed": "false",
+                "fmt_needed": "true", "rust_needed": "true", "packaging_needed": "false",
                 "nodes_needed": "true", "darkside_needed": "false",
+                "cpu_needed": "true", "policy_needed": "true",
             }},
             "dependencies": {"result": "success"},
+            "fmt": {"result": "success"},
+            "pasta-parity": {"result": "success"},
+            "lthash16-parity": {"result": "success"},
             "vendored-proto": {"result": "success"},
             "sdk-packages": {"result": "success"},
             "binary-archives": {"result": "skipped"},
@@ -217,10 +421,26 @@ class Gate(unittest.TestCase):
 
         self.assertTrue(passes(needs))
         for job, result in (("live-tests", "skipped"), ("parity-compat", "cancelled"),
+                            ("pasta-parity", "skipped"), ("lthash16-parity", "failure"),
+                            ("dependencies", "skipped"), ("vendored-proto", "cancelled"),
                             ("sdk-packages", "failure"), ("binary-archives", "success"),
                             ("darkside-macos", "failure"), ("changes", "success")):
             with self.subTest(job=job):
                 self.assertFalse(passes(needs | {job: {"result": result}}))
+
+        # A draft can format code without running the workspace tests.
+        outputs = needs["changes"]["outputs"]
+        for flag in outputs:
+            outputs[flag] = "true" if flag == "fmt_needed" else "false"
+        for job in needs.keys() - {"changes", "fmt"}:
+            needs[job]["result"] = "skipped"
+        self.assertTrue(passes(needs))
+        self.assertFalse(passes(needs | {"fmt": {"result": "skipped"}}))
+        outputs["fmt_needed"] = "false"
+        needs["fmt"]["result"] = "skipped"
+        self.assertTrue(passes(needs))
+        del outputs["cpu_needed"]
+        self.assertFalse(passes(needs))
 
 
 if __name__ == "__main__":

@@ -162,7 +162,7 @@ validate_compose_open_file_limits() {
 if [[ -n "$ci_pr_workflow" ]]; then
   [[ -r "$ci_pr_workflow" ]] || usage
   ci_gate="$(sed -n '/^  ci-gate:$/,/^    runs-on:/p' "$ci_pr_workflow")"
-  for job in sdk-packages dependencies binary-archives live-tests parity-compat darkside-macos; do
+  for job in changes fmt lint test-build pasta-parity lthash16-parity vendored-proto sdk-packages dependencies binary-archives live-tests parity-compat darkside-macos; do
     if ! grep -Fxq "      - $job" <<< "$ci_gate"; then
       echo "CI admission rejected: retain SDK, deployment, archive, and node checks in ci gate" >&2
       exit 1
@@ -177,6 +177,20 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fq 'uses: ./.github/workflows/parity-compat.yml' "$ci_pr_workflow" \
     || ! grep -Fq 'uses: ./.github/workflows/darkside-macos.yml' "$ci_pr_workflow"; then
     echo "CI admission rejected: retain SDK and deployment validation and the scoped archive and node checks" >&2
+    exit 1
+  fi
+  ci_changes="$(sed -n '/^  changes:$/,/^  binary-archives:$/p' "$ci_pr_workflow")"
+  # shellcheck disable=SC2016
+  if ! grep -Fq 'ready_for_review' "$ci_pr_workflow" \
+    || ! grep -Fq 'converted_to_draft' "$ci_pr_workflow" \
+    || ! grep -Fxq '          PR_DRAFT: ${{ github.event.pull_request.draft }}' <<< "$ci_changes" \
+    || ! grep -Fq "github.event.pull_request.draft && 'draft checks' || 'ci gate'" <<< "$ci_gate" \
+    || ! grep -Fxq "          scripts/validate-changelog.sh \\" <<< "$ci_changes" \
+    || ! grep -Fxq "            pr \\" <<< "$ci_changes" \
+    || ! grep -Fxq "          scripts/test-mutations.sh \\" "$ci_pr_workflow" \
+    || ! grep -Fq 'echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"' "$ci_pr_workflow" \
+    || [[ "$(grep -Fc "    if: needs.changes.outputs.cpu_needed == 'true'" "$ci_pr_workflow")" -ne 2 ]]; then
+    echo "CI admission rejected: retain draft promotion, release note preflight, archive reuse, mutation selection, and both CPU checks" >&2
     exit 1
   fi
   if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \
@@ -397,6 +411,10 @@ if [[ -n "$build_images_workflow" ]]; then
     || ! grep -Fq 'run: bash scripts/test-deployment-admission.sh' "$build_images_workflow" \
     || ! grep -Fxq '        run: scripts/test-runtime-images.sh "$PLATFORM_REF" "$IMAGE_TAG"' "$build_images_workflow" \
     || ! grep -Fxq '        run: scripts/test-runtime-images.sh "$PLATFORM_REF" "$IMAGE_TAG" "$RUNNER_TEMP/binary-export"' "$archive_workflow" \
+    || ! grep -Fq 'ready_for_review' "$build_images_workflow" \
+    || ! grep -Fxq '  schedule:' "$archive_workflow" \
+    || ! grep -Fq "github.event_name == 'schedule' && github.ref == 'refs/heads/main' && matrix.platform.cpu_baseline == 'x86-64'" "$archive_workflow" \
+    || ! grep -Fq 'cache-scope: ${{ matrix.platform.cpu_baseline }}' "$archive_workflow" \
     || ! grep -Fq 'mode: lookup' "$archive_workflow" \
     || ! grep -Fq "steps.cache-lookup.outputs.cache-hit != 'true'" "$archive_workflow" \
     || ! grep -Fq 'deploy/release-images.json' "$runtime_smoke" \
@@ -1072,7 +1090,6 @@ EOF
   comparison_job="$(release_job_body compare-binaries)"
   image_job="$(release_job_body images)"
   binary_archive_job="$(release_job_body binary-archives)"
-  collected_binary_job="$(release_job_body collect-binary-assets)"
   prepare_release_job="$(release_job_body prepare-release)"
   publish_release_job="$(release_job_body publish-release)"
   assemble_release_job="$(release_job_body assemble-and-sign)"
@@ -1093,7 +1110,7 @@ EOF
   # These literals are workflow expressions and shell variables being inspected.
   # shellcheck disable=SC2016
   if [[ -z "$compile_job" || -z "$reproduction_job" || -z "$comparison_job" ]] \
-    || [[ -z "$image_job" || -z "$binary_archive_job" || -z "$collected_binary_job" ]] \
+    || [[ -z "$image_job" || -z "$binary_archive_job" ]] \
     || [[ "$(grep -Fc -- '--no-cache' <<< "$compile_job")" -ne 1 ]] \
     || [[ "$(grep -Fc -- '--no-cache' <<< "$reproduction_job")" -ne 1 ]] \
     || [[ "$(grep -Fc -- '--target release-binaries' <<< "$compile_job")" -ne 1 ]] \
@@ -1141,10 +1158,12 @@ EOF
     || ! grep -Fq 'name: release-build-${{ matrix.platform }}' <<< "$binary_archive_job" \
     || [[ "$(grep -Fc 'uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2' <<< "$binary_archive_job")" -ne 2 ]] \
     || ! grep -Eq '^[[:space:]]+- images$' <<< "$merge_job" \
-    || ! grep -Eq '^[[:space:]]+- binary-archives$' <<< "$collected_binary_job" \
-    || ! grep -Fq 'spdx.json' <<< "$collected_binary_job" \
-    || ! grep -Eq '^[[:space:]]+- collect-binary-assets$' <<< "$assemble_release_job" \
-    || ! grep -Fq 'name: release-binary-assets' <<< "$assemble_release_job" \
+    || ! grep -Eq '^[[:space:]]+- binary-archives$' <<< "$assemble_release_job" \
+    || ! grep -Fxq '          pattern: release-build-*' <<< "$assemble_release_job" \
+    || ! grep -Fq 'cp -- "${candidate}.tar.gz" "${candidate}.spdx.json" dist/release-assets/' <<< "$assemble_release_job" \
+    || ! grep -Fq 'scripts/check-release-sbom.sh "$sbom"' <<< "$assemble_release_job" \
+    || ! grep -Fq 'wait "$pid" || failed=1' <<< "$assemble_release_job" \
+    || ! grep -Fq '(( failed == 0 )) || exit 1' <<< "$assemble_release_job" \
     || ! grep -Eq '^[[:space:]]+- assemble-and-sign$' <<< "$prepare_release_job" \
     || ! grep -Fq 'name: Checkout validated commit' <<< "$prepare_release_job" \
     || ! grep -Fq 'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1' \
@@ -1369,7 +1388,8 @@ EOF
   if ! grep -Fq 'GH_REPO: ${{ github.repository }}' <<< "$publish_release_job" \
     || ! grep -Fq '.isImmutable == true' <<< "$verify_release_job" \
     || ! grep -Fq 'gh release verify "$RELEASE_TAG"' <<< "$verify_release_job" \
-    || ! grep -Fq 'gh release verify-asset "$RELEASE_TAG" "$asset"' <<< "$verify_release_job" \
+    || ! grep -Fq 'find dist -maxdepth 1 -type f -print0' <<< "$verify_release_job" \
+    || ! grep -Fxq '            | xargs -0 -n 1 -P 4 gh release verify-asset "$RELEASE_TAG"' <<< "$verify_release_job" \
     || ! grep -Fq 'cosign verify' <<< "$promote_latest_job" \
     || ! grep -Fq 'gh attestation verify' <<< "$promote_latest_job" \
     || ! grep -Fq -- '--cert-identity "$certificate_identity"' \

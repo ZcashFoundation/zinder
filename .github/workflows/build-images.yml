@@ -1,9 +1,10 @@
 name: build-images
 
-# Ordinary PRs smoke-test the compiled archive binaries in binary-archives.
+# Packaging PRs smoke-test the compiled archive binaries in binary-archives.
 # Exercise the Dockerfile's source path directly when the build or deployment changes.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "rust-toolchain.toml"
       - ".dockerignore"
@@ -59,7 +60,7 @@ jobs:
     name: build runtime images (${{ matrix.platform.name }})
     needs: verify
     if: >-
-      !cancelled() && (needs.verify.result == 'success' ||
+      !cancelled() && !github.event.pull_request.draft && (needs.verify.result == 'success' ||
       (github.event_name != 'workflow_dispatch' && needs.verify.result == 'skipped'))
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 45

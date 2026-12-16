@@ -332,9 +332,12 @@ usable while their artifacts are available.
    ARM64 image once. After both jobs finish, the assembly job checks that
    the indexes share the same ARM64 digest and verifies both signatures,
    provenance records, and platform SBOM attestations. It uses the verified
-   digests for Compose and signs `SHA256SUMS`. After publishing and verifying
-   a stable release, the workflow moves `latest` and `latest-portable` to the
-   corresponding verified indexes.
+   digests for Compose. Assembly reads the original candidates from the
+   four compile jobs and checks their SBOMs and attestations in parallel.
+   All four checks must pass before signing `SHA256SUMS`. After publication,
+   the workflow verifies the immutable release and each asset, up to four
+   assets at a time. Only then can it move `latest` and `latest-portable`
+   to the corresponding verified indexes for a stable release.
 
 The workflow publishes one tag at a time and has no manual trigger. For a
 build-only smoke test that publishes nothing, run the `build-images` workflow

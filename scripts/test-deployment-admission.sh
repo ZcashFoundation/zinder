@@ -96,6 +96,14 @@ for pattern in '      - qualification' '      actions: read' 'scripts/check-rele
     --release-workflow "$temporary_directory/no-qualification.yml"
 done
 
+for pattern in 'ready_for_review' 'converted_to_draft' 'PR_DRAFT:' 'draft checks' \
+  "scripts/validate-changelog.sh \\" 'scripts/test-mutations.sh' \
+  'echo "NEXTEST_EXTRACTED=' 'if: needs.changes.outputs.cpu_needed'; do
+  grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-preflight.yml"
+  expect_rejected_because "core CI without $pattern" "CI admission rejected: retain draft" \
+    --ci-pr-workflow "$temporary_directory/incomplete-preflight.yml"
+done
+
 sed '/^  qualification:/a\    continue-on-error: true' \
   "$repository_root/.github/workflows/release.yml" > "$temporary_directory/optional-qualification.yml"
 expect_rejected_because "nonblocking release qualification" "approval must require successful CI and node checks" \
@@ -918,12 +926,19 @@ expect_rejected \
   --release-workflow "$single_binary_build_workflow"
 
 late_binary_assets_workflow="$temporary_directory/late-binary-assets-release.yml"
-sed '/^[[:space:]]*- collect-binary-assets$/d' \
+sed '/^  assemble-and-sign:/,/^    permissions:/ { /^      - binary-archives$/d; }' \
   "$repository_root/.github/workflows/release.yml" \
   > "$late_binary_assets_workflow"
 expect_rejected \
   "a release workflow assembling assets before binary archives succeed" \
   --release-workflow "$late_binary_assets_workflow"
+
+# shellcheck disable=SC2016
+for pattern in 'pattern: release-build-*' 'wait "$pid" || failed=1' '(( failed == 0 )) || exit 1'; do
+  grep -Fv "$pattern" "$release_workflow" > "$temporary_directory/incomplete-assembly.yml"
+  expect_rejected_because "archive verification without $pattern" "release binaries must build" \
+    --release-workflow "$temporary_directory/incomplete-assembly.yml"
+done
 
 for latest_tag in latest latest-portable; do
   early_latest_workflow="$temporary_directory/early-${latest_tag}-release.yml"
@@ -1190,7 +1205,7 @@ expect_rejected_because \
   --release-workflow "$unproven_approval_workflow"
 
 unproven_attestation_workflow="$temporary_directory/unproven-attestation-release.yml"
-sed '/^  binary-archives:/,/^  collect-binary-assets:/ { /^      - compare-binaries$/d; }' \
+sed '/^  binary-archives:/,/^  merge:/ { /^      - compare-binaries$/d; }' \
   "$repository_root/.github/workflows/release.yml" \
   > "$unproven_attestation_workflow"
 expect_rejected_because \
@@ -1290,14 +1305,14 @@ expect_rejected_because \
   'release admission rejected: release job compile must declare' \
   --release-workflow "$long_compile_workflow"
 
-untimed_collection_workflow="$temporary_directory/untimed-collection-release.yml"
-sed '/^  collect-binary-assets:/,/^  merge:/ { /^    timeout-minutes:/d; }' \
+untimed_assembly_workflow="$temporary_directory/untimed-assembly-release.yml"
+sed '/^  assemble-and-sign:/,/^  prepare-release:/ { /^    timeout-minutes:/d; }' \
   "$repository_root/.github/workflows/release.yml" \
-  > "$untimed_collection_workflow"
+  > "$untimed_assembly_workflow"
 expect_rejected_because \
   "a release workflow with a job that has no timeout" \
-  'release admission rejected: release job collect-binary-assets must declare' \
-  --release-workflow "$untimed_collection_workflow"
+  'release admission rejected: release job assemble-and-sign must declare' \
+  --release-workflow "$untimed_assembly_workflow"
 
 bench_compile_dockerfile="$temporary_directory/bench-compile.Dockerfile"
 awk '
@@ -1649,14 +1664,14 @@ expect_rejected \
 build_workflow="$repository_root/.github/workflows/build-images.yml"
 archive_workflow="$repository_root/.github/workflows/binary-archives.yml"
 smoke_script="$repository_root/scripts/test-runtime-images.sh"
-for pattern in 'needs: verify' 'scripts/test-runtime-images.sh' 'deploy/compat-lightwalletd.nginx.conf' 'runner: ubuntu-24.04-arm'; do
+for pattern in 'ready_for_review' 'needs: verify' 'scripts/test-runtime-images.sh' 'deploy/compat-lightwalletd.nginx.conf' 'runner: ubuntu-24.04-arm'; do
   grep -Fv "$pattern" "$build_workflow" > "$temporary_directory/incomplete-build.yml"
   expect_rejected "an image workflow without $pattern" \
     --build-images-workflow "$temporary_directory/incomplete-build.yml"
 done
 
 # shellcheck disable=SC2016
-for pattern in 'mode: lookup' 'steps.cache-lookup.outputs.cache-hit' 'scripts/test-runtime-images.sh'; do
+for pattern in '  schedule:' 'cache-scope: ${{ matrix.platform.cpu_baseline }}' "matrix.platform.cpu_baseline == 'x86-64'" 'mode: lookup' 'steps.cache-lookup.outputs.cache-hit' 'scripts/test-runtime-images.sh'; do
   grep -Fv "$pattern" "$archive_workflow" > "$temporary_directory/incomplete-archives.yml"
   expect_rejected "an archive workflow without $pattern" \
     --build-images-workflow "$build_workflow" --archive-workflow "$temporary_directory/incomplete-archives.yml"
