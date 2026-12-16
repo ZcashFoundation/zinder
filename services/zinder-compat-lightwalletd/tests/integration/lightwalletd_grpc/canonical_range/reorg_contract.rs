@@ -170,6 +170,52 @@ async fn range_ends_out_of_range_at_the_read_tip_when_the_tip_lowers_under_a_chu
     assert_branch(&drained.blocks, &chain, 1, CHUNK_END)
 }
 
+/// The direct-range read of a later chunk checks its reach at the epoch it
+/// reads too: a replacement that lowers the tip under it ends the stream
+/// `OUT_OF_RANGE` at that epoch's tip, never `NOT_FOUND`.
+#[tokio::test]
+async fn direct_range_ends_out_of_range_at_the_read_tip_when_the_tip_lowers_under_a_chunk_read()
+-> Result<()> {
+    let chain = chain_with_coinbases(CHUNK_END, TIP)?;
+    let lowered_tip = TIP - 1;
+    let replacement = chain
+        .fork_at(BlockHeight::new(CHUNK_END + 1))?
+        .extend_blocks(lowered_tip - CHUNK_END);
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(CHUNK_END - 1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
+    writer.replace_live_blocks(&replacement, BlockHeight::new(CHUNK_END + 1))?;
+    let after = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+
+    // Without the encoded path every chunk reads compact blocks. The second
+    // chunk sees `before` until its read, which runs at `after`.
+    let recorder = EpochPinRecorder::new(before.query.clone())
+        .with_later_views(vec![before.query, after.query])
+        .replacing_before_next_current_range_read();
+    let mut endpoint = Endpoint::start(
+        Server::builder().add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
+    )
+    .await?;
+    let request = block_range_request(1, u64::from(TIP));
+    let stream = endpoint.client.get_block_range(request).await?.into_inner();
+    let drained = drain_slowly(stream).await;
+
+    assert!(recorder.recorded_encoded_ranges.lock().is_empty());
+    assert!(recorder.recorded_epoch_ids().contains(&None));
+    assert_stream_ended_with(drained.ending.as_ref(), Code::OutOfRange);
+    let message = drained
+        .ending
+        .as_ref()
+        .map_or_else(String::new, |status| status.message().to_owned());
+    assert!(
+        message.contains(&format!("latest block {lowered_tip}")),
+        "{message}"
+    );
+    assert_branch(&drained.blocks, &chain, 1, CHUNK_END)
+}
+
 #[tokio::test]
 async fn missing_retained_row_ends_range_unavailable_after_an_exact_prefix() -> Result<()> {
     let chain = ChainFixture::new(NETWORK).extend_blocks(TIP);

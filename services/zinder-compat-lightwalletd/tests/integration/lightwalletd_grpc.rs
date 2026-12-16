@@ -54,9 +54,9 @@ use zinder_proto::compat::lightwalletd::{
 
 use zinder_query::{
     ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlockAtEpoch,
-    CompactBlockRange, DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention, FullBlock,
-    FullBlockStream, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster, QueryError,
-    RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
+    CompactBlockRange, CompactBlockRangeRead, DEFAULT_MAX_COMPACT_BLOCK_RANGE, EpochPinRetention,
+    FullBlock, FullBlockStream, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, OrderedBroadcaster,
+    QueryError, RocksDbCanonicalReader, RocksDbWalletReader, ServedTreeStateHex, SettledTipBlock,
     StorageReadError, SubtreeRoots, TransactionStatus, TransparentAddressTxIds,
     TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
     TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
@@ -3560,6 +3560,10 @@ struct EpochPinRecorder<Inner> {
     /// a replacement that lands between a later chunk's last look at the tip
     /// and its read does.
     replace_before_current_encoded_read: Arc<AtomicBool>,
+    /// Serves the next view from inside the next current direct-range read
+    /// on, as a replacement that lands between a later chunk's last look at
+    /// the tip and its read does.
+    replace_before_current_range_read: Arc<AtomicBool>,
     refuse_block_header_reads: bool,
     completed_subtree_reads: Arc<AtomicUsize>,
     /// Epoch of the view that answered each successful compact-block range read.
@@ -3631,6 +3635,7 @@ impl<Inner> EpochPinRecorder<Inner> {
             current_view_index: Arc::new(AtomicUsize::new(0)),
             replace_before_header: None,
             replace_before_current_encoded_read: Arc::new(AtomicBool::new(false)),
+            replace_before_current_range_read: Arc::new(AtomicBool::new(false)),
             refuse_block_header_reads: false,
             completed_subtree_reads: Arc::new(AtomicUsize::new(0)),
             served_compact_block_epochs: Arc::new(Mutex::new(Vec::new())),
@@ -3653,6 +3658,14 @@ impl<Inner> EpochPinRecorder<Inner> {
     /// read of a later block-range chunk.
     fn replacing_before_next_current_encoded_read(self) -> Self {
         self.replace_before_current_encoded_read
+            .store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// Serves the next view from inside the next current direct-range read
+    /// on, the read of a later block-range chunk.
+    fn replacing_before_next_current_range_read(self) -> Self {
+        self.replace_before_current_range_read
             .store(true, Ordering::SeqCst);
         self
     }
@@ -4146,6 +4159,42 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
                 .push(served.chain_epoch.id);
         }
         compact_block_range
+    }
+
+    async fn current_compact_blocks_in_range_up_to(
+        &self,
+        block_range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<CompactBlockRangeRead, QueryError> {
+        if self
+            .replace_before_current_range_read
+            .swap(false, Ordering::SeqCst)
+        {
+            // The replacement lands inside the read, which checks its reach
+            // at the view it reads.
+            self.advance_view();
+            self.record(None);
+            self.offered_compact_block_ranges.lock().push(block_range);
+            let served = self
+                .capture_view(self.view_index())
+                .current_compact_blocks_in_range_up_to(block_range, order, max_bytes)
+                .await;
+            self.advance_view();
+            return served;
+        }
+        // Elsewhere the trait default's look before the read, through this
+        // recorder's views and gates.
+        let chain_epoch = match self.current_chain_epoch() {
+            Some(chain_epoch) => chain_epoch,
+            None => self.hold_visible_tip_block().await?.0.chain_epoch,
+        };
+        if chain_epoch.visible_tip_height < block_range.end {
+            return Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch });
+        }
+        self.compact_blocks_in_range_up_to(block_range, order, max_bytes, None)
+            .await
+            .map(CompactBlockRangeRead::Read)
     }
 
     async fn encoded_compact_block_range_up_to(

@@ -420,6 +420,32 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<CompactBlockRange, QueryError>;
 
+    /// Reads compact blocks as [`Self::compact_blocks_in_range_up_to`] does,
+    /// unpinned, at the chain epoch current when the read runs.
+    ///
+    /// An epoch whose visible tip is below `block_range` answers
+    /// [`CompactBlockRangeRead::TipBelowRange`] without reading. The default
+    /// looks at the current epoch before an unpinned read, so a tip lowered
+    /// between the two still reads as missing rows; a query that serves from
+    /// a pair slot checks the reach inside the read, at the epoch it names.
+    async fn current_compact_blocks_in_range_up_to(
+        &self,
+        block_range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<CompactBlockRangeRead, QueryError> {
+        let chain_epoch = match self.current_chain_epoch() {
+            Some(chain_epoch) => chain_epoch,
+            None => self.hold_visible_tip_block().await?.0.chain_epoch,
+        };
+        if chain_epoch.visible_tip_height < block_range.end {
+            return Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch });
+        }
+        self.compact_blocks_in_range_up_to(block_range, order, max_bytes, None)
+            .await
+            .map(CompactBlockRangeRead::Read)
+    }
+
     /// Reads pre-encoded lightwalletd compact-block wire payloads or batched frames
     /// directly from canonical `ZSHRNG02` settled segments and `live_tail_block`,
     /// bounded by `request.max_bytes` while always keeping at least one block.
@@ -1128,6 +1154,19 @@ pub struct CompactBlockRange {
     pub block_range: BlockHeightRange,
     /// Compact block artifacts in ascending height order.
     pub compact_blocks: Vec<CompactBlock>,
+}
+
+/// Compact block range answer read at the chain epoch current when it ran.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompactBlockRangeRead {
+    /// Blocks read at the range's `chain_epoch`.
+    Read(CompactBlockRange),
+    /// The visible tip of `chain_epoch` is below the requested range, so
+    /// nothing was read.
+    TipBelowRange {
+        /// Chain epoch whose visible tip the requested range passes.
+        chain_epoch: ChainEpoch,
+    },
 }
 
 /// Full serialized block response bound to one chain epoch.

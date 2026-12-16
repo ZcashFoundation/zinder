@@ -40,7 +40,7 @@ use zinder_proto::{
     wire::{LightwalletdAddressUtxoError, lightwalletd_address_utxo_message},
 };
 use zinder_query::{
-    ArtifactKey, ChainEpochHold, EncodedCompactBlockRangeRead,
+    ArtifactKey, ChainEpochHold, CompactBlockRangeRead, EncodedCompactBlockRangeRead,
     MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError, StorageReadError,
     SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus, TransactionsInOrder,
     TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
@@ -56,7 +56,7 @@ use zinder_store::{
 
 use crate::block_methods::{
     BlockMethods, ChunkRead, ChunkReadFailure, ChunkReadOutcome, ChunkView, CompactBlockReads,
-    EncodedChunkReadOutcome, RequestedBlock, TipCapture, requested_block, view_reaches,
+    EncodedChunkReadOutcome, RequestedBlock, TipCapture, requested_block,
 };
 use crate::compact_block_messages::CompactBlockShape;
 use crate::mempool::{
@@ -828,34 +828,34 @@ where
                 "block-range stream cancelled",
             )));
         }
-        // A captured view holds its epoch until the read below ends.
-        let (at_epoch_id, captured) = match read.view {
-            ChunkView::Captured(view) => (Some(view.id), Some(view)),
+        let started_at = Instant::now();
+        let compact_block_range = match read.view {
+            // A captured view holds its epoch until the read ends.
+            ChunkView::Captured(view) => self
+                .compact_blocks_in_range_up_to(
+                    read.chunk,
+                    read.order,
+                    read.max_bytes,
+                    Some(view.id),
+                )
+                .await
+                .map(CompactBlockRangeRead::Read),
+            // A current read checks its reach at the epoch it reads, which
+            // the query names in its answer, so a tip lowered under the read
+            // ends the chunk as below the tip rather than as missing rows.
             ChunkView::Current => {
-                let view = match self.capture_ephemeral_view().await {
-                    Ok(view) => view.chain_epoch,
-                    Err(status) => {
-                        return ChunkReadOutcome::unread(ChunkReadFailure::Failed(status));
-                    }
-                };
-                if !view_reaches(&view, read.chunk) {
-                    return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(view));
-                }
-                // The read is unpinned, so it answers at the pair current
-                // when it runs.
-                (None, None)
+                self.current_compact_blocks_in_range_up_to(read.chunk, read.order, read.max_bytes)
+                    .await
             }
         };
-        let started_at = Instant::now();
-        let compact_block_range = self
-            .compact_blocks_in_range_up_to(read.chunk, read.order, read.max_bytes, at_epoch_id)
-            .await;
-        drop(captured);
         // The read stage ends when the query returns, so it leaves out the
         // conversion's wait for a blocking thread.
         let read_duration = Some(started_at.elapsed());
         let compact_block_range = match compact_block_range {
-            Ok(compact_block_range) => compact_block_range,
+            Ok(CompactBlockRangeRead::Read(compact_block_range)) => compact_block_range,
+            Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch }) => {
+                return ChunkReadOutcome::unread(ChunkReadFailure::TipBelowChunk(chain_epoch));
+            }
             Err(error) => {
                 return ChunkReadOutcome {
                     read_duration,
