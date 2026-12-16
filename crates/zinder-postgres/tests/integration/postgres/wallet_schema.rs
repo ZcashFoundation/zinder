@@ -1078,6 +1078,13 @@ async fn verify_reader_role(
         )
         .await?
         .get(0);
+    let _: i64 = txn
+        .query_typed_one(
+            &format!("SELECT COUNT(*) FROM {canonical_schema}.canonical_writer_reorg_halt"),
+            &[],
+        )
+        .await?
+        .get(0);
     txn.batch_execute("SAVEPOINT reader_fence_read").await?;
     let reader_fence_read = txn
         .execute_typed(
@@ -1142,6 +1149,11 @@ async fn verify_writer_role(
     .await?;
     txn.query_typed_one(
         &format!("SELECT COUNT(*) FROM {canonical_schema}.store_metadata"),
+        &[],
+    )
+    .await?;
+    txn.query_typed_one(
+        &format!("SELECT COUNT(*) FROM {canonical_schema}.canonical_writer_reorg_halt"),
         &[],
     )
     .await?;

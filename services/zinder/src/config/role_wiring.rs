@@ -119,9 +119,11 @@ pub(crate) fn projector(
     let storage = &mut config.storage;
     storage.materialized_views = StorageRoleSection::default();
     storage.postgres.writer_id = None;
-    if wiring.storage_engine != StorageEngine::Postgres
-        || config.wallet.postgres.write_url.is_some()
-        || config.wallet.postgres.write_url_path.is_some()
+    let wallet_has_write = config.wallet.postgres.write_url.is_some()
+        || config.wallet.postgres.write_url_path.is_some();
+    let canonical_has_read =
+        storage.postgres.read_url.is_some() || storage.postgres.read_url_path.is_some();
+    if wiring.storage_engine != StorageEngine::Postgres || (wallet_has_write && canonical_has_read)
     {
         clear_postgres_write_url(storage);
     }
@@ -535,6 +537,22 @@ mod tests {
                 .as_ref()
                 .map(SecretInput::expose_secret),
             Some("postgres://wallet_rw@127.0.0.1:5432/wallet")
+        );
+        // With wallet.postgres.write_url explicit but no canonical read URL,
+        // the canonical write URL stays as the projector's read fallback.
+        config.storage.postgres.read_url = None;
+        config.storage.postgres.write_url = Some(SecretInput::new(
+            "postgres://shared_rw@127.0.0.1:5432/zinder",
+        )?);
+        projector(&mut config, &postgres_wiring(DeploymentProfile::Wallet))?;
+        assert_eq!(
+            config
+                .storage
+                .postgres
+                .write_url
+                .as_ref()
+                .map(SecretInput::expose_secret),
+            Some("postgres://shared_rw@127.0.0.1:5432/zinder")
         );
         Ok(())
     }
