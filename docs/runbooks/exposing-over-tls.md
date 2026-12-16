@@ -111,7 +111,9 @@ closed. The example uses a supplied certificate and does not advertise HTTP/3.
    `worker_processes` for the CPUs you give the gateway: one worker saturated
    a core under 16 concurrent restores, four nearly tripled restore
    throughput, and fourteen reached the best measured rate on a 14-CPU
-   gateway. The template uses `auto`.
+   gateway. The template uses four workers and a four-connection idle pool,
+   because the ops listener accepts 64 connections in total: keep
+   `workers × keepalive` at or below 32, half that budget.
 2. Review [rate limits](#add-access-control-and-rate-limits). Run `nginx -t`,
    then start NGINX or run `nginx -s reload` on a running instance.
 3. Check [listener isolation](#keep-wallets-apart-in-the-receive-limit).

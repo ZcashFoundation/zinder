@@ -11,6 +11,7 @@ Usage:
   validate-deployment-admission.sh --ci-pr-workflow PATH
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
+  validate-deployment-admission.sh --nginx-config PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
   validate-deployment-admission.sh --pir-compose-contract RESOLVED_COMPOSE_JSON
 
@@ -34,6 +35,7 @@ image_packager="$repository_root/scripts/package-release-images.sh"
 release_inputs_explicit=false
 prometheus_config=""
 kubernetes_manifest=""
+nginx_config=""
 compose_contract=""
 pir_compose=false
 
@@ -107,6 +109,11 @@ while [[ $# -gt 0 ]]; do
       kubernetes_manifest="$2"
       shift 2
       ;;
+    --nginx-config)
+      [[ $# -ge 2 ]] || usage
+      nginx_config="$2"
+      shift 2
+      ;;
     --compose-contract|--pir-compose-contract)
       [[ $# -ge 2 && -z "$compose_contract" ]] || usage
       if [[ "$1" == --pir-compose-contract ]]; then pir_compose=true; fi
@@ -158,6 +165,60 @@ validate_compose_open_file_limits() {
     exit 1
   }
 }
+
+# The reader's ops listener accepts 64 connections in total
+# (OPS_MAX_CONNECTIONS in crates/zinder-runtime/src/ops_endpoint.rs). Each NGINX
+# worker keeps its own idle reader_ops pool, so the edge may hold
+# workers x keepalive ops connections open. Cap that at half the listener
+# budget, leaving the rest for readiness bursts, Prometheus, and operators.
+nginx_ops_connection_budget=32
+
+if [[ -n "$nginx_config" ]]; then
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && -z "$ci_pr_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -r "$nginx_config" ]] || {
+    echo "release admission rejected: cannot read NGINX config $nginx_config" >&2
+    exit 1
+  }
+
+  nginx_directives="$(sed 's/#.*//' "$nginx_config")"
+  mapfile -t worker_processes < <(
+    awk '$1 == "worker_processes" { sub(/;$/, "", $2); print $2 }' <<< "$nginx_directives"
+  )
+  if [[ ${#worker_processes[@]} -ne 1 || ! "${worker_processes[0]}" =~ ^[1-9][0-9]*$ ]]; then
+    cat >&2 <<'EOF'
+release admission rejected: the NGINX wallet edge must set worker_processes
+once to a fixed number, not auto, so its reader_ops pool fits the ops budget.
+EOF
+    exit 1
+  fi
+
+  mapfile -t ops_keepalive < <(
+    awk '
+      $1 == "upstream" && $2 == "reader_ops" { in_upstream = 1; upstreams++; next }
+      in_upstream && $1 == "}" { in_upstream = 0 }
+      in_upstream && $1 == "keepalive" { sub(/;$/, "", $2); print $2 }
+      END { if (upstreams != 1) print "missing-reader-ops" }
+    ' <<< "$nginx_directives"
+  )
+  if [[ ${#ops_keepalive[@]} -ne 1 || ! "${ops_keepalive[0]}" =~ ^[1-9][0-9]*$ ]]; then
+    cat >&2 <<'EOF'
+release admission rejected: the NGINX wallet edge must define one reader_ops
+upstream with one fixed keepalive pool size.
+EOF
+    exit 1
+  fi
+
+  ops_connections=$(( worker_processes[0] * ops_keepalive[0] ))
+  if (( ops_connections > nginx_ops_connection_budget )); then
+    cat >&2 <<EOF
+release admission rejected: NGINX worker_processes ${worker_processes[0]} x reader_ops
+keepalive ${ops_keepalive[0]} holds $ops_connections idle ops connections; keep it at or below
+$nginx_ops_connection_budget, half of the 64-connection ops listener.
+EOF
+    exit 1
+  fi
+  exit 0
+fi
 
 if [[ -n "$ci_pr_workflow" ]]; then
   [[ -r "$ci_pr_workflow" ]] || usage
