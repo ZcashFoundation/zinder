@@ -1272,8 +1272,12 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
             chunk,
             chunks,
             continuity,
-            (conversion.clone(), max_bytes, Arc::clone(&cancel)),
-            !(checked.is_some() && !sink.is_closed()),
+            (
+                conversion.clone(),
+                max_bytes,
+                Arc::clone(&cancel),
+                checked.is_none() || sink.is_closed(),
+            ),
         )
         .await;
         if let Err(status) = &outcome
@@ -1286,8 +1290,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
                 checked,
                 only_checked,
                 continuity,
-                (conversion.clone(), max_bytes, Arc::clone(&cancel)),
-                true,
+                (conversion.clone(), max_bytes, Arc::clone(&cancel), true),
             )
             .await;
         }
@@ -1319,8 +1322,7 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     chunk: BlockHeightRange,
     mut chunks: BlockRangeChunks,
     mut continuity: BlockRangeContinuity,
-    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
-    record_ending: bool,
+    (conversion, max_bytes, cancel, record_ending): (Source, usize, Arc<AtomicBool>, bool),
 ) -> Result<
     (
         BlockRangeChunks,
@@ -1358,7 +1360,7 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
             if record_ending {
                 continuity.end_below_tip(chunk, &read_at)
             } else {
-                continuity.below_tip(chunk, &read_at)
+                BlockRangeContinuity::below_tip(chunk, &read_at)
             }
         }
         ChunkReadFailure::Failed(status) => status,
