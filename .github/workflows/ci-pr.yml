@@ -501,6 +501,9 @@ jobs:
       - name: Test CI tool installer
         run: scripts/test-install-ci-tool.sh
 
+      - name: Test the registry mirror pull fallback
+        run: scripts/test-pull-mirrored-image.sh
+
       - name: Test dependency boundary policy
         run: python3 -B scripts/test-dependency-boundary.py
 

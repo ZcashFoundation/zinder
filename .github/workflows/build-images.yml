@@ -12,6 +12,7 @@ on:
       - ".github/actions/buildkit-cargo-cache/**"
       - "deploy/docker-compose.yml"
       - "scripts/test-runtime-images.sh"
+      - "scripts/pull-mirrored-image.sh"
       - "deploy/docker-compose.tor.yml"
       - "deploy/systemd/**"
       - "deploy/compat-lightwalletd.nginx.conf"

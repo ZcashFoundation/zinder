@@ -27,6 +27,7 @@ BUILD = (
 RUNTIME_SMOKE = (
     "deploy/profiles/*/zinder.env", "deploy/personal/compose.yaml",
     "deploy/zebra/regtest.toml", "scripts/test-personal-compose.sh",
+    "scripts/pull-mirrored-image.sh",
 )
 # Nightly builds cover ordinary Rust edits on all four platforms.
 PACKAGING = (
@@ -62,6 +63,7 @@ NODES = (
     "scripts/validate-cbb-interop-report.sh", "scripts/install-ci-tool.sh",
     ".github/ci-tools.lock", "scripts/check-release-qualification.py",
     "scripts/load-nu8-regtest-chain.sh", "scripts/verify-nu8-regtest.sh",
+    "scripts/pull-mirrored-image.sh",
 )
 DARKSIDE = (
     "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/zinder-proto/**",
@@ -80,7 +82,7 @@ POLICY_ONLY = (
     "scripts/test-changelog.sh", "scripts/test-release-tag.sh", "scripts/test-release-qualification.py",
     "scripts/test-deployment-admission.sh", "scripts/validate-deployment-admission.sh",
     "scripts/test-metric-names.py", "scripts/test-observability-rules.py", "scripts/test-mutations.sh",
-    "scripts/test-buildkit-cargo-cache-key.sh",
+    "scripts/test-buildkit-cargo-cache-key.sh", "scripts/test-pull-mirrored-image.sh",
 )
 
 # The docs-site workflow builds and link-checks the site on every PR.

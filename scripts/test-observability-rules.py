@@ -12,6 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = "/etc/prometheus/prometheus.yml"
 COMPOSE_ROLES = ["zinder-index", "zinder-serve"]
 SMOKE_ROLES = ["zinder-ingest", "zinder-projector", "zinder-query", "zinder-compat-lightwalletd"]
+# The index digest Docker Hub serves for the Compose Prometheus tag. A CI mirror
+# override must name exactly this digest; update it with the Compose tag.
+PROMETHEUS_DIGEST = "sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
 
 
 def output(*args):
@@ -19,12 +22,12 @@ def output(*args):
 
 
 def mirrored(image):
-    """Return the CI mirror override for IMAGE, which may only add a registry and digest."""
+    """Return the CI mirror override for IMAGE, which may only add a registry and the pinned digest."""
     override = os.environ.get("ZINDER_TEST_PROMETHEUS_IMAGE")
     if not override:
         return image
-    if not re.fullmatch(r"[\w.-]+(?::\d+)?/" + re.escape(image) + r"@sha256:[0-9a-f]{64}", override):
-        raise ValueError(f"ZINDER_TEST_PROMETHEUS_IMAGE must name a registry mirror of {image} by digest")
+    if not re.fullmatch(r"[\w.-]+(?::\d+)?/" + re.escape(f"{image}@{PROMETHEUS_DIGEST}"), override):
+        raise ValueError(f"ZINDER_TEST_PROMETHEUS_IMAGE must name a registry mirror of {image}@{PROMETHEUS_DIGEST}")
     return override
 
 
