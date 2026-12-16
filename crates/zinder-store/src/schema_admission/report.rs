@@ -1,0 +1,188 @@
+//! The `zinder migrate status --json` document. Every key is always present
+//! and appears once; `null` means not applicable or, for an estimate,
+//! unmeasured.
+
+use serde::Serialize;
+use zinder_core::Network;
+
+use super::assess::{
+    Actor, AdmissionDecision, JournalState, ReasonCode, RebuildState, RefusalReason, Remedy,
+    SchemaAssessment, SchemaWork, StoreContents,
+};
+use super::header::{SchemaVersion, StoreHeader, StoreIdentity, serialize_network};
+use super::plan::{Estimate, MigrationStep, RequiredInput, StoreEngine, UpgradePlan};
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Open,
+    /// The actor can perform the work; other roles wait.
+    Pending,
+    /// The actor in this process cannot perform the work; other roles wait.
+    Blocked,
+    Refused,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Work {
+    Initialize,
+    Upgrade,
+    Resume,
+    PrepareRebuild,
+    RebuildDerived,
+    FinishRecordedStep,
+}
+
+#[derive(Serialize)]
+struct Target {
+    schema: SchemaVersion,
+    compat_floor: SchemaVersion,
+}
+
+impl From<StoreHeader> for Target {
+    fn from(header: StoreHeader) -> Self {
+        Self {
+            schema: header.schema(),
+            compat_floor: header.compat_floor(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Plan<'a> {
+    steps: &'a [MigrationStep],
+    space_bytes: Estimate,
+    downtime_seconds: Estimate,
+    required_inputs: Vec<RequiredInput>,
+}
+
+impl<'a> From<&'a UpgradePlan> for Plan<'a> {
+    fn from(plan: &'a UpgradePlan) -> Self {
+        Self {
+            steps: plan.steps(),
+            space_bytes: plan.space_bytes(),
+            downtime_seconds: plan.downtime_seconds(),
+            required_inputs: plan.required_inputs(),
+        }
+    }
+}
+
+/// One requirement the actor in this process lacks.
+#[derive(Serialize)]
+struct Unmet<'a> {
+    code: ReasonCode,
+    remedy: Remedy,
+    #[serde(flatten)]
+    detail: &'a RefusalReason,
+}
+
+#[derive(Serialize)]
+pub(super) struct Report<'a> {
+    engine: StoreEngine,
+    identity: StoreIdentity,
+    #[serde(serialize_with = "serialize_network")]
+    network: Network,
+    binary_schema: SchemaVersion,
+    store: &'a StoreContents,
+    journal: &'a JournalState,
+    rebuild: &'a RebuildState,
+    outcome: Outcome,
+    code: Option<ReasonCode>,
+    actor: Option<Actor>,
+    command: Option<&'static str>,
+    work: Option<Work>,
+    target: Option<Target>,
+    plan: Option<Plan<'a>>,
+    unmet: Option<Vec<Unmet<'a>>>,
+    remedy: Option<Remedy>,
+    refusal: Option<RefusalReason>,
+}
+
+impl<'a> Report<'a> {
+    pub(super) fn new(assessment: &'a SchemaAssessment) -> Self {
+        let (store, journal, rebuild) = assessment.observation();
+        let decision = assessment.decision();
+        let refusal = decision.actor_refusal();
+        let mut report = Self {
+            engine: assessment.engine(),
+            identity: assessment.identity(),
+            network: assessment.network(),
+            binary_schema: assessment.binary_schema(),
+            store,
+            journal,
+            rebuild,
+            outcome: Outcome::Open,
+            code: assessment.code(),
+            actor: None,
+            command: None,
+            work: None,
+            target: None,
+            plan: None,
+            unmet: None,
+            remedy: refusal.as_ref().map(RefusalReason::remedy),
+            refusal,
+        };
+        match decision {
+            AdmissionDecision::Open(_) => {}
+            AdmissionDecision::Pending { actor, work } => {
+                report.outcome = Outcome::Pending;
+                report.actor = Some(*actor);
+                report.command = actor.command();
+                report.describe(work);
+            }
+            AdmissionDecision::Blocked { actor, work, unmet } => {
+                // The actor here cannot run the work, so no command is offered.
+                report.outcome = Outcome::Blocked;
+                report.actor = Some(*actor);
+                report.describe(work);
+                report.unmet = Some(
+                    unmet
+                        .iter()
+                        .map(|detail| Unmet {
+                            code: detail.code(),
+                            remedy: detail.remedy(),
+                            detail,
+                        })
+                        .collect(),
+                );
+            }
+            AdmissionDecision::AwaitingRecordedStep { actor, journal } => {
+                // Only another release can finish the step: no command here.
+                report.outcome = Outcome::Blocked;
+                report.actor = Some(*actor);
+                report.work = Some(Work::FinishRecordedStep);
+                report.target = Some(Target {
+                    schema: journal.to(),
+                    compat_floor: journal.compat_floor(),
+                });
+            }
+            AdmissionDecision::Refused(_) => report.outcome = Outcome::Refused,
+        }
+        report
+    }
+
+    fn describe(&mut self, work: &'a SchemaWork) {
+        let (kind, target) = match work {
+            SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
+            SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
+            SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
+            SchemaWork::Upgrade(plan) => {
+                self.plan = Some(Plan::from(plan));
+                (
+                    if plan.resumes().is_some() {
+                        Work::Resume
+                    } else {
+                        Work::Upgrade
+                    },
+                    Target {
+                        schema: plan.target_schema(),
+                        compat_floor: plan.target_compat_floor(),
+                    },
+                )
+            }
+        };
+        self.work = Some(kind);
+        self.target = Some(target);
+    }
+}
