@@ -126,9 +126,30 @@ impl StateBundleFacts {
     }
 
     /// Network the manifest names, or `None` for an unknown spelling.
+    ///
+    /// [`Self::network_name`] reports the spelling itself.
     #[must_use]
     pub fn network(&self) -> Option<Network> {
         parse_network(&self.manifest.network)
+    }
+
+    /// Exact network name the manifest records, byte for byte.
+    ///
+    /// It is reported whatever it holds: an unknown spelling, for which
+    /// [`Self::network`] is `None`, and a name that differs from the expected
+    /// network are both returned unchanged, even when [`Self::refusal`]
+    /// reports an earlier refusal.
+    ///
+    /// ```
+    /// use zinder_projector::state_bundle::StateBundleFacts;
+    ///
+    /// fn recorded_network_name(facts: &StateBundleFacts) -> &str {
+    ///     facts.network_name()
+    /// }
+    /// ```
+    #[must_use]
+    pub fn network_name(&self) -> &str {
+        &self.manifest.network
     }
 
     /// SHA-256 identity of the captured canonical checkpoint, in lower-case hex.
@@ -630,6 +651,42 @@ pub(crate) mod tests {
             facts.refusal(),
             Some(StateBundleError::ManifestContract { reason })
                 if reason == "manifest network does not match"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_network_name_is_reported_exactly_whatever_it_holds() -> TestResult {
+        let regtest = zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest);
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let facts = decoded(&manifest, Network::ZcashTestnet)?;
+        assert_eq!(facts.network_name(), regtest);
+
+        // An unknown spelling has no typed network but keeps its exact bytes,
+        // and is the refusal when nothing earlier refuses the bundle.
+        let unknown = "Zcash-Regtest ";
+        let manifest = mutated("/network", unknown.into())?;
+        let facts = decoded(&manifest, Network::ZcashRegtest)?;
+        assert_eq!(facts.network(), None);
+        assert_eq!(facts.network_name(), unknown);
+        assert!(matches!(
+            facts.refusal(),
+            Some(StateBundleError::ManifestContract { reason })
+                if reason.contains("is not a supported exact spelling")
+        ));
+
+        // An earlier refusal keeps its place, and the name is still reported.
+        let mut manifest = mutated("/topology", "lmdb".into())?;
+        *manifest
+            .pointer_mut("/network")
+            .ok_or("test mutation pointer must resolve")? = unknown.into();
+        let facts = decoded(&manifest, Network::ZcashRegtest)?;
+        assert_eq!(facts.network(), None);
+        assert_eq!(facts.network_name(), unknown);
+        assert!(matches!(
+            facts.refusal(),
+            Some(StateBundleError::ManifestContract { reason })
+                if reason == "topology must be exactly rocksdb"
         ));
         Ok(())
     }

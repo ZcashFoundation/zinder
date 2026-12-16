@@ -30,7 +30,8 @@ use zinder_wallet_rocksdb::WalletRecoveryAdmissionConfig;
 
 use crate::state_bundle::{
     CANONICAL_CHECKPOINT_DIRECTORY_NAME, STATE_BUNDLE_MANIFEST_FILE_NAME, StateBundleError,
-    StateBundleManifest, WALLET_CHECKPOINT_DIRECTORY_NAME,
+    StateBundleManifest, WALLET_CHECKPOINT_DIRECTORY_NAME, is_symlink_refusal,
+    open_read_nofollow_nonblocking,
 };
 
 mod copy;
@@ -1121,23 +1122,68 @@ fn verify_directory_nofollow(
 ) -> Result<(), RecoveryArchiveError> {
     require_directory(path, purpose)?;
     #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags, open};
-
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let _ = open(path, flags, Mode::empty()).map_err(|errno| {
-            if errno == rustix::io::Errno::LOOP || errno == rustix::io::Errno::NOTDIR {
-                RecoveryArchiveError::UnsafePath {
-                    path: path.to_path_buf(),
-                    purpose,
-                    reason: "path must be a real directory, not a symlink or another file type",
-                }
-            } else {
-                RecoveryArchiveError::io(path, errno.into())
-            }
-        })?;
-    }
+    drop(open_directory_nofollow(path, purpose)?);
     Ok(())
+}
+
+/// Opens a directory without following a final symlink and keeps it open,
+/// so later opens relative to it stay inside the directory that was checked
+/// even when its path is renamed or replaced.
+#[cfg(unix)]
+fn open_directory_nofollow(
+    path: &Path,
+    purpose: &'static str,
+) -> Result<rustix::fd::OwnedFd, RecoveryArchiveError> {
+    use rustix::fs::{CWD, OFlags};
+
+    open_at_nofollow(CWD, path, path, purpose, OFlags::DIRECTORY)
+}
+
+/// Opens the single `name` inside the retained `parent` directory without
+/// following a symlink, rejecting anything other than a directory.
+#[cfg(unix)]
+fn open_child_directory_nofollow(
+    parent: rustix::fd::BorrowedFd<'_>,
+    path: &Path,
+    name: &str,
+    purpose: &'static str,
+) -> Result<rustix::fd::OwnedFd, RecoveryArchiveError> {
+    use rustix::fs::OFlags;
+
+    open_at_nofollow(parent, name, path, purpose, OFlags::DIRECTORY)
+}
+
+/// Opens `name` relative to `parent` with `O_NOFOLLOW` and `extra` flags,
+/// naming `path` in any error.
+#[cfg(unix)]
+fn open_at_nofollow<Fd: rustix::fd::AsFd>(
+    parent: Fd,
+    name: impl rustix::path::Arg,
+    path: &Path,
+    purpose: &'static str,
+    extra: rustix::fs::OFlags,
+) -> Result<rustix::fd::OwnedFd, RecoveryArchiveError> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let is_directory = extra.contains(OFlags::DIRECTORY);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | extra;
+    openat(parent, name, flags, Mode::empty()).map_err(|errno| {
+        let refused_type = errno == rustix::io::Errno::LOOP
+            || (is_directory && errno == rustix::io::Errno::NOTDIR);
+        if refused_type {
+            RecoveryArchiveError::UnsafePath {
+                path: path.to_path_buf(),
+                purpose,
+                reason: if is_directory {
+                    "path must be a real directory, not a symlink or another file type"
+                } else {
+                    "path must be a regular file, not a symlink or another file type"
+                },
+            }
+        } else {
+            RecoveryArchiveError::io(path, errno.into())
+        }
+    })
 }
 
 fn open_regular_file_nofollow(
@@ -1145,27 +1191,17 @@ fn open_regular_file_nofollow(
     purpose: &'static str,
 ) -> Result<File, RecoveryArchiveError> {
     require_regular_file(path, purpose)?;
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, open};
-
-        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = open(path, flags, Mode::empty()).map_err(|errno| {
-            if errno == rustix::io::Errno::LOOP {
-                RecoveryArchiveError::UnsafePath {
-                    path: path.to_path_buf(),
-                    purpose,
-                    reason: "path must be a regular file, not a symlink or another file type",
-                }
-            } else {
-                RecoveryArchiveError::io(path, errno.into())
+    open_read_nofollow_nonblocking(path).map_err(|source| {
+        if is_symlink_refusal(&source) {
+            RecoveryArchiveError::UnsafePath {
+                path: path.to_path_buf(),
+                purpose,
+                reason: "path must be a regular file, not a symlink or another file type",
             }
-        })?;
-        File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = File::open(path).map_err(|source| RecoveryArchiveError::io(path, source))?;
-    Ok(file)
+        } else {
+            RecoveryArchiveError::io(path, source)
+        }
+    })
 }
 
 fn validate_component_name(name: &OsString) -> Result<&str, RecoveryArchiveError> {
@@ -1361,10 +1397,10 @@ fn sync_directory(path: &Path) -> Result<(), RecoveryArchiveError> {
 ///
 /// The path's own metadata, read without following a symlink, is checked
 /// for type and link count before its size and before any allocation. The
-/// file is then opened with `O_NOFOLLOW`, and the opened file's metadata is
-/// checked again for type, size, and link count. A symlink, dangling or not,
-/// and a hard link of any size are both refused as
-/// [`RecoveryArchiveError::UnsafePath`].
+/// file is then opened with `O_NOFOLLOW` and `O_NONBLOCK`, and
+/// [`read_opened_bounded_file`] checks the opened descriptor again before it
+/// allocates or reads. A symlink, dangling or not, and a hard link of any
+/// size are both refused as [`RecoveryArchiveError::UnsafePath`].
 fn read_bounded_regular_file(
     path: &Path,
     purpose: &'static str,
@@ -1378,13 +1414,68 @@ fn read_bounded_regular_file(
         metadata.len() <= maximum_bytes,
         "recovery manifest exceeds its fixed byte limit",
     )?;
-    let capacity = usize::try_from(metadata.len())
-        .map_err(|_| RecoveryArchiveError::contract("recovery manifest length exceeds usize"))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| RecoveryArchiveError::contract("recovery manifest allocation failed"))?;
     let file = open_regular_file_nofollow(path, purpose)?;
+    read_opened_bounded_file(path, file, purpose, maximum_bytes)
+}
+
+/// Reads the regular file `name` inside the retained `directory` under the
+/// rules of [`read_bounded_regular_file`], without resolving any path again.
+///
+/// The entry's metadata is read relative to `directory` without following a
+/// symlink and checked for type, then link count, then size, before the
+/// entry is opened relative to the same directory with `O_NOFOLLOW` and
+/// `O_NONBLOCK`. `path` only names the entry in errors.
+#[cfg(unix)]
+fn read_bounded_regular_file_at(
+    directory: rustix::fd::BorrowedFd<'_>,
+    path: &Path,
+    name: &str,
+    purpose: &'static str,
+    maximum_bytes: u64,
+) -> Result<Vec<u8>, RecoveryArchiveError> {
+    use rustix::fs::{AtFlags, FileType, OFlags, statat};
+
+    let entry = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|errno| RecoveryArchiveError::io(path, errno.into()))?;
+    if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile {
+        return Err(RecoveryArchiveError::UnsafePath {
+            path: path.to_path_buf(),
+            purpose,
+            reason: "path must be a regular file, not a symlink or another file type",
+        });
+    }
+    if entry.st_nlink != 1 {
+        return Err(RecoveryArchiveError::UnsafePath {
+            path: path.to_path_buf(),
+            purpose,
+            reason: "hard-linked files are forbidden in recovery payloads",
+        });
+    }
+    require_contract(
+        u64::try_from(entry.st_size).is_ok_and(|length| length <= maximum_bytes),
+        "recovery manifest exceeds its fixed byte limit",
+    )?;
+    let file = File::from(open_at_nofollow(
+        directory,
+        name,
+        path,
+        purpose,
+        OFlags::NONBLOCK,
+    )?);
+    read_opened_bounded_file(path, file, purpose, maximum_bytes)
+}
+
+/// Checks an opened descriptor, then reads it within `maximum_bytes`.
+///
+/// The descriptor must be a regular file within the limit with exactly one
+/// link before anything is allocated or read, so a FIFO, device, or hard link
+/// that replaced the checked entry is refused without blocking.
+fn read_opened_bounded_file(
+    path: &Path,
+    file: File,
+    purpose: &'static str,
+    maximum_bytes: u64,
+) -> Result<Vec<u8>, RecoveryArchiveError> {
     let opened = file
         .metadata()
         .map_err(|source| RecoveryArchiveError::io(path, source))?;
@@ -1393,6 +1484,12 @@ fn read_bounded_regular_file(
         "recovery manifest changed while admission opened it",
     )?;
     require_not_hard_link_metadata(path, &opened, purpose)?;
+    let capacity = usize::try_from(opened.len())
+        .map_err(|_| RecoveryArchiveError::contract("recovery manifest length exceeds usize"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| RecoveryArchiveError::contract("recovery manifest allocation failed"))?;
     let mut bounded = file.take(maximum_bytes.saturating_add(1));
     bounded
         .read_to_end(&mut bytes)

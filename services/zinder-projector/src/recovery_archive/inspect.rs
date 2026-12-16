@@ -19,7 +19,6 @@ use super::{
     bind_inner_manifest, read_archive_manifest_bytes, read_bounded_regular_file,
     require_construction_manifest_binding, require_construction_manifest_sha256,
     require_inner_manifest_digest, resolve_existing_directory, validate_decoded_manifest,
-    verify_directory_nofollow,
 };
 
 const INNER_MANIFEST_PURPOSE: &str = "recovery archive inner state-bundle manifest";
@@ -259,14 +258,7 @@ fn bind_committed_construction_manifest(
     archive: &Path,
     state_bundle: &StateBundleManifest,
 ) -> Result<(), RecoveryArchiveError> {
-    let checkpoint = archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
-    verify_directory_nofollow(&checkpoint, "canonical checkpoint directory")?;
-    let path = checkpoint.join(CanonicalConstructionManifestBinding::FILE_NAME);
-    let encoded = read_bounded_regular_file(
-        &path,
-        CONSTRUCTION_MANIFEST_PURPOSE,
-        CanonicalConstructionManifestBinding::MAX_BYTES,
-    )?;
+    let encoded = read_committed_construction_manifest(archive)?;
     require_construction_manifest_sha256(
         state_bundle,
         CanonicalConstructionManifestBinding::sha256_of(&encoded),
@@ -274,4 +266,189 @@ fn bind_committed_construction_manifest(
     let binding = CanonicalConstructionManifestBinding::decode(&encoded)
         .map_err(RecoveryArchiveError::ConstructionManifest)?;
     require_construction_manifest_binding(state_bundle, binding)
+}
+
+/// Reads the sidecar bytes through a checkpoint directory handle opened once.
+///
+/// [`open_checkpoint_directory`] opens the archive directory and the
+/// checkpoint directory relative to it, both with `O_NOFOLLOW`, and returns
+/// only the checkpoint handle; the archive handle is closed once the
+/// checkpoint is open. The sidecar is checked and opened relative to the
+/// checkpoint handle, so renaming or replacing either directory's path after
+/// the checkpoint is opened cannot redirect the read.
+#[cfg(unix)]
+fn read_committed_construction_manifest(archive: &Path) -> Result<Vec<u8>, RecoveryArchiveError> {
+    use rustix::fd::AsFd;
+
+    let checkpoint = open_checkpoint_directory(archive)?;
+    read_construction_manifest_at(checkpoint.as_fd(), archive)
+}
+
+/// The hard-link check refuses the sidecar before opening it on non-Unix platforms.
+#[cfg(not(unix))]
+fn read_committed_construction_manifest(archive: &Path) -> Result<Vec<u8>, RecoveryArchiveError> {
+    let checkpoint = archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+    super::verify_directory_nofollow(&checkpoint, "canonical checkpoint directory")?;
+    read_bounded_regular_file(
+        &checkpoint.join(CanonicalConstructionManifestBinding::FILE_NAME),
+        CONSTRUCTION_MANIFEST_PURPOSE,
+        CanonicalConstructionManifestBinding::MAX_BYTES,
+    )
+}
+
+/// Opens the archive directory, then its checkpoint directory relative to
+/// it, both without following a symlink.
+///
+/// Only the checkpoint handle is returned. The archive handle is dropped on
+/// return, and the checkpoint handle stays valid without it.
+#[cfg(unix)]
+fn open_checkpoint_directory(archive: &Path) -> Result<rustix::fd::OwnedFd, RecoveryArchiveError> {
+    use rustix::fd::AsFd;
+
+    let archive_directory = super::open_directory_nofollow(archive, "private backup")?;
+    super::open_child_directory_nofollow(
+        archive_directory.as_fd(),
+        &archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
+        CANONICAL_CHECKPOINT_DIRECTORY_NAME,
+        "canonical checkpoint directory",
+    )
+}
+
+/// Reads the sidecar relative to a retained checkpoint directory handle.
+#[cfg(unix)]
+fn read_construction_manifest_at(
+    checkpoint: rustix::fd::BorrowedFd<'_>,
+    archive: &Path,
+) -> Result<Vec<u8>, RecoveryArchiveError> {
+    super::read_bounded_regular_file_at(
+        checkpoint,
+        &archive
+            .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
+            .join(CanonicalConstructionManifestBinding::FILE_NAME),
+        CanonicalConstructionManifestBinding::FILE_NAME,
+        CONSTRUCTION_MANIFEST_PURPOSE,
+        CanonicalConstructionManifestBinding::MAX_BYTES,
+    )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{fs, path::Path, process::Command};
+
+    use rustix::fd::AsFd;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const SIDECAR: &str = CanonicalConstructionManifestBinding::FILE_NAME;
+
+    fn archive_with_sidecar(contents: &[u8]) -> TestResult<TempDir> {
+        let archive = TempDir::new()?;
+        let checkpoint = archive.path().join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+        fs::create_dir(&checkpoint)?;
+        fs::write(checkpoint.join(SIDECAR), contents)?;
+        Ok(archive)
+    }
+
+    fn make_fifo(path: &Path) -> TestResult {
+        let status = Command::new("mkfifo").arg(path).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("mkfifo {} failed: {status}", path.display()).into())
+        }
+    }
+
+    fn assert_unsafe_path(error: &RecoveryArchiveError, reason_fragment: &str) {
+        assert!(
+            matches!(
+                error,
+                RecoveryArchiveError::UnsafePath { reason, .. } if reason.contains(reason_fragment)
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn sidecar_read_stays_in_the_checkpoint_directory_opened_first() -> TestResult {
+        let archive = archive_with_sidecar(b"committed")?;
+        let root = fs::canonicalize(archive.path())?;
+        let checkpoint = root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+        let retained = open_checkpoint_directory(&root)?;
+
+        // Replace the checkpoint path after its handle was opened: rename the
+        // checked directory away and put a symlink to a forged one in its place.
+        let moved = root.join("moved");
+        fs::rename(&checkpoint, &moved)?;
+        let forged = TempDir::new()?;
+        fs::write(forged.path().join(SIDECAR), b"forged")?;
+        std::os::unix::fs::symlink(forged.path(), &checkpoint)?;
+
+        assert_eq!(
+            read_construction_manifest_at(retained.as_fd(), &root)?,
+            b"committed"
+        );
+        let error = read_committed_construction_manifest(&root)
+            .err()
+            .ok_or("a fresh read must refuse the symlinked checkpoint directory")?;
+        assert_unsafe_path(&error, "real directory");
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_read_refuses_a_fifo_without_waiting_for_a_writer() -> TestResult {
+        let archive = archive_with_sidecar(b"")?;
+        let root = fs::canonicalize(archive.path())?;
+        let sidecar = root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME).join(SIDECAR);
+        fs::remove_file(&sidecar)?;
+        make_fifo(&sidecar)?;
+
+        let error = read_committed_construction_manifest(&root)
+            .err()
+            .ok_or("a FIFO sidecar must be refused")?;
+        assert_unsafe_path(&error, "regular file");
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_read_refuses_symlinked_and_hard_linked_entries() -> TestResult {
+        let archive = archive_with_sidecar(b"committed")?;
+        let root = fs::canonicalize(archive.path())?;
+        let sidecar = root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME).join(SIDECAR);
+        let outside = root.join("outside");
+        fs::rename(&sidecar, &outside)?;
+        std::os::unix::fs::symlink(&outside, &sidecar)?;
+        let error = read_committed_construction_manifest(&root)
+            .err()
+            .ok_or("a symlinked sidecar must be refused")?;
+        assert_unsafe_path(&error, "regular file");
+
+        fs::remove_file(&sidecar)?;
+        fs::hard_link(&outside, &sidecar)?;
+        let error = read_committed_construction_manifest(&root)
+            .err()
+            .ok_or("a hard-linked sidecar must be refused")?;
+        assert_unsafe_path(&error, "hard-linked");
+        Ok(())
+    }
+
+    #[test]
+    fn opened_descriptor_check_refuses_a_fifo_opened_without_blocking() -> TestResult {
+        let directory = TempDir::new()?;
+        let fifo = directory.path().join("manifest");
+        make_fifo(&fifo)?;
+        let opened = crate::state_bundle::open_read_nofollow_nonblocking(&fifo)?;
+
+        let error = super::super::read_opened_bounded_file(&fifo, opened, "test manifest", 16)
+            .err()
+            .ok_or("a FIFO descriptor must be refused before any read")?;
+        assert!(
+            error
+                .to_string()
+                .contains("changed while admission opened it")
+        );
+        Ok(())
+    }
 }

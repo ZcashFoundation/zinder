@@ -1074,14 +1074,35 @@ same bytes. When the outer manifest is refused and the inner one cannot be
 read, authenticated, or decoded, inspection reports the outer refusal and no
 inner facts. When no earlier check refuses the backup, inspection reads the
 canonical construction-manifest sidecar once, under the same file rules and
-the sidecar's byte limit, inside a checkpoint directory that is not a
-symlink. It checks the sidecar's domain-separated SHA-256 against the digest
-the inner manifest commits before decoding those bytes, so a sidecar other
-than the committed one is refused on its digest whatever it holds.
-Verification decodes the sidecar before comparing digests, so it can refuse
-the same sidecar as undecodable. Each state-bundle report names its attestation: unattested for a
-bare bundle, or bound to the retained outer SHA-256 inside a backup. Either
-covers the manifest bytes, never the payload.
+the sidecar's 64 MiB limit. On Unix it opens the archive directory without
+following a symlink, opens the checkpoint directory relative to that handle
+the same way, and then closes the archive handle. Only the checkpoint handle
+stays open, and the sidecar is checked and opened relative to it, so
+renaming or replacing either directory's path after the checkpoint is opened
+cannot redirect the read. Inspection checks the sidecar's domain-separated
+SHA-256 against the digest the inner manifest commits before decoding those
+bytes, so a sidecar other than the committed one is refused on its digest
+whatever it holds. Verification decodes the sidecar before comparing digests,
+so it can refuse the same sidecar as undecodable. Decoding refuses sidecar
+bytes past the 64 MiB limit before parsing them, wherever they came from.
+Each state-bundle report names its attestation: unattested for a bare bundle,
+or bound to the retained outer SHA-256 inside a backup. Either covers the
+manifest bytes, never the payload.
+
+Backup inspection requires exactly one link for the outer manifest, the inner
+state-bundle manifest, and the construction sidecar. On non-Unix platforms,
+the hard-link check fails before inspection can open the outer manifest.
+Verification uses a separate reader for the construction sidecar and checks
+for hard links during the payload walk.
+
+Backup inspection and the standalone state-bundle reader check for a regular
+file within the byte limit before opening it and check the opened file again
+before allocating the read buffer. On Unix they use `O_NOFOLLOW` and
+`O_NONBLOCK` to reject a swapped symlink or FIFO without waiting for a
+writer. `StateBundleManifest::read` and `StateBundleManifest::inspect` do not
+check link counts. On non-Unix platforms their ordinary read-only open can
+follow a symlink substituted after the first check. Keep the artifact under
+exclusive control throughout the read.
 
 Inspection then reads the artifact's format before the rest of the manifest,
 from the manifest's top-level JSON object. A manifest that is not an object,
@@ -1098,7 +1119,9 @@ A decoded manifest reports three facts separately:
 - the artifact format;
 - the schema of each store it captured;
 - the canonical binding: network, checkpoint identity, replay contract, and
-  sequence digest. A bundle has the current replay contract only when its
+  sequence digest. A state bundle reports its recorded network name exactly,
+  even an unknown spelling that has no typed network or a bundle refused
+  for an earlier reason. A bundle has the current replay contract only when its
   canonical contract identity, replay format, block digest version, and
   every sequence digest version it records (fence, canonical settled, and
   wallet source) match this release. Inspection reports each of those
