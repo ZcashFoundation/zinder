@@ -23,10 +23,7 @@ use zinder_core::{BlockHeight, Network};
 use zinder_store::{
     CANONICAL_STORE_SCHEMA_VERSION, CanonicalReorgPolicy, CanonicalStoreRequirements,
     RawBlobRetention, RocksDbCanonicalSecondary, RocksDbResourceBudget,
-    edge_snapshot::{
-        EdgeSnapshotManifest, EdgeSnapshotStoreConfig, MANIFEST_FILE, SIGNATURE_FILE,
-        export_edge_snapshot,
-    },
+    edge_snapshot::{EdgeSnapshotManifest, EdgeSnapshotStoreConfig, export_edge_snapshot},
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
@@ -46,6 +43,15 @@ const FORMAT: &str = "zinder-edge-snapshot.v1";
 /// The manifest file name the pre-reset exporter writes, frozen here rather
 /// than read from the live constant a reset may rename.
 const FROZEN_MANIFEST_FILE: &str = "manifest.v1.json";
+/// The detached signature file name the pre-reset exporter writes, frozen
+/// here rather than read from the live constant a reset may rename.
+const FROZEN_SIGNATURE_FILE: &str = "manifest.v1.sig";
+/// Every entry the pre-reset exporter leaves in a bundle directory, in order.
+const FROZEN_BUNDLE_ENTRIES: [&str; 3] = [
+    PAYLOAD_DIRECTORY,
+    FROZEN_MANIFEST_FILE,
+    FROZEN_SIGNATURE_FILE,
+];
 /// Ed25519 PKCS#8 v1 prefix for a bare 32-byte seed.
 const PKCS8_V1_SEED_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -132,12 +138,99 @@ fn export(directory: &Path) -> Result<EdgeSnapshotSource> {
     fs::write(&key, signing_key_pkcs8())?;
     let bundle = directory.join("bundle");
     export_edge_snapshot(&mut owner, &bundle, &key)?;
+    read_bundle(&bundle)
+}
+
+/// Reads an exported bundle by the frozen file names, after checking that
+/// the bundle holds exactly those entries.
+fn read_bundle(bundle: &Path) -> Result<EdgeSnapshotSource> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(bundle)? {
+        let name = entry?.file_name();
+        entries.push(
+            name.to_str()
+                .ok_or_else(|| eyre!("non-UTF-8 bundle entry"))?
+                .to_owned(),
+        );
+    }
+    entries.sort();
+    ensure!(
+        entries.iter().map(String::as_str).eq(FROZEN_BUNDLE_ENTRIES),
+        "{ARTIFACT}: the exporter wrote {entries:?}, not the pre-reset {FROZEN_BUNDLE_ENTRIES:?}. \
+         Keep the frozen source and replace this check with its admission decision."
+    );
+    ensure!(
+        bundle.join(FROZEN_MANIFEST_FILE).is_file()
+            && bundle.join(FROZEN_SIGNATURE_FILE).is_file()
+            && bundle.join(PAYLOAD_DIRECTORY).is_dir(),
+        "{ARTIFACT}: a bundle entry has the wrong file type"
+    );
     Ok(EdgeSnapshotSource {
-        manifest: String::from_utf8(fs::read(bundle.join(MANIFEST_FILE))?)?,
-        signature: hex::encode(fs::read(bundle.join(SIGNATURE_FILE))?),
+        manifest: String::from_utf8(fs::read(bundle.join(FROZEN_MANIFEST_FILE))?)?,
+        signature: hex::encode(fs::read(bundle.join(FROZEN_SIGNATURE_FILE))?),
         trusted_key: hex::encode(trusted_key()?),
         payload: RocksDbSource::capture(&bundle.join(PAYLOAD_DIRECTORY))?,
     })
+}
+
+/// Writes `source` as a bundle directory under the given file names.
+fn write_bundle(
+    source: &EdgeSnapshotSource,
+    bundle: &Path,
+    manifest_file: &str,
+    signature_file: &str,
+) -> Result<()> {
+    fs::create_dir_all(bundle)?;
+    fs::write(bundle.join(manifest_file), &source.manifest)?;
+    fs::write(bundle.join(signature_file), hex::decode(&source.signature)?)?;
+    source.payload.restore(&bundle.join(PAYLOAD_DIRECTORY))
+}
+
+#[test]
+fn edge_snapshot_bundle_reader_requires_the_pre_reset_file_names() -> Result<()> {
+    let source = frozen()?;
+    let directory = TempDir::new()?;
+    let bundle = directory.path().join("frozen-names");
+    write_bundle(
+        &source,
+        &bundle,
+        FROZEN_MANIFEST_FILE,
+        FROZEN_SIGNATURE_FILE,
+    )?;
+    let read = read_bundle(&bundle)?;
+    ensure!(
+        read.manifest == source.manifest && read.signature == source.signature,
+        "the bundle reader changed the frozen manifest or signature bytes"
+    );
+    require_signed(&read)?;
+    for (description, manifest_file, signature_file) in [
+        (
+            "a renamed manifest",
+            "manifest.v2.json",
+            FROZEN_SIGNATURE_FILE,
+        ),
+        (
+            "a renamed signature",
+            FROZEN_MANIFEST_FILE,
+            "manifest.v2.sig",
+        ),
+        ("both files renamed", "manifest.json", "manifest.sig"),
+    ] {
+        let bundle = directory.path().join(description.replace(' ', "-"));
+        write_bundle(&source, &bundle, manifest_file, signature_file)?;
+        ensure!(
+            read_bundle(&bundle).is_err(),
+            "the bundle reader accepted {description}"
+        );
+    }
+    let extra = directory.path().join("extra-entry");
+    write_bundle(&source, &extra, FROZEN_MANIFEST_FILE, FROZEN_SIGNATURE_FILE)?;
+    fs::write(extra.join("manifest.v2.json"), &source.manifest)?;
+    ensure!(
+        read_bundle(&extra).is_err(),
+        "the bundle reader accepted an extra manifest"
+    );
+    Ok(())
 }
 
 fn frozen() -> Result<EdgeSnapshotSource> {
@@ -329,6 +422,9 @@ fn edge_snapshot_source_carries_its_legacy_version_1_identity() -> Result<()> {
     // Every store file the signed manifest lists is frozen with the same
     // bytes; only the engine files are left to the logical rows.
     require_listed_files_match(&source.manifest, &source.payload)?;
+    // The signed construction manifest is the one the payload's store_control
+    // binds, so the signature reaches the frozen control row.
+    canonical::bound_construction_digest(ARTIFACT, &source.payload)?;
     ensure!(
         source.payload.empty_families() == recorded.empty_families,
         "families without a row changed to {:?}",

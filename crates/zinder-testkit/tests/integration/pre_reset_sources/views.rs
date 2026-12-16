@@ -10,10 +10,14 @@ use std::{
 use eyre::{Result, ensure, eyre};
 use parking_lot::RwLock;
 use tempfile::TempDir;
+use zinder_core::{BlockHeight, TransactionId, TransparentOutPoint, TransparentSpendEntry};
 use zinder_materialized_views::{
-    MATERIALIZED_VIEW_STORE_FORMAT_VERSION, MaterializedViewStore, MaterializedViewStoreOptions,
+    BLOCK_SUMMARY_COLUMN_FAMILY, BlockSummaryConsumer, MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
+    MaterializedViewRead as _, MaterializedViewStore, MaterializedViewStoreOptions,
+    TransactionHistoryConsumer, TransparentOutpointSpendConsumer, decode_stored_record,
 };
 use zinder_materializer::{MaterializedViewReplayConfig, MaterializedViewTailer};
+use zinder_proto::v1::explorer::{BlockSummaryRecord, TransactionHistoryEntry};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreRequirements, RawBlobRetention, RocksDbCanonicalSecondary,
     RocksDbResourceBudget,
@@ -288,7 +292,212 @@ fn materialized_view_source_is_admitted_by_the_pre_reset_reader() -> Result<()> 
         restored_keys.values().any(Option::is_some),
         "restored views hold no consumer row"
     );
+    // The production readers decode the restored rows into the facts the
+    // scenario determines, and into the same values the fresh writer's do.
+    let restored_facts = view_facts(&from_fixture)?;
+    require_scenario_facts(&restored_facts)?;
+    let written_facts = view_facts(&from_writer)?;
+    require_scenario_facts(&written_facts)?;
+    ensure!(
+        restored_facts == written_facts,
+        "restored view values differ from the writer's: {restored_facts:#?} != {written_facts:#?}"
+    );
     Ok(())
+}
+
+/// Opens `source`, restored under `directory`, through the production reader.
+fn open_restored(source: &RocksDbSource, directory: &Path) -> Result<MaterializedViewStore> {
+    let restored = directory.join("restored");
+    source.restore(&restored)?;
+    Ok(MaterializedViewStore::open_explorer_views_secondary(
+        &restored,
+        directory.join("secondary"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?)
+}
+
+/// Transactions of the complete-history scenario, by their repeated byte.
+/// A repeated byte reads the same in either byte order.
+const FUNDING: [u8; 32] = [1; 32];
+const DISPLACED_COINBASE: [u8; 32] = [2; 32];
+const PAYMENT: [u8; 32] = [3; 32];
+const REPLACEMENT_COINBASE: [u8; 32] = [5; 32];
+const FUNDING_HEIGHT: u32 = 3;
+/// The funding output the payment spends, and one nothing spends.
+const SPENT: TransparentOutPoint = TransparentOutPoint::new(TransactionId::from_bytes(FUNDING), 0);
+const UNSPENT: TransparentOutPoint =
+    TransparentOutPoint::new(TransactionId::from_bytes(FUNDING), 1);
+
+/// What three production view readers decode from one store, by height.
+#[derive(Debug, PartialEq)]
+struct ViewFacts {
+    /// The `block_summary` record at each height from 1 to the tip.
+    summaries: Vec<BlockSummaryRecord>,
+    /// The `transaction_history` entries at each height from 1 to the tip.
+    history: Vec<Vec<TransactionHistoryEntry>>,
+    /// The `transparent_outpoint_spend` entries of [`SPENT`] and [`UNSPENT`].
+    spends: [Option<TransparentSpendEntry>; 2],
+}
+
+/// Reads [`ViewFacts`] through the production readers and decoders.
+fn view_facts(store: &MaterializedViewStore) -> Result<ViewFacts> {
+    let mut summaries = Vec::new();
+    let mut history = Vec::new();
+    for height in 1..=scenario::VIEW_TIP.value() {
+        let height = BlockHeight::new(height);
+        let stored = store
+            .get_consumer(
+                BLOCK_SUMMARY_COLUMN_FAMILY,
+                &BlockSummaryConsumer::key_for_height(height),
+            )?
+            .ok_or_else(|| eyre!("no block summary at {height:?}"))?;
+        summaries.push(decode_stored_record(&stored)?);
+        history.push(TransactionHistoryConsumer::entries_at_height(
+            store, height,
+        )?);
+    }
+    let mut spends =
+        TransparentOutpointSpendConsumer::read_spends_by_outpoints(store, &[SPENT, UNSPENT])?;
+    Ok(ViewFacts {
+        summaries,
+        history,
+        spends: [spends.remove(&SPENT), spends.remove(&UNSPENT)],
+    })
+}
+
+/// Checks decoded view values against what the scenario determines.
+///
+/// The check reads no canonical store. Each block links to its parent, the
+/// funding and the replacement branch's transactions sit at their heights in
+/// order, the displaced coinbase appears nowhere, and the payment spends the
+/// funding output.
+fn require_scenario_facts(facts: &ViewFacts) -> Result<()> {
+    let txid = hex::encode;
+    let mut parent: Option<&str> = None;
+    for (index, (record, entries)) in facts.summaries.iter().zip(&facts.history).enumerate() {
+        let height = u32::try_from(index)? + 1;
+        let summary = record
+            .summary
+            .as_ref()
+            .ok_or_else(|| eyre!("block summary {height} has no summary"))?;
+        ensure!(
+            summary.block_height == height
+                && summary.block_hash.len() == 64
+                && parent.is_none_or(|parent| summary.previous_block_hash == parent)
+                && usize::try_from(summary.transaction_count)? == record.transaction_ids.len(),
+            "block summary {height} does not link to its parent or count its transactions: \
+             {record:?}"
+        );
+        parent = Some(&summary.block_hash);
+        let listed: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.transaction_id.as_str())
+            .collect();
+        ensure!(
+            listed == record.transaction_ids
+                && entries.iter().enumerate().all(|(position, entry)| {
+                    entry.block_height == height
+                        && entry.block_hash == summary.block_hash
+                        && usize::try_from(entry.transaction_index).ok() == Some(position)
+                }),
+            "transaction history at {height} differs from its block summary: {entries:?}"
+        );
+        ensure!(
+            !listed.contains(&txid(DISPLACED_COINBASE).as_str()),
+            "the displaced coinbase is still listed at {height}"
+        );
+        let expected: Vec<(String, bool)> = match height {
+            FUNDING_HEIGHT => vec![(txid(FUNDING), false)],
+            tip if tip == scenario::VIEW_TIP.value() => {
+                vec![(txid(REPLACEMENT_COINBASE), true), (txid(PAYMENT), false)]
+            }
+            _ => Vec::new(),
+        };
+        let read: Vec<(String, bool)> = entries
+            .iter()
+            .map(|entry| (entry.transaction_id.clone(), entry.is_coinbase))
+            .collect();
+        ensure!(
+            read == expected,
+            "transactions at {height} are {read:?}, not {expected:?}"
+        );
+    }
+    ensure!(
+        facts.summaries.len() == usize::try_from(scenario::VIEW_TIP.value())?,
+        "views hold {} block summaries",
+        facts.summaries.len()
+    );
+    let [Some(spend), None] = &facts.spends else {
+        return Err(eyre!("outpoint spends are {:?}", facts.spends));
+    };
+    ensure!(
+        spend.spent_outpoint == SPENT
+            && spend.spending_transaction_id == TransactionId::from_bytes(PAYMENT)
+            && spend.input_index == 0
+            && spend.spending_block_height == scenario::VIEW_TIP,
+        "the funding output's spend is {spend:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn view_value_check_refuses_restored_rows_the_scenario_does_not_explain() -> Result<()> {
+    let source = frozen()?;
+    let directory = TempDir::new()?;
+    require_scenario_facts(&view_facts(&open_restored(
+        &source,
+        &directory.path().join("frozen"),
+    )?)?)?;
+    let mut without_spend = source.clone();
+    without_spend
+        .families
+        .insert("transparent_outpoint_spend".to_owned(), Vec::new());
+    let mut without_payment = source.clone();
+    let payment = txid_row_marker(PAYMENT);
+    for (_, stored) in without_payment
+        .families
+        .get_mut("transaction_history")
+        .into_iter()
+        .flatten()
+    {
+        if stored.contains(&payment) {
+            *stored = stored.replace(&payment, &txid_row_marker(DISPLACED_COINBASE));
+        }
+    }
+    ensure!(
+        without_payment != source,
+        "no transaction_history row names the payment"
+    );
+    for (description, changed) in [
+        ("a missing outpoint spend", without_spend),
+        (
+            "a history row naming the displaced coinbase",
+            without_payment,
+        ),
+    ] {
+        let store = open_restored(
+            &changed,
+            &directory.path().join(description.replace(' ', "-")),
+        )?;
+        ensure!(
+            view_facts(&store)
+                .and_then(|facts| require_scenario_facts(&facts))
+                .is_err(),
+            "the view value check accepted {description}"
+        );
+    }
+    Ok(())
+}
+
+/// How a transaction id appears inside a hex-encoded `transaction_history`
+/// row, which stores the id as lowercase hex text.
+fn txid_row_marker(id: [u8; 32]) -> String {
+    hex::encode(hex::encode(id))
 }
 
 /// Reads the first key of every bundled view family from one snapshot.

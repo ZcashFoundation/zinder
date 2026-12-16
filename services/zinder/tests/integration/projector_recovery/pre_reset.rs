@@ -23,13 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use zinder_projector::{
-    recovery_archive::{
-        RECOVERY_ARCHIVE_FORMAT_VERSION, RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
-        RecoveryArchiveManifest,
-    },
-    state_bundle::{
-        STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_MANIFEST_FILE_NAME, StateBundleManifest,
-    },
+    recovery_archive::{RECOVERY_ARCHIVE_FORMAT_VERSION, RecoveryArchiveManifest},
+    state_bundle::{STATE_BUNDLE_FORMAT_VERSION, StateBundleManifest},
 };
 use zinder_store::CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION;
 
@@ -491,13 +486,20 @@ struct FreshBackup {
 async fn fresh_backup() -> Result<FreshBackup> {
     let scratch = tempfile::tempdir()?;
     let (archive, _pin) = super::capture_backup(scratch.path()).await?;
+    read_backup(&archive)
+}
+
+/// Reads a backup directory by the file names the pre-reset backup writes,
+/// so a writer that renames either manifest fails here.
+fn read_backup(archive: &Path) -> Result<FreshBackup> {
+    let read_manifest = |name: &str| -> Result<String> {
+        let bytes = fs::read(archive.join(name))
+            .wrap_err_with(|| format!("{ARTIFACT}: the backup has no {name}"))?;
+        Ok(String::from_utf8(bytes)?)
+    };
     let manifests = RecoveryManifests {
-        state_bundle_manifest: String::from_utf8(fs::read(
-            archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
-        )?)?,
-        recovery_archive_manifest: String::from_utf8(fs::read(
-            archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME),
-        )?)?,
+        state_bundle_manifest: read_manifest(STATE_BUNDLE_FILE)?,
+        recovery_archive_manifest: read_manifest(RECOVERY_ARCHIVE_FILE)?,
     };
     let mut sidecars = BTreeMap::new();
     for path in [CONSTRUCTION_SIDECAR, SEGMENTS_SIDECAR] {
@@ -1179,4 +1181,24 @@ async fn backup_equivalence_refuses_unbound_or_changed_backups() -> Result<()> {
     .ok_or_else(|| eyre!("no host-name shift reproduces the frozen construction manifest"))?;
     require_refused(&frozen, &base, sidecar_changes(frozen_shift))?;
     require_refused(&frozen, &base, deterministic_changes())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_backup_refuses_renamed_manifest_files() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let (archive, _pin) = super::capture_backup(scratch.path()).await?;
+    read_backup(&archive).wrap_err("the unchanged backup must read")?;
+    for (frozen_name, renamed) in [
+        (STATE_BUNDLE_FILE, "state-bundle.v2.json"),
+        (RECOVERY_ARCHIVE_FILE, "recovery-archive.v2.json"),
+    ] {
+        fs::rename(archive.join(frozen_name), archive.join(renamed))?;
+        ensure!(
+            read_backup(&archive).is_err(),
+            "{ARTIFACT}: a backup whose {frozen_name} was renamed to {renamed} still reads"
+        );
+        fs::rename(archive.join(renamed), archive.join(frozen_name))?;
+    }
+    read_backup(&archive).wrap_err("the restored backup must read")?;
+    Ok(())
 }

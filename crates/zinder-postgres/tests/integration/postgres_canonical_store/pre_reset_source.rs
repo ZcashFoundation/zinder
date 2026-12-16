@@ -506,6 +506,215 @@ fn postgres_canonical_source_carries_its_pre_reset_identity() -> Result<()> {
         !source.segment_blobs.is_empty(),
         "frozen source has no settled segment blob"
     );
+    require_row_digest_versions(&source, &recorded_versions)?;
+    require_catalogued_blobs(&source)
+}
+
+/// Sequence digest version columns outside `store_metadata`, each with the
+/// recorded `store_metadata` version it must equal.
+///
+/// The writer fills a `chain_epoch` row's settled and visible digests from the
+/// same values it writes to `store_metadata`, and a catalog row's end digest
+/// is the settled sequence digest at the segment's end. The reader decodes
+/// all of them as one sequence digest version.
+const ROW_DIGEST_VERSIONS: [(&str, &str, &str); 3] = [
+    (
+        "chain_epoch",
+        "sequence_digest_version",
+        "store_metadata.sequence_digest_version",
+    ),
+    (
+        "chain_epoch",
+        "visible_sequence_digest_version",
+        "store_metadata.visible_sequence_digest_version",
+    ),
+    (
+        "settled_segment_catalog",
+        "end_sequence_digest_version",
+        "store_metadata.sequence_digest_version",
+    ),
+];
+
+/// Checks every frozen row's sequence digest version against the version
+/// `provenance.json` records, reading the rows rather than the store.
+fn require_row_digest_versions(
+    source: &PostgresSource,
+    recorded_versions: &BTreeMap<String, u64>,
+) -> Result<()> {
+    for (table, column, evidence) in ROW_DIGEST_VERSIONS {
+        let expected = recorded_versions
+            .get(evidence)
+            .copied()
+            .ok_or_else(|| eyre!("provenance.json records no {evidence}"))?;
+        let rows = source
+            .tables
+            .get(table)
+            .filter(|rows| !rows.is_empty())
+            .ok_or_else(|| eyre!("frozen source has no {table} row"))?;
+        for row in rows {
+            let version = row[column]
+                .as_u64()
+                .ok_or_else(|| eyre!("a {table} row has no {column}"))?;
+            ensure!(
+                version == expected,
+                "{table}.{column} {version} differs from the recorded {evidence} {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn postgres_canonical_row_digest_check_refuses_changed_versions() -> Result<()> {
+    let recorded_versions: BTreeMap<String, u64> =
+        serde_json::from_value(recorded()?["embedded_versions"].clone())?;
+    require_row_digest_versions(&frozen()?, &recorded_versions)?;
+    for (table, column, evidence) in ROW_DIGEST_VERSIONS {
+        let mut changed = frozen()?;
+        let rows = changed
+            .tables
+            .get_mut(table)
+            .ok_or_else(|| eyre!("frozen source has no {table} table"))?;
+        let last = rows
+            .last_mut()
+            .ok_or_else(|| eyre!("frozen source has no {table} row"))?;
+        last[column] = Value::from(2);
+        let mut missing = frozen()?;
+        if let Some(row) = missing
+            .tables
+            .get_mut(table)
+            .and_then(|rows| rows.first_mut())
+            .and_then(Value::as_object_mut)
+        {
+            row.remove(column);
+        }
+        let mut empty = frozen()?;
+        empty.tables.insert(table.to_owned(), Vec::new());
+        let mut other_evidence = recorded_versions.clone();
+        other_evidence.insert(evidence.to_owned(), 2);
+        let mut no_evidence = recorded_versions.clone();
+        no_evidence.remove(evidence);
+        for (description, source, versions) in [
+            ("a changed row version", &changed, &recorded_versions),
+            ("a row without the column", &missing, &recorded_versions),
+            ("a table without rows", &empty, &recorded_versions),
+            ("a different recorded version", &frozen()?, &other_evidence),
+            ("no recorded version", &frozen()?, &no_evidence),
+        ] {
+            ensure!(
+                require_row_digest_versions(source, versions).is_err(),
+                "the row digest check accepted {description} for {table}.{column}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The artifacts each settled segment catalog row names by content digest.
+const SEGMENT_ARTIFACTS: [&str; 3] = ["raw_block", "shielded", "supplement"];
+
+/// Checks that the frozen segment blobs are content addressed and are
+/// exactly the ones the frozen catalog names.
+///
+/// Each blob lives at `<first byte>/<SHA-256>.zseg` named by the SHA-256 of
+/// its bytes, and each catalog row binds every artifact's content digest and
+/// byte length. The check reads the frozen rows and bytes, not the store.
+fn require_catalogued_blobs(source: &PostgresSource) -> Result<()> {
+    let catalog = source
+        .tables
+        .get("settled_segment_catalog")
+        .filter(|rows| !rows.is_empty())
+        .ok_or_else(|| eyre!("frozen source has no settled segment catalog row"))?;
+    let mut catalogued = BTreeMap::new();
+    for row in catalog {
+        for artifact in SEGMENT_ARTIFACTS {
+            let digest = row[format!("{artifact}_content_sha256")]
+                .as_str()
+                .and_then(|digest| digest.strip_prefix("\\x"))
+                .filter(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .ok_or_else(|| eyre!("a catalog row has no {artifact} content digest"))?;
+            let byte_len = row[format!("{artifact}_byte_len")]
+                .as_u64()
+                .ok_or_else(|| eyre!("a catalog row has no {artifact} byte length"))?;
+            let path = format!("{}/{digest}.zseg", &digest[..2]);
+            ensure!(
+                catalogued.insert(path.clone(), byte_len).is_none(),
+                "the catalog names {path} twice"
+            );
+        }
+    }
+    let mut stored = BTreeMap::new();
+    for (path, encoded) in &source.segment_blobs {
+        let bytes = hex::decode(encoded)?;
+        let digest = hex::encode(Sha256::digest(&bytes));
+        ensure!(
+            *path == format!("{}/{digest}.zseg", &digest[..2]),
+            "segment blob {path} is not addressed by its content digest {digest}"
+        );
+        stored.insert(path.clone(), u64::try_from(bytes.len())?);
+    }
+    ensure!(
+        stored == catalogued,
+        "segment blobs {stored:?} differ from the catalog's {catalogued:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn postgres_canonical_blob_check_refuses_uncatalogued_or_changed_blobs() -> Result<()> {
+    let source = frozen()?;
+    require_catalogued_blobs(&source)?;
+    let (path, encoded) = source
+        .segment_blobs
+        .iter()
+        .next()
+        .ok_or_else(|| eyre!("frozen source has no segment blob"))?;
+    let mut changed_bytes = frozen()?;
+    let mut bytes = hex::decode(encoded)?;
+    bytes.push(0);
+    changed_bytes
+        .segment_blobs
+        .insert(path.clone(), hex::encode(bytes));
+    let mut renamed = frozen()?;
+    renamed.segment_blobs.remove(path);
+    renamed
+        .segment_blobs
+        .insert(format!("{path}.renamed"), encoded.clone());
+    let mut extra = frozen()?;
+    let extra_bytes = b"uncatalogued";
+    let digest = hex::encode(Sha256::digest(extra_bytes));
+    extra.segment_blobs.insert(
+        format!("{}/{digest}.zseg", &digest[..2]),
+        hex::encode(extra_bytes),
+    );
+    let mut changed_length = frozen()?;
+    for row in changed_length
+        .tables
+        .get_mut("settled_segment_catalog")
+        .into_iter()
+        .flatten()
+    {
+        row["shielded_byte_len"] = Value::from(1);
+    }
+    for (description, changed) in [
+        ("a blob whose bytes changed", changed_bytes),
+        ("a blob under another name", renamed),
+        ("a blob the catalog does not name", extra),
+        (
+            "a catalog byte length the blob does not have",
+            changed_length,
+        ),
+    ] {
+        ensure!(
+            require_catalogued_blobs(&changed).is_err(),
+            "the blob check accepted {description}"
+        );
+    }
     Ok(())
 }
 

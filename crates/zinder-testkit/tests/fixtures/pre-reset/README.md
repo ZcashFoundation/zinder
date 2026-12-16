@@ -57,7 +57,14 @@ three things:
 - The frozen bytes match their digests and carry the recorded identity and
   versions. A parser independent of the production decoders and constants
   reads them, and the frozen records, not the live code, define inventories
-  such as the view list.
+  such as the view list. The same parser checks the bindings inside each
+  source:
+  - Each RocksDB canonical `store_control`, including the edge snapshot
+    payload's, binds its frozen construction manifest bytes exactly once.
+  - The signed edge snapshot manifest lists each frozen store file's size
+    and digest.
+  - Each PostgreSQL segment blob is named by the SHA-256 of its bytes, and
+    the segment catalog names exactly those blobs with their lengths.
 - The current writer produces the same bytes outside the recorded volatile
   ranges. RocksDB writes the host name into each table file, so the staged
   SST sizes in a canonical construction manifest, and the manifest digest
@@ -66,7 +73,10 @@ three things:
   - Canonical: moving every staged size by one shift, at most 256 bytes,
     must reproduce the frozen manifest bytes exactly. The fresh digest must
     bind the fresh manifest. Everything else compares exactly.
-  - Edge snapshot: every inventory entry, engine files included, must have
+  - Edge snapshot: the export directory must hold exactly
+    `canonical-rocksdb`, `manifest.v1.json`, and `manifest.v1.sig`, names
+    the test freezes rather than reads from the exporter. Every inventory
+    entry, engine files included, must have
     exactly a payload path, a byte count, and a 32-byte digest. The check
     then leaves out the RocksDB table, log, `MANIFEST`, and `OPTIONS` files,
     whose numbers change between sessions. Each other listed size and digest
@@ -81,8 +91,13 @@ three things:
     field layout and every field outside the database identities,
     host-dependent digests, and physical file inventory.
 - The current production reader admits the restored copy and answers as the
-  writer's store does. Edge snapshot and backup manifests are verified or
-  decoded instead, because their physical payload is not frozen.
+  writer's store does. For the views, the production readers decode block
+  summaries, transaction history, and an outpoint spend from both stores.
+  The decoded values must equal each other and the facts the scenario fixes:
+  parent links, which transactions sit at which heights, the displaced
+  coinbase's absence, and the payment's spend. Edge snapshot and backup
+  manifests are verified or decoded instead, because their physical payload
+  is not frozen.
 
 A change that resets a format keeps the frozen source and the identity
 check. It replaces the writer and admission checks with the admission

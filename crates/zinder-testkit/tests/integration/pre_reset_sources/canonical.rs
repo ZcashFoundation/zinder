@@ -192,11 +192,45 @@ fn canonical_rocksdb_source_carries_its_pre_reset_identity_bytes() -> Result<()>
         schema > 1,
         "pre-reset schema {schema} collides with a reset version"
     );
+    // store_control binds the frozen construction manifest bytes, so neither
+    // can change without the other.
+    bound_construction_digest(ARTIFACT, &source)?;
     let empty = source.empty_families();
     ensure!(
         empty == recorded.empty_families,
         "families without a row changed to {empty:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn frozen_construction_binding_refuses_an_unbound_manifest_or_store_control() -> Result<()> {
+    let source = frozen()?;
+    let mut manifest = source.clone();
+    let mut bytes = manifest.file(CONSTRUCTION_MANIFEST)?;
+    bytes.push(b'\n');
+    manifest
+        .files
+        .insert(CONSTRUCTION_MANIFEST.to_owned(), hex::encode(bytes));
+    let mut control = source.clone();
+    let range = bound_construction_digest(ARTIFACT, &source)?;
+    let key = hex::encode(STORE_CONTROL_KEY);
+    for (row_key, stored) in control.families.get_mut("default").into_iter().flatten() {
+        if *row_key == key {
+            let mut bytes = hex::decode(&*stored)?;
+            bytes[range.start] ^= 1;
+            *stored = hex::encode(bytes);
+        }
+    }
+    for (description, changed) in [
+        ("a changed construction manifest", manifest),
+        ("a store_control bound to another digest", control),
+    ] {
+        ensure!(
+            bound_construction_digest(ARTIFACT, &changed).is_err(),
+            "the frozen binding accepted {description}"
+        );
+    }
     Ok(())
 }
 
@@ -321,6 +355,27 @@ pub(super) fn shift_staged_sizes(manifest: &[u8], shift: i64) -> Result<Vec<u8>>
     Ok(shifted)
 }
 
+/// Locates where `store_control` binds the store's own construction manifest.
+///
+/// The digest is SHA-256 over the frozen domain and the exact manifest bytes,
+/// computed here rather than by the production code, and it must occur in
+/// `store_control` exactly once.
+pub(super) fn bound_construction_digest(
+    artifact: &str,
+    source: &RocksDbSource,
+) -> Result<Range<usize>> {
+    let digest = construction_manifest_digest(&source.file(CONSTRUCTION_MANIFEST)?);
+    let control = source.row("default", STORE_CONTROL_KEY)?;
+    let bound = occurrences(&control, &digest);
+    let [offset] = bound[..] else {
+        return Err(eyre!(
+            "{artifact}: store_control binds its {CONSTRUCTION_MANIFEST} digest {} times",
+            bound.len()
+        ));
+    };
+    Ok(offset..offset + digest.len())
+}
+
 /// Replaces the bytes of `fresh` that depend on the host with the frozen
 /// ones, after checking that only the host explains the difference.
 ///
@@ -351,15 +406,7 @@ pub(super) fn without_host_dependent_bytes(
          Keep the frozen source and replace this check with the admission decision for it."
     );
     let frozen_digest = construction_manifest_digest(&frozen_manifest);
-    let frozen_control = frozen.row("default", STORE_CONTROL_KEY)?;
-    let bound = occurrences(&frozen_control, &frozen_digest);
-    let [offset] = bound[..] else {
-        return Err(eyre!(
-            "{artifact}: store_control binds its manifest digest {} times",
-            bound.len()
-        ));
-    };
-    let digest_range = offset..offset + frozen_digest.len();
+    let digest_range = bound_construction_digest(artifact, frozen)?;
     let mut fresh_control = fresh.row("default", STORE_CONTROL_KEY)?;
     ensure!(
         fresh_control.get(digest_range.clone())
