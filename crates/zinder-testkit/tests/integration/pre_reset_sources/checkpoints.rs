@@ -14,7 +14,7 @@ use std::{
 };
 
 use eyre::{Result, ensure, eyre};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -52,6 +52,9 @@ const PKCS8_V1_SEED_PREFIX: [u8; 16] = [
 ];
 /// Public test seed, so the signature over a given manifest is reproducible.
 const SIGNING_SEED: [u8; 32] = [0x5a; 32];
+/// The domain the pre-reset exporter signs ahead of the manifest bytes,
+/// frozen here rather than read from the exporter a reset may change.
+const FROZEN_SIGNATURE_DOMAIN: &[u8] = b"zinder-edge-snapshot.v1\0";
 /// The fields of each inventory entry the pre-reset exporter writes.
 const INVENTORY_FIELDS: [&str; 3] = ["bytes", "path", "sha256"];
 /// Store files whose size and digest follow the host name.
@@ -82,6 +85,35 @@ fn trusted_key() -> Result<[u8; 32]> {
     let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&signing_key_pkcs8())
         .map_err(|_| eyre!("invalid test signing key"))?;
     Ok(pair.public_key().as_ref().try_into()?)
+}
+
+/// The test key, derived from the bare seed rather than the PKCS#8 document
+/// the exporter reads, so a wrong encoding cannot agree with itself.
+fn seed_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
+    Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| eyre!("invalid test seed"))
+}
+
+/// Signs `manifest` under `domain` with the key from `seed`, hex encoded.
+fn sign_with(seed: &[u8; 32], domain: &[u8], manifest: &str) -> Result<String> {
+    let message = [domain, manifest.as_bytes()].concat();
+    Ok(hex::encode(seed_key(seed)?.sign(&message)))
+}
+
+/// Checks an export's signature without the production verifier.
+///
+/// The exported key must be the test seed's, and the detached signature must
+/// verify under it over the frozen domain followed by the exact manifest bytes.
+fn require_signed(source: &EdgeSnapshotSource) -> Result<()> {
+    let expected = seed_key(&SIGNING_SEED)?;
+    ensure!(
+        hex::decode(&source.trusted_key)? == expected.public_key().as_ref(),
+        "{ARTIFACT}: exported key {} is not the test seed's",
+        source.trusted_key
+    );
+    let message = [FROZEN_SIGNATURE_DOMAIN, source.manifest.as_bytes()].concat();
+    UnparsedPublicKey::new(&ED25519, expected.public_key().as_ref())
+        .verify(&message, &hex::decode(&source.signature)?)
+        .map_err(|_| eyre!("{ARTIFACT}: the signature does not verify the manifest bytes"))
 }
 
 /// Publishes one settled, segment-aligned block and exports it.
@@ -254,6 +286,7 @@ fn require_export_equivalent(
     fresh: &EdgeSnapshotSource,
     volatile: &super::VolatileRanges,
 ) -> Result<()> {
+    require_signed(fresh)?;
     require_listed_files_match(&fresh.manifest, &fresh.payload)?;
     ensure!(
         manifest_layout(&frozen.manifest)? == manifest_layout(&fresh.manifest)?,
@@ -292,6 +325,7 @@ fn edge_snapshot_source_carries_its_legacy_version_1_identity() -> Result<()> {
         schema > 1,
         "anchored schema {schema} collides with a reset version"
     );
+    require_signed(&source)?;
     // Every store file the signed manifest lists is frozen with the same
     // bytes; only the engine files are left to the logical rows.
     require_listed_files_match(&source.manifest, &source.payload)?;
@@ -308,6 +342,7 @@ fn edge_snapshot_exporter_still_produces_the_pre_reset_source() -> Result<()> {
     let directory = TempDir::new()?;
     let first = export(&directory.path().join("first"))?;
     let second = export(&directory.path().join("second"))?;
+    require_signed(&second)?;
     let mut volatile = volatile_ranges(&first.payload, &second.payload)?;
     merge_close_ranges(&mut volatile);
     let frozen = capture_or_read(FILE, &encode_json(&first)?)?;
@@ -359,8 +394,10 @@ fn bind_listed_files(manifest: &mut Value, payload: &RocksDbSource) -> Result<()
 }
 
 /// Rewrites the frozen export as an exporter on a host whose name is `shift`
-/// bytes longer would produce it, then applies `change` to the manifest and
-/// payload.
+/// bytes longer would produce it.
+///
+/// Applies `change` to the manifest and payload, then signs the result with
+/// the test key, as the exporter would.
 fn export_from_another_host(
     shift: i64,
     change: impl FnOnce(&mut Value, &mut RocksDbSource) -> Result<()>,
@@ -370,9 +407,10 @@ fn export_from_another_host(
     let mut manifest: Value = serde_json::from_str(&source.manifest)?;
     bind_listed_files(&mut manifest, &payload)?;
     change(&mut manifest, &mut payload)?;
+    let manifest = serde_json::to_string(&manifest)?;
     Ok(EdgeSnapshotSource {
-        manifest: serde_json::to_string(&manifest)?,
-        signature: source.signature,
+        signature: sign_with(&SIGNING_SEED, FROZEN_SIGNATURE_DOMAIN, &manifest)?,
+        manifest,
         trusted_key: source.trusted_key,
         payload,
     })
@@ -412,6 +450,7 @@ fn require_refused<const N: usize>(cases: [(&str, ExportChange); N]) -> Result<(
     let volatile = artifact_provenance(ARTIFACT)?.volatile;
     for (description, change) in cases {
         let fresh = export_from_another_host(17, change)?;
+        require_signed(&fresh)?;
         ensure!(
             require_export_equivalent(&frozen, &fresh, &volatile).is_err(),
             "export equivalence accepted {description}"
@@ -514,6 +553,88 @@ fn edge_snapshot_equivalence_refuses_malformed_engine_entries() -> Result<()> {
             }),
         ),
     ])
+}
+
+/// A change a test applies to a signed export from another host.
+type SignatureChange = Box<dyn FnOnce(&mut EdgeSnapshotSource) -> Result<()>>;
+
+/// A public seed other than the test seed.
+const OTHER_SEED: [u8; 32] = [0xa5; 32];
+
+#[test]
+fn edge_snapshot_equivalence_refuses_unverified_signatures() -> Result<()> {
+    let frozen = frozen()?;
+    let volatile = artifact_provenance(ARTIFACT)?.volatile;
+    let cases: [(&str, SignatureChange); 7] = [
+        (
+            "an empty signature",
+            Box::new(|fresh| {
+                fresh.signature.clear();
+                Ok(())
+            }),
+        ),
+        (
+            "a corrupt signature",
+            Box::new(|fresh| {
+                let mut signature = hex::decode(&fresh.signature)?;
+                let first = signature
+                    .first_mut()
+                    .ok_or_else(|| eyre!("empty signature"))?;
+                *first ^= 1;
+                fresh.signature = hex::encode(signature);
+                Ok(())
+            }),
+        ),
+        (
+            "a signature over another domain",
+            Box::new(|fresh| {
+                fresh.signature =
+                    sign_with(&SIGNING_SEED, b"zinder-edge-snapshot.v2\0", &fresh.manifest)?;
+                Ok(())
+            }),
+        ),
+        (
+            "a signature over the domain without its NUL",
+            Box::new(|fresh| {
+                fresh.signature =
+                    sign_with(&SIGNING_SEED, b"zinder-edge-snapshot.v1", &fresh.manifest)?;
+                Ok(())
+            }),
+        ),
+        (
+            "manifest bytes changed after signing",
+            Box::new(|fresh| {
+                fresh.manifest.push(' ');
+                Ok(())
+            }),
+        ),
+        (
+            "a signature by another key",
+            Box::new(|fresh| {
+                fresh.signature = sign_with(&OTHER_SEED, FROZEN_SIGNATURE_DOMAIN, &fresh.manifest)?;
+                Ok(())
+            }),
+        ),
+        (
+            "another key that verifies its own signature",
+            Box::new(|fresh| {
+                fresh.signature = sign_with(&OTHER_SEED, FROZEN_SIGNATURE_DOMAIN, &fresh.manifest)?;
+                fresh.trusted_key = hex::encode(seed_key(&OTHER_SEED)?.public_key());
+                Ok(())
+            }),
+        ),
+    ];
+    for (description, change) in cases {
+        let mut fresh = export_from_another_host(17, |_, _| Ok(()))?;
+        require_export_equivalent(&frozen, &fresh, &volatile)?;
+        change(&mut fresh)?;
+        ensure!(
+            require_signed(&fresh).is_err()
+                && require_export_equivalent(&frozen, &fresh, &volatile).is_err(),
+            "export equivalence accepted {description}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
