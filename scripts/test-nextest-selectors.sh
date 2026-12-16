@@ -3,22 +3,27 @@
 # and that every storage engine's read conformance cases reach the CI job that runs them.
 #
 # Set NEXTEST_ARCHIVE_FILE to list tests from a `cargo nextest archive` instead
-# of building the workspace. The archive must come from this source tree, and
-# neither cargo nor rustc needs to be installed.
+# of building the workspace, or NEXTEST_EXTRACTED to the directory such an
+# archive was already extracted to. The archive must come from this source tree,
+# and neither cargo nor rustc needs to be installed.
 set -euo pipefail
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-if [[ -n "${NEXTEST_ARCHIVE_FILE:-}" ]]; then
-  mkdir "$scratch/archive"
+extracted=${NEXTEST_EXTRACTED:-}
+if [[ -z "$extracted" && -n "${NEXTEST_ARCHIVE_FILE:-}" ]]; then
+  extracted=$scratch/archive
+  mkdir "$extracted"
   cargo-nextest nextest list --archive-file "$NEXTEST_ARCHIVE_FILE" \
-    --extract-to "$scratch/archive" --workspace-remap "$PWD" \
+    --extract-to "$extracted" --workspace-remap "$PWD" \
     --list-type=binaries-only --message-format=json > /dev/null
+fi
+if [[ -n "$extracted" ]]; then
   nextest=(cargo-nextest nextest)
   reuse_build=(
-    --cargo-metadata "$scratch/archive/target/nextest/cargo-metadata.json"
-    --binaries-metadata "$scratch/archive/target/nextest/binaries-metadata.json"
-    --target-dir-remap "$scratch/archive/target"
+    --cargo-metadata "$extracted/target/nextest/cargo-metadata.json"
+    --binaries-metadata "$extracted/target/nextest/binaries-metadata.json"
+    --target-dir-remap "$extracted/target"
     --workspace-remap "$PWD"
   )
 else

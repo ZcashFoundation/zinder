@@ -20,11 +20,12 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-proto-breaking.sh](check-proto-breaking.sh) | Reports protobuf breaking changes between two contracts under the breaking rules of both |
 | [check-proto-break-approvals.sh](check-proto-break-approvals.sh) | Checks that each first-parent commit of a `main` push that breaks the protobuf contract or changes its breaking rules came from a pull request labeled `allow-proto-breaking` |
 | [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive, reporting only breaks the pull request base does not already have |
-| [ci-pr-scope.py](ci-pr-scope.py) | Selects Rust jobs for PRs and main pushes, plus packaging, live, parity, and macOS Darkside checks for PRs |
+| [ci-pr-scope.py](ci-pr-scope.py) | Selects workspace, policy, CPU, packaging, live, parity, and macOS Darkside jobs from the PR or main diff |
 | [check-release-qualification.py](check-release-qualification.py) | Confirms successful CI, SDK, and node jobs for the exact release commit before approval |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
+| [test-buildkit-cargo-cache-key.sh](test-buildkit-cargo-cache-key.sh) | Checks that native and portable builds use distinct Cargo cache keys and restore prefixes |
 | [test-canonical-storage-defaults.py](test-canonical-storage-defaults.py) | Tests canonical storage configuration defaults and `data_dir` path derivation |
 | [test-ci-pr-scope.py](test-ci-pr-scope.py) | Checks selection against merge commits, shallow checkouts, release preparation, and main pushes |
 | [test-release-qualification.py](test-release-qualification.py) | Tests release qualification with simulated workflow runs, attempts, and job results |
@@ -40,6 +41,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
+| [test-mutations.sh](test-mutations.sh) | Selects the critical storage and parser contracts for weekly mutation testing. Pass `--list` to inspect the mutants locally. |
 | [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters, and runs `check-read-conformance-selection.py` on the listed tests with two negative controls |
 | [test-read-conformance-selection.py](test-read-conformance-selection.py) | Checks that `check-read-conformance-selection.py` rejects missing, misrouted, and unscoped cases, and lanes it cannot list from the workflow |
 | [test-base-proto-compatibility.sh](test-base-proto-compatibility.sh) | Tests `check-base-proto-compatibility.sh` on fixture contracts built with Buf, with and without the label |

@@ -497,8 +497,9 @@ validate_pr() {
       "${base_commit}...${head_commit}"
   )
 
+  local waiver='- [x] No release note required'
   if [[ "$changed_fragment" == true ]] \
-    || grep -Fqx -- '- [x] No release note required' "$pr_body_file"
+    || grep -Fqx -e "$waiver" -e "$waiver"$'\r' "$pr_body_file"
   then
     return 0
   fi

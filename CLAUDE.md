@@ -49,103 +49,8 @@ Heavier probes for trust-sensitive storage/parser changes (also run by scheduled
 
 ```bash
 cargo llvm-cov --workspace --all-features --no-report
-cargo mutants \
-  --workspace \
-  --all-features \
-  --cap-lints true \
-  --jobs 3 \
-  --minimum-test-timeout 180 \
-  --timeout-multiplier 3 \
-  --shard "${MUTATION_SHARD:-0/1}" \
-  --file crates/zinder-store/src/canonical_store/live_commit.rs \
-  --file crates/zinder-store/src/canonical_store/live_replacement.rs \
-  --file crates/zinder-store/src/canonical_store/event_lifecycle.rs \
-  --file crates/zinder-store/src/format/stream_cursor.rs \
-  --file crates/zinder-store/src/canonical_store/rocksdb.rs \
-  --file crates/zinder-store/src/canonical_store/settled_segments/snapshot.rs \
-  --file crates/zinder-store/src/canonical_store/settled_segments/verification_record.rs \
-  --file crates/zinder-store/src/canonical_store/block_replay.rs \
-  --file crates/zinder-store/src/canonical_store/activation_schedule.rs \
-  --file crates/zinder-store/src/canonical_store/control.rs \
-  --file crates/zinder-store/src/canonical_store/block_load/codec.rs \
-  --file crates/zinder-store/src/canonical_store/reader.rs \
-  --file crates/zinder-store/src/canonical_store/served_tree_state.rs \
-  --file crates/zinder-store/src/canonical_store/tree_state_replay.rs \
-  --file crates/zinder-store/src/canonical_store/tree_state_densification.rs \
-  --file crates/zinder-store/src/light_client_proofs.rs \
-  --file crates/zinder-store/src/light_client_proofs/plan.rs \
-  --file crates/zinder-segments/src/raw_block/index/consensus_header.rs \
-  --file crates/zinder-core/src/history/writer/block.rs \
-  --file crates/zinder-core/src/history/verification.rs \
-  --file crates/zinder-core/src/history/verification/node.rs \
-  --file crates/zinder-core/src/history/verification/scan.rs \
-  --file crates/zinder-core/src/history/verification/scan/legacy.rs \
-  --file crates/zinder-core/src/history/verification/scan/transaction.rs \
-  --file crates/zinder-source/src/decode/compact_openings.rs \
-  --file crates/zinder-client/src/history/scan.rs \
-  --file crates/zinder-client/src/history.rs \
-  --file crates/zinder-core/src/network_upgrade_activations.rs \
-  --file crates/zinder-core/src/wire/transaction_fee.rs \
-  --file crates/zinder-core/src/transaction_fee.rs \
-  --file crates/zinder-core/src/transaction_public_facts.rs \
-  --file crates/zinder-core/src/canonical_block_facts.rs \
-  --file crates/zinder-segments/src/supplement/section.rs \
-  --file crates/zinder-store/src/canonical_store/live_tail.rs \
-  --file crates/zinder-core/src/canonical_block_replay.rs \
-  --file crates/zinder-source/src/source_block.rs \
-  --file crates/zinder-source/src/decode/block.rs \
-  --file crates/zinder-source/src/decode/transaction.rs \
-  --file crates/zinder-source/src/decode/error.rs \
-  --file crates/zinder-source/src/decode/v7_refusal.rs \
-  --file crates/zinder-postgres/src/range_continuity.rs \
-  --file crates/zinder-postgres/src/reorg_halt.rs \
-  --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
-  --file crates/zinder-segments/src/shielded/wire_projection.rs \
-  --file services/zinder-ingest/src/artifact_builder.rs \
-  --file services/zinder-ingest/src/writer/upgrade_park.rs \
-  --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \
-  --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \
-  --file crates/zinder-wallet-rocksdb/src/projection_load.rs \
-  --file crates/zinder-wallet-rocksdb/src/store.rs \
-  --file crates/zinder-core/src/utxo_set_commitment.rs \
-  --file crates/zinder-wallet-projection/src/digest.rs \
-  --file crates/zinder-core/src/lthash16.rs \
-  --file crates/zinder-core/src/wire/transparent_lock_hash.rs \
-  --file crates/zinder-core/src/wire/post_quantum_lookup.rs \
-  --file crates/zinder-wallet-projection/src/rows.rs \
-  --file crates/zinder-wallet-rocksdb/src/transition.rs \
-  --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
-  --re 'snapshot\.rs:.*\bEntryReaders::kernel_verified\b|verification_record\.rs:.*\b(payload_scan_failed|payload_scan)\b' \
-  --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
-  --re 'zinder-postgres/src/reorg_halt\.rs:.*\b(ObservedReorgHalt::(newer|reported_with)|PostgresWriterReorgHalt::readiness_detail)\b' \
-  --re 'light_client_proofs(/plan)?\.rs:.*\b(encode_proof_row|check_epoch|decode_prefix|assemble_from_prefixes)\b' \
-  --re 'consensus_header\.rs:.*\bverify_consensus_header_prefix\b' \
-  --re 'history/(writer/block|verification|verification/node)\.rs:.*\b(auth_data_root|block_commitment|verify_history|combine)\b' \
-  --re 'history/verification/scan(/legacy|/transaction)?\.rs:.*\b(verify_compact_scan|scan_leaf|check_cover|check_v4|effects_id|merkle_root|check)\b' \
-  --re 'decode/compact_openings\.rs:.*\b(compact_transaction_openings|put_transaction)\b' \
-  --re 'zinder-client/src/history/scan\.rs:.*\b(check_sizes|scan_boundaries)\b' \
-  --re 'zinder-client/src/history\.rs:.*\b(bind|check_pool)\b' \
-  --re 'encoded_compact_range\.rs:.*\b(stream_ascending|stream_descending|read_settled_segment_step|verify_step_linkage|project_live_wire)\b' \
-  --re 'wire_projection\.rs:.*\b(project_shielded_block_wire_into|validate_shielded_block_wire|project_compact_tx_wire|extract_action_nullifier_wire)\b' \
-  --re 'variable_value_sort\.rs:.*\b(next_record|next_record_into|RunReader|SortedRunSource|remove_runs|merge_group|merge_run_group|read_run_head)\b' \
-  --re 'block_replay\.rs:.*\b(CanonicalReplaySliceSource|CanonicalReplaySliceScan|expected_visible_block_count)\b' \
-  --re 'projection_load\.rs:.*\b(partition_settled_height_chunks|parallel_scan_worker_count|verify_completed_chunks|scan_one_settled_chunk|spawn_canonical_scan_worker)\b' \
-  --re 'accumulator_hashing\.rs:.*\b(append_row|insert_unspent_output|settle|make_room|submit|spawn|drain|combine|push_row|push_unspent_output|hash_partial|HashingWorkers::start)\b' \
-  --re 'zinder-wallet-rocksdb/src/store\.rs:.*\b(hash_prefix_key_ranges|HashPrefixKeyRange|fold_hash_prefix_ranges|HashPrefixRangeTotals|scan_range_count|primary_output_scan_range_count|address_transaction_scan_range_count|read_back_primary_output_rows|scan_primary_output_range|read_back_address_transaction_rows|scan_address_transaction_range|AddressTransactionTotals|PrimaryOutputTotals|PrimaryScanRange|SharedExpectedReorgUndoSuffix|spawn_validation_scan)\b' \
-  --re '(utxo_set_commitment|zinder-wallet-projection/src/digest)\.rs:.*\b(combine|fold_lanes)\b' \
-  --re 'decode/(block|transaction)\.rs:.*\b(parse_block|bytes_consumed|verify_transaction_merkle_root|transaction_identifiers|witnessed_transaction_identifiers|transaction_component_counts|serialized_size|compact_transaction_data|compact_sapling_outputs|compact_orchard_actions|compact_note_ciphertext_prefix|read_transaction|transparent_sizes|stated_fee_zat|zip233_amount_zat|transparent_inputs|post_quantum_inputs|transparent_outputs|lockbox_deposits)\b' \
-  --re 'decode/v7_refusal\.rs:.*\b(classify_v7_refusal|v7_refusal|v7_envelope_refusal|read_v7_outer_envelope|read_v7_bundle_map|undecoded_v7_bundle|validates_with_defined_post_quantum_outputs)\b|decode/error\.rs:.*\b(admits_transaction_version|decodes_consensus_branch)\b' \
-  --re 'transaction_public_facts\.rs:.*\b(ActionCountingRule::for_height|transparent_input_actions|logical_actions_u64|logical_actions|transparent_sizes_fit_counts)\b|canonical_block_replay\.rs:.*\bcheck_format_facts\b' \
-  --re 'canonical_block_facts\.rs:.*\bencode_canonical_transaction_facts\b|supplement/section\.rs:.*\b(reconstruct_tx_facts|transaction_supplement_from_facts|encode_tag2_tx|decode_tag2_tx)\b' \
-  --re 'live_tail\.rs:.*\b(encode_canonical_tx_supplement|decode_canonical_tx_supplement|scan_canonical_tx_supplement_for_wide_fee|encoded_canonical_tx_sup_len)\b' \
-  --re 'transaction_fee\.rs:.*\b(fee_facts|encode_canonical_fee_facts|shielded_balances|pool_deltas|try_zip317_logical_actions|zip317_logical_actions|derive_lightwalletd_compact_fee|transaction_fee_zat|TransactionFeeBasis::new|TransactionFeeBasis::fee_zat|PendingTransactionFee::fee_zat|reads_value_flow|settled_fee_zat|zip317_fee_reduction_height|zip317_marginal_fee_zat|zip317_fee_for_logical_actions_zat|zip317_conventional_fee_zat)\b|artifact_builder\.rs:.*\bcompact_transactions\b' \
-  --re 'upgrade_park\.rs:.*\b(first_undecodable_activation|UpgradeSchedules::boundary|newer_protocol_refusal|classify_preparation_failure|corroborate|UndecodableUpgrade::detail|UndecodableUpgrade::named_by_schedule|UpgradePark::bound|UpgradePark::replacement_bound|lower_boundary|release_unless_scheduled|release_after_commit)\b' \
-  --re 'lthash16\.rs:.*\bexpand_lthash16_element\b' \
-  --re 'transparent_lock_hash\.rs:.*\b(of_script_pub_key|of_post_quantum|of_address|transparent_address_text_kind|from_lookup_error|classify_long_script_text)\b' \
-  --re 'post_quantum_lookup\.rs:.*\b(has_post_quantum_lookup_prefix|parse_post_quantum_lookup|other_unified_hrps|decode_unified_hrp|post_quantum_receiver)\b' \
-  --re 'rows\.rs:.*\bcheck_spending_input_kind\b|transition\.rs:.*\b(apply_block_rows|spending_inputs)\b|projection_load\.rs:.*\binto_tracked_output\b' \
-  --re 'spent_outputs\.rs:.*\b(SpentOutputResolver::planned_range|SpentOutputResolver::stop_requested|SpentOutputResolver::connect|SpentOutputResolver::learn|resolve_spent_output_run|block_transaction_bytes|encode_run_records|resolve_batch_len|outputs_created_for_run|find_spent_outputs|CreatingBlockLookup::read|created_output|encode_block_record|encode_lock|ScriptChunks::push|ScriptChunks::finish|ScriptCursor::place|ScriptCursor::chunks|decode_row|decode_entry|decode_lock|locate_locks|owned_lock|lock_hash|read_recorded_through|next_unrecorded_range|run_range|spent_output_run_start|next_spent_output_run_range|SpentOutputRun::check_commit|SpentOutputRecordRow::complete_for|SpentOutputRecordRow::script_chunks_within|SpentOutputRecordRow::into_values|SpentOutputRecordRow::into_spent_outputs|SpentOutputRecordRow::into_spent_outputs_within_budget|recorded_script_chunk_keys|resolved_outputs|check_row_spends|read_complete_rows|commit_spent_outputs)\b' \
-  --re 'canonical_event_history|validate_live_settled_tip|validate_live_block_extension|validate_replacement_blocks|verify_auth_tag|from_raw_block_bytes|matching_fingerprint_prefix_len|preserves_through|next_activation_schedule|validate_activation_expectation|read_bound|validate_open_store_control|raise_reorg_policy|decode_reorg_policy_trailer|read_stored_final_note_commitment_roots_in_range|decode_stored_tree_state_roots|decode_checked_stored_roots|resolve_stored_roots_headers|framed_tree_size|skip_framed_node|read_tree_state_checkpoint_at|lookup_tree_state|find_tree_state|replay_tree_state|refuse_unadmitted_activations|reconstruct|required_seed_height|replay_compact_blocks|append_compact_block_commitments|requires_checkpoint|after_seed|scan_tree_state_strides|stride_ending_at_satisfied|next_tree_state_stride|first_seed_at_or_above|stride_satisfies|stored_heights_through_end|stored_tree_sizes|densify_tree_state_stride|replay_stride|append_stored_block|commitment_count|recorded_tree_sizes|commit_tree_state_stride|StoredStrideRows::read|StoredStrideRows::at|ReplayedTrees::append_block|ReplayedTrees::canonical_block_time|ReplayedTrees::checkpoint'
+scripts/test-mutations.sh --jobs 3 --minimum-test-timeout 180 --timeout-multiplier 3 \
+  --shard "${MUTATION_SHARD:-0/1}"
 ```
 
 Single-test execution under nextest: `cargo nextest run -p <crate> -E 'test(<test_name>)'`. Tier filter: `-E 'test(/^integration::cli::/)'`. Integration tests live in each crate's `tests/{integration,live,perf}/` submodules; the per-crate binary is `tests/acceptance.rs`.
@@ -155,10 +60,10 @@ Single-test execution under nextest: `cargo nextest run -p <crate> -E 'test(<tes
 The pull request workflows cancel a superseded run when the pull request gets a
 new push, give every job a timeout, and write Rust caches only from `main`.
 `ci-pr` builds the workspace tests once as a nextest archive, runs them in four
-shards and a tiers job, and reports one `ci gate` check. That gate also covers
-the archive, live, parity, and macOS Darkside jobs selected by
-`scripts/ci-pr-scope.py`. Core Rust jobs skip only verified prose changes
-on PRs and pushes to `main` when no test reads the changed files.
+shards and a tiers job, and reports `ci gate` on ready PRs and main pushes.
+Drafts run lightweight checks and report `draft checks`. Marking a PR ready
+selects checks from the complete merge diff, including the applicable
+archive, CPU parity, live, node parity, and macOS Darkside jobs.
 Tools such as `cargo-nextest`, `cargo-deny`, `cargo-machete`, `cargo-llvm-cov`,
 and `cargo-mutants` are never compiled from source in CI. `scripts/install-ci-tool.sh <name>`
 installs the prebuilt release asset pinned in `.github/ci-tools.lock` after
@@ -195,10 +100,10 @@ changie new
 Choose the changelog category and SemVer impact independently, use the real
 pull request number, and write the body for a Zinder user or operator. When a
 task includes publishing a new pull request and its number is not known, create
-the pull request first, then add its fragment and push the follow-up commit. Do
-not guess a future pull request number.
+the pull request as a draft, add its fragment, and push the follow-up commit
+before marking it ready. Do not guess a future pull request number.
 
-The required `dependency hygiene` CI job runs
+On a ready PR, the `changes` CI job runs
 `scripts/validate-changelog.sh pr`. It validates all pending fragments with
 Changie. A changed fragment must exist at the PR head unless the
 [stable hotfix procedure](docs/runbooks/releasing.md#prepare-a-stable-hotfix-in-one-pull-request)

@@ -1,0 +1,85 @@
+name: ci-pr-edits
+
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+
+jobs:
+  declaration:
+    if: github.event.changes.base != null || (github.event.changes.body != null && !github.event.pull_request.draft)
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      recheck: ${{ steps.current.outputs.recheck }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4 # v3.0.1
+        with:
+          version: v1.26.0
+
+      - name: Read the current pull request
+        id: read
+        uses: ./.github/actions/read-pr-declaration
+
+      - name: Check whether the edit still requires CI
+        id: current
+        if: steps.read.outputs.body-file != ''
+        env:
+          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+          HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          RETARGET: ${{ github.event.changes.base != null }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PREVIOUS_BODY: ${{ github.event.changes.body.from }}
+        run: |
+          set -euo pipefail
+          declaration() {
+            local file="$RUNNER_TEMP/pr-body.md"
+            printf '%s\n' "$1" > "$file"
+            if scripts/validate-changelog.sh pr "$BASE_COMMIT" "$HEAD_COMMIT" "$file" >/dev/null 2>&1; then
+              echo valid
+            else
+              echo invalid
+            fi
+          }
+          if [[ "$PR_DRAFT" != true ]]; then
+            # A later prose edit can preserve a waiver that still needs a build.
+            proposed=$(declaration "$PR_BODY")
+            if [[ "$RETARGET" != true && "$proposed" == valid && "$(declaration "$PREVIOUS_BODY")" == valid ]]; then
+              exit 0
+            fi
+            latest=$(<"$PR_BODY_FILE")
+            if [[ "$latest" != "$PR_BODY" && "$proposed" != "$(declaration "$latest")" ]]; then
+              exit 0
+            fi
+          fi
+          echo 'recheck=true' >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: declaration
+    if: needs.declaration.outputs.recheck == 'true'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-pr.yml
+
+  # Reusable workflows prefix job names. Keep the same gate name on the PR.
+  gate:
+    needs: [declaration, checks]
+    name: ${{ needs.declaration.outputs.recheck != 'true' && needs.declaration.result != 'failure' && 'metadata checks' || github.event.pull_request.draft && 'draft checks' || 'ci gate' }}
+    if: always() && (needs.declaration.outputs.recheck == 'true' || needs.declaration.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.checks.result }}" = success

@@ -267,3 +267,57 @@ expect_rejected "a third image platform" \
     --image "$image" --tag "$image_tag" --commit "$commit" --root-digest "$three_platform_digest" \
     --amd64-digest "$amd64_digest" --arm64-digest "$arm64_digest" \
     --amd64-sbom "$amd64_sbom" --arm64-sbom "$arm64_sbom"
+
+# Exercise the assembly step with local artifacts. A failed verifier must
+# prevent signing even when the remaining platforms all succeed.
+(
+  mkdir -p "$scratch/assembly"
+  cd "$scratch/assembly"
+  mkdir -p scripts dist/release-assets verified-digests
+  export RELEASE_VERSION="$version" RELEASE_TAG="$tag" BUILD_GIT_COMMIT="$commit"
+  export GITHUB_REPOSITORY=example/zinder PATH="$PWD/scripts:$PATH"
+  awk '
+    /^      - name: Verify attestations and assemble the exact catalog$/ { selected = 1; next }
+    selected && /^        run: \|/ { in_run = 1; next }
+    in_run && /^      - name:/ { exit }
+    in_run { sub(/^          /, ""); print }
+  ' "$repository_root/.github/workflows/release.yml" > assemble.sh
+  for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu x86_64-v3-unknown-linux-gnu; do
+    candidate="dist/candidates/release-build-$target"
+    mkdir -p "$candidate"
+    for suffix in tar.gz spdx.json; do
+      echo "$target" > "$candidate/zinder-$version-$target.$suffix"
+    done
+    echo metadata > "$candidate/binaries.sha256"
+  done
+  touch dist/release-assets/{zinder-api-docs-"$tag".tar.gz,zinder.v1.descriptor.bin}
+  touch verified-digests/{zinder,zinder-portable}
+  printf '#!/usr/bin/env bash\necho compose\n' > scripts/render-personal-compose.sh
+  cat > scripts/check-release-sbom.sh <<'EOF'
+#!/usr/bin/env bash
+[[ "$(<"$1")" == "$(<"$3")" && "$(<"$1")" == "$7" ]]
+EOF
+  cat > scripts/gh <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2" == 'attestation verify' && -s "$3" ]]
+kind=provenance
+if [[ "$*" == *--predicate-type* ]]; then kind=sbom; fi
+echo "$kind" >> checks.log
+[[ "$3" != *aarch64-apple-darwin* || "$kind" != "${FAIL_KIND:-}" ]]
+EOF
+  cat > scripts/cosign <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == sign-blob ]]; then touch signed; fi
+EOF
+  chmod +x scripts/*
+  for kind in provenance sbom; do
+    if FAIL_KIND="$kind" bash assemble.sh >/dev/null 2>&1 || [[ -e signed ]]; then
+      fail "assembly accepted a failed $kind verification"
+    fi
+  done
+  : > checks.log
+  bash assemble.sh
+  [[ -f signed && "$(grep -cx provenance checks.log)" == 4 && "$(grep -cx sbom checks.log)" == 4 ]] \
+    || fail "assembly must check every original candidate before signing"
+)

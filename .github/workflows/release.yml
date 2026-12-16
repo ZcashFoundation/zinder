@@ -771,59 +771,6 @@ jobs:
           sbom-path: dist/binary-archive/zinder-${{ needs.validate.outputs.version }}-${{ matrix.platform }}.spdx.json
           create-storage-record: false
 
-      - name: Upload binary archive and SBOM
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-binary-${{ matrix.platform }}
-          path: |
-            dist/binary-archive/*.tar.gz
-            dist/binary-archive/*.spdx.json
-          if-no-files-found: error
-          retention-days: 7
-
-  collect-binary-assets:
-    name: collect binary release assets
-    needs:
-      - validate
-      - binary-archives
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Download binary archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: dist/binaries
-          pattern: release-binary-*
-          merge-multiple: true
-
-      - name: Verify binary asset catalog
-        env:
-          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-        run: |
-          set -euo pipefail
-
-          expected="$({
-            printf '%s\n' \
-              "zinder-${RELEASE_VERSION}-aarch64-apple-darwin.spdx.json" \
-              "zinder-${RELEASE_VERSION}-aarch64-apple-darwin.tar.gz" \
-              "zinder-${RELEASE_VERSION}-aarch64-unknown-linux-gnu.spdx.json" \
-              "zinder-${RELEASE_VERSION}-aarch64-unknown-linux-gnu.tar.gz" \
-              "zinder-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.spdx.json" \
-              "zinder-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-              "zinder-${RELEASE_VERSION}-x86_64-v3-unknown-linux-gnu.spdx.json" \
-              "zinder-${RELEASE_VERSION}-x86_64-v3-unknown-linux-gnu.tar.gz"
-          })"
-          actual="$(find dist/binaries -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
-          [[ "$actual" == "$expected" ]]
-
-      - name: Upload binary release assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-binary-assets
-          path: dist/binaries
-          if-no-files-found: error
-          retention-days: 7
-
   merge:
     name: attest and publish exact ${{ matrix.image }}${{ matrix.variant.suffix }} manifest
     needs:
@@ -1004,7 +951,7 @@ jobs:
     needs:
       - validate
       - api-docs
-      - collect-binary-assets
+      - binary-archives
       - merge
     permissions:
       attestations: read
@@ -1025,11 +972,11 @@ jobs:
           name: release-api-docs
           path: dist/release-assets
 
-      - name: Download binary release assets
+      - name: Download the original binary candidates
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-binary-assets
-          path: dist/release-assets
+          pattern: release-build-*
+          path: dist/candidates
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -1101,6 +1048,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          platforms=(aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu x86_64-v3-unknown-linux-gnu)
+          for platform in "${platforms[@]}"; do
+            candidate="dist/candidates/release-build-${platform}/zinder-${RELEASE_VERSION}-${platform}"
+            cp -- "${candidate}.tar.gz" "${candidate}.spdx.json" dist/release-assets/
+          done
           expected="$({
             printf '%s\n' \
               "zinder-${RELEASE_VERSION}-aarch64-apple-darwin.spdx.json" \
@@ -1136,19 +1088,30 @@ jobs:
             --source-ref "refs/tags/${RELEASE_TAG}"
             --source-digest "$BUILD_GIT_COMMIT"
           )
-          for platform in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu x86_64-v3-unknown-linux-gnu; do
-            archive="dist/release-assets/zinder-${RELEASE_VERSION}-${platform}.tar.gz"
-            sbom="dist/release-assets/zinder-${RELEASE_VERSION}-${platform}.spdx.json"
-            scripts/check-release-sbom.sh "$sbom" \
-              --archive "$archive" \
-              --version "$RELEASE_VERSION" \
-              --platform "$platform" \
-              --commit "$BUILD_GIT_COMMIT"
-            gh attestation verify "$archive" "${common_attestation_args[@]}"
-            gh attestation verify "$archive" \
-              "${common_attestation_args[@]}" \
-              --predicate-type https://spdx.dev/Document/v2.3
+          # Verify the four independent archives concurrently. Signing waits for
+          # every verifier, including a failed worker that finishes first.
+          verifiers=()
+          for platform in "${platforms[@]}"; do
+            (
+              archive="dist/release-assets/zinder-${RELEASE_VERSION}-${platform}.tar.gz"
+              sbom="dist/release-assets/zinder-${RELEASE_VERSION}-${platform}.spdx.json"
+              scripts/check-release-sbom.sh "$sbom" \
+                --archive "$archive" \
+                --version "$RELEASE_VERSION" \
+                --platform "$platform" \
+                --commit "$BUILD_GIT_COMMIT"
+              gh attestation verify "$archive" "${common_attestation_args[@]}"
+              gh attestation verify "$archive" \
+                "${common_attestation_args[@]}" \
+                --predicate-type https://spdx.dev/Document/v2.3
+            ) &
+            verifiers+=("$!")
           done
+          failed=0
+          for pid in "${verifiers[@]}"; do
+            wait "$pid" || failed=1
+          done
+          (( failed == 0 )) || exit 1
 
           (
             cd dist/release-assets
@@ -1336,9 +1299,8 @@ jobs:
           actual_assets="$(jq -r '.assets[].name' <<< "$release_json" | sort)"
           [[ "$actual_assets" == "$expected_assets" ]]
 
-          while IFS= read -r asset; do
-            gh release verify-asset "$RELEASE_TAG" "$asset"
-          done < <(find dist -maxdepth 1 -type f | sort)
+          find dist -maxdepth 1 -type f -print0 \
+            | xargs -0 -n 1 -P 4 gh release verify-asset "$RELEASE_TAG"
 
   promote-latest:
     name: promote stable image tags

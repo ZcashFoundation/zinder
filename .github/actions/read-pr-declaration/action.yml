@@ -1,0 +1,27 @@
+name: Read current PR declaration
+description: Read the PR description only while the event still identifies the open PR's head, base branch, and draft state.
+outputs:
+  body-file:
+    description: Path to the current description, or empty for a superseded event.
+    value: ${{ steps.read.outputs.body-file }}
+runs:
+  using: composite
+  steps:
+    - id: read
+      shell: bash
+      env:
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+        PR_DRAFT: ${{ github.event.pull_request.draft }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        pr="$RUNNER_TEMP/current-pr.json"
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$pr"
+        current=$(jq -er '(.state == "open" and .draft == (env.PR_DRAFT == "true") and
+          .head.sha == env.HEAD_COMMIT and .base.ref == env.BASE_REF) | tostring' "$pr")
+        if [[ "$current" == true ]]; then
+          jq -er '.body // ""' "$pr" > "$RUNNER_TEMP/current-pr-body.md"
+          echo "body-file=$RUNNER_TEMP/current-pr-body.md" >> "$GITHUB_OUTPUT"
+        fi

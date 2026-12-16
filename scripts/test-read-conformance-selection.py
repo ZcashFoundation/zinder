@@ -311,7 +311,8 @@ class LaneArguments(unittest.TestCase):
                     before = f"{header}\n{old}"
                     after = before
                     if option == "if: false":
-                        after = before.replace("    if: needs.changes.outputs.rust_needed == 'true'\n", "")
+                        scope = "policy" if job == "dependencies" else "rust"
+                        after = before.replace(f"    if: needs.changes.outputs.{scope}_needed == 'true'\n", "")
                     workflow = self.edited(before, f"{after}    {option}\n")
                     outcome = self.lane_args(lane, workflow)
                     self.assertEqual(outcome.returncode, 2, outcome.stdout)

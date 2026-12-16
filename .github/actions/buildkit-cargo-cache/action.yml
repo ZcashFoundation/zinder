@@ -19,7 +19,12 @@ inputs:
     description: Docker architecture of the build, `amd64` or `arm64`.
     required: true
   cache-scope:
-    description: The `RELEASE_CACHE_SCOPE` build argument the release build uses.
+    description: >-
+      The `RELEASE_CACHE_SCOPE` build argument the release build uses: `shared`
+      for the native build, or `x86-64` for the portable AMD64 baseline built
+      with `ZINDER_X86_64_CPU_BASELINE=x86-64` and `ZINDER_PASTA_ASM=0`. Each
+      scope has its own key family, so a restore never seeds one scope's
+      target mount from another scope's artifacts.
     required: false
     default: shared
 
@@ -43,6 +48,7 @@ runs:
       env:
         CACHE_ARCH: ${{ inputs.arch }}
         CACHE_MODE: ${{ inputs.mode }}
+        CACHE_SCOPE: ${{ inputs.cache-scope }}
       run: |
         set -euo pipefail
         case "${CACHE_MODE}" in
@@ -66,7 +72,7 @@ runs:
         debian_release="$(dockerfile_arg DEBIAN_RELEASE)"
         debian_digest="$(dockerfile_arg DEBIAN_IMAGE_DIGEST)"
         {
-          python3 -I "${GITHUB_ACTION_PATH}/cache_key.py" "${CACHE_ARCH}" "${rust_version}"
+          python3 -I "${GITHUB_ACTION_PATH}/cache_key.py" "${CACHE_ARCH}" "${rust_version}" "${CACHE_SCOPE}"
           echo "rust-version=${rust_version}"
           echo "base-image=debian:${debian_release}-slim@${debian_digest}"
           echo "directory=${RUNNER_TEMP}/buildkit-cargo-cache-${CACHE_ARCH}"
@@ -88,7 +94,7 @@ runs:
       shell: bash
       env:
         CACHE_ARCH: ${{ inputs.arch }}
-        CACHE_SCOPE: ${{ inputs.cache-scope }}
+        CACHE_SCOPE: ${{ steps.key.outputs.scope }}
         CACHE_DIRECTORY: ${{ steps.key.outputs.directory }}
         BASE_IMAGE: ${{ steps.key.outputs.base-image }}
         RUST_VERSION: ${{ steps.key.outputs.rust-version }}
@@ -130,7 +136,7 @@ runs:
       shell: bash
       env:
         CACHE_ARCH: ${{ inputs.arch }}
-        CACHE_SCOPE: ${{ inputs.cache-scope }}
+        CACHE_SCOPE: ${{ steps.key.outputs.scope }}
         CACHE_DIRECTORY: ${{ steps.key.outputs.directory }}
         BASE_IMAGE: ${{ steps.key.outputs.base-image }}
         RUST_VERSION: ${{ steps.key.outputs.rust-version }}
