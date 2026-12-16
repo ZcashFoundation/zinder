@@ -70,29 +70,51 @@ directories under the writer's control while processes may be running. See
 
 ## Rebuild a refused wallet store
 
-Zinder opens schema 5 wallet stores and backups built against RocksDB
-canonical schema 9 with facts digest version 5. A refusal leaves the existing
-store on disk. If the canonical store also fails [schema admission](../architecture/storage-backend.md#schema-admission),
+On RocksDB, the `wallet` and `explorer` presets require wallet schema 6.
+When upgrading from v0.42.0, rebuild the schema 5 wallet projection.
+Keep the compatible schema 9 canonical store. Its facts digest remains at
+version 5. The `light-wallet` preset has no wallet projection to rebuild.
+
+Zinder refuses an incompatible wallet store without modifying it. If the
+canonical store also fails [schema admission](../architecture/storage-backend.md#schema-admission),
 rebuild it before rebuilding the wallet.
 
-| Opened by | Message |
+| Operation | Error message excerpt |
 | --- | --- |
-| Projector or reader opening a `wallet.path` written under another schema, such as schema 4 | `wallet store uses projection schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store` |
-| Projector or reader opening a `wallet.path` built against another canonical contract, such as facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5; rebuild the wallet store from the canonical store` |
-| `zinder backup verify` or `restore` of a backup written under another schema, such as schema 4 | `wallet checkpoint uses wallet schema version 4, and this release reads only version 5; rebuild the wallet store from the canonical store and capture a new state bundle` |
+| A projector or reader opens a schema 5 wallet | `wallet store uses projection schema version 5, and this release reads only version 6` |
+| A projector or reader opens a wallet built with facts digest version 2 | `wallet store was built against canonical facts digest version 2, and canonical stores carry version 5` |
+| `zinder backup verify` or `zinder backup restore` checks a schema 5 wallet | `wallet checkpoint uses wallet schema version 5, and this release reads only version 6` |
 
-To rebuild:
+To keep serving during the rebuild, follow the [side-by-side cutover procedure](deploying-on-a-vm.md#side-by-side-wallet-rebuild-and-cutover).
 
-1. Stop every process that opens the wallet store: `zinder serve` or `zinder index`, or the standalone `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`.
-2. Move the `wallet.path` directory aside, or remove it; with `--data-dir`, that is its `wallet` directory. Do not leave an empty directory in its place: the projector opens any existing `wallet.path` as a wallet store and fails. Keep the canonical store.
-3. Start the writers. The projector builds a schema-5 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
-4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
+### Rebuild the wallet in place
 
-Upgrading to RocksDB canonical schema 9 or PostgreSQL canonical schema 13
-requires a fresh canonical store, even with proofs disabled. Keep the existing
-store and projections together for rollback. Choose
-[`storage.light_client_proofs`](../reference/configuration.md) before the
-new build. Rebuild dependent projections and capture a matching backup.
+1. Verify a [backup](private-backups.md) with the old release. Drain traffic and stop every process that opens the wallet store, including readers.
+2. Move `wallet.path` aside for rollback. With `--data-dir`, the default path is `<data-dir>/wallet`. Leave the path absent. The projector treats even an empty directory as an existing store.
+3. Start the new release with the same preset and storage settings. Use `zinder serve` for a single process. For split deployments, start `zinder index` before `zinder serve --readers-only`. The projector builds a schema 6 wallet from the canonical store.
+4. Before routing traffic, check that the readers return `200` on `/readyz`, confirm the expected block hash, and test a wallet read. Capture a new backup.
+
+### Roll back to v0.42.0
+
+v0.42.0 refuses schema 6 wallets. Drain traffic, stop the new processes,
+and move the schema 6 wallet aside.
+Restore the matching schema 5 wallet at `wallet.path` and restart v0.42.0.
+If the saved wallet is unavailable or its cursor has expired, start
+v0.42.0 with an absent `wallet.path` to rebuild from the compatible
+canonical store. Repeat the readiness and read checks before routing
+traffic back.
+
+### When the canonical schema changes
+
+When upgrading from v0.42.0, keep a compatible RocksDB canonical store at
+schema 9. PostgreSQL changes from schema 12 to 13. Build a fresh PostgreSQL
+canonical store and dependent projections in separate schemas, even with
+proofs disabled. Keep the previous stores together for rollback.
+
+For upgrades from earlier RocksDB versions, a canonical store older than
+schema 9 also needs a fresh build. Choose
+[`storage.light_client_proofs`](../reference/configuration.md) before a new
+build. Capture a matching backup after rebuilding.
 
 To roll back across a canonical schema change, stop all Zinder
 processes and restore the earlier release's compatible canonical store and

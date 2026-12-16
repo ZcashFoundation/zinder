@@ -1,6 +1,7 @@
 kind: added
-body: Native `zinder-query` now mounts both `ChainIndex` and `WalletIndex` over PostgreSQL when a wallet projection store is configured, converging historical canonical snapshots at the wallet's ready source position `E_w`, advertising every `wallet.*` capability, and publishing wallet-pair staleness and lag readiness without ingest control. Deployment preset admission for PostgreSQL `wallet` remains gated separately.
+body: The PostgreSQL `wallet` preset serves native `ChainIndex` and `WalletIndex` reads from a consistent view of the chain and the wallet. It has no lightwalletd listener. For PostgreSQL lightwalletd service, use the `light-wallet` preset. The PostgreSQL `wallet` preset is not certified for production. Its wallet projection build measured about 16 times slower than RocksDB, beyond the four-times limit of the ADR-0004 benchmark gate. Use RocksDB for production `WalletIndex` serving.
 time: 2026-12-15T20:35:00Z
 custom:
     Bump: minor
+    PR: "1343"
     Upgrade: compatible

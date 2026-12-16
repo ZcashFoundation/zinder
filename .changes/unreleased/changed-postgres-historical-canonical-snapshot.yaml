@@ -1,7 +1,7 @@
 kind: changed
-body: |
-    PostgreSQL canonical stores now use schema version 10 (`CANONICAL_SCHEMA_FORMAT_VERSION = 10`), persisting per-epoch source digests and full-tip visible source digests separately from sealed segment checkpoints so readers can admit historical snapshots at older epochs (for example, to pair with a lagging wallet projection) and configuration validation refuses non-zero event retention windows shorter than the serving staleness plus epoch-pin window. Existing PostgreSQL schema 8 and 9 stores are refused at open without in-place migration: rebuild the PostgreSQL canonical store and any dependent projections on a fresh schema, keeping a backup of the previous schema or deploying the previous release against it to roll back.
+body: PostgreSQL canonical schema 13 supports historical snapshots for wallet projections that lag the tip. From v0.42.0, build a fresh canonical store and dependent projections in separate schemas. Drain traffic and switch all roles together. For rollback, keep the previous release, schema 12 store, segment blobs, and projections together. On both engines, a nonzero chain event retention window must cover the serving staleness limit plus the epoch pin window.
 time: 2026-12-15T08:40:00Z
 custom:
     Bump: minor
+    PR: "1343"
     Upgrade: canonical-rebuild

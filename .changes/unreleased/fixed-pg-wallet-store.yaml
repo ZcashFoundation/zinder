@@ -1,6 +1,7 @@
 kind: added
-body: The PostgreSQL wallet projection store now serves the native wallet contract from PostgreSQL. Reads are pinned to one admitted canonical fork and reconstruct the exact logical wallet rows for all seven families; writes are fenced by an owned wallet writer lease, compare-and-swap the writer generation, fold settlement and prune displaced blocks. This is additive and changes nothing for existing deployments until the wallet preset is enabled on PostgreSQL. To roll back, redeploy the previous binary against the same PostgreSQL wallet schema; the canonical store is untouched.
+body: PostgreSQL wallet readers and writers use the same logical wallet rows across chain changes. A single writer holds the lease and checks its generation before committing each update. To roll back to v0.42.0, restore its matching PostgreSQL stores. That release cannot open the new canonical schema or serve the PostgreSQL wallet projection.
 time: 2026-12-15T10:15:00Z
 custom:
     Bump: minor
-    Upgrade: additive-schema
+    PR: "1343"
+    Upgrade: canonical-rebuild

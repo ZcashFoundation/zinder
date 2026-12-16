@@ -1,6 +1,7 @@
 kind: added
-body: A PostgreSQL wallet follower now keeps a READY wallet projection at the canonical tip. It applies appends, reorgs and settlement in one fenced transaction per transition, publishes the next READY evidence with a compare-and-swap writer generation, parks without changing the wallet when its event cursor has been pruned or a transition exceeds the configured logical-byte limit, and resumes from the last READY generation after a restart. It is not yet wired into a deployment preset.
+body: The PostgreSQL wallet projector follows new blocks, reorganizations, and settlement. It waits when a transition exceeds the logical byte limit. If the wallet cursor falls behind the oldest retained event, rebuild the wallet projection before resuming.
 time: 2026-12-15T11:30:00Z
 custom:
     Bump: minor
+    PR: "1343"
     Upgrade: compatible

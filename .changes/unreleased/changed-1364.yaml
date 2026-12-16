@@ -1,5 +1,5 @@
 kind: changed
-body: The public wallet proxy template now uses every available CPU for NGINX workers instead of one. A single worker saturated one core under 16 concurrent restores; four nearly tripled restore throughput and fourteen was best on a 14-CPU gateway. Cap the worker count when the gateway shares its host.
+body: The public wallet proxy template now uses four NGINX workers by default, up from one. Changing the Zinder image leaves your NGINX configuration unchanged. To adopt the new defaults, set `worker_processes 4` at the top level and `keepalive 4` in the `reader_ops` upstream before reloading.
 time: 2026-12-16T05:22:32Z
 custom:
     Bump: patch

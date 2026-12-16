@@ -1,6 +1,7 @@
 kind: changed
-body: Wallet projections must be rebuilt once on upgrade. A wallet store now binds to Zinder's engine-neutral canonical replay contract - the replay format, block-facts digest and sequence digest versions - instead of RocksDB's physical schema version, so one projection contract can be served from PostgreSQL as well. An existing wallet store is refused without modification. Stop the projector, remove or archive the old wallet store, and let it rebuild from canonical history. To roll back, restore a matching wallet projection or rebuild with the previous release.
+body: RocksDB `wallet` and `explorer` deployments must rebuild the v0.42.0 wallet projection from schema 5 to 6. The `light-wallet` preset needs no rebuild. For an in-place upgrade, drain traffic, stop all wallet readers and writers, move `wallet.path` aside, and restart against the compatible schema 9 canonical store. Keep traffic off until the wallet is ready. To roll back, stop the new release and restore the matching schema 5 wallet or rebuild it with v0.42.0.
 time: 2026-12-15T06:30:00Z
 custom:
     Bump: minor
+    PR: "1343"
     Upgrade: projection-rebuild

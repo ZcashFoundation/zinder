@@ -1,6 +1,7 @@
 kind: changed
-body: The PostgreSQL wallet projection store now answers the shared planner's per-block reads in batched SQL across the row families a transition touches, and appends settled address-history chunks with set-based statements instead of one round trip per key or address. The planner prefetches only for a backend that reports it prefers batched reads, so RocksDB keeps its single-key path. Logical rows and the PostgreSQL schema are unchanged; a batched read can surface a storage error for a later key before the transition reaches it. To roll back, redeploy the previous binary against the same PostgreSQL wallet projection schema.
+body: PostgreSQL now batches wallet projection reads and settled address-history writes, reducing database round trips. A batch can report a storage error for a later key earlier in the transition. RocksDB keeps its existing read path.
 time: 2026-12-15T15:35:00Z
 custom:
     Bump: patch
+    PR: "1343"
     Upgrade: compatible
