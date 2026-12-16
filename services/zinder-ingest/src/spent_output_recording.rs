@@ -349,7 +349,29 @@ impl RunSource for SecondaryRuns {
         &mut self,
         resolver: &mut SpentOutputResolver,
     ) -> Result<NextRun, SpentOutputRunWriteError> {
+        // Charge the catch-up to the run's CPU share as well, and end the
+        // step however it returns, so a caught-up or failed step leaves no
+        // baseline for the next.
+        resolver.paced_step(|resolver| self.resolve_paced_run(resolver))
+    }
+}
+
+impl SecondaryRuns {
+    fn resolve_paced_run(
+        &mut self,
+        resolver: &mut SpentOutputResolver,
+    ) -> Result<NextRun, SpentOutputRunWriteError> {
         let secondary = &mut self.0;
+        // A stop during the initial pacing sleep must not reopen or validate
+        // the store through catch-up.
+        if resolver.stop_requested() {
+            return Ok(NextRun {
+                recorded_through: secondary
+                    .spent_outputs_recorded_through()
+                    .map_err(unavailable)?,
+                run: None,
+            });
+        }
         secondary.try_catch_up_following().map_err(unavailable)?;
         let recorded_through = secondary
             .spent_outputs_recorded_through()

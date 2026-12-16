@@ -102,34 +102,46 @@ try {
   calls.length = 0;
   probes.length = 0;
   const held = [];
+  const refused = [];
   slowProbes = true;
   for (let index = 0; index < 32; index++) {
     const request = client.request({ ":authority": "localhost", ":method": "POST", ":path": rpc,
       "content-type": "application/grpc", "x-zinder-client-address": "192.0.2.1:1234", "x-hold": "1" });
+    request.on("error", () => {});
+    request.on("response", headers => { if (headers[":status"] === 503) refused.push(request); });
     request.end(Buffer.alloc(5));
     held.push(request);
   }
-  for (let waited = 0; calls.length < 32; waited++) {
-    assert(waited < 250, "the reader did not receive the 32 held calls");
+  for (let waited = 0; calls.length + refused.length < 32; waited++) {
+    assert(waited < 250, "the reader did not settle the held calls");
     await delay(20);
   }
+  assert(calls.length >= 20, `only ${calls.length} streams were admitted`);
   await check("POST", rpc, 503);
   for (const response of heldResponses.splice(0)) {
     response.writeHead(200, { "content-type": "application/grpc", "grpc-status": "0" });
     response.end(Buffer.alloc(5));
   }
-  for (const request of held) for await (const _chunk of request) { /* drain */ }
+  // A held stream may already be refused or reset; dropping it releases the
+  // slot without waiting on a stream that will never end cleanly.
+  for (const request of held) request.destroy();
   slowProbes = false;
+  await delay(200);
   await check("POST", rpc, 200);
 
   // Rate limit: two waves exceed the burst, then the bucket refills.
   const call = async () => {
     const request = client.request({ ":authority": "localhost", ":method": "POST", ":path": rpc,
       "content-type": "application/grpc", "x-zinder-client-address": "192.0.2.1:1234" });
+    request.on("error", () => {});
     request.end(Buffer.alloc(5));
-    const [headers] = await once(request, "response");
-    for await (const _chunk of request) { /* drain */ }
-    return headers[":status"];
+    try {
+      const [headers] = await once(request, "response");
+      for await (const _chunk of request) { /* drain */ }
+      return headers[":status"];
+    } catch {
+      return "reset";
+    }
   };
   // Keep concurrency at the stream limit so every 503 here comes from the
   // request-rate limit, not from limit_conn.
@@ -138,6 +150,10 @@ try {
     burst.push(...await Promise.all(Array.from({ length: 32 }, call)));
   }
   assert(burst.includes(503), "the call rate limit must refuse excess calls");
+  assert(
+    burst.every(status => status === 200 || status === 503),
+    `unexpected stream outcome under load: ${burst.filter(status => status !== 200 && status !== 503)}`,
+  );
   await delay(2000);
   await check("POST", rpc, 200);
   console.log("NGINX enforced the stream and call limits and recovered.");

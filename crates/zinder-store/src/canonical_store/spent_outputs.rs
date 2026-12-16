@@ -31,6 +31,7 @@ mod pacing;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroUsize,
     ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -104,6 +105,14 @@ const RUN_INPUTS: usize = 4 * RESOLVE_BATCH_INPUTS;
 /// signal.
 const CREATING_BLOCK_READ_HEIGHTS: usize = 32;
 
+/// Transactions a `RocksDB` lookup locates in one read between checks of
+/// the resolver's stop signal and paces, so one batch never reads its
+/// locations at once on the resolving thread.
+const TRANSACTION_LOCATION_READ_IDS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(511);
+
+/// Kept outputs an eviction visits between paces of a paced resolver.
+const EVICTION_PACE_ENTRIES: usize = 4_096;
+
 /// Blocks a spent-output read reconstructs ahead of the block it handles.
 ///
 /// A run stops reading after the block that reaches its size, and a
@@ -153,6 +162,18 @@ pub trait SpentOutputSource {
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, Self::Error>;
 
+    /// Most transactions one [`transaction_locations`](Self::transaction_locations)
+    /// call locates, or `None`, the default, to locate a whole batch in one
+    /// call.
+    ///
+    /// A bound suits an engine that reads on the resolving thread: the
+    /// resolver checks its stop signal and paces between the bounded reads.
+    /// An engine whose read is one round trip, such as a remote database,
+    /// keeps the default, so a batch costs one read.
+    fn transaction_location_read_ids(&self) -> Option<NonZeroUsize> {
+        None
+    }
+
     /// Visits the facts of the block at each of `heights`, in request order,
     /// as `None` for a height outside the retained visible chain.
     ///
@@ -191,6 +212,10 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
             }
         }
         Ok(())
+    }
+
+    fn transaction_location_read_ids(&self) -> Option<NonZeroUsize> {
+        Some(TRANSACTION_LOCATION_READ_IDS)
     }
 
     fn transaction_locations(
@@ -241,6 +266,39 @@ pub struct SpentOutputResolver {
     stop: Option<Arc<AtomicBool>>,
     #[cfg(target_os = "linux")]
     pacing: Option<pacing::BackgroundPacing>,
+    /// Times the resolver paced, to check where passes pace.
+    #[cfg(test)]
+    paces: std::sync::atomic::AtomicUsize,
+}
+
+/// The fields a pass reads to pace and stop, borrowed apart from the
+/// resolver's kept outputs so a pass over them can pace.
+struct Pacer<'resolver> {
+    #[cfg(target_os = "linux")]
+    pacing: Option<&'resolver pacing::BackgroundPacing>,
+    stop: Option<&'resolver AtomicBool>,
+    #[cfg(test)]
+    paces: &'resolver std::sync::atomic::AtomicUsize,
+}
+
+impl Pacer<'_> {
+    /// Waits while a paced worker owes CPU time, ending the wait on a stop.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(clippy::unused_self, reason = "pacing is a no-op off Linux")
+    )]
+    fn pace(&self) {
+        #[cfg(test)]
+        self.paces.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if let Some(pacing) = self.pacing {
+            pacing.yield_if_contended(|| self.stop_requested());
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
 }
 
 /// The outputs a resolver keeps that one height created.
@@ -271,12 +329,15 @@ impl SpentOutputResolver {
             stop: None,
             #[cfg(target_os = "linux")]
             pacing: None,
+            #[cfg(test)]
+            paces: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Ends each run early once `stop` is set: after the block the run is
     /// reading, before the next batch of inputs it resolves, or between the
-    /// creating blocks a batch reads, abandoning that batch.
+    /// location reads or creating blocks a batch reads, abandoning that
+    /// batch.
     ///
     /// The shorter run is a prefix of its range that commits like any other,
     /// and is empty when the run stops while resolving its first batch, so a
@@ -287,7 +348,8 @@ impl SpentOutputResolver {
         self
     }
 
-    /// Yields between reads when the Linux worker competes for CPU.
+    /// Holds the Linux worker to one eighth of a core while it competes for
+    /// CPU, waiting between reads in proportion to the CPU time it used.
     /// If its scheduler counters are unavailable, resolution continues
     /// without extra waits.
     ///
@@ -299,18 +361,53 @@ impl SpentOutputResolver {
         self
     }
 
-    fn stop_at_checkpoint(&self) -> bool {
+    /// Runs one recording step on the calling thread and returns what `step`
+    /// returns.
+    ///
+    /// A paced resolver first waits out what the previous run still owes,
+    /// then charges the CPU time of the work in `step` before its
+    /// [`resolve_run`](Self::resolve_run), such as catching a secondary up.
+    /// The step ends however `step` returns, so one that returns before a
+    /// run, caught up or on an error, leaves no baseline behind. A resolver
+    /// without background pacing only runs `step`.
+    pub fn paced_step<T>(&mut self, step: impl FnOnce(&mut Self) -> T) -> T {
         #[cfg(target_os = "linux")]
-        if let Some(pacing) = &self.pacing {
-            pacing.yield_if_contended(|| self.stop_requested());
+        if let Some(pacing) = &mut self.pacing {
+            let signal = self.stop.as_deref();
+            pacing.begin_step(|| signal.is_some_and(|stop| stop.load(Ordering::Relaxed)));
         }
+        let stepped = step(self);
+        #[cfg(target_os = "linux")]
+        if let Some(pacing) = &mut self.pacing {
+            pacing.end_step();
+        }
+        stepped
+    }
+
+    fn pacer(&self) -> Pacer<'_> {
+        Pacer {
+            #[cfg(target_os = "linux")]
+            pacing: self.pacing.as_ref(),
+            stop: self.stop.as_deref(),
+            #[cfg(test)]
+            paces: &self.paces,
+        }
+    }
+
+    /// Waits while a paced worker owes CPU time, ending the wait on a stop.
+    fn pace(&self) {
+        self.pacer().pace();
+    }
+
+    fn stop_at_checkpoint(&self) -> bool {
+        self.pace();
         self.stop_requested()
     }
 
-    fn stop_requested(&self) -> bool {
-        self.stop
-            .as_ref()
-            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+    /// Whether the pass was asked to stop.
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.pacer().stop_requested()
     }
 
     /// Ends each run after the block that brings the serialized size of the
@@ -344,7 +441,12 @@ impl SpentOutputResolver {
         if let Some(pacing) = &mut self.pacing {
             pacing.begin_run();
         }
-        resolve_spent_output_run(source, self, range)
+        let run = resolve_spent_output_run(source, self, range);
+        #[cfg(target_os = "linux")]
+        if let Some(pacing) = &mut self.pacing {
+            pacing.end_run();
+        }
+        run
     }
 
     /// Returns the number of unspent outputs the resolver keeps.
@@ -418,6 +520,7 @@ impl SpentOutputResolver {
             }
             self.walked_through = Some(block_id(block));
             self.evict_over_bound();
+            self.pace();
         }
     }
 
@@ -464,8 +567,21 @@ impl SpentOutputResolver {
             cutoff = Some(height);
         }
         if let Some(cutoff) = cutoff {
-            self.outputs
-                .retain(|_, output| output.created_height > cutoff);
+            let pacer = Pacer {
+                #[cfg(target_os = "linux")]
+                pacing: self.pacing.as_ref(),
+                stop: self.stop.as_deref(),
+                #[cfg(test)]
+                paces: &self.paces,
+            };
+            let mut visited = 0_usize;
+            self.outputs.retain(|_, output| {
+                visited += 1;
+                if visited.is_multiple_of(EVICTION_PACE_ENTRIES) {
+                    pacer.pace();
+                }
+                output.created_height > cutoff
+            });
         }
     }
 }
@@ -741,12 +857,13 @@ fn encode_run_records<E: From<CanonicalStoreError>>(
     read_missing: &mut ReadMissing<'_, E>,
     counts: &mut SpentOutputResolutionCounts,
 ) -> Result<(Vec<EncodedSpentOutputRecord>, u64), E> {
-    let created = outputs_created_for_run(blocks);
+    let created = outputs_created_for_run(resolver, blocks);
     let mut records = Vec::with_capacity(blocks.len());
     let mut run_bytes = 0_u64;
     let mut rest = blocks;
     while !rest.is_empty() {
-        if !records.is_empty() && resolver.stop_at_checkpoint() {
+        resolver.pace();
+        if !records.is_empty() && resolver.stop_requested() {
             break;
         }
         let (batch, after) = rest.split_at(resolve_batch_len(rest).clamp(1, rest.len()));
@@ -756,6 +873,7 @@ fn encode_run_records<E: From<CanonicalStoreError>>(
             break;
         };
         for block in batch {
+            resolver.pace();
             let record = encode_block_record(block, &found, counts)?;
             run_bytes = run_bytes
                 .saturating_add(block_transaction_bytes(block))
@@ -800,13 +918,15 @@ fn requested_outpoints(blocks: &[CanonicalBlockFacts]) -> HashSet<TransparentOut
 }
 
 /// Locates each output `blocks` create that one of them spends, without
-/// copying its lock.
-fn outputs_created_for_run(
-    blocks: &[CanonicalBlockFacts],
-) -> HashMap<TransparentOutPoint, (BlockHeight, &TransparentOutputFact)> {
+/// copying its lock, pacing after each block.
+fn outputs_created_for_run<'blocks>(
+    resolver: &SpentOutputResolver,
+    blocks: &'blocks [CanonicalBlockFacts],
+) -> HashMap<TransparentOutPoint, (BlockHeight, &'blocks TransparentOutputFact)> {
     let requested = requested_outpoints(blocks);
     let mut created = HashMap::new();
     for block in blocks {
+        resolver.pace();
         for transaction in &block.transactions {
             let transaction_id = transaction.public_facts.transaction_id;
             for output in &transaction.transparent_outputs {
@@ -940,8 +1060,30 @@ struct CreatingBlockLookup<'run, S> {
 }
 
 impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
-    /// Reads each of `missing` from the block that created it, a few blocks
-    /// at a time, and breaks before the next blocks once the resolver stops.
+    /// Locates `transaction_ids` as many at a time as the source bounds a
+    /// read to, or returns `None` once the resolver stops between reads.
+    fn locate(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Option<Vec<Option<TransactionLocation>>>, S::Error> {
+        let read_ids = self
+            .source
+            .transaction_location_read_ids()
+            .map_or(usize::MAX, NonZeroUsize::get);
+        let mut locations = Vec::with_capacity(transaction_ids.len());
+        for transaction_ids in transaction_ids.chunks(read_ids) {
+            if self.stopping.stop_at_checkpoint() {
+                return Ok(None);
+            }
+            locations.extend(self.source.transaction_locations(transaction_ids)?);
+        }
+        Ok(Some(locations))
+    }
+
+    /// Reads each of `missing` from the block that created it, locating
+    /// transactions as many at a time as the source allows and reading a few
+    /// blocks at a time, and breaks before the next read once the resolver
+    /// stops.
     fn read(
         &mut self,
         missing: &[TransparentOutPoint],
@@ -956,7 +1098,9 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
                 .push(*outpoint);
         }
         let transaction_ids = by_transaction.keys().copied().collect::<Vec<_>>();
-        let locations = self.source.transaction_locations(&transaction_ids)?;
+        let Some(locations) = self.locate(&transaction_ids)? else {
+            return Ok(ControlFlow::Break(()));
+        };
         let mut by_height = BTreeMap::<BlockHeight, Vec<(TransparentOutPoint, u32)>>::new();
         for ((_, mut outpoints), location) in by_transaction.into_iter().zip(locations) {
             let Some(location) = location else {
@@ -1004,6 +1148,7 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
             counts.creating_block_reads += heights.len() as u64;
             self.source
                 .visit_blocks_at_heights(heights, &mut |index, block| {
+                    self.stopping.pace();
                     let Some(outpoints) = by_height.get(index) else {
                         return Ok(());
                     };
@@ -2420,6 +2565,29 @@ mod tests {
     }
 
     #[test]
+    fn eviction_paces_between_chunks_of_the_outputs_it_visits() {
+        let max_outputs = 4 * EVICTION_PACE_ENTRIES;
+        let mut resolver = SpentOutputResolver::new(max_outputs);
+        let kept = max_outputs + EVICTION_PACE_ENTRIES / 2;
+        for index in 0..kept {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            let height = u32::try_from(index / 64 + 1).unwrap_or(u32::MAX);
+            resolver.keep(
+                TransparentOutPoint::new(TransactionId::from_bytes(id), 0),
+                output(1, post_quantum(), height),
+            );
+        }
+        resolver.evict_over_bound();
+        assert!(resolver.cached_outputs() <= max_outputs / 4 * 3);
+        // One pace after each full chunk of the entries the eviction visited.
+        assert_eq!(
+            resolver.paces.load(Ordering::Relaxed),
+            kept / EVICTION_PACE_ENTRIES
+        );
+    }
+
+    #[test]
     fn eviction_also_bounds_the_script_bytes_kept() {
         // Eight outputs allow 256 script bytes, so ten 100-byte scripts
         // exceed the bound and eviction keeps at most 192 bytes.
@@ -2490,9 +2658,16 @@ mod tests {
 
         // The first batch ends at the block whose spends reach the batch
         // bound, and every block's record is encoded.
-        let (records, run_bytes, lookups, counts) =
-            encode_with_lookups(&SpentOutputResolver::new(0), &blocks)?;
+        let resolver = SpentOutputResolver::new(0);
+        let (records, run_bytes, lookups, counts) = encode_with_lookups(&resolver, &blocks)?;
         assert_eq!(lookups, [6_000, 3_000]);
+        // It paces after each block it scans for created outputs, before
+        // each batch, and before each block it encodes.
+        assert_eq!(resolver.paces.load(Ordering::Relaxed), 3 + 2 + 3);
+        // Learning the run paces once per block.
+        let mut learning = SpentOutputResolver::new(8);
+        learning.learn(&blocks);
+        assert_eq!(learning.paces.load(Ordering::Relaxed), blocks.len());
         assert_eq!(records.len(), 3);
         assert_eq!(counts.from_canonical, 9_000);
         let record_bytes = records
@@ -2689,6 +2864,186 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    /// Serves a block at height 2,000 that spends one output of each of
+    /// `spends` transactions created below the retained floor.
+    ///
+    /// It locates at most `read_ids` of them per read, as `RocksDB` does, and
+    /// sets `stop` during the location read numbered `stop_at`, counting
+    /// from 1.
+    struct LocatingSource {
+        spending: CanonicalBlockFacts,
+        read_ids: Option<NonZeroUsize>,
+        stop: Arc<AtomicBool>,
+        stop_at: usize,
+        located: std::cell::RefCell<Vec<usize>>,
+    }
+
+    impl LocatingSource {
+        fn new(spends: u32) -> Self {
+            Self::stopping_at(spends, 1)
+        }
+
+        /// Locates a whole batch per read, as a remote database does.
+        fn in_one_read(spends: u32) -> Self {
+            Self {
+                read_ids: None,
+                ..Self::new(spends)
+            }
+        }
+
+        fn stopping_at(spends: u32, stop_at: usize) -> Self {
+            let spent = (0..spends)
+                .map(|index| {
+                    let mut id = [0xee; 32];
+                    id[..4].copy_from_slice(&index.to_be_bytes());
+                    TransparentOutPoint::new(TransactionId::from_bytes(id), 0)
+                })
+                .collect::<Vec<_>>();
+            Self {
+                spending: spending_block(2_000, 10, &spent),
+                read_ids: Some(TRANSACTION_LOCATION_READ_IDS),
+                stop: Arc::new(AtomicBool::new(false)),
+                stop_at,
+                located: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SpentOutputSource for LocatingSource {
+        type Error = CanonicalStoreError;
+
+        fn first_retained_height(&self) -> BlockHeight {
+            BlockHeight::new(1_000)
+        }
+
+        fn visit_blocks_in_range(
+            &self,
+            _: BlockHeightRange,
+            visit: &mut dyn FnMut(CanonicalBlockFacts) -> ControlFlow<()>,
+        ) -> Result<(), CanonicalStoreError> {
+            let _ = visit(self.spending.clone());
+            Ok(())
+        }
+
+        fn transaction_locations(
+            &self,
+            transaction_ids: &[TransactionId],
+        ) -> Result<Vec<Option<TransactionLocation>>, CanonicalStoreError> {
+            let mut located = self.located.borrow_mut();
+            located.push(transaction_ids.len());
+            if located.len() >= self.stop_at {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            Ok(vec![None; transaction_ids.len()])
+        }
+
+        fn transaction_location_read_ids(&self) -> Option<NonZeroUsize> {
+            self.read_ids
+        }
+
+        fn visit_blocks_at_heights(
+            &self,
+            _: &[BlockHeight],
+            _: &mut SpentOutputBlockVisitor<'_>,
+        ) -> Result<(), CanonicalStoreError> {
+            Err(CanonicalStoreError::SpentOutputCommitRefused {
+                reason: "no creating block is retained".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_batch_locates_its_transactions_in_bounded_reads() -> Result<(), CanonicalStoreError> {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(2_000), BlockHeight::new(2_000));
+        let read_ids = TRANSACTION_LOCATION_READ_IDS.get();
+        let spends = 2 * read_ids + 7;
+
+        let source = LocatingSource::new(u32::try_from(spends).unwrap_or(u32::MAX));
+        #[cfg(target_os = "linux")]
+        let mut resolver = SpentOutputResolver::new(0).with_background_pacing();
+        #[cfg(not(target_os = "linux"))]
+        let mut resolver = SpentOutputResolver::new(0);
+        let whole = resolver.paced_step(|resolver| resolver.resolve_run(&source, range))?;
+        assert_eq!(read_ids, 512);
+        assert_eq!(whole.records().len(), 1);
+        assert_eq!(
+            Ok(whole.resolution_counts().below_retained_floor),
+            u64::try_from(spends)
+        );
+        assert_eq!(*source.located.borrow(), [read_ids, read_ids, 7]);
+
+        let source = LocatingSource::new(u32::try_from(spends).unwrap_or(u32::MAX));
+        let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
+        let stopped = resolver.resolve_run(&source, range)?;
+        assert!(stopped.blocks().is_none());
+        assert_eq!(*source.located.borrow(), [read_ids]);
+
+        // A stop during a later read ends the lookup before the next chunk.
+        let source = LocatingSource::stopping_at(u32::try_from(spends).unwrap_or(u32::MAX), 2);
+        let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
+        let stopped = resolver.resolve_run(&source, range)?;
+        assert!(stopped.blocks().is_none());
+        assert_eq!(*source.located.borrow(), [read_ids, read_ids]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_round_trip_source_locates_a_batch_in_one_read() -> Result<(), CanonicalStoreError> {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(2_000), BlockHeight::new(2_000));
+        let spends = 8 * TRANSACTION_LOCATION_READ_IDS.get();
+        let spends_u32 = u32::try_from(spends).unwrap_or(u32::MAX);
+
+        // A PostgreSQL batch of 4,096 transactions costs one read, so one
+        // read transaction and one check of the pinned branch.
+        let source = LocatingSource::in_one_read(spends_u32);
+        let mut resolver = SpentOutputResolver::new(0);
+        let whole = resolver.resolve_run(&source, range)?;
+        assert_eq!(
+            Ok(whole.resolution_counts().below_retained_floor),
+            u64::try_from(spends)
+        );
+        assert_eq!(*source.located.borrow(), [spends]);
+
+        // The resolver still checks its stop signal before that read.
+        let source = LocatingSource::in_one_read(spends_u32);
+        source.stop.store(true, Ordering::Relaxed);
+        let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
+        let stopped = resolver.resolve_run(&source, range)?;
+        assert!(stopped.blocks().is_none());
+        assert!(source.located.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_that_returns_before_its_run_leaves_no_baseline() {
+        #[cfg(target_os = "linux")]
+        let mut resolver = SpentOutputResolver::new(0).with_background_pacing();
+        #[cfg(not(target_os = "linux"))]
+        let mut resolver = SpentOutputResolver::new(0);
+        let caught_up = resolver.paced_step(|_| None::<SpentOutputRun>);
+        assert!(caught_up.is_none());
+        #[cfg(target_os = "linux")]
+        assert!(
+            resolver
+                .pacing
+                .as_mut()
+                .is_some_and(pacing::BackgroundPacing::is_idle)
+        );
+        let failed = resolver.paced_step(|_| {
+            Err::<SpentOutputRun, _>(CanonicalStoreError::SpentOutputCommitRefused {
+                reason: "the catch-up failed".to_owned(),
+            })
+        });
+        assert!(failed.is_err());
+        #[cfg(target_os = "linux")]
+        assert!(
+            resolver
+                .pacing
+                .as_mut()
+                .is_some_and(pacing::BackgroundPacing::is_idle)
+        );
     }
 
     #[test]

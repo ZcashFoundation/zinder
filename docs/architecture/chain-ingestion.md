@@ -652,16 +652,37 @@ even when scripts are short. The pass plans the next range from the previous
 run's bytes and inputs per block and reads ahead by at most eight blocks.
 A RocksDB writer serves its queue even without `ingest_control.listen_addr`.
 
-On Linux, the RocksDB pass samples the blocking thread's CPU time and
-time waiting for CPU. Two delays of at least 150 microseconds within
-80 ms cause the pass to yield between reads, aiming for one eighth of a
-core. Under contention it samples at the first opportunity after 500
-microseconds of work. It checks between scan blocks, batches, and groups
-of up to 32 creating heights. It requests up to 16 ms of sleep at a
-time and checks cancellation every 2 ms. After 80 ms without renewed
-contention the pass resumes at full speed. It skips these waits if
-scheduler counters are unavailable. The writer and PostgreSQL recording
-pass never wait on this pacing rule.
+On Linux, the RocksDB pass holds itself to one eighth of a core while it
+competes for CPU. It samples the blocking thread's CPU time and time
+waiting for CPU. A sample shows contention when the thread waited for a
+CPU at least 150 microseconds and at least one sixteenth of the CPU time
+in that sample. Two such samples within 80 ms start pacing. While paced, a
+wait of at least 20 microseconds and one sixteenth of the sample's CPU time
+renews contention, so the short paced samples keep detecting a steady share
+of queueing. The counters carry across sleeps, so a wait for a CPU on waking
+counts in the next sample. While paced, the pass keeps a debt of wall time:
+each sample adds eight times the CPU time it used and subtracts the wall
+time since the debt last moved, whether the thread spent it running,
+waiting for a CPU, on a disk, asleep, or between steps. The debt never goes
+below zero, so an idle stretch or an I/O stall repays debt but banks no
+credit for a later burst. Eight times the CPU used is then at most the wall
+time plus the debt still owed, and the pass repays its whole debt before it
+resumes. The pass samples after 2 ms of work, or 500 microseconds under
+contention, and waits out its debt between scan blocks, learned blocks,
+encoded blocks, creating blocks, batches, every 4,096 outputs an eviction
+visits, and location reads of up to 512 transactions. Each step also
+charges the secondary's catch-up before its run, and charges the CPU time a
+run, or a step that ends without one, used after its last check, so the
+commit is not delayed. The next step waits out that debt, less the time
+since. A step that ends without a run, because the pass caught up or
+failed, keeps no baseline for the next. A wait sleeps toward a fixed
+deadline at most 20 ms at a time, checking cancellation between sleeps; a
+cancelled wait keeps the rest of the debt. Pacing ends, and drops the debt,
+only after 16 ms of the pass's CPU time without renewed contention, so
+neither disk waits nor the pause between steps end it. The pass skips these
+waits if scheduler counters are unavailable. The writer and PostgreSQL
+recording pass never wait on this pacing rule, and a PostgreSQL batch
+locates its transactions in one read.
 
 The pass resolves each batch through the block that brings it to 4,096
 inputs. It looks for each spent output in the run itself, then among unspent
