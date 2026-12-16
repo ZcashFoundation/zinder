@@ -1654,6 +1654,48 @@ expect_rejected \
   "a release workflow that does not verify each immutable release asset" \
   --release-workflow "$mutable_release_verification_workflow"
 
+parallel_asset_verification_workflow="$temporary_directory/parallel-asset-verification.yml"
+sed '/^          while IFS= read -r asset; do$/,/^          done <<< "\$expected_assets"$/c\
+          printf '"'"'dist/%s\\0'"'"' $expected_assets \\\
+            | xargs -0 -n 1 -P 4 gh release verify-asset "$RELEASE_TAG"' \
+  "$repository_root/.github/workflows/release.yml" \
+  > "$parallel_asset_verification_workflow"
+expect_rejected \
+  "a release workflow that verifies release assets in parallel" \
+  --release-workflow "$parallel_asset_verification_workflow"
+
+archive_only_asset_verification_workflow="$temporary_directory/archive-only-asset-verification.yml"
+sed 's|^          while IFS= read -r asset; do$|          for asset in dist/*.tar.gz; do|' \
+  "$repository_root/.github/workflows/release.yml" \
+  > "$archive_only_asset_verification_workflow"
+expect_rejected \
+  "a release workflow that verifies only archive assets" \
+  --release-workflow "$archive_only_asset_verification_workflow"
+
+background_asset_verification_workflow="$temporary_directory/background-asset-verification.yml"
+sed 's|^            gh release verify-asset "\$RELEASE_TAG" "dist/\$asset"$|& \&|' \
+  "$repository_root/.github/workflows/release.yml" \
+  > "$background_asset_verification_workflow"
+expect_rejected \
+  "a release workflow that backgrounds release asset verification" \
+  --release-workflow "$background_asset_verification_workflow"
+
+substituted_asset_list_workflow="$temporary_directory/substituted-asset-list.yml"
+sed 's|^          done <<< "\$expected_assets"$|          done < <(find dist -maxdepth 1 -type f -printf '"'"'%f\\n'"'"' \| LC_ALL=C sort)|' \
+  "$repository_root/.github/workflows/release.yml" \
+  > "$substituted_asset_list_workflow"
+expect_rejected \
+  "a release workflow that hides asset-list failures in a process substitution" \
+  --release-workflow "$substituted_asset_list_workflow"
+
+uncounted_asset_verification_workflow="$temporary_directory/uncounted-asset-verification.yml"
+sed '/^          \[\[ "\$verified_count" -eq /d' \
+  "$repository_root/.github/workflows/release.yml" \
+  > "$uncounted_asset_verification_workflow"
+expect_rejected \
+  "a release workflow that does not count verified release assets" \
+  --release-workflow "$uncounted_asset_verification_workflow"
+
 unchecked_draft_release_workflow="$temporary_directory/unchecked-draft-release.yml"
 sed '/^  prepare-release:/,/^  publish-release:/ {
   /- name: Checkout validated commit/,/ref: \${{ needs.validate.outputs.commit }}/d

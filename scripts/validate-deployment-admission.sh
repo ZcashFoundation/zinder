@@ -1508,11 +1508,23 @@ EOF
     exit 1
   fi
 
+  # Every catalog-checked asset is verified, one at a time, in the job's
+  # own shell, and the count must match the published release.
+  sequential_asset_verification="$(cat <<'BLOCK'
+          verified_count=0
+          while IFS= read -r asset; do
+            gh release verify-asset "$RELEASE_TAG" "dist/$asset"
+            verified_count=$((verified_count + 1))
+          done <<< "$expected_assets"
+          [[ "$verified_count" -eq "$(jq '.assets | length' <<< "$release_json")" ]]
+BLOCK
+)"
+
   if ! grep -Fq 'GH_REPO: ${{ github.repository }}' <<< "$publish_release_job" \
     || ! grep -Fq '.isImmutable == true' <<< "$verify_release_job" \
     || ! grep -Fq 'gh release verify "$RELEASE_TAG"' <<< "$verify_release_job" \
-    || ! grep -Fxq '            gh release verify-asset "$RELEASE_TAG" "$asset"' <<< "$verify_release_job" \
-    || ! grep -Fxq '          done < <(find dist -maxdepth 1 -type f | LC_ALL=C sort)' <<< "$verify_release_job" \
+    || [[ "$verify_release_job" != *"$sequential_asset_verification"* ]] \
+    || [[ "$(grep -c 'gh release verify-asset' <<< "$verify_release_job")" -ne 1 ]] \
     || grep -Fq 'xargs' <<< "$verify_release_job" \
     || ! grep -Fq 'cosign verify' <<< "$promote_latest_job" \
     || ! grep -Fq 'gh attestation verify' <<< "$promote_latest_job" \
