@@ -20,8 +20,9 @@ use super::{
 use crate::{
     RocksDbResourceBudget, open_bounded_rocksdb_read_only_probe,
     schema_admission::{
-        AdmittedSchema, HeaderDefect, JournalState, MigrationJournal, SchemaSupport, SchemaVersion,
-        StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+        AdmittedSchema, HeaderDefect, JournalState, MigrationJournal, STORE_HEADER_MAGIC,
+        SchemaSupport, SchemaVersion, StepProgress, StoreContents, StoreEngine, StoreHeader,
+        StoreIdentity, StoreObservation,
     },
 };
 
@@ -72,10 +73,17 @@ impl RocksDbCanonicalStore {
     /// Observes the store at `path` for schema admission without changing it.
     ///
     /// Only a missing path and an empty directory are
-    /// [`StoreContents::Empty`]. A `RocksDB` store is never empty, even one
-    /// that holds no record, and neither is a directory with any other entry.
-    /// A symbolic link is followed; one whose target is missing is an error,
-    /// never a missing path.
+    /// [`StoreContents::Empty`]. A path is missing only when its last
+    /// component is absent from a directory, or from a parent that is itself
+    /// missing this way. A `RocksDB` store is never empty, even one that holds
+    /// no record, and neither is a directory with any other entry. A symbolic
+    /// link is followed; one whose target is missing, as the path or as any
+    /// of its parents, is an error, never a missing path.
+    ///
+    /// A directory that lost its `CURRENT` file but still holds a numbered
+    /// `RocksDB` file, such as a `MANIFEST-<n>`, is an incomplete store: the
+    /// read-only open reports it as an error, never as
+    /// [`StoreContents::Unrecognized`].
     ///
     /// In a `RocksDB` store, a header decides the contents. Without one, a
     /// migration journal, readable or not, is 1.x metadata, so the store is
@@ -90,7 +98,13 @@ impl RocksDbCanonicalStore {
     /// The probe opens only the `default` family through
     /// [`open_bounded_rocksdb_read_only_probe`], so it writes no file, not
     /// even an info log, takes no lock, and runs beside a live writer, whose
-    /// unflushed writes it reads from the write-ahead log.
+    /// unflushed writes it reads from the write-ahead log. It reads each
+    /// record through a pinned `RocksDB` buffer, one at a time, and never
+    /// copies one: a header or journal longer than its frozen shape allows is
+    /// a defect without being decoded, and only the identity and schema
+    /// prefix of a control record is read. `RocksDB` still loads each record
+    /// it returns, so those bounds limit the probe's own work, not the
+    /// memory `RocksDB` allocates to serve a read.
     ///
     /// # Errors
     ///
@@ -115,17 +129,23 @@ impl RocksDbCanonicalStore {
             RocksDbResourceBudget::read_only_probe_defaults(),
         )
         .map_err(|source| rocksdb_error("schema probe read-only open", source))?;
-        let read = |key: &[u8], operation| {
-            probe
-                .db
-                .get(key)
-                .map_err(|source| rocksdb_error(operation, source))
-        };
-        let header = read(STORE_HEADER_KEY, "schema probe header read")?;
-        let journal = read(MIGRATION_JOURNAL_KEY, "schema probe journal read")?
-            .map(|encoded| decode_journal(&encoded));
+        let db = &probe.db;
+        // Each record is inspected in place and released before the next
+        // read, so the probe never holds more than one pinned value.
+        let header = read_pinned(
+            db,
+            STORE_HEADER_KEY,
+            "schema probe header read",
+            decode_header,
+        )?;
+        let journal = read_pinned(
+            db,
+            MIGRATION_JOURNAL_KEY,
+            "schema probe journal read",
+            decode_bounded_journal,
+        )?;
         let contents = match (header, journal) {
-            (Some(encoded), _) => StoreHeader::decode(&encoded).map_or_else(
+            (Some(decoded), _) => decoded.map_or_else(
                 |defect| StoreContents::InvalidHeader { defect },
                 StoreContents::Header,
             ),
@@ -133,8 +153,13 @@ impl RocksDbCanonicalStore {
                 defect: HeaderDefect::MissingHeader,
             },
             (None, None) => {
-                if read(STORE_CONTROL_KEY, "schema probe control read")?
-                    .is_some_and(|control| is_pre_baseline_control(&control))
+                if read_pinned(
+                    db,
+                    STORE_CONTROL_KEY,
+                    "schema probe control read",
+                    is_pre_baseline_control,
+                )?
+                .unwrap_or(false)
                 {
                     StoreContents::PreBaseline
                 } else {
@@ -222,45 +247,195 @@ enum Location {
 }
 
 /// Classifies the filesystem location without opening `RocksDB`.
+///
+/// A directory with a regular `CURRENT` file is a `RocksDB` store. One whose
+/// `CURRENT` is missing but that still holds numbered `RocksDB` files is an
+/// incomplete store, never an unrecognized one, so it goes to the read-only
+/// open, which reports the missing `CURRENT` as a read error.
 fn location_contents(path: &Path) -> Result<Location, CanonicalStoreError> {
-    let unavailable = |source| CanonicalStoreError::PathUnavailable {
-        path: path.to_path_buf(),
-        source,
+    let unavailable = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| CanonicalStoreError::PathUnavailable { path, source }
     };
-    let Some(metadata) = existing_metadata(path).map_err(unavailable)? else {
+    let Some(metadata) = existing_metadata(path).map_err(unavailable(path))? else {
         return Ok(Location::Empty);
     };
     if !metadata.is_dir() {
         return Ok(Location::Unrecognized);
     }
-    let mut entries = std::fs::read_dir(path).map_err(unavailable)?;
-    if entries.next().transpose().map_err(unavailable)?.is_none() {
+    let mut entries = std::fs::read_dir(path).map_err(unavailable(path))?;
+    if entries
+        .next()
+        .transpose()
+        .map_err(unavailable(path))?
+        .is_none()
+    {
         return Ok(Location::Empty);
     }
     // `CURRENT` names the live manifest of every `RocksDB` directory.
-    match existing_metadata(&path.join("CURRENT")).map_err(unavailable)? {
-        Some(current) if current.is_file() => Ok(Location::RocksDb),
-        Some(_) | None => Ok(Location::Unrecognized),
+    let current_path = path.join("CURRENT");
+    let current = existing_metadata(&current_path).map_err(unavailable(&current_path))?;
+    if current.as_ref().is_some_and(Metadata::is_file) {
+        return Ok(Location::RocksDb);
+    }
+    if !holds_numbered_rocksdb_file(path).map_err(unavailable(path))? {
+        return Ok(Location::Unrecognized);
+    }
+    match current {
+        None => Ok(Location::RocksDb),
+        // `RocksDB` would open a FIFO or device named `CURRENT` and could
+        // block on it, so the probe stops before the open.
+        Some(_) => Err(unavailable(&current_path)(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CURRENT of a RocksDB directory is not a regular file",
+        ))),
     }
 }
 
+/// Reports whether the directory at `path` holds a numbered `RocksDB` file.
+///
+/// Those are the regular files named `MANIFEST-<n>`, `OPTIONS-<n>`, or
+/// `<n>.sst`, `<n>.log`, or `<n>.blob`. Entries are judged by name and type
+/// alone; none is opened.
+fn holds_numbered_rocksdb_file(path: &Path) -> io::Result<bool> {
+    let numbered = |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let rocksdb_name = name
+            .strip_prefix("MANIFEST-")
+            .or_else(|| name.strip_prefix("OPTIONS-"))
+            .or_else(|| {
+                [".sst", ".log", ".blob"]
+                    .into_iter()
+                    .find_map(|suffix| name.strip_suffix(suffix))
+            })
+            .is_some_and(numbered);
+        // `DirEntry::file_type` does not follow a symbolic link.
+        if rocksdb_name && entry.file_type()?.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Returns the metadata `path` resolves to, or `None` when nothing, not even
-/// a symbolic link, exists there. A link whose target is missing is an error.
+/// a symbolic link, exists there and its parent resolves to a directory or is
+/// itself absent this way.
+///
+/// A link whose target is missing, anywhere in the path, is an error, even
+/// when the OS reports it as `NotFound` for a later component, as it does for
+/// `volume/canonical` and for `volume/` when `volume` is such a link.
 fn existing_metadata(path: &Path) -> io::Result<Option<Metadata>> {
     match std::fs::symlink_metadata(path) {
         Ok(link) if link.is_symlink() => std::fs::metadata(path).map(Some),
         Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if is_absent(path)? {
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        }
         Err(error) => Err(error),
     }
+}
+
+/// Reports whether the `NotFound` the OS returned for `path` means nothing is
+/// there: its last component is not present in a parent that resolves to a
+/// directory, or in a parent that is absent the same way.
+///
+/// Each component is checked with the same call the OS makes, so links keep
+/// their OS meaning: an entry that exists, including a link whose target is
+/// missing, is not absent, and neither is a path that ends in `..` or the
+/// root, which names no entry.
+fn is_absent(path: &Path) -> io::Result<bool> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    // Rejoining drops a trailing separator or `.`, which would make the OS
+    // follow a link in the last component.
+    match std::fs::symlink_metadata(parent.join(name)) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match std::fs::metadata(parent) {
+            Ok(parent) => Ok(parent.is_dir()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => is_absent(parent),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
+/// The longest header the frozen shape encodes: the magic, a one-byte
+/// identity length, the longest identity that length allows, the network, the
+/// schema, and the floor. A longer record is a header defect.
+const STORE_HEADER_MAXIMUM_LENGTH: usize =
+    STORE_HEADER_MAGIC.len() + 1 + u8::MAX as usize + 4 + 2 + 2;
+/// The longest journal record: the magic, three schemas, the checksum, the
+/// progress tag, and both progress units. A longer record is unreadable.
+const MIGRATION_JOURNAL_MAXIMUM_LENGTH: usize = MIGRATION_JOURNAL_MAGIC.len() + 6 + 32 + 1 + 16;
+/// The part of a 0.x control record the probe reads: the identity and the
+/// little-endian u16 schema every 0.x layout starts with.
+const PRE_BASELINE_CONTROL_PREFIX_LENGTH: usize = CANONICAL_STORE_IDENTITY.len() + 2;
+
+/// Reads `key` from the `default` family into `RocksDB`'s pinned buffer,
+/// passes the bytes to `inspect` without copying them, and releases the
+/// buffer before returning.
+fn read_pinned<T>(
+    db: &DB,
+    key: &[u8],
+    operation: &'static str,
+    inspect: impl FnOnce(&[u8]) -> T,
+) -> Result<Option<T>, CanonicalStoreError> {
+    let pinned = db
+        .get_pinned(key)
+        .map_err(|source| rocksdb_error(operation, source))?;
+    Ok(pinned.map(|encoded| inspect(&encoded)))
+}
+
+/// Decodes a header record within [`STORE_HEADER_MAXIMUM_LENGTH`].
+///
+/// A longer record is refused before decoding, with the defect
+/// [`StoreHeader::decode`] reports for it: [`HeaderDefect::MissingMagic`]
+/// first, then [`HeaderDefect::Length`].
+pub(super) fn decode_header(encoded: &[u8]) -> Result<StoreHeader, HeaderDefect> {
+    if encoded.len() <= STORE_HEADER_MAXIMUM_LENGTH {
+        StoreHeader::decode(encoded)
+    } else if encoded.starts_with(&STORE_HEADER_MAGIC) {
+        Err(HeaderDefect::Length {
+            found: encoded.len(),
+        })
+    } else {
+        Err(HeaderDefect::MissingMagic)
+    }
+}
+
+/// Decodes a journal record, refusing one longer than
+/// [`MIGRATION_JOURNAL_MAXIMUM_LENGTH`] as unreadable before decoding it.
+fn decode_bounded_journal(encoded: &[u8]) -> JournalState {
+    if encoded.len() > MIGRATION_JOURNAL_MAXIMUM_LENGTH {
+        return JournalState::Unreadable;
+    }
+    decode_journal(encoded)
 }
 
 fn is_pre_baseline_control(control: &[u8]) -> bool {
     // A 0.x control record starts with the identity and a little-endian u16
     // schema. Every nonzero 0.x schema, including 1, predates the frozen
-    // header; no Zinder release wrote schema zero.
+    // header; no Zinder release wrote schema zero. The rest of the record
+    // changed across 0.x schemas, so only this prefix is read, whatever the
+    // record's length.
     control
-        .strip_prefix(CANONICAL_STORE_IDENTITY.as_bytes())
+        .get(..PRE_BASELINE_CONTROL_PREFIX_LENGTH)
+        .and_then(|prefix| prefix.strip_prefix(CANONICAL_STORE_IDENTITY.as_bytes()))
         .and_then(|rest| rest.first_chunk::<2>())
         .is_some_and(|schema| u16::from_le_bytes(*schema) != 0)
 }

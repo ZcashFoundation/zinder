@@ -16,7 +16,9 @@ use super::{
     is_transient_rocksdb_status,
     light_client_proof_tests::published_proof_store,
     rocksdb::STORE_CONTROL_KEY,
-    schema_probe::{MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, decode_journal, encode_journal},
+    schema_probe::{
+        MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, decode_header, decode_journal, encode_journal,
+    },
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
 use crate::schema_admission::{
@@ -223,13 +225,114 @@ fn an_initialized_rocksdb_store_is_never_fresh() -> TestResult {
         rebuild_required(RebuildCause::Unrecognized)
     );
 
-    // A `RocksDB` directory whose `CURRENT` file is gone is incomplete, not
-    // fresh.
-    std::fs::remove_file(incomplete.join("CURRENT"))?;
+    Ok(())
+}
+
+#[test]
+fn a_rocksdb_directory_without_current_is_a_read_error_never_unrecognized() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    std::fs::remove_file(path.join("CURRENT"))?;
+    assert!(
+        snapshot(&path)?
+            .keys()
+            .any(|file| file.to_string_lossy().starts_with("MANIFEST-")),
+        "the numbered manifest must survive"
+    );
+    // The open reads `CURRENT` first, so the error names it and no retry can
+    // bring it back.
+    let error = observe_failure(&path)?;
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    assert!(format!("{error:?}").contains("CURRENT"), "{error:?}");
+    assert!(
+        !path.join("CURRENT").exists(),
+        "the probe recreated CURRENT"
+    );
+
+    // Any one numbered file is enough evidence.
+    for evidence in [
+        "MANIFEST-000007",
+        "OPTIONS-000009",
+        "000012.sst",
+        "000004.log",
+        "000003.blob",
+    ] {
+        let directory = temporary.path().join(format!("only-{evidence}"));
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join(evidence), b"")?;
+        observe_failure(&directory)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn directories_without_numbered_rocksdb_files_stay_unrecognized() -> TestResult {
+    let temporary = TempDir::new()?;
+    for (name, entry) in [
+        ("words", "MANIFEST-current"),
+        ("bare-prefix", "MANIFEST-"),
+        ("bare-suffix", ".sst"),
+        ("named-log", "server.log"),
+        ("lock-only", "LOCK"),
+        ("info-log", "LOG"),
+    ] {
+        let directory = temporary.path().join(name);
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join(entry), b"")?;
+        assert_eq!(
+            observe_unchanged(&directory)?,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{name}"
+        );
+    }
+    // A numbered name that is not a regular file is not evidence.
+    let directory = temporary.path().join("manifest-directory");
+    std::fs::create_dir_all(directory.join("MANIFEST-000001"))?;
     assert_eq!(
-        observe_unchanged(&incomplete)?,
+        observe_unchanged(&directory)?,
         StoreObservation::new(StoreContents::Unrecognized)
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_special_current_beside_rocksdb_files_stops_before_the_open() -> TestResult {
+    let temporary = TempDir::new()?;
+    let directory = temporary.path().join("current-directory");
+    std::fs::create_dir_all(directory.join("CURRENT"))?;
+    std::fs::write(directory.join("MANIFEST-000001"), b"")?;
+    let invalid = |path: &Path| -> TestResult {
+        let error = RocksDbCanonicalStore::observe_schema(path)
+            .err()
+            .ok_or("a special CURRENT must not be observed")?;
+        assert!(
+            matches!(&error, CanonicalStoreError::PathUnavailable { path: failed, source }
+                if failed.ends_with("CURRENT")
+                    && source.kind() == std::io::ErrorKind::InvalidData),
+            "{error:?}"
+        );
+        assert!(!error.is_transient_read_failure());
+        Ok(())
+    };
+    invalid(&directory)?;
+
+    // A FIFO would block an open; the probe never opens it.
+    let fifo = temporary.path().join("current-fifo");
+    std::fs::create_dir(&fifo)?;
+    std::fs::write(fifo.join("MANIFEST-000001"), b"")?;
+    let made = std::process::Command::new("mkfifo")
+        .arg(fifo.join("CURRENT"))
+        .status()
+        .is_ok_and(|status| status.success());
+    if made {
+        invalid(&fifo)?;
+    }
     Ok(())
 }
 
@@ -303,6 +406,85 @@ fn symbolic_links_are_followed_and_a_dangling_link_is_not_a_missing_path() -> Te
             1
         )?))
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_path_is_empty_only_when_no_link_in_it_dangles() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let root = temporary.path();
+    let unmounted = root.join("unmounted");
+    let dangling = root.join("volume");
+    symlink(&unmounted, &dangling)?;
+    let mut with_trailing_separator = dangling.clone().into_os_string();
+    with_trailing_separator.push("/");
+    for path in [
+        dangling.join("canonical"),
+        dangling.join("nested").join("canonical"),
+        PathBuf::from(with_trailing_separator),
+        dangling.join("."),
+    ] {
+        let error = RocksDbCanonicalStore::observe_schema(&path)
+            .err()
+            .ok_or_else(|| format!("{} must not be a missing path", path.display()))?;
+        assert!(
+            matches!(&error, CanonicalStoreError::PathUnavailable { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        // The volume may still be mounted, so a bounded retry can help.
+        assert!(error.is_transient_read_failure(), "{error:?}");
+    }
+    assert!(!unmounted.exists(), "the probe created the link target");
+
+    // Genuinely absent paths, however deep, through a real directory or a
+    // link to one, are fresh and stay uncreated.
+    let target = root.join("target");
+    std::fs::create_dir(&target)?;
+    let mounted = root.join("mounted");
+    symlink(&target, &mounted)?;
+    let mut missing_with_separator = root.join("absent").into_os_string();
+    missing_with_separator.push("/");
+    for path in [
+        root.join("missing").join("nested").join("canonical"),
+        mounted.join("canonical"),
+        mounted.join("nested").join("canonical"),
+        PathBuf::from(missing_with_separator),
+    ] {
+        assert_eq!(
+            RocksDbCanonicalStore::observe_schema(&path)?,
+            StoreObservation::new(StoreContents::Empty),
+            "{}",
+            path.display()
+        );
+    }
+    assert!(!root.join("missing").exists());
+    assert!(!root.join("absent").exists());
+    assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+
+    // A path ending in `..` names no entry, so its absence is an error.
+    let error = RocksDbCanonicalStore::observe_schema(dangling.join(".."))
+        .err()
+        .ok_or("a path through a dangling link must not be missing")?;
+    assert!(matches!(error, CanonicalStoreError::PathUnavailable { .. }));
+
+    // A link loop in a parent stops the probe for good.
+    let first = root.join("first");
+    let second = root.join("second");
+    symlink(&second, &first)?;
+    symlink(&first, &second)?;
+    let error = RocksDbCanonicalStore::observe_schema(first.join("canonical"))
+        .err()
+        .ok_or("a path through a link loop must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { source, .. }
+            if source.kind() != std::io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{error:?}");
     Ok(())
 }
 
@@ -1146,5 +1328,200 @@ fn a_canonical_store_never_reports_a_rebuild() -> TestResult {
     )?;
     let observation = observe_unchanged(&path)?;
     assert_eq!(observation, observation.with_rebuild(RebuildState::Absent));
+    Ok(())
+}
+
+/// A record of `length` bytes that starts with `prefix`.
+fn padded(prefix: &[u8], length: usize) -> Vec<u8> {
+    let mut record = prefix.to_vec();
+    record.resize(length.max(prefix.len()), 0xA5);
+    record
+}
+
+const OVERSIZED: usize = 4 << 20;
+
+#[test]
+fn the_header_bound_keeps_the_decoder_s_defects() -> TestResult {
+    let valid = canonical_header(1, 1)?;
+    for length in [0, 1, 8, 9, 271, 272, 273, 4_096, OVERSIZED] {
+        for prefix in [valid.as_slice(), b"ZNDRSTHD", b"canonical"] {
+            let record = padded(prefix, length);
+            assert_eq!(
+                decode_header(&record),
+                StoreHeader::decode(&record),
+                "{length} bytes after {prefix:?}"
+            );
+        }
+    }
+    assert_eq!(decode_header(&valid), StoreHeader::decode(&valid));
+    Ok(())
+}
+
+#[test]
+fn an_oversized_header_is_its_defect_and_outranks_the_journal() -> TestResult {
+    let temporary = TempDir::new()?;
+    let recorded = journal(1, 2, 1)?;
+    let header_defect = HeaderDefect::Length { found: OVERSIZED };
+
+    // An oversized header is its length defect, and it still outranks the
+    // journal it sits beside.
+    let path = temporary.path().join("header");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (
+                STORE_HEADER_KEY,
+                padded(&canonical_header(1, 1)?, OVERSIZED),
+            ),
+            (MIGRATION_JOURNAL_KEY, encode_journal(recorded)),
+        ],
+    )?;
+    let observation = observe_unchanged(&path)?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::InvalidHeader {
+            defect: header_defect
+        })
+        .with_journal(JournalState::Recorded(recorded))
+    );
+    for context in [baseline_context(), upgrading_context()?] {
+        assert_eq!(
+            context.assess(observation).decision(),
+            &rebuild_required(RebuildCause::InvalidHeader {
+                defect: header_defect
+            })
+        );
+    }
+
+    let path = temporary.path().join("unmarked-header");
+    seed_closed(&path, &[], &[(STORE_HEADER_KEY, vec![0; OVERSIZED])])?;
+    assert_eq!(
+        observe_unchanged(&path)?,
+        StoreObservation::new(StoreContents::InvalidHeader {
+            defect: HeaderDefect::MissingMagic
+        })
+    );
+
+    Ok(())
+}
+
+#[test]
+fn an_oversized_journal_is_unreadable_beside_a_header_or_none() -> TestResult {
+    let temporary = TempDir::new()?;
+    let oversized_journal = padded(&encode_journal(journal(1, 2, 1)?), OVERSIZED);
+    let path = temporary.path().join("journal");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (STORE_HEADER_KEY, canonical_header(1, 1)?),
+            (MIGRATION_JOURNAL_KEY, oversized_journal.clone()),
+        ],
+    )?;
+    let observation = observe_unchanged(&path)?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Canonical,
+            NETWORK,
+            1,
+            1
+        )?))
+        .with_journal(JournalState::Unreadable)
+    );
+    assert!(matches!(
+        upgrading_context()?.assess(observation).decision(),
+        AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+            cause: JournalConflict::Unreadable,
+            ..
+        })
+    ));
+
+    let path = temporary.path().join("headerless-journal");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (MIGRATION_JOURNAL_KEY, oversized_journal),
+            (STORE_CONTROL_KEY, zero_x_control(9)),
+        ],
+    )?;
+    assert_eq!(
+        observe_unchanged(&path)?,
+        StoreObservation::new(StoreContents::InvalidHeader {
+            defect: HeaderDefect::MissingHeader,
+        })
+        .with_journal(JournalState::Unreadable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_control_record_is_judged_by_its_prefix_whatever_its_length() -> TestResult {
+    let temporary = TempDir::new()?;
+    let wallet = [b"wallet".as_slice(), &[1, 0]].concat();
+    for (name, control, expected) in [
+        (
+            "zero-x",
+            padded(&zero_x_control(9), OVERSIZED),
+            StoreContents::PreBaseline,
+        ),
+        (
+            "schema-zero",
+            padded(&zero_x_control(0), OVERSIZED),
+            StoreContents::Unrecognized,
+        ),
+        (
+            "wallet",
+            padded(&wallet, OVERSIZED),
+            StoreContents::Unrecognized,
+        ),
+    ] {
+        let path = temporary.path().join(name);
+        // Neither a header nor a journal: the control record decides.
+        seed_closed(
+            &path,
+            &CANONICAL_DATA_COLUMN_FAMILIES,
+            &[(STORE_CONTROL_KEY, control)],
+        )?;
+        assert_eq!(
+            observe_unchanged(&path)?,
+            StoreObservation::new(expected),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_records_in_a_live_writer_s_log_are_bounded_without_mutation() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = seed_unflushed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (STORE_HEADER_KEY, padded(b"ZNDRSTHD", OVERSIZED)),
+            (
+                MIGRATION_JOURNAL_KEY,
+                padded(&encode_journal(journal(1, 2, 1)?), OVERSIZED),
+            ),
+        ],
+    )?;
+    assert!(
+        snapshot(&path)?
+            .keys()
+            .all(|file| file.extension().is_none_or(|extension| extension != "sst")),
+        "the writer must not have flushed"
+    );
+    let expected = StoreObservation::new(StoreContents::InvalidHeader {
+        defect: HeaderDefect::Length { found: OVERSIZED },
+    })
+    .with_journal(JournalState::Unreadable);
+    assert_eq!(observe_unchanged(&path)?, expected);
+    writer.put(b"after-probe", [1])?;
+    drop(writer);
+    assert_eq!(observe_unchanged(&path)?, expected);
     Ok(())
 }

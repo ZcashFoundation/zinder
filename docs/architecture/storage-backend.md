@@ -1090,17 +1090,35 @@ and total units as big-endian u64s. Any other journal record is `unreadable`.
 keys and opens only the `default` family through the bounded read-only
 admission probe, so it creates no file, writes no info log, takes no lock, and
 runs beside a live writer, reading that writer's unflushed records from its
-write-ahead log. Only a missing path and an empty directory are empty. A
-RocksDB store is never empty, even one with no records, and neither is a
-directory holding anything else. The probe follows symbolic links; a link
-whose target is missing is a read error, never a missing path. A journal,
+write-ahead log. It reads each key through a pinned RocksDB buffer, one key at
+a time, and copies none of them. A header longer than the 272 bytes its frozen
+shape allows takes the defect the decoder reports for it, the missing magic
+first and then the length, without being decoded. A journal longer than its
+63-byte maximum is `unreadable`, and only the identity and schema at the start
+of a `store_control` record are read. These bounds limit the probe's own
+work. They do not limit memory: RocksDB still loads every record it returns,
+and replays the write-ahead log into memory as it opens. Only a missing path
+and an empty directory are empty. A path is missing only when its last
+component is absent from a directory, or from a parent that is missing the
+same way. A RocksDB store is never empty, even one with no records, and
+neither is a directory holding anything else. The probe follows symbolic
+links. A link whose target is missing is a read error, never a missing path,
+whether it is the path itself, a parent such as `volume` in
+`volume/canonical`, or the last component of `volume/`. A directory whose
+`CURRENT` file is gone but that still holds a numbered RocksDB file, a
+`MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.log`, or `<n>.blob`
+regular file, is an incomplete store. The read-only open reports it as a
+permanent read error, never as unrecognized. When `CURRENT` there is not a
+regular file, the probe stops with a permanent error before the open, so it
+never opens a FIFO or device. A journal,
 readable or not, is 1.x metadata, so a journal without a header is the
 `missing_header` header defect and keeps its journal state, whatever
 `store_control` record the store also holds. With neither key, a
 `store_control` record that starts with the `canonical` identity and a
 nonzero schema is `PreBaseline`, whatever schema it recorded. Any other
-non-empty location, including a directory that is not a RocksDB store or one
-whose 0.x build stopped before it wrote its control record, is unrecognized.
+non-empty location, including a directory that holds no RocksDB file or a
+store whose 0.x build stopped before it wrote its control record, is
+unrecognized.
 A RocksDB store that cannot be opened or read, including a corrupt,
 incomplete, or unsupported one, is an error and never an observation;
 `CanonicalStoreError::is_transient_read_failure` tells the caller whether a
