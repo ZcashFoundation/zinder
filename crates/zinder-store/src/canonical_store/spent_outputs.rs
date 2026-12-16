@@ -283,6 +283,10 @@ struct Pacer<'resolver> {
 
 impl Pacer<'_> {
     /// Waits while a paced worker owes CPU time, ending the wait on a stop.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(clippy::unused_self, reason = "pacing is a no-op off Linux")
+    )]
     fn pace(&self) {
         #[cfg(test)]
         self.paces.fetch_add(1, Ordering::Relaxed);
