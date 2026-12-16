@@ -85,6 +85,26 @@ for pattern in '      - sdk-packages' '      - dependencies' '      - binary-arc
     --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
 done
 
+nginx_config="$repository_root/deploy/compat-lightwalletd.nginx.conf"
+bash "$validator" --nginx-config "$nginx_config"
+for budget_case in \
+  '16 worker_processes:s/^worker_processes [0-9]*;/worker_processes 16;/' \
+  'reader_ops keepalive 16:/^ *upstream reader_ops {/,/}/ s/keepalive [0-9]*;/keepalive 16;/'; do
+  sed "${budget_case#*:}" "$nginx_config" > "$temporary_directory/nginx-over-ops-budget.conf"
+  cmp -s "$nginx_config" "$temporary_directory/nginx-over-ops-budget.conf" \
+    && fail "the NGINX mutation for ${budget_case%%:*} did not change the template"
+  expect_rejected_because "NGINX edge with ${budget_case%%:*}" "half of the 64-connection ops listener" \
+    --nginx-config "$temporary_directory/nginx-over-ops-budget.conf"
+done
+for worker_case in 'auto:s/^worker_processes [0-9]*;/worker_processes auto;/' 'absent:/^worker_processes /d'; do
+  sed "${worker_case#*:}" "$nginx_config" > "$temporary_directory/nginx-unfixed-workers.conf"
+  expect_rejected_because "NGINX edge with ${worker_case%%:*} worker_processes" "worker_processes" \
+    --nginx-config "$temporary_directory/nginx-unfixed-workers.conf"
+done
+sed '/^ *upstream reader_ops {/,/}/ { /keepalive [0-9]*;/d; }' "$nginx_config" > "$temporary_directory/nginx-no-ops-pool.conf"
+expect_rejected_because "NGINX edge without a reader_ops keepalive" "one fixed keepalive pool size" \
+  --nginx-config "$temporary_directory/nginx-no-ops-pool.conf"
+
 sed 's|run: bash scripts/validate-deployment-admission.sh|run: scripts/validate-deployment-admission.sh|' \
   "$repository_root/.github/workflows/release.yml" > "$temporary_directory/no-topology-shell.yml"
 expect_rejected_because "non-executable topology validator" "invoke release topology validation with bash" \

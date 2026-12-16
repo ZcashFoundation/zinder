@@ -48,7 +48,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-runbook-lint.sh](test-runbook-lint.sh) | Tests Bash syntax checks for top-level fences and fences inside numbered steps |
 | [test-workflow-action-pins.sh](test-workflow-action-pins.sh) | Verifies every external GitHub Action under `.github/` is pinned to a full commit SHA |
 | [validate-changelog.sh](validate-changelog.sh) | Checks fragments, the PR waiver, generated hotfix notes, and release sections |
-| [validate-deployment-admission.sh](validate-deployment-admission.sh) | Static policy gate validating deployment classes and Compose, Kubernetes, Prometheus, and release-packaging contracts |
+| [validate-deployment-admission.sh](validate-deployment-admission.sh) | Static policy gate validating deployment classes and Compose, Kubernetes, Prometheus, NGINX ops-budget, and release-packaging contracts |
 | [verify-published-sdk.sh](verify-published-sdk.sh) | Smoke-tests published `zinder-core`, `zinder-proto`, and `zinder-client` crates |
 | [verify-sdk-packages.sh](verify-sdk-packages.sh) | Packages and offline-verifies workspace SDK crates via `cargo package`, and runs `check-dependency-boundary.py` |
 
