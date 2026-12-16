@@ -392,14 +392,8 @@ fn a_special_current_beside_rocksdb_files_stops_before_the_open() -> TestResult 
     let fifo = temporary.path().join("current-fifo");
     std::fs::create_dir(&fifo)?;
     std::fs::write(fifo.join("MANIFEST-000001"), b"")?;
-    let made = std::process::Command::new("mkfifo")
-        .arg(fifo.join("CURRENT"))
-        .status()
-        .is_ok_and(|status| status.success());
-    if made {
-        invalid(&fifo)?;
-    }
-    Ok(())
+    make_fifo(&fifo.join("CURRENT"))?;
+    invalid(&fifo)
 }
 
 #[test]
@@ -1816,9 +1810,7 @@ fn linked_current_and_manifest_are_followed_and_special_files_refused() -> TestR
         } else {
             manifest
         };
-        if !make_fifo(&fifo) {
-            return Ok(());
-        }
+        make_fifo(&fifo)?;
         let error = observe_path_failure(
             &path,
             std::io::ErrorKind::InvalidData,
@@ -1833,11 +1825,10 @@ fn linked_current_and_manifest_are_followed_and_special_files_refused() -> TestR
     // read that guards a FIFO swapped in after the scan.
     let path = seeded_store(&temporary.path().join("fifo-current"))?;
     std::fs::remove_file(path.join("CURRENT"))?;
-    if make_fifo(&elsewhere.join("current-fifo")) {
-        symlink(elsewhere.join("current-fifo"), path.join("CURRENT"))?;
-        let error = observe_path_failure(&path, std::io::ErrorKind::InvalidData, "CURRENT")?;
-        assert!(!error.is_transient_read_failure(), "{error:?}");
-    }
+    make_fifo(&elsewhere.join("current-fifo"))?;
+    symlink(elsewhere.join("current-fifo"), path.join("CURRENT"))?;
+    let error = observe_path_failure(&path, std::io::ErrorKind::InvalidData, "CURRENT")?;
+    assert!(!error.is_transient_read_failure(), "{error:?}");
     Ok(())
 }
 
@@ -1852,9 +1843,7 @@ fn linked_current_and_manifest_are_followed_and_special_files_refused() -> TestR
 fn read_current_refuses_a_fifo_without_blocking() -> TestResult {
     let temporary = TempDir::new()?;
     let fifo = temporary.path().join("CURRENT");
-    if !make_fifo(&fifo) {
-        return Ok(());
-    }
+    make_fifo(&fifo)?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader_path = fifo.clone();
     std::thread::spawn(move || {
@@ -1878,12 +1867,180 @@ fn read_current_refuses_a_fifo_without_blocking() -> TestResult {
     }
 }
 
+/// Makes a FIFO at `path`, failing the test when `mkfifo` cannot, so no FIFO
+/// case is skipped.
 #[cfg(unix)]
-fn make_fifo(path: &Path) -> bool {
-    std::process::Command::new("mkfifo")
-        .arg(path)
-        .status()
-        .is_ok_and(|status| status.success())
+fn make_fifo(path: &Path) -> TestResult {
+    use std::os::unix::fs::FileTypeExt;
+
+    let status = std::process::Command::new("mkfifo").arg(path).status()?;
+    if !status.success() {
+        return Err(format!("mkfifo {} failed: {status}", path.display()).into());
+    }
+    if !std::fs::symlink_metadata(path)?.file_type().is_fifo() {
+        return Err(format!("mkfifo made no FIFO at {}", path.display()).into());
+    }
+    Ok(())
+}
+
+/// Observes `path` on its own thread and requires an answer within ten
+/// seconds, so a probe that blocks opening a FIFO fails instead of hanging.
+/// Requires that nothing under `path` changed.
+#[cfg(unix)]
+fn observe_bounded(path: &Path) -> TestResult<Result<StoreObservation, CanonicalStoreError>> {
+    let before = snapshot(path)?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let probe_path = path.to_path_buf();
+    std::thread::spawn(move || {
+        // The receiver is gone only when the test already failed.
+        let _ignored = sender.send(RocksDbCanonicalStore::observe_schema(&probe_path));
+    });
+    let outcome = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| format!("the schema probe of {} blocked", path.display()))?;
+    assert_eq!(snapshot(path)?, before, "the probe changed the store");
+    Ok(outcome)
+}
+
+/// Seeds a canonical store whose header is flushed and whose journal is
+/// only in its write-ahead log, and returns that log.
+#[cfg(unix)]
+fn store_with_logged_journal(path: &Path) -> TestResult<PathBuf> {
+    seed_flushed_header_and_logged_journal(path, true)?;
+    Ok(log_holding(path, b"ZNDRMJNL")?.0)
+}
+
+#[cfg(unix)]
+#[test]
+fn special_write_ahead_logs_are_refused_before_the_open() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let elsewhere = temporary.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    let with_journal =
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?));
+
+    // A FIFO the engine would replay as a log, directly or through a link,
+    // beside a valid store with a logged journal, is refused unopened. The
+    // engine also replays a log whose number has extra leading zeros.
+    for (case, name, linked) in [
+        ("direct", "999999.log", false),
+        ("linked", "999999.log", true),
+        ("leading-zeros", "0000000000000000000000999999.log", false),
+    ] {
+        let path = temporary.path().join(case);
+        store_with_logged_journal(&path)?;
+        let log = path.join(name);
+        if linked {
+            let fifo = elsewhere.join(format!("{case}-fifo"));
+            make_fifo(&fifo)?;
+            symlink(&fifo, &log)?;
+        } else {
+            make_fifo(&log)?;
+        }
+        let error = observe_bounded(&path)?
+            .err()
+            .ok_or_else(|| format!("{case}: a FIFO log must not be observed"))?;
+        assert!(
+            matches!(&error, CanonicalStoreError::PathUnavailable { path: failed, source }
+                if failed == &log && source.kind() == std::io::ErrorKind::InvalidData),
+            "{case}: {error:?}"
+        );
+        assert!(!error.is_transient_read_failure(), "{case}: {error:?}");
+    }
+
+    // A directory named as a log is not a regular file either.
+    let path = temporary.path().join("directory-log");
+    store_with_logged_journal(&path)?;
+    std::fs::create_dir(path.join("999999.log"))?;
+    let error = observe_bounded(&path)?
+        .err()
+        .ok_or("a directory log must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { source, .. }
+            if source.kind() == std::io::ErrorKind::InvalidData),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+
+    // FIFOs under names the engine never replays as a live log are not
+    // checked: an archived log, a number past u64, and other suffixes.
+    let path = temporary.path().join("unrelated");
+    store_with_logged_journal(&path)?;
+    std::fs::create_dir(path.join("archive"))?;
+    for unrelated in [
+        "archive/999999.log",
+        "99999999999999999999999.log",
+        "999999.log.tmp",
+        "server.log",
+        ".log",
+    ] {
+        make_fifo(&path.join(unrelated))?;
+    }
+    assert_eq!(observe_bounded(&path)??, with_journal);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_missing_and_live_write_ahead_logs_keep_their_meaning() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let elsewhere = temporary.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    let with_journal =
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?));
+
+    // A log moved elsewhere and linked back is replayed through the link.
+    let path = temporary.path().join("linked");
+    let log = store_with_logged_journal(&path)?;
+    let moved = elsewhere.join("linked.log");
+    std::fs::rename(&log, &moved)?;
+    symlink(&moved, &log)?;
+    assert_eq!(observe_bounded(&path)??, with_journal);
+
+    // A log link whose target is missing, as when a live writer deleted the
+    // log, is left to the open, which reports it as transient.
+    let path = temporary.path().join("dangling");
+    store_with_logged_journal(&path)?;
+    symlink(temporary.path().join("missing"), path.join("999999.log"))?;
+    let error = observe_bounded(&path)?
+        .err()
+        .ok_or("a dangling log must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::RocksDbOperation { .. }),
+        "{error:?}"
+    );
+    assert!(error.is_transient_read_failure(), "{error:?}");
+
+    // A log a flush covered and the writer deleted is simply gone.
+    let path = temporary.path().join("rotated");
+    let writer = seed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    writer.put(MIGRATION_JOURNAL_KEY, encode_journal(journal(1, 2, 1)?))?;
+    writer.flush()?;
+    drop(writer);
+    assert_eq!(observe_bounded(&path)??, with_journal);
+
+    // A live writer's open log is read beside it, and the writer keeps
+    // appending to it after the probe.
+    let path = temporary.path().join("live");
+    let writer = seed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    writer.put(MIGRATION_JOURNAL_KEY, encode_journal(journal(1, 2, 1)?))?;
+    assert_eq!(observe_bounded(&path)??, with_journal);
+    writer.put(b"after-probe", [1])?;
+    drop(writer);
+    assert_eq!(observe_bounded(&path)??, with_journal);
+    Ok(())
 }
 
 #[cfg(unix)]

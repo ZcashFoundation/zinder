@@ -91,7 +91,11 @@ impl RocksDbCanonicalStore {
     /// is missing is an error. Before the open, the probe reads `CURRENT`
     /// without blocking and requires that it and the manifest it names are
     /// regular files, so it never opens a FIFO or device the directory holds
-    /// in their place.
+    /// in their place. It also requires that every write-ahead log the open
+    /// would replay, each `<n>.log` directly in the directory, is a regular
+    /// file or a link to one. Any other log is a permanent error. A log that
+    /// disappears during the check, or a link to a missing log, is left to
+    /// the open, which reports it as a transient read error.
     ///
     /// In a `RocksDB` store, a header decides the contents. Without one, a
     /// migration journal, readable or not, is 1.x metadata, so the store is
@@ -268,7 +272,8 @@ enum Location {
 /// Classifies the filesystem location without opening `RocksDB`.
 ///
 /// A directory with a regular `CURRENT` file is a `RocksDB` store, once
-/// `CURRENT` names a manifest that is a regular file. One whose `CURRENT` is
+/// `CURRENT` names a manifest that is a regular file and every write-ahead
+/// log the open would replay is a regular file. One whose `CURRENT` is
 /// missing but that still holds numbered `RocksDB` files is an incomplete
 /// store, never an unrecognized one, so it goes to the read-only open, which
 /// reports the missing `CURRENT` as a read error.
@@ -293,6 +298,7 @@ fn location_contents(path: &Path) -> Result<Location, CanonicalStoreError> {
     let current = existing_metadata(&current_path).map_err(unavailable(&current_path))?;
     if current.as_ref().is_some_and(Metadata::is_file) {
         check_current_manifest(path)?;
+        check_write_ahead_logs(path)?;
         return Ok(Location::RocksDb);
     }
     if !holds_numbered_rocksdb_file(path)? {
@@ -354,6 +360,65 @@ fn check_current_manifest(path: &Path) -> Result<(), CanonicalStoreError> {
         ));
     }
     Ok(())
+}
+
+/// Checks, before `RocksDB` opens anything, that every write-ahead log the
+/// open would replay is a regular file, following symbolic links.
+///
+/// The open replays each entry directly in the store directory whose name the
+/// pinned engine parses as a live log: `<n>.log`, where `<n>` is a decimal
+/// u64, leading zeros allowed. It reads each one with a blocking open, so a
+/// FIFO there would block the probe; a log that resolves to anything but a
+/// regular file is a permanent error naming the entry. Entries stream one at
+/// a time and are judged by name first, so table files and every other entry
+/// cost no metadata call, and a log that is a regular file needs none beyond
+/// its directory entry. A log that vanishes during the scan, or a link whose
+/// target is missing, is skipped: a live writer deletes a log once a flush
+/// covers it, and the open reports a log still listed but missing as a
+/// transient read error. A log replaced by a special file after this scan is
+/// not detected.
+fn check_write_ahead_logs(path: &Path) -> Result<(), CanonicalStoreError> {
+    for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
+        let entry = entry.map_err(unavailable(path))?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_write_ahead_log_name)
+        {
+            continue;
+        }
+        let entry_path = entry.path();
+        // `DirEntry::file_type` does not follow a symbolic link, and needs no
+        // metadata call where the directory entry records the type.
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(unavailable(&entry_path)(error)),
+        };
+        let regular = if file_type.is_symlink() {
+            match std::fs::metadata(&entry_path) {
+                Ok(target) => target.is_file(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(unavailable(&entry_path)(error)),
+            }
+        } else {
+            file_type.is_file()
+        };
+        if !regular {
+            return Err(invalid_data(
+                &entry_path,
+                "a write-ahead log of a RocksDB directory is not a regular file",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reports whether `name` is one the pinned `RocksDB` parses as a live
+/// write-ahead log: decimal digits that fit a u64, then `.log`.
+fn is_write_ahead_log_name(name: &str) -> bool {
+    name.strip_suffix(".log")
+        .is_some_and(|number| is_decimal(number) && number.parse::<u64>().is_ok())
 }
 
 /// Reads the `CURRENT` file at `path`, refusing anything but a regular file

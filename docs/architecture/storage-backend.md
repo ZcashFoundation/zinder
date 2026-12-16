@@ -1125,7 +1125,20 @@ blocking and checked as a regular file through the open handle, and requires
 that it name a `MANIFEST-<n>` that is a regular file, following links. A
 `CURRENT` that names anything else, or a manifest that is not a regular file,
 is a permanent error, so the probe never opens a FIFO or device in their
-place. A missing manifest, or a link to one, is transient. A directory whose
+place. A missing manifest, or a link to one, is transient. The probe then
+requires every write-ahead log the open would replay to be a regular file,
+following links. Those are the entries directly in the store directory that
+the pinned RocksDB parses as live logs: `<n>.log`, where `<n>` is a decimal
+u64 with any number of leading zeros. A log that is a FIFO, device, socket, or
+directory, directly or through a link, is a permanent error naming the entry,
+because RocksDB opens each log with a blocking read. Other names, such as
+`archive/<n>.log` or a number past u64, are not checked, since the open
+never replays them. The scan streams entries and judges each by name first,
+so table files cost no metadata call, and a regular log needs none beyond its
+directory entry. A log that disappears during the scan, or a link to a
+missing one, is left to the open, which reports it as transient because a
+live writer deletes a log once a flush covers it. A log swapped for a special
+file after the scan is not detected. A directory whose
 `CURRENT` file is gone but that still holds a numbered RocksDB file, a
 `MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.log`, or `<n>.blob`
 regular file, directly or through a link, is an incomplete store. The
