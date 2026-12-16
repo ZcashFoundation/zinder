@@ -1294,9 +1294,32 @@ shape that 1.x owner provisioning must create and that inspection reads now.
 
 Inspection runs in one repeatable-read, read-only transaction. It reads the
 system catalogs, the header table, and the ledger. It never takes the writer
-lease, runs DDL, writes a row, or reads writer control records. The
-transaction sets `row_security` off for itself only, so a row-level security
-policy cannot hide a header or ledger row from inspection.
+lease, runs DDL, writes a row, or reads writer control records. Before its
+first query, the transaction sets `search_path` to `pg_catalog, pg_temp` and
+`row_security` off, for itself only. No table, function, or operator in the
+role's path or the session's temporary schema can stand in for a catalog,
+and a row-level security policy cannot hide a header or ledger row. Both
+settings end with the transaction, so they hold behind a transaction-pooling
+PgBouncer and never reach the next user of the connection.
+
+`TRUNCATE`, table-rewriting `ALTER TABLE`, and a table renamed away with a
+new one created under its name are not MVCC-safe. A read resolves the name
+and storage as they are now, so a snapshot taken before such a change
+commits reads an empty table. Inspection learns the table names from its own
+snapshot, so it cannot lock them first. It records each table's OID and
+`relfilenode` in the snapshot. Immediately before it reads a table, it takes
+an `ACCESS SHARE` lock on that table alone and checks that the qualified
+name still resolves to the snapshot's OID and that the relation still has
+the snapshot's `relfilenode`. The header is locked and checked before it is
+read; the ledger only when the header is canonical, just before the ledger
+read. Each lock waits for a rewrite, rename, or drop in progress and blocks
+new ones until inspection ends. A table that was dropped, renamed away,
+replaced, or rewritten after the snapshot fails the attempt with a
+retryable `PostgresStoreError::SerializationFailure`. The read retries once
+with a fresh snapshot when its statement-timeout budget still allows the
+retry delay; a second failure, or one with no budget left, returns the
+`SerializationFailure` to the caller, which may inspect again. A ledger is
+never reported empty because of a concurrent change.
 
 The header table `store_header` holds one row. The ledger
 `schema_migrations` holds one row per schema step. Inspection matches each
@@ -1330,18 +1353,20 @@ Inspection classifies the schema in this order:
    schema is `Unrecognized`.
 4. A relation of any kind named `store_header` or `schema_migrations` marks a
    1.x store, even beside a 0.x `store_metadata` table. Such a store is
-   `Unrecognized` when `store_header` is not a table, lacks a header column,
-   or holds zero or two rows.
+   `Unrecognized` when `store_header` is not an ordinary table, has an
+   inheriting or partition child, lacks a header column, or holds zero or two
+   rows.
 5. A header row that fails `StoreHeader::from_postgres_row` is
    `InvalidHeader` with its first defect.
 6. A valid header is reported as `Header`, whatever its identity. The
    decision then refuses a derived or foreign-network header with
    `check_store_path` before it reads any journal. A derived header reports
    no journal. If a ledger relation exists beside it, the journal is
-   unreadable.
-7. A canonical header without a `schema_migrations` table that has the
-   ledger columns has an unreadable journal. The store refuses with
-   `MIGRATION_IN_PROGRESS` and `recover_journal`.
+   unreadable. Inspection never locks or reads that ledger.
+7. A canonical header without a `schema_migrations` ordinary table that has
+   the ledger columns and no inheriting or partition child has an
+   unreadable journal. The store refuses with `MIGRATION_IN_PROGRESS` and
+   `recover_journal`.
 
 For a canonical header, inspection reads the whole ledger and checks it.
 The journal is unreadable when any of these holds:
@@ -1358,10 +1383,9 @@ The journal is unreadable when any of these holds:
 
 A store the owner provisioned directly at its schema has no finished rows,
 and that is valid at any schema. One well-formed unfinished row is reported
-as the recorded journal. The decision refuses it as inconsistent with the
-header when it does not continue S and F. Because the finished history ends
-at the header, that check also covers an unfinished row that repeats or
-skips history.
+as the recorded journal, and the [header admission](#header-admission)
+decision judges whether it continues the header and is a step this binary
+can resume.
 
 Every read is bounded. Header text is read up to 64 characters, which is
 longer than every known name. The ledger read returns at most S + 1 rows,
@@ -1371,9 +1395,13 @@ inspection orders the history itself. A checksum is fetched only when it is
 exactly 32 bytes.
 
 The inspecting role needs `USAGE` on the schema and `SELECT` on
-`store_header` and `schema_migrations`. Every role can read the catalogs.
-Inspection also fails when row-level security on either table applies to
-the inspecting role. Inspect as a role it does not apply to: the table
+`store_header`. It needs `SELECT` on `schema_migrations` only when the
+header is canonical, because only then is the ledger locked and read; a
+derived, malformed, missing, or duplicated header is classified without
+it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
+read-only transaction may take. Every role can read the catalogs.
+Inspection also fails when row-level security on a table it reads applies
+to the inspecting role. Inspect as a role it does not apply to: the table
 owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any
 granted role when the tables do not enable row-level security. A missing grant, an applicable
 policy, or any other read failure is a `PostgresStoreError`, never an

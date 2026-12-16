@@ -1368,3 +1368,338 @@ async fn count_as(config: &PostgresPoolConfig, sql_template: &str) -> Result<i64
     driver.abort();
     Ok(count)
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn catalog_lookups_ignore_the_role_search_path() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_search_path").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    let (role, config) = create_login_role(&env, "search_path").await?;
+    let outcome = search_path_cases(&env, &role, &config).await;
+    env.execute_sql(
+        "DROP SCHEMA IF EXISTS {schema}_shadow CASCADE; DROP SCHEMA IF EXISTS {schema} CASCADE",
+    )
+    .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+async fn search_path_cases(
+    env: &PostgresTestEnv,
+    role: &str,
+    config: &PostgresPoolConfig,
+) -> Result<()> {
+    let honest = StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+        .with_journal(JournalState::Absent)
+        .with_rebuild(RebuildState::Absent);
+    env.execute_sql(&format!(
+        "CREATE SCHEMA {{schema}}_shadow;
+         GRANT USAGE ON SCHEMA {{schema}}, {{schema}}_shadow TO {role};
+         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};
+         ALTER ROLE {role} SET search_path = {{schema}}_shadow, pg_catalog;
+         CREATE FUNCTION {{schema}}_shadow.format_type(OID, TEXT) RETURNS TEXT
+           LANGUAGE sql AS $$ SELECT 'text' $$;"
+    ))
+    .await?;
+    // The role's own unqualified call resolves to the shadow, which would
+    // report every header column as text.
+    assert_eq!(
+        count_as(
+            config,
+            "SELECT count(*) FROM pg_attribute \
+             WHERE attrelid = '{schema}.store_header'::regclass AND attnum > 0 \
+               AND format_type(atttypid, NULL) = 'text'"
+        )
+        .await?,
+        5
+    );
+    assert_eq!(inspect_through_both(config).await?, honest, "function");
+
+    // A table named after a catalog hides the schema from the role.
+    env.execute_sql(&format!(
+        "CREATE TABLE {{schema}}_shadow.pg_namespace (oid OID, nspname NAME);
+         GRANT SELECT ON {{schema}}_shadow.pg_namespace TO {role};"
+    ))
+    .await?;
+    assert_eq!(
+        count_as(config, "SELECT count(*) FROM pg_namespace").await?,
+        0
+    );
+    assert_eq!(inspect_through_both(config).await?, honest, "table");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty() -> Result<()> {
+    // Each rewrite keeps the unfinished step, but a snapshot taken before it
+    // commits sees the rewritten table as empty.
+    let rewrites = [
+        (
+            "truncate",
+            "TRUNCATE {schema}.schema_migrations;
+             INSERT INTO {schema}.schema_migrations
+               (from_schema, to_schema, compat_floor, step_checksum)
+               VALUES (1, 2, 1, decode('5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 'hex'))",
+        ),
+        (
+            "alter",
+            // A type that needs a conversion function rewrites every row.
+            "ALTER TABLE {schema}.schema_migrations ALTER COLUMN started_at TYPE TEXT",
+        ),
+        (
+            // The snapshot's table keeps its OID and storage under another
+            // name, and the name now resolves to a table it cannot see.
+            "rename_and_replace",
+            "ALTER TABLE {schema}.schema_migrations RENAME TO schema_migrations_old;
+             CREATE TABLE {schema}.schema_migrations
+               (LIKE {schema}.schema_migrations_old INCLUDING ALL);
+             INSERT INTO {schema}.schema_migrations
+               SELECT * FROM {schema}.schema_migrations_old",
+        ),
+    ];
+    for (slug, rewrite) in rewrites {
+        let env = PostgresTestEnv::setup(&format!("inspect_rewrite_{slug}")).await?;
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.record_step(1, 2, 1, false).await?;
+        let observation = inspect_during(&env, rewrite).await;
+        env.cleanup().await?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+                .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+                .with_rebuild(RebuildState::Absent),
+            "{slug}"
+        );
+    }
+    Ok(())
+}
+
+/// Runs `rewrite` in a second connection's open transaction, starts an
+/// inspection, and commits the rewrite only once the inspection, past its
+/// snapshot, waits for the ledger.
+async fn inspect_during(env: &PostgresTestEnv, rewrite: &str) -> Result<StoreObservation> {
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let outcome = async {
+        client
+            .batch_execute(&format!(
+                "BEGIN; {}",
+                rewrite.replace("{schema}", &env.schema_name)
+            ))
+            .await?;
+        let config = env.read_pool_config();
+        let inspection = tokio::spawn(async move { inspect_canonical_store(&config).await });
+        let waiting = "SELECT count(*) FROM pg_locks \
+                       WHERE relation = '{schema}.schema_migrations'::regclass AND NOT granted";
+        let mut polls = 0;
+        while count_as(&env.write_pool_config(), waiting).await? == 0 {
+            polls += 1;
+            if polls > 500 || inspection.is_finished() {
+                client.batch_execute("ROLLBACK").await?;
+                return Err(eyre!("inspection never waited for the ledger"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.batch_execute("COMMIT").await?;
+        Ok(inspection.await??)
+    }
+    .await;
+    drop(client);
+    driver.abort();
+    outcome
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn only_a_canonical_header_needs_its_ledger_readable() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_ledger_grant").await?;
+    env.provision_header("wallet", regtest_name(), 1, 1).await?;
+    env.record_step(1, 2, 1, false).await?;
+    let (role, config) = create_login_role(&env, "ledger_grant").await?;
+    let outcome = ledger_grant_cases(&env, &role, &config).await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+async fn ledger_grant_cases(
+    env: &PostgresTestEnv,
+    role: &str,
+    config: &PostgresPoolConfig,
+) -> Result<()> {
+    env.execute_sql(&format!(
+        "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+         GRANT SELECT ON {{schema}}.store_header TO {role};"
+    ))
+    .await?;
+    // The role can neither read nor lock the ledger.
+    assert!(
+        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations")
+            .await
+            .is_err()
+    );
+    let regtest = regtest_name();
+    let wallet = StoreHeader::new(
+        StoreIdentity::Wallet,
+        NETWORK,
+        schema_version(1)?,
+        schema_version(1)?,
+    )
+    .ok_or_else(|| eyre!("invalid header"))?;
+    let replace = "DELETE FROM {schema}.store_header;";
+    // A header that is not canonical, or not one valid row, is classified
+    // without ever locking or reading the ledger, so the same observation
+    // comes back as for the owner.
+    let cases = [
+        (
+            "derived",
+            format!(
+                "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'wallet', '{regtest}', 1, 1)"
+            ),
+            StoreObservation::new(StoreContents::Header(wallet))
+                .with_journal(JournalState::Unreadable)
+                .with_rebuild(RebuildState::Absent),
+        ),
+        (
+            "malformed",
+            format!(
+                "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', 'zcash-moon', 1, 1)"
+            ),
+            StoreObservation::new(StoreContents::InvalidHeader {
+                defect: HeaderDefect::UnknownNetwork,
+            }),
+        ),
+        (
+            "zero",
+            replace.to_owned(),
+            StoreObservation::new(StoreContents::Unrecognized),
+        ),
+        (
+            "multiple",
+            format!(
+                "{replace} INSERT INTO {{schema}}.store_header VALUES \
+                 (1, 'canonical', '{regtest}', 1, 1), (2, 'canonical', '{regtest}', 1, 1)"
+            ),
+            StoreObservation::new(StoreContents::Unrecognized),
+        ),
+    ];
+    for (case, sql, expected) in cases {
+        env.execute_sql(&sql).await?;
+        let before = env.fingerprint().await?;
+        assert_eq!(inspect_through_both(config).await?, expected, "{case}");
+        assert_eq!(env.inspect().await?, expected, "{case}: owner");
+        assert_eq!(env.fingerprint().await?, before, "{case}");
+    }
+
+    // A canonical header's ledger must be read, so the missing grant is an
+    // error, never an observation.
+    env.execute_sql(&format!(
+        "{replace} INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{regtest}', 1, 1)"
+    ))
+    .await?;
+    assert_denied_through_both(env, config, "canonical").await?;
+    env.execute_sql(&format!(
+        "GRANT SELECT ON {{schema}}.schema_migrations TO {role}"
+    ))
+    .await?;
+    assert_eq!(
+        inspect_through_both(config).await?,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+            .with_rebuild(RebuildState::Absent)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
+    const HEADER_COLUMNS: &str =
+        "(id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
+    const LEDGER_COLUMNS: &str = "(from_schema INT4, to_schema INT4, compat_floor INT4, \
+         step_checksum BYTEA, completed_units INT8, total_units INT8, \
+         started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)";
+    let regtest = regtest_name();
+    let header_row = format!("(1, 'canonical', '{regtest}', 1, 1)");
+    let unfinished = format!("(1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'))");
+    let step_columns = "(from_schema, to_schema, compat_floor, step_checksum)";
+
+    // Rows in a child are outside the parent's own storage, so a header
+    // table with children cannot name one store.
+    let headers = [
+        (
+            "header_partitioned",
+            format!(
+                "CREATE SCHEMA {{schema}};
+                 CREATE TABLE {{schema}}.store_header {HEADER_COLUMNS} PARTITION BY LIST (id);
+                 CREATE TABLE {{schema}}.store_header_one PARTITION OF {{schema}}.store_header
+                   FOR VALUES IN (1);
+                 CREATE TABLE {{schema}}.schema_migrations {LEDGER_COLUMNS};
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};"
+            ),
+        ),
+        (
+            "header_inherited",
+            format!(
+                "{OWNER_TABLES}
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 CREATE TABLE {{schema}}.store_header_child () INHERITS ({{schema}}.store_header);
+                 INSERT INTO {{schema}}.store_header_child VALUES (2, 'canonical', '{regtest}', 1, 1);"
+            ),
+        ),
+    ];
+    for (case, sql) in headers {
+        let env = PostgresTestEnv::setup(&format!("inspect_{case}")).await?;
+        env.execute_sql(&sql).await?;
+        let observation = env.inspect_unchanged().await;
+        env.cleanup().await?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{case}"
+        );
+    }
+
+    // A ledger with children could hide an unfinished step in a child.
+    let ledgers = [
+        (
+            "ledger_partitioned",
+            format!(
+                "CREATE SCHEMA {{schema}};
+                 CREATE TABLE {{schema}}.store_header {HEADER_COLUMNS};
+                 CREATE TABLE {{schema}}.schema_migrations {LEDGER_COLUMNS}
+                   PARTITION BY LIST (to_schema);
+                 CREATE TABLE {{schema}}.schema_migrations_two
+                   PARTITION OF {{schema}}.schema_migrations FOR VALUES IN (2);
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 INSERT INTO {{schema}}.schema_migrations {step_columns} VALUES {unfinished};"
+            ),
+        ),
+        (
+            "ledger_inherited",
+            format!(
+                "{OWNER_TABLES}
+                 INSERT INTO {{schema}}.store_header VALUES {header_row};
+                 CREATE TABLE {{schema}}.schema_migrations_child ()
+                   INHERITS ({{schema}}.schema_migrations);
+                 INSERT INTO {{schema}}.schema_migrations_child {step_columns}
+                   VALUES {unfinished};"
+            ),
+        ),
+    ];
+    for (case, sql) in ledgers {
+        let env = PostgresTestEnv::setup(&format!("inspect_{case}")).await?;
+        env.execute_sql(&sql).await?;
+        let observation = env.inspect_unchanged().await;
+        env.cleanup().await?;
+        assert_unreadable_ledger(observation?, canonical_header(1, 1)?, case)?;
+    }
+    Ok(())
+}
