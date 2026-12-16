@@ -1299,8 +1299,15 @@ jobs:
           actual_assets="$(jq -r '.assets[].name' <<< "$release_json" | sort)"
           [[ "$actual_assets" == "$expected_assets" ]]
 
-          find dist -maxdepth 1 -type f -print0 \
-            | xargs -0 -n 1 -P 4 gh release verify-asset "$RELEASE_TAG"
+          # Verify one asset at a time from the list checked above.
+          # Concurrent verify-asset calls on hosted runners intermittently
+          # fail to initialize the Sigstore verifier.
+          verified_count=0
+          while IFS= read -r asset; do
+            gh release verify-asset "$RELEASE_TAG" "dist/$asset"
+            verified_count=$((verified_count + 1))
+          done <<< "$expected_assets"
+          [[ "$verified_count" -eq "$(jq '.assets | length' <<< "$release_json")" ]]
 
   promote-latest:
     name: promote stable image tags
