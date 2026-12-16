@@ -1,4 +1,4 @@
-use std::{fs, net::SocketAddr, path::Path, sync::Arc};
+use std::{fs, future::Future, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eyre::{Result, ensure, eyre};
@@ -6,7 +6,11 @@ use http::{Request, header as http_header};
 use http_body_util::{BodyExt as _, Full};
 use prost::{Message, bytes::Bytes};
 use reqwest::{Client, header};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    task::{JoinHandle, spawn_blocking},
+    time::{Instant, timeout_at},
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
     Code,
@@ -43,6 +47,84 @@ use super::{
 const SEALED_SEGMENT_BLOCKS: u32 = 4_096;
 const SETTLED_BLOCKS: u32 = 4_096;
 const TOTAL_BLOCKS: u32 = 4_196;
+/// Bounds every wait in a boundary scenario. The nextest kill window for these
+/// tests must stay longer, so an expired wait reports itself.
+const SCENARIO_DEADLINE: Duration = Duration::from_secs(50);
+
+/// Bounds the waits of one scenario by a single deadline and records how long
+/// each phase took, so a wait that expires names the operation still
+/// outstanding and where the earlier time went.
+struct ScenarioClock {
+    started: Instant,
+    limit: Duration,
+    phase: &'static str,
+    phase_started: Instant,
+    finished_phases: Vec<(&'static str, Duration)>,
+}
+
+impl ScenarioClock {
+    fn start(limit: Duration, phase: &'static str) -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            limit,
+            phase,
+            phase_started: started,
+            finished_phases: Vec::new(),
+        }
+    }
+
+    /// Ends the current phase and starts `phase`.
+    fn begin(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        self.finished_phases
+            .push((self.phase, now.duration_since(self.phase_started)));
+        self.phase = phase;
+        self.phase_started = now;
+    }
+
+    async fn wait_for<T>(
+        &self,
+        operation: impl FnOnce() -> String,
+        wait: impl Future<Output = T>,
+    ) -> Result<T> {
+        timeout_at(self.started + self.limit, wait)
+            .await
+            .map_err(|_| {
+                let mut phases = self
+                    .finished_phases
+                    .iter()
+                    .map(|(phase, took)| format!("{phase} took {took:?}"))
+                    .collect::<Vec<_>>();
+                phases.push(format!(
+                    "{} has run for {:?}",
+                    self.phase,
+                    self.phase_started.elapsed()
+                ));
+                eyre!(
+                    "the {:?} scenario deadline passed while waiting for {}; {}",
+                    self.limit,
+                    operation(),
+                    phases.join(", ")
+                )
+            })
+    }
+
+    /// Runs the current phase's synchronous fixture work off the runtime so
+    /// the deadline can report it, then starts `next_phase`. An expired wait
+    /// still lets the work finish before the test process exits.
+    async fn build<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+        next_phase: &'static str,
+    ) -> Result<T> {
+        let built = self
+            .wait_for(|| self.phase.to_owned(), spawn_blocking(work))
+            .await???;
+        self.begin(next_phase);
+        Ok(built)
+    }
+}
 
 #[derive(Clone, Copy)]
 enum RangeRpc {
@@ -260,16 +342,22 @@ struct DualEndpoint {
     _store: WalletServingStoreFixture,
 }
 
+fn build_boundary_query() -> Result<(WalletServingStoreFixture, WalletServingQuery<()>)> {
+    let mut paths = build_boundary_writer(RawBlobRetention::None)?.into_serving_store_fixture()?;
+    let (mut canonical, wallet) = paths.take_readers()?;
+    canonical.try_catch_up()?;
+    let reader = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+    let pair = WalletServingReadPair::new(reader, Arc::new(RocksDbWalletReader::new(wallet)))?;
+    let query =
+        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
+    Ok((paths, query))
+}
+
 impl DualEndpoint {
-    async fn start() -> Result<Self> {
-        let mut paths =
-            build_boundary_writer(RawBlobRetention::None)?.into_serving_store_fixture()?;
-        let (mut canonical, wallet) = paths.take_readers()?;
-        canonical.try_catch_up()?;
-        let reader = Arc::new(RocksDbCanonicalReader::new(canonical)?);
-        let pair = WalletServingReadPair::new(reader, Arc::new(RocksDbWalletReader::new(wallet)))?;
-        let query =
-            WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
+    async fn start(clock: &mut ScenarioClock) -> Result<Self> {
+        let (paths, query) = clock
+            .build(build_boundary_query, "listener startup")
+            .await?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(
@@ -286,10 +374,6 @@ impl DualEndpoint {
         })
     }
 
-    async fn native_client(&self) -> Result<CompactTxStreamerClient<Channel>> {
-        Ok(CompactTxStreamerClient::connect(format!("http://{}", self.addr)).await?)
-    }
-
     const fn target(&self) -> WebTarget {
         WebTarget {
             addr: self.addr,
@@ -304,104 +388,201 @@ impl Drop for DualEndpoint {
     }
 }
 
-async fn assert_web_parity(
-    target: WebTarget,
-    http: &Client,
-    native: &mut CompactTxStreamerClient<Channel>,
-    rpc: RangeRpc,
-    request: &lightwalletd::BlockRange,
-) -> Result<Vec<Vec<u8>>> {
-    let start = request.start.as_ref().map_or(0, |id| id.height);
-    let end = request.end.as_ref().map_or(0, |id| id.height);
-    let expected = collect_native_range(native, rpc, request).await?;
-    assert_decoded_chain(&expected, start, end)?;
-    for encoding in [CONTENT_TYPE, TEXT_CONTENT_TYPE] {
-        let response = post_web_request(http, target.addr, rpc.method(), encoding, request).await?;
-        if target.expect_cors {
-            assert_eq!(
-                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-                ORIGIN
-            );
-        }
-        let actual = read_web_response(response, encoding, Code::Ok as i32).await?;
-        assert_eq!(
-            actual,
-            expected,
-            "{} {encoding} {start}..={end}",
-            rpc.method()
-        );
-    }
-    Ok(expected)
+fn range_heights(request: &lightwalletd::BlockRange) -> (u64, u64) {
+    (
+        request.start.as_ref().map_or(0, |id| id.height),
+        request.end.as_ref().map_or(0, |id| id.height),
+    )
 }
 
-async fn assert_web_error_status(
-    target: WebTarget,
-    http: &Client,
-    rpc: RangeRpc,
-    request: &lightwalletd::BlockRange,
-    expected_code: Code,
-) -> Result<()> {
-    for encoding in [CONTENT_TYPE, TEXT_CONTENT_TYPE] {
-        let response = post_web_request(http, target.addr, rpc.method(), encoding, request).await?;
-        if target.expect_cors {
-            assert_eq!(
-                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-                ORIGIN
-            );
-        }
-        let messages = read_web_response(response, encoding, expected_code as i32).await?;
-        assert_eq!(messages, Vec::<Vec<u8>>::new());
-    }
-    Ok(())
+/// Names one range request for a wait that expires.
+fn describe(transport: &str, rpc: RangeRpc, request: &lightwalletd::BlockRange) -> String {
+    let (start, end) = range_heights(request);
+    format!(
+        "{transport} {} {start}..={end} with pool types {:?}",
+        rpc.method(),
+        request.pool_types
+    )
 }
 
-#[allow(
-    deprecated,
-    reason = "Tests terminal statuses on both GetBlockRange and GetBlockRangeNullifiers."
-)]
-async fn assert_terminal_error_statuses(
+/// A wallet's native and browser clients for one listener. The scenario clock
+/// bounds every request and stream they wait on.
+struct RangeClients {
     target: WebTarget,
-    http: &Client,
-    native: &mut CompactTxStreamerClient<Channel>,
-) -> Result<()> {
-    let past_tip = range_request(4_096, u64::from(TOTAL_BLOCKS) + 1, &[]);
-    let unretained_zero = range_request(0, 4_097, &[]);
-    let missing_start = lightwalletd::BlockRange {
-        start: None,
-        end: Some(lightwalletd::BlockId {
-            height: 4_097,
-            hash: Vec::new(),
-        }),
-        pool_types: Vec::new(),
-    };
-    for (req, expected_code) in [
-        (&past_tip, Code::OutOfRange),
-        (&unretained_zero, Code::NotFound),
-        (&missing_start, Code::InvalidArgument),
-    ] {
-        let range_err = native
-            .get_block_range(req.clone())
-            .await
-            .err()
-            .ok_or_else(|| eyre!("expected GetBlockRange {expected_code:?}"))?;
-        assert_eq!(range_err.code(), expected_code);
-        let nullifier_err = native
-            .get_block_range_nullifiers(req.clone())
-            .await
-            .err()
-            .ok_or_else(|| eyre!("expected GetBlockRangeNullifiers {expected_code:?}"))?;
-        assert_eq!(nullifier_err.code(), expected_code);
-        assert_web_error_status(target, http, RangeRpc::BlockRange, req, expected_code).await?;
-        assert_web_error_status(
+    http: Client,
+    native: CompactTxStreamerClient<Channel>,
+    clock: ScenarioClock,
+}
+
+impl RangeClients {
+    /// Waits for the native client to connect, which ends listener startup.
+    async fn new(
+        target: WebTarget,
+        mut clock: ScenarioClock,
+        native: impl Future<Output = Result<CompactTxStreamerClient<Channel>>>,
+    ) -> Result<Self> {
+        let native = clock
+            .wait_for(
+                || format!("a native client to connect to {}", target.addr),
+                native,
+            )
+            .await??;
+        clock.begin("stream waits");
+        Ok(Self {
             target,
-            http,
-            RangeRpc::BlockRangeNullifiers,
-            req,
-            expected_code,
+            http: Client::builder().http1_only().build()?,
+            native,
+            clock,
+        })
+    }
+
+    async fn web_messages(
+        &self,
+        rpc: RangeRpc,
+        request: &lightwalletd::BlockRange,
+        encoding: &str,
+        expected_code: Code,
+    ) -> Result<Vec<Vec<u8>>> {
+        let response = post_web_request(
+            &self.http,
+            self.target.addr,
+            rpc.method(),
+            encoding,
+            request,
         )
         .await?;
+        if self.target.expect_cors {
+            assert_eq!(
+                response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                ORIGIN
+            );
+        }
+        read_web_response(response, encoding, expected_code as i32).await
     }
-    Ok(())
+
+    async fn web_parity(
+        &mut self,
+        rpc: RangeRpc,
+        request: &lightwalletd::BlockRange,
+    ) -> Result<Vec<Vec<u8>>> {
+        let (start, end) = range_heights(request);
+        let expected = self
+            .clock
+            .wait_for(
+                || describe("native", rpc, request),
+                collect_native_range(&mut self.native, rpc, request),
+            )
+            .await??;
+        assert_decoded_chain(&expected, start, end)?;
+        for encoding in [CONTENT_TYPE, TEXT_CONTENT_TYPE] {
+            let actual = self
+                .clock
+                .wait_for(
+                    || describe(encoding, rpc, request),
+                    self.web_messages(rpc, request, encoding, Code::Ok),
+                )
+                .await??;
+            assert_eq!(
+                actual,
+                expected,
+                "{} {encoding} {start}..={end}",
+                rpc.method()
+            );
+        }
+        Ok(expected)
+    }
+
+    async fn web_error_status(
+        &self,
+        rpc: RangeRpc,
+        request: &lightwalletd::BlockRange,
+        expected_code: Code,
+    ) -> Result<()> {
+        for encoding in [CONTENT_TYPE, TEXT_CONTENT_TYPE] {
+            let messages = self
+                .clock
+                .wait_for(
+                    || describe(encoding, rpc, request),
+                    self.web_messages(rpc, request, encoding, expected_code),
+                )
+                .await??;
+            assert_eq!(messages, Vec::<Vec<u8>>::new());
+        }
+        Ok(())
+    }
+
+    #[allow(
+        deprecated,
+        reason = "Tests terminal statuses on both GetBlockRange and GetBlockRangeNullifiers."
+    )]
+    async fn terminal_error_statuses(&mut self) -> Result<()> {
+        let past_tip = range_request(4_096, u64::from(TOTAL_BLOCKS) + 1, &[]);
+        let unretained_zero = range_request(0, 4_097, &[]);
+        let missing_start = lightwalletd::BlockRange {
+            start: None,
+            end: Some(lightwalletd::BlockId {
+                height: 4_097,
+                hash: Vec::new(),
+            }),
+            pool_types: Vec::new(),
+        };
+        for (req, expected_code) in [
+            (&past_tip, Code::OutOfRange),
+            (&unretained_zero, Code::NotFound),
+            (&missing_start, Code::InvalidArgument),
+        ] {
+            let range_err = self
+                .clock
+                .wait_for(
+                    || describe("native", RangeRpc::BlockRange, req),
+                    self.native.get_block_range(req.clone()),
+                )
+                .await?
+                .err()
+                .ok_or_else(|| eyre!("expected GetBlockRange {expected_code:?}"))?;
+            assert_eq!(range_err.code(), expected_code);
+            let nullifier_err = self
+                .clock
+                .wait_for(
+                    || describe("native", RangeRpc::BlockRangeNullifiers, req),
+                    self.native.get_block_range_nullifiers(req.clone()),
+                )
+                .await?
+                .err()
+                .ok_or_else(|| eyre!("expected GetBlockRangeNullifiers {expected_code:?}"))?;
+            assert_eq!(nullifier_err.code(), expected_code);
+            self.web_error_status(RangeRpc::BlockRange, req, expected_code)
+                .await?;
+            self.web_error_status(RangeRpc::BlockRangeNullifiers, req, expected_code)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn pool_subset_parity(
+        &mut self,
+        range_asc: &[Vec<u8>],
+        nf_asc: &[Vec<u8>],
+    ) -> Result<()> {
+        for pool in [PoolType::Sapling as i32, PoolType::Orchard as i32] {
+            let asc = range_request(4_094, 4_099, &[pool]);
+            let desc = range_request(4_099, 4_094, &[pool]);
+            let pool_range = self.web_parity(RangeRpc::BlockRange, &asc).await?;
+            self.web_parity(RangeRpc::BlockRange, &desc).await?;
+            assert_boundary_payloads_differ(
+                &pool_range,
+                range_asc,
+                "pool subset range vs default",
+            )?;
+            let pool_nf = self
+                .web_parity(RangeRpc::BlockRangeNullifiers, &asc)
+                .await?;
+            self.web_parity(RangeRpc::BlockRangeNullifiers, &desc)
+                .await?;
+            assert_boundary_payloads_differ(&pool_nf, nf_asc, "pool subset nullifiers vs default")?;
+        }
+        Ok(())
+    }
 }
 
 fn assert_boundary_payloads_differ(left: &[Vec<u8>], right: &[Vec<u8>], label: &str) -> Result<()> {
@@ -419,48 +600,23 @@ fn assert_boundary_payloads_differ(left: &[Vec<u8>], right: &[Vec<u8>], label: &
     Ok(())
 }
 
-async fn assert_pool_subset_parity(
-    target: WebTarget,
-    http: &Client,
-    native: &mut CompactTxStreamerClient<Channel>,
-    range_asc: &[Vec<u8>],
-    nf_asc: &[Vec<u8>],
-) -> Result<()> {
-    for pool in [PoolType::Sapling as i32, PoolType::Orchard as i32] {
-        let asc = range_request(4_094, 4_099, &[pool]);
-        let desc = range_request(4_099, 4_094, &[pool]);
-        let pool_range =
-            assert_web_parity(target, http, native, RangeRpc::BlockRange, &asc).await?;
-        assert_web_parity(target, http, native, RangeRpc::BlockRange, &desc).await?;
-        assert_boundary_payloads_differ(&pool_range, range_asc, "pool subset range vs default")?;
-        let pool_nf =
-            assert_web_parity(target, http, native, RangeRpc::BlockRangeNullifiers, &asc).await?;
-        assert_web_parity(target, http, native, RangeRpc::BlockRangeNullifiers, &desc).await?;
-        assert_boundary_payloads_differ(&pool_nf, nf_asc, "pool subset nullifiers vs default")?;
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn browser_wallet_streams_canonical_ranges_and_nullifiers_across_sealed_boundary()
 -> Result<()> {
-    let endpoint = DualEndpoint::start().await?;
-    let target = endpoint.target();
-    let http = Client::builder().http1_only().build()?;
-    let mut native = endpoint.native_client().await?;
+    let mut clock = ScenarioClock::start(SCENARIO_DEADLINE, "fixture construction");
+    let endpoint = DualEndpoint::start(&mut clock).await?;
+    let addr = endpoint.addr;
+    let mut clients = RangeClients::new(endpoint.target(), clock, async move {
+        Ok(CompactTxStreamerClient::connect(format!("http://{addr}")).await?)
+    })
+    .await?;
 
     // Multi-frame crossing (>8 KiB opening batch) across 4096 -> 4097.
     let wide = range_request(3_950, 4_105, &[]);
-    let wide_blocks =
-        assert_web_parity(target, &http, &mut native, RangeRpc::BlockRange, &wide).await?;
-    let wide_nullifiers = assert_web_parity(
-        target,
-        &http,
-        &mut native,
-        RangeRpc::BlockRangeNullifiers,
-        &wide,
-    )
-    .await?;
+    let wide_blocks = clients.web_parity(RangeRpc::BlockRange, &wide).await?;
+    let wide_nullifiers = clients
+        .web_parity(RangeRpc::BlockRangeNullifiers, &wide)
+        .await?;
     assert!(
         wide_blocks.iter().map(Vec::len).sum::<usize>() > 8 * 1024
             && wide_nullifiers.iter().map(Vec::len).sum::<usize>() > 8 * 1024
@@ -468,61 +624,103 @@ async fn browser_wallet_streams_canonical_ranges_and_nullifiers_across_sealed_bo
 
     let default_asc = range_request(4_094, 4_099, &[]);
     let default_desc = range_request(4_099, 4_094, &[]);
-    let range_asc = assert_web_parity(
-        target,
-        &http,
-        &mut native,
-        RangeRpc::BlockRange,
-        &default_asc,
-    )
-    .await?;
-    assert_web_parity(
-        target,
-        &http,
-        &mut native,
-        RangeRpc::BlockRange,
-        &default_desc,
-    )
-    .await?;
-    let nf_asc = assert_web_parity(
-        target,
-        &http,
-        &mut native,
-        RangeRpc::BlockRangeNullifiers,
-        &default_asc,
-    )
-    .await?;
-    assert_web_parity(
-        target,
-        &http,
-        &mut native,
-        RangeRpc::BlockRangeNullifiers,
-        &default_desc,
-    )
-    .await?;
+    let range_asc = clients
+        .web_parity(RangeRpc::BlockRange, &default_asc)
+        .await?;
+    clients
+        .web_parity(RangeRpc::BlockRange, &default_desc)
+        .await?;
+    let nf_asc = clients
+        .web_parity(RangeRpc::BlockRangeNullifiers, &default_asc)
+        .await?;
+    clients
+        .web_parity(RangeRpc::BlockRangeNullifiers, &default_desc)
+        .await?;
     assert_boundary_payloads_differ(&range_asc, &nf_asc, "range vs nullifiers")?;
 
-    assert_pool_subset_parity(target, &http, &mut native, &range_asc, &nf_asc).await?;
-    assert_terminal_error_statuses(target, &http, &mut native).await
+    clients.pool_subset_parity(&range_asc, &nf_asc).await?;
+    clients.terminal_error_statuses().await
+}
+
+#[tokio::test]
+async fn a_stalled_range_stream_fails_with_the_outstanding_operation_named() -> Result<()> {
+    const STALL_LIMIT: Duration = Duration::from_secs(2);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    // Accepts connections and never answers them, as a stalled listener would.
+    let stalled = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(socket);
+            });
+        }
+    });
+    let target = WebTarget {
+        addr,
+        expect_cors: false,
+    };
+    let mut clients = RangeClients::new(
+        target,
+        ScenarioClock::start(STALL_LIMIT, "listener startup"),
+        async move {
+            Ok(CompactTxStreamerClient::new(
+                Channel::from_shared(format!("http://{addr}"))?.connect_lazy(),
+            ))
+        },
+    )
+    .await?;
+
+    let started = Instant::now();
+    let outcome = clients
+        .web_parity(RangeRpc::BlockRange, &range_request(3_950, 4_105, &[]))
+        .await;
+    let waited = started.elapsed();
+    stalled.abort();
+    let report = outcome
+        .err()
+        .ok_or_else(|| eyre!("a listener that never answers returned a range"))?
+        .to_string();
+    ensure!(
+        waited < STALL_LIMIT + Duration::from_secs(3),
+        "the stalled stream ran for {waited:?}"
+    );
+    ensure!(
+        report.contains(
+            "scenario deadline passed while waiting for native GetBlockRange 3950..=4105"
+        ) && report.contains("listener startup took")
+            && report.contains("stream waits has run for"),
+        "unexpected report: {report}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn light_wallet_browser_listener_streams_canonical_boundary_and_nullifiers() -> Result<()> {
-    let writer = build_boundary_writer(RawBlobRetention::None)?;
-    let runtime = CompatProcess::start_with_writer(
-        "light-wallet",
-        Some(ORIGIN),
-        writer,
-        RawBlobRetention::None,
-        "",
-    )
-    .await?;
+    let mut clock = ScenarioClock::start(SCENARIO_DEADLINE, "fixture construction");
+    let writer = clock
+        .build(
+            || build_boundary_writer(RawBlobRetention::None),
+            "listener startup",
+        )
+        .await?;
+    let runtime = clock
+        .wait_for(
+            || "the light-wallet listener to start".to_owned(),
+            CompatProcess::start_with_writer(
+                "light-wallet",
+                Some(ORIGIN),
+                writer,
+                RawBlobRetention::None,
+                "",
+            ),
+        )
+        .await??;
     let target = WebTarget {
         addr: runtime.addr,
         expect_cors: true,
     };
-    let http = Client::builder().http1_only().build()?;
-    let mut native = runtime.native_client().await?;
+    let mut clients = RangeClients::new(target, clock, runtime.native_client()).await?;
 
     let sap = PoolType::Sapling as i32;
     for req in [
@@ -531,16 +729,14 @@ async fn light_wallet_browser_listener_streams_canonical_boundary_and_nullifiers
         range_request(4_094, 4_099, &[sap]),
         range_request(4_099, 4_094, &[]),
     ] {
-        assert_web_parity(target, &http, &mut native, RangeRpc::BlockRange, &req).await?;
+        clients.web_parity(RangeRpc::BlockRange, &req).await?;
     }
-    assert_web_parity(
-        target,
-        &http,
-        &mut native,
-        RangeRpc::BlockRangeNullifiers,
-        &range_request(4_094, 4_099, &[]),
-    )
-    .await?;
+    clients
+        .web_parity(
+            RangeRpc::BlockRangeNullifiers,
+            &range_request(4_094, 4_099, &[]),
+        )
+        .await?;
     Ok(())
 }
 

@@ -142,6 +142,23 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(=zinder-postgres) & test(/^segment_sealer::tests::cross_engine_sealing_matches_on_dense_/)"
 slow-timeout = { period = "30s", terminate-after = 3 }
 
+[[profile.default.overrides]]
+# These browser tests build a 4,196-block canonical store that seals one
+# 4,096-block segment, then compare native and gRPC-Web range streams across
+# the boundary. Building the store takes about 95% of each run: about 0.9s of
+# 1s alone and 2.0-2.3s of 2.1-2.4s in a loaded local four-worker shard. On a
+# 4-vCPU CI shard the parity test took 11.9s and twice passed 20s, and the
+# listener test took 17.7s. Each bounds its waits by a 50s scenario deadline
+# that names the operation still outstanding, so the kill window must be
+# longer.
+filter = """
+binary_id(=zinder::acceptance) & (
+  test(=integration::compat_lightwalletd_browser_transport::canonical_range::browser_wallet_streams_canonical_ranges_and_nullifiers_across_sealed_boundary)
+  | test(=integration::compat_lightwalletd_browser_transport::canonical_range::light_wallet_browser_listener_streams_canonical_boundary_and_nullifiers)
+)
+"""
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 [[profile.ci.overrides]]
 # These qualification tests pass 100,000 UTXOs through JSON-RPC to exercise
 # the node's actual page limit. The cutoff proof can read a full page more
