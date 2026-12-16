@@ -87,6 +87,7 @@ pub(super) struct Report<'a> {
     store: &'a StoreContents,
     journal: &'a JournalState,
     rebuild: &'a RebuildState,
+    staged: Option<&'a StoreHeader>,
     outcome: Outcome,
     code: Option<ReasonCode>,
     actor: Option<Actor>,
@@ -101,7 +102,7 @@ pub(super) struct Report<'a> {
 
 impl<'a> Report<'a> {
     pub(super) fn new(assessment: &'a SchemaAssessment) -> Self {
-        let (store, journal, rebuild) = assessment.observation();
+        let observation = assessment.observation();
         let decision = assessment.decision();
         let refusal = decision.actor_refusal();
         let mut report = Self {
@@ -109,9 +110,10 @@ impl<'a> Report<'a> {
             identity: assessment.identity(),
             network: assessment.network(),
             binary_schema: assessment.binary_schema(),
-            store,
-            journal,
-            rebuild,
+            store: observation.contents(),
+            journal: observation.journal(),
+            rebuild: observation.rebuild(),
+            staged: observation.staged(),
             outcome: Outcome::Open,
             code: assessment.code(),
             actor: None,

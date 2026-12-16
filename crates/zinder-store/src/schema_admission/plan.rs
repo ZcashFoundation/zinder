@@ -57,6 +57,15 @@ pub enum RequiredInput {
     Node,
 }
 
+/// Whether `to` is the schema right after `from`. Schema `u16::MAX` has no
+/// successor.
+const fn is_adjacent(from: SchemaVersion, to: SchemaVersion) -> bool {
+    match from.get().checked_add(1) {
+        Some(next) => next == to.get(),
+        None => false,
+    }
+}
+
 /// One adjacent schema step a binary can perform.
 ///
 /// The engine that implements the step declares it, with the checksum of its
@@ -77,7 +86,8 @@ pub struct MigrationStep {
 impl MigrationStep {
     /// Declares a step from `from` to `to` that leaves the floor at
     /// `compat_floor`, with unknown costs and no outside inputs. Returns
-    /// `None` unless `from < to` and `compat_floor <= to`.
+    /// `None` unless `to` is the schema right after `from` and
+    /// `compat_floor <= to`: a step never skips a schema.
     #[must_use]
     pub const fn new(
         from: SchemaVersion,
@@ -85,7 +95,7 @@ impl MigrationStep {
         compat_floor: SchemaVersion,
         checksum: [u8; 32],
     ) -> Option<Self> {
-        if from.get() >= to.get() || compat_floor.get() > to.get() {
+        if !is_adjacent(from, to) || compat_floor.get() > to.get() {
             return None;
         }
         Some(Self {
@@ -229,6 +239,12 @@ impl SchemaSupport {
         StoreHeader::trusted(self.identity, network, self.schema, self.compat_floor)
     }
 
+    /// Returns this binary's step from `source`, whether or not a plan from
+    /// a store at `source` would keep that store's floor.
+    pub(super) fn step_from(&self, source: SchemaVersion) -> Option<&MigrationStep> {
+        self.steps.iter().find(|step| step.from == source)
+    }
+
     /// Chains the declared steps from `source` up to this binary's schema.
     /// Returns `None` when a step is missing or the first step would lower
     /// the source's floor.
@@ -300,6 +316,21 @@ impl UpgradePlan {
         })
     }
 
+    /// Returns the exact sum of the measured steps' space, ignoring
+    /// unmeasured ones. An unmeasured step can only add to it, so the actor
+    /// needs at least this much free whatever [`Self::space_bytes`] reports.
+    /// The sum is exact: at most `u16::MAX` steps of at most `u64::MAX`
+    /// bytes each fit in a `u128`.
+    pub(super) fn measured_space_bytes(&self) -> u128 {
+        self.steps
+            .iter()
+            .map(|step| match step.space_bytes {
+                Estimate::AtMost(bytes) => u128::from(bytes),
+                Estimate::Unknown => 0,
+            })
+            .sum()
+    }
+
     /// Returns the total time the store is unavailable, unknown if any
     /// step's is.
     #[must_use]
@@ -326,11 +357,7 @@ impl UpgradePlan {
     /// floor, and checksum.
     pub(super) fn resuming(mut self, journal: MigrationJournal) -> Option<Self> {
         let first = self.steps.first()?;
-        let matches = journal.from == first.from
-            && journal.to == first.to
-            && journal.compat_floor == first.compat_floor
-            && journal.checksum == first.checksum;
-        matches.then(|| {
+        journal.records(first).then(|| {
             self.resumes = Some(journal);
             self
         })
@@ -351,7 +378,12 @@ pub struct MigrationJournal {
 
 impl MigrationJournal {
     /// Describes a recorded step with unknown progress. Returns `None`
-    /// unless `from < to` and `compat_floor <= to`.
+    /// unless `from < to` and `compat_floor <= to`; an engine reports such a
+    /// record as [`JournalState::Unreadable`](super::JournalState::Unreadable).
+    ///
+    /// A recorded step that skips a schema is still described, because it is
+    /// persisted state that admission must refuse rather than an engine
+    /// error: no release declares such a step, so no release can finish it.
     #[must_use]
     pub const fn new(
         from: SchemaVersion,
@@ -406,6 +438,21 @@ impl MigrationJournal {
     #[must_use]
     pub const fn progress(self) -> Option<StepProgress> {
         self.progress
+    }
+
+    /// Whether the recorded step goes to the schema right after its source,
+    /// as every declared step does.
+    pub(super) const fn is_adjacent(self) -> bool {
+        is_adjacent(self.from, self.to)
+    }
+
+    /// Whether the journal records exactly `step`: the same source, target,
+    /// floor, and checksum.
+    pub(super) fn records(self, step: &MigrationStep) -> bool {
+        self.from == step.from
+            && self.to == step.to
+            && self.compat_floor == step.compat_floor
+            && self.checksum == step.checksum
     }
 
     /// Whether the store admits `binary_schema` once the step finishes.

@@ -6,9 +6,7 @@ use thiserror::Error;
 use zinder_core::Network;
 
 use super::header::{HeaderDefect, SchemaVersion, StoreHeader, StoreIdentity, serialize_network};
-use super::plan::{
-    Estimate, MigrationJournal, RequiredInput, SchemaSupport, StoreEngine, UpgradePlan,
-};
+use super::plan::{MigrationJournal, RequiredInput, SchemaSupport, StoreEngine, UpgradePlan};
 
 /// The command the PostgreSQL schema owner runs when no owner job is
 /// configured. It runs the same plan the owner job would.
@@ -74,9 +72,11 @@ pub enum JournalState {
 ///
 /// A rebuild never happens in the store readers serve. The writer, the
 /// schema owner, and owner-side inspection observe the staged store while
-/// one exists; readers and their readiness probes observe only the active
-/// store, which keeps serving every binary it admits until the writer
-/// switches to the verified staged store at READY.
+/// one exists; readers and their readiness probes observe the active store,
+/// with the staged generation's header beside it
+/// ([`StoreObservation::with_staged_generation`]). The active store keeps
+/// serving every binary it admits until the writer switches to the verified
+/// staged store at READY.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum RebuildState {
@@ -95,17 +95,51 @@ pub struct StoreObservation {
     contents: StoreContents,
     journal: JournalState,
     rebuild: RebuildState,
+    staged: Option<StoreHeader>,
 }
 
 impl StoreObservation {
-    /// Describes a READY store with no journal.
+    pub(super) const fn contents(&self) -> &StoreContents {
+        &self.contents
+    }
+
+    pub(super) const fn journal(&self) -> &JournalState {
+        &self.journal
+    }
+
+    pub(super) const fn rebuild(&self) -> &RebuildState {
+        &self.rebuild
+    }
+
+    pub(super) const fn staged(&self) -> Option<&StoreHeader> {
+        self.staged.as_ref()
+    }
+
+    /// Describes a READY store with no journal and no staged generation.
     #[must_use]
     pub const fn new(contents: StoreContents) -> Self {
         Self {
             contents,
             journal: JournalState::Absent,
             rebuild: RebuildState::Absent,
+            staged: None,
         }
+    }
+
+    /// Adds the header of the unfinished staged generation that the active
+    /// derived store's generation pointer names beside it.
+    ///
+    /// Only an observation of the active store carries it: readers and
+    /// their readiness probes report it so that, while their binary waits
+    /// for the staged data, the decision names the writer rebuilding it
+    /// instead of owner work that is already done. The staged data is never
+    /// admitted from here. The writer, the schema owner, and owner-side
+    /// inspection observe the staged store itself, as
+    /// [`RebuildState::Unfinished`] contents, and never add this.
+    #[must_use]
+    pub const fn with_staged_generation(mut self, staged: StoreHeader) -> Self {
+        self.staged = Some(staged);
+        self
     }
 
     /// Adds the journal state the engine found.
@@ -219,7 +253,9 @@ impl AdmissionContext {
             StoreContents::Empty if observation.journal != JournalState::Absent => {
                 return rebuild(RebuildCause::UnexpectedJournal);
             }
-            StoreContents::Empty if observation.rebuild != RebuildState::Absent => {
+            StoreContents::Empty
+                if observation.rebuild != RebuildState::Absent || observation.staged.is_some() =>
+            {
                 return rebuild(RebuildCause::UnexpectedRebuild);
             }
             StoreContents::Empty => {
@@ -234,15 +270,8 @@ impl AdmissionContext {
                 return rebuild(RebuildCause::InvalidHeader { defect });
             }
         };
-        if header.identity() != self.support.identity() {
-            return AdmissionDecision::Refused(RefusalReason::StoreIdentityMismatch {
-                found: header.identity(),
-            });
-        }
-        if header.network() != self.network {
-            return AdmissionDecision::Refused(RefusalReason::ChainEpochNetworkMismatch {
-                found: header.network(),
-            });
+        if let Some(foreign) = self.foreign(header) {
+            return foreign;
         }
         // Persisted state this binary cannot interpret stops every role
         // before any schema comparison or work.
@@ -252,7 +281,7 @@ impl AdmissionContext {
         if header.identity().is_derived() {
             return self.derived(header, observation);
         }
-        if observation.rebuild != RebuildState::Absent {
+        if observation.rebuild != RebuildState::Absent || observation.staged.is_some() {
             return rebuild(RebuildCause::UnexpectedRebuild);
         }
         match observation.journal {
@@ -260,6 +289,22 @@ impl AdmissionContext {
             JournalState::Recorded(journal) => self.with_journal(header, journal),
             JournalState::Unreadable => in_progress(JournalConflict::Unreadable, None),
         }
+    }
+
+    /// Refuses a header that names another lineage or network.
+    fn foreign(&self, header: StoreHeader) -> Option<AdmissionDecision> {
+        if header.identity() != self.support.identity() {
+            return Some(AdmissionDecision::Refused(
+                RefusalReason::StoreIdentityMismatch {
+                    found: header.identity(),
+                },
+            ));
+        }
+        (header.network() != self.network).then_some(AdmissionDecision::Refused(
+            RefusalReason::ChainEpochNetworkMismatch {
+                found: header.network(),
+            },
+        ))
     }
 
     /// A derived store is rebuilt rather than migrated, so any journal is
@@ -272,6 +317,15 @@ impl AdmissionContext {
     fn derived(&self, header: StoreHeader, observation: StoreObservation) -> AdmissionDecision {
         if observation.journal != JournalState::Absent {
             return rebuild(RebuildCause::UnexpectedJournal);
+        }
+        if let Some(staged) = observation.staged {
+            // A staged generation exists only beside a READY active one.
+            if observation.rebuild != RebuildState::Absent {
+                return rebuild(RebuildCause::UnexpectedRebuild);
+            }
+            if let Some(foreign) = self.foreign(staged) {
+                return foreign;
+            }
         }
         let binary = self.support.schema();
         if header.admits(binary) {
@@ -301,10 +355,18 @@ impl AdmissionContext {
                 minimum_schema: header.compat_floor(),
             });
         }
-        // The store is older than this binary. An unfinished staged store
-        // here is stale and never resumed: the owner prepares a staged
-        // generation at this binary's header in its place, or the RocksDB
-        // writer rebuilds afresh. The active store stays untouched.
+        // The active store is older than this binary. A staged generation
+        // at or above this binary's schema is the rebuild that will admit
+        // it, so the writer building that generation acts next.
+        if let Some(staged) = observation.staged
+            && staged.schema() >= binary
+        {
+            return self.staged_rebuild(staged);
+        }
+        // An unfinished store older than this binary, observed or staged,
+        // is stale and never resumed: the owner prepares a staged generation
+        // at this binary's header in its place, or the RocksDB writer
+        // rebuilds afresh. The active store stays untouched.
         let target = self.support.fresh_header(self.network);
         match self.support.engine() {
             StoreEngine::RocksDb => {
@@ -313,6 +375,29 @@ impl AdmissionContext {
             StoreEngine::Postgres => {
                 Self::pending(self.schema_actor(), SchemaWork::PrepareRebuild(target))
             }
+        }
+    }
+
+    /// The decision for a binary whose active derived store is obsolete
+    /// while a staged generation at `staged` is rebuilt beside it. The staged
+    /// data is never admitted here; the decision only names who acts next.
+    fn staged_rebuild(&self, staged: StoreHeader) -> AdmissionDecision {
+        let binary = self.support.schema();
+        let work = SchemaWork::RebuildDerived(staged);
+        if staged.schema() == binary {
+            Self::pending(self.data_actor(), work)
+        } else if staged.admits(binary) {
+            AdmissionDecision::Blocked {
+                actor: self.data_actor(),
+                work,
+                unmet: vec![RefusalReason::RebuildUnfinished {
+                    rebuild_schema: staged.schema(),
+                }],
+            }
+        } else {
+            AdmissionDecision::Refused(RefusalReason::StoreNewerThanBinary {
+                minimum_schema: staged.compat_floor(),
+            })
         }
     }
 
@@ -341,16 +426,28 @@ impl AdmissionContext {
     }
 
     fn with_journal(&self, header: StoreHeader, journal: MigrationJournal) -> AdmissionDecision {
+        if !journal.is_adjacent() {
+            return in_progress(JournalConflict::NotAdjacent, Some(journal));
+        }
         let continues_header = journal.from() == header.schema();
         let keeps_floor = journal.compat_floor() >= header.compat_floor();
         if !(continues_header && keeps_floor) {
             return in_progress(JournalConflict::InconsistentWithHeader, Some(journal));
         }
-        if let Some(plan) = self.support.plan_from(header) {
-            return plan.resuming(journal).map_or_else(
-                || in_progress(JournalConflict::StepMismatch, Some(journal)),
-                |remaining| self.checked_upgrade(remaining),
-            );
+        // Compare with this binary's own step from the same source even when
+        // no plan exists, so a differing step is never mistaken for one this
+        // binary does not know. A recorded step equal to a declared one keeps
+        // the header's floor, so the plan from the header always exists.
+        if let Some(known) = self.support.step_from(journal.from()) {
+            return self
+                .support
+                .plan_from(header)
+                .filter(|_| journal.records(known))
+                .and_then(|plan| plan.resuming(journal))
+                .map_or_else(
+                    || in_progress(JournalConflict::StepMismatch, Some(journal)),
+                    |remaining| self.checked_upgrade(remaining),
+                );
         }
         let binary = self.support.schema();
         if journal.admits_after(binary) {
@@ -368,8 +465,10 @@ impl AdmissionContext {
     }
 
     /// Rechecks the whole remaining plan against this process's measured
-    /// inputs and space. A shortfall blocks only the actor: the plan, its
-    /// target, and the shortfall stay in the decision.
+    /// inputs and space. The space checked is the measured steps' sum, so a
+    /// plan whose total is unknown still blocks when its measured steps
+    /// alone exceed the free space. A shortfall blocks only the actor: the
+    /// plan, its target, and the shortfall stay in the decision.
     fn checked_upgrade(&self, plan: UpgradePlan) -> AdmissionDecision {
         let mut unmet = Vec::new();
         if let Some(available) = &self.available_inputs {
@@ -382,12 +481,14 @@ impl AdmissionContext {
                 unmet.push(RefusalReason::UpgradeInputMissing { missing });
             }
         }
-        if let (Estimate::AtMost(required_bytes), Some(available_bytes)) =
-            (plan.space_bytes(), self.free_bytes)
-            && required_bytes > available_bytes
+        // An unmeasured step leaves the total unknown, but never hides a
+        // shortfall among the measured ones.
+        let measured_bytes = plan.measured_space_bytes();
+        if let Some(available_bytes) = self.free_bytes
+            && measured_bytes > u128::from(available_bytes)
         {
             unmet.push(RefusalReason::InsufficientSpace {
-                required_bytes,
+                required_bytes: u64::try_from(measured_bytes).unwrap_or(u64::MAX),
                 available_bytes,
             });
         }
@@ -671,7 +772,8 @@ pub enum Remedy {
     ObtainMigrationPath,
     /// Finish or abort the recorded step with the release that started it.
     ResolveRecordedStep,
-    /// The journal is unreadable or contradicts the header: abort the step
+    /// The journal is unreadable, contradicts the header, or records a step
+    /// no release declares: abort the step
     /// with the release that started it, or restore the previous generation
     /// or a backup.
     RecoverJournal,
@@ -725,6 +827,9 @@ pub enum JournalConflict {
     StepMismatch,
     /// This binary has no step from the journal's source.
     UnknownStep,
+    /// The journal records a step that skips a schema. No release declares
+    /// such a step, so none can finish it.
+    NotAdjacent,
 }
 
 /// Why a binary must not use a store, or why the actor in this process
@@ -791,7 +896,9 @@ pub enum RefusalReason {
     /// The plan's measured space exceeds the actor's free space.
     #[error("INSUFFICIENT_SPACE: {required_bytes} bytes required, {available_bytes} available")]
     InsufficientSpace {
-        /// The plan's upper bound.
+        /// The measured steps' total, the least the plan needs. Unmeasured
+        /// steps can only add to it; a total above `u64::MAX` reports
+        /// `u64::MAX`.
         required_bytes: u64,
         /// The measured free space.
         available_bytes: u64,
@@ -833,9 +940,9 @@ impl RefusalReason {
             Self::StoreNewerThanBinary { .. } => Remedy::UseCompatibleBinary,
             Self::MigrationRequired { .. } => Remedy::ObtainMigrationPath,
             Self::MigrationInProgress { cause, .. } => match cause {
-                JournalConflict::Unreadable | JournalConflict::InconsistentWithHeader => {
-                    Remedy::RecoverJournal
-                }
+                JournalConflict::Unreadable
+                | JournalConflict::InconsistentWithHeader
+                | JournalConflict::NotAdjacent => Remedy::RecoverJournal,
                 JournalConflict::StepMismatch | JournalConflict::UnknownStep => {
                     Remedy::ResolveRecordedStep
                 }
@@ -988,11 +1095,7 @@ impl SchemaAssessment {
         self.binary_schema
     }
 
-    pub(super) const fn observation(&self) -> (&StoreContents, &JournalState, &RebuildState) {
-        (
-            &self.observation.contents,
-            &self.observation.journal,
-            &self.observation.rebuild,
-        )
+    pub(super) const fn observation(&self) -> &StoreObservation {
+        &self.observation
     }
 }

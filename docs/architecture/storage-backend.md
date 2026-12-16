@@ -1087,7 +1087,8 @@ nothing unfinished is recorded. When S is above B, the writer keeps the newer
 fields and leaves the header unchanged. Each engine numbers its schemas
 independently. A binary declares its schema, its floor for fresh stores, and
 one contiguous chain of adjacent `MigrationStep`s ending at B in a
-`SchemaSupport`. Floors never decrease along the chain, the last step's floor
+`SchemaSupport`. Each step goes from one schema to the next and never skips
+one. Floors never decrease along the chain, the last step's floor
 is the fresh-store floor, and a plan never lowers the store's floor. Derived
 stores declare no steps.
 
@@ -1160,8 +1161,20 @@ active one and swaps it in at READY.
 
 The writer, the schema owner, `zinder migrate` inspection, and restore
 inspection observe the staged generation while one exists, and the active
-one otherwise. Readers and their readiness probes observe only the active
-generation. The engine projects `rebuild` from the observed store's
+one otherwise. Readers and their readiness probes observe the active
+generation and report the staged generation's header beside it as
+`staged`, so their decision names who acts next without admitting the
+staged data. When the active generation admits the reader's binary, it
+keeps serving. When the active generation is older than the binary and the
+staged one records exactly B, the reader waits on the projector or
+materializer (`derived_writer`, `store_writer` on RocksDB) and the status
+document names no owner command, because the owner's work is done. A staged
+generation above B that F admits blocks the same way as an unfinished store
+above B, one whose F excludes B is refused with `STORE_NEWER_THAN_BINARY`,
+and one below B is stale and replaced. A staged header that names another
+lineage or network is refused like the active header, and one beside an
+unfinished active generation, an empty location, or a canonical store is
+refused as `REBUILD_REQUIRED`. The engine projects `rebuild` from the observed store's
 persisted readiness record, never from a separate flag. For a derived store
 it is `absent` when the store is READY and `unfinished` while it is not;
 for a canonical store it is always `absent`. A readiness record that exists
@@ -1195,13 +1208,21 @@ for a recorded step this binary cannot run.
 
 A journal is resumed only when its source is the header's schema and its
 target, floor, and step checksum match this binary's first step exactly.
-The remaining plan's inputs and space are then checked again. A binary that
+The remaining plan's inputs and space are then checked again. A journal is
+compared with this binary's own step from the same source even when no plan
+from the header exists, so a recorded step that differs from it is refused
+with `StepMismatch` rather than awaited as unknown. A journal that skips a
+schema was written by no release and is refused with `recover_journal`. A binary that
 cannot resume the step never opens past it. Readers wait only when the
 finished step will admit them; a step whose floor excludes the binary is
 refused with `STORE_NEWER_THAN_BINARY`.
 
 Estimates are measured per store and stay unknown until measured. A
-duration never changes the actor. Free space and inputs are measured by the
+plan's total space is unknown when any step's is, but the actor's free space
+is still checked against the sum of the measured steps, so an unmeasured
+step never hides a measured shortfall, when starting or resuming. That
+check is exact for any sum, and a sum above `u64::MAX` reports `u64::MAX`.
+A duration never changes the actor. Free space and inputs are measured by the
 assessing process and bind only the actor. When the acting process lacks
 space or an input, it refuses with `INSUFFICIENT_SPACE` or
 `UPGRADE_INPUT_MISSING`, while readers and a PostgreSQL writer keep waiting
@@ -1216,15 +1237,15 @@ rebuilt in its place.
 | `MIGRATION_REQUIRED` | Refused | B is above S and this binary has no steps from S, or they would lower F. | `obtain_migration_path` |
 | `MIGRATION_IN_PROGRESS` | Pending or blocked | A matching journal resumes. | None, or the unmet requirement's remedy. |
 | `MIGRATION_IN_PROGRESS` | Blocked | Another release must finish a recorded step that admits B. | `resolve_recorded_step` |
-| `MIGRATION_IN_PROGRESS` | Refused | The journal is unreadable or contradicts the header. | `recover_journal` |
+| `MIGRATION_IN_PROGRESS` | Refused | The journal is unreadable, contradicts the header, or skips a schema. | `recover_journal` |
 | `MIGRATION_IN_PROGRESS` | Refused | The journal records a step that differs from this binary's, or that it does not know. | `resolve_recorded_step` |
-| `REBUILD_REQUIRED` | Pending | An obsolete derived store, or an unfinished one at exactly B. | None: the actor prepares or rebuilds it. |
-| `REBUILD_REQUIRED` | Blocked | An unfinished derived store whose S is above B, which F admits. | `run_rebuild_schema` |
-| `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal or unfinished rebuild where none can exist. | `rebuild_on_fresh_path` |
+| `REBUILD_REQUIRED` | Pending | An obsolete derived store, or an unfinished or staged one at exactly B. | None: the actor prepares or rebuilds it. |
+| `REBUILD_REQUIRED` | Blocked | An unfinished or staged derived store whose S is above B, which F admits. | `run_rebuild_schema` |
+| `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `STORE_IDENTITY_MISMATCH` | Refused | The header names another lineage. | `check_store_path` |
 | `CHAIN_EPOCH_NETWORK_MISMATCH` | Refused | The header names another network. | `check_store_path` |
 | `STORE_NEWER_THAN_BINARY` | Refused | F, or a recorded step's floor, is above B. | `use_compatible_binary` |
-| `INSUFFICIENT_SPACE` | Actor refuses blocked work | The plan needs more space than the actor has free. | `free_space` |
+| `INSUFFICIENT_SPACE` | Actor refuses blocked work | The plan's measured steps need more space than the actor has free. | `free_space` |
 | `UPGRADE_INPUT_MISSING` | Actor refuses blocked work | A step reads an input the actor lacks. | `provide_inputs` |
 
 A refusal is permanent for the running process and stops retrying. An
@@ -1232,9 +1253,10 @@ unknown non-empty location is never treated as a fresh destination.
 
 The status document has the same keys in every outcome, each once:
 `engine`, `identity`, `network`, `binary_schema`, `store`, `journal`,
-`rebuild`, `outcome`, `code`, `actor`, `command`, `work`, `target`, `plan`,
-`unmet`, `remedy`, and `refusal`. `outcome` is `open`, `pending`, `blocked`,
-or `refused`. For blocked work, `code` stays the store's code, `unmet` lists
+`rebuild`, `staged`, `outcome`, `code`, `actor`, `command`, `work`,
+`target`, `plan`, `unmet`, `remedy`, and `refusal`. `staged` is the staged
+generation's header that a reader observed beside the active store, and
+`null` otherwise. `outcome` is `open`, `pending`, `blocked`, or `refused`. For blocked work, `code` stays the store's code, `unmet` lists
 each requirement with its code and remedy, and `remedy` and `refusal` give
 the acting role's refusal. A key that does not apply is `null`, and an
 unmeasured estimate is `null`.
