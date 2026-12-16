@@ -227,6 +227,10 @@ pub(super) fn volatile_ranges(
     first: &RocksDbSource,
     second: &RocksDbSource,
 ) -> Result<VolatileRanges> {
+    ensure!(
+        first.families.keys().eq(second.families.keys()),
+        "two writer runs produced different column families"
+    );
     let first = first.entries()?;
     let second = second.entries()?;
     ensure!(
@@ -286,6 +290,15 @@ pub(super) fn require_equal_outside(
     fresh: &RocksDbSource,
     volatile: &VolatileRanges,
 ) -> Result<()> {
+    // Flattening keeps rows only, so compare the family names first: an
+    // added or removed family without a row leaves every row unchanged.
+    ensure!(
+        frozen.families.keys().eq(fresh.families.keys()),
+        "{artifact}: the writer's column families changed from {:?} to {:?}. \
+         Keep the frozen source and replace this check with the admission decision for it.",
+        frozen.families.keys().collect::<Vec<_>>(),
+        fresh.families.keys().collect::<Vec<_>>()
+    );
     let frozen = frozen.entries()?;
     let fresh = fresh.entries()?;
     let missing: Vec<_> = frozen
@@ -512,6 +525,65 @@ fn provenance_covers_every_fixture_and_labels_its_evidence() -> Result<()> {
         ensure!(
             !entry.source_versions.is_empty() && !entry.identity.is_empty(),
             "{artifact}: record its source versions and identity"
+        );
+    }
+    Ok(())
+}
+
+fn synthetic_source() -> RocksDbSource {
+    RocksDbSource {
+        families: BTreeMap::from([
+            (
+                "default".to_owned(),
+                vec![("6b6579".to_owned(), "00112233".to_owned())],
+            ),
+            ("light_client_proof".to_owned(), Vec::new()),
+        ]),
+        files: BTreeMap::from([("manifest.json".to_owned(), "7b7d".to_owned())]),
+    }
+}
+
+#[test]
+fn writer_equivalence_refuses_any_change_outside_the_volatile_ranges() -> Result<()> {
+    let frozen = synthetic_source();
+    let volatile = VolatileRanges::from([("default/6b6579".to_owned(), vec![(1, 2)])]);
+    require_equal_outside("synthetic", &frozen, &frozen.clone(), &volatile)?;
+    let mut inside = frozen.clone();
+    inside.families.insert(
+        "default".to_owned(),
+        vec![("6b6579".to_owned(), "00ff2233".to_owned())],
+    );
+    require_equal_outside("synthetic", &frozen, &inside, &volatile)?;
+    let mut without_empty_family = frozen.clone();
+    without_empty_family.families.remove("light_client_proof");
+    let mut with_extra_empty_family = frozen.clone();
+    with_extra_empty_family
+        .families
+        .insert("chain_event".to_owned(), Vec::new());
+    let mut outside = frozen.clone();
+    outside.families.insert(
+        "default".to_owned(),
+        vec![("6b6579".to_owned(), "00112234".to_owned())],
+    );
+    let mut changed_file = frozen.clone();
+    changed_file
+        .files
+        .insert("manifest.json".to_owned(), "5b5d".to_owned());
+    let mut extra_row = frozen.clone();
+    extra_row.families.insert(
+        "light_client_proof".to_owned(),
+        vec![("00".to_owned(), String::new())],
+    );
+    for (description, fresh) in [
+        ("a removed empty family", without_empty_family),
+        ("an added empty family", with_extra_empty_family),
+        ("a byte outside the volatile range", outside),
+        ("a changed store file", changed_file),
+        ("an added row", extra_row),
+    ] {
+        ensure!(
+            require_equal_outside("synthetic", &frozen, &fresh, &volatile).is_err(),
+            "writer equivalence accepted {description}"
         );
     }
     Ok(())

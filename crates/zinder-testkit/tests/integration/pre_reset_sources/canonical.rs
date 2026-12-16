@@ -1,6 +1,6 @@
 //! Pre-reset `RocksDB` canonical store source.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use eyre::{Result, ensure, eyre};
 use serde_json::Value;
@@ -13,6 +13,8 @@ use zinder_store::{
 };
 use zinder_testkit::CanonicalWriterFixture;
 
+use sha2::{Digest as _, Sha256};
+
 use super::{
     ArtifactProvenance, RocksDbSource, VolatileRanges, artifact_provenance, capture_or_read,
     draft_provenance, encode_json, json_u64, merge_close_ranges, read_frozen,
@@ -24,9 +26,19 @@ const FILE: &str = "canonical-rocksdb.json";
 const STORE_CONTROL_KEY: &[u8] = b"store_control";
 const CONSTRUCTION_MANIFEST: &str = "canonical-construction-manifest.v2.json";
 const SEGMENTS_MANIFEST: &str = "segments-manifest.json";
+/// Where the construction manifest's staged SST list starts, in its exact bytes.
+const STAGED_SSTS_FIELD: &[u8] = b"\"staged_ssts\":[";
+/// The field of a staged SST's size, in the manifest's exact bytes.
+const STAGED_SIZE_FIELD: &[u8] = b"\"file_bytes\":";
+/// The most a staged SST's size moves between two hosts. A host name is at
+/// most 255 bytes, and its length prefix grows by at most one byte.
+pub(super) const MAX_HOST_SIZE_SHIFT: i64 = 256;
 /// The identity the pre-reset writer stamps, frozen here rather than read
 /// from the live constant a reset may change.
 const FROZEN_IDENTITY: &[u8] = b"canonical";
+/// Domain of the construction manifest digest that `store_control` binds.
+const CONSTRUCTION_MANIFEST_DIGEST_DOMAIN: &[u8] =
+    b"zinder.canonical.construction-manifest.file.v2\0";
 /// Version fields of the construction manifest.
 const CONSTRUCTION_MANIFEST_VERSIONS: [&str; 6] = [
     "/format_version",
@@ -217,7 +229,339 @@ fn canonical_rocksdb_writer_still_produces_the_pre_reset_source() -> Result<()> 
         compiled_versions()
     );
     require_within(&volatile, &recorded.volatile)?;
+    let fresh = without_host_dependent_bytes(ARTIFACT, &frozen, &fresh)?;
     require_equal_outside(ARTIFACT, &frozen, &fresh, &recorded.volatile)
+}
+
+fn construction_manifest_digest(manifest: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(CONSTRUCTION_MANIFEST_DIGEST_DOMAIN)
+        .chain_update(manifest)
+        .finalize()
+        .into()
+}
+
+/// Reads the staged SST sizes the construction manifest records, in order.
+fn staged_sst_sizes(manifest: &[u8]) -> Result<Vec<u64>> {
+    let manifest: Value = serde_json::from_slice(manifest)?;
+    let staged = manifest
+        .get("staged_ssts")
+        .and_then(Value::as_array)
+        .filter(|staged| !staged.is_empty())
+        .ok_or_else(|| eyre!("{CONSTRUCTION_MANIFEST} has no staged SSTs"))?;
+    staged
+        .iter()
+        .map(|sst| {
+            sst.get("file_bytes")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| eyre!("a staged SST has no file size"))
+        })
+        .collect()
+}
+
+/// Offsets where `needle` starts in `bytes`.
+fn occurrences(bytes: &[u8], needle: &[u8]) -> Vec<usize> {
+    bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle)
+        .map(|(offset, _)| offset)
+        .collect()
+}
+
+/// Locates the decimal literal of each staged SST size in the exact manifest
+/// bytes, refusing a `file_bytes` field anywhere else.
+fn staged_size_literals(manifest: &[u8]) -> Result<Vec<Range<usize>>> {
+    let sizes = staged_sst_sizes(manifest)?;
+    let staged = occurrences(manifest, STAGED_SSTS_FIELD);
+    ensure!(
+        staged.len() == 1,
+        "{CONSTRUCTION_MANIFEST} names its staged SSTs {} times",
+        staged.len()
+    );
+    let mut literals = Vec::with_capacity(sizes.len());
+    let mut read = Vec::with_capacity(sizes.len());
+    for field in occurrences(manifest, STAGED_SIZE_FIELD) {
+        let start = field + STAGED_SIZE_FIELD.len();
+        let digits = manifest[start..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        ensure!(
+            field > staged[0] && digits > 0,
+            "{CONSTRUCTION_MANIFEST} has a file size outside its staged SSTs"
+        );
+        read.push(std::str::from_utf8(&manifest[start..start + digits])?.parse::<u64>()?);
+        literals.push(start..start + digits);
+    }
+    ensure!(
+        read == sizes,
+        "{CONSTRUCTION_MANIFEST} file sizes {read:?} are not its staged SST sizes {sizes:?}"
+    );
+    Ok(literals)
+}
+
+/// Returns the exact manifest bytes with every staged SST size moved by
+/// `shift`, changing no other byte. Each size must be nonzero before and after.
+pub(super) fn shift_staged_sizes(manifest: &[u8], shift: i64) -> Result<Vec<u8>> {
+    let mut shifted = Vec::with_capacity(manifest.len());
+    let mut copied = 0;
+    for literal in staged_size_literals(manifest)? {
+        let size: u64 = std::str::from_utf8(&manifest[literal.clone()])?.parse()?;
+        let moved = i128::from(size) + i128::from(shift);
+        ensure!(
+            size > 0 && moved > 0,
+            "a staged SST of {size} bytes cannot move by {shift}"
+        );
+        shifted.extend_from_slice(&manifest[copied..literal.start]);
+        shifted.extend_from_slice(moved.to_string().as_bytes());
+        copied = literal.end;
+    }
+    shifted.extend_from_slice(&manifest[copied..]);
+    Ok(shifted)
+}
+
+/// Replaces the bytes of `fresh` that depend on the host with the frozen
+/// ones, after checking that only the host explains the difference.
+///
+/// `RocksDB` writes the host name into each table file's properties, so a
+/// staged SST's size depends on the host name's length. The construction
+/// manifest records those sizes, and `store_control` binds the manifest's
+/// digest. Moving every fresh staged size back by the first one's shift must
+/// reproduce the frozen manifest bytes exactly, the shift must fit a host
+/// name, and the fresh `store_control` must bind the fresh manifest where the
+/// frozen one binds the frozen one.
+pub(super) fn without_host_dependent_bytes(
+    artifact: &str,
+    frozen: &RocksDbSource,
+    fresh: &RocksDbSource,
+) -> Result<RocksDbSource> {
+    let frozen_manifest = frozen.file(CONSTRUCTION_MANIFEST)?;
+    let fresh_manifest = fresh.file(CONSTRUCTION_MANIFEST)?;
+    let shift = i128::from(staged_sst_sizes(&fresh_manifest)?[0])
+        - i128::from(staged_sst_sizes(&frozen_manifest)?[0]);
+    ensure!(
+        shift.abs() <= i128::from(MAX_HOST_SIZE_SHIFT),
+        "{artifact}: staged SST sizes moved by {shift} bytes, more than a host name explains"
+    );
+    ensure!(
+        shift_staged_sizes(&fresh_manifest, i64::try_from(-shift)?)? == frozen_manifest,
+        "{artifact}: {CONSTRUCTION_MANIFEST} differs from the frozen bytes by more than one \
+         host-name shift of its staged SST sizes. \
+         Keep the frozen source and replace this check with the admission decision for it."
+    );
+    let frozen_digest = construction_manifest_digest(&frozen_manifest);
+    let frozen_control = frozen.row("default", STORE_CONTROL_KEY)?;
+    let bound = occurrences(&frozen_control, &frozen_digest);
+    let [offset] = bound[..] else {
+        return Err(eyre!(
+            "{artifact}: store_control binds its manifest digest {} times",
+            bound.len()
+        ));
+    };
+    let digest_range = offset..offset + frozen_digest.len();
+    let mut fresh_control = fresh.row("default", STORE_CONTROL_KEY)?;
+    ensure!(
+        fresh_control.get(digest_range.clone())
+            == Some(&construction_manifest_digest(&fresh_manifest)[..]),
+        "{artifact}: the fresh store_control does not bind the fresh {CONSTRUCTION_MANIFEST}"
+    );
+    fresh_control[digest_range].copy_from_slice(&frozen_digest);
+    let mut normalized = fresh.clone();
+    normalized.files.insert(
+        CONSTRUCTION_MANIFEST.to_owned(),
+        hex::encode(&frozen_manifest),
+    );
+    let key = hex::encode(STORE_CONTROL_KEY);
+    let control = normalized
+        .families
+        .get_mut("default")
+        .and_then(|rows| rows.iter_mut().find(|(row_key, _)| *row_key == key))
+        .ok_or_else(|| eyre!("{artifact}: missing store_control"))?;
+    control.1 = hex::encode(fresh_control);
+    Ok(normalized)
+}
+
+/// Rewrites `source` as a writer on a host whose name is `shift` bytes
+/// longer would produce it.
+///
+/// The manifest keeps its exact formatting. `change` then edits its bytes,
+/// and `store_control` is rebound to the result.
+pub(super) fn from_another_host(
+    mut source: RocksDbSource,
+    shift: i64,
+    change: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<RocksDbSource> {
+    let manifest = source.file(CONSTRUCTION_MANIFEST)?;
+    let mut moved = shift_staged_sizes(&manifest, shift)?;
+    change(&mut moved)?;
+    let old_digest = construction_manifest_digest(&manifest);
+    let new_digest = construction_manifest_digest(&moved);
+    source
+        .files
+        .insert(CONSTRUCTION_MANIFEST.to_owned(), hex::encode(&moved));
+    let key = hex::encode(STORE_CONTROL_KEY);
+    for (row_key, stored) in source
+        .families
+        .get_mut("default")
+        .ok_or_else(|| eyre!("no default family"))?
+    {
+        if *row_key == key {
+            *stored = stored.replace(&hex::encode(old_digest), &hex::encode(new_digest));
+        }
+    }
+    Ok(source)
+}
+
+fn compare_with_frozen(fresh: &RocksDbSource) -> Result<()> {
+    let frozen = frozen()?;
+    let recorded = artifact_provenance(ARTIFACT)?;
+    let fresh = without_host_dependent_bytes(ARTIFACT, &frozen, fresh)?;
+    require_equal_outside(ARTIFACT, &frozen, &fresh, &recorded.volatile)
+}
+
+/// Replaces the one occurrence of `from` in `bytes` with `to`.
+fn replace_once(bytes: &mut Vec<u8>, from: &[u8], to: &[u8]) -> Result<()> {
+    let found = occurrences(bytes, from);
+    let [offset] = found[..] else {
+        return Err(eyre!("expected one {:?}", String::from_utf8_lossy(from)));
+    };
+    bytes.splice(offset..offset + from.len(), to.iter().copied());
+    Ok(())
+}
+
+#[test]
+fn canonical_writer_equivalence_accepts_another_host_name_length() -> Result<()> {
+    for shift in [0, 17, -5, MAX_HOST_SIZE_SHIFT, -MAX_HOST_SIZE_SHIFT] {
+        compare_with_frozen(&from_another_host(frozen()?, shift, |_| Ok(()))?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_writer_equivalence_refuses_changes_a_host_cannot_explain() -> Result<()> {
+    let refused = |description: &str, fresh: Result<RocksDbSource>| -> Result<()> {
+        ensure!(
+            compare_with_frozen(&fresh?).is_err(),
+            "writer equivalence accepted {description}"
+        );
+        Ok(())
+    };
+    refused(
+        "a shift longer than any host name",
+        from_another_host(frozen()?, MAX_HOST_SIZE_SHIFT + 1, |_| Ok(())),
+    )?;
+    refused(
+        "a changed staged SST entry count",
+        from_another_host(frozen()?, 17, |manifest| {
+            let field = b"\"entry_count\":";
+            let offset = occurrences(manifest, field)
+                .first()
+                .copied()
+                .ok_or_else(|| eyre!("no entry count"))?;
+            let digit = offset + field.len();
+            manifest[digit] = if manifest[digit] == b'9' { b'8' } else { b'9' };
+            Ok(())
+        }),
+    )?;
+    refused(
+        "one staged SST moving alone",
+        from_another_host(frozen()?, 17, |manifest| {
+            let literal = staged_size_literals(manifest)?
+                .pop()
+                .ok_or_else(|| eyre!("no staged SST"))?;
+            let size: u64 = std::str::from_utf8(&manifest[literal.clone()])?.parse()?;
+            manifest.splice(literal, (size + 1).to_string().into_bytes());
+            Ok(())
+        }),
+    )?;
+    refused(
+        "a changed logical byte count",
+        from_another_host(frozen()?, 0, |manifest| {
+            let evidence: Value = serde_json::from_slice(manifest)?;
+            let logical = json_u64(&evidence, "/block_evidence/logical_bytes")?;
+            let from = format!("\"logical_bytes\":{logical},");
+            let to = format!("\"logical_bytes\":{},", logical + 1);
+            replace_once(manifest, from.as_bytes(), to.as_bytes())
+        }),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn canonical_writer_equivalence_refuses_reformatted_manifest_bytes() -> Result<()> {
+    // Each change rebinds store_control, so only the exact bytes refuse it.
+    let refused = |description: &str, fresh: Result<RocksDbSource>| -> Result<()> {
+        ensure!(
+            compare_with_frozen(&fresh?).is_err(),
+            "writer equivalence accepted {description}"
+        );
+        Ok(())
+    };
+    refused(
+        "a pretty-printed manifest",
+        from_another_host(frozen()?, 17, |manifest| {
+            *manifest = serde_json::to_vec_pretty(&serde_json::from_slice::<Value>(manifest)?)?;
+            Ok(())
+        }),
+    )?;
+    refused(
+        "a manifest with reordered fields",
+        from_another_host(frozen()?, 17, |manifest| {
+            let reordered: BTreeMap<String, Value> = serde_json::from_slice(manifest)?;
+            *manifest = serde_json::to_vec(&reordered)?;
+            Ok(())
+        }),
+    )?;
+    refused(
+        "a trailing newline",
+        from_another_host(frozen()?, 17, |manifest| {
+            manifest.push(b'\n');
+            Ok(())
+        }),
+    )?;
+    refused(
+        "a file size outside the staged SSTs",
+        from_another_host(frozen()?, 17, |manifest| {
+            replace_once(
+                manifest,
+                b"{\"format_version\":2,",
+                b"{\"file_bytes\":1,\"format_version\":2,",
+            )
+        }),
+    )
+}
+
+#[test]
+fn canonical_writer_equivalence_refuses_an_unbound_store_control() -> Result<()> {
+    let refused = |description: &str, fresh: RocksDbSource| -> Result<()> {
+        ensure!(
+            compare_with_frozen(&fresh).is_err(),
+            "writer equivalence accepted {description}"
+        );
+        Ok(())
+    };
+    let mut unbound = from_another_host(frozen()?, 17, |_| Ok(()))?;
+    unbound.files.insert(
+        CONSTRUCTION_MANIFEST.to_owned(),
+        hex::encode(from_another_host(frozen()?, 18, |_| Ok(()))?.file(CONSTRUCTION_MANIFEST)?),
+    );
+    refused("a store_control bound to another manifest", unbound)?;
+    let mut flipped = from_another_host(frozen()?, 17, |_| Ok(()))?;
+    let key = hex::encode(STORE_CONTROL_KEY);
+    for (row_key, stored) in flipped
+        .families
+        .get_mut("default")
+        .ok_or_else(|| eyre!("no default family"))?
+    {
+        if *row_key == key {
+            let mut bytes = hex::decode(&*stored)?;
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+            *stored = hex::encode(bytes);
+        }
+    }
+    refused("a store_control byte outside the bound digest", flipped)
 }
 
 /// Every byte two runs disagree on must lie in a recorded volatile range.

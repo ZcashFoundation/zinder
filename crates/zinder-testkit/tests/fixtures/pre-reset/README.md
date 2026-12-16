@@ -59,10 +59,27 @@ three things:
   reads them, and the frozen records, not the live code, define inventories
   such as the view list.
 - The current writer produces the same bytes outside the recorded volatile
-  ranges. Backup manifests compare their field layout and the fields a run
-  reproduces, because every run binds new physical files. Edge snapshot
-  manifests leave out the RocksDB table, log, `MANIFEST`, and `OPTIONS` files,
-  whose numbers change between sessions.
+  ranges. RocksDB writes the host name into each table file, so the staged
+  SST sizes in a canonical construction manifest, and the manifest digest
+  that `store_control` binds, depend on the host. The checks handle the host
+  as follows:
+  - Canonical: moving every staged size by one shift, at most 256 bytes,
+    must reproduce the frozen manifest bytes exactly. The fresh digest must
+    bind the fresh manifest. Everything else compares exactly.
+  - Edge snapshot: every inventory entry, engine files included, must have
+    exactly a payload path, a byte count, and a 32-byte digest. The check
+    then leaves out the RocksDB table, log, `MANIFEST`, and `OPTIONS` files,
+    whose numbers change between sessions. Each other listed size and digest
+    must match the payload's bytes. Only the construction manifest's size
+    and digest may differ from the frozen manifest, because the canonical
+    check verifies its bytes.
+  - Backup: the fresh manifests must first bind each other, the payload
+    inventory, and the copied construction and segments manifests. Every
+    digest must be lowercase hexadecimal. The segments manifest's entry must
+    equal the frozen one. One staged size shift must reproduce the frozen
+    construction manifest's size and digests. The check then compares the
+    field layout and every field outside the database identities,
+    host-dependent digests, and physical file inventory.
 - The current production reader admits the restored copy and answers as the
   writer's store does. Edge snapshot and backup manifests are verified or
   decoded instead, because their physical payload is not frozen.
