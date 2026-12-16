@@ -369,17 +369,22 @@ need several rounds of edits, return the PR to draft and mark it ready again
 when the changes are complete.
 
 If the release note check fails because you missed the waiver, check
-`- [x] No release note required` in the PR description. Saving the edit
-starts the selected checks without another push. Removing the waiver fails
-the check unless the PR meets the release note requirements another way.
-Before starting `ci-pr`, the [PR edit workflow](../../.github/workflows/ci-pr-edits.yml)
-checks that the head commit, base branch, draft state, and release note
-decision still match the edit. Checks for a waiver change or a new base
-branch wait behind running and queued builds for the PR. The `changes` job
-reads the current PR description again before compilation. A new push or
-conversion to draft cancels obsolete builds. Title edits and description
-edits that keep the declaration valid leave the running checks and their
-`ci gate` result alone.
+`- [x] No release note required` in the PR description. No push is needed.
+Removing the waiver fails the gate unless another valid declaration remains.
+
+The [PR edit workflow](../../.github/workflows/ci-pr-edits.yml) waits behind
+running and queued builds for the PR. When you restore a waiver, it checks
+the latest direct `ci-pr` run for the head commit. If that run and its
+`ci gate` passed for this PR, base branch, and exact merge commit, the edit
+reports the gate without repeating the build. Missing or inconclusive
+results trigger the selected checks. Changing the base branch always
+requires fresh checks.
+
+Before acting on the edit, the workflow confirms that the PR still has
+the same head commit, base branch, draft state, and release note decision.
+A new push or conversion to draft cancels obsolete builds. Title edits and
+description edits that keep the declaration valid leave the running checks
+and their `ci gate` result alone.
 
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |

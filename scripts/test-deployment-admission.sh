@@ -131,18 +131,28 @@ for pattern in 'workflow_call:' 'cancel-in-progress:' 'if: needs.changes.outputs
     --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
 done
 for mutation in 's/github.event.pull_request.number || github.run_id/github.run_id/' \
-  "s/ && github.event.action != 'edited'//" '/^  queue:/d' \
-  's/group: ci-pr-/group: ${{ github.workflow }}-/' 's/converted_to_draft]/converted_to_draft, edited]/'; do
+  "s/ && github.event.action != 'edited'//" \
+  's/group: ${{ github.workflow }}-/group: ci-pr-/' 's/converted_to_draft]/converted_to_draft, edited]/'; do
   sed "$mutation" "$ci_pr_workflow" > "$temporary_directory/wrong-ci-group.yml"
   expect_rejected_because "isolated recovery or disruptive metadata edit" "retain per-PR cancellation" \
     --ci-pr-workflow "$temporary_directory/wrong-ci-group.yml"
 done
-for pattern in 'types: [edited]' 'github.event.changes.body.from' 'declaration "$latest"' 'steps.current.outputs.recheck' \
+for pattern in 'types: [edited]' 'github.event.changes.body.from' 'PROPOSED:' 'steps.current.outputs.recheck' \
+  'group: ci-pr-pull_request-' 'queue: max' \
   'uses: ./.github/actions/read-pr-declaration' 'if: steps.read.outputs.body-file' 'if: github.event.changes.base' \
-  'if: needs.declaration.outputs.recheck' 'if: always()' 'uses: ./.github/workflows/ci-pr.yml' 'metadata checks' 'needs.checks.result }}" = success'; do
+  'if: needs.declaration.outputs.recheck' 'if: always()' 'uses: ./.github/workflows/ci-pr.yml' 'metadata checks' 'needs.checks.result'; do
   grep -Fv "$pattern" "$repository_root/.github/workflows/ci-pr-edits.yml" > "$temporary_directory/incomplete-edits.yml"
   expect_rejected_because "PR edits without $pattern" "retain per-PR cancellation" \
     --ci-pr-workflow "$ci_pr_workflow" --ci-pr-edits-workflow "$temporary_directory/incomplete-edits.yml"
+done
+sed 's/github.sha/github.event.pull_request.head.sha/g' "$ci_pr_workflow" > "$temporary_directory/wrong-merge.yml"
+expect_rejected_because "gate identifies only the PR head" "only waiver recovery" \
+  --ci-pr-workflow "$temporary_directory/wrong-merge.yml"
+for mutation in 's/ && github.event.changes.base == null//' 's/github.sha/github.event.pull_request.head.sha/' \
+  's/steps.previous.outputs.verified/true/' 's/needs.declaration.result }}/true }}/'; do
+  sed "$mutation" "$repository_root/.github/workflows/ci-pr-edits.yml" > "$temporary_directory/unsafe-reuse.yml"
+  expect_rejected_because "unverified waiver recovery" "only waiver recovery" \
+    --ci-pr-workflow "$ci_pr_workflow" --ci-pr-edits-workflow "$temporary_directory/unsafe-reuse.yml"
 done
 
 sed '/^  qualification:/a\    continue-on-error: true' \

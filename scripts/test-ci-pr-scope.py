@@ -459,16 +459,18 @@ class History(unittest.TestCase):
 
 
 class Gate(unittest.TestCase):
+    @staticmethod
+    def step(path, name):
+        source = (SCRIPT.parents[1] / ".github" / path).read_text()
+        block = source.split(f"id: {name}\n", 1)[1].split("run: |\n", 1)[1]
+        return textwrap.dedent(block.split("\n\n", 1)[0])
+
     def test_only_current_edits_can_start_checks_and_the_preflight_reads_again(self):
-        github = SCRIPT.parents[1] / ".github"
+        read = self.step("actions/read-pr-declaration/action.yml", "read")
+        change = self.step("workflows/ci-pr-edits.yml", "change")
+        select = self.step("workflows/ci-pr-edits.yml", "current")
+        validate = self.step("workflows/ci-pr.yml", "validate")
 
-        def step(path, name):
-            block = (github / path).read_text().split(f"id: {name}\n", 1)[1].split("run: |\n", 1)[1]
-            return textwrap.dedent(block.split("\n\n", 1)[0])
-
-        read = step("actions/read-pr-declaration/action.yml", "read")
-        select = step("workflows/ci-pr-edits.yml", "current")
-        validate = step("workflows/ci-pr.yml", "validate")
         waiver = "- [x] No release note required"
         revision = {"state": "open", "draft": False, "head": {"sha": "HEAD"},
                     "base": {"ref": "main"}, "body": waiver}
@@ -490,13 +492,18 @@ class Gate(unittest.TestCase):
                 return result.removeprefix("body-file=")
 
             def recheck(previous, proposed, live, retarget=False):
-                return run(select, PR_BODY_FILE=current(body=live), PREVIOUS_BODY=previous,
-                           PR_BODY=proposed, RETARGET=str(retarget).lower()) == "recheck=true"
+                decision = run(change, PREVIOUS_BODY=previous, PR_BODY=proposed,
+                               RETARGET=str(retarget).lower()).removeprefix("proposed=")
+                if not decision:
+                    return False
+                return run(select, PR_BODY_FILE=current(body=live), PR_BODY=proposed,
+                           PROPOSED=decision) == "recheck=true"
 
             self.assertTrue(recheck("", waiver, waiver))
             self.assertTrue(recheck(waiver.replace("[x]", "[X]"), waiver, waiver))
             self.assertTrue(recheck("", waiver, "Later summary\r\n" + waiver))
-            self.assertTrue(recheck(waiver, "", None))
+            with self.assertRaises(subprocess.CalledProcessError):
+                recheck(waiver, "", None)
             self.assertFalse(recheck(waiver, "Summary\n" + waiver, "Summary\n" + waiver))
             self.assertFalse(recheck("", waiver, None))
             self.assertFalse(recheck(waiver, "", waiver))
@@ -515,6 +522,68 @@ class Gate(unittest.TestCase):
             for path in (current(body=None), ""):
                 with self.assertRaises(subprocess.CalledProcessError):
                     run(validate, PR_BODY_FILE=path, PR_BODY=waiver)
+
+    def test_waiver_recovery_requires_an_exact_successful_direct_gate(self):
+        lookup = self.step("workflows/ci-pr-edits.yml", "previous")
+        marker = "Require every selected job to pass (refs/pull/42/merge into main at MERGE)"
+        run = dict(id=19, run_attempt=2, event="pull_request", path=".github/workflows/ci-pr.yml",
+                   status="completed", conclusion="success", head_sha="HEAD")
+        checked = dict(name=marker, conclusion="success")
+        gate = dict(name="ci gate", conclusion="success", steps=[checked])
+        api = '''gh() {
+          case "$2" in
+            'repos/org/repo/actions/workflows/ci-pr.yml/runs?event=pull_request&head_sha=HEAD&per_page=1')
+              echo "$RUNS" ;;
+            'repos/org/repo/actions/runs/19/attempts/2/jobs?per_page=100')
+              echo "$JOBS" ;;
+            *) return 1 ;;
+          esac
+          [[ "$2" != *"$ERROR"* ]]
+        }
+        '''
+
+        def verify(runs, jobs, error="never"):
+            with tempfile.TemporaryDirectory() as scratch:
+                output = Path(scratch) / "output"
+                output.touch()
+                subprocess.run(
+                    ["bash", "-e", "-c", api + lookup], check=True, capture_output=True,
+                    env=dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="org/repo",
+                             PR_HEAD="HEAD", GATE_STEP=marker, ERROR=error,
+                             RUNS=json.dumps({"workflow_runs": runs}), JOBS=json.dumps({"jobs": jobs})),
+                )
+                return output.read_text().strip()
+
+        self.assertEqual(verify([run], [gate]), "verified=true")
+        self.assertEqual(verify([], [gate]), "")
+        for error in ("workflows", "jobs"):
+            self.assertEqual(verify([run], [gate], error), "")
+        for change in (dict(status="in_progress"), dict(conclusion="failure"), dict(conclusion="cancelled"),
+                       dict(path=".github/workflows/ci-pr-edits.yml"), dict(event="push"),
+                       dict(head_sha="other"), dict(run_attempt=3)):
+            with self.subTest(change=change):
+                # Never fall back to an older green run.
+                self.assertEqual(verify([run | change, run], [gate]), "")
+        for jobs in ([], [gate, gate], [gate | dict(name="draft checks")],
+                     [gate | dict(conclusion="failure")], [gate | dict(steps=[])],
+                     [gate | dict(steps=[checked | dict(conclusion="skipped")])]):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(verify([run], jobs), "")
+        for field in ("42", "main", "MERGE"):
+            stale = checked | dict(name=marker.replace(field, "different"))
+            self.assertEqual(verify([run], [gate | dict(steps=[stale])]), "")
+
+    def test_edit_gate_only_accepts_a_verified_skip_or_successful_checks(self):
+        gate = self.step("workflows/ci-pr-edits.yml", "result")
+        for declaration in ("success", "failure", "cancelled"):
+            for verified in ("true", ""):
+                for checks in ("success", "failure", "cancelled", "skipped"):
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", gate],
+                        env=dict(os.environ, DECLARATION=declaration, VERIFIED=verified, CHECKS=checks),
+                    )
+                    expected = declaration == "success" and checks == ("skipped" if verified else "success")
+                    self.assertEqual(result.returncode == 0, expected, (declaration, verified, checks))
 
     def test_only_selected_jobs_may_run_and_each_must_pass(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci-pr.yml").read_text()
