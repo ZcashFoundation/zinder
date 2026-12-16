@@ -66,6 +66,37 @@ pub struct CanonicalConstructionManifestBinding {
     pub sha256: [u8; 32],
 }
 
+impl CanonicalConstructionManifestBinding {
+    /// Fixed sidecar file name inside a canonical checkpoint directory.
+    pub const FILE_NAME: &'static str = CANONICAL_CONSTRUCTION_MANIFEST_FILE_NAME;
+    /// Largest sidecar, in bytes, this release reads.
+    pub const MAX_BYTES: u64 = MAX_CONSTRUCTION_MANIFEST_BYTES;
+
+    /// Domain-separated SHA-256 that a READY record and a state bundle
+    /// commit for these exact sidecar bytes.
+    ///
+    /// It decodes nothing, so a reader can authenticate sidecar bytes against
+    /// a committed digest before [`Self::decode`] parses them.
+    #[must_use]
+    pub fn sha256_of(bytes: &[u8]) -> [u8; 32] {
+        manifest_digest(bytes)
+    }
+
+    /// Decodes and validates exact sidecar bytes, returning their binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the bytes are not this release's exact sidecar
+    /// encoding or its evidence is inconsistent.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CanonicalStoreError> {
+        let manifest = decode_manifest(bytes, "construction manifest")?;
+        Ok(Self {
+            version: manifest.format_version,
+            sha256: manifest_digest(bytes),
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ConstructionManifestDetails {
     pub(super) subtree_root_coverage: CanonicalSubtreeRootLoadCoverage,
@@ -251,15 +282,21 @@ fn read_construction_manifest(
 ) -> Result<(PersistedConstructionManifest, Vec<u8>), CanonicalStoreError> {
     let path = manifest_path(store_path);
     let bytes = read_manifest_bytes(&path)?;
+    let manifest = decode_manifest(&bytes, &format!("construction manifest {}", path.display()))?;
+    Ok((manifest, bytes))
+}
+
+/// Decodes and validates sidecar bytes; `subject` names them in an error.
+fn decode_manifest(
+    bytes: &[u8],
+    subject: &str,
+) -> Result<PersistedConstructionManifest, CanonicalStoreError> {
     let manifest: PersistedConstructionManifest =
-        serde_json::from_slice(&bytes).map_err(|source| {
-            CanonicalStoreError::publication(format!(
-                "construction manifest {} is invalid: {source}",
-                path.display()
-            ))
+        serde_json::from_slice(bytes).map_err(|source| {
+            CanonicalStoreError::publication(format!("{subject} is invalid: {source}"))
         })?;
     manifest.validate()?;
-    Ok((manifest, bytes))
+    Ok(manifest)
 }
 
 fn validate_manifest_control_identity(

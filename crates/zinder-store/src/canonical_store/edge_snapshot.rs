@@ -172,7 +172,9 @@ impl EdgeSnapshotManifest {
     /// A publisher signs the manifest's ASCII format identifier, a NUL byte,
     /// and the exact manifest bytes, so a signature is checked under the
     /// format the manifest names. Inspection checks the manifest and
-    /// signature lengths, then reads only the `format` field. The format must
+    /// signature lengths, then reads only the `format` field of the manifest's
+    /// top-level JSON object; a manifest that is not an object, such as a
+    /// positional array, names no format. The format must
     /// be `zinder-edge-snapshot.v` followed by a decimal version number with
     /// no leading zero; any other identifier, including one with a NUL byte,
     /// is refused. The signature is then checked under that format's domain
@@ -198,7 +200,7 @@ impl EdgeSnapshotManifest {
     ) -> Result<EdgeSnapshotInspection, EdgeSnapshotError> {
         require_lengths(manifest, signature)?;
         let probe: ManifestFormatProbe = match serde_json::from_slice(manifest) {
-            Ok(probe) => probe,
+            Ok(JsonObject(probe)) => probe,
             Err(error) => {
                 authenticate(SIGNATURE_DOMAIN, manifest, signature, trusted_keys)?;
                 return Err(error.into());
@@ -339,6 +341,34 @@ fn authenticate(
 #[derive(Deserialize)]
 struct ManifestFormatProbe {
     format: String,
+}
+
+/// Decodes `T` only from a JSON object.
+///
+/// A derived struct also decodes from a positional array, which no manifest
+/// format writes, so a format probe refuses an array before it reads a field.
+struct JsonObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a manifest object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(std::marker::PhantomData))
+            .map(Self)
+    }
 }
 
 /// Signature domain of an edge snapshot format: its ASCII identifier and a

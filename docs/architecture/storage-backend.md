@@ -1062,8 +1062,8 @@ inspection: `StateBundleManifest::inspect`, `inspect_private_backup`, and
 `EdgeSnapshotManifest::inspect`. Inspection first authenticates what it reads.
 An edge snapshot needs a trusted signature over its exact bytes. A publisher
 signs the format identifier, a NUL byte, and those bytes, so inspection checks
-the lengths, reads only the `format` field, and checks the signature under that
-format. The format must be `zinder-edge-snapshot.v` and a decimal version with
+the lengths, reads only the `format` field of the manifest's JSON object, and
+checks the signature under that format. The format must be `zinder-edge-snapshot.v` and a decimal version with
 no leading zero; any other identifier is refused. A backup's outer manifest
 needs its retained SHA-256, and its outer fields are checked first, as
 verification checks them. The backup inspection then reads the inner
@@ -1072,11 +1072,21 @@ hard link, and checks those bytes against the SHA-256 the outer manifest
 commits before decoding them. Every inner fact and refusal comes from those
 same bytes. When the outer manifest is refused and the inner one cannot be
 read, authenticated, or decoded, inspection reports the outer refusal and no
-inner facts. Each state-bundle report names its attestation: unattested for a
+inner facts. When no earlier check refuses the backup, inspection reads the
+canonical construction-manifest sidecar once, under the same file rules and
+the sidecar's byte limit, inside a checkpoint directory that is not a
+symlink. It checks the sidecar's domain-separated SHA-256 against the digest
+the inner manifest commits before decoding those bytes, so a sidecar other
+than the committed one is refused on its digest whatever it holds.
+Verification decodes the sidecar before comparing digests, so it can refuse
+the same sidecar as undecodable. Each state-bundle report names its attestation: unattested for a
 bare bundle, or bound to the retained outer SHA-256 inside a backup. Either
 covers the manifest bytes, never the payload.
 
-Inspection then reads the artifact's format before the rest of the manifest.
+Inspection then reads the artifact's format before the rest of the manifest,
+from the manifest's top-level JSON object. A manifest that is not an object,
+such as a positional array, is refused as undecodable whatever version it
+holds.
 A state bundle or backup in a format this release cannot decode is reported by
 its identifier and version number. An edge snapshot names its format with one
 string and is reported by that string. Neither report orders the format
@@ -1091,7 +1101,8 @@ A decoded manifest reports three facts separately:
   sequence digest. A bundle has the current replay contract only when its
   canonical contract identity, replay format, block digest version, and
   every sequence digest version it records (fence, canonical settled, and
-  wallet source) match this release. An edge snapshot names its boundary by
+  wallet source) match this release. Inspection reports each of those
+  versions. An edge snapshot names its boundary by
   height and block hash in canonical store byte order.
 
 An edge snapshot records no replay contract or sequence digest. Its canonical
@@ -1100,8 +1111,8 @@ manifest checks give: the manifest fields, the bindings between manifests,
 and the artifact's top-level entries. No refusal does not admit the artifact.
 Inspection does not check payload bytes, the receiving deployment's
 configuration, or cold admission of either database, and a bare state bundle
-has no outer attestation. Inspection never opens a checkpoint, walks or copies
-a payload, or changes the artifact. No conversion between artifact formats
+has no outer attestation. Inspection never opens a checkpoint database, walks
+or copies a payload, or changes the artifact. No conversion between artifact formats
 exists, so an artifact that records another format or schema is refused,
 never converted.
 

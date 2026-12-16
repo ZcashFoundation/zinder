@@ -5,21 +5,25 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zinder_core::Network;
+use zinder_store::CanonicalConstructionManifestBinding;
 
 use crate::state_bundle::{
-    ManifestBytes, STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleAttestation, StateBundleInspection,
-    StateBundleManifest, inspect_manifest_bytes,
+    JsonObject, ManifestBytes, STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleAttestation,
+    StateBundleInspection, StateBundleManifest, inspect_manifest_bytes,
 };
 
 use super::{
-    RECOVERY_ARCHIVE_FORMAT_VERSION, RECOVERY_ARCHIVE_IDENTITY,
-    RECOVERY_ARCHIVE_MANIFEST_FILE_NAME, RecoveryArchiveError, RecoveryArchiveManifest,
-    STATE_BUNDLE_MANIFEST_FILE_NAME, bind_checkpoint_identities, bind_inner_manifest,
-    read_archive_manifest_bytes, read_bounded_regular_file, require_inner_manifest_digest,
-    resolve_existing_directory, validate_decoded_manifest,
+    CANONICAL_CHECKPOINT_DIRECTORY_NAME, RECOVERY_ARCHIVE_FORMAT_VERSION,
+    RECOVERY_ARCHIVE_IDENTITY, RECOVERY_ARCHIVE_MANIFEST_FILE_NAME, RecoveryArchiveError,
+    RecoveryArchiveManifest, STATE_BUNDLE_MANIFEST_FILE_NAME, bind_checkpoint_database_identities,
+    bind_inner_manifest, read_archive_manifest_bytes, read_bounded_regular_file,
+    require_construction_manifest_binding, require_construction_manifest_sha256,
+    require_inner_manifest_digest, resolve_existing_directory, validate_decoded_manifest,
+    verify_directory_nofollow,
 };
 
 const INNER_MANIFEST_PURPOSE: &str = "recovery archive inner state-bundle manifest";
+const CONSTRUCTION_MANIFEST_PURPOSE: &str = "canonical construction-manifest sidecar";
 /// Entries a backup places beside the inner state bundle.
 const ROOT_ENTRIES: [&str; 1] = [RECOVERY_ARCHIVE_MANIFEST_FILE_NAME];
 
@@ -86,8 +90,11 @@ impl RecoveryArchiveFacts {
     /// It is the first refusal in verification order: the outer manifest
     /// before the inner one. It covers the outer manifest, the inner state-bundle manifest, the
     /// bindings between them and the canonical construction-manifest sidecar,
-    /// and the archive's top-level entries. `None` does not admit the backup:
-    /// it does not check payload bytes or the receiving deployment's
+    /// and the archive's top-level entries. The sidecar is refused on its
+    /// committed digest before it is decoded, so a sidecar that is both
+    /// uncommitted and undecodable is refused on its digest, where
+    /// verification refuses it as undecodable. `None` does not admit the
+    /// backup: it does not check payload bytes or the receiving deployment's
     /// configuration, and [`super::verify_private_backup`] still checks every
     /// payload byte and cold-admits both databases.
     #[must_use]
@@ -108,18 +115,22 @@ struct ManifestFormatProbe {
 ///
 /// Like [`super::verify_private_backup`], the exact outer manifest must match
 /// the independently retained `expected_sha256` before it is decoded. The
-/// outer identity and format are read before the rest of the manifest, and a
-/// format this release cannot decode is reported with nothing else. A decoded
-/// backup's outer manifest is validated first, as verification validates it.
+/// outer identity and format are read from the manifest's top-level JSON
+/// object before the rest of it, and a format this release cannot decode is
+/// reported with nothing else. A decoded backup's outer manifest is validated
+/// first, as verification validates it.
 /// Inspection then reads the inner state-bundle manifest once, as a regular
 /// unlinked file within its byte limit, and checks those bytes against the
 /// SHA-256 the outer manifest commits before decoding them. The inner facts
 /// and the refusal both come from those exact bytes. When the outer manifest
 /// is refused, a missing, unreadable, unauthenticated, or malformed inner
 /// manifest leaves [`RecoveryArchiveFacts::state_bundle`] empty and the outer
-/// refusal is reported. Inspection reads the two manifests and the canonical
-/// construction-manifest sidecar, and never walks, copies, or opens the
-/// payload.
+/// refusal is reported. When no earlier check refuses the backup,
+/// inspection reads the canonical construction-manifest sidecar once, under
+/// the same file rules and the sidecar's byte limit, and checks its
+/// domain-separated SHA-256 against the digest the inner manifest commits
+/// before decoding those bytes. Inspection reads only the two manifests and
+/// that sidecar, and never walks, copies, or opens the payload.
 ///
 /// # Errors
 ///
@@ -142,7 +153,8 @@ pub fn inspect_private_backup(
         path: manifest_path.clone(),
         source,
     };
-    let probe: ManifestFormatProbe = serde_json::from_slice(&encoded).map_err(decode_error)?;
+    let JsonObject(probe): JsonObject<ManifestFormatProbe> =
+        serde_json::from_slice(&encoded).map_err(decode_error)?;
     if probe.identity != RECOVERY_ARCHIVE_IDENTITY {
         return Err(RecoveryArchiveError::contract(
             "recovery archive identity must be exactly zinder-recovery-archive",
@@ -184,7 +196,8 @@ pub fn inspect_private_backup(
         .map_err(RecoveryArchiveError::from)
         .and_then(|admitted| {
             bind_inner_manifest(&manifest, &admitted)?;
-            bind_checkpoint_identities(&archive, &manifest, &admitted)
+            bind_committed_construction_manifest(&archive, &admitted)?;
+            bind_checkpoint_database_identities(&manifest, &admitted)
         })
         .err()
     });
@@ -230,4 +243,35 @@ fn inspect_inner_manifest(
         encoded,
         inspection,
     })
+}
+
+/// Binds the canonical construction-manifest sidecar to an inner manifest
+/// that is already bound to the outer manifest, authenticating before
+/// decoding.
+///
+/// The sidecar is read once, within its byte limit, as a regular file that
+/// is neither a symlink nor a hard link, in a checkpoint directory that is
+/// not a symlink. Its domain-separated SHA-256 must match the digest
+/// the inner manifest commits before those exact bytes are decoded, so a
+/// sidecar that differs from the committed one is refused on its digest
+/// whatever it holds.
+fn bind_committed_construction_manifest(
+    archive: &Path,
+    state_bundle: &StateBundleManifest,
+) -> Result<(), RecoveryArchiveError> {
+    let checkpoint = archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+    verify_directory_nofollow(&checkpoint, "canonical checkpoint directory")?;
+    let path = checkpoint.join(CanonicalConstructionManifestBinding::FILE_NAME);
+    let encoded = read_bounded_regular_file(
+        &path,
+        CONSTRUCTION_MANIFEST_PURPOSE,
+        CanonicalConstructionManifestBinding::MAX_BYTES,
+    )?;
+    require_construction_manifest_sha256(
+        state_bundle,
+        CanonicalConstructionManifestBinding::sha256_of(&encoded),
+    )?;
+    let binding = CanonicalConstructionManifestBinding::decode(&encoded)
+        .map_err(RecoveryArchiveError::ConstructionManifest)?;
+    require_construction_manifest_binding(state_bundle, binding)
 }

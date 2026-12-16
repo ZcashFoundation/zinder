@@ -165,14 +165,8 @@ impl StateBundleFacts {
         let current = CanonicalReplayContract::CURRENT;
         let sequence_digest_versions = [
             self.sequence_digest_version(),
-            self.manifest
-                .canonical_checkpoint
-                .settled_sequence_digest
-                .version,
-            self.manifest
-                .wallet_checkpoint
-                .source_sequence_digest
-                .version,
+            self.canonical_settled_sequence_digest_version(),
+            self.wallet_source_sequence_digest_version(),
         ];
         (
             self.canonical_contract_identity(),
@@ -191,6 +185,26 @@ impl StateBundleFacts {
     #[must_use]
     pub const fn sequence_digest_version(&self) -> u16 {
         self.manifest.fence.sequence_digest.version
+    }
+
+    /// Version of the sequence digest over the canonical checkpoint's
+    /// settled blocks.
+    #[must_use]
+    pub const fn canonical_settled_sequence_digest_version(&self) -> u16 {
+        self.manifest
+            .canonical_checkpoint
+            .settled_sequence_digest
+            .version
+    }
+
+    /// Version of the canonical sequence digest the wallet checkpoint records
+    /// for its source.
+    #[must_use]
+    pub const fn wallet_source_sequence_digest_version(&self) -> u16 {
+        self.manifest
+            .wallet_checkpoint
+            .source_sequence_digest
+            .version
     }
 
     /// Visible blocks the shared canonical sequence digest covers.
@@ -225,10 +239,40 @@ struct ManifestFormatProbe {
     format_version: u16,
 }
 
+/// Decodes `T` only from a JSON object.
+///
+/// A derived struct also decodes from a positional array, which no manifest
+/// format writes, so a format probe refuses an array before it reads a field.
+pub(crate) struct JsonObject<T>(pub(crate) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a manifest object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(std::marker::PhantomData))
+            .map(Self)
+    }
+}
+
 impl StateBundleManifest {
     /// Reports what a complete bundle records without admitting it.
     ///
-    /// The manifest's identity and format are read before the rest of it. A
+    /// The manifest's identity and format are read from its top-level JSON
+    /// object before the rest of it; a manifest that is not an object, such
+    /// as a positional array, is a decode error whatever version it holds. A
     /// state bundle in a format this release cannot decode is reported as
     /// [`StateBundleInspection::UnsupportedFormat`] with nothing else. A
     /// decoded manifest reports its captured stores and canonical binding
@@ -287,7 +331,8 @@ pub(crate) fn inspect_manifest_bytes(
         path: manifest_path.to_path_buf(),
         source,
     };
-    let probe: ManifestFormatProbe = serde_json::from_slice(encoded).map_err(decode_error)?;
+    let JsonObject(probe): JsonObject<ManifestFormatProbe> =
+        serde_json::from_slice(encoded).map_err(decode_error)?;
     if probe.identity != STATE_BUNDLE_IDENTITY {
         return Err(StateBundleError::manifest_contract(
             "identity must be exactly state-bundle",
@@ -441,6 +486,8 @@ pub(crate) mod tests {
         );
         assert_eq!(facts.network(), Some(Network::ZcashRegtest));
         assert_eq!(facts.sequence_digest_version(), 1);
+        assert_eq!(facts.canonical_settled_sequence_digest_version(), 1);
+        assert_eq!(facts.wallet_source_sequence_digest_version(), 1);
         assert_eq!(facts.sequence_digest_block_count(), 7);
         let admitted = sample_manifest()?;
         assert_eq!(
@@ -534,6 +581,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_recorded_sequence_digest_version_is_reported_despite_an_earlier_refusal() -> TestResult
+    {
+        let current = CanonicalReplayContract::CURRENT.sequence_digest_version();
+        let mut manifest = mutated(
+            "/canonical_checkpoint/schema_version",
+            Value::from(CANONICAL_STORE_SCHEMA_VERSION + 1),
+        )?;
+        for (pointer, version) in [
+            ("/fence/sequence_digest/version", current + 1),
+            (
+                "/canonical_checkpoint/settled_sequence_digest/version",
+                current + 2,
+            ),
+            (
+                "/wallet_checkpoint/source_sequence_digest/version",
+                current + 3,
+            ),
+        ] {
+            *manifest
+                .pointer_mut(pointer)
+                .ok_or("test mutation pointer must resolve")? = Value::from(version);
+        }
+        // The foreign canonical schema and the other network both refuse
+        // the bundle before its digest versions are compared.
+        for network in [Network::ZcashRegtest, Network::ZcashTestnet] {
+            let facts = decoded(&manifest, network)?;
+            assert!(facts.refusal().is_some(), "{facts:?}");
+            assert_eq!(
+                (
+                    facts.sequence_digest_version(),
+                    facts.canonical_settled_sequence_digest_version(),
+                    facts.wallet_source_sequence_digest_version(),
+                ),
+                (current + 1, current + 2, current + 3)
+            );
+            assert!(!facts.is_current_replay_contract());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wrong_network_is_reported_and_refused() -> TestResult {
         let manifest = serde_json::to_value(sample_manifest()?)?;
         let facts = decoded(&manifest, Network::ZcashTestnet)?;
@@ -579,7 +667,11 @@ pub(crate) mod tests {
         for (manifest, foreign) in [
             (mutated("/identity", "state_bundle".into())?, true),
             (serde_json::json!({"format_version": 2}), false),
+            // A positional array is no manifest object, whatever version it
+            // holds.
             (serde_json::json!(["state-bundle", 2]), false),
+            (serde_json::json!(["state-bundle", 0]), false),
+            (serde_json::json!(["state-bundle", 3]), false),
             (missing_wallet, false),
             (mutated("/fence/chain_epoch_id", "one".into())?, false),
         ] {
@@ -598,6 +690,18 @@ pub(crate) mod tests {
                 );
             }
         }
+
+        // A repeated field stays a decode error.
+        let temporary = TempDir::new()?;
+        let root = bundle_with(&temporary, &serde_json::json!({}))?;
+        fs::write(
+            root.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
+            br#"{"identity":"state-bundle","format_version":3,"format_version":3}"#,
+        )?;
+        assert!(matches!(
+            StateBundleManifest::inspect(&root, Network::ZcashRegtest),
+            Err(StateBundleError::ManifestDecode { .. })
+        ));
 
         let temporary = TempDir::new()?;
         let root = temporary.path().join("bundle-a");

@@ -490,6 +490,43 @@ fn inspection_authenticates_each_format_under_its_own_signature_domain() -> Test
 }
 
 #[test]
+fn inspection_reads_the_format_only_from_a_manifest_object() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let v2_format = "zinder-edge-snapshot.v2";
+    // A positional array names no format, whatever version it holds, and a
+    // repeated `format` field is a decode error. Both are authenticated
+    // under this release's domain, so a signature under another format's
+    // domain fails, and a genuine signature returns the decode error.
+    for bytes in [
+        serde_json::to_vec(&serde_json::json!([v2_format]))?,
+        serde_json::to_vec(&serde_json::json!([FORMAT]))?,
+        br#"{"format":"zinder-edge-snapshot.v2","format":"zinder-edge-snapshot.v2"}"#.to_vec(),
+    ] {
+        let shown = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(&bytes, &sign_under(&publisher, v2_format, &bytes), &[key]),
+                Err(EdgeSnapshotError::Refused(reason))
+                    if reason == "manifest signature verification failed"
+            ),
+            "{shown}"
+        );
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(
+                    &bytes,
+                    &sign_under(&publisher, FORMAT, &bytes),
+                    &[key]
+                ),
+                Err(EdgeSnapshotError::Manifest(_))
+            ),
+            "{shown}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reservation_refuses_occupied_target_or_staging_workspace() -> TestResult {
     let root = tempfile::tempdir()?;
     let target = root.path().join("canonical");
