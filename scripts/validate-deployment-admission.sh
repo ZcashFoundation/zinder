@@ -8,7 +8,7 @@ Usage:
   validate-deployment-admission.sh --release-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH] [--image-packager PATH]
   validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--runtime-smoke PATH] [--archive-workflow PATH]
   validate-deployment-admission.sh --edge-images-workflow PATH [--release-images-catalog PATH]
-  validate-deployment-admission.sh --ci-pr-workflow PATH
+  validate-deployment-admission.sh --ci-pr-workflow PATH [--ci-pr-edits-workflow PATH]
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
@@ -28,6 +28,7 @@ archive_workflow="$repository_root/.github/workflows/binary-archives.yml"
 runtime_smoke="$repository_root/scripts/test-runtime-images.sh"
 edge_images_workflow=""
 ci_pr_workflow=""
+ci_pr_edits_workflow="$repository_root/.github/workflows/ci-pr-edits.yml"
 release_images_catalog="$repository_root/deploy/release-images.json"
 dockerfile="$repository_root/deploy/Dockerfile"
 image_packager="$repository_root/scripts/package-release-images.sh"
@@ -77,6 +78,11 @@ while [[ $# -gt 0 ]]; do
     --ci-pr-workflow)
       [[ $# -ge 2 ]] || usage
       ci_pr_workflow="$2"
+      shift 2
+      ;;
+    --ci-pr-edits-workflow)
+      [[ $# -ge 2 ]] || usage
+      ci_pr_edits_workflow="$2"
       shift 2
       ;;
     --release-images-catalog)
@@ -185,8 +191,8 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fq 'converted_to_draft' "$ci_pr_workflow" \
     || ! grep -Fxq '          PR_DRAFT: ${{ github.event.pull_request.draft }}' <<< "$ci_changes" \
     || ! grep -Fq "github.event.pull_request.draft && 'draft checks' || 'ci gate'" <<< "$ci_gate" \
-    || ! grep -Fxq "            scripts/validate-changelog.sh \\" <<< "$ci_changes" \
-    || ! grep -Fxq '              pr "$BASE_COMMIT" "$HEAD_COMMIT" "$pr_body_file"' <<< "$ci_changes" \
+    || ! grep -Fxq "          scripts/validate-changelog.sh \\" <<< "$ci_changes" \
+    || ! grep -Fxq '            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$pr_body_file"' <<< "$ci_changes" \
     || ! grep -Fxq "          scripts/test-mutations.sh \\" "$ci_pr_workflow" \
     || ! grep -Fq 'echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"' "$ci_pr_workflow" \
     || [[ "$(grep -Fc "    if: needs.changes.outputs.cpu_needed == 'true'" "$ci_pr_workflow")" -ne 2 ]]; then
@@ -194,13 +200,23 @@ if [[ -n "$ci_pr_workflow" ]]; then
     exit 1
   fi
   # shellcheck disable=SC2016
-  if ! grep -Eq '^    types: .*[, ]edited(,|])' "$ci_pr_workflow" \
-    || ! grep -Fq 'github.event.changes.body.from' <<< "$ci_changes" \
-    || ! grep -Fxq '          validate_body "$PR_BODY"' <<< "$ci_changes" \
-    || ! grep -Fq "metadata_only == 'true' && 'metadata checks'" <<< "$ci_gate" \
-    || ! grep -Fxq "    if: always() && needs.changes.outputs.metadata_only != 'true'" <<< "$ci_gate" \
+  if ! grep -Fxq '  workflow_call:' "$ci_pr_workflow" \
+    || ! grep -Eq '^    types: .*[, ]synchronize(,|])' "$ci_pr_workflow" \
+    || grep -Eq '^    types: .*[, ]edited(,|])' "$ci_pr_workflow" \
+    || ! grep -Fxq '  group: ci-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}' "$ci_pr_workflow" \
+    || ! grep -Fxq "  cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci_pr_workflow" \
+    || ! grep -Fxq '    types: [edited]' "$ci_pr_edits_workflow" \
+    || ! grep -Fq 'github.event.changes.body.from' "$ci_pr_edits_workflow" \
+    || ! grep -Fq 'validate_body "$PREVIOUS_BODY"' "$ci_pr_edits_workflow" \
+    || ! grep -Fq '&& validate_body "$PR_BODY"' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '      recheck: ${{ steps.current.outputs.recheck }}' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "      !cancelled() && (github.event.changes.base != null || needs.declaration.outputs.recheck == 'true')" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '    uses: ./.github/workflows/ci-pr.yml' "$ci_pr_edits_workflow" \
+    || ! grep -Fq "&& 'metadata checks' || github.event.pull_request.draft && 'draft checks' || 'ci gate'" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '      - run: test "${{ needs.checks.result }}" = success' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '    if: always()' <<< "$ci_gate" \
     || ! grep -Fxq "    if: needs.changes.outputs.packaging_needed == 'true'" "$ci_pr_workflow"; then
-    echo "CI admission rejected: retain waiver revalidation, separate metadata checks, and required archive builds" >&2
+    echo "CI admission rejected: retain per-PR cancellation, isolated metadata edits, and required archive builds" >&2
     exit 1
   fi
   if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \

@@ -372,8 +372,11 @@ If the release note check fails because you missed the waiver, check
 `- [x] No release note required` in the PR description. Saving the edit
 starts the selected checks without another push. Removing the waiver fails
 the check unless the PR meets the release note requirements another way.
-Other title and description edits leave the running checks and their
-`ci gate` result alone. Changing the base branch checks the new merge diff.
+The [PR edit workflow](../../.github/workflows/ci-pr-edits.yml) calls
+`ci-pr` for waiver corrections and base branch changes. A new push or
+conversion to draft cancels these builds just like any other PR build.
+Title edits and description edits that keep the declaration valid leave
+the running checks and their `ci gate` result alone.
 
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |

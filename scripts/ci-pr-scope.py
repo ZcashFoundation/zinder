@@ -73,6 +73,7 @@ CPU_ROOTS = ("zinder-core", "zinder-runtime")
 CPU = ("scripts/test-lthash16-backends.sh",)
 RUST_SOURCE = ("crates/**", "services/**", "tools/**")
 POLICY_ONLY = (
+    ".github/workflows/ci-pr-edits.yml",
     ".github/pull_request_template.md", "scripts/wallet-clients/*.py",
     "scripts/test-changelog.sh", "scripts/test-release-tag.sh", "scripts/test-release-qualification.py",
     "scripts/test-deployment-admission.sh", "scripts/validate-deployment-admission.sh",

@@ -104,18 +104,23 @@ for pattern in 'ready_for_review' 'converted_to_draft' 'PR_DRAFT:' 'draft checks
     --ci-pr-workflow "$temporary_directory/incomplete-preflight.yml"
 done
 
-for pattern in 'github.event.changes.body.from' 'validate_body "$PR_BODY"' \
-  'if: always() && needs.changes.outputs.metadata_only' 'if: needs.changes.outputs.packaging_needed'; do
-  grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-edits.yml"
-  expect_rejected_because "core CI without $pattern" "retain waiver revalidation" \
-    --ci-pr-workflow "$temporary_directory/incomplete-edits.yml"
+for pattern in 'workflow_call:' 'cancel-in-progress:' 'if: needs.changes.outputs.packaging_needed'; do
+  grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-ci.yml"
+  expect_rejected_because "core CI without $pattern" "retain per-PR cancellation" \
+    --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
 done
-sed 's/metadata checks/ci gate/' "$ci_pr_workflow" > "$temporary_directory/metadata-gate.yml"
-expect_rejected_because "a metadata edit reporting the code gate" "retain waiver revalidation" \
-  --ci-pr-workflow "$temporary_directory/metadata-gate.yml"
-sed 's/, edited]/]/' "$ci_pr_workflow" > "$temporary_directory/no-edits.yml"
-expect_rejected_because "CI ignoring waiver edits" "retain waiver revalidation" \
-  --ci-pr-workflow "$temporary_directory/no-edits.yml"
+for mutation in 's/github.event.pull_request.number || github.run_id/github.run_id/' \
+  's/group: ci-pr-/group: ${{ github.workflow }}-/' 's/converted_to_draft]/converted_to_draft, edited]/'; do
+  sed "$mutation" "$ci_pr_workflow" > "$temporary_directory/wrong-ci-group.yml"
+  expect_rejected_because "isolated recovery or disruptive metadata edit" "retain per-PR cancellation" \
+    --ci-pr-workflow "$temporary_directory/wrong-ci-group.yml"
+done
+for pattern in 'types: [edited]' 'github.event.changes.body.from' 'validate_body "$PR_BODY"' 'steps.current.outputs.recheck' \
+  'needs.declaration.outputs.recheck' 'uses: ./.github/workflows/ci-pr.yml' 'metadata checks' 'needs.checks.result }}" = success'; do
+  grep -Fv "$pattern" "$repository_root/.github/workflows/ci-pr-edits.yml" > "$temporary_directory/incomplete-edits.yml"
+  expect_rejected_because "PR edits without $pattern" "retain per-PR cancellation" \
+    --ci-pr-workflow "$ci_pr_workflow" --ci-pr-edits-workflow "$temporary_directory/incomplete-edits.yml"
+done
 
 sed '/^  qualification:/a\    continue-on-error: true' \
   "$repository_root/.github/workflows/release.yml" > "$temporary_directory/optional-qualification.yml"
