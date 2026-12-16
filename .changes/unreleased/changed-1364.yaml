@@ -1,0 +1,7 @@
+kind: changed
+body: The public wallet proxy template now uses every available CPU for NGINX workers instead of one. A single worker saturated one core under 16 concurrent restores; four nearly tripled restore throughput and fourteen was best on a 14-CPU gateway. Cap the worker count when the gateway shares its host.
+time: 2026-12-16T05:22:32Z
+custom:
+    Bump: patch
+    PR: "1364"
+    Upgrade: compatible
