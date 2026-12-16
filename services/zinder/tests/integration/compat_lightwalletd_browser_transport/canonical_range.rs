@@ -1,4 +1,4 @@
-use std::{fs, future::Future, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{fs, future::Future, net::SocketAddr, path::Path, sync::Arc, thread, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eyre::{Result, ensure, eyre};
@@ -8,7 +8,8 @@ use prost::{Message, bytes::Bytes};
 use reqwest::{Client, header};
 use tokio::{
     net::TcpListener,
-    task::{JoinHandle, spawn_blocking},
+    sync::oneshot,
+    task::JoinHandle,
     time::{Instant, timeout_at},
 };
 use tokio_stream::wrappers::TcpListenerStream;
@@ -110,17 +111,24 @@ impl ScenarioClock {
             })
     }
 
-    /// Runs the current phase's synchronous fixture work off the runtime so
-    /// the deadline can report it, then starts `next_phase`. An expired wait
-    /// still lets the work finish before the test process exits.
+    /// Runs the current phase's synchronous fixture work on its own thread so
+    /// the deadline can report it, then starts `next_phase`. Runtime shutdown
+    /// waits for `spawn_blocking` work, which would hold an expired wait's
+    /// report until the kill window. The runtime does not own this thread, so
+    /// the report returns at once and the process exit ends the work.
     async fn build<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> Result<T> + Send + 'static,
         next_phase: &'static str,
     ) -> Result<T> {
+        let (built_tx, built_rx) = oneshot::channel();
+        thread::Builder::new()
+            .name(format!("{} fixture", self.phase))
+            .spawn(move || drop(built_tx.send(work())))?;
         let built = self
-            .wait_for(|| self.phase.to_owned(), spawn_blocking(work))
-            .await???;
+            .wait_for(|| self.phase.to_owned(), built_rx)
+            .await?
+            .map_err(|_| eyre!("the {} work panicked", self.phase))??;
         self.begin(next_phase);
         Ok(built)
     }
@@ -685,6 +693,51 @@ async fn a_stalled_range_stream_fails_with_the_outstanding_operation_named() -> 
             "scenario deadline passed while waiting for native GetBlockRange 3950..=4105"
         ) && report.contains("listener startup took")
             && report.contains("stream waits has run for"),
+        "unexpected report: {report}"
+    );
+    Ok(())
+}
+
+/// Drops its own runtime the way `#[tokio::test]` does before returning.
+///
+/// That drop waits for the runtime's blocking threads, so a fixture build
+/// still running on one would hold back the report.
+#[test]
+fn an_overrunning_fixture_build_is_reported_before_its_runtime_shuts_down() -> Result<()> {
+    const BUILD_LIMIT: Duration = Duration::from_millis(500);
+    const OVERRUN: Duration = Duration::from_secs(30);
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started = Instant::now();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime.block_on(async {
+        let mut clock = ScenarioClock::start(BUILD_LIMIT, "fixture construction");
+        // Stands in for a fixture build that outlasts the kill window.
+        clock
+            .build(
+                move || {
+                    let _ = release_rx.recv_timeout(OVERRUN);
+                    Ok(())
+                },
+                "listener startup",
+            )
+            .await
+    });
+    drop(runtime);
+    let waited = started.elapsed();
+    drop(release_tx);
+    let report = outcome
+        .err()
+        .ok_or_else(|| eyre!("an overrunning fixture build was reported as built"))?
+        .to_string();
+    ensure!(
+        waited < BUILD_LIMIT + Duration::from_secs(3),
+        "the overrunning build was reported after {waited:?}"
+    );
+    ensure!(
+        report.contains("scenario deadline passed while waiting for fixture construction")
+            && report.contains("fixture construction has run for"),
         "unexpected report: {report}"
     );
     Ok(())
