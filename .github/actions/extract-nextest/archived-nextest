@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+command=$1
+shift
+exec cargo-nextest nextest "$command" \
+  --cargo-metadata "$NEXTEST_EXTRACTED/target/nextest/cargo-metadata.json" \
+  --binaries-metadata "$NEXTEST_EXTRACTED/target/nextest/binaries-metadata.json" \
+  --target-dir-remap "$NEXTEST_EXTRACTED/target" --workspace-remap "$PWD" "$@"

@@ -76,6 +76,8 @@ jobs:
           arch: ${{ matrix.platform.arch }}
           cache-scope: shared
 
+      # Use the Dockerfile's fixed epoch for all cached CI builds. Native
+      # dependencies track SOURCE_DATE_EPOCH and rebuild when it changes.
       - name: Warm release-binaries BuildKit Cargo cache
         if: steps.cache-lookup.outputs.cache-hit != 'true'
         env:
@@ -85,7 +87,6 @@ jobs:
           set -euo pipefail
 
           commit="$(git rev-parse HEAD)"
-          source_date_epoch="$(git show -s --format=%ct HEAD)"
           docker buildx build \
             --platform "$TARGET_PLATFORM" \
             --target release-binaries \
@@ -93,7 +94,6 @@ jobs:
             --build-arg "ZINDER_X86_64_CPU_BASELINE=x86-64-v3" \
             --build-arg "ZINDER_PASTA_ASM=1" \
             --cache-from "type=gha,scope=${BUILD_BASE_CACHE}" \
-            --build-arg "SOURCE_DATE_EPOCH=${source_date_epoch}" \
             --build-arg "ZINDER_BUILD_GIT_COMMIT=${commit}" \
             --output "type=local,dest=${RUNNER_TEMP}/binary-export" \
             --file deploy/Dockerfile \
@@ -219,7 +219,6 @@ jobs:
               --build-arg "ZINDER_X86_64_CPU_BASELINE=${CPU_BASELINE:-x86-64-v3}" \
               --build-arg "ZINDER_PASTA_ASM=${PASTA_ASM}" \
               --cache-from "type=gha,scope=${BUILD_BASE_CACHE}" \
-              --build-arg "SOURCE_DATE_EPOCH=${source_date_epoch}" \
               --build-arg "ZINDER_BUILD_GIT_COMMIT=${commit}" \
               --output "type=local,dest=${RUNNER_TEMP}/binary-export" \
               --file deploy/Dockerfile \

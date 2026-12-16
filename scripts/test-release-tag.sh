@@ -4,21 +4,23 @@ set -euo pipefail
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 validator="$repository_root/scripts/validate-release-tag.sh"
 dependency_requirement_validator="$repository_root/scripts/check-sdk-dependency-requirement.sh"
-workspace_version="$(
+workspace_metadata="$(
   cargo metadata \
     --format-version 1 \
     --no-deps \
-    --manifest-path "$repository_root/Cargo.toml" \
-    | jq -r '
-        .workspace_members as $workspace_members
-        | [
-            .packages[]
-            | select(.id as $id | $workspace_members | index($id))
-            | .version
-          ]
-        | unique
-        | if length == 1 then .[0] else error("workspace versions diverged") end
-      '
+    --manifest-path "$repository_root/Cargo.toml"
+)"
+workspace_version="$(
+  jq -r '
+      .workspace_members as $workspace_members
+      | [
+          .packages[]
+          | select(.id as $id | $workspace_members | index($id))
+          | .version
+        ]
+      | unique
+      | if length == 1 then .[0] else error("workspace versions diverged") end
+    ' <<< "$workspace_metadata"
 )"
 
 fail() {
@@ -68,6 +70,28 @@ if rejection="$(bash "$validator" "$long_tag" 2>&1)" \
   || [[ "$rejection" != *"the portable OCI image tag exceeds 128 characters"* ]]; then
   fail "a release tag too long for its portable image tag was not rejected"
 fi
+
+sdk_policy="$repository_root/scripts/check-sdk-package-policy.sh"
+expect_policy_rejected() {
+  local description="$1"
+  local expected_message="$2"
+  local metadata_filter="$3"
+  local rejection
+  if rejection="$(
+    bash "$sdk_policy" <(jq "$metadata_filter" <<< "$workspace_metadata") 2>&1
+  )" || [[ "$rejection" != *"$expected_message"* ]]; then
+    fail "SDK package policy admitted $description"
+  fi
+}
+
+bash "$sdk_policy" <(printf '%s\n' "$workspace_metadata") \
+  || fail "SDK package policy rejected the workspace metadata it was given"
+expect_policy_rejected "an SDK crate that is not publishable" \
+  "publishable catalog is" \
+  '(.packages[] | select(.name == "zinder-client") | .publish) = []'
+expect_policy_rejected "a publishable non-SDK crate" \
+  "non-SDK crates are publishable: zinder-runtime" \
+  '(.packages[] | select(.name == "zinder-runtime") | .publish) = null'
 
 bash "$dependency_requirement_validator" \
   "0.6.0-rc.1" \

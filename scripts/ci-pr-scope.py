@@ -32,7 +32,8 @@ RUNTIME_SMOKE = (
 PACKAGING = (
     *RUNTIME_SMOKE,
     "tools/**", "LICENSE", ".dockerignore", "deploy/Dockerfile",
-    "deploy/release-images.json", "deploy/systemd/native/**", ".github/actions/**",
+    "deploy/release-images.json", "deploy/systemd/native/**",
+    ".github/actions/buildkit-cargo-cache/**", ".github/actions/build-macos-release-binary/**",
     ".github/workflows/binary-archives.yml", ".github/workflows/release.yml",
     "scripts/build-release-binary-archive.sh", "scripts/release-binary-platform.sh",
     "scripts/check-release-binary-archive.sh", "scripts/test-release-binary-archive.sh",
@@ -54,6 +55,7 @@ NODES = (
     "crates/**", "services/**", ".config/nextest.toml", "deploy/systemd/**",
     "deploy/zakura/**", "deploy/zebra/**",
     ".github/workflows/live-tests.yml", ".github/workflows/parity-compat.yml",
+    ".github/actions/extract-nextest/**",
     "scripts/build-release-binary-archive.sh", "scripts/release-binary-platform.sh",
     "scripts/test-native-systemd-regtest.sh", "scripts/mine-live-regtest.sh",
     "scripts/test-light-wallet-qualification.sh", "scripts/generate-live-indexer-tls.sh",
@@ -78,6 +80,7 @@ POLICY_ONLY = (
     "scripts/test-changelog.sh", "scripts/test-release-tag.sh", "scripts/test-release-qualification.py",
     "scripts/test-deployment-admission.sh", "scripts/validate-deployment-admission.sh",
     "scripts/test-metric-names.py", "scripts/test-observability-rules.py", "scripts/test-mutations.sh",
+    "scripts/test-buildkit-cargo-cache-key.sh",
 )
 
 # The docs-site workflow builds and link-checks the site on every PR.

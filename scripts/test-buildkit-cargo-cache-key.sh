@@ -60,6 +60,79 @@ expect_invalid_key amd64 "$rust_version" ''
 expect_invalid_key amd64 stable shared
 expect_invalid_key amd64 "$rust_version"
 
+# Exercise the exact key independently of changes to the real workspace.
+python3 -I - "$action_dir/cache_key.py" "$rust_version" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+script, rust = sys.argv[1:]
+manifest = """
+[workspace]
+members = ["member"]
+[workspace.package]
+version = "1.0.0"
+[workspace.dependencies]
+member = { path = "member", version = "1.0.0" }
+rust-rocksdb = { version = "0.54.1", features = ["multi-threaded-cf"] }
+[profile.release]
+lto = "thin"
+"""
+member = """
+[package]
+name = "member"
+version.workspace = true
+[dependencies]
+rust-rocksdb.workspace = true
+"""
+lock = """
+[[package]]
+name = "member"
+version = "1.0.0"
+[[package]]
+name = "rust-rocksdb"
+version = "0.54.1"
+source = "registry+test"
+"""
+dockerfile = "FROM base AS source\nCOPY . .\nRUN cargo build --release\nFROM scratch AS release-binaries\n"
+
+
+def key(root, parent=manifest, child=member, packages=lock, docker=dockerfile):
+    (root / "Cargo.toml").write_text(parent)
+    (root / "member/Cargo.toml").write_text(child)
+    (root / "Cargo.lock").write_text(packages)
+    (root / "deploy/Dockerfile").write_text(docker)
+    output = subprocess.check_output(
+        [sys.executable, "-I", script, "amd64", rust, "shared"], cwd=root, text=True,
+    )
+    return dict(line.split("=", 1) for line in output.splitlines())
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "rust-toolchain.toml").touch()
+    (root / "member").mkdir()
+    (root / "deploy").mkdir()
+    baseline = key(root)
+    for reason, changed in {
+        "workspace feature": key(root, parent=manifest.replace('["multi-threaded-cf"]', '["rtti"]')),
+        "member dependency": key(root, child=member + 'rust-rocksdb.features = ["rtti"]\n'),
+        "member feature": key(root, child=member + '[features]\ndefault = ["rust-rocksdb/rtti"]\n'),
+        "build dependency": key(root, child=member + '[build-dependencies]\ncc = "1"\n'),
+        "release profile": key(root, parent=manifest + 'codegen-units = 1\n'),
+        "dependency update": key(root, packages=lock.replace("0.54.1", "0.54.2")),
+        "compiler flags": key(root, docker=dockerfile.replace("--release", "--release --features asm")),
+    }.items():
+        if changed["key"] == baseline["key"] or changed["restore-key"] != baseline["restore-key"]:
+            sys.exit(f"{reason} must change only the exact key")
+    (root / "member/lib.rs").touch()
+    if key(root, parent=manifest.replace("1.0.0", "1.0.1"), packages=lock.replace("1.0.0", "1.0.1")) != baseline:
+        sys.exit("a source edit or first-party version bump invalidated the cache")
+    if key(root, docker=dockerfile.replace("FROM base", "FROM other"))["restore-key"] == baseline["restore-key"]:
+        sys.exit("a build-base change must invalidate the restore prefix")
+PY
+
 action="${action_dir}/action.yml"
 [[ "$(grep -c 'inputs.cache-scope' "${action}")" -eq 1 ]] \
   || fail "only the key step may read inputs.cache-scope"

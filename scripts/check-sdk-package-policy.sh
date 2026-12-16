@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Callers that already hold this workspace's `cargo metadata --no-deps` output
+# may pass it as a file to avoid a second Cargo invocation.
+if [[ $# -gt 1 ]]; then
+  echo >&2 "usage: check-sdk-package-policy.sh [cargo-metadata-json]"
+  exit 2
+fi
+
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-metadata="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repository_root/Cargo.toml")"
+if [[ $# -eq 1 ]]; then
+  metadata="$(<"$1")"
+else
+  metadata="$(cargo metadata --format-version 1 --no-deps --manifest-path "$repository_root/Cargo.toml")"
+fi
 dependency_requirement_validator="$repository_root/scripts/check-sdk-dependency-requirement.sh"
 workspace_rust_version="$(
   sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' "$repository_root/Cargo.toml" \

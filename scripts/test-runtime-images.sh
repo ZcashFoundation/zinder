@@ -35,10 +35,8 @@ if [[ $# == 3 ]]; then
   )
 else
   commit="$(git rev-parse HEAD)"
-  epoch="$(git show -s --format=%ct HEAD)"
   build_args+=(
     --build-arg "ZINDER_BUILD_GIT_COMMIT=$commit"
-    --build-arg "SOURCE_DATE_EPOCH=$epoch"
     --build-arg "ZINDER_X86_64_CPU_BASELINE=x86-64-v3"
     --build-arg "ZINDER_PASTA_ASM=1"
   )

@@ -19,19 +19,13 @@ if [[ -z "$extracted" && -n "${NEXTEST_ARCHIVE_FILE:-}" ]]; then
     --list-type=binaries-only --message-format=json > /dev/null
 fi
 if [[ -n "$extracted" ]]; then
-  nextest=(cargo-nextest nextest)
-  reuse_build=(
-    --cargo-metadata "$extracted/target/nextest/cargo-metadata.json"
-    --binaries-metadata "$extracted/target/nextest/binaries-metadata.json"
-    --target-dir-remap "$extracted/target"
-    --workspace-remap "$PWD"
-  )
+  export NEXTEST_EXTRACTED="$extracted"
+  nextest_list=("$PWD/.github/actions/extract-nextest/archived-nextest" list)
 else
   cargo metadata --locked --format-version=1 > "$scratch/cargo.json"
   cargo nextest list --locked --workspace \
     --list-type=binaries-only --message-format=json > "$scratch/binaries.json"
-  nextest=(cargo nextest)
-  reuse_build=(--cargo-metadata "$scratch/cargo.json" --binaries-metadata "$scratch/binaries.json")
+  nextest_list=(cargo nextest list --cargo-metadata "$scratch/cargo.json" --binaries-metadata "$scratch/binaries.json")
 fi
 
 check_selectors() {
@@ -42,7 +36,7 @@ check_selectors() {
     | sort -u > "$scratch/selectors" || return 2
   local selector
   while IFS= read -r selector; do
-    "${nextest[@]}" list "${reuse_build[@]}" \
+    "${nextest_list[@]}" \
       --run-ignored=all --message-format=oneline "$@" -E "$selector" > "$scratch/matches" || return 2
     if [[ ! -s "$scratch/matches" ]]; then
       echo "$source: no listed test matches $selector" >&2
@@ -72,7 +66,7 @@ check_selectors scripts/test-light-wallet-qualification.sh --profile=ci-live
 # must reach the job that runs its engine. Each lane is listed with the
 # selection arguments of the `ci-pr` step that runs it.
 conformance=scripts/check-read-conformance-selection.py
-"${nextest[@]}" list "${reuse_build[@]}" --color=never --message-format=oneline \
+"${nextest_list[@]}" --color=never --message-format=oneline \
   --run-ignored=all --ignore-default-filter > "$scratch/inventory"
 for lane in ci ci-postgres; do
   python3 -B "$conformance" lane-args .github/workflows/ci-pr.yml "$lane" > "$scratch/$lane.args"
@@ -80,7 +74,7 @@ for lane in ci ci-postgres; do
   while IFS= read -r -d '' argument; do
     lane_args+=("$argument")
   done < "$scratch/$lane.args"
-  "${nextest[@]}" list "${reuse_build[@]}" --color=never --message-format=oneline "${lane_args[@]}" \
+  "${nextest_list[@]}" --color=never --message-format=oneline "${lane_args[@]}" \
     > "$scratch/$lane"
 done
 check=(python3 -B "$conformance" check --suite-root services/zinder-query/tests/integration/read_conformance)

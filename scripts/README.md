@@ -11,7 +11,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-read-conformance-selection.py](check-read-conformance-selection.py) | Lists each read conformance lane with the arguments of the `ci-pr` step that runs it, and rejects a shared case an engine lacks, an empty required family, or a case its lane omits or another lane selects |
 | [check-native-proto-closure.sh](check-native-proto-closure.sh) | Verifies the native `zinder-proto` descriptor closure has no missing or drifting imports |
 | [check-sdk-dependency-requirement.sh](check-sdk-dependency-requirement.sh) | Checks dependency requirements for publishable SDK crates |
-| [check-sdk-package-policy.sh](check-sdk-package-policy.sh) | Enforces MSRV, metadata, and workspace policy for publishable SDK crates |
+| [check-sdk-package-policy.sh](check-sdk-package-policy.sh) | Checks publishable SDK crates against MSRV and package policy. Accepts an existing Cargo metadata file or reads the workspace directly. |
 | [check-zcash-upstream-alignment.sh](check-zcash-upstream-alignment.sh) | Checks pinned `zebra-chain`, `librustzcash` crate cohort, and Zebra/Zakura digests |
 | [generate-api-artifacts.sh](generate-api-artifacts.sh) | Builds API artifacts and packages the versioned archive when given a release tag |
 | [check-api-artifact.sh](check-api-artifact.sh) | Compares an API archive with its source and runs Buf and protoc from a standalone extraction |
@@ -25,7 +25,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
-| [test-buildkit-cargo-cache-key.sh](test-buildkit-cargo-cache-key.sh) | Checks that native and portable builds use distinct Cargo cache keys and restore prefixes |
+| [test-buildkit-cargo-cache-key.sh](test-buildkit-cargo-cache-key.sh) | Checks that CPU baselines have separate restore prefixes and that dependency, feature, release profile, and build changes invalidate exact cache hits |
 | [test-canonical-storage-defaults.py](test-canonical-storage-defaults.py) | Tests canonical storage configuration defaults and `data_dir` path derivation |
 | [test-ci-pr-scope.py](test-ci-pr-scope.py) | Checks selection against merge commits, shallow checkouts, release preparation, and main pushes |
 | [test-release-qualification.py](test-release-qualification.py) | Tests release qualification with simulated workflow runs, attempts, and job results |

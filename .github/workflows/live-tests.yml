@@ -56,12 +56,61 @@ env:
   PROTOC: /does/not/exist
 
 jobs:
-  regtest:
-    name: live regtest (${{ matrix.node }}${{ matrix.burst && ', NU7 burst' || '' }})
+  build-regtest:
+    name: build live tests (${{ matrix.suite }})
     if: |
       github.event_name == 'pull_request' || github.event_name == 'push'
         || github.event_name == 'workflow_dispatch' && inputs.network == 'zcash-regtest'
         || (github.event_name == 'schedule' && github.event.schedule == '17 2 * * *')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [regular, burst]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: test
+          tools: cargo-nextest
+
+      # The default-feature workspace differs from both the all-feature CI
+      # tests and the package-only burst. Let nextest identify the binaries
+      # with live tests so new suites are included without a package list.
+      - name: Archive the live tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$SUITE" == burst ]]; then
+            selection=(-p zinder-compat-lightwalletd --lib)
+          else
+            filter="$(cargo nextest list --locked --workspace --profile ci-live --run-ignored=all \
+              --message-format json | jq -er '
+                [.["rust-suites"][] | select(any(.testcases[]; .["filter-match"].status == "matches"))
+                  | "binary_id(=\(.["binary-id"]))"] | select(length > 0) | join(" | ")')"
+            selection=(--workspace -E "$filter")
+          fi
+          cargo nextest archive --locked "${selection[@]}" --profile ci-live \
+            --archive-file "$RUNNER_TEMP/live.tar.zst" --zstd-level 1
+
+      - name: Upload the live tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-${{ matrix.suite }}
+          path: ${{ runner.temp }}/live.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  regtest:
+    name: live regtest (${{ matrix.node }}${{ matrix.burst && ', NU7 burst' || '' }})
+    needs: build-regtest
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -95,28 +144,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust
-        uses: ./.github/actions/setup-rust
-        with:
-          cache-key: test
-          tools: cargo-nextest
+      - name: Install cargo-nextest
+        run: scripts/install-ci-tool.sh cargo-nextest
 
-      # The live tests compile while the node starts and mines. The wait step
-      # below fails the job if this build failed.
-      - name: Start compiling the live tests
-        env:
-          NU7_BURST: ${{ matrix.burst }}
-        run: |
-          # The inner shell expands its own variables.
-          # shellcheck disable=SC2016
-          nohup bash -c '
-            if [[ "$NU7_BURST" == true ]]; then
-              cargo nextest run --locked -p zinder-compat-lightwalletd --profile=ci-live --no-run
-            else
-              cargo nextest run --locked --workspace --profile=ci-live --no-run
-            fi
-            echo "$?" > "$RUNNER_TEMP/live-build.status"
-          ' > "$RUNNER_TEMP/live-build.log" 2>&1 < /dev/null &
+      - name: Download the live tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: live-${{ matrix.burst && 'burst' || 'regular' }}
+          path: ${{ runner.temp }}
+
+      - name: Extract the live tests
+        uses: ./.github/actions/extract-nextest
+        with:
+          archive: ${{ runner.temp }}/live.tar.zst
 
       # Zebra runs as a step rather than a service container because its
       # Regtest activation heights and funding streams come from a mounted
@@ -233,20 +273,6 @@ jobs:
       - name: Advance regtest chain to a testable height
         run: scripts/mine-live-regtest.sh "${ZINDER_NODE__JSON_RPC_ADDR}" 120
 
-      - name: Wait for the live tests to compile
-        timeout-minutes: 30
-        run: |
-          for _ in $(seq 1 360); do
-            [[ -f "$RUNNER_TEMP/live-build.status" ]] && break
-            sleep 5
-          done
-          cat "$RUNNER_TEMP/live-build.log"
-          if [[ ! -f "$RUNNER_TEMP/live-build.status" ]]; then
-            echo "::error::The live tests did not finish compiling within 30 minutes"
-            exit 1
-          fi
-          exit "$(cat "$RUNNER_TEMP/live-build.status")"
-
       - name: Measure the NU7 resubmission burst against regtest
         if: matrix.burst
         env:
@@ -254,7 +280,7 @@ jobs:
           ZINDER_TEST_NU7_BURST_REPORT: ${{ matrix.node == 'zebra' && '1' || '0' }}
           RUST_LOG: ${{ matrix.node == 'zebra' && 'info' || 'warn' }}
         run: |
-          cargo nextest run --locked -p zinder-compat-lightwalletd --profile=ci-live \
+          archived-nextest run --profile=ci-live \
             --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
 
       # The activation test runs first and alone: it broadcasts below NU7,
@@ -263,13 +289,13 @@ jobs:
       - name: Run the NU7 activation test against regtest
         if: '!matrix.burst'
         run: |
-          cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
+          archived-nextest run --profile=ci-live --run-ignored=all \
             -E 'test(/^live::nu7_activation::/)'
 
       - name: Replay wallet handshakes across NU7
         if: '!matrix.burst'
         run: |
-          cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
+          archived-nextest run --profile=ci-live --run-ignored=all \
             -E 'test(/^live::wallet_handshake::/)'
 
       - name: Smoke-test the native systemd installation
@@ -277,17 +303,9 @@ jobs:
         timeout-minutes: 8
         run: |
           scripts/install-ci-tool.sh grpcurl
-          # `cargo nextest run --locked --workspace --profile=ci-live --no-run`
-          # above already compiles `target/debug/zinder` for `services/zinder`'s
-          # integration tests; reusing it avoids a redundant `cargo build -p zinder`
-          # under a different feature set.
-          if [[ ! -x target/debug/zinder ]]; then
-            echo "::error::Expected target/debug/zinder from the live-test build"
-            exit 1
-          fi
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
-          install -D -m 0755 target/debug/zinder "$scratch/bin/zinder"
+          install -D -m 0755 "$NEXTEST_EXTRACTED/target/debug/zinder" "$scratch/bin/zinder"
           scripts/build-release-binary-archive.sh \
             --binaries "$scratch/bin" --output "$scratch" \
             --version 0.0.0-ci --tag v0.0.0-ci --commit "$(git rev-parse HEAD)" \
@@ -308,7 +326,7 @@ jobs:
             export ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH="${INDEXER_TLS_CLIENT_CERT_PATH}"
             export ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH="${INDEXER_TLS_CLIENT_KEY_PATH}"
           fi
-          cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
+          archived-nextest run --profile=ci-live --run-ignored=all \
             -E 'test(/^live::/) and not test(/^live::nu7_(activation|burst)::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
 
       - name: Run the node restart test against regtest
@@ -329,7 +347,7 @@ jobs:
             export ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH="${INDEXER_TLS_CLIENT_KEY_PATH}"
           fi
           sleep 6
-          cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
+          archived-nextest run --profile=ci-live --run-ignored=all \
             -E 'test(streaming_source_recovers_after_zebra_indexer_restart)'
 
       - name: Dump node logs on failure

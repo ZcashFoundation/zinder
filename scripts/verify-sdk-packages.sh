@@ -8,7 +8,7 @@ metadata="$(cargo metadata --format-version 1 --no-deps)"
 version="$(jq -r '.packages[] | select(.name == "zinder-core") | .version' <<< "$metadata")"
 target_dir="$(jq -r '.target_directory' <<< "$metadata")"
 
-scripts/check-sdk-package-policy.sh
+scripts/check-sdk-package-policy.sh <(printf '%s\n' "$metadata")
 python3 -B scripts/check-dependency-boundary.py
 
 for package_name in "${packages[@]}"; do

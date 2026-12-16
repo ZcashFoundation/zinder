@@ -417,33 +417,10 @@ jobs:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive
 
-      # `archived-nextest <list|run> ...` runs nextest against the extracted
-      # archive without extracting it again.
       - name: Extract the test archive
-        run: |
-          set -euo pipefail
-          archive="${RUNNER_TEMP}/nextest-archive"
-          extracted="${RUNNER_TEMP}/nextest-extracted"
-          mkdir -p "${extracted}" "${RUNNER_TEMP}/bin"
-          chmod +x "${archive}/wallet-reader-fixture"
-          cargo-nextest nextest list --archive-file "${archive}/nextest.tar.zst" \
-            --extract-to "${extracted}" --workspace-remap "${GITHUB_WORKSPACE}" \
-            --list-type=binaries-only >/dev/null
-          cat > "${RUNNER_TEMP}/bin/archived-nextest" <<EOF
-          #!/usr/bin/env bash
-          set -euo pipefail
-          command=\$1
-          shift
-          exec cargo-nextest nextest "\${command}" \\
-            --cargo-metadata "${extracted}/target/nextest/cargo-metadata.json" \\
-            --binaries-metadata "${extracted}/target/nextest/binaries-metadata.json" \\
-            --target-dir-remap "${extracted}/target" \\
-            --workspace-remap "${GITHUB_WORKSPACE}" \\
-            "\$@"
-          EOF
-          chmod +x "${RUNNER_TEMP}/bin/archived-nextest"
-          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
-          echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"
+        uses: ./.github/actions/extract-nextest
+        with:
+          archive: ${{ runner.temp }}/nextest-archive/nextest.tar.zst
 
       - name: Check configured nextest selectors
         shell: bash
@@ -451,6 +428,7 @@ jobs:
 
       - name: Verify paired wallet reader measurement
         run: |
+          chmod +x "${RUNNER_TEMP}/nextest-archive/wallet-reader-fixture"
           python3 -B scripts/test-wallet-reader-comparison.py \
             --reader "${NEXTEST_EXTRACTED}/target/debug/zinder" \
             --bench "${NEXTEST_EXTRACTED}/target/debug/zinder-bench" \

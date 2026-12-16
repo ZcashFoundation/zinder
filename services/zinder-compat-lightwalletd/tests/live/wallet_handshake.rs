@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use eyre::{Result, WrapErr as _, ensure};
 use tokio::{net::TcpListener, process::Command};
@@ -66,8 +66,7 @@ async fn wallets_accept_the_server_across_activation() -> Result<()> {
     // finish mining it using the same helper as the Regtest live lane.
     let last_height = NU7_ACTIVATION + 1;
     if source.tip_id().await?.height < BlockHeight::new(last_height) {
-        let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/mine-live-regtest.sh");
+        let script = zinder_testkit::manifest_dir!().join("../../scripts/mine-live-regtest.sh");
         let status = Command::new(script)
             .arg(&env.target.json_rpc_addr)
             .arg(last_height.to_string())
