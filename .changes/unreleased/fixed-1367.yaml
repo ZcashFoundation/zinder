@@ -1,0 +1,7 @@
+kind: fixed
+body: A store whose settled segment index lost a sealed stride is now refused at open with SealedSegmentNotIndexed, instead of serving unpruned live-tail rows or deleting the segment files during primary recovery.
+time: 2026-12-16T08:26:11Z
+custom:
+    Bump: patch
+    PR: "1367"
+    Upgrade: compatible
