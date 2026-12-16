@@ -33,6 +33,7 @@ enum Work {
     Resume,
     PrepareRebuild,
     RebuildDerived,
+    PromoteDerived,
     FinishRecordedStep,
 }
 
@@ -169,16 +170,19 @@ impl<'a> Report<'a> {
         report
     }
 
-    /// Describes pending or blocked work. Derived-store work also reports
-    /// what its rebuild needs, even when another actor performs it.
+    /// Describes pending or blocked work. Derived-store work that builds
+    /// data, or provisions a generation for it, also reports what the
+    /// rebuild needs, even when another actor performs it. Finishing the
+    /// promotion of finished data needs none of it.
     fn describe(&mut self, work: &'a SchemaWork, requirements: Option<&'a RebuildRequirements>) {
-        if !matches!(work, SchemaWork::Upgrade(_)) {
+        if !matches!(work, SchemaWork::Upgrade(_) | SchemaWork::PromoteDerived(_)) {
             self.rebuild_requirements = requirements;
         }
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
+            SchemaWork::PromoteDerived(header) => (Work::PromoteDerived, Target::from(*header)),
             SchemaWork::Upgrade(plan) => {
                 self.plan = Some(Plan::from(plan));
                 (

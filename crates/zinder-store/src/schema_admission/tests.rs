@@ -3,12 +3,12 @@
 use zinder_core::Network;
 
 use crate::schema_admission::{
-    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, Estimate,
-    GenerationObservation, HeaderDefect, JournalConflict, JournalState, MigrationJournal,
+    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
+    Estimate, GenerationObservation, HeaderDefect, JournalConflict, JournalState, MigrationJournal,
     MigrationStep, ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RefusalReason,
     Remedy, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion,
-    SchemaWork, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
-    StoreObservation, UpgradePlan,
+    SchemaWork, StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader,
+    StoreIdentity, StoreObservation, UpgradePlan,
 };
 
 type TestResult<T = ()> = Result<T, String>;
@@ -262,9 +262,11 @@ fn declarations_reject_gaps_lowered_floors_and_invalid_progress() -> TestResult 
     for (binary, floor, steps) in [
         (3, 2, canonical_steps()?), // last floor differs from the fresh floor
         (4, 4, canonical_steps()?), // the chain stops below the binary
-        (3, 3, vec![step(1, 2, 1)?, step(3, 4, 4)?]), // a gap
-        (3, 2, vec![step(1, 2, 2)?, step(2, 3, 1)?]), // a lowered floor
-        (1, 2, Vec::new()),         // a fresh floor above the schema
+        // Each case below breaks only the rule it names: the chain still ends
+        // at the binary's schema with its fresh floor.
+        (4, 4, vec![step(1, 2, 1)?, step(3, 4, 4)?]), // a gap
+        (3, 1, vec![step(1, 2, 2)?, step(2, 3, 1)?]), // a lowered floor
+        (1, 2, Vec::new()),                           // a fresh floor above the schema
     ] {
         assert_eq!(
             SchemaSupport::new(
@@ -1389,7 +1391,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
         r#""command":null,"work":"upgrade","target":{"schema":2,"compat_floor":1},"#,
         r#""plan":{"steps":[{"from":1,"to":2,"compat_floor":1,"checksum":""#,
         "0202020202020202020202020202020202020202020202020202020202020202",
-        r#"","space_bytes":4096,"duration_seconds":null,"required_inputs":["node"]}],"#,
+        r#"","compatibility":"blocking","space_bytes":4096,"duration_seconds":null,"required_inputs":["node"]}],"#,
         r#""space_bytes":4096,"downtime_seconds":null,"required_inputs":["node"]},"#,
         r#""rebuild_requirements":null,"unmet":null,"remedy":null,"refusal":null}"#,
     ]
@@ -1422,7 +1424,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
         r#""command":null,"work":"upgrade","target":{"schema":2,"compat_floor":1},"#,
         r#""plan":{"steps":[{"from":1,"to":2,"compat_floor":1,"checksum":""#,
         "0202020202020202020202020202020202020202020202020202020202020202",
-        r#"","space_bytes":4096,"duration_seconds":null,"required_inputs":["node"]}],"#,
+        r#"","compatibility":"blocking","space_bytes":4096,"duration_seconds":null,"required_inputs":["node"]}],"#,
         r#""space_bytes":4096,"downtime_seconds":null,"required_inputs":["node"]},"#,
         r#""rebuild_requirements":null,"unmet":[{"code":"INSUFFICIENT_SPACE","remedy":"free_space","#,
         r#""required_bytes":4096,"available_bytes":1}],"remedy":"free_space","#,
@@ -2004,49 +2006,70 @@ fn assert_superseded_writer_never_finishes(
 
 /// Every way a staged generation can be damaged or contradict the active
 /// one, with the cause it is refused with.
+///
+/// A READY stage is damaged only on PostgreSQL, whose promotion marks it
+/// READY and switches the pointer in one transaction; on `RocksDB` it is an
+/// interrupted promotion, damaged only when it is not newer than the active
+/// generation or carries a journal.
 fn damaged_stages(
+    engine: StoreEngine,
     identity: StoreIdentity,
 ) -> TestResult<Vec<(GenerationObservation, RebuildCause)>> {
     let stage = unfinished(header(identity, 2, 2)?);
+    let ready = stage.with_rebuild(RebuildState::Absent);
     let defect = HeaderDefect::Length { found: 3 };
-    Ok(vec![
-        (
-            stage.with_rebuild(RebuildState::Unreadable),
-            RebuildCause::UnreadableReadiness,
-        ),
-        (
-            stage.with_journal(JournalState::Unreadable),
-            RebuildCause::UnexpectedJournal,
-        ),
-        (
-            stage.with_journal(JournalState::Recorded(journal(1, 2, 1)?)),
-            RebuildCause::UnexpectedJournal,
-        ),
-        (
-            stage.with_rebuild(RebuildState::Absent),
-            RebuildCause::ReadyStagedGeneration,
-        ),
-        (
-            unfinished(header(identity, 1, 1)?),
-            RebuildCause::StagedNotNewer,
-        ),
-        (
-            GenerationObservation::new(StoreContents::Empty).with_rebuild(RebuildState::Unfinished),
-            RebuildCause::MissingHeader,
-        ),
-        (
-            GenerationObservation::new(StoreContents::InvalidHeader { defect }),
-            RebuildCause::InvalidHeader { defect },
-        ),
-        (
-            GenerationObservation::new(StoreContents::PreBaseline),
-            RebuildCause::PreBaseline,
-        ),
-        (
-            GenerationObservation::new(StoreContents::Unrecognized),
-            RebuildCause::Unrecognized,
-        ),
-    ])
+    let ready_cases = match engine {
+        StoreEngine::Postgres => vec![(ready, RebuildCause::ReadyStagedGeneration)],
+        StoreEngine::RocksDb => vec![
+            (
+                GenerationObservation::new(StoreContents::Header(header(identity, 1, 1)?)),
+                RebuildCause::StagedNotNewer,
+            ),
+            (
+                ready.with_journal(JournalState::Recorded(journal(1, 2, 1)?)),
+                RebuildCause::UnexpectedJournal,
+            ),
+        ],
+    };
+    Ok([
+        ready_cases,
+        vec![
+            (
+                stage.with_rebuild(RebuildState::Unreadable),
+                RebuildCause::UnreadableReadiness,
+            ),
+            (
+                stage.with_journal(JournalState::Unreadable),
+                RebuildCause::UnexpectedJournal,
+            ),
+            (
+                stage.with_journal(JournalState::Recorded(journal(1, 2, 1)?)),
+                RebuildCause::UnexpectedJournal,
+            ),
+            (
+                unfinished(header(identity, 1, 1)?),
+                RebuildCause::StagedNotNewer,
+            ),
+            (
+                GenerationObservation::new(StoreContents::Empty)
+                    .with_rebuild(RebuildState::Unfinished),
+                RebuildCause::MissingHeader,
+            ),
+            (
+                GenerationObservation::new(StoreContents::InvalidHeader { defect }),
+                RebuildCause::InvalidHeader { defect },
+            ),
+            (
+                GenerationObservation::new(StoreContents::PreBaseline),
+                RebuildCause::PreBaseline,
+            ),
+            (
+                GenerationObservation::new(StoreContents::Unrecognized),
+                RebuildCause::Unrecognized,
+            ),
+        ],
+    ]
+    .concat())
 }
 
 /// A damaged staged generation refuses only the roles that depend on it.
@@ -2059,7 +2082,7 @@ fn damaged_staged_generations_refuse_only_the_roles_that_depend_on_them() -> Tes
     for engine in ENGINES {
         for identity in DERIVED {
             let active = header(identity, 1, 1)?;
-            for (stage, cause) in damaged_stages(identity)? {
+            for (stage, cause) in damaged_stages(engine, identity)? {
                 let reason = RefusalReason::StagedGenerationUnusable { cause };
                 let beside_ready = StoreObservation::new(StoreContents::Header(active))
                     .with_staged_generation(stage);
@@ -2141,9 +2164,10 @@ fn a_ready_active_floor_refuses_an_older_binary_whatever_is_staged() -> TestResu
             let mut stages = vec![
                 unfinished(header(identity, 3, 3)?),
                 unfinished(header(identity, 3, 1)?),
+                GenerationObservation::new(StoreContents::Header(header(identity, 3, 1)?)),
             ];
             stages.extend(
-                damaged_stages(identity)?
+                damaged_stages(engine, identity)?
                     .into_iter()
                     .map(|(stage, _)| stage),
             );
@@ -2418,6 +2442,695 @@ fn rebuild_requirements_are_reported_without_blocking_owner_work() -> TestResult
         let canonical_open = AdmissionContext::new(canonical_v3(engine)?, NETWORK)
             .assess(StoreObservation::new(canonical(3, 3)?));
         assert_eq!(canonical_open.rebuild_requirements(), None);
+    }
+    Ok(())
+}
+
+/// Every serving and acting role assessed with what each would do; no
+/// role may open or perform work.
+fn assert_no_role_opens_or_acts(assessment: &SchemaAssessment, label: &str) {
+    for role in SERVING_ROLES {
+        assert!(
+            matches!(assessment.disposition(role), Disposition::Refuse(_)),
+            "{label} {role:?}: {:?}",
+            assessment.disposition(role)
+        );
+    }
+}
+
+/// A canonical journal that cannot prove its state stops every role.
+///
+/// The PostgreSQL engine reports a missing or contradictory canonical
+/// ledger as an unreadable journal. Whatever the header says, a store the
+/// binary would open, upgrade, or open with newer additions is refused with
+/// `recover_journal` before any schema comparison or plan, on both engines
+/// and with or without an owner job, measured space, or inputs. Identity and
+/// network still take precedence.
+#[test]
+fn an_unreadable_journal_refuses_before_any_open_or_plan() -> TestResult {
+    for engine in ENGINES {
+        let binary = canonical_v3(engine)?;
+        let mut contexts = engine_contexts(&binary, engine);
+        contexts.push(
+            AdmissionContext::new(binary, NETWORK)
+                .with_free_bytes(u64::MAX)
+                .with_available_inputs([RequiredInput::Node, RequiredInput::CanonicalStore]),
+        );
+        for context in &contexts {
+            // Matching, older with a plan, older at the plan's start, and
+            // newer but admitted: each would open or upgrade without the
+            // ledger.
+            for (store, floor) in [(3, 3), (2, 1), (1, 1), (4, 3)] {
+                let found = canonical(store, floor)?;
+                assert!(
+                    matches!(
+                        context.assess(StoreObservation::new(found)).decision(),
+                        AdmissionDecision::Open(_) | AdmissionDecision::Pending { .. }
+                    ),
+                    "{engine:?} S={store}: a valid ledger opens or plans"
+                );
+                let assessment = context
+                    .assess(StoreObservation::new(found).with_journal(JournalState::Unreadable));
+                assert_eq!(
+                    assessment.decision(),
+                    &AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                        cause: JournalConflict::Unreadable,
+                        journal: None,
+                    }),
+                    "{engine:?} S={store} F={floor}"
+                );
+                assert_refused_everywhere(
+                    &assessment,
+                    ReasonCode::MigrationInProgress,
+                    Remedy::RecoverJournal,
+                );
+                assert_no_role_opens_or_acts(&assessment, &format!("{engine:?} S={store}"));
+                let document = json(&assessment)?;
+                assert!(
+                    document.contains(concat!(
+                        r#""journal":{"state":"unreadable"},"rebuild":{"state":"absent"},"#,
+                        r#""staged":null,"outcome":"refused","code":"MIGRATION_IN_PROGRESS","#,
+                        r#""actor":null,"command":null,"work":null,"target":null,"plan":null,"#
+                    )),
+                    "{document}"
+                );
+            }
+            let testnet = StoreHeader::new(
+                StoreIdentity::Canonical,
+                Network::ZcashTestnet,
+                schema(3),
+                schema(3),
+            )
+            .ok_or("invalid header")?;
+            for (found, code) in [
+                (
+                    header(StoreIdentity::Wallet, 3, 3)?,
+                    ReasonCode::StoreIdentityMismatch,
+                ),
+                (testnet, ReasonCode::ChainEpochNetworkMismatch),
+            ] {
+                let assessment = context.assess(
+                    StoreObservation::new(StoreContents::Header(found))
+                        .with_journal(JournalState::Unreadable),
+                );
+                assert_refused_everywhere(&assessment, code, Remedy::CheckStorePath);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ready(header: StoreHeader) -> GenerationObservation {
+    GenerationObservation::new(StoreContents::Header(header))
+}
+
+/// A `RocksDB` writer finishes a promotion a crash interrupted.
+///
+/// The writer marks the staged store READY durably before it switches the
+/// active-set pointer, so a READY staged store at exactly the writer's
+/// schema is promoted, not rebuilt: its rebuild inputs and space are not
+/// required, even in a process that lacks them. Readers keep serving a
+/// READY active generation that admits them and otherwise wait, an older
+/// binary the staged floor admits is blocked, a floor that excludes the
+/// binary refuses, and a stage older than the binary is replaced.
+#[test]
+fn rocksdb_finishes_an_interrupted_promotion_without_rebuilding() -> TestResult {
+    for identity in DERIVED {
+        let active = header(identity, 1, 1)?;
+        let staged = header(identity, 2, 2)?;
+        for active_generation in [ready(active), unfinished(active)] {
+            let pair =
+                StoreObservation::from(active_generation).with_staged_generation(ready(staged));
+            for context in [
+                derived_context(StoreEngine::RocksDb, identity, 2, 2)?,
+                short_rebuild_context(StoreEngine::RocksDb, identity, 2)?,
+            ] {
+                let assessment = context.assess(pair);
+                let work = SchemaWork::PromoteDerived(staged);
+                assert_eq!(
+                    assessment.decision(),
+                    &AdmissionDecision::Pending {
+                        actor: Actor::StoreWriter,
+                        work: work.clone(),
+                    },
+                    "{identity:?} {pair:?}"
+                );
+                for role in [AdmissionRole::Writer, AdmissionRole::SchemaOwner] {
+                    assert_eq!(
+                        assessment.disposition(role),
+                        Disposition::Perform(work.clone())
+                    );
+                }
+                assert_eq!(
+                    assessment.disposition(AdmissionRole::Reader),
+                    Disposition::Wait(ReasonCode::RebuildRequired)
+                );
+                assert_eq!(
+                    assessment.disposition(AdmissionRole::Inspector),
+                    Disposition::Report
+                );
+                let document = json(&assessment)?;
+                assert!(
+                    document.contains(concat!(
+                        r#""outcome":"pending","code":"REBUILD_REQUIRED","actor":"store_writer","#,
+                        r#""command":null,"work":"promote_derived","#,
+                        r#""target":{"schema":2,"compat_floor":2},"plan":null,"#,
+                        r#""rebuild_requirements":null,"unmet":null,"remedy":null,"refusal":null}"#
+                    )),
+                    "{document}"
+                );
+            }
+        }
+        assert_ready_stage_edges(identity, active, staged)?;
+    }
+    Ok(())
+}
+
+/// Every binary other than the staged schema's writer, beside a READY
+/// `RocksDB` stage, and the same pair on PostgreSQL.
+fn assert_ready_stage_edges(
+    identity: StoreIdentity,
+    active: StoreHeader,
+    staged: StoreHeader,
+) -> TestResult {
+    let beside_ready =
+        StoreObservation::new(StoreContents::Header(active)).with_staged_generation(ready(staged));
+    let serving = derived_context(StoreEngine::RocksDb, identity, 1, 1)?.assess(beside_ready);
+    for role in SERVING_ROLES {
+        assert!(
+            matches!(serving.disposition(role), Disposition::Open(admitted) if admitted.store() == active),
+            "{identity:?} {role:?}: the active generation keeps serving"
+        );
+    }
+    let stale = derived_context(StoreEngine::RocksDb, identity, 3, 3)?.assess(beside_ready);
+    assert_eq!(
+        stale.disposition(AdmissionRole::Writer),
+        Disposition::Perform(SchemaWork::RebuildDerived(header(identity, 3, 3)?)),
+        "{identity:?}: a stage older than the binary is replaced"
+    );
+    let newer = StoreObservation::new(StoreContents::Header(active))
+        .with_staged_generation(ready(header(identity, 3, 2)?));
+    let older = derived_context(StoreEngine::RocksDb, identity, 2, 2)?.assess(newer);
+    assert_eq!(
+        older.decision(),
+        &AdmissionDecision::Blocked {
+            actor: Actor::StoreWriter,
+            work: SchemaWork::PromoteDerived(header(identity, 3, 2)?),
+            unmet: vec![RefusalReason::RebuildUnfinished {
+                rebuild_schema: schema(3),
+            }],
+        }
+    );
+    assert_eq!(
+        refusal(&older.disposition(AdmissionRole::Writer)).map(RefusalReason::remedy),
+        Some(Remedy::RunRebuildSchema)
+    );
+    assert_eq!(
+        older.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::RebuildRequired)
+    );
+    let excluding = StoreObservation::new(StoreContents::Header(active))
+        .with_staged_generation(ready(header(identity, 3, 3)?));
+    assert_refused_everywhere(
+        &derived_context(StoreEngine::RocksDb, identity, 2, 2)?.assess(excluding),
+        ReasonCode::StoreNewerThanBinary,
+        Remedy::UseCompatibleBinary,
+    );
+    // PostgreSQL promotes in one transaction, so its READY stage is
+    // contradictory wherever it is observed.
+    let postgres = derived_context(StoreEngine::Postgres, identity, 2, 2)?;
+    assert_refused_everywhere(
+        &postgres.assess(beside_ready),
+        ReasonCode::RebuildRequired,
+        Remedy::RetireStagedGeneration,
+    );
+    Ok(())
+}
+
+fn online_journal(from: u16, to: u16, floor: u16) -> TestResult<MigrationJournal> {
+    Ok(journal(from, to, floor)?.with_compatibility(StepCompatibility::Online))
+}
+
+fn serving_admission(
+    context: &AdmissionContext,
+    store: StoreContents,
+) -> TestResult<AdmittedSchema> {
+    let disposition = context
+        .assess(StoreObservation::new(store))
+        .disposition(AdmissionRole::Reader);
+    if let Disposition::Open(admitted) = disposition {
+        Ok(admitted)
+    } else {
+        Err(format!("expected an open, got {disposition:?}"))
+    }
+}
+
+/// A reader already serving a step's source keeps serving an online step.
+///
+/// Only a journal that records the step as online, on the unchanged header
+/// the reader was admitted at, with a finished step that still admits the
+/// reader, lets it continue. New opens wait, the actor still refuses or
+/// waits as before, and inspection reports. A blocking journal with an
+/// unchanged floor, a floor the finished step raises above the reader, a
+/// changed header, and an unreadable or contradictory journal all fall
+/// back to the new-open disposition.
+#[test]
+fn an_admitted_reader_keeps_serving_through_an_online_step() -> TestResult {
+    for engine in ENGINES {
+        let binary = support(engine, StoreIdentity::Canonical, 2, 1, vec![step(1, 2, 1)?])?;
+        for context in engine_contexts(&binary, engine) {
+            let source = canonical(2, 1)?;
+            let admitted = serving_admission(&context, source)?;
+            let online = context.assess(journaled(source, online_journal(2, 3, 1)?));
+            assert_eq!(
+                online.disposition(AdmissionRole::Reader),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{engine:?}: a new open waits"
+            );
+            assert_eq!(
+                online.serving_reader_disposition(admitted),
+                Disposition::Open(admitted),
+                "{engine:?}: the serving reader continues"
+            );
+            let actor = match engine {
+                StoreEngine::RocksDb => AdmissionRole::Writer,
+                StoreEngine::Postgres => AdmissionRole::SchemaOwner,
+            };
+            assert_eq!(
+                refusal(&online.disposition(actor)).map(RefusalReason::remedy),
+                Some(Remedy::ResolveRecordedStep)
+            );
+            assert_eq!(
+                online.disposition(AdmissionRole::Inspector),
+                Disposition::Report
+            );
+            let document = json(&online)?;
+            assert!(
+                document.contains(r#""compatibility":"online","progress":null}"#),
+                "{document}"
+            );
+
+            let fallbacks = [
+                journaled(source, journal(2, 3, 1)?),
+                journaled(source, online_journal(2, 3, 3)?),
+                journaled(canonical(2, 2)?, online_journal(2, 3, 2)?),
+                journaled(canonical(3, 1)?, online_journal(3, 4, 1)?),
+                journaled(source, online_journal(1, 2, 1)?),
+                journaled(source, online_journal(2, 4, 1)?),
+                StoreObservation::new(source).with_journal(JournalState::Unreadable),
+            ];
+            // A reader of another binary that the same header admitted is
+            // not this process's reader.
+            let baseline = AdmissionContext::new(
+                SchemaSupport::baseline(engine, StoreIdentity::Canonical),
+                NETWORK,
+            );
+            let other_binary = serving_admission(&baseline, source)?;
+            assert_eq!(
+                online.serving_reader_disposition(other_binary),
+                Disposition::Wait(ReasonCode::MigrationInProgress)
+            );
+            for observation in fallbacks {
+                let assessment = context.assess(observation);
+                assert_eq!(
+                    assessment.serving_reader_disposition(admitted),
+                    assessment.disposition(AdmissionRole::Reader),
+                    "{engine:?} {observation:?}"
+                );
+                assert_ne!(
+                    assessment.serving_reader_disposition(admitted),
+                    Disposition::Open(admitted),
+                    "{engine:?} {observation:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The release that declares an online step resumes only a journal that
+/// records the same class, so an engine that drops the class fails closed.
+#[test]
+fn a_step_resumes_only_a_journal_with_its_compatibility() -> TestResult {
+    for engine in ENGINES {
+        let online_step = step(2, 3, 1)?.with_compatibility(StepCompatibility::Online);
+        let binary = support(
+            engine,
+            StoreIdentity::Canonical,
+            3,
+            1,
+            vec![step(1, 2, 1)?, online_step],
+        )?;
+        let context = AdmissionContext::new(binary, NETWORK);
+        let store = canonical(2, 1)?;
+        let resumed = performed_plan(
+            context
+                .assess(journaled(store, online_journal(2, 3, 1)?))
+                .disposition(match engine {
+                    StoreEngine::RocksDb => AdmissionRole::Writer,
+                    StoreEngine::Postgres => AdmissionRole::SchemaOwner,
+                }),
+        )?;
+        assert_eq!(resumed.resumes(), Some(online_journal(2, 3, 1)?));
+        let unclassified = context.assess(journaled(store, journal(2, 3, 1)?));
+        assert_refused_everywhere(
+            &unclassified,
+            ReasonCode::MigrationInProgress,
+            Remedy::ResolveRecordedStep,
+        );
+
+        let blocking = AdmissionContext::new(
+            support(
+                engine,
+                StoreIdentity::Canonical,
+                3,
+                1,
+                vec![step(1, 2, 1)?, step(2, 3, 1)?],
+            )?,
+            NETWORK,
+        );
+        assert_refused_everywhere(
+            &blocking.assess(journaled(store, online_journal(2, 3, 1)?)),
+            ReasonCode::MigrationInProgress,
+            Remedy::ResolveRecordedStep,
+        );
+    }
+    Ok(())
+}
+
+/// An online step never changes the floor of the store it runs on.
+///
+/// A declaration whose online step would raise a floor is rejected: a first
+/// step whose floor is above its source schema, which no source floor can
+/// equal, and a later step whose floor differs from its predecessor's. A
+/// plan whose first online step would raise the observed store's floor,
+/// including a plan that starts partway along the chain, does not exist,
+/// while a blocking step still raises the floor.
+#[test]
+fn an_online_step_keeps_the_source_floor() -> TestResult {
+    let online = |from, to, floor| -> TestResult<MigrationStep> {
+        Ok(step(from, to, floor)?.with_compatibility(StepCompatibility::Online))
+    };
+    for (binary, floor, steps) in [
+        (2, 2, vec![online(1, 2, 2)?]), // above every source floor
+        (3, 2, vec![step(1, 2, 1)?, online(2, 3, 2)?]), // raises its predecessor's
+        (3, 3, vec![step(1, 2, 2)?, online(2, 3, 3)?]), // raises above the source
+    ] {
+        assert_eq!(
+            SchemaSupport::new(
+                StoreEngine::RocksDb,
+                StoreIdentity::Canonical,
+                schema(binary),
+                schema(floor),
+                steps
+            ),
+            None,
+            "B={binary} F={floor}"
+        );
+    }
+    for engine in ENGINES {
+        // Blocking 1 -> 2 raises the floor to 2; online 2 -> 3 keeps it.
+        let binary = support(
+            engine,
+            StoreIdentity::Canonical,
+            3,
+            2,
+            vec![step(1, 2, 2)?, online(2, 3, 2)?],
+        )?;
+        for context in engine_contexts(&binary, engine) {
+            assert!(
+                matches!(
+                    assess(&context, canonical(1, 1)?).decision(),
+                    AdmissionDecision::Pending { .. }
+                ),
+                "{engine:?}: a blocking step raises the floor"
+            );
+            assert!(
+                matches!(
+                    assess(&context, canonical(2, 2)?).decision(),
+                    AdmissionDecision::Pending { .. }
+                ),
+                "{engine:?}: an online suffix keeps the floor"
+            );
+            assert_refused_everywhere(
+                &assess(&context, canonical(2, 1)?),
+                ReasonCode::MigrationRequired,
+                Remedy::ObtainMigrationPath,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A persisted journal that records an online step changing the header's
+/// floor contradicts the header.
+///
+/// It is refused with `recover_journal` before it is resumed or awaited, so
+/// neither its runner nor a reader already serving the header continues,
+/// including a reader whose binary the finished step would still admit.
+#[test]
+fn an_online_journal_that_changes_the_floor_is_refused() -> TestResult {
+    for engine in ENGINES {
+        let reader = support(engine, StoreIdentity::Canonical, 2, 1, vec![step(1, 2, 1)?])?;
+        let runner = support(
+            engine,
+            StoreIdentity::Canonical,
+            3,
+            2,
+            vec![
+                step(1, 2, 2)?,
+                step(2, 3, 2)?.with_compatibility(StepCompatibility::Online),
+            ],
+        )?;
+        let source = canonical(2, 1)?;
+        let raising = journaled(source, online_journal(2, 3, 2)?);
+        for binary in [&reader, &runner] {
+            for context in engine_contexts(binary, engine) {
+                let assessment = context.assess(raising);
+                assert_eq!(
+                    assessment.decision(),
+                    &AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                        cause: JournalConflict::InconsistentWithHeader,
+                        journal: Some(online_journal(2, 3, 2)?),
+                    }),
+                    "{engine:?}"
+                );
+                assert_refused_everywhere(
+                    &assessment,
+                    ReasonCode::MigrationInProgress,
+                    Remedy::RecoverJournal,
+                );
+            }
+        }
+        let context = AdmissionContext::new(reader, NETWORK);
+        let admitted = serving_admission(&context, source)?;
+        assert!(
+            matches!(
+                context.assess(raising).serving_reader_disposition(admitted),
+                Disposition::Refuse(_)
+            ),
+            "{engine:?}: the serving reader stops"
+        );
+        // The same step recorded as blocking still raises the floor.
+        assert_eq!(
+            context
+                .assess(journaled(source, journal(2, 3, 2)?))
+                .decision(),
+            &AdmissionDecision::AwaitingRecordedStep {
+                actor: match engine {
+                    StoreEngine::RocksDb => Actor::StoreWriter,
+                    StoreEngine::Postgres => Actor::OwnerCommand,
+                },
+                journal: journal(2, 3, 2)?,
+            }
+        );
+    }
+    Ok(())
+}
+
+/// A plan's downtime is how long readers already serving the source are
+/// interrupted: only its blocking steps count.
+///
+/// Every step keeps its own elapsed estimate, because new opens wait
+/// through all of them.
+#[test]
+fn downtime_counts_only_blocking_steps() -> TestResult {
+    let online = |from, to, floor| -> TestResult<MigrationStep> {
+        Ok(step(from, to, floor)?.with_compatibility(StepCompatibility::Online))
+    };
+    let plan = |steps: Vec<MigrationStep>| -> TestResult<UpgradePlan> {
+        let binary = support(StoreEngine::RocksDb, StoreIdentity::Canonical, 3, 1, steps)?;
+        performed_plan(
+            assess(&AdmissionContext::new(binary, NETWORK), canonical(1, 1)?)
+                .disposition(AdmissionRole::Writer),
+        )
+    };
+    let seconds = Estimate::AtMost;
+    for (steps, downtime) in [
+        (
+            vec![
+                step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                online(2, 3, 1)?.with_duration_seconds(seconds(20)),
+            ],
+            seconds(10),
+        ),
+        (
+            vec![
+                step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                step(2, 3, 1)?.with_duration_seconds(seconds(20)),
+            ],
+            seconds(30),
+        ),
+        (
+            vec![
+                step(1, 2, 1)?,
+                online(2, 3, 1)?.with_duration_seconds(seconds(20)),
+            ],
+            Estimate::Unknown,
+        ),
+        (
+            vec![
+                step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                online(2, 3, 1)?,
+            ],
+            seconds(10),
+        ),
+        (vec![online(1, 2, 1)?, online(2, 3, 1)?], seconds(0)),
+    ] {
+        let found = plan(steps.clone())?;
+        assert_eq!(found.downtime_seconds(), downtime, "{steps:?}");
+        assert_eq!(found.steps(), steps.as_slice());
+    }
+
+    let online_only = AdmissionContext::new(
+        support(
+            StoreEngine::RocksDb,
+            StoreIdentity::Canonical,
+            2,
+            1,
+            vec![online(1, 2, 1)?],
+        )?,
+        NETWORK,
+    );
+    let document = json(&assess(&online_only, canonical(1, 1)?))?;
+    assert!(
+        document.contains(concat!(
+            r#""compatibility":"online","space_bytes":null,"duration_seconds":null,"#,
+            r#""required_inputs":[]}],"space_bytes":null,"downtime_seconds":0,"#
+        )),
+        "{document}"
+    );
+    Ok(())
+}
+
+/// An admission binds the engine that granted it.
+///
+/// A reader admitted on one engine never keeps serving through an online
+/// step observed on the other, even with the same header and binary schema,
+/// in both directions.
+#[test]
+fn a_serving_reader_keeps_serving_only_on_its_own_engine() -> TestResult {
+    let source = canonical(2, 1)?;
+    let admissions = ENGINES
+        .iter()
+        .map(|engine| {
+            let binary = support(
+                *engine,
+                StoreIdentity::Canonical,
+                2,
+                1,
+                vec![step(1, 2, 1)?],
+            )?;
+            let context = AdmissionContext::new(binary, NETWORK);
+            Ok((
+                *engine,
+                context.clone(),
+                serving_admission(&context, source)?,
+            ))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    for (engine, context, admitted) in &admissions {
+        assert_eq!(admitted.engine(), *engine);
+        let online = context.assess(journaled(source, online_journal(2, 3, 1)?));
+        assert_eq!(
+            online.serving_reader_disposition(*admitted),
+            Disposition::Open(*admitted)
+        );
+        for (other, _, foreign) in admissions.iter().filter(|(other, ..)| other != engine) {
+            assert_eq!(foreign.store(), admitted.store());
+            assert_eq!(foreign.binary_schema(), admitted.binary_schema());
+            assert_eq!(
+                online.serving_reader_disposition(*foreign),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{other:?} admission on {engine:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An unreadable PostgreSQL ledger refuses with `recover_journal` even when
+/// the header's floor is above the binary, because the journal is checked
+/// before any schema comparison.
+#[test]
+fn an_unreadable_ledger_refuses_before_a_newer_floor() -> TestResult {
+    let binary = canonical_v3(StoreEngine::Postgres)?;
+    for context in engine_contexts(&binary, StoreEngine::Postgres) {
+        let newer = canonical(5, 4)?;
+        assert_refused_everywhere(
+            &assess(&context, newer),
+            ReasonCode::StoreNewerThanBinary,
+            Remedy::UseCompatibleBinary,
+        );
+        let assessment =
+            context.assess(StoreObservation::new(newer).with_journal(JournalState::Unreadable));
+        assert_eq!(
+            assessment.decision(),
+            &AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                cause: JournalConflict::Unreadable,
+                journal: None,
+            })
+        );
+        assert_refused_everywhere(
+            &assessment,
+            ReasonCode::MigrationInProgress,
+            Remedy::RecoverJournal,
+        );
+    }
+    Ok(())
+}
+
+/// An older binary beside a READY `RocksDB` stage that its floor admits
+/// reports the promotion as blocked, and both acting roles refuse with
+/// `run_rebuild_schema`.
+#[test]
+fn a_blocked_promotion_is_reported_and_refused_by_every_actor() -> TestResult {
+    for identity in DERIVED {
+        let staged = header(identity, 3, 2)?;
+        let pair = StoreObservation::new(StoreContents::Header(header(identity, 1, 1)?))
+            .with_staged_generation(ready(staged));
+        let assessment = derived_context(StoreEngine::RocksDb, identity, 2, 2)?.assess(pair);
+        for role in [AdmissionRole::Writer, AdmissionRole::SchemaOwner] {
+            assert_eq!(
+                assessment.disposition(role),
+                Disposition::Refuse(RefusalReason::RebuildUnfinished {
+                    rebuild_schema: schema(3),
+                }),
+                "{identity:?} {role:?}"
+            );
+        }
+        let document = json(&assessment)?;
+        assert!(
+            document.contains(concat!(
+                r#""outcome":"blocked","code":"REBUILD_REQUIRED","actor":"store_writer","#,
+                r#""command":null,"work":"promote_derived","#,
+                r#""target":{"schema":3,"compat_floor":2},"plan":null,"#,
+                r#""rebuild_requirements":null,"#,
+                r#""unmet":[{"code":"REBUILD_REQUIRED","remedy":"run_rebuild_schema","rebuild_schema":3}],"#,
+                r#""remedy":"run_rebuild_schema","refusal":{"rebuild_schema":3}}"#
+            )),
+            "{document}"
+        );
     }
     Ok(())
 }

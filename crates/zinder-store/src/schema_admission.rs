@@ -99,5 +99,5 @@ pub use assess::{
 pub use header::{HeaderDefect, STORE_HEADER_MAGIC, SchemaVersion, StoreHeader, StoreIdentity};
 pub use plan::{
     Estimate, MigrationJournal, MigrationStep, RebuildRequirements, RequiredInput, SchemaSupport,
-    StepProgress, StoreEngine, UpgradePlan,
+    StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
 };

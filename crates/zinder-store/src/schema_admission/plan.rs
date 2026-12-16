@@ -1,9 +1,11 @@
 //! What a binary knows about upgrading a store, and the plans it derives.
 //!
-//! Every declared step is a blocking schema transition: it holds the store
-//! exclusively, and readers wait until it finishes. A backfill that runs
-//! under supervision on an already admitted schema is not a step and records
-//! no journal here.
+//! A declared step is a blocking schema transition by default: it holds the
+//! store exclusively, and readers wait until it finishes. A step declared
+//! [`StepCompatibility::Online`] still fences new opens, but a reader already
+//! serving the step's source keeps serving while it runs. A backfill that
+//! runs under supervision on an already admitted schema is not a step and
+//! records no journal here.
 
 use std::fmt::Write as _;
 
@@ -27,12 +29,17 @@ pub enum StoreEngine {
 /// A quantity measured for one store, or `Unknown` when nobody measured it.
 /// Unknown serializes as `null`, never becomes zero, and never changes who
 /// performs a step.
+///
+/// A measured value is an upper bound, so a sum of them is a conservative
+/// reservation: the most the measured work can need, never the least it
+/// will consume. Admission reserves that much free space before the actor
+/// starts, and may therefore refuse work that would in fact have fit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Estimate {
     /// Not measured.
     Unknown,
-    /// A measured upper bound.
+    /// A measured upper bound, never a minimum.
     AtMost(u64),
 }
 
@@ -62,7 +69,7 @@ pub enum RequiredInput {
 }
 
 /// What building a derived store's data needs from the actor that builds
-/// it: the sources it reads and the space it adds where it writes.
+/// it: the sources it reads and the space it reserves where it writes.
 ///
 /// The same requirements apply to a first population, a resumed rebuild,
 /// and a replacement, on both engines. Every derived store is built from
@@ -87,7 +94,8 @@ impl RebuildRequirements {
         }
     }
 
-    /// Sets the space the rebuild adds, measured for this store.
+    /// Sets the upper bound of the space the rebuild adds, measured for this
+    /// store. Admission reserves it in full before the rebuild starts.
     #[must_use]
     pub const fn with_space_bytes(mut self, space_bytes: Estimate) -> Self {
         self.space_bytes = space_bytes;
@@ -103,7 +111,8 @@ impl RebuildRequirements {
         self
     }
 
-    /// Returns the space the rebuild adds, unknown until measured.
+    /// Returns the upper bound of the space the rebuild adds, unknown until
+    /// measured.
     #[must_use]
     pub const fn space_bytes(&self) -> Estimate {
         self.space_bytes
@@ -118,9 +127,10 @@ impl RebuildRequirements {
         inputs
     }
 
-    /// The measured space, or zero when unmeasured: the least the actor
-    /// needs free.
-    pub(super) fn measured_space_bytes(&self) -> u128 {
+    /// The conservative reservation the actor must have free before it
+    /// builds: the measured upper bound, or zero when unmeasured, because an
+    /// unknown estimate never blocks. The rebuild may consume less.
+    pub(super) fn reserved_space_bytes(&self) -> u128 {
         match self.space_bytes {
             Estimate::AtMost(bytes) => u128::from(bytes),
             Estimate::Unknown => 0,
@@ -153,6 +163,56 @@ const fn is_adjacent(from: SchemaVersion, to: SchemaVersion) -> bool {
     }
 }
 
+/// Whether readers already serving a step's source keep serving while the
+/// step runs.
+///
+/// The class is trusted evidence, never an inference: the release that
+/// declares the step asserts it, backed by tests showing that every reader
+/// binary the step's floor admits reads the source correctly throughout the
+/// step and after it. An unchanged floor alone is not that evidence, so the
+/// default is [`Self::Blocking`].
+///
+/// An older reader cannot declare a step it does not know. It learns the
+/// class only from the recorded [`MigrationJournal`], which the step's runner
+/// copies from its declaration, and an engine whose journal record carries no
+/// class reports [`Self::Blocking`]. A step declared online therefore needs an
+/// engine that records the class; otherwise the binary that declares it
+/// refuses its own journal as a mismatch rather than resuming it.
+///
+/// An online step never changes the floor of the store it runs on: a reader
+/// the source admitted keeps serving only because the finished step admits
+/// exactly the same binaries. A declaration, a plan, and a recorded journal
+/// are each held to that rule; a step that raises the floor is blocking.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StepCompatibility {
+    /// Every open waits until the step finishes. The safe default.
+    #[default]
+    Blocking,
+    /// New opens still wait, but a reader the step's source already admitted
+    /// keeps serving that unchanged source while the step runs, when the
+    /// finished step also admits it.
+    Online,
+}
+
+impl StepCompatibility {
+    /// Whether a step of this class may take a store whose floor is
+    /// `source_floor` to `target_floor`. No step lowers a floor, and an
+    /// online step keeps it unchanged. Declarations, plans, and recorded
+    /// journals all check this one rule.
+    pub(super) fn permits_floor(
+        self,
+        source_floor: SchemaVersion,
+        target_floor: SchemaVersion,
+    ) -> bool {
+        match self {
+            Self::Blocking => source_floor <= target_floor,
+            Self::Online => source_floor == target_floor,
+        }
+    }
+}
+
 /// One adjacent schema step a binary can perform.
 ///
 /// The engine that implements the step declares it, with the checksum of its
@@ -165,13 +225,14 @@ pub struct MigrationStep {
     compat_floor: SchemaVersion,
     #[serde(serialize_with = "serialize_checksum")]
     checksum: [u8; 32],
+    compatibility: StepCompatibility,
     space_bytes: Estimate,
     duration_seconds: Estimate,
     required_inputs: Vec<RequiredInput>,
 }
 
 impl MigrationStep {
-    /// Declares a step from `from` to `to` that leaves the floor at
+    /// Declares a blocking step from `from` to `to` that leaves the floor at
     /// `compat_floor`, with unknown costs and no outside inputs. Returns
     /// `None` unless `to` is the schema right after `from` and
     /// `compat_floor <= to`: a step never skips a schema.
@@ -190,21 +251,32 @@ impl MigrationStep {
             to,
             compat_floor,
             checksum,
+            compatibility: StepCompatibility::Blocking,
             space_bytes: Estimate::Unknown,
             duration_seconds: Estimate::Unknown,
             required_inputs: Vec::new(),
         })
     }
 
-    /// Sets the added space measured for this store.
+    /// Declares the step's [`StepCompatibility`], which its tests establish.
+    #[must_use]
+    pub const fn with_compatibility(mut self, compatibility: StepCompatibility) -> Self {
+        self.compatibility = compatibility;
+        self
+    }
+
+    /// Sets the upper bound of the space the step adds, measured for this
+    /// store.
     #[must_use]
     pub const fn with_space_bytes(mut self, space_bytes: Estimate) -> Self {
         self.space_bytes = space_bytes;
         self
     }
 
-    /// Sets the elapsed time measured for this store. It is reported as
-    /// downtime and never changes who performs the step.
+    /// Sets the step's elapsed time measured for this store. New opens wait
+    /// for the whole of it whatever the step's class; it counts toward the
+    /// plan's [`UpgradePlan::downtime_seconds`] only for a blocking step. It
+    /// never changes who performs the step.
     #[must_use]
     pub const fn with_duration_seconds(mut self, duration_seconds: Estimate) -> Self {
         self.duration_seconds = duration_seconds;
@@ -243,6 +315,12 @@ impl MigrationStep {
     pub const fn checksum(&self) -> [u8; 32] {
         self.checksum
     }
+
+    /// Returns whether serving readers keep serving while the step runs.
+    #[must_use]
+    pub const fn compatibility(&self) -> StepCompatibility {
+        self.compatibility
+    }
 }
 
 /// What one binary supports for one store lineage on one engine.
@@ -265,7 +343,9 @@ impl SchemaSupport {
     /// Declares a binary's support. Returns `None` unless the floor is at
     /// most the schema and the steps form one contiguous chain that ends at
     /// the schema, with floors that never decrease and a last floor equal to
-    /// the fresh floor. A derived store declares no steps: its writer
+    /// the fresh floor. An online step keeps its predecessor's floor, and an
+    /// online first step has a floor no higher than its source schema, the
+    /// highest floor a store at that schema can record. A derived store declares no steps: its writer
     /// rebuilds it, with [`RebuildRequirements::new`] until
     /// [`Self::with_rebuild_requirements`] declares measured ones.
     #[must_use]
@@ -279,7 +359,9 @@ impl SchemaSupport {
         let chained = steps.windows(2).all(|pair| match pair {
             [earlier, later] => {
                 let adjacent = earlier.to == later.from;
-                let floor_holds = earlier.compat_floor <= later.compat_floor;
+                let floor_holds = later
+                    .compatibility
+                    .permits_floor(earlier.compat_floor, later.compat_floor);
                 adjacent && floor_holds
             }
             _ => false,
@@ -287,7 +369,15 @@ impl SchemaSupport {
         let ends_at_binary = steps
             .last()
             .is_none_or(|last| last.to == schema && last.compat_floor == compat_floor);
+        // A store at the first step's source records a floor at most that
+        // schema; the step must keep at least one such floor.
+        let first_holds = steps.first().is_none_or(|first| {
+            first
+                .compatibility
+                .permits_floor(first.compat_floor.min(first.from), first.compat_floor)
+        });
         let valid = compat_floor <= schema
+            && first_holds
             && chained
             && ends_at_binary
             && (steps.is_empty() || !identity.is_derived());
@@ -365,16 +455,19 @@ impl SchemaSupport {
 
     /// Chains the declared steps from `source` up to this binary's schema.
     /// Returns `None` when a step is missing or the first step would lower
-    /// the source's floor.
+    /// the source's floor, or change it while online. A plan that starts
+    /// partway along the chain is held to the same rule.
     pub(super) fn plan_from(&self, source: StoreHeader) -> Option<UpgradePlan> {
         let start = self
             .steps
             .iter()
             .position(|step| step.from == source.schema())?;
         let steps = self.steps[start..].to_vec();
-        let keeps_floor = steps
-            .first()
-            .is_some_and(|first| first.compat_floor >= source.compat_floor());
+        let keeps_floor = steps.first().is_some_and(|first| {
+            first
+                .compatibility
+                .permits_floor(source.compat_floor(), first.compat_floor)
+        });
         keeps_floor.then_some(UpgradePlan {
             source,
             steps,
@@ -426,7 +519,9 @@ impl UpgradePlan {
             .map_or_else(|| self.source.compat_floor(), |step| step.compat_floor)
     }
 
-    /// Returns the total added space, unknown if any step's is.
+    /// Returns the conservative reservation for the whole plan: the sum of
+    /// every step's upper bound, unknown if any step's is. The plan may
+    /// consume less.
     #[must_use]
     pub fn space_bytes(&self) -> Estimate {
         self.steps.iter().fold(Estimate::AtMost(0), |total, step| {
@@ -434,12 +529,15 @@ impl UpgradePlan {
         })
     }
 
-    /// Returns the exact sum of the measured steps' space, ignoring
-    /// unmeasured ones. An unmeasured step can only add to it, so the actor
-    /// needs at least this much free whatever [`Self::space_bytes`] reports.
-    /// The sum is exact: at most `u16::MAX` steps of at most `u64::MAX`
-    /// bytes each fit in a `u128`.
-    pub(super) fn measured_space_bytes(&self) -> u128 {
+    /// Returns the conservative reservation the actor must have free before
+    /// it starts or resumes: the sum of the measured steps' upper bounds,
+    /// ignoring unmeasured ones, because an unknown estimate never blocks.
+    /// The steps may consume less, and an unmeasured step may add more, so
+    /// the reservation is neither a minimum nor a total; it is checked
+    /// whatever [`Self::space_bytes`] reports, so an unmeasured step never
+    /// hides a measured shortfall. The sum is exact: at most `u16::MAX` steps
+    /// of at most `u64::MAX` bytes each fit in a `u128`.
+    pub(super) fn reserved_space_bytes(&self) -> u128 {
         self.steps
             .iter()
             .map(|step| match step.space_bytes {
@@ -449,13 +547,20 @@ impl UpgradePlan {
             .sum()
     }
 
-    /// Returns the total time the store is unavailable, unknown if any
-    /// step's is.
+    /// Returns how long readers already serving the source are interrupted:
+    /// the sum of the blocking steps' elapsed times, unknown if any blocking
+    /// step's is. An online step interrupts no serving reader, so a plan of
+    /// online steps reports zero even when they are unmeasured. New opens
+    /// wait throughout every step, online or not; each step's own elapsed
+    /// estimate stays in [`Self::steps`].
     #[must_use]
     pub fn downtime_seconds(&self) -> Estimate {
-        self.steps.iter().fold(Estimate::AtMost(0), |total, step| {
-            total.plus(step.duration_seconds)
-        })
+        self.steps
+            .iter()
+            .filter(|step| step.compatibility == StepCompatibility::Blocking)
+            .fold(Estimate::AtMost(0), |total, step| {
+                total.plus(step.duration_seconds)
+            })
     }
 
     /// Returns every input any step reads, without repeats.
@@ -472,7 +577,7 @@ impl UpgradePlan {
 
     /// Returns the plan that resumes `journal`, or `None` unless the journal
     /// records exactly this plan's first step: the same source, target,
-    /// floor, and checksum.
+    /// floor, checksum, and compatibility class.
     pub(super) fn resuming(mut self, journal: MigrationJournal) -> Option<Self> {
         let first = self.steps.first()?;
         journal.records(first).then(|| {
@@ -482,8 +587,11 @@ impl UpgradePlan {
     }
 }
 
-/// An unfinished blocking step recorded in the store. Its presence fences
-/// every normal open until the step finishes or is aborted.
+/// An unfinished step recorded in the store.
+///
+/// Its presence fences every new open until the step finishes or is
+/// aborted. A step recorded as [`StepCompatibility::Online`] lets a reader
+/// that already serves the step's source keep serving it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct MigrationJournal {
     from: SchemaVersion,
@@ -491,11 +599,12 @@ pub struct MigrationJournal {
     compat_floor: SchemaVersion,
     #[serde(serialize_with = "serialize_checksum")]
     checksum: [u8; 32],
+    compatibility: StepCompatibility,
     progress: Option<StepProgress>,
 }
 
 impl MigrationJournal {
-    /// Describes a recorded step with unknown progress. Returns `None`
+    /// Describes a recorded blocking step with unknown progress. Returns `None`
     /// unless `from < to` and `compat_floor <= to`; an engine reports such a
     /// record as [`JournalState::Unreadable`](super::JournalState::Unreadable).
     ///
@@ -517,8 +626,18 @@ impl MigrationJournal {
             to,
             compat_floor,
             checksum,
+            compatibility: StepCompatibility::Blocking,
             progress: None,
         })
+    }
+
+    /// Adds the compatibility class the step's runner recorded from its
+    /// declaration. An engine whose record carries no class leaves the
+    /// default, [`StepCompatibility::Blocking`].
+    #[must_use]
+    pub const fn with_compatibility(mut self, compatibility: StepCompatibility) -> Self {
+        self.compatibility = compatibility;
+        self
     }
 
     /// Adds the recorded progress.
@@ -552,6 +671,20 @@ impl MigrationJournal {
         self.checksum
     }
 
+    /// Returns the recorded compatibility class.
+    #[must_use]
+    pub const fn compatibility(self) -> StepCompatibility {
+        self.compatibility
+    }
+
+    /// Whether the recorded step's class permits its floor change from
+    /// `header`'s floor. A recorded online step that changes the floor
+    /// contradicts its own class, so no release can have written it.
+    pub(super) fn permits_floor_of(self, header: StoreHeader) -> bool {
+        self.compatibility
+            .permits_floor(header.compat_floor(), self.compat_floor)
+    }
+
     /// Returns the recorded progress, or `None` when it is unknown.
     #[must_use]
     pub const fn progress(self) -> Option<StepProgress> {
@@ -565,12 +698,13 @@ impl MigrationJournal {
     }
 
     /// Whether the journal records exactly `step`: the same source, target,
-    /// floor, and checksum.
+    /// floor, checksum, and compatibility class.
     pub(super) fn records(self, step: &MigrationStep) -> bool {
         self.from == step.from
             && self.to == step.to
             && self.compat_floor == step.compat_floor
             && self.checksum == step.checksum
+            && self.compatibility == step.compatibility
     }
 
     /// Whether the store admits `binary_schema` once the step finishes.

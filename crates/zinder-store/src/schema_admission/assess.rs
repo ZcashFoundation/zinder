@@ -7,7 +7,8 @@ use zinder_core::Network;
 
 use super::header::{HeaderDefect, SchemaVersion, StoreHeader, StoreIdentity, serialize_network};
 use super::plan::{
-    MigrationJournal, RebuildRequirements, RequiredInput, SchemaSupport, StoreEngine, UpgradePlan,
+    MigrationJournal, RebuildRequirements, RequiredInput, SchemaSupport, StepCompatibility,
+    StoreEngine, UpgradePlan,
 };
 
 /// The command the PostgreSQL schema owner runs when no owner job is
@@ -43,15 +44,36 @@ pub enum StoreContents {
 }
 
 /// The journal state an engine found beside the header.
+///
+/// The engine, not the decision, validates the persisted journal: it reads
+/// the whole record and checks it against the header before it reports one
+/// of these states. On a store that keeps a ledger of applied steps, the
+/// PostgreSQL canonical store's `schema_migrations`, the ledger is the
+/// journal, and it must prove its state: a missing ledger, an undecodable
+/// row, a finished history that contradicts the header, or more than one
+/// unfinished step is [`Self::Unreadable`], never [`Self::Absent`]. A store
+/// the owner provisioned directly at its header has an empty finished
+/// history, which is consistent; one reached by steps records each of them
+/// up to the header. The
+/// decision then refuses with `MIGRATION_IN_PROGRESS` and `recover_journal`
+/// before comparing schemas or planning any work, whatever S and F say, so
+/// an incomplete or corrupt store is never opened or upgraded. Identity and
+/// network are still checked first and take precedence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum JournalState {
-    /// No migration is recorded.
+    /// The engine verified that no step is unfinished. Where the store keeps
+    /// a ledger, the ledger exists and its finished history is either empty,
+    /// for a store provisioned directly at its header, or leads exactly to
+    /// the header. A store kind that keeps no journal reports this state.
     Absent,
-    /// An unfinished blocking step.
+    /// Exactly one unfinished, well-formed step. The decision judges it
+    /// against the header and this binary's steps.
     Recorded(MigrationJournal),
-    /// A persisted journal record exists but cannot be decoded. A transient
-    /// failure to read it never becomes this state; see [`StoreContents`].
+    /// The journal cannot prove its state: a record that cannot be decoded,
+    /// or, on a store that keeps a ledger, a ledger that is missing or
+    /// contradicts the header. A transient failure to read it never becomes
+    /// this state; see [`StoreContents`].
     Unreadable,
 }
 
@@ -300,7 +322,7 @@ impl AdmissionContext {
                 actor,
                 work,
                 &requirements.required_inputs(),
-                requirements.measured_space_bytes(),
+                requirements.reserved_space_bytes(),
             ),
             Some(_) | None => AdmissionDecision::Pending { actor, work },
         }
@@ -378,16 +400,21 @@ impl AdmissionContext {
         ))
     }
 
-    /// The staged generation's header, or why it cannot be built on. Its
-    /// identity and network were already checked.
+    /// The staged generation, or why it cannot be built on. Its identity
+    /// and network were already checked.
     ///
-    /// A staged generation is always unfinished, newer than the active
-    /// one, and journal-free: promotion marks it READY and makes it active
-    /// in one transaction, so a READY staged generation is contradictory.
-    fn staged_header(
+    /// A staged generation is always newer than the active one and
+    /// journal-free. On PostgreSQL it is also unfinished: promotion marks it
+    /// READY and makes it active in one transaction, so a READY staged
+    /// generation is contradictory. A `RocksDB` writer marks the staged store
+    /// READY durably before it switches the separate active-set pointer, so
+    /// a crash between the two leaves a READY staged store whose promotion
+    /// is still owed.
+    fn staged_generation(
+        &self,
         active: StoreHeader,
         staged: GenerationObservation,
-    ) -> Result<StoreHeader, RebuildCause> {
+    ) -> Result<StagedGeneration, RebuildCause> {
         let header = match staged.contents {
             StoreContents::Header(header) => header,
             StoreContents::Empty => return Err(RebuildCause::MissingHeader),
@@ -397,21 +424,27 @@ impl AdmissionContext {
                 return Err(RebuildCause::InvalidHeader { defect });
             }
         };
-        match (staged.rebuild, staged.journal) {
-            (RebuildState::Unreadable, _) => Err(RebuildCause::UnreadableReadiness),
+        let ready = match (staged.rebuild, staged.journal) {
+            (RebuildState::Unreadable, _) => return Err(RebuildCause::UnreadableReadiness),
             (_, JournalState::Recorded(_) | JournalState::Unreadable) => {
-                Err(RebuildCause::UnexpectedJournal)
+                return Err(RebuildCause::UnexpectedJournal);
             }
-            (RebuildState::Absent, JournalState::Absent) => {
-                Err(RebuildCause::ReadyStagedGeneration)
-            }
-            (RebuildState::Unfinished, JournalState::Absent)
-                if header.schema() <= active.schema() =>
+            (RebuildState::Absent, JournalState::Absent)
+                if self.support.engine() == StoreEngine::Postgres =>
             {
-                Err(RebuildCause::StagedNotNewer)
+                return Err(RebuildCause::ReadyStagedGeneration);
             }
-            (RebuildState::Unfinished, JournalState::Absent) => Ok(header),
+            (RebuildState::Absent, JournalState::Absent) => true,
+            (RebuildState::Unfinished, JournalState::Absent) => false,
+        };
+        if header.schema() <= active.schema() {
+            return Err(RebuildCause::StagedNotNewer);
         }
+        Ok(if ready {
+            StagedGeneration::Ready(header)
+        } else {
+            StagedGeneration::Unfinished(header)
+        })
     }
 
     /// A derived store is rebuilt rather than migrated, so any journal is
@@ -446,13 +479,14 @@ impl AdmissionContext {
         }
         if ready && header.admits(binary) {
             return AdmissionDecision::Open(AdmittedSchema {
+                engine: self.support.engine(),
                 store: header,
                 binary_schema: binary,
             });
         }
         if let Some(staged) = observation.staged {
-            return match Self::staged_header(header, staged) {
-                Ok(staged) => self.staged_rebuild(staged),
+            return match self.staged_generation(header, staged) {
+                Ok(staged) => self.staged_work(staged),
                 Err(cause) => {
                     AdmissionDecision::Refused(RefusalReason::StagedGenerationUnusable { cause })
                 }
@@ -471,12 +505,18 @@ impl AdmissionContext {
     }
 
     /// The decision for a binary whose active derived generation does not
-    /// serve it while a staged generation at `staged` is rebuilt beside it.
-    /// The staged data is never admitted here; the decision only names who
-    /// acts next.
-    fn staged_rebuild(&self, staged: StoreHeader) -> AdmissionDecision {
+    /// serve it while a staged generation is rebuilt, or awaits promotion,
+    /// beside it. The staged data is never admitted here; the decision only
+    /// names who acts next.
+    fn staged_work(&self, staged: StagedGeneration) -> AdmissionDecision {
         let binary = self.support.schema();
-        if staged.admits(binary) {
+        let (staged, ready) = match staged {
+            StagedGeneration::Unfinished(header) => (header, false),
+            StagedGeneration::Ready(header) => (header, true),
+        };
+        if staged.admits(binary) && ready {
+            self.promotion(staged)
+        } else if staged.admits(binary) {
             self.unfinished(staged)
         } else if binary > staged.schema() {
             // A staged generation older than this binary is stale and never
@@ -486,6 +526,28 @@ impl AdmissionContext {
             AdmissionDecision::Refused(RefusalReason::StoreNewerThanBinary {
                 minimum_schema: staged.compat_floor(),
             })
+        }
+    }
+
+    /// A READY `RocksDB` staged store whose promotion a crash interrupted.
+    /// Its data is finished, so the writer built for exactly its schema only
+    /// revalidates it and switches the pointer: the rebuild's inputs and
+    /// space are not required again. An older binary the staged floor
+    /// admits cannot vouch for the newer layout and is blocked like an
+    /// unfinished rebuild above it.
+    fn promotion(&self, target: StoreHeader) -> AdmissionDecision {
+        let actor = Actor::StoreWriter;
+        let work = SchemaWork::PromoteDerived(target);
+        if target.schema() == self.support.schema() {
+            AdmissionDecision::Pending { actor, work }
+        } else {
+            AdmissionDecision::Blocked {
+                actor,
+                work,
+                unmet: vec![RefusalReason::RebuildUnfinished {
+                    rebuild_schema: target.schema(),
+                }],
+            }
         }
     }
 
@@ -526,6 +588,7 @@ impl AdmissionContext {
         let binary = self.support.schema();
         if header.admits(binary) {
             return AdmissionDecision::Open(AdmittedSchema {
+                engine: self.support.engine(),
                 store: header,
                 binary_schema: binary,
             });
@@ -551,14 +614,15 @@ impl AdmissionContext {
             return in_progress(JournalConflict::NotAdjacent, Some(journal));
         }
         let continues_header = journal.from() == header.schema();
-        let keeps_floor = journal.compat_floor() >= header.compat_floor();
+        let keeps_floor = journal.permits_floor_of(header);
         if !(continues_header && keeps_floor) {
             return in_progress(JournalConflict::InconsistentWithHeader, Some(journal));
         }
         // Compare with this binary's own step from the same source even when
         // no plan exists, so a differing step is never mistaken for one this
-        // binary does not know. A recorded step equal to a declared one keeps
-        // the header's floor, so the plan from the header always exists.
+        // binary does not know. A recorded step equal to a declared one passes
+        // the same floor rule against the header, so the plan from the header
+        // always exists.
         if let Some(known) = self.support.step_from(journal.from()) {
             return self
                 .support
@@ -589,27 +653,28 @@ impl AdmissionContext {
     /// inputs and space.
     fn checked_upgrade(&self, plan: UpgradePlan) -> AdmissionDecision {
         let inputs = plan.required_inputs();
-        let measured_bytes = plan.measured_space_bytes();
+        let reserved_bytes = plan.reserved_space_bytes();
         self.checked(
             self.schema_actor(),
             SchemaWork::Upgrade(plan),
             &inputs,
-            measured_bytes,
+            reserved_bytes,
         )
     }
 
     /// The shared check of an upgrade plan or a derived rebuild against
     /// this process's measured inputs and free space. The space checked is
-    /// the measured part, so work whose total is unknown still blocks when
-    /// its measured part alone exceeds the free space; an unmeasured part
-    /// never blocks. A shortfall blocks only the actor: the work, its
-    /// target, and the shortfall stay in the decision.
+    /// a conservative reservation, the sum of the measured upper bounds, so
+    /// work whose total is unknown still blocks when its measured part alone
+    /// exceeds the free space, and work that would in fact fit may block; an
+    /// unmeasured part never blocks. A shortfall blocks only the actor: the
+    /// work, its target, and the shortfall stay in the decision.
     fn checked(
         &self,
         actor: Actor,
         work: SchemaWork,
         required_inputs: &[RequiredInput],
-        measured_bytes: u128,
+        reserved_bytes: u128,
     ) -> AdmissionDecision {
         let mut unmet = Vec::new();
         if let Some(available) = &self.available_inputs {
@@ -623,10 +688,10 @@ impl AdmissionContext {
             }
         }
         if let Some(available_bytes) = self.free_bytes
-            && measured_bytes > u128::from(available_bytes)
+            && reserved_bytes > u128::from(available_bytes)
         {
             unmet.push(RefusalReason::InsufficientSpace {
-                required_bytes: u64::try_from(measured_bytes).unwrap_or(u64::MAX),
+                required_bytes: u64::try_from(reserved_bytes).unwrap_or(u64::MAX),
                 available_bytes,
             });
         }
@@ -636,6 +701,15 @@ impl AdmissionContext {
             AdmissionDecision::Blocked { actor, work, unmet }
         }
     }
+}
+
+/// A staged generation that passed validation.
+#[derive(Clone, Copy)]
+enum StagedGeneration {
+    /// Its data is still being built.
+    Unfinished(StoreHeader),
+    /// `RocksDB` only: READY, and its promotion is still owed.
+    Ready(StoreHeader),
 }
 
 const fn rebuild(cause: RebuildCause) -> AdmissionDecision {
@@ -649,7 +723,8 @@ const fn in_progress(
     AdmissionDecision::Refused(RefusalReason::MigrationInProgress { cause, journal })
 }
 
-/// A store the binary may use.
+/// A store the binary may use, bound to the engine whose assessment
+/// admitted it.
 ///
 /// The caller then validates the inventory of [`Self::binary_schema`]
 /// strictly before decoding rows. When [`Self::store`] records a newer
@@ -657,11 +732,18 @@ const fn in_progress(
 /// writer must preserve them and must leave the header unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AdmittedSchema {
+    engine: StoreEngine,
     store: StoreHeader,
     binary_schema: SchemaVersion,
 }
 
 impl AdmittedSchema {
+    /// Returns the engine whose assessment admitted the store.
+    #[must_use]
+    pub const fn engine(self) -> StoreEngine {
+        self.engine
+    }
+
     /// Returns the store's header, which an admitted writer preserves.
     #[must_use]
     pub const fn store(self) -> StoreHeader {
@@ -773,11 +855,11 @@ pub enum SchemaWork {
     /// exactly this header's schema performs it, and only after its
     /// [`RebuildRequirements`] pass.
     ///
-    /// Promotion is one transaction, guarded twice: the active-generation
-    /// pointer must still name, as its staged generation, exactly the
-    /// generation this writer built, with the identity, network, schema,
-    /// and floor of this header, and the writer's fence must still be the
-    /// current one. The transaction marks the generation READY and updates
+    /// On PostgreSQL promotion is one transaction, guarded twice: the
+    /// active-generation pointer must still name, as its staged generation,
+    /// exactly the generation this writer built, with the identity,
+    /// network, schema, and floor of this header, and the writer's fence
+    /// must still be the current one. The transaction marks the generation READY and updates
     /// the pointer to make it active together; if either guard fails it
     /// rolls both back, so a superseded writer neither marks its generation
     /// READY nor switches readers to it. The first population of a first
@@ -787,12 +869,30 @@ pub enum SchemaWork {
     ///
     /// On PostgreSQL the writer holds no schema privileges and runs no DDL;
     /// that pointer `UPDATE` is the only DML it is granted outside the
-    /// generation's tables. On `RocksDB` the writer swaps the verified store
-    /// in through the same compare-and-switch on its active-set pointer. The
-    /// previous generation stays intact for the schema owner to retire.
+    /// generation's tables. On `RocksDB` the writer first marks the verified
+    /// store READY durably and then swaps it in through the same guarded
+    /// compare-and-switch on its separate active-set pointer; a crash between
+    /// the two leaves [`Self::PromoteDerived`] to finish. The previous
+    /// generation stays intact for the schema owner to retire.
     /// Until promotion the generation serves nothing; a failure leaves the
     /// active generation intact.
     RebuildDerived(StoreHeader),
+    /// `RocksDB` only: finish the promotion of a staged store that is already
+    /// READY at this header, which a crash interrupted after the writer
+    /// durably marked it READY and before it switched the active-set
+    /// pointer.
+    ///
+    /// The writer built for exactly this header's schema holds the store's
+    /// exclusive writer ownership, revalidates the staged store's header,
+    /// READY record, and identity, network, schema, and floor, and then
+    /// switches the pointer only while it still names the same active and
+    /// staged generations this assessment observed and the writer's fence is
+    /// still the current one; otherwise it changes nothing. It never
+    /// rebuilds the finished data and needs none of the rebuild's inputs or
+    /// space. Readers keep serving the active generation it admits until the
+    /// switch, and wait otherwise. A PostgreSQL staged generation is never
+    /// READY, so this work never appears there.
+    PromoteDerived(StoreHeader),
 }
 
 impl SchemaWork {
@@ -803,7 +903,9 @@ impl SchemaWork {
             Self::Initialize(_) => ReasonCode::StoreUninitialized,
             Self::Upgrade(plan) if plan.resumes().is_some() => ReasonCode::MigrationInProgress,
             Self::Upgrade(_) => ReasonCode::MigrationRequired,
-            Self::PrepareRebuild(_) | Self::RebuildDerived(_) => ReasonCode::RebuildRequired,
+            Self::PrepareRebuild(_) | Self::RebuildDerived(_) | Self::PromoteDerived(_) => {
+                ReasonCode::RebuildRequired
+            }
         }
     }
 }
@@ -822,9 +924,9 @@ pub enum AdmissionDecision {
         /// The work.
         work: SchemaWork,
     },
-    /// Work is pending, but this process lacks what the actor needs: space
-    /// or inputs for an upgrade or a derived rebuild, or, for an unfinished
-    /// derived rebuild, the target's schema.
+    /// Work is pending, but this process lacks the space or inputs for an
+    /// upgrade or a derived rebuild, or the binary schema needed to finish a
+    /// rebuild or an interrupted RocksDB promotion.
     /// If this process is the actor, it refuses with the first unmet
     /// requirement; other roles wait, because what they lack does not
     /// matter. A PostgreSQL schema owner opens a blocked derived rebuild,
@@ -843,6 +945,9 @@ pub enum AdmissionDecision {
     /// A recorded step this binary cannot run is unfinished, and the store
     /// admits this binary once it finishes. Non-actors wait; the actor
     /// refuses, because only a release that knows the step can finish it.
+    /// A reader already serving the step's unchanged source keeps serving
+    /// through [`SchemaAssessment::serving_reader_disposition`] when the
+    /// journal records the step as [`StepCompatibility::Online`].
     AwaitingRecordedStep {
         /// The role that must finish the step, with another release.
         actor: Actor,
@@ -880,7 +985,7 @@ pub enum ReasonCode {
     StoreUninitialized,
     /// The store is older than the binary.
     MigrationRequired,
-    /// A blocking step is unfinished, or its journal is unusable.
+    /// A recorded step is unfinished, or its journal is unusable.
     MigrationInProgress,
     /// The store, or its data, must be built again.
     RebuildRequired,
@@ -890,7 +995,8 @@ pub enum ReasonCode {
     ChainEpochNetworkMismatch,
     /// The store's floor excludes the binary.
     StoreNewerThanBinary,
-    /// The plan or rebuild needs more space than the actor has free.
+    /// The plan's or rebuild's space reservation exceeds the actor's free
+    /// space.
     InsufficientSpace,
     /// The plan or rebuild reads an input the actor lacks.
     UpgradeInputMissing,
@@ -943,7 +1049,10 @@ pub enum Remedy {
     /// or a backup.
     RecoverJournal,
     /// Run the derived store's writer from a release built for the
-    /// reported schema, which finishes the rebuild.
+    /// reported schema. It finishes the unfinished rebuild, or, for a READY
+    /// `RocksDB` staged store, only its interrupted promotion. A generation
+    /// older than the binary is never finished this way: the binary
+    /// replaces it.
     RunRebuildSchema,
     /// The staged generation is damaged: retire it, which on PostgreSQL the
     /// schema owner does by dropping its schema and clearing the pointer's
@@ -984,8 +1093,10 @@ pub enum RebuildCause {
     /// A staged generation that records no header, although its owner
     /// writes the header in the transaction that names it.
     MissingHeader,
-    /// A staged generation already marked READY, although promotion marks
-    /// it READY and makes it active in one transaction.
+    /// A PostgreSQL staged generation already marked READY, although
+    /// promotion there marks it READY and makes it active in one
+    /// transaction. A READY `RocksDB` staged store is an interrupted
+    /// promotion instead; see [`SchemaWork::PromoteDerived`].
     ReadyStagedGeneration,
     /// A staged generation whose schema is not above the active one's. No
     /// rebuild stages a generation that would not replace the active one.
@@ -999,11 +1110,12 @@ pub enum RebuildCause {
 pub enum JournalConflict {
     /// The journal cannot be read.
     Unreadable,
-    /// The journal's source is not the header's schema, or its floor is
-    /// below the header's.
+    /// The journal's source is not the header's schema, its floor is below
+    /// the header's, or it records an online step that changes the header's
+    /// floor.
     InconsistentWithHeader,
-    /// This binary's step from the same source differs in target, floor, or
-    /// checksum.
+    /// This binary's step from the same source differs in target, floor,
+    /// checksum, or compatibility class.
     StepMismatch,
     /// This binary has no step from the journal's source.
     UnknownStep,
@@ -1073,21 +1185,23 @@ pub enum RefusalReason {
         /// What is wrong with the staged generation.
         cause: RebuildCause,
     },
-    /// A derived store's data rebuild is unfinished at a schema newer than
-    /// the binary's. Only a writer built for that schema finishes it.
+    /// A derived store's data rebuild, or a `RocksDB` promotion a crash
+    /// interrupted, is unfinished at a schema newer than the binary's. Only
+    /// a writer built for that schema finishes it.
     #[error(
-        "REBUILD_REQUIRED: only a schema {rebuild_schema} writer can finish the unfinished rebuild"
+        "REBUILD_REQUIRED: only a schema {rebuild_schema} writer can finish the unfinished rebuild or promotion"
     )]
     RebuildUnfinished {
         /// The unfinished store's schema.
         rebuild_schema: SchemaVersion,
     },
-    /// The measured space of the plan or rebuild exceeds the actor's free
-    /// space.
+    /// The conservative space reservation of the plan or rebuild exceeds
+    /// the actor's free space.
     #[error("INSUFFICIENT_SPACE: {required_bytes} bytes required, {available_bytes} available")]
     InsufficientSpace {
-        /// The measured total, the least the work needs. Unmeasured parts
-        /// can only add to it; a total above `u64::MAX` reports `u64::MAX`.
+        /// The reservation: the sum of the measured upper bounds. The work
+        /// may consume less, and unmeasured parts are not reserved; a sum
+        /// above `u64::MAX` reports `u64::MAX`.
         required_bytes: u64,
         /// The measured free space.
         available_bytes: u64,
@@ -1237,6 +1351,7 @@ impl SchemaAssessment {
                 work: SchemaWork::RebuildDerived(store),
                 ..
             } if role == AdmissionRole::SchemaOwner => Disposition::Open(AdmittedSchema {
+                engine: self.engine,
                 store: *store,
                 binary_schema: self.binary_schema,
             }),
@@ -1258,6 +1373,52 @@ impl SchemaAssessment {
             }
             AdmissionDecision::Refused(reason) => Disposition::Refuse(reason.clone()),
         }
+    }
+
+    /// Returns what a reader that is already serving `admitted` does when
+    /// it assesses the store again.
+    ///
+    /// It differs from [`Self::disposition`] for
+    /// [`AdmissionRole::Reader`], which governs a new open, in one case: a
+    /// step this binary cannot run is recorded on the very header the reader
+    /// was admitted at, the journal records the step as
+    /// [`StepCompatibility::Online`], and the finished step will still admit
+    /// this binary. The reader then keeps serving its source with
+    /// [`Disposition::Open`] while new opens wait. An older reader learns the
+    /// class only from the journal its engine reports, so a blocking,
+    /// unclassified, mismatched, or unreadable journal, any other header, or
+    /// any staged or unfinished generation falls back to the new-open
+    /// disposition and fails closed, as does an admission another engine
+    /// granted.
+    ///
+    /// The caller passes the admission it holds for the same store this
+    /// assessment observed. The admission binds the engine, the header, and
+    /// the binary schema, but not the store's location, so a process that
+    /// serves several stores keeps each admission with its own store and
+    /// never passes it to another store's assessment.
+    #[must_use]
+    pub fn serving_reader_disposition(&self, admitted: AdmittedSchema) -> Disposition {
+        if self.keeps_serving(admitted) {
+            Disposition::Open(admitted)
+        } else {
+            self.disposition(AdmissionRole::Reader)
+        }
+    }
+
+    fn keeps_serving(&self, admitted: AdmittedSchema) -> bool {
+        // The decision already guarantees the rest: a well-formed journal
+        // that continues the observed header and keeps its floor, a finished
+        // step that admits this binary, and no unfinished or staged
+        // generation beside it. Only admission creates an `AdmittedSchema`,
+        // so its header admits its binary schema.
+        let AdmissionDecision::AwaitingRecordedStep { journal, .. } = &self.decision else {
+            return false;
+        };
+        let source = admitted.store();
+        journal.compatibility() == StepCompatibility::Online
+            && admitted.engine() == self.engine
+            && admitted.binary_schema() == self.binary_schema
+            && self.observation.active().contents() == StoreContents::Header(source)
     }
 }
 
