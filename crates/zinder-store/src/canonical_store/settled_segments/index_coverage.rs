@@ -62,9 +62,17 @@ impl SealedStrideWitness {
         held: Option<FileStamp>,
     ) -> Option<Self> {
         let stamp = manifest_stamp(store_root);
-        (stamp != held).then(|| Self {
-            manifest: read_manifest(store_root),
-            stamp,
+        // Without a stamp (a platform that has none, or an absent manifest),
+        // read every time rather than skip the check forever.
+        if stamp.is_some() && stamp == held {
+            return None;
+        }
+        let manifest = read_manifest(store_root);
+        Some(Self {
+            // Keep the old stamp when the read failed, so the next catch-up
+            // retries instead of trusting a cached failure.
+            stamp: if manifest.is_some() { stamp } else { held },
+            manifest,
         })
     }
 
