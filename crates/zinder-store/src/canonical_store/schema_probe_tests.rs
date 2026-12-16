@@ -1,0 +1,1150 @@
+//! Schema probe behavior on real ephemeral `RocksDB` stores.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use rust_rocksdb::{DB, Options};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use zinder_core::Network;
+
+use super::{
+    CANONICAL_STORE_IDENTITY, CanonicalStoreError, RocksDbCanonicalStore,
+    is_transient_rocksdb_status,
+    light_client_proof_tests::published_proof_store,
+    rocksdb::STORE_CONTROL_KEY,
+    schema_probe::{MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, decode_journal, encode_journal},
+    stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
+};
+use crate::schema_admission::{
+    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, HeaderDefect,
+    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
+    RebuildState, RefusalReason, SchemaSupport, SchemaVersion, SchemaWork, StepProgress,
+    StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const NETWORK: Network = Network::ZcashRegtest;
+const STEP_CHECKSUM: [u8; 32] = [7; 32];
+
+fn schema(number: u16) -> TestResult<SchemaVersion> {
+    SchemaVersion::new(number).ok_or_else(|| "schema zero".into())
+}
+
+fn header(identity: StoreIdentity, network: Network, s: u16, f: u16) -> TestResult<StoreHeader> {
+    StoreHeader::new(identity, network, schema(s)?, schema(f)?)
+        .ok_or_else(|| "floor above schema".into())
+}
+
+fn canonical_header(s: u16, f: u16) -> TestResult<Vec<u8>> {
+    Ok(header(StoreIdentity::Canonical, NETWORK, s, f)?.encode())
+}
+
+fn journal(from: u16, to: u16, floor: u16) -> TestResult<MigrationJournal> {
+    MigrationJournal::new(schema(from)?, schema(to)?, schema(floor)?, STEP_CHECKSUM)
+        .ok_or_else(|| "invalid journal".into())
+}
+
+/// Opens a primary writer at `path` with `families` and writes `records`
+/// into the default family, leaving them only in the write-ahead log.
+fn seed_unflushed(path: &Path, families: &[&str], records: &[(&[u8], Vec<u8>)]) -> TestResult<DB> {
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    let db = DB::open_cf(&options, path, families)?;
+    for (key, record) in records {
+        db.put(key, record)?;
+    }
+    Ok(db)
+}
+
+/// Like [`seed_unflushed`], then flushes the default family and keeps the
+/// writer open.
+fn seed(path: &Path, families: &[&str], records: &[(&[u8], Vec<u8>)]) -> TestResult<DB> {
+    let db = seed_unflushed(path, families, records)?;
+    db.flush()?;
+    Ok(db)
+}
+
+/// A 0.x control record prefix: the identity and a little-endian schema.
+fn zero_x_control(schema: u16) -> Vec<u8> {
+    let mut control = CANONICAL_STORE_IDENTITY.as_bytes().to_vec();
+    control.extend_from_slice(&schema.to_le_bytes());
+    control.extend_from_slice(&[0; 16]);
+    control
+}
+
+fn baseline_decision(observation: StoreObservation) -> AdmissionDecision {
+    baseline_context().assess(observation).decision().clone()
+}
+
+fn rebuild_required(cause: RebuildCause) -> AdmissionDecision {
+    AdmissionDecision::Refused(RefusalReason::RebuildRequired { cause })
+}
+
+/// Requires that observing `path` fails with a `RocksDB` error, leaves the
+/// files unchanged, and returns the error.
+fn observe_failure(path: &Path) -> TestResult<CanonicalStoreError> {
+    let before = snapshot(path)?;
+    let outcome = RocksDbCanonicalStore::observe_schema(path);
+    assert_eq!(
+        snapshot(path)?,
+        before,
+        "the failed probe changed the store"
+    );
+    match outcome {
+        Err(error @ CanonicalStoreError::RocksDbOperation { .. }) => Ok(error),
+        other => Err(format!("expected a RocksDB error, found {other:?}").into()),
+    }
+}
+
+fn seed_closed(path: &Path, families: &[&str], records: &[(&[u8], Vec<u8>)]) -> TestResult {
+    drop(seed(path, families, records)?);
+    Ok(())
+}
+
+/// A file's length, content digest, and mtime.
+type FileState = (u64, [u8; 32], SystemTime);
+
+/// Every file under `path` with its state.
+fn snapshot(path: &Path) -> TestResult<BTreeMap<PathBuf, FileState>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            let digest: [u8; 32] = Sha256::digest(std::fs::read(entry.path())?).into();
+            files.insert(
+                entry.path().strip_prefix(path)?.to_path_buf(),
+                (metadata.len(), digest, metadata.modified()?),
+            );
+        }
+    }
+    Ok(files)
+}
+
+/// Observes `path` and requires that nothing under it changed.
+fn observe_unchanged(path: &Path) -> TestResult<StoreObservation> {
+    let before = snapshot(path)?;
+    let observation = RocksDbCanonicalStore::observe_schema(path)?;
+    assert_eq!(snapshot(path)?, before, "the probe changed the store");
+    Ok(observation)
+}
+
+fn baseline_context() -> AdmissionContext {
+    AdmissionContext::new(RocksDbCanonicalStore::schema_support(), NETWORK)
+}
+
+/// A test-only binary at schema 2 with one step from the baseline. No
+/// production binary declares this step.
+fn upgrading_context() -> TestResult<AdmissionContext> {
+    let step = MigrationStep::new(schema(1)?, schema(2)?, schema(1)?, STEP_CHECKSUM)
+        .ok_or("invalid step")?;
+    let support = SchemaSupport::new(
+        StoreEngine::RocksDb,
+        StoreIdentity::Canonical,
+        schema(2)?,
+        schema(1)?,
+        vec![step],
+    )
+    .ok_or("invalid support")?;
+    Ok(AdmissionContext::new(support, NETWORK))
+}
+
+#[test]
+fn missing_path_and_empty_directory_are_fresh_without_being_created() -> TestResult {
+    let temporary = TempDir::new()?;
+    let missing = temporary.path().join("canonical");
+    assert_eq!(
+        RocksDbCanonicalStore::observe_schema(&missing)?,
+        StoreObservation::new(StoreContents::Empty)
+    );
+    assert!(!missing.exists(), "the probe created the store path");
+
+    std::fs::create_dir(&missing)?;
+    assert_eq!(
+        observe_unchanged(&missing)?,
+        StoreObservation::new(StoreContents::Empty)
+    );
+    assert_eq!(std::fs::read_dir(&missing)?.count(), 0);
+
+    let assessment = baseline_context().assess(RocksDbCanonicalStore::observe_schema(&missing)?);
+    assert_eq!(assessment.code(), Some(ReasonCode::StoreUninitialized));
+    assert!(matches!(
+        assessment.disposition(AdmissionRole::Writer),
+        Disposition::Perform(SchemaWork::Initialize(_))
+    ));
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::StoreUninitialized)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_initialized_rocksdb_store_is_never_fresh() -> TestResult {
+    let temporary = TempDir::new()?;
+    // A store that holds only an empty `default` family was initialized by
+    // something; only a missing path or an empty directory is fresh.
+    let initialized = temporary.path().join("initialized");
+    seed_closed(&initialized, &[], &[])?;
+    assert_eq!(
+        observe_unchanged(&initialized)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+
+    let foreign_key = temporary.path().join("foreign-key");
+    seed_closed(&foreign_key, &[], &[(b"something", vec![1])])?;
+    assert_eq!(
+        observe_unchanged(&foreign_key)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+
+    // An interrupted 0.x build that created its families but no control
+    // record is not a fresh destination.
+    let incomplete = temporary.path().join("incomplete");
+    seed_closed(&incomplete, &CANONICAL_DATA_COLUMN_FAMILIES, &[])?;
+    let observation = observe_unchanged(&incomplete)?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    assert_eq!(
+        baseline_decision(observation),
+        rebuild_required(RebuildCause::Unrecognized)
+    );
+
+    // A `RocksDB` directory whose `CURRENT` file is gone is incomplete, not
+    // fresh.
+    std::fs::remove_file(incomplete.join("CURRENT"))?;
+    assert_eq!(
+        observe_unchanged(&incomplete)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    Ok(())
+}
+
+#[test]
+fn non_rocksdb_locations_are_unrecognized() -> TestResult {
+    let temporary = TempDir::new()?;
+    let file = temporary.path().join("file");
+    std::fs::write(&file, b"not a store")?;
+    assert_eq!(
+        RocksDbCanonicalStore::observe_schema(&file)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+
+    let directory = temporary.path().join("directory");
+    std::fs::create_dir(&directory)?;
+    std::fs::write(directory.join("notes.txt"), b"hello")?;
+    assert_eq!(
+        observe_unchanged(&directory)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+
+    // Only an empty subdirectory, or a `CURRENT` that is not a file, is
+    // still a non-empty location.
+    let nested = temporary.path().join("nested");
+    std::fs::create_dir_all(nested.join("CURRENT"))?;
+    assert_eq!(
+        observe_unchanged(&nested)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn symbolic_links_are_followed_and_a_dangling_link_is_not_a_missing_path() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let dangling = temporary.path().join("dangling");
+    symlink(temporary.path().join("unmounted"), &dangling)?;
+    let error = RocksDbCanonicalStore::observe_schema(&dangling)
+        .err()
+        .ok_or("a dangling link must not be observed")?;
+    assert!(matches!(error, CanonicalStoreError::PathUnavailable { .. }));
+    assert!(error.is_transient_read_failure());
+    assert!(!temporary.path().join("unmounted").exists());
+
+    let empty_target = temporary.path().join("empty-target");
+    std::fs::create_dir(&empty_target)?;
+    let empty_link = temporary.path().join("empty-link");
+    symlink(&empty_target, &empty_link)?;
+    assert_eq!(
+        observe_unchanged(&empty_link)?,
+        StoreObservation::new(StoreContents::Empty)
+    );
+
+    let store = temporary.path().join("store");
+    seed_closed(
+        &store,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    let store_link = temporary.path().join("store-link");
+    symlink(&store, &store_link)?;
+    assert_eq!(
+        observe_unchanged(&store_link)?,
+        StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Canonical,
+            NETWORK,
+            1,
+            1
+        )?))
+    );
+    Ok(())
+}
+
+#[test]
+fn unreadable_rocksdb_stores_are_errors_never_observations() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store = |name: &str| -> TestResult<PathBuf> {
+        let path = temporary.path().join(name);
+        seed_closed(
+            &path,
+            &CANONICAL_DATA_COLUMN_FAMILIES,
+            &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+        )?;
+        Ok(path)
+    };
+
+    let torn_current = store("torn-current")?;
+    std::fs::write(torn_current.join("CURRENT"), b"MANIFEST-000001")?;
+    let error = observe_failure(&torn_current)?;
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+
+    // A manifest `CURRENT` names but the disk lacks is what a probe sees when
+    // a live writer rolls its manifest mid-open, so it is transient. Lost for
+    // good, it fails the same way on every attempt, and the caller's bounded
+    // retry ends in a permanent failure.
+    let lost_manifest = store("lost-manifest")?;
+    std::fs::write(lost_manifest.join("CURRENT"), b"MANIFEST-999999\n")?;
+    let error = observe_failure(&lost_manifest)?;
+    assert!(error.is_transient_read_failure(), "{error:?}");
+
+    let corrupt_manifest = store("corrupt-manifest")?;
+    let manifest = std::fs::read_to_string(corrupt_manifest.join("CURRENT"))?;
+    std::fs::write(corrupt_manifest.join(manifest.trim_end()), [0xA5_u8; 64])?;
+    let error = observe_failure(&corrupt_manifest)?;
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
+#[test]
+fn only_known_transient_path_failures_are_retried() {
+    let failure = |kind| CanonicalStoreError::PathUnavailable {
+        path: PathBuf::from("store"),
+        source: std::io::Error::from(kind),
+    };
+    for kind in [
+        std::io::ErrorKind::NotFound,
+        std::io::ErrorKind::Interrupted,
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::WouldBlock,
+        std::io::ErrorKind::ResourceBusy,
+    ] {
+        assert!(failure(kind).is_transient_read_failure(), "{kind:?}");
+    }
+    for kind in [
+        std::io::ErrorKind::Other,
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::NotADirectory,
+        std::io::ErrorKind::IsADirectory,
+        std::io::ErrorKind::InvalidInput,
+        std::io::ErrorKind::InvalidData,
+        std::io::ErrorKind::InvalidFilename,
+        std::io::ErrorKind::Unsupported,
+        std::io::ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::StaleNetworkFileHandle,
+    ] {
+        assert!(!failure(kind).is_transient_read_failure(), "{kind:?}");
+    }
+    // EPERM on a store file and ELOOP from a link cycle stay permanent
+    // whatever category the platform maps them to.
+    #[cfg(target_os = "linux")]
+    for errno in [1, 40] {
+        let failure = CanonicalStoreError::PathUnavailable {
+            path: PathBuf::from("store/CURRENT"),
+            source: std::io::Error::from_raw_os_error(errno),
+        };
+        assert!(!failure.is_transient_read_failure(), "{failure:?}");
+    }
+    assert!(
+        !CanonicalStoreError::StoreNotReady {
+            path: PathBuf::from("store")
+        }
+        .is_transient_read_failure()
+    );
+}
+
+#[test]
+fn only_known_transient_rocksdb_statuses_are_retried() {
+    use rust_rocksdb::ErrorKind;
+
+    for (kind, message) in [
+        (ErrorKind::Busy, "Resource busy: "),
+        (ErrorKind::TimedOut, "Operation timed out: "),
+        (ErrorKind::TryAgain, "Operation failed. Try again.: "),
+        (
+            ErrorKind::IOError,
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/MANIFEST-000123: No such file or directory",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/000199.sst: No such file or directory",
+        ),
+    ] {
+        assert!(is_transient_rocksdb_status(&kind, message), "{message}");
+    }
+    for (kind, message) in [
+        (ErrorKind::Unknown, "unrecognized status"),
+        (
+            ErrorKind::Corruption,
+            "Corruption: CURRENT file does not end with newline",
+        ),
+        (ErrorKind::NotSupported, "Not implemented: "),
+        (ErrorKind::InvalidArgument, "Invalid argument: "),
+        (ErrorKind::Incomplete, "Result incomplete: "),
+        (ErrorKind::Aborted, "Operation aborted: "),
+        (ErrorKind::ShutdownInProgress, "Shutdown in progress: "),
+        (ErrorKind::Expired, "Operation expired: "),
+        (
+            ErrorKind::IOError,
+            "IO error: While opening a file for sequentially reading: \
+             /canonical/CURRENT: Permission denied",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: While opening a file for sequentially reading: \
+             /canonical/MANIFEST-000123: Operation not permitted",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/CURRENT: No such file or directory",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/000124.log: No such file or directory",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: Input/output error: While pread offset 0 len 64: /canonical/000199.sst",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: Too many levels of symbolic links: /canonical/MANIFEST-000123",
+        ),
+    ] {
+        assert!(!is_transient_rocksdb_status(&kind, message), "{message}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn path_loops_and_wrong_path_types_stop_the_probe() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let first = temporary.path().join("first");
+    let second = temporary.path().join("second");
+    symlink(&second, &first)?;
+    symlink(&first, &second)?;
+    let error = RocksDbCanonicalStore::observe_schema(&first)
+        .err()
+        .ok_or("a link loop must not be observed")?;
+    // `ErrorKind::FilesystemLoop` is not stable, so check the platform error.
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { source, .. }
+            if source.raw_os_error().is_some()
+                && source.kind() != std::io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure());
+
+    let file = temporary.path().join("file");
+    std::fs::write(&file, b"not a directory")?;
+    let error = RocksDbCanonicalStore::observe_schema(file.join("store"))
+        .err()
+        .ok_or("a path through a file must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { source, .. }
+            if source.kind() == std::io::ErrorKind::NotADirectory),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure());
+    Ok(())
+}
+
+/// Removes every permission from a file and restores its original mode when
+/// dropped, so a failed assertion never leaves an undeletable temp store.
+#[cfg(unix)]
+struct Unreadable {
+    path: PathBuf,
+    mode: std::fs::Permissions,
+}
+
+#[cfg(unix)]
+impl Unreadable {
+    fn new(path: PathBuf) -> TestResult<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::metadata(&path)?.permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))?;
+        Ok(Self { path, mode })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        // Nothing reports a failure from `drop`; `TempDir` cleanup reports
+        // a file it still cannot remove.
+        let _restored = std::fs::set_permissions(&self.path, self.mode.clone());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_current_and_manifest_are_permanent() -> TestResult {
+    let temporary = TempDir::new()?;
+    for unreadable in ["CURRENT", "MANIFEST"] {
+        let path = temporary.path().join(unreadable);
+        seed_closed(
+            &path,
+            &CANONICAL_DATA_COLUMN_FAMILIES,
+            &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+        )?;
+        let file = if unreadable == "CURRENT" {
+            path.join("CURRENT")
+        } else {
+            path.join(std::fs::read_to_string(path.join("CURRENT"))?.trim_end())
+        };
+        let before = snapshot(&path)?;
+        let outcome = {
+            let _guard = Unreadable::new(file.clone())?;
+            if std::fs::File::open(&file).is_ok() {
+                // A privileged user reads the file anyway, so this
+                // environment cannot exercise the failure.
+                continue;
+            }
+            RocksDbCanonicalStore::observe_schema(&path)
+        };
+        assert_eq!(
+            snapshot(&path)?,
+            before,
+            "the failed probe changed the store"
+        );
+        let error = outcome
+            .err()
+            .ok_or_else(|| format!("an unreadable {unreadable} must not be observed"))?;
+        assert!(
+            matches!(error, CanonicalStoreError::RocksDbOperation { .. }),
+            "{error:?}"
+        );
+        assert!(
+            !error.is_transient_read_failure(),
+            "{unreadable}: {error:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn every_zero_x_control_including_schema_one_is_pre_baseline() -> TestResult {
+    let temporary = TempDir::new()?;
+    for version in [1_u16, 8, 9, u16::MAX] {
+        let path = temporary.path().join(format!("v{version}"));
+        seed_closed(
+            &path,
+            &CANONICAL_DATA_COLUMN_FAMILIES,
+            &[(STORE_CONTROL_KEY, zero_x_control(version))],
+        )?;
+        let observation = observe_unchanged(&path)?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::PreBaseline)
+        );
+        let assessment = baseline_context().assess(observation);
+        assert_eq!(assessment.code(), Some(ReasonCode::RebuildRequired));
+        for role in [
+            AdmissionRole::Writer,
+            AdmissionRole::Reader,
+            AdmissionRole::SchemaOwner,
+        ] {
+            assert_eq!(
+                assessment.disposition(role),
+                Disposition::Refuse(RefusalReason::RebuildRequired {
+                    cause: RebuildCause::PreBaseline
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_canonical_control_with_a_nonzero_schema_is_pre_baseline() -> TestResult {
+    let temporary = TempDir::new()?;
+    let identity = CANONICAL_STORE_IDENTITY.as_bytes();
+    let short = [identity, &[1]].concat();
+    let wallet = [b"wallet".as_slice(), &[1, 0]].concat();
+    for (name, control) in [
+        ("schema-zero", zero_x_control(0)),
+        ("short", short),
+        ("identity-only", identity.to_vec()),
+        ("wallet", wallet),
+        ("empty", Vec::new()),
+    ] {
+        let path = temporary.path().join(name);
+        seed_closed(
+            &path,
+            &CANONICAL_DATA_COLUMN_FAMILIES,
+            &[(STORE_CONTROL_KEY, control)],
+        )?;
+        assert_eq!(
+            observe_unchanged(&path)?,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_journal_without_a_header_is_a_missing_header_whatever_the_control() -> TestResult {
+    let temporary = TempDir::new()?;
+    let recorded = journal(1, 2, 1)?;
+    let cases = [
+        (encode_journal(recorded), JournalState::Recorded(recorded)),
+        (b"ZNDRMJNL".to_vec(), JournalState::Unreadable),
+    ];
+    let mut case = 0_u8;
+    for (record, journal_state) in cases {
+        for control in [None, Some(zero_x_control(1)), Some(zero_x_control(0))] {
+            case += 1;
+            let path = temporary.path().join(format!("case-{case}"));
+            let mut records: Vec<(&[u8], Vec<u8>)> = vec![(MIGRATION_JOURNAL_KEY, record.clone())];
+            if let Some(control) = &control {
+                records.push((STORE_CONTROL_KEY, control.clone()));
+            }
+            seed_closed(&path, &CANONICAL_DATA_COLUMN_FAMILIES, &records)?;
+            let observation = observe_unchanged(&path)?;
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::InvalidHeader {
+                    defect: HeaderDefect::MissingHeader,
+                })
+                .with_journal(journal_state)
+            );
+            for context in [baseline_context(), upgrading_context()?] {
+                let assessment = context.assess(observation);
+                assert_eq!(
+                    assessment.decision(),
+                    &rebuild_required(RebuildCause::InvalidHeader {
+                        defect: HeaderDefect::MissingHeader,
+                    })
+                );
+                for role in [
+                    AdmissionRole::Writer,
+                    AdmissionRole::Reader,
+                    AdmissionRole::SchemaOwner,
+                ] {
+                    assert!(matches!(
+                        assessment.disposition(role),
+                        Disposition::Refuse(_)
+                    ));
+                }
+                let status = serde_json::to_value(&assessment)?;
+                assert_eq!(
+                    status["store"],
+                    serde_json::json!({"state": "invalid_header", "defect": {"kind": "missing_header"}})
+                );
+                assert_eq!(status["journal"], serde_json::to_value(journal_state)?);
+                assert_eq!(status["outcome"], "refused");
+                assert_eq!(
+                    status["refusal"]["cause"],
+                    serde_json::json!({"kind": "invalid_header", "defect": {"kind": "missing_header"}})
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn published_zero_x_store_is_pre_baseline_beside_its_live_writer() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = published_proof_store(&path, 4, 2)?;
+    let names =
+        |path: &Path| -> TestResult<Vec<PathBuf>> { Ok(snapshot(path)?.into_keys().collect()) };
+    let before = names(&path)?;
+    assert_eq!(
+        RocksDbCanonicalStore::observe_schema(&path)?,
+        StoreObservation::new(StoreContents::PreBaseline)
+    );
+    // The writer may touch its own files; the probe adds none.
+    assert_eq!(names(&path)?, before);
+    drop(writer);
+    assert_eq!(
+        observe_unchanged(&path)?,
+        StoreObservation::new(StoreContents::PreBaseline)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_valid_header_opens_beside_a_live_writer_and_the_inventory_is_strict() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = seed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    let observation = RocksDbCanonicalStore::observe_schema(&path)?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Canonical,
+            NETWORK,
+            1,
+            1
+        )?))
+    );
+    let assessment = baseline_context().assess(observation);
+    let Disposition::Open(admitted) = assessment.disposition(AdmissionRole::Reader) else {
+        return Err("a baseline store must open".into());
+    };
+    assert!(!admitted.has_newer_additions());
+    let inventory = RocksDbCanonicalStore::admitted_inventory(&path, admitted)?;
+    assert_eq!(inventory.preserved(), [] as [String; 0]);
+    assert_eq!(
+        inventory.column_families().len(),
+        CANONICAL_DATA_COLUMN_FAMILIES.len() + 1
+    );
+
+    // An unknown family at the binary's own schema is refused.
+    writer.create_cf("future_family", &Options::default())?;
+    assert!(matches!(
+        RocksDbCanonicalStore::admitted_inventory(&path, admitted),
+        Err(CanonicalStoreError::AdmissionRefused { .. })
+    ));
+    // A missing required family is refused.
+    writer.drop_cf("future_family")?;
+    writer.drop_cf(CANONICAL_DATA_COLUMN_FAMILIES[0])?;
+    assert!(matches!(
+        RocksDbCanonicalStore::admitted_inventory(&path, admitted),
+        Err(CanonicalStoreError::AdmissionRefused { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_live_writer_s_unflushed_header_is_read_from_its_log_without_mutation() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = seed_unflushed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    // The log also holds writes to families the probe never opens.
+    for family in CANONICAL_DATA_COLUMN_FAMILIES {
+        let handle = writer.cf_handle(family).ok_or("family must open")?;
+        writer.put_cf(&handle, b"row", [3_u8; 64])?;
+    }
+    assert!(
+        snapshot(&path)?
+            .keys()
+            .all(|file| file.extension().is_none_or(|extension| extension != "sst")),
+        "the writer must not have flushed"
+    );
+    let expected = StoreObservation::new(StoreContents::Header(header(
+        StoreIdentity::Canonical,
+        NETWORK,
+        1,
+        1,
+    )?));
+    assert_eq!(observe_unchanged(&path)?, expected);
+    // The writer keeps writing after the probe closes.
+    writer.put(b"after-probe", [1])?;
+    drop(writer);
+    assert_eq!(observe_unchanged(&path)?, expected);
+    Ok(())
+}
+
+#[test]
+fn inventory_refuses_admissions_it_does_not_own() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(2, 1)?)],
+    )?;
+    let Disposition::Open(newer_binary) = upgrading_context()?
+        .assess(observe_unchanged(&path)?)
+        .disposition(AdmissionRole::Reader)
+    else {
+        return Err("schema 2 admits its own binary".into());
+    };
+    assert!(matches!(
+        RocksDbCanonicalStore::admitted_inventory(&path, newer_binary),
+        Err(CanonicalStoreError::AdmissionRefused { .. })
+    ));
+
+    let wallet_support = SchemaSupport::baseline(StoreEngine::RocksDb, StoreIdentity::Wallet);
+    let Disposition::Open(wallet) = AdmissionContext::new(wallet_support, NETWORK)
+        .assess(StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Wallet,
+            NETWORK,
+            1,
+            1,
+        )?)))
+        .disposition(AdmissionRole::Reader)
+    else {
+        return Err("a ready wallet baseline opens".into());
+    };
+    assert!(matches!(
+        RocksDbCanonicalStore::admitted_inventory(&path, wallet),
+        Err(CanonicalStoreError::AdmissionRefused { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_older_binary_preserves_a_compatible_newer_schema() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let mut families = CANONICAL_DATA_COLUMN_FAMILIES.to_vec();
+    families.push("added_by_schema_two");
+    seed_closed(
+        &path,
+        &families,
+        &[(STORE_HEADER_KEY, canonical_header(2, 1)?)],
+    )?;
+    let assessment = baseline_context().assess(observe_unchanged(&path)?);
+    let Disposition::Open(admitted) = assessment.disposition(AdmissionRole::Writer) else {
+        return Err("the floor admits the baseline binary".into());
+    };
+    assert!(admitted.has_newer_additions());
+    assert_eq!(admitted.store().schema(), schema(2)?);
+    let inventory = RocksDbCanonicalStore::admitted_inventory(&path, admitted)?;
+    assert_eq!(inventory.preserved(), ["added_by_schema_two"]);
+    assert!(
+        inventory
+            .column_families()
+            .iter()
+            .any(|family| family == "added_by_schema_two")
+    );
+    Ok(())
+}
+
+#[test]
+fn header_defects_identity_network_and_floor_refuse_before_inventory() -> TestResult {
+    let temporary = TempDir::new()?;
+    let mut truncated = canonical_header(1, 1)?;
+    truncated.pop();
+    let cases: [(&str, Vec<u8>, RefusalReason); 5] = [
+        (
+            "no-magic",
+            b"canonical\x01\x00".to_vec(),
+            RefusalReason::RebuildRequired {
+                cause: RebuildCause::InvalidHeader {
+                    defect: HeaderDefect::MissingMagic,
+                },
+            },
+        ),
+        (
+            "truncated",
+            truncated.clone(),
+            RefusalReason::RebuildRequired {
+                cause: RebuildCause::InvalidHeader {
+                    defect: HeaderDefect::Length {
+                        found: truncated.len(),
+                    },
+                },
+            },
+        ),
+        (
+            "wallet",
+            header(StoreIdentity::Wallet, NETWORK, 1, 1)?.encode(),
+            RefusalReason::StoreIdentityMismatch {
+                found: StoreIdentity::Wallet,
+            },
+        ),
+        (
+            "testnet",
+            header(StoreIdentity::Canonical, Network::ZcashTestnet, 1, 1)?.encode(),
+            RefusalReason::ChainEpochNetworkMismatch {
+                found: Network::ZcashTestnet,
+            },
+        ),
+        (
+            "newer-floor",
+            canonical_header(3, 2)?,
+            RefusalReason::StoreNewerThanBinary {
+                minimum_schema: schema(2)?,
+            },
+        ),
+    ];
+    for (name, record, refusal) in cases {
+        let path = temporary.path().join(name);
+        // No canonical families at all: the refusal comes from the header,
+        // never from the inventory.
+        seed_closed(&path, &[], &[(STORE_HEADER_KEY, record)])?;
+        let assessment = baseline_context().assess(observe_unchanged(&path)?);
+        assert_eq!(
+            assessment.decision(),
+            &AdmissionDecision::Refused(refusal),
+            "{name}"
+        );
+        assert_eq!(
+            assessment.disposition(AdmissionRole::Inspector),
+            Disposition::Report
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_header_wins_over_a_zero_x_control_record() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let mut control = CANONICAL_STORE_IDENTITY.as_bytes().to_vec();
+    control.extend_from_slice(&1_u16.to_le_bytes());
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (STORE_HEADER_KEY, canonical_header(1, 1)?),
+            (STORE_CONTROL_KEY, control),
+        ],
+    )?;
+    assert!(matches!(
+        baseline_context()
+            .assess(observe_unchanged(&path)?)
+            .decision(),
+        AdmissionDecision::Open(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_older_store_needs_a_migration_path() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    let observation = observe_unchanged(&path)?;
+
+    let assessment = upgrading_context()?.assess(observation);
+    assert_eq!(assessment.code(), Some(ReasonCode::MigrationRequired));
+    assert!(matches!(
+        assessment.decision(),
+        AdmissionDecision::Pending {
+            actor: Actor::StoreWriter,
+            work: SchemaWork::Upgrade(_)
+        }
+    ));
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::MigrationRequired)
+    );
+
+    let stepless = SchemaSupport::new(
+        StoreEngine::RocksDb,
+        StoreIdentity::Canonical,
+        schema(2)?,
+        schema(2)?,
+        Vec::new(),
+    )
+    .ok_or("invalid support")?;
+    assert_eq!(
+        AdmissionContext::new(stepless, NETWORK)
+            .assess(observation)
+            .decision(),
+        &AdmissionDecision::Refused(RefusalReason::MigrationRequired {
+            from: schema(1)?,
+            to: schema(2)?,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_step_resumes_only_in_a_matching_writer() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let recorded = journal(1, 2, 1)?.with_progress(StepProgress::new(3, 10).ok_or("progress")?);
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[
+            (STORE_HEADER_KEY, canonical_header(1, 1)?),
+            (MIGRATION_JOURNAL_KEY, encode_journal(recorded)),
+        ],
+    )?;
+    let observation = observe_unchanged(&path)?;
+    assert_eq!(
+        observation,
+        StoreObservation::new(StoreContents::Header(header(
+            StoreIdentity::Canonical,
+            NETWORK,
+            1,
+            1
+        )?))
+        .with_journal(JournalState::Recorded(recorded))
+    );
+
+    let resuming = upgrading_context()?.assess(observation);
+    assert_eq!(resuming.code(), Some(ReasonCode::MigrationInProgress));
+    let Disposition::Perform(SchemaWork::Upgrade(plan)) =
+        resuming.disposition(AdmissionRole::Writer)
+    else {
+        return Err("the matching writer resumes the step".into());
+    };
+    assert_eq!(plan.resumes(), Some(recorded));
+    assert_eq!(
+        resuming.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::MigrationInProgress)
+    );
+
+    // The baseline binary cannot finish the step but the finished store
+    // admits it, so its writer refuses and its readers wait.
+    let awaiting = baseline_context().assess(observation);
+    assert!(matches!(
+        awaiting.decision(),
+        AdmissionDecision::AwaitingRecordedStep { .. }
+    ));
+    assert_eq!(
+        awaiting.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::MigrationInProgress)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_or_foreign_journal_refuses() -> TestResult {
+    let temporary = TempDir::new()?;
+    let foreign = journal(1, 2, 1)?;
+    let mut damaged = encode_journal(foreign);
+    damaged.push(0);
+    for (name, record, cause) in [
+        ("damaged", damaged, JournalConflict::Unreadable),
+        (
+            "foreign",
+            encode_journal(
+                MigrationJournal::new(schema(1)?, schema(2)?, schema(1)?, [9; 32])
+                    .ok_or("journal")?,
+            ),
+            JournalConflict::StepMismatch,
+        ),
+    ] {
+        let path = temporary.path().join(name);
+        seed_closed(
+            &path,
+            &CANONICAL_DATA_COLUMN_FAMILIES,
+            &[
+                (STORE_HEADER_KEY, canonical_header(1, 1)?),
+                (MIGRATION_JOURNAL_KEY, record),
+            ],
+        )?;
+        let assessment = upgrading_context()?.assess(observe_unchanged(&path)?);
+        assert!(
+            matches!(
+                assessment.decision(),
+                AdmissionDecision::Refused(RefusalReason::MigrationInProgress { cause: found, .. })
+                    if *found == cause
+            ),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_codec_round_trips_and_rejects_every_malformed_record() -> TestResult {
+    let plain = journal(1, 2, 1)?;
+    let progressed = plain.with_progress(StepProgress::new(0, 1).ok_or("progress")?);
+    for recorded in [plain, progressed] {
+        assert_eq!(
+            decode_journal(&encode_journal(recorded)),
+            JournalState::Recorded(recorded)
+        );
+    }
+    let encoded = encode_journal(progressed);
+    let mut wrong_tag = encode_journal(plain);
+    if let Some(tag) = wrong_tag.last_mut() {
+        *tag = 2;
+    }
+    let mut backwards = encode_journal(plain);
+    backwards[8..12].copy_from_slice(&[0, 2, 0, 1]);
+    let mut overdone = encoded.clone();
+    let completed = overdone.len() - 16;
+    overdone[completed..completed + 8].copy_from_slice(&5_u64.to_be_bytes());
+    let mut zero_source = encode_journal(plain);
+    zero_source[8..10].copy_from_slice(&[0, 0]);
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    let absent_with_units = [encode_journal(plain), vec![0; 16]].concat();
+    for (name, malformed) in [
+        ("empty", Vec::new()),
+        ("magic", b"ZNDRMJNX".to_vec()),
+        ("magic-only", b"ZNDRMJNL".to_vec()),
+        ("truncated", encoded[..encoded.len() - 1].to_vec()),
+        ("no-tag", encode_journal(plain)[..46].to_vec()),
+        ("wrong-tag", wrong_tag),
+        ("backwards", backwards),
+        ("overdone", overdone),
+        ("zero-source", zero_source),
+        ("trailing", trailing),
+        ("absent-with-units", absent_with_units),
+    ] {
+        assert_eq!(
+            decode_journal(&malformed),
+            JournalState::Unreadable,
+            "{name}"
+        );
+    }
+    // Progress at its bounds survives the codec.
+    let finished = plain.with_progress(StepProgress::new(u64::MAX, u64::MAX).ok_or("progress")?);
+    assert_eq!(
+        decode_journal(&encode_journal(finished)),
+        JournalState::Recorded(finished)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_canonical_store_never_reports_a_rebuild() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_closed(
+        &path,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_HEADER_KEY, canonical_header(1, 1)?)],
+    )?;
+    let observation = observe_unchanged(&path)?;
+    assert_eq!(observation, observation.with_rebuild(RebuildState::Absent));
+    Ok(())
+}

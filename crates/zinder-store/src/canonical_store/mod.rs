@@ -37,6 +37,9 @@ mod publication;
 mod reader;
 mod replay_tail;
 mod rocksdb;
+mod schema_probe;
+#[cfg(test)]
+mod schema_probe_tests;
 mod secondary;
 #[cfg(test)]
 mod secondary_tests;
@@ -134,6 +137,7 @@ pub use rocksdb::RocksDbCanonicalStore;
 pub use rocksdb::{
     CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence, CanonicalReadyStoreSummary,
 };
+pub use schema_probe::CanonicalSchemaInventory;
 pub use secondary::{CanonicalSecondaryCatchupOutcome, RocksDbCanonicalSecondary};
 pub use served_tree_state::ServedTreeState;
 pub use settled_segments::DEFAULT_SETTLED_SEGMENT_BLOCKS;
@@ -1345,6 +1349,31 @@ pub enum CanonicalStoreError {
     },
 }
 
+/// The filesystem failures a bounded retry of a store read can clear. A
+/// missing path here is a symbolic link whose target is missing, since a
+/// location that does not exist at all observes as empty.
+const fn is_transient_path_failure(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::NotFound
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ResourceBusy
+    )
+}
+
+/// The `RocksDB` statuses a bounded retry of a store read can clear. See
+/// [`CanonicalStoreError::is_transient_read_failure`].
+fn is_transient_rocksdb_status(kind: &rust_rocksdb::ErrorKind, message: &str) -> bool {
+    matches!(
+        kind,
+        rust_rocksdb::ErrorKind::Busy
+            | rust_rocksdb::ErrorKind::TimedOut
+            | rust_rocksdb::ErrorKind::TryAgain
+    ) || crate::kv::is_missing_manifest_or_table_file_status(kind, message)
+}
+
 impl CanonicalStoreError {
     /// Reports whether this failure is only a table file that the handle
     /// still names and the primary has since deleted.
@@ -1358,6 +1387,39 @@ impl CanonicalStoreError {
         matches!(
             self,
             Self::RocksDbOperation { source, .. } if crate::is_missing_table_file_error(source)
+        )
+    }
+
+    /// Reports whether this failure to read a store location is one of the
+    /// few that a bounded retry can clear.
+    ///
+    /// Only these are transient: an interrupted, timed-out, would-block, or
+    /// busy filesystem call; a symbolic link whose target is missing, as when
+    /// its volume is not mounted yet; a busy, timed-out, or try-again
+    /// `RocksDB` status; and a `MANIFEST-*` or table file that `RocksDB`
+    /// reports missing. A live writer deletes its previous manifest once
+    /// `CURRENT` names the next one and deletes the table files its
+    /// compaction replaced, so a read-only open beside it can lose that race
+    /// and succeed on the next attempt. The same failures also report a link
+    /// target, manifest, or table file that is gone for good, and one failure
+    /// cannot tell the two apart. A caller therefore retries a small, fixed
+    /// number of times and then reports the failure as permanent.
+    ///
+    /// Every other failure returns `false`, and the caller stops: corruption,
+    /// an invalid or unsupported format, a denied permission on the path or
+    /// on a store file such as `CURRENT` or the manifest, a filesystem loop, a
+    /// path component of the wrong type, an uncategorized I/O failure, an
+    /// unknown `RocksDB` status, any other `RocksDB` I/O error, and any
+    /// failure that is not a path or `RocksDB` read.
+    #[must_use]
+    pub fn is_transient_read_failure(&self) -> bool {
+        if let Self::PathUnavailable { source, .. } = self {
+            return is_transient_path_failure(source.kind());
+        }
+        matches!(
+            self,
+            Self::RocksDbOperation { source, .. }
+                if is_transient_rocksdb_status(&source.kind(), source.as_ref())
         )
     }
 

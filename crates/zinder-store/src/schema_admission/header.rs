@@ -82,6 +82,12 @@ impl StoreIdentity {
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[non_exhaustive]
 pub enum HeaderDefect {
+    /// No header exists, but the store holds metadata that only a 1.x store
+    /// writes, such as a migration journal. The store is incomplete or
+    /// damaged rather than pre-baseline, whatever earlier layout it also
+    /// resembles.
+    #[error("store header is missing beside 1.x store metadata")]
+    MissingHeader,
     /// The record does not start with [`STORE_HEADER_MAGIC`].
     #[error("store header magic is missing")]
     MissingMagic,

@@ -1080,6 +1080,50 @@ wallet schema, which admission never reads as a header. Stores written
 before the 1.0 baseline never start with the magic or carry a header row,
 so a 0.x store is `PreBaseline` even where it recorded schema 1.
 
+On RocksDB the canonical store keeps the header in its `default` family under
+the key `store_header`, and an unfinished step's journal under
+`migration_journal`. The journal's byte form is the magic `ZNDRMJNL`, the
+step's source, target, and floor as big-endian u16s, its 32-byte checksum,
+and a progress tag: `0` for unknown progress, or `1` followed by the completed
+and total units as big-endian u64s. Any other journal record is `unreadable`.
+`RocksDbCanonicalStore::observe_schema` builds the observation from those two
+keys and opens only the `default` family through the bounded read-only
+admission probe, so it creates no file, writes no info log, takes no lock, and
+runs beside a live writer, reading that writer's unflushed records from its
+write-ahead log. Only a missing path and an empty directory are empty. A
+RocksDB store is never empty, even one with no records, and neither is a
+directory holding anything else. The probe follows symbolic links; a link
+whose target is missing is a read error, never a missing path. A journal,
+readable or not, is 1.x metadata, so a journal without a header is the
+`missing_header` header defect and keeps its journal state, whatever
+`store_control` record the store also holds. With neither key, a
+`store_control` record that starts with the `canonical` identity and a
+nonzero schema is `PreBaseline`, whatever schema it recorded. Any other
+non-empty location, including a directory that is not a RocksDB store or one
+whose 0.x build stopped before it wrote its control record, is unrecognized.
+A RocksDB store that cannot be opened or read, including a corrupt,
+incomplete, or unsupported one, is an error and never an observation;
+`CanonicalStoreError::is_transient_read_failure` tells the caller whether a
+bounded retry can help. Only a short list is transient: an interrupted,
+timed-out, would-block, or busy filesystem call, a symbolic link whose target
+is missing, a busy, timed-out, or try-again RocksDB status, and a
+`MANIFEST-*` or table file RocksDB reports missing. A live writer deletes its
+previous manifest once `CURRENT` names the next one, and deletes the table
+files its compaction replaced, so a probe beside it can lose that race. A
+manifest, table file, or link target that is gone for good fails the same
+way, so a caller retries a fixed number of times and then reports the
+failure as permanent. Everything else stops the caller, including corruption,
+an invalid or unsupported format, a denied permission on the path or on
+`CURRENT` or the manifest, a filesystem loop, a path component of the wrong
+type, an uncategorized I/O failure, an unknown RocksDB status, and any other
+RocksDB I/O error. The canonical probe never reports a rebuild.
+`RocksDbCanonicalStore::schema_support` declares the baseline schema with no
+steps. Once a decision opens the store, `RocksDbCanonicalStore::admitted_inventory`
+requires every column family of the binary's schema and refuses any other
+family, unless the store's schema is newer, in which case it returns the
+extra families for the writer to open and keep. The 0.x runtime still admits
+stores by `store_control` alone and does not read these keys yet.
+
 The decision checks identity, network, journal and rebuild state, S, and F
 in that order, and only then lets the engine validate the admitted inventory
 strictly. A binary built for schema B opens the store when `F <= B <= S` and

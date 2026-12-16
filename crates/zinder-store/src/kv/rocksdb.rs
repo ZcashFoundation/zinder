@@ -1281,11 +1281,51 @@ pub fn is_missing_table_file_error(error: &rust_rocksdb::Error) -> bool {
 }
 
 fn is_missing_table_file_status(kind: &rust_rocksdb::ErrorKind, message: &str) -> bool {
+    is_missing_file_status(kind, message, names_table_file)
+}
+
+/// Reports whether a `RocksDB` status says a numbered `MANIFEST-*` or table
+/// file is absent from disk.
+///
+/// A live writer deletes its previous manifest once `CURRENT` names the next
+/// one, and deletes the table files its compaction replaced, so a read-only
+/// open that started from the older file can find it gone. The same status
+/// reports a manifest or table file that is lost for good; the text cannot
+/// tell the two apart. `CURRENT`, write-ahead logs, and every other file
+/// return `false`, as do statuses other than an absent file.
+pub(crate) fn is_missing_manifest_or_table_file_status(
+    kind: &rust_rocksdb::ErrorKind,
+    message: &str,
+) -> bool {
+    is_missing_file_status(kind, message, |status_part| {
+        names_table_file(status_part) || names_manifest_file(status_part)
+    })
+}
+
+/// Matches the I/O status `RocksDB` builds for an absent file whose reported
+/// path satisfies `names_file`.
+fn is_missing_file_status(
+    kind: &rust_rocksdb::ErrorKind,
+    message: &str,
+    names_file: impl Fn(&str) -> bool,
+) -> bool {
     matches!(
         kind,
         rust_rocksdb::ErrorKind::IOError | rust_rocksdb::ErrorKind::NotFound
     ) && message.contains("No such file or directory")
-        && message.split(": ").any(names_table_file)
+        && message.split(": ").any(names_file)
+}
+
+/// Reports whether `status_part` is a path whose file name is a numbered
+/// manifest, such as `MANIFEST-000123`.
+fn names_manifest_file(status_part: &str) -> bool {
+    Path::new(status_part)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|file_name| file_name.strip_prefix("MANIFEST-"))
+        .is_some_and(|file_number| {
+            !file_number.is_empty() && file_number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Reports whether `status_part`, one `": "`-separated part of a `RocksDB`
@@ -1408,6 +1448,38 @@ mod tests {
         assert!(!is_missing_table_file_status(
             &rust_rocksdb::ErrorKind::IOError,
             "IO error: Input/output error: While pread offset 0 len 64: /canonical/000199.sst"
+        ));
+    }
+
+    #[test]
+    fn only_an_absent_manifest_or_table_file_is_a_missing_store_file() {
+        let missing = |message| {
+            is_missing_manifest_or_table_file_status(&rust_rocksdb::ErrorKind::IOError, message)
+        };
+        assert!(missing(
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/MANIFEST-000123: No such file or directory"
+        ));
+        assert!(missing(
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/000199.sst: No such file or directory"
+        ));
+        for message in [
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/CURRENT: No such file or directory",
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/000124.log: No such file or directory",
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /canonical/MANIFEST-: No such file or directory",
+            "IO error: No such file or directory: /data/MANIFEST-000123/OPTIONS-000007",
+            "IO error: While opening a file for sequentially reading: \
+             /canonical/MANIFEST-000123: Permission denied",
+        ] {
+            assert!(!missing(message), "{message}");
+        }
+        assert!(!is_missing_manifest_or_table_file_status(
+            &rust_rocksdb::ErrorKind::Corruption,
+            "Corruption: No such file or directory: /canonical/MANIFEST-000123"
         ));
     }
 
