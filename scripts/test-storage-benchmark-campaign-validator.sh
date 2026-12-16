@@ -1476,6 +1476,12 @@ jq -e '
   and all(.attaches[]; .uncontended_tip_commit_verdict == "pass" and .contended_tip_commit_verdict == "pass")
   and all(.attaches[]; .streaming_throughput_verdict == "pass" and (.streaming_throughput_ratios | length) == 3)
 ' <<<"$postgres_campaign_summary" >/dev/null || fail "campaign summary is incomplete"
+escaped_campaign="$scratch_directory/campaign with a\\backslash"
+cp -R "$postgres_campaign" "$escaped_campaign"
+escaped_summary="$("$validator" --campaign "$escaped_campaign/ledger.tsv" --matrix "$escaped_campaign/matrix.json")" ||
+  fail "a checksum tool's filename escaping broke the campaign links"
+[[ "$escaped_summary" == "$postgres_campaign_summary" ]] ||
+  fail "moving the campaign changed its summary"
 "$validator" --campaign "$postgres_campaign/ledger.tsv" >/dev/null 2>&1 &&
   fail "campaign without a matrix was accepted"
 

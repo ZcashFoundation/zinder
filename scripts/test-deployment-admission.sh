@@ -118,7 +118,7 @@ done
 
 for pattern in 'ready_for_review' 'converted_to_draft' 'PR_DRAFT:' 'draft checks' \
   "scripts/validate-changelog.sh \\" 'scripts/test-mutations.sh' \
-  'echo "NEXTEST_EXTRACTED=' 'if: needs.changes.outputs.cpu_needed'; do
+  'uses: ./.github/actions/extract-nextest' 'if: needs.changes.outputs.cpu_needed'; do
   grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-preflight.yml"
   expect_rejected_because "core CI without $pattern" "CI admission rejected: retain draft" \
     --ci-pr-workflow "$temporary_directory/incomplete-preflight.yml"
@@ -1218,6 +1218,15 @@ expect_rejected \
   "a release workflow whose primary build leaves its pinned cache scope" \
   --release-workflow "$rescoped_compile_workflow"
 
+sed '/^  sdk-packages:/,/^  compile:/ s/^    needs: validate$/    needs: [validate]/' \
+  "$release_workflow" > "$temporary_directory/sdk-flow-needs.yml"
+bash "$validator" --release-workflow "$temporary_directory/sdk-flow-needs.yml"
+sed '/^  sdk-packages:/,/^  compile:/ s/^    needs: validate$/    # needs: validate/' \
+  "$release_workflow" > "$temporary_directory/sdk-no-validation.yml"
+expect_rejected_because "an SDK job with only a commented validation dependency" \
+  'release admission rejected: the pre-auth SDK package job' \
+  --release-workflow "$temporary_directory/sdk-no-validation.yml"
+
 approval_gated_compile_workflow="$temporary_directory/approval-gated-compile-release.yml"
 sed '/^  compile:/,/^  reproduce:/ s/^    needs: validate$/    needs: [validate, publish-sdk-crates]/' \
   "$repository_root/.github/workflows/release.yml" \
@@ -1354,6 +1363,11 @@ expect_rejected_because \
   "a release workflow with a job that has no timeout" \
   'release admission rejected: release job assemble-and-sign must declare' \
   --release-workflow "$untimed_assembly_workflow"
+
+sed '/cargo clean --workspace/d' "$repository_root/deploy/Dockerfile" > "$temporary_directory/unclean-cache.Dockerfile"
+expect_rejected_because "a cache export that retains workspace artifacts" \
+  "CI admission rejected: remove workspace artifacts" \
+  --release-workflow "$release_workflow" --dockerfile "$temporary_directory/unclean-cache.Dockerfile"
 
 bench_compile_dockerfile="$temporary_directory/bench-compile.Dockerfile"
 awk '
@@ -1705,6 +1719,10 @@ expect_rejected \
 build_workflow="$repository_root/.github/workflows/build-images.yml"
 archive_workflow="$repository_root/.github/workflows/binary-archives.yml"
 smoke_script="$repository_root/scripts/test-runtime-images.sh"
+sed 's/ZINDER_BUILD_GIT_COMMIT=/SOURCE_DATE_EPOCH=/' "$archive_workflow" > "$temporary_directory/variable-epoch.yml"
+expect_rejected_because "a commit-dependent build timestamp in cached CI" \
+  "CI admission rejected: cached Linux builds must use a stable source date epoch" \
+  --build-images-workflow "$build_workflow" --archive-workflow "$temporary_directory/variable-epoch.yml"
 for pattern in 'ready_for_review' 'needs: verify' 'scripts/test-runtime-images.sh' 'deploy/compat-lightwalletd.nginx.conf' 'runner: ubuntu-24.04-arm'; do
   grep -Fv "$pattern" "$build_workflow" > "$temporary_directory/incomplete-build.yml"
   expect_rejected "an image workflow without $pattern" \

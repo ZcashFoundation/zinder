@@ -165,7 +165,6 @@ jobs:
     # The legs install no toolchain. They call `cargo-nextest nextest` on the
     # archive, so rustup never reads rust-toolchain.toml.
     env:
-      NEXTEST_ARCHIVE_FILE: ${{ github.workspace }}/target/release/compat-acceptance.tar.zst
       SAPLING_BOUNDARY: ${{ matrix.sapling_boundary && 'true' || 'false' }}
 
     steps:
@@ -181,6 +180,11 @@ jobs:
           pattern: parity-*
           merge-multiple: true
           path: target/release
+
+      - name: Extract the parity test archive
+        uses: ./.github/actions/extract-nextest
+        with:
+          archive: ${{ github.workspace }}/target/release/compat-acceptance.tar.zst
 
       # Artifacts drop the executable bit.
       - name: Install parity binaries
@@ -431,7 +435,6 @@ jobs:
           ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR: http://127.0.0.1:9088
           ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS: ${{ env.PARITY_TRANSPARENT_ADDRESS }}
         run: |
-          mkdir -p "$RUNNER_TEMP/nextest-extracted"
           boundary='test(tree_state_matches_reference_before_sapling_activation)'
           filter="test(/^live::parity_against_lightwalletd::/) and not test(/mempool/) and not $boundary"
           output=()
@@ -439,9 +442,7 @@ jobs:
             filter="$boundary"
             output=(--success-output final)
           fi
-          cargo-nextest nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" \
-            --extract-to "$RUNNER_TEMP/nextest-extracted" --workspace-remap "$GITHUB_WORKSPACE" \
-            --profile=ci-live --run-ignored=all "${output[@]}" -E "$filter"
+          archived-nextest run --profile=ci-live --run-ignored=all "${output[@]}" -E "$filter"
 
       - name: Compare light-wallet qualification with wallet serving
         if: '!matrix.sapling_boundary'

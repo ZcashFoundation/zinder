@@ -1,19 +1,13 @@
-"""Print the BuildKit Cargo cache key inputs as GitHub step outputs.
+"""Compute a BuildKit Cargo key without fetching a toolchain or registry.
 
-The key covers only what decides the third-party release artifacts: the
-toolchain file, the Dockerfile up to the stage that copies the workspace, and
-every Cargo.lock package that is not a workspace member. A pull request that
-changes only workspace code therefore restores the same cache that `main`
-saved, and the workspace crates recompile on top of it.
-
-The scope names the `RELEASE_CACHE_SCOPE` target mount and the compiler flags
-behind it, so each scope gets a key family that no other scope's restore
-prefix can match. `shared` keeps the unscoped family.
+Cargo.lock omits enabled features and build profiles. Hash their manifest
+inputs conservatively, including features on unused members, so a change can
+warm a new immutable cache on main. Source edits and first-party version bumps
+still reuse it. Compatible toolchains and CPU scopes share a restore prefix.
 
 Usage: cache_key.py ARCH RUST_VERSION SCOPE
 """
 
-import glob
 import hashlib
 import json
 import pathlib
@@ -29,46 +23,49 @@ SCOPE_ARCHES = {
 }
 
 
-def workspace_package_names(root: pathlib.Path) -> list[str]:
+def dependency_inputs(manifest: dict) -> dict:
+    """Path dependency versions follow workspace releases, unlike their features."""
+    tables = ("dependencies", "dev-dependencies", "build-dependencies")
+    for section in (manifest, *manifest.get("target", {}).values()):
+        for table in tables:
+            for dep in section.get(table, {}).values():
+                if isinstance(dep, dict) and "path" in dep:
+                    dep.pop("version", None)
+    return {key: manifest[key] for key in (*tables, "target", "features") if key in manifest}
+
+
+def cargo_digest(root: pathlib.Path, build: str) -> str:
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     workspace = manifest["workspace"]
     excluded = {(root / path).resolve() for path in workspace.get("exclude", [])}
-    names = set()
+    members = {}
     if "package" in manifest:
-        names.add(manifest["package"]["name"])
+        members[manifest["package"]["name"]] = dependency_inputs(manifest)
     for pattern in workspace["members"]:
-        for member in sorted(glob.glob(str(root / pattern))):
-            member_path = pathlib.Path(member).resolve()
-            if member_path in excluded:
-                continue
-            member_manifest = tomllib.loads((member_path / "Cargo.toml").read_text())
-            names.add(member_manifest["package"]["name"])
-    if not names:
+        for member in root.glob(pattern):
+            if member.resolve() not in excluded:
+                package = tomllib.loads((member / "Cargo.toml").read_text())
+                members[package["package"]["name"]] = dependency_inputs(package)
+    if not members:
         raise SystemExit("Cargo.toml lists no workspace members")
-    return sorted(names)
 
-
-def third_party_lock_digest(root: pathlib.Path, workspace_names: set[str]) -> str:
     lock = tomllib.loads((root / "Cargo.lock").read_text())
-    packages = [
-        package
-        for package in lock.get("package", [])
-        if package["name"] not in workspace_names
-    ]
-    if any("source" not in package for package in packages):
-        local = sorted(package["name"] for package in packages if "source" not in package)
-        raise SystemExit(f"Cargo.lock has path packages outside the workspace: {local}")
-    canonical = json.dumps(packages, sort_keys=True, separators=(",", ":"))
+    external = [pkg for pkg in lock["package"] if "source" in pkg]
+    unknown = {pkg["name"] for pkg in lock["package"] if "source" not in pkg} - members.keys()
+    if unknown:
+        raise SystemExit(f"Cargo.lock has path packages outside the workspace: {sorted(unknown)}")
+    inputs = {
+        "packages": external,
+        "members": members,
+        "workspace": dependency_inputs(workspace),
+        "resolver": workspace.get("resolver"),
+        "release": manifest.get("profile", {}).get("release"),
+        "patch": manifest.get("patch"),
+        "replace": manifest.get("replace"),
+        "build": build,
+    }
+    canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def dockerfile_prefix_digest(root: pathlib.Path) -> str:
-    digest = hashlib.sha256((root / "rust-toolchain.toml").read_bytes())
-    for line in (root / "deploy" / "Dockerfile").read_text().splitlines(keepends=True):
-        if line.rstrip("\n") == "COPY . .":
-            break
-        digest.update(line.encode())
-    return digest.hexdigest()
 
 
 def key_prefix(arch: str, rust_version: str, scope: str, dockerfile_digest: str) -> str:
@@ -87,13 +84,17 @@ def main() -> None:
         raise SystemExit("usage: cache_key.py ARCH RUST_VERSION SCOPE")
     arch, rust_version, scope = sys.argv[1:]
     root = pathlib.Path.cwd()
-    names = workspace_package_names(root)
-    lock_digest = third_party_lock_digest(root, set(names))
-    prefix = key_prefix(arch, rust_version, scope, dockerfile_prefix_digest(root))
-    print(f"key={prefix}{lock_digest[:16]}")
+    dockerfile = (root / "deploy/Dockerfile").read_text()
+    prefix_lines, copy, stages = dockerfile.partition("COPY . .\n")
+    build, boundary, _ = stages.partition("FROM scratch AS release-binaries\n")
+    if not copy or not boundary:
+        raise SystemExit("cannot identify the Cargo build stages in deploy/Dockerfile")
+    digest = hashlib.sha256((root / "rust-toolchain.toml").read_bytes())
+    digest.update(prefix_lines.encode())
+    prefix = key_prefix(arch, rust_version, scope, digest.hexdigest())
+    print(f"key={prefix}{cargo_digest(root, build)[:16]}")
     print(f"restore-key={prefix}")
     print(f"scope={scope}")
-    print(f"workspace-packages={' '.join(names)}")
 
 
 if __name__ == "__main__":

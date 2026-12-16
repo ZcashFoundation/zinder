@@ -507,7 +507,6 @@ validate_postgres_report() {
     and .adr0004_gate_evaluation.live_tail_bounded == true
     and .adr0004_gate_evaluation.concurrent_readers_zero_errors == true
   ' "$report_path" >/dev/null || fail "postgres-storage report contract validation failed: $report_path"
-  cat "$report_path"
 }
 
 # Checks one campaign as a whole: every trial ran the same RocksDB
@@ -951,9 +950,8 @@ validate_campaign() {
   local expected_header=$'trial_id\trole\treport'
   [[ "$(sed -n '1p' "$ledger_input")" == "$expected_header" ]] \
     || fail "campaign ledger header must be: $expected_header"
-  local entries
-  entries="$(mktemp)"
-  local line_number=1 trial_id role report extra report_path
+  local -a report_paths=() report_files=()
+  local line_number=1 trial_id role report extra report_path index
   while IFS=$'\t' read -r trial_id role report extra; do
     line_number=$((line_number + 1))
     [[ -z "$extra" && -n "$trial_id" && -n "$role" && -n "$report" ]] \
@@ -971,27 +969,48 @@ validate_campaign() {
     [[ -f "$report_path" ]] || fail "report does not exist: $report_path"
     report_path="$(realpath "$report_path")"
     case "$role" in
-      postgres-*) validate_postgres_report "$report_path" >/dev/null ;;
+      postgres-*) validate_postgres_report "$report_path" ;;
       rocksdb-build)
         "$lifecycle_validator" --fixture-fed "$report_path" >/dev/null \
           || fail "rocksdb-build report does not satisfy the fixture-fed lifecycle contract: $report_path"
         ;;
       *) ;;
     esac
-    jq -c \
-      --arg trial_id "$trial_id" \
-      --arg role "$role" \
-      --arg path "$report_path" \
-      --arg sha256 "$(artifact_sha256 "$report_path")" \
-      '{trial_id: $trial_id, role: $role, path: $path, sha256: $sha256, report: .}' \
-      "$report_path" >>"$entries" || fail "report is not JSON: $report_path"
+    index=${#report_paths[@]}
+    report_paths+=("$report_path")
+    report_files+=(
+      --arg "trial_$index" "$trial_id" --arg "role_$index" "$role" --arg "path_$index" "$report_path"
+      --slurpfile "report_$index" "$report_path"
+    )
   done < <(tail -n +2 "$ledger_input")
-  [[ -s "$entries" ]] || fail "campaign ledger has no reports"
+  [[ "${#report_paths[@]}" -gt 0 ]] || fail "campaign ledger has no reports"
+
+  # Both tools emit digests in argument order, with a leading backslash for
+  # escaped filenames. Keep each file's JSON stream tied to its ledger row.
+  local -a hash=(sha256sum)
+  command -v sha256sum >/dev/null 2>&1 || hash=(shasum -a 256)
+  local hashes entries
+  hashes="$("${hash[@]}" "${report_paths[@]}")" || fail "could not hash the campaign reports"
+  entries="$(jq -Rnc "${report_files[@]}" --argjson count "${#report_paths[@]}" '
+    [inputs | ltrimstr("\\") | split(" ")[0]] as $digests
+    | if ($digests | length) != $count or any($digests[]; test("^[0-9a-f]{64}$") | not)
+      then error("missing or malformed report digest") end
+    | [range($count) as $i | {
+        trial_id: $ARGS.named["trial_\($i)"], role: $ARGS.named["role_\($i)"],
+        path: $ARGS.named["path_\($i)"], sha256: $digests[$i],
+        report: $ARGS.named["report_\($i)"][]
+      }]
+  ' <<<"$hashes" 2>/dev/null)" || {
+    for report_path in "${report_paths[@]}"; do
+      jq empty "$report_path" >/dev/null || fail "report is not JSON: $report_path"
+    done
+    fail "could not read the campaign reports"
+  }
+  [[ "$entries" != "[]" ]] || fail "campaign ledger has no reports"
   local outcome
-  outcome="$(jq -s --slurpfile matrix_file "$matrix_input" \
-    "$range_streaming_definitions \$matrix_file[0] as \$matrix | $campaign_program" "$entries")" \
+  outcome="$(jq --slurpfile matrix_file "$matrix_input" \
+    "$range_streaming_definitions \$matrix_file[0] as \$matrix | $campaign_program" <<<"$entries")" \
     || fail "could not evaluate the campaign ledger"
-  rm -f "$entries"
   if jq -e 'has("errors")' <<<"$outcome" >/dev/null; then
     jq -r '.errors[]' <<<"$outcome" >&2
     fail "campaign ledger rejected: $ledger_input"
@@ -999,17 +1018,10 @@ validate_campaign() {
   printf '%s\n' "$outcome"
 }
 
-artifact_sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
-}
-
 if [[ "$#" -eq 2 && "$1" == "--report" ]]; then
   command -v jq >/dev/null 2>&1 || fail "jq is required"
   validate_postgres_report "$2"
+  cat "$2"
   exit 0
 fi
 

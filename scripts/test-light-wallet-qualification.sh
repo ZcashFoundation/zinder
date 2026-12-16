@@ -26,7 +26,9 @@ unset ZINDER_NETWORK
 
 # NEXTEST_ARCHIVE_FILE runs the tests from an archive of the compat package's
 # acceptance tests instead of building them.
-if [[ -n "${NEXTEST_ARCHIVE_FILE:-}" ]]; then
+if [[ -n "${NEXTEST_EXTRACTED:-}" ]]; then
+  nextest_run=(archived-nextest run)
+elif [[ -n "${NEXTEST_ARCHIVE_FILE:-}" ]]; then
   nextest_run=(cargo-nextest nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" --workspace-remap "$PWD")
 else
   nextest_run=(cargo nextest run --locked -p zinder-compat-lightwalletd --test acceptance)

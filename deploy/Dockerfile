@@ -159,6 +159,56 @@ RUN --mount=type=cache,id=zinder-cargo-registry-${RUST_VERSION}-${TARGETARCH}${T
     && mkdir -p /zinder-bench \
     && cp "/workspace/target/${rust_target}/release/zinder-bench" /zinder-bench/zinder-bench
 
+# BuildKit does not transfer cache mounts through --cache-to. The cache
+# action moves them as a tar stream. A unique CACHE_BUST reruns these steps
+# without the empty mounts that --no-cache would give them.
+FROM debian:${DEBIAN_RELEASE}-slim@${DEBIAN_IMAGE_DIGEST} AS cargo-cache-seed
+
+ARG RUST_VERSION
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG RELEASE_CACHE_SCOPE
+ARG CACHE_BUST
+
+RUN --mount=type=bind,from=cargo-seed,target=/seed \
+    --mount=type=cache,id=zinder-cargo-registry-${RUST_VERSION}-${TARGETARCH}${TARGETVARIANT},target=/dst/registry,sharing=locked \
+    --mount=type=cache,id=zinder-cargo-git-${RUST_VERSION}-${TARGETARCH}${TARGETVARIANT},target=/dst/git,sharing=locked \
+    --mount=type=cache,id=zinder-cargo-target-${RUST_VERSION}-${TARGETARCH}${TARGETVARIANT}-${RELEASE_CACHE_SCOPE},target=/dst/target,sharing=locked \
+    set -eu; \
+    echo "seeding run ${CACHE_BUST}"; \
+    test -f /seed/cache.tar; \
+    tar -xf /seed/cache.tar -C /dst; \
+    du -sh /dst/registry /dst/git /dst/target
+
+# Let the pinned Cargo clean workspace artifacts only on the export copy.
+FROM zinder-release-source AS cargo-cache-collect
+
+ARG RUST_VERSION
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG RELEASE_CACHE_SCOPE
+ARG CACHE_BUST
+
+RUN --mount=type=cache,id=zinder-cargo-registry-${RUST_VERSION}-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=zinder-cargo-git-${RUST_VERSION}-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=zinder-cargo-target-${RUST_VERSION}-${TARGETARCH}${TARGETVARIANT}-${RELEASE_CACHE_SCOPE},target=/cached-target,sharing=locked,ro \
+    set -eu; \
+    echo "export run ${CACHE_BUST}"; \
+    mkdir -p /out; \
+    cp -a /usr/local/cargo/registry /out/registry; \
+    cp -a /usr/local/cargo/git /out/git; \
+    cp -a /cached-target/. /workspace/target/; \
+    host="$(rustc --print host-tuple)"; \
+    test -x "/workspace/target/$host/release/zinder"; \
+    cargo clean --workspace --release --frozen --target "$host"; \
+    test ! -f "/workspace/target/$host/release/zinder"; \
+    du -sh /out/registry /out/git /workspace/target
+
+FROM scratch AS cargo-cache-export
+
+COPY --from=cargo-cache-collect /out/ /
+COPY --from=cargo-cache-collect /workspace/target/ /target/
+
 FROM scratch AS release-binaries
 
 COPY --from=zinder-binaries /zinder-binaries/zinder /bin/zinder

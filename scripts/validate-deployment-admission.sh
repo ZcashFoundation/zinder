@@ -255,7 +255,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fxq "          scripts/validate-changelog.sh \\" <<< "$ci_changes" \
     || ! grep -Fxq '            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"' <<< "$ci_changes" \
     || ! grep -Fxq "          scripts/test-mutations.sh \\" "$ci_pr_workflow" \
-    || ! grep -Fq 'echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"' "$ci_pr_workflow" \
+    || ! grep -Fq 'uses: ./.github/actions/extract-nextest' "$ci_pr_workflow" \
     || [[ "$(grep -Fc "    if: needs.changes.outputs.cpu_needed == 'true'" "$ci_pr_workflow")" -ne 2 ]]; then
     echo "CI admission rejected: retain draft promotion, release note preflight, archive reuse, mutation selection, and both CPU checks" >&2
     exit 1
@@ -496,6 +496,11 @@ if [[ -n "$build_images_workflow" ]]; then
     sed -n 's/^[[:space:]]*ref: \(linux\/[a-z0-9]*\)$/\1/p' \
       "$build_images_workflow" | sort -u
   )"
+  if grep -Fq -- '--build-arg "SOURCE_DATE_EPOCH=' "$archive_workflow" "$runtime_smoke" \
+    || ! grep -Fxq 'ARG SOURCE_DATE_EPOCH=0' "$dockerfile"; then
+    echo "CI admission rejected: cached Linux builds must use a stable source date epoch" >&2
+    exit 1
+  fi
   # These literals are workflow expressions and shell variables being inspected.
   # shellcheck disable=SC2016
   if [[ "$configured_build_platforms" != "$required_build_platforms" ]] \
@@ -798,7 +803,7 @@ EOF
   # shellcheck disable=SC2016
   sdk_package_job="$(release_job_body sdk-packages)"
   if [[ -z "$sdk_package_job" ]] \
-    || ! grep -Fq 'needs: validate' <<< "$sdk_package_job" \
+    || ! grep -Fqx validate <<< "$(release_job_direct_needs sdk-packages)" \
     || ! grep -Fq 'fetch-depth: 0' <<< "$sdk_package_job" \
     || ! grep -Fq 'persist-credentials: false' <<< "$sdk_package_job" \
     || ! grep -Fq 'toolchain: 1.100.0' <<< "$sdk_package_job" \
@@ -985,6 +990,13 @@ EOF
 release admission rejected: digest builds, manifest publication, and stable
 promotion must consume the validated deploy/release-images.json catalog output.
 EOF
+    exit 1
+  fi
+
+  cache_collection="$(sed -n '/^FROM .* AS cargo-cache-collect$/,/^FROM /p' "$dockerfile")"
+  if ! grep -Fq 'target=/cached-target,sharing=locked,ro' <<< "$cache_collection" \
+    || ! grep -Fq 'cargo clean --workspace --release --frozen --target "$host"' <<< "$cache_collection"; then
+    echo "CI admission rejected: remove workspace artifacts from a copy of the Cargo target cache" >&2
     exit 1
   fi
 

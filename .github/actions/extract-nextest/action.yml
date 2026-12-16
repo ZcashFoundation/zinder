@@ -1,0 +1,21 @@
+name: Extract nextest archive
+description: Extract once for multiple nextest commands on a runner without Rust.
+inputs:
+  archive:
+    description: Path to the downloaded nextest archive
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ARCHIVE: ${{ inputs.archive }}
+      run: |
+        set -euo pipefail
+        extracted="$RUNNER_TEMP/nextest-extracted"
+        mkdir -p "$extracted"
+        cargo-nextest nextest list --archive-file "$ARCHIVE" \
+          --extract-to "$extracted" --workspace-remap "$GITHUB_WORKSPACE" \
+          --list-type=binaries-only >/dev/null
+        echo "NEXTEST_EXTRACTED=$extracted" >> "$GITHUB_ENV"
+        echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"

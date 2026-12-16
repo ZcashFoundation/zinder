@@ -62,29 +62,9 @@ while IFS= read -r manifest_path; do
     || fail "$relative_manifest does not inherit the workspace version"
 done < <(jq -r '.[].manifest_path' <<< "$first_party_packages")
 
-expected_public_catalog='["zinder-client","zinder-core","zinder-proto"]'
-public_catalog="$(
-  jq -c '[.[] | select(.publish == ["crates-io"]) | .name] | sort' \
-    <<< "$first_party_packages"
-)"
-[[ "$public_catalog" == "$expected_public_catalog" ]] \
-  || fail "public crate catalog is $public_catalog, expected $expected_public_catalog"
-
-unexpected_publishers="$(
-  jq -r --argjson expected "$expected_public_catalog" '
-    [
-      .[]
-      | select((.name as $name | $expected | index($name)) | not)
-      | select(.publish != [])
-      | .name
-    ]
-    | join(", ")
-  ' <<< "$first_party_packages"
-)"
-[[ -z "$unexpected_publishers" ]] \
-  || fail "non-SDK first-party packages are publishable: $unexpected_publishers"
-
-bash "$repository_root/scripts/check-sdk-package-policy.sh" \
+# The SDK policy owns the publishable crate catalog and rejects any other
+# publishable workspace package.
+bash "$repository_root/scripts/check-sdk-package-policy.sh" <(printf '%s\n' "$metadata") \
   || fail "public SDK package policy is not release-ready"
 
 stable=true

@@ -458,8 +458,15 @@ All workflows follow these rules:
   with a `paths` filter lists the composite actions it calls.
 - **Archived tests run without a toolchain.** Jobs that run a nextest archive
   install only `cargo-nextest` and call `cargo-nextest nextest` directly, so
-  rustup never installs the toolchain from `rust-toolchain.toml`. Tests must
-  therefore follow [Writing tests that CI can run](#writing-tests-that-ci-can-run).
+  rustup never installs the toolchain from `rust-toolchain.toml`. Jobs with
+  multiple commands use `extract-nextest` once and run `archived-nextest`
+  against the extracted metadata. Tests must follow
+  [Writing tests that CI can run](#writing-tests-that-ci-can-run).
+- **Zebra and Zakura share test binaries.** For Regtest, nextest lists the
+  default-feature workspace tests that match `ci-live` and archives their
+  binaries. The NU7 burst uses a separate build of the compatibility library
+  because selecting that package alone changes the enabled features. Each
+  node starts with fresh state. NU8 uses its own fixture build.
 - **Rust caches are written from `main` only.** Every `Swatinem/rust-cache`
   step saves only when `github.ref` is `refs/heads/main`. The `ci-pr`
   `test build` job saves the `test` key. Live tests, capability coverage,
@@ -472,10 +479,18 @@ All workflows follow these rules:
 - **PR and edge builds restore third-party crates from `main`.** BuildKit does
   not export `RUN --mount=type=cache` directories with `--cache-to`, so the
   `buildkit-cargo-cache` composite action moves the Cargo registry, git, and
-  target cache mounts of `deploy/Dockerfile` through the Actions cache. Its key
-  covers the toolchain, the Dockerfile before the workspace copy, and the
-  third-party `Cargo.lock` entries, so workspace-only changes reuse it, and a
-  prefix match seeds a build after a dependency bump. On `main`,
+  target cache mounts of `deploy/Dockerfile` through the Actions cache.
+  The restore prefix covers the toolchain and the Dockerfile before the
+  workspace copy. The exact key also covers third-party lockfile entries,
+  dependency and feature tables, the release profile, and the Cargo build
+  stages. Source edits and workspace version bumps reuse the key. After a
+  feature change, a prefix match still seeds the build. Cached Linux CI
+  builds use the Dockerfile's fixed `SOURCE_DATE_EPOCH` so a new commit
+  timestamp does not force RocksDB and other native dependencies to rebuild.
+  The binary still records the commit. Archive packaging, edge images, and
+  uncached tag builds use the commit timestamp.
+  On export, `cargo clean --workspace` removes workspace artifacts from a
+  copy of the target directory, leaving the builder's cache intact. On `main`,
   `binary-archives` checks the exact key before starting Buildx. Only a
   miss builds the native Linux target and saves its third-party artifacts.
   The portable x86-64 build uses a separate key and target mount because it
@@ -1127,9 +1142,9 @@ above. The harness creates fresh stores for both policies. It submits one
 signed spend and compares pending `GetTransaction`, `GetMempoolTx`, and
 `GetMempoolStream` on the ordinary wallet endpoint and both light-wallet
 instances. It stops the named node for the outage checks and restarts it on exit.
-Use `zakura-regtest` for the Zakura lane. With `NEXTEST_ARCHIVE_FILE` set to an
-archive of the compat acceptance tests, the harness runs them from the archive
-instead of building them, as the parity workflow does.
+Use `zakura-regtest` for the Zakura lane. Set `NEXTEST_ARCHIVE_FILE` to an
+archive of the compat acceptance tests to skip the local build. The parity
+workflow sets `NEXTEST_EXTRACTED` so all checks reuse the same extraction.
 
 ```bash
 ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:39232 \
