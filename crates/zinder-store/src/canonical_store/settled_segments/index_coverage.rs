@@ -70,23 +70,40 @@ impl SealedStrideWitness {
         let Some(manifest) = &self.manifest else {
             return Ok(());
         };
-        let Some(missing) =
-            manifest
-                .entries
-                .iter()
-                .enumerate()
-                .find_map(|(position, witnessed)| {
-                    (entries.get(position) != Some(witnessed)).then_some(witnessed)
-                })
-        else {
-            return Ok(());
-        };
-        Err(not_indexed(
-            store_root.join(SEGMENTS_MANIFEST_FILE_NAME),
-            missing.start_height,
-            missing.end_block.height,
-            entries,
-        ))
+        for (position, witnessed) in manifest.entries.iter().enumerate() {
+            match entries.get(position) {
+                None => {
+                    return Err(not_indexed(
+                        store_root.join(SEGMENTS_MANIFEST_FILE_NAME),
+                        witnessed.start_height,
+                        witnessed.end_block.height,
+                        entries,
+                    ));
+                }
+                Some(entry)
+                    if entry.start_height != witnessed.start_height
+                        || entry.end_block.height != witnessed.end_block.height =>
+                {
+                    return Err(not_indexed(
+                        store_root.join(SEGMENTS_MANIFEST_FILE_NAME),
+                        witnessed.start_height,
+                        witnessed.end_block.height,
+                        entries,
+                    ));
+                }
+                Some(entry) if entry != witnessed => {
+                    return Err(CanonicalStoreError::SettledSegment {
+                        reason: format!(
+                            "segments manifest stride {}..={} disagrees with settled_segment_index at the same heights",
+                            witnessed.start_height.value(),
+                            witnessed.end_block.height.value()
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
     }
 }
 

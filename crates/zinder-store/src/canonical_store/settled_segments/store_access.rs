@@ -1410,6 +1410,7 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
             ),
         });
     }
+    require_segment_files_indexed(store_root, &entries)?;
     if manifest.entries != entries {
         return Err(CanonicalStoreError::SettledSegment {
             reason: format!(
@@ -1419,7 +1420,6 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
             ),
         });
     }
-    require_segment_files_indexed(store_root, &entries)?;
     let segment_cache = SettledSegmentReaderCache::with_admitted_corpus(store_root, &entries)?;
     verify_pinned_segments_into_cache(&entries, false, &segment_cache)?;
     Ok((entries, segment_cache))

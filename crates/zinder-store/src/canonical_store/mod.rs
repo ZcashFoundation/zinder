@@ -1300,6 +1300,9 @@ pub enum CanonicalStoreError {
     /// refuses the store instead. `path` names the evidence: a segment file
     /// on a store with no writer, or `segments-manifest.json`, which the
     /// writer rewrites only after the index rows are durable.
+    ///
+    /// The refusal changes no segment, staging, or manifest file. A primary
+    /// handle may already have written its own `RocksDB` metadata.
     #[error(
         "canonical store admission refused: {path:?} records sealed segment {}..={} that settled_segment_index does not cover (index ends at {})",
         .start_height.value(),
