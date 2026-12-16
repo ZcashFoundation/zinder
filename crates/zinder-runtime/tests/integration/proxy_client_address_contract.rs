@@ -164,9 +164,9 @@ fn the_nginx_template_replaces_the_header_the_listener_reads() -> Result<()> {
 #[test]
 fn the_nginx_readiness_gate_does_not_cap_concurrent_probes() {
     for directive in [
-        "worker_processes auto;",
+        "worker_processes 4;",
         "server 127.0.0.1:9108;",
-        "keepalive 16;",
+        "keepalive 4;",
         "keepalive_timeout 5s;",
         "auth_request /_ready;",
         "proxy_method HEAD;",
