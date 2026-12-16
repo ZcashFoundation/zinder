@@ -286,18 +286,23 @@ pub(super) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// The stamp of the verification record file in `store_root`, or `None`
 /// when there is none, so a reader can tell when the primary rewrote it.
-#[cfg(unix)]
 pub(crate) fn record_file_stamp(store_root: &Path) -> Option<FileStamp> {
-    std::fs::symlink_metadata(store_root.join(SEGMENT_VERIFICATION_RECORD_FILE_NAME))
+    regular_file_stamp(&store_root.join(SEGMENT_VERIFICATION_RECORD_FILE_NAME))
+}
+
+/// The stamp of the regular file at `path`, or `None` when there is none.
+#[cfg(unix)]
+pub(crate) fn regular_file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::symlink_metadata(path)
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map(|metadata| FileStamp::of_metadata(&metadata))
 }
 
-/// The stamp of the verification record file, or `None` where the platform
-/// does not report one.
+/// The stamp of a regular file, or `None` where the platform does not report
+/// one.
 #[cfg(not(unix))]
-pub(crate) const fn record_file_stamp(_store_root: &Path) -> Option<FileStamp> {
+pub(crate) const fn regular_file_stamp(_path: &Path) -> Option<FileStamp> {
     None
 }
 

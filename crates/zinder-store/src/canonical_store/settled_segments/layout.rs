@@ -195,7 +195,6 @@ pub(crate) fn format_segment_filename(
 }
 
 /// Strictly parses `<start:010>-<end:010>.<ext>` for `kind`.
-#[cfg(test)]
 pub(crate) fn parse_segment_filename(
     kind: SettledSegmentKind,
     file_name: &str,

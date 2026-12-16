@@ -41,6 +41,7 @@ use super::super::{
 use super::{
     ByteReader, SettledSegmentsError,
     cache::SettledSegmentReaderCache,
+    index_coverage::require_segment_files_indexed,
     layout::{
         CanonicalSegmentsManifest, SettledSegmentIndexEntry, SettledSegmentModules,
         read_segments_manifest, validate_contiguous_index_entries, write_segments_manifest_atomic,
@@ -93,6 +94,19 @@ pub(in crate::canonical_store) fn resolve_settled_segment_for_height<'a>(
 pub(in crate::canonical_store) fn read_all_settled_segment_entries(
     db: &DB,
 ) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
+    let entries = read_unlinked_settled_segment_entries(db)?;
+    let _network = validate_contiguous_index_entries(&entries)?;
+    Ok(entries)
+}
+
+/// Reads every row of `settled_segment_index` in key order, checking each
+/// row alone but not that the rows link into one chain.
+///
+/// For naming the stride a gap lost after [`read_all_settled_segment_entries`]
+/// refused the index.
+pub(in crate::canonical_store) fn read_unlinked_settled_segment_entries(
+    db: &DB,
+) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
     let family = db
         .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::SettledSegment {
@@ -106,7 +120,6 @@ pub(in crate::canonical_store) fn read_all_settled_segment_entries(
         })?;
         entries.push(decode_and_check_index_row(&key, &encoded)?);
     }
-    let _network = validate_contiguous_index_entries(&entries)?;
     Ok(entries)
 }
 
@@ -1409,6 +1422,7 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
             ),
         });
     }
+    require_segment_files_indexed(store_root, &entries)?;
     if manifest.entries != entries {
         return Err(CanonicalStoreError::SettledSegment {
             reason: format!(
@@ -3016,16 +3030,137 @@ mod tests {
             .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
             .ok_or("settled_segment_index family is absent")?;
         db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
-        assert_cold_admission_refused(
-            dir.path(),
-            &db,
-            Network::ZcashRegtest,
-            stored_all,
+        let refusal =
+            verify_cold_segments_and_manifest(dir.path(), &db, Network::ZcashRegtest, stored_all)
+                .map(|_| ());
+        let (path, start, end, indexed_through) = refused_stride(refusal)?;
+        assert!(
+            path.ends_with("segments/shielded/0000000003-0000000004.zshrng02"),
+            "{path:?}"
+        );
+        assert_eq!((start, end, indexed_through), (3, 4, Some(2)));
+        Ok(())
+    }
+
+    /// Evidence path, stride start and end, and indexed-through height.
+    type RefusedStride = (std::path::PathBuf, u32, u32, Option<u32>);
+
+    fn refused_stride(
+        refusal: Result<(), CanonicalStoreError>,
+    ) -> Result<RefusedStride, Box<dyn std::error::Error>> {
+        match refusal {
+            Err(CanonicalStoreError::SealedSegmentNotIndexed {
+                path,
+                start_height,
+                end_height,
+                indexed_through,
+            }) => Ok((
+                path,
+                start_height.value(),
+                end_height.value(),
+                indexed_through.map(BlockHeight::value),
+            )),
+            other => Err(format!("expected SealedSegmentNotIndexed, got {other:?}").into()),
+        }
+    }
+
+    #[test]
+    fn manifest_witness_refuses_an_index_that_lost_a_recorded_stride() -> TestResult {
+        use super::super::index_coverage::SealedStrideWitness;
+
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        let entries = seeded_two_segment_store(dir.path(), &db, stored_all)?;
+        let witness = SealedStrideWitness::read(dir.path());
+        witness.require_indexed(dir.path(), &entries)?;
+
+        let index = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_segment_index family is absent")?;
+        db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        let shortened = read_all_settled_segment_entries(&db)?;
+        assert_eq!(shortened.len(), 1);
+        assert_eq!(read_sealed_tip(&db)?, Some(entries[0].end_block));
+        assert_eq!(
+            refused_stride(witness.require_indexed(dir.path(), &shortened))?,
             (
-                "index omits the trailing segment",
-                "segments manifest entries (2) disagree with settled_segment_index (1)",
+                dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME),
+                entries[1].start_height.value(),
+                entries[1].end_block.height.value(),
+                Some(entries[0].end_block.height.value()),
+            )
+        );
+
+        // A writer that crashed before rewriting the manifest leaves it
+        // behind the index, and an absent or unreadable manifest proves
+        // nothing: none of them refuses the index.
+        let behind =
+            CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, entries[..1].to_vec())?;
+        write_segments_manifest_atomic(dir.path(), &behind)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &entries)?;
+        let manifest = dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME);
+        std::fs::write(&manifest, b"{ not json")?;
+        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+        std::fs::remove_file(&manifest)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+
+        // The same heights with different metadata is a mismatch, not a
+        // missing stride.
+        let mut mismatched = entries.clone();
+        mismatched[0].shielded_identity.sha256 = [0xab; 32];
+        write_segments_manifest_atomic(
+            dir.path(),
+            &CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, mismatched)?,
+        )?;
+        match SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &entries) {
+            Err(CanonicalStoreError::SettledSegment { reason }) => assert!(
+                reason.contains("disagrees with settled_segment_index at the same heights"),
+                "{reason}"
             ),
-        )
+            other => return Err(format!("expected a metadata mismatch, got {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_admission_refuses_segment_files_the_index_omits() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        let entries = seeded_two_segment_store(dir.path(), &db, stored_all)?;
+        let index = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_segment_index family is absent")?;
+        db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        // The manifest agrees with the shortened index; only the files remain.
+        sync_segments_manifest_from_db(&db, Network::ZcashRegtest)?;
+        let lost_shielded = SettledSegmentFilePaths::for_entry(dir.path(), &entries[1])?.shielded;
+        assert!(lost_shielded.is_file());
+        assert_eq!(
+            refused_stride(
+                verify_cold_segments_and_manifest(
+                    dir.path(),
+                    &db,
+                    Network::ZcashRegtest,
+                    stored_all
+                )
+                .map(drop)
+            )?,
+            (
+                lost_shielded,
+                entries[1].start_height.value(),
+                entries[1].end_block.height.value(),
+                Some(entries[0].end_block.height.value()),
+            )
+        );
+        Ok(())
     }
 
     #[test]

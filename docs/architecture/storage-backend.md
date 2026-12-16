@@ -260,6 +260,26 @@ unreferenced segment files, then resynchronizes `segments-manifest.json` from
 `settled_segment_index`. [Chain ingestion](chain-ingestion.md) describes
 construction and following.
 
+`settled_segment_index` alone sets `sealed_tip`, so admission checks it
+against evidence it does not produce. The writer never deletes index rows and
+rewrites the manifest only after they are durable. Primary, secondary, and
+read-only probe opens therefore read the manifest before the index, and each
+stride it records must still lead the index. An open secondary repeats the
+check on each catch-up whose manifest file stamp changed, which happens once
+per seal: it reads the manifest before catching up and checks it against the
+index whether or not new rows arrived. A refused catch-up installs nothing,
+keeps the strides the reader held, and refuses again until the index covers
+the manifest. A manifest that is absent, unreadable, or behind the index
+proves nothing and is rewritten as before.
+Cold admission has no writer, so it also requires every file in
+`segments/{shielded,supplement,raw_block}/` named like a segment to belong to an
+indexed stride. Any of these refusals returns
+`CanonicalStoreError::SealedSegmentNotIndexed` and changes no file, instead of
+admitting a shortened `sealed_tip` that would expose unpruned `live_tail_block`
+rows at sealed heights. A primary does not apply the file check, because a crash
+between promoting files and committing their rows leaves uncovered files that
+reopen must remove.
+
 ### Compact witness reads
 
 A reader with full blocks and light-client proofs can serve
