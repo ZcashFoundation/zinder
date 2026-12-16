@@ -362,6 +362,16 @@ impl SecondaryRuns {
         resolver: &mut SpentOutputResolver,
     ) -> Result<NextRun, SpentOutputRunWriteError> {
         let secondary = &mut self.0;
+        // A stop during the initial pacing sleep must not reopen or validate
+        // the store through catch-up.
+        if resolver.stop_requested() {
+            return Ok(NextRun {
+                recorded_through: secondary
+                    .spent_outputs_recorded_through()
+                    .map_err(unavailable)?,
+                run: None,
+            });
+        }
         secondary.try_catch_up_following().map_err(unavailable)?;
         let recorded_through = secondary
             .spent_outputs_recorded_through()

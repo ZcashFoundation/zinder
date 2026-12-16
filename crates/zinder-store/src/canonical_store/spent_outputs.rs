@@ -400,7 +400,8 @@ impl SpentOutputResolver {
         self.stop_requested()
     }
 
-    fn stop_requested(&self) -> bool {
+    /// Whether the pass was asked to stop.
+    pub fn stop_requested(&self) -> bool {
         self.pacer().stop_requested()
     }
 
