@@ -238,6 +238,22 @@ expect_rejected_because \
   "the PostgreSQL cache pin test behind the profile filter" \
   "PostgreSQL query cache pin regression must run with a database and bypass the profile filter" \
   --ci-pr-workflow "$temporary_directory/filtered-ci-pr.yml"
+for mirror_case in \
+  'PostgreSQL 18 service from Docker Hub:s|image: mirror.gcr.io/library/postgres:18|image: postgres:18|' \
+  'PostgreSQL 17 service from Docker Hub:s|image: mirror.gcr.io/library/postgres:17|image: postgres:17|' \
+  'PgBouncer service from Docker Hub:s|image: mirror.gcr.io/edoburu/|image: edoburu/|' \
+  'PostgreSQL 17 service without a digest:/image: mirror.gcr.io\/library\/postgres:17/s|@sha256:[0-9a-f]*||' \
+  'PostgreSQL 18 service at another digest:/image: mirror.gcr.io\/library\/postgres:18/s|sha256:e|sha256:f|' \
+  'Compose smoke from Docker Hub:s|ZINDER_BENCH_POSTGRES_IMAGE: mirror.gcr.io/library/|ZINDER_BENCH_POSTGRES_IMAGE: |' \
+  'Compose smoke at another digest:/ZINDER_BENCH_POSTGRES_IMAGE:/s|sha256:e|sha256:f|' \
+  'NGINX edge from Docker Hub:/ZINDER_TEST_NGINX_IMAGE:/d' \
+  'NGINX edge at another digest:/ZINDER_TEST_NGINX_IMAGE:/s|sha256:8|sha256:9|'; do
+  sed "${mirror_case#*:}" "$ci_pr_workflow" > "$temporary_directory/unmirrored-ci.yml"
+  cmp -s "$ci_pr_workflow" "$temporary_directory/unmirrored-ci.yml" \
+    && fail "the CI mutation for ${mirror_case%%:*} did not change the workflow"
+  expect_rejected_because "${mirror_case%%:*}" "pull digest-pinned Docker Hub images through mirror.gcr.io" \
+    --ci-pr-workflow "$temporary_directory/unmirrored-ci.yml"
+done
 bash "$validator" \
   --prometheus-config "$repository_root/deploy/observability/prometheus.yml"
 bash "$validator" \

@@ -357,9 +357,12 @@ jobs:
     if: needs.changes.outputs.rust_needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Hosted runners pull Docker Hub anonymously and hit its token rate limit,
+    # and services start before any step can configure a mirror. Pull the same
+    # pinned digests through Google's Docker Hub mirror instead.
     services:
       postgres:
-        image: postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+        image: mirror.gcr.io/library/postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
         env:
           POSTGRES_DB: zinder_bench
           POSTGRES_USER: zinder_bench
@@ -373,7 +376,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
       postgres17:
-        image: postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f
+        image: mirror.gcr.io/library/postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f
         env:
           POSTGRES_DB: zinder_bench
           POSTGRES_USER: zinder_bench
@@ -389,7 +392,7 @@ jobs:
       # Transaction-mode pooler in front of the PostgreSQL 18 service. No
       # DB_NAME, so the wildcard entry forwards any database name.
       pgbouncer:
-        image: edoburu/pgbouncer:v1.26.0-p0@sha256:b17551c776ef7e5769ef80b956d20f85e2fd25dd8912d31d58f782aad495b711
+        image: mirror.gcr.io/edoburu/pgbouncer:v1.26.0-p0@sha256:b17551c776ef7e5769ef80b956d20f85e2fd25dd8912d31d58f782aad495b711
         env:
           DB_HOST: postgres
           DB_PORT: "5432"
@@ -539,6 +542,8 @@ jobs:
         run: scripts/test-native-systemd-config.sh
 
       - name: Test the NGINX wallet edge
+        env:
+          ZINDER_TEST_NGINX_IMAGE: mirror.gcr.io/library/nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
         run: node scripts/test-compat-lightwalletd-nginx.mjs
 
       - name: Test release image publication
@@ -636,6 +641,7 @@ jobs:
           ZINDER_BENCH_PROJECT_NAME: zinder-storage-observer-ci
           ZINDER_BENCH_RESULTS_PATH: ../../benchmark-results
           ZINDER_BENCH_POSTGRES_DATABASE_CPUS: "2.0"
+          ZINDER_BENCH_POSTGRES_IMAGE: mirror.gcr.io/library/postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
         run: |
           set -euo pipefail
           evidence_path="benchmark-results/postgres-database-ci-compose-ci-compose.resources.json"

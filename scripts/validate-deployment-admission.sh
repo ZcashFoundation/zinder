@@ -322,6 +322,22 @@ if [[ -n "$ci_pr_workflow" ]]; then
     echo "CI admission rejected: PostgreSQL query cache pin regression must run with a database and bypass the profile filter" >&2
     exit 1
   fi
+  # Hosted runners reach Docker Hub's anonymous token limit, so CI pulls each
+  # digest-pinned image through mirror.gcr.io at the digest the local defaults use.
+  tier_service_images="$(sed -n '/^  test-tiers:$/,/^    steps:$/p' "$ci_pr_workflow" | grep -E '^        image: ' || true)"
+  bench_compose="$repository_root/deploy/bench/docker-compose.storage-benchmark.yml"
+  postgres_default="$(sed -nE 's/^    image: \$\{ZINDER_BENCH_POSTGRES_IMAGE:-([^}]+)\}$/\1/p' "$bench_compose")"
+  nginx_default="$(sed -nE 's/^const pinnedImage = "([^"]+)";$/\1/p' "$repository_root/scripts/test-compat-lightwalletd-nginx.mjs")"
+  if [[ "$(grep -c . <<< "$tier_service_images")" -lt 3 ]] \
+    || grep -Evq '^        image: mirror\.gcr\.io/[^[:space:]@]+@sha256:[0-9a-f]{64}$' <<< "$tier_service_images" \
+    || [[ ! "$postgres_default" =~ ^postgres:[^@]+@sha256:[0-9a-f]{64}$ ]] \
+    || [[ ! "$nginx_default" =~ ^nginx:[^@]+@sha256:[0-9a-f]{64}$ ]] \
+    || ! grep -Fxq "        image: mirror.gcr.io/library/$postgres_default" <<< "$tier_service_images" \
+    || ! grep -Fxq "          ZINDER_BENCH_POSTGRES_IMAGE: mirror.gcr.io/library/$postgres_default" "$ci_pr_workflow" \
+    || ! grep -Fxq "          ZINDER_TEST_NGINX_IMAGE: mirror.gcr.io/library/$nginx_default" "$ci_pr_workflow"; then
+    echo "CI admission rejected: pull digest-pinned Docker Hub images through mirror.gcr.io at the default digests" >&2
+    exit 1
+  fi
   exit 0
 fi
 

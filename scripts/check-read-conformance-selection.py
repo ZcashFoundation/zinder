@@ -210,7 +210,8 @@ def postgres_major(step, job):
         if any(entry.strip().strip("-\"' ") == f"{port[1]}:5432" for entry in service):
             images = [entry.split("image:", 1)[1].strip() for entry in service
                       if entry.strip().startswith("image:")]
-            version = re.match(r"postgres:(\d+)", images[0]) if images else None
+            version = (re.match(r"(?:[\w.-]+(?::\d+)?/library/)?postgres:(\d+)", images[0])
+                       if images else None)
             return version[1] if version else None
     raise SelectionError(f"no service publishes port {port[1]}")
 
