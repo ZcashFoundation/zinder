@@ -717,6 +717,37 @@ write_baseline_changelog \
   "$repository_root/.changes/v0.27.0.md"
 run_validator release v0.27.0 "$fixture_repository"
 
+# Published stable notes are immutable: changing a canonical class statement
+# must keep every archived stable section valid under its original wording.
+# A prerelease archive is checked against its retained fragments by the
+# prepared-release tests below, so this stable fixture skips it.
+validate_archived_stable_notes() {
+  local archive_directory="$1"
+  local archived_notes archived_version checked=0
+  for archived_notes in "$archive_directory"/v*.md; do
+    archived_version="$(basename "$archived_notes" .md)"
+    [[ "$archived_version" == *-* ]] && continue
+    write_baseline_changelog "$fixture_repository/CHANGELOG.md" "$archived_notes"
+    run_validator release "$archived_version" "$fixture_repository" >/dev/null \
+      || fail "published $archived_version notes no longer validate"
+    checked=$((checked + 1))
+  done
+  [[ "$checked" -gt 0 ]] || fail "no stable release archives found in $archive_directory"
+}
+validate_archived_stable_notes "$repository_root/.changes"
+
+mixed_archive_directory="$temporary_directory/mixed-archives"
+mkdir -p "$mixed_archive_directory"
+cp "$repository_root/.changes/v0.27.0.md" "$mixed_archive_directory/v0.27.0.md"
+cat > "$mixed_archive_directory/v0.28.0-rc.1.md" <<'MARKDOWN'
+## [0.28.0-rc.1] - 2026-11-27
+
+### Fixed
+
+- Prerelease note without retained fragments in this fixture. ([#1](https://github.com/ZcashFoundation/zinder/pull/1))
+MARKDOWN
+validate_archived_stable_notes "$mixed_archive_directory"
+
 for version in 0.31.0 0.38.0; do
   write_baseline_changelog "$fixture_repository/CHANGELOG.md" "$repository_root/.changes/v$version.md"
   run_validator release "v$version" "$fixture_repository"
@@ -1172,7 +1203,7 @@ env CHANGIE_BIN="$changie_bin" \
 
 cat > "$prepare_repository/.changes/unreleased/changed-rc-migration.yaml" <<'YAML'
 kind: changed
-body: Run zinder migrate offline. Restore the previous generation for rollback.
+body: The RocksDB writer upgrades the store on restart. Restore the previous generation for rollback.
 time: 2026-11-27T11:30:00Z
 custom:
   Bump: minor
@@ -1186,7 +1217,7 @@ env CHANGIE_BIN="$changie_bin" \
     0.28.0-rc.3 >/dev/null
 run_validator release v0.28.0-rc.3 "$prepare_repository"
 # shellcheck disable=SC2016
-expected_migration_line='**Upgrade class:** `store-migration` — Run `zinder migrate`. If the compatibility floor rises past the previous binary, restore the pre-migration generation or backup to roll back.'
+expected_migration_line='**Upgrade class:** `store-migration` — See the entries below for any action required by your storage engine. If the previous binary can no longer open the store, restore the previous generation or backup to roll back.'
 grep -Fqx "$expected_migration_line" "$prepare_repository/.changes/v0.28.0-rc.3.md" \
   || fail "RC3 archive did not escalate to store-migration"
 
@@ -1257,7 +1288,7 @@ ${expected_canonical_line}
 ### Changed
 
 - Add an optional column readable by older and newer releases. ([#31](https://github.com/ZcashFoundation/zinder/pull/31))
-- Run zinder migrate offline. Restore the previous generation for rollback. ([#34](https://github.com/ZcashFoundation/zinder/pull/34))
+- The RocksDB writer upgrades the store on restart. Restore the previous generation for rollback. ([#34](https://github.com/ZcashFoundation/zinder/pull/34))
 - Update wallet projection table layout; rebuild the wallet projection in a clean path and roll back from a matching backup. ([#32](https://github.com/ZcashFoundation/zinder/pull/32))
 - Bump canonical store schema to v3; build fresh stores in clean paths before cutover. ([#33](https://github.com/ZcashFoundation/zinder/pull/33))
 
