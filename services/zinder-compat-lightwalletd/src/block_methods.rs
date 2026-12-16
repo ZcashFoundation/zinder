@@ -1230,7 +1230,8 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
 /// being replaced. A read failure, a reorg ending, or a chunk that cannot be
 /// converted ends the stream with that status after the blocks before it.
 /// A read that finds a height outside retained history, which fails with
-/// `NOT_FOUND`, is followed by a read of the heights an earlier read checked
+/// `NOT_FOUND`, or that sees the tip lowered under it, which fails with
+/// `OUT_OF_RANGE`, is followed by a read of the heights an earlier read checked
 /// and the stream has not sent, when there are any and the client still
 /// holds the response, so the stream sends them before it ends. Once the
 /// client has dropped the response, the task
@@ -1275,7 +1276,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
         )
         .await;
         if let Err(status) = &outcome
-            && status.code() == Code::NotFound
+            && matches!(status.code(), Code::NotFound | Code::OutOfRange)
             && !sink.is_closed()
             && let Some((checked, only_checked)) = checked
         {
