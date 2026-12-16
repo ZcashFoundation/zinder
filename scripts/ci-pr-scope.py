@@ -34,7 +34,7 @@ PACKAGING = (
     "scripts/*release-sbom.sh", "scripts/test-runtime-images.sh",
 )
 PACKAGED_SOURCE = re.compile(
-    r"(crates|services|tools)/[^/]+/(Cargo\.toml|build\.rs)"
+    r"(crates|services|tools)/[^/]+/(Cargo\.toml|build\.rs|generated/.+\.rs)"
     r"|(crates|services|tools)/.+\.(c|cc|cpp|h|hpp|s|S|asm)"
 )
 TARGET_SPECIFIC = re.compile(
@@ -63,8 +63,7 @@ DARKSIDE = (
     ".github/actions/setup-rust/**", ".github/workflows/darkside-macos.yml",
     ".github/workflows/ci-pr.yml", "scripts/ci-pr-scope.py", "scripts/test-ci-pr-scope.py",
 )
-# The Pasta and LtHash16 parity jobs test these crates' libraries. The other
-# CPU inputs are their normal workspace dependencies, found from the manifests.
+# The Pasta and LtHash16 parity jobs test these crates' libraries.
 CPU_ROOTS = ("zinder-core", "zinder-runtime")
 CPU = ("scripts/test-lthash16-backends.sh",)
 RUST_SOURCE = ("crates/**", "services/**", "tools/**")
@@ -166,26 +165,34 @@ def release_prep(repo, base, head, changes):
     return not names and expected == read(head, "Cargo.lock")
 
 
-def cpu_crates(repo, head):
-    """Directories of the CPU parity crates and their normal workspace dependencies."""
+def workspace_inputs(repo, head):
+    """Find CPU test dependencies and platform-specific imports in Cargo manifests."""
     members = {}
+    platform_imports = set()
     for member in tomllib.loads(git(repo, "show", f"{head}:Cargo.toml"))["workspace"]["members"]:
         manifest = tomllib.loads(git(repo, "show", f"{head}:{member}/Cargo.toml"))
         members[manifest["package"]["name"]] = member, manifest
+        for target in manifest.get("target", {}).values():
+            platform_imports.update(key.replace("-", "_") for key in target.get("dependencies", {}))
+
     selected, pending = set(), list(CPU_ROOTS)
     while pending:
         name = pending.pop()
         if name in selected:
             continue
-        directory, manifest = members[name]
+        _, manifest = members[name]
         selected.add(name)
+        # cargo test --lib builds dev-dependencies only for the packages under test.
+        sections = ("dependencies", "build-dependencies")
+        if name in CPU_ROOTS:
+            sections += ("dev-dependencies",)
         for table in (manifest, *manifest.get("target", {}).values()):
-            for section in ("dependencies", "build-dependencies"):
+            for section in sections:
                 for key, dep in table.get(section, {}).items():
                     package = dep.get("package", key) if isinstance(dep, dict) else key
                     if package in members:
                         pending.append(package)
-    return {members[name][0] for name in selected}
+    return {members[name][0] for name in selected}, platform_imports
 
 
 def doc_consumers(repo, head, paths):
@@ -233,13 +240,14 @@ def is_doc(path):
     return matches(path, DOCS) and not matches(path, NOT_DOCS) or path == ".changes/README.md"
 
 
-def target_specific(repo, rev, paths):
+def target_specific(repo, rev, paths, platform_imports):
     """Check source markers and the declarations of each enclosing Rust module."""
     parents = {}
     for path in paths:
         if not re.fullmatch(r"(crates|services|tools)/[^/]+/src/.+\.rs", path):
             continue
-        if TARGET_SPECIFIC.search(git(repo, "show", f"{rev}:{path}")):
+        source = git(repo, "show", f"{rev}:{path}")
+        if TARGET_SPECIFIC.search(source) or not platform_imports.isdisjoint(re.findall(r"\w+", source)):
             return True
 
         # Both foo.rs and foo/mod.rs can declare children under foo/.
@@ -302,7 +310,7 @@ def select(repo, base, head):
         return {"rust", "packaging", "policy"}
     docs = [path for path in changes if is_doc(path)]
     consumers = doc_consumers(repo, head, [path for path in docs if path not in ROOT_DOCS])
-    cpu_dirs = cpu_crates(repo, head)
+    cpu_dirs, platform_imports = workspace_inputs(repo, head)
     needs = set()
     for path in changes:
         if path in ROOT_DOCS:
@@ -315,7 +323,7 @@ def select(repo, base, head):
     if "packaging" not in needs:
         for rev, absent in ((base, "A"), (head, "D")):
             paths = (path for path, status in changes.items() if status != absent)
-            if target_specific(repo, rev, paths):
+            if target_specific(repo, rev, paths, platform_imports):
                 needs.add("packaging")
                 break
     return needs

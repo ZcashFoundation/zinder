@@ -230,6 +230,7 @@ class Selection(unittest.TestCase):
             ("crates/zinder-core/Cargo.toml", code | {"nodes", "packaging", "cpu"}),
             ("crates/zinder-core/build.rs", code | {"nodes", "packaging", "cpu"}),
             ("crates/zinder-core/src/native/hash.S", code | {"nodes", "packaging", "cpu"}),
+            ("crates/zinder-proto/generated/zinder.v1.ingest.rs", code | {"nodes", "packaging", "darkside"}),
             ("tools/zinder-proto-codegen/src/main.rs", code | {"packaging"}),
             ("deploy/Dockerfile", code | {"packaging"}),
             (".github/actions/buildkit-cargo-cache/cache_key.py", code | {"packaging"}),
@@ -302,6 +303,22 @@ class Selection(unittest.TestCase):
         self.assert_selected(self.fixture({test: "edited"}, {test: '#[cfg(target_os = "macos")]'}),
                              {"rust", "policy", "nodes"})
 
+    def test_platform_dependencies_follow_the_manifest_names(self):
+        manifest = RUNTIME + """
+[target.'cfg(target_os = "linux")'.dependencies]
+composefs-ioctls.workspace = true
+tikv-jemallocator.workspace = true
+linux-only = { package = "renamed", version = "1" }
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+raw-cpuid.workspace = true
+x86_64.workspace = true
+"""
+        source = "crates/zinder-runtime/src/probe.rs"
+        for name in ("composefs_ioctls", "tikv_jemallocator", "raw_cpuid", "x86_64", "linux_only"):
+            with self.subTest(name=name):
+                repo = self.fixture({source: f"use {name}::Probe;"}, {"crates/zinder-runtime/Cargo.toml": manifest})
+                self.assert_selected(repo, {"rust", "policy", "nodes", "cpu", "packaging"})
+
     def test_platform_gates_apply_to_the_declared_module_and_its_descendants(self):
         src = "crates/zinder-client/src"
         parent = f"{src}/spent_outputs.rs"
@@ -329,7 +346,7 @@ class Selection(unittest.TestCase):
                 repo = self.fixture({f"{directory}/gated/mod.rs": "fn added() {}"}, {f"{src}/{root}": gate})
                 self.assert_selected(repo, code | {"packaging"})
 
-    def test_cpu_parity_follows_normal_dependencies(self):
+    def test_cpu_parity_includes_dev_dependencies_only_at_the_test_roots(self):
         client = "crates/zinder-client/src/lib.rs"
         depends = RUNTIME + 'zinder-client = { path = "../zinder-client" }\n'
         self.assert_selected(self.fixture({client: "edited"}, {"crates/zinder-runtime/Cargo.toml": depends}),
@@ -337,8 +354,17 @@ class Selection(unittest.TestCase):
         for section in ("dev-dependencies", "target.'cfg(unix)'.dev-dependencies"):
             with self.subTest(section=section):
                 manifest = RUNTIME + f'[{section}]\nzinder-client = {{ path = "../zinder-client" }}\n'
-                self.assert_selected(self.fixture({client: "edited"}, {"crates/zinder-runtime/Cargo.toml": manifest}),
-                                     {"rust", "policy", "nodes"})
+                base = {"crates/zinder-runtime/Cargo.toml": manifest}
+                self.assert_selected(self.fixture({client: "edited"}, base), {"rust", "policy", "nodes", "cpu"})
+                proto = "crates/zinder-proto/src/lib.rs"
+                for kind in ("dependencies", "dev-dependencies"):
+                    base["crates/zinder-client/Cargo.toml"] = (
+                        f'[package]\nname = "zinder-client"\n[{kind}]\nzinder-proto = {{ path = "../zinder-proto" }}\n'
+                    )
+                    expected = {"rust", "policy", "nodes", "darkside"}
+                    if kind == "dependencies":
+                        expected.add("cpu")
+                    self.assert_selected(self.fixture({proto: "edited"}, base), expected)
         target = RUNTIME + "[target.'cfg(unix)'.dependencies]\nzinder-client = { path = \"../zinder-client\" }\n"
         self.assert_selected(self.fixture({client: "edited"}, {"crates/zinder-runtime/Cargo.toml": target}),
                              {"rust", "policy", "nodes", "cpu"})
