@@ -264,8 +264,13 @@ construction and following.
 against evidence it does not produce. The writer never deletes index rows and
 rewrites the manifest only after they are durable. Primary, secondary, and
 read-only probe opens therefore read the manifest before the index, and each
-stride it records must still lead the index. A manifest that is absent,
-unreadable, or behind the index proves nothing and is rewritten as before.
+stride it records must still lead the index. An open secondary repeats the
+check on each catch-up whose manifest file stamp changed, which happens once
+per seal: it reads the manifest before catching up and checks it against the
+index whether or not new rows arrived. A refused catch-up installs nothing,
+keeps the strides the reader held, and refuses again until the index covers
+the manifest. A manifest that is absent, unreadable, or behind the index
+proves nothing and is rewritten as before.
 Cold admission has no writer, so it also requires every file in
 `segments/{shielded,supplement,raw_block}/` named like a segment to belong to an
 indexed stride. Any of these refusals returns

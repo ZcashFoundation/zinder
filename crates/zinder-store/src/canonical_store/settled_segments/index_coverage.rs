@@ -24,15 +24,18 @@ use super::{
         read_segments_manifest,
     },
     store_access::find_sealed_segment_in_slice,
+    verification_record::{FileStamp, regular_file_stamp},
 };
 
 /// Strides `segments-manifest.json` recorded before the index was read.
 ///
-/// Read it before opening a `RocksDB` handle that may trail a running writer:
-/// the writer syncs the index rows before it rewrites the manifest, so the
-/// handle opened afterwards sees every row the manifest names.
+/// Read it before opening a `RocksDB` handle that may trail a running writer,
+/// or before catching one up: the writer syncs the index rows before it
+/// rewrites the manifest, so the handle opened or caught up afterwards sees
+/// every row the manifest names.
 pub(in crate::canonical_store) struct SealedStrideWitness {
     manifest: Option<CanonicalSegmentsManifest>,
+    stamp: Option<FileStamp>,
 }
 
 impl SealedStrideWitness {
@@ -40,25 +43,34 @@ impl SealedStrideWitness {
     /// is absent or unreadable. A primary reopen rewrites such a manifest
     /// from the index, as before.
     pub(in crate::canonical_store) fn read(store_root: &Path) -> Self {
-        let manifest = match read_segments_manifest(store_root) {
-            Ok(manifest) => Some(manifest),
-            Err(SettledSegmentsError::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                None
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "zinder::store",
-                    event = "segments_manifest_unreadable_at_admission",
-                    store_path = %store_root.display(),
-                    error = %error,
-                    "segments manifest is unreadable, so admission cannot use it to check the settled segment index"
-                );
-                None
-            }
-        };
-        Self { manifest }
+        // Stamp first: a rewrite between the stamp and the read leaves a
+        // stale stamp, so the next caller reads the manifest again.
+        let stamp = manifest_stamp(store_root);
+        Self {
+            manifest: read_manifest(store_root),
+            stamp,
+        }
+    }
+
+    /// Reads the manifest only when its file stamp differs from `held`, the
+    /// stamp of the last manifest checked against the index.
+    ///
+    /// The writer rewrites the manifest once per sealed stride, so a reader
+    /// that catches up once per block parses it only after a seal.
+    pub(in crate::canonical_store) fn read_if_changed(
+        store_root: &Path,
+        held: Option<FileStamp>,
+    ) -> Option<Self> {
+        let stamp = manifest_stamp(store_root);
+        (stamp != held).then(|| Self {
+            manifest: read_manifest(store_root),
+            stamp,
+        })
+    }
+
+    /// The manifest file stamp taken before the manifest was read.
+    pub(in crate::canonical_store) const fn stamp(&self) -> Option<FileStamp> {
+        self.stamp
     }
 
     /// Requires `entries` to start with every stride the manifest recorded.
@@ -104,6 +116,29 @@ impl SealedStrideWitness {
             }
         }
         Ok(())
+    }
+}
+
+fn manifest_stamp(store_root: &Path) -> Option<FileStamp> {
+    regular_file_stamp(&store_root.join(SEGMENTS_MANIFEST_FILE_NAME))
+}
+
+fn read_manifest(store_root: &Path) -> Option<CanonicalSegmentsManifest> {
+    match read_segments_manifest(store_root) {
+        Ok(manifest) => Some(manifest),
+        Err(SettledSegmentsError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "segments_manifest_unreadable_at_admission",
+                store_path = %store_root.display(),
+                error = %error,
+                "segments manifest is unreadable, so admission cannot use it to check the settled segment index"
+            );
+            None
+        }
     }
 }
 

@@ -48,7 +48,7 @@ use super::{
         index_coverage::SealedStrideWitness,
         layout::SettledSegmentIndexEntry,
         store_access::{self, SegmentStoreContext},
-        verification_record::{PayloadVouchers, record_file_stamp},
+        verification_record::{FileStamp, PayloadVouchers, record_file_stamp},
     },
     stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
@@ -103,6 +103,9 @@ pub struct RocksDbCanonicalSecondary {
     read_caches: Box<SecondaryReadCaches>,
     pub(super) sealed_segments: Vec<SettledSegmentIndexEntry>,
     sealed_segment_ends: Arc<[BlockId]>,
+    /// Stamp of the segments manifest last checked against the index. A
+    /// catch-up parses the manifest again only when its stamp changes.
+    witnessed_manifest: Option<FileStamp>,
 }
 
 struct SecondaryOpenSettings {
@@ -342,6 +345,7 @@ impl RocksDbCanonicalSecondary {
             }),
             sealed_segment_ends: segment_ends(&sealed_segments),
             sealed_segments,
+            witnessed_manifest: witness.stamp(),
         };
         Ok((secondary, admission))
     }
@@ -630,6 +634,12 @@ impl RocksDbCanonicalSecondary {
         recover_missing_live_tail: bool,
     ) -> Result<(CanonicalSecondaryCatchupOutcome, ReadyViewChange), CanonicalStoreError> {
         let before = self.event_fence();
+        // As at open, read the manifest before the handle catches up, so
+        // every stride it names is durable in the index the handle then
+        // sees. An unchanged manifest was already checked against a prefix
+        // of that index, so only a rewrite, once per seal, is parsed.
+        let witness =
+            SealedStrideWitness::read_if_changed(self.primary_path(), self.witnessed_manifest);
         self.bounded_open
             .db
             .try_catch_up_with_primary()
@@ -655,21 +665,9 @@ impl RocksDbCanonicalSecondary {
         };
         let ready_changed = ready_evidence != self.ready_evidence;
         self.validate_catch_up_identity(&opened_control, &ready_evidence, ready_changed)?;
-        if ready_evidence.visible_event_sequence < self.ready_evidence.visible_event_sequence {
-            return Err(CanonicalStoreError::admission(
-                self.primary_path(),
-                "canonical event sequence regressed during secondary catch-up",
-            ));
-        }
-        if ready_evidence.visible_event_sequence == self.ready_evidence.visible_event_sequence
-            && ready_changed
-        {
-            return Err(CanonicalStoreError::admission(
-                self.primary_path(),
-                "canonical READY publication changed without advancing its event sequence",
-            ));
-        }
-        let updated_sealed_segments = self.sync_settled_segments_on_catch_up(&ready_evidence)?;
+        self.validate_catch_up_sequence(&ready_evidence, ready_changed)?;
+        let updated_sealed_segments =
+            self.sync_settled_segments_on_catch_up(&ready_evidence, witness.as_ref())?;
         let corpus_growth = self.open_new_settled_segments(updated_sealed_segments.as_deref())?;
         let activation_schedule =
             read_admitted_schedule(&self.bounded_open.db, self.primary_path(), &opened_control)?;
@@ -697,6 +695,11 @@ impl RocksDbCanonicalSecondary {
             ReadyViewChange::Unchanged
         };
         self.ready_evidence = ready_evidence;
+        // A refused catch-up keeps the old stamp, so the next one checks the
+        // same manifest again instead of accepting the shortened index.
+        if let Some(witness) = &witness {
+            self.witnessed_manifest = witness.stamp();
+        }
         let grew = corpus_growth.is_some();
         if let Some((entries, growth)) = updated_sealed_segments.zip(corpus_growth) {
             self.read_caches.settled.admit_corpus_growth(growth, role);
@@ -828,23 +831,61 @@ impl RocksDbCanonicalSecondary {
         Ok(())
     }
 
-    fn sync_settled_segments_on_catch_up(
+    /// Reads the settled segment index the caught-up handle sees, or `None`
+    /// when it still holds exactly the entries this reader admitted.
+    fn read_settled_segments_on_catch_up(
         &self,
-        ready_evidence: &CanonicalStoreReadyEvidence,
     ) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
         // The index only grows between catch-ups. When it still starts with
         // the entries this reader holds, only the rows after them need the
         // full checks; any other index is read and checked whole.
-        let entries = match store_access::read_settled_segment_entries_after(
+        match store_access::read_settled_segment_entries_after(
             &self.bounded_open.db,
             &self.sealed_segments,
         )? {
-            Some(added) if added.is_empty() => {
-                self.check_settled_segments_against_ready(&self.sealed_segments, ready_evidence)?;
-                return Ok(None);
-            }
-            Some(added) => [self.sealed_segments.as_slice(), added.as_slice()].concat(),
-            None => store_access::read_all_settled_segment_entries(&self.bounded_open.db)?,
+            Some(added) if added.is_empty() => Ok(None),
+            Some(added) => Ok(Some(
+                [self.sealed_segments.as_slice(), added.as_slice()].concat(),
+            )),
+            None => store_access::read_all_settled_segment_entries(&self.bounded_open.db).map(Some),
+        }
+    }
+
+    /// Requires the index the caught-up handle sees to cover every stride
+    /// `witness` recorded, changed or not: a lost row for a newly sealed
+    /// stride leaves the held prefix unchanged.
+    ///
+    /// When the index failed its own checks, a gap the manifest proves is
+    /// reported as that lost stride rather than as the broken link.
+    fn require_witnessed_strides_indexed(
+        &self,
+        witness: &SealedStrideWitness,
+        read: Result<Option<&[SettledSegmentIndexEntry]>, &CanonicalStoreError>,
+    ) -> Result<(), CanonicalStoreError> {
+        let Ok(entries) = read else {
+            return store_access::read_unlinked_settled_segment_entries(&self.bounded_open.db)
+                .map_or(Ok(()), |rows| {
+                    witness.require_indexed(self.primary_path(), &rows)
+                });
+        };
+        witness.require_indexed(
+            self.primary_path(),
+            entries.unwrap_or(&self.sealed_segments),
+        )
+    }
+
+    fn sync_settled_segments_on_catch_up(
+        &self,
+        ready_evidence: &CanonicalStoreReadyEvidence,
+        witness: Option<&SealedStrideWitness>,
+    ) -> Result<Option<Vec<SettledSegmentIndexEntry>>, CanonicalStoreError> {
+        let read = self.read_settled_segments_on_catch_up();
+        if let Some(witness) = witness {
+            self.require_witnessed_strides_indexed(witness, read.as_ref().map(Option::as_deref))?;
+        }
+        let Some(entries) = read? else {
+            self.check_settled_segments_against_ready(&self.sealed_segments, ready_evidence)?;
+            return Ok(None);
         };
         self.check_settled_segments_against_ready(&entries, ready_evidence)?;
         if let Some(previous) = self.sealed_segments.last() {
@@ -910,6 +951,30 @@ impl RocksDbCanonicalSecondary {
     #[must_use]
     pub const fn has_admitted_view(&self) -> bool {
         self.read_caches.live_tail.is_some()
+    }
+
+    /// Requires the READY event sequence to advance whenever the READY
+    /// publication changed, and never to regress.
+    fn validate_catch_up_sequence(
+        &self,
+        ready_evidence: &CanonicalStoreReadyEvidence,
+        ready_changed: bool,
+    ) -> Result<(), CanonicalStoreError> {
+        if ready_evidence.visible_event_sequence < self.ready_evidence.visible_event_sequence {
+            return Err(CanonicalStoreError::admission(
+                self.primary_path(),
+                "canonical event sequence regressed during secondary catch-up",
+            ));
+        }
+        if ready_evidence.visible_event_sequence == self.ready_evidence.visible_event_sequence
+            && ready_changed
+        {
+            return Err(CanonicalStoreError::admission(
+                self.primary_path(),
+                "canonical READY publication changed without advancing its event sequence",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_catch_up_identity(

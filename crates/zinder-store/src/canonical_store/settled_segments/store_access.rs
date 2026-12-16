@@ -94,6 +94,19 @@ pub(in crate::canonical_store) fn resolve_settled_segment_for_height<'a>(
 pub(in crate::canonical_store) fn read_all_settled_segment_entries(
     db: &DB,
 ) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
+    let entries = read_unlinked_settled_segment_entries(db)?;
+    let _network = validate_contiguous_index_entries(&entries)?;
+    Ok(entries)
+}
+
+/// Reads every row of `settled_segment_index` in key order, checking each
+/// row alone but not that the rows link into one chain.
+///
+/// For naming the stride a gap lost after [`read_all_settled_segment_entries`]
+/// refused the index.
+pub(in crate::canonical_store) fn read_unlinked_settled_segment_entries(
+    db: &DB,
+) -> Result<Vec<SettledSegmentIndexEntry>, CanonicalStoreError> {
     let family = db
         .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::SettledSegment {
@@ -107,7 +120,6 @@ pub(in crate::canonical_store) fn read_all_settled_segment_entries(
         })?;
         entries.push(decode_and_check_index_row(&key, &encoded)?);
     }
-    let _network = validate_contiguous_index_entries(&entries)?;
     Ok(entries)
 }
 
