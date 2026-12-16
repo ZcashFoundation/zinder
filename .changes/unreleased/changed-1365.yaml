@@ -1,7 +1,0 @@
-kind: changed
-body: On Linux, the RocksDB spent-output recorder now limits its worker to one eighth of a core when it detects CPU contention. The worker can use spare CPU when the host is quiet. Time spent waiting for disk or between steps counts toward the pause. PostgreSQL still looks up the transactions for each batch in one read.
-time: 2026-12-16T07:23:00Z
-custom:
-    Bump: patch
-    PR: "1365"
-    Upgrade: compatible

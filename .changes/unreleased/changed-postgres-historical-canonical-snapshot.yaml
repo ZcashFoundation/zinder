@@ -1,7 +1,0 @@
-kind: changed
-body: PostgreSQL canonical schema 13 supports historical snapshots for wallet projections that lag the tip. From v0.42.0, build a fresh canonical store and dependent projections in separate schemas. Drain traffic and switch all roles together. For rollback, keep the previous release, schema 12 store, segment blobs, and projections together. On both engines, a nonzero chain event retention window must cover the serving staleness limit plus the epoch pin window.
-time: 2026-12-15T08:40:00Z
-custom:
-    Bump: minor
-    PR: "1343"
-    Upgrade: canonical-rebuild

@@ -1,7 +1,0 @@
-kind: changed
-body: PostgreSQL now batches wallet projection reads and settled address-history writes, reducing database round trips. A batch can report a storage error for a later key earlier in the transition. RocksDB keeps its existing read path.
-time: 2026-12-15T15:35:00Z
-custom:
-    Bump: patch
-    PR: "1343"
-    Upgrade: compatible

@@ -1,7 +1,0 @@
-kind: fixed
-body: PostgreSQL wallet reorganizations now load undo records in bounded batches. The planner switches to individual reads when it reaches the prefetch budget. RocksDB behavior is unchanged.
-time: 2026-12-15T18:41:00Z
-custom:
-    Bump: patch
-    PR: "1343"
-    Upgrade: compatible

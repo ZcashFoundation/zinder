@@ -1,7 +1,0 @@
-kind: changed
-body: RocksDB `wallet` and `explorer` deployments must rebuild the v0.42.0 wallet projection from schema 5 to 6. The `light-wallet` preset needs no rebuild. For an in-place upgrade, drain traffic, stop all wallet readers and writers, move `wallet.path` aside, and restart against the compatible schema 9 canonical store. Keep traffic off until the wallet is ready. To roll back, stop the new release and restore the matching schema 5 wallet or rebuild it with v0.42.0.
-time: 2026-12-15T06:30:00Z
-custom:
-    Bump: minor
-    PR: "1343"
-    Upgrade: projection-rebuild

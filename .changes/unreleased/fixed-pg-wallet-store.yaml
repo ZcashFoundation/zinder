@@ -1,7 +1,0 @@
-kind: added
-body: PostgreSQL wallet readers and writers use the same logical wallet rows across chain changes. A single writer holds the lease and checks its generation before committing each update. To roll back to v0.42.0, restore its matching PostgreSQL stores. That release cannot open the new canonical schema or serve the PostgreSQL wallet projection.
-time: 2026-12-15T10:15:00Z
-custom:
-    Bump: minor
-    PR: "1343"
-    Upgrade: canonical-rebuild

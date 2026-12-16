@@ -1,7 +1,0 @@
-kind: added
-body: With PostgreSQL and the `wallet` preset, `zinder index` now runs ingest and the wallet projector together. Use a separate schema for the projection under `[wallet.postgres]`. Start readers with `zinder serve --readers-only`.
-time: 2026-12-15T21:05:00Z
-custom:
-    Bump: minor
-    PR: "1343"
-    Upgrade: compatible

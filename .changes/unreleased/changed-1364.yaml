@@ -1,7 +1,0 @@
-kind: changed
-body: The public wallet proxy template now uses four NGINX workers by default, up from one. Changing the Zinder image leaves your NGINX configuration unchanged. To adopt the new defaults, set `worker_processes 4` at the top level and `keepalive 4` in the `reader_ops` upstream before reloading.
-time: 2026-12-16T05:22:32Z
-custom:
-    Bump: patch
-    PR: "1364"
-    Upgrade: compatible

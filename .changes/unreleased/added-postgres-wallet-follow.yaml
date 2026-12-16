@@ -1,7 +1,0 @@
-kind: added
-body: The PostgreSQL wallet projector follows new blocks, reorganizations, and settlement. It waits when a transition exceeds the logical byte limit. If the wallet cursor falls behind the oldest retained event, rebuild the wallet projection before resuming.
-time: 2026-12-15T11:30:00Z
-custom:
-    Bump: minor
-    PR: "1343"
-    Upgrade: compatible

@@ -1,7 +1,0 @@
-kind: fixed
-body: PostgreSQL now checks a wallet projection against the canonical digest at its visible tip, including unsealed blocks. The canonical store keeps the sealed checkpoint separately. This fix requires a fresh PostgreSQL canonical store and dependent projections. Keep the previous stores together for rollback.
-time: 2026-12-15T18:40:00Z
-custom:
-    Bump: minor
-    PR: "1343"
-    Upgrade: canonical-rebuild

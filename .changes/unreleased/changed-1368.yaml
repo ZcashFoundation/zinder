@@ -1,7 +1,0 @@
-kind: changed
-body: The NGINX `reader_ops` upstream now keeps up to four idle readiness connections per worker, down from 16. With four workers, that allows 16 idle connections in total against the ops listener's 64-connection limit. Run `nginx -t` before reloading NGINX.
-time: 2026-12-16T10:19:33Z
-custom:
-    Bump: patch
-    PR: "1368"
-    Upgrade: compatible

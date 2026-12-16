@@ -8,6 +8,73 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.43.0] - 2026-12-16
+
+**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.
+
+### Release highlights
+
+Zinder 0.43.0 brings the native wallet projection to PostgreSQL and makes RocksDB wallet serving faster for less CPU. Benchmarked against v0.42.0 on the same hosts, it delivered more throughput in 14 of 16 matched workloads and used less service CPU per completed operation in 15 of 16. Background spent-output recording used 44% less CPU while wallets were active, and no serving regression was both material and repeatable. The four-worker NGINX template raises TLS restore throughput 2.6 to 2.8 times. Two fixes refuse reads that could otherwise serve unpruned live-tail rows.
+
+**Links:** [Full changelog](https://github.com/ZcashFoundation/zinder/blob/v0.43.0/CHANGELOG.md) · [All commits (v0.42.0...v0.43.0)](https://github.com/ZcashFoundation/zinder/compare/v0.42.0...v0.43.0)
+
+> [!CAUTION]
+> **Plan a rebuild.** RocksDB `wallet` and `explorer` deployments rebuild the wallet projection from schema 5 to 6 and keep their schema 9 canonical store. RocksDB `light-wallet` deployments need no rebuild. PostgreSQL deployments move from canonical schema 12 to 13 and need a fresh canonical store and dependent projections in separate schemas. Keep the previous stores or a matching backup for rollback.
+
+> [!WARNING]
+> **The PostgreSQL `wallet` preset is not production-ready.** It has not passed the [ADR-0004](https://github.com/ZcashFoundation/zinder/blob/v0.43.0/docs/adrs/0004-storage-and-deployment-topologies.md) benchmark gate. Its wallet projection build measured about 48 blocks per second, roughly 16 times slower than RocksDB and well beyond the gate's limit of four times. Serve production `WalletIndex` traffic from RocksDB, and hosted lightwalletd traffic from the PostgreSQL `light-wallet` preset.
+
+### Impact by role
+
+| Setup | Replace and restart? | Summary |
+| --- | --- | --- |
+| **RocksDB `light-wallet` operators** | **Yes, restart only** | Canonical schema 9 is unchanged, so no store is rebuilt. |
+| **RocksDB `wallet` and `explorer` operators** | **Yes, then rebuild the wallet** | Wallet projection schema 6 replaces schema 5. Keep the canonical store, rebuild the wallet from it, and capture a new backup. |
+| **PostgreSQL operators** | **Yes, then rebuild** | Canonical schema 13 replaces schema 12. Build a fresh canonical store and dependent projections, then switch all roles together. |
+| **Public wallet proxy (NGINX)** | **Configuration change** | Updating the image leaves your NGINX configuration unchanged. Apply the new worker and keepalive settings to get the TLS gain. |
+| **Light wallet and lightwalletd clients** | **No action** | No contract revision or capability is removed. A direct range that sees a lowered tip now ends `OUT_OF_RANGE`, as ascending ranges already did. |
+| **Native SDK consumers** | **Only if they bump** | Additive API: `zinder-core` exports `CanonicalReplayContract` and `CANONICAL_CONTRACT_IDENTITY`. |
+
+### What you need to do
+
+#### Change setup first
+
+- **RocksDB `wallet` and `explorer`:** verify a backup with v0.42.0, drain traffic, stop every process that opens the wallet store, and move `wallet.path` aside. Start the new release, wait for `/readyz` to return `200`, test a wallet read, and capture a new backup. v0.42.0 backups are refused by this release; keep them for rollback. [Rebuild a refused wallet store](https://github.com/ZcashFoundation/zinder/blob/v0.43.0/docs/runbooks/initial-sync.md#rebuild-a-refused-wallet-store) gives the in-place, side-by-side, and rollback steps.
+- **PostgreSQL:** build canonical schema 13 and its projections in new schemas, drain traffic, and switch the writer and every reader together. Keep the schema 12 store, segment blobs, projections, and v0.42.0 binaries together for rollback.
+- **Event retention:** on both engines, a nonzero chain event retention window must now cover the serving staleness limit plus the epoch pin window, or configuration validation refuses it.
+- **NGINX:** set `worker_processes 4` at the top level and `keepalive 4` in the `reader_ops` upstream, run `nginx -t`, and reload.
+
+### Notable changes
+
+- **PostgreSQL wallet projection:** the `wallet` preset runs ingest and the wallet projector under `zinder index` and serves native `ChainIndex` and `WalletIndex` from one consistent view of the chain and wallet. It is available for evaluation and is not yet certified for production.
+- **Fail-closed reads:** a unary compact-block read at a sealed height without a settled segment refuses instead of serving a live-tail row, and a store whose settled segment index lost a sealed stride is refused at open and at secondary catch-up.
+- **Performance:** on 48 GiB readers, warm address-history p99 fell 24 to 58% on both Light Wallet hosts, and four-worker NGINX raised TLS restore throughput 2.6 to 2.8 times with p95 down 60 to 65%. The spent-output recorder holds its worker to one eighth of a core under CPU contention, down from a median of 0.176 core to 0.098.
+- **Benchmark caveats:** four comparisons missed the strict p99 target. Three warm tree-state runs were 0.034 to 0.160 ms slower, and one Slipstream simulation was 1.31% slower. Each reversed direction when the run order changed. Four recorder-recovery measurements were inconclusive on the scheduled timer and cleared the 95% recovery target on supplementary timing. On 4 GiB Light Wallet readers, cold single-client tree-state p99 rose by up to 1.18 ms on Zebra and in one run order on Zakura. Give readers more memory if cold tree-state latency matters.
+
+### Added
+
+- PostgreSQL wallet readers and writers use the same logical wallet rows across chain changes. A single writer holds the lease and checks its generation before committing each update. To roll back to v0.42.0, restore its matching PostgreSQL stores. That release cannot open the new canonical schema or serve the PostgreSQL wallet projection. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- The PostgreSQL wallet projector follows new blocks, reorganizations, and settlement. It waits when a transition exceeds the logical byte limit. If the wallet cursor falls behind the oldest retained event, rebuild the wallet projection before resuming. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- The PostgreSQL `wallet` preset serves native `ChainIndex` and `WalletIndex` reads from a consistent view of the chain and the wallet. It has no lightwalletd listener. For PostgreSQL lightwalletd service, use the `light-wallet` preset. The PostgreSQL `wallet` preset is not certified for production. Its wallet projection build measured about 16 times slower than RocksDB, beyond the four-times limit of the ADR-0004 benchmark gate. Use RocksDB for production `WalletIndex` serving. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- With PostgreSQL and the `wallet` preset, `zinder index` now runs ingest and the wallet projector together. Use a separate schema for the projection under `[wallet.postgres]`. Start readers with `zinder serve --readers-only`. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+
+### Changed
+
+- RocksDB `wallet` and `explorer` deployments must rebuild the v0.42.0 wallet projection from schema 5 to 6. The `light-wallet` preset needs no rebuild. For an in-place upgrade, drain traffic, stop all wallet readers and writers, move `wallet.path` aside, and restart against the compatible schema 9 canonical store. Keep traffic off until the wallet is ready. To roll back, stop the new release and restore the matching schema 5 wallet or rebuild it with v0.42.0. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- PostgreSQL canonical schema 13 supports historical snapshots for wallet projections that lag the tip. From v0.42.0, build a fresh canonical store and dependent projections in separate schemas. Drain traffic and switch all roles together. For rollback, keep the previous release, schema 12 store, segment blobs, and projections together. On both engines, a nonzero chain event retention window must cover the serving staleness limit plus the epoch pin window. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- PostgreSQL now batches wallet projection reads and settled address-history writes, reducing database round trips. A batch can report a storage error for a later key earlier in the transition. RocksDB keeps its existing read path. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- The public wallet proxy template now uses four NGINX workers by default, up from one. Changing the Zinder image leaves your NGINX configuration unchanged. To adopt the new defaults, set `worker_processes 4` at the top level and `keepalive 4` in the `reader_ops` upstream before reloading. ([#1364](https://github.com/ZcashFoundation/zinder/pull/1364))
+- On Linux, the RocksDB spent-output recorder now limits its worker to one eighth of a core when it detects CPU contention. The worker can use spare CPU when the host is quiet. Time spent waiting for disk or between steps counts toward the pause. PostgreSQL still looks up the transactions for each batch in one read. ([#1365](https://github.com/ZcashFoundation/zinder/pull/1365))
+- The NGINX `reader_ops` upstream now keeps up to four idle readiness connections per worker, down from 16. With four workers, that allows 16 idle connections in total against the ops listener's 64-connection limit. Run `nginx -t` before reloading NGINX. ([#1368](https://github.com/ZcashFoundation/zinder/pull/1368))
+
+### Fixed
+
+- PostgreSQL now checks a wallet projection against the canonical digest at its visible tip, including unsealed blocks. The canonical store keeps the sealed checkpoint separately. This fix requires a fresh PostgreSQL canonical store and dependent projections. Keep the previous stores together for rollback. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- PostgreSQL wallet reorganizations now load undo records in bounded batches. The planner switches to individual reads when it reaches the prefetch budget. RocksDB behavior is unchanged. ([#1343](https://github.com/ZcashFoundation/zinder/pull/1343))
+- A single encoded compact-block read at a sealed height with no settled segment now refuses instead of serving an unpruned live-tail row. A direct lightwalletd range whose read sees a lowered tip now ends OUT_OF_RANGE at the read tip rather than NOT_FOUND. ([#1366](https://github.com/ZcashFoundation/zinder/pull/1366))
+- A store whose settled segment index lost a sealed stride is now refused at open, and by an already-open secondary at its next catch-up, with SealedSegmentNotIndexed, instead of serving unpruned live-tail rows or deleting the segment files during primary recovery. ([#1367](https://github.com/ZcashFoundation/zinder/pull/1367))
+
+
 ## [0.42.0] - 2026-12-15
 
 **Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.
