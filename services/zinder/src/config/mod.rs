@@ -126,6 +126,8 @@ pub struct SupervisionPlan {
     pub storage_engine: StorageEngine,
     /// Reader PostgreSQL pool configuration used by `wait_for_reader_stores` on `Postgres`.
     pub postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    /// Reader PostgreSQL wallet pool configuration used by `wait_for_reader_stores` on `Postgres`.
+    pub postgres_wallet_reader_pool: Option<ResolvedPostgresPoolSettings>,
     /// Supervisor operational HTTP listen address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Whether `storage.full_blocks` was enabled globally.

@@ -129,12 +129,21 @@ impl WalletServingReadPair {
         canonical: Arc<dyn CanonicalReader>,
         wallet: Arc<dyn WalletProjectionReader>,
     ) -> Result<Self, QueryError> {
+        Self::try_new(canonical, wallet).map_err(|error| pair_admission_query_error(&error))
+    }
+
+    /// Creates an immutable pair like [`Self::new`], keeping the typed
+    /// admission failure so a follower can tell a retryable convergence gap
+    /// from a permanent refusal.
+    pub(crate) fn try_new(
+        canonical: Arc<dyn CanonicalReader>,
+        wallet: Arc<dyn WalletProjectionReader>,
+    ) -> Result<Self, WalletServingAdmissionError> {
         let chain_epoch = Self::validate_admission(
             CanonicalAdmission::of(canonical.as_ref()),
             wallet.network(),
             wallet.ready_evidence(),
-        )
-        .map_err(|error| pair_admission_query_error(&error))?;
+        )?;
         let wallet_source =
             WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
         Self::admitted(canonical, Some(wallet), chain_epoch, wallet_source)
@@ -150,6 +159,7 @@ impl WalletServingReadPair {
             Self::admitted_canonical_source(CanonicalAdmission::of(canonical.as_ref()))
                 .map_err(|error| pair_admission_query_error(&error))?;
         Self::admitted(canonical, None, chain_epoch, canonical_source)
+            .map_err(|error| pair_admission_query_error(&error))
     }
 
     fn admitted(
@@ -157,15 +167,11 @@ impl WalletServingReadPair {
         wallet: Option<Arc<dyn WalletProjectionReader>>,
         chain_epoch: ChainEpoch,
         wallet_source: WalletCanonicalSourceIdentity,
-    ) -> Result<Self, QueryError> {
+    ) -> Result<Self, WalletServingAdmissionError> {
         let network_upgrade_activations = canonical
             .network_upgrade_schedule()
             .map(|schedule| schedule.activations().clone())
-            .ok_or_else(|| {
-                pair_admission_query_error(
-                    &WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted,
-                )
-            })?;
+            .ok_or(WalletServingAdmissionError::NetworkUpgradeScheduleNotAdmitted)?;
         Ok(Self {
             canonical_fence: canonical.event_fence(),
             wallet_source,
@@ -200,8 +206,8 @@ impl WalletServingReadPair {
             });
         }
         let (canonical_epoch, canonical_source) = Self::admitted_canonical_source(canonical)?;
-        if canonical.event_fence.schema_version()
-            != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+        if canonical.event_fence.replay_contract()
+            != zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT
         {
             return Err(WalletServingAdmissionError::CanonicalFenceMismatch);
         }
@@ -233,6 +239,8 @@ impl WalletServingReadPair {
         if canonical_epoch.network != canonical.network
             || canonical_epoch.id != canonical_fence.chain_epoch_id()
             || canonical_visible_tip != canonical_fence.visible_tip()
+            || canonical_fence.replay_contract().sequence_digest_version()
+                != canonical_fence.sequence_digest().version().value()
         {
             return Err(WalletServingAdmissionError::CanonicalFenceMismatch);
         }
@@ -714,6 +722,13 @@ impl WalletServingPairUpdater {
     /// a table file, including a report made since the last wait.
     pub(crate) async fn invalidated_pair_reported(&self) {
         self.slot.signals.missing_table_file.notified().await;
+    }
+
+    /// Captures the currently published pair without marking its epoch as
+    /// observed for pin retention.
+    #[must_use]
+    pub(crate) fn active_pair(&self) -> Arc<WalletServingReadPair> {
+        self.slot.capture_ephemeral()
     }
 
     /// Releases every retained replaced pair immediately while keeping the
@@ -1932,6 +1947,159 @@ mod tests {
             &slot.capture_at(Some(initial.chain_epoch().id)),
             &reopened
         ));
+        Ok(())
+    }
+
+    fn test_canonical_and_wallet_readers() -> Result<
+        (
+            WalletServingStoreFixture,
+            RocksDbCanonicalReader,
+            RocksDbWalletReader,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(2);
+        let mut writer =
+            CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
+        let mut fixture = writer.serving_store_fixture()?;
+        let (canonical, wallet) = fixture.take_readers()?;
+        Ok((
+            fixture,
+            RocksDbCanonicalReader::new(canonical)?,
+            RocksDbWalletReader::new(wallet),
+        ))
+    }
+
+    #[test]
+    fn admission_accepts_rocksdb_and_postgres_fences() -> Result<(), Box<dyn std::error::Error>> {
+        use super::CanonicalAdmission;
+        use crate::{CanonicalReader, WalletProjectionReader};
+        use zinder_store::CanonicalEventFence;
+
+        let (_fixture, canonical, wallet) = test_canonical_and_wallet_readers()?;
+        let rocksdb_fence = canonical.event_fence();
+        assert_eq!(
+            rocksdb_fence.schema_version(),
+            zinder_store::CANONICAL_STORE_SCHEMA_VERSION
+        );
+        let rocksdb_admission = CanonicalAdmission {
+            network: canonical.network(),
+            network_upgrade_schedule: canonical.network_upgrade_schedule(),
+            event_fence: rocksdb_fence,
+            chain_epoch: canonical.chain_epoch(),
+        };
+        assert_eq!(
+            WalletServingReadPair::validate_admission(
+                rocksdb_admission,
+                wallet.network(),
+                wallet.ready_evidence(),
+            )?,
+            canonical.chain_epoch()
+        );
+
+        let postgres_schema_version =
+            u16::try_from(zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)?;
+        assert_ne!(
+            postgres_schema_version,
+            zinder_store::CANONICAL_STORE_SCHEMA_VERSION
+        );
+        let postgres_fence = CanonicalEventFence::new(
+            postgres_schema_version,
+            rocksdb_fence.chain_epoch_id(),
+            rocksdb_fence.chain_event_sequence(),
+            rocksdb_fence.visible_tip(),
+            rocksdb_fence.sequence_digest(),
+        );
+        let postgres_admission = CanonicalAdmission {
+            event_fence: postgres_fence,
+            ..rocksdb_admission
+        };
+        assert_eq!(
+            WalletServingReadPair::validate_admission(
+                postgres_admission,
+                wallet.network(),
+                wallet.ready_evidence(),
+            )?,
+            canonical.chain_epoch()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn admission_refuses_mismatched_replay_contract() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{CanonicalAdmission, WalletServingAdmissionError};
+        use crate::{CanonicalReader, WalletProjectionReader};
+        use zinder_core::CanonicalReplayContract;
+        use zinder_store::CanonicalEventFence;
+        use zinder_wallet_projection::{
+            REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+            REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION, REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+        };
+
+        let (_fixture, canonical, wallet) = test_canonical_and_wallet_readers()?;
+        let rocksdb_fence = canonical.event_fence();
+        let postgres_schema_version =
+            u16::try_from(zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)?;
+        let postgres_fence = CanonicalEventFence::new(
+            postgres_schema_version,
+            rocksdb_fence.chain_epoch_id(),
+            rocksdb_fence.chain_event_sequence(),
+            rocksdb_fence.visible_tip(),
+            rocksdb_fence.sequence_digest(),
+        );
+        let base_admission = CanonicalAdmission {
+            network: canonical.network(),
+            network_upgrade_schedule: canonical.network_upgrade_schedule(),
+            event_fence: postgres_fence,
+            chain_epoch: canonical.chain_epoch(),
+        };
+
+        for mismatched_contract in [
+            CanonicalReplayContract::new(
+                "other-canonical",
+                REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+                REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+                REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+            ),
+            CanonicalReplayContract::new(
+                REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+                REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION + 1,
+                REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+                REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+            ),
+            CanonicalReplayContract::new(
+                REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+                REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+                REQUIRED_CANONICAL_FACTS_DIGEST_VERSION + 1,
+                REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+            ),
+            CanonicalReplayContract::new(
+                REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+                REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+                REQUIRED_CANONICAL_FACTS_DIGEST_VERSION + 1,
+                REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+            ),
+            // A sequence-digest mismatch never reaches the contract comparison:
+            // admitted_canonical_source rejects it first as internally
+            // inconsistent, with the same CanonicalFenceMismatch outcome.
+        ] {
+            let mismatched_admission = CanonicalAdmission {
+                event_fence: postgres_fence.with_replay_contract(mismatched_contract),
+                ..base_admission
+            };
+            assert!(matches!(
+                WalletServingReadPair::validate_admission(
+                    mismatched_admission,
+                    wallet.network(),
+                    wallet.ready_evidence(),
+                ),
+                Err(WalletServingAdmissionError::CanonicalFenceMismatch)
+            ));
+        }
+
         Ok(())
     }
 }

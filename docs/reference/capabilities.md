@@ -216,9 +216,9 @@ primary may retain additional blobs, and capabilities reflect the primary's
 persisted retention.
 
 "Always" below means every `zinder-query` that starts advertises it, and
-"With `WalletIndex`" means every `zinder-query` over RocksDB storage. A query
-over PostgreSQL storage serves `ChainIndex` only, so it advertises no
-`wallet.*` string.
+"With `WalletIndex`" means every `zinder-query` over RocksDB storage or over
+PostgreSQL storage with a configured wallet store. A `ChainIndex`-only
+PostgreSQL query serves `ChainIndex` alone and advertises no `wallet.*` string.
 A `CompactBlocksInRange` request that asks for a descending range or a
 pool filter fails with `ENDPOINT_CAPABILITY_UNAVAILABLE` on a server that
 does not advertise `chain.read.compact_block_range_v3`.
@@ -405,8 +405,9 @@ See [Features](../features.md#deployment-profiles) for what each preset stores.
 | `wallet` | The `chain.*` and `wallet.*` strings in [Native index capabilities](#native-index-capabilities), under the conditions in that table. |
 | `explorer` | The `chain.*` and `wallet.*` strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
 
-A PostgreSQL deployment has no wallet projection, so it advertises no
-`wallet.*` string. It reads the live mempool from the writer's mempool tables,
+A `ChainIndex`-only PostgreSQL deployment has no wallet projection, so it
+advertises no `wallet.*` string. When a PostgreSQL wallet store is configured,
+`zinder-query` mounts `WalletIndex` and advertises every `wallet.*` capability. It reads the live mempool from the writer's mempool tables,
 so it advertises the transaction and mempool strings as a RocksDB deployment
 does. It has no ingest control, so it reads chain value pools from its own
 node. With a `[node]`, it advertises `chain.read.chain_value_pools_at_tip_v1`,

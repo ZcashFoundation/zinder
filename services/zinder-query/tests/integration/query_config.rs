@@ -56,9 +56,10 @@ fn a_postgres_light_wallet_query_reads_postgres_without_wallet_or_ingest_control
 }
 
 #[test]
-fn a_postgres_query_refuses_wallet_and_ingest_control_settings() -> eyre::Result<()> {
+fn a_postgres_query_reads_wallet_postgres_settings_and_refuses_rocksdb_wallet_and_ingest_control()
+-> eyre::Result<()> {
     let wallet = rejection(&[("ZINDER_WALLET__PATH", "/var/lib/zinder/wallet")])?;
-    assert!(wallet.contains("serves no WalletIndex"), "{wallet}");
+    assert!(wallet.contains("[wallet.postgres]"), "{wallet}");
     for setting in [
         ("ZINDER_INGEST_CONTROL__ADDR", "http://127.0.0.1:9101"),
         ("ZINDER_INGEST_CONTROL__LISTEN_ADDR", "127.0.0.1:9100"),
@@ -77,11 +78,16 @@ fn a_postgres_query_refuses_wallet_and_ingest_control_settings() -> eyre::Result
 }
 
 #[test]
-fn only_the_light_wallet_profile_serves_a_postgres_query() -> eyre::Result<()> {
-    for profile in ["wallet", "explorer"] {
-        let refused = rejection(&[("ZINDER_DEPLOYMENT__PROFILE", profile)])?;
-        assert!(refused.contains("serves ChainIndex only"), "{refused}");
-    }
+fn a_postgres_query_serves_the_wallet_profile_but_not_explorer() -> eyre::Result<()> {
+    let _wallet = load_postgres(&[
+        ("ZINDER_DEPLOYMENT__PROFILE", "wallet"),
+        ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
+    ])?;
+    let refused = rejection(&[("ZINDER_DEPLOYMENT__PROFILE", "explorer")])?;
+    assert!(
+        refused.contains("does not serve the query role"),
+        "{refused}"
+    );
     let rocksdb_light_wallet = load_query_config_with_env(
         None,
         QueryConfigOverrides::default(),

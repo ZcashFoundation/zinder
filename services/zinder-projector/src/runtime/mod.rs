@@ -2,8 +2,9 @@
 
 mod canonical_writer_control;
 pub mod config;
-mod following_readiness;
+pub(crate) mod following_readiness;
 mod parked_following;
+mod postgres;
 mod projector_control;
 pub mod recovery;
 
@@ -67,8 +68,8 @@ use projector_control::{
 
 pub use config::{
     ProjectorBuildConfig, ProjectorConfig, ProjectorConfigOverrides, ProjectorError,
-    ProjectorFollowConfig, load_projector_config, load_projector_config_with_env,
-    projector_config_toml, resolve_projector_config_from_raw,
+    ProjectorFollowConfig, ProjectorPostgresConfig, load_projector_config,
+    load_projector_config_with_env, projector_config_toml, resolve_projector_config_from_raw,
 };
 
 const CANONICAL_FENCE_CONVERGENCE_INITIAL_DELAY: Duration = Duration::from_millis(50);
@@ -318,7 +319,9 @@ fn complete_pending_phase(phase: &mut Option<StartupPhaseGuard>) {
     }
 }
 
-async fn run_owned_projector(
+/// Executes the projector build/follow lifecycle against an already-loaded
+/// [`ProjectorConfig`] and caller-owned [`Readiness`] and [`CancellationToken`].
+pub async fn run_owned_projector(
     config: &config::ProjectorConfig,
     readiness: &Readiness,
     cancel: CancellationToken,
@@ -332,6 +335,34 @@ async fn run_owned_projector(
 }
 
 async fn project_wallet(
+    config: &config::ProjectorConfig,
+    readiness: &Readiness,
+    cancel: CancellationToken,
+    active_phase: &mut Option<StartupPhaseGuard>,
+) -> Result<(), ProjectorError> {
+    if config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+        let pg = config.postgres.as_deref().ok_or_else(|| {
+            zinder_runtime::ConfigError::invalid("missing PostgreSQL projector configuration")
+        })?;
+        return Box::pin(postgres::project_postgres_wallet(
+            config,
+            pg,
+            readiness,
+            cancel,
+            active_phase,
+        ))
+        .await;
+    }
+    Box::pin(project_rocksdb_wallet(
+        config,
+        readiness,
+        cancel,
+        active_phase,
+    ))
+    .await
+}
+
+async fn project_rocksdb_wallet(
     config: &config::ProjectorConfig,
     readiness: &Readiness,
     cancel: CancellationToken,
@@ -1685,7 +1716,7 @@ fn open_canonical_secondary(
 async fn converge_on_writer_fence(
     canonical: &mut CanonicalSecondarySlot,
     control: &mut CanonicalWriterControlClient,
-    readiness: &mut FollowingReadiness<'_>,
+    readiness: &mut FollowingReadiness,
     wallet_event_sequence: Option<u64>,
     cancel: &CancellationToken,
     timeout: Duration,
@@ -1772,10 +1803,10 @@ trait FollowingFenceProbe: CanonicalFenceProbe<Error = ProjectorError> {
     fn deadline_passed(&mut self) -> Result<(), ProjectorError>;
 }
 
-struct LiveWriterFenceProbe<'a, 'readiness> {
+struct LiveWriterFenceProbe<'a> {
     canonical: &'a mut CanonicalSecondarySlot,
     control: &'a mut CanonicalWriterControlClient,
-    readiness: &'a mut FollowingReadiness<'readiness>,
+    readiness: &'a mut FollowingReadiness,
     /// Event sequence of the wallet the secondary feeds, when convergence may
     /// end on a secondary that trails the writer.
     wallet_event_sequence: Option<u64>,
@@ -1785,13 +1816,13 @@ struct LiveWriterFenceProbe<'a, 'readiness> {
     last_lag: Option<CanonicalFenceLag>,
 }
 
-impl FollowingFenceProbe for LiveWriterFenceProbe<'_, '_> {
+impl FollowingFenceProbe for LiveWriterFenceProbe<'_> {
     fn deadline_passed(&mut self) -> Result<(), ProjectorError> {
         self.report_unreached_writer()
     }
 }
 
-impl LiveWriterFenceProbe<'_, '_> {
+impl LiveWriterFenceProbe<'_> {
     fn report_unreached_writer(&mut self) -> Result<(), ProjectorError> {
         tracing::warn!(
             target: "zinder::projector",
@@ -1807,7 +1838,7 @@ impl LiveWriterFenceProbe<'_, '_> {
     }
 }
 
-impl CanonicalFenceProbe for LiveWriterFenceProbe<'_, '_> {
+impl CanonicalFenceProbe for LiveWriterFenceProbe<'_> {
     type Error = ProjectorError;
 
     async fn catch_up(
@@ -1889,7 +1920,7 @@ fn secondary_holds_unapplied_events(
 /// Reports lag that outlasts `CANONICAL_FENCE_CONVERGENCE_SYNCING_AFTER` as
 /// trailing the writer; shorter races leave readiness untouched.
 fn report_writer_fence_lag(
-    readiness: &mut FollowingReadiness<'_>,
+    readiness: &mut FollowingReadiness,
     lag: CanonicalFenceLag,
     elapsed: Duration,
 ) {

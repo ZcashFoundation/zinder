@@ -45,33 +45,6 @@ impl<'a> QueryListener<'a> {
     }
 }
 
-/// Builds the listener around `chain_service` alone, for a query whose pairs
-/// carry no wallet projection, and returns the server.
-pub(crate) fn serve_chain_listener<S>(
-    runtime: &SupervisedRuntime,
-    chain_service: S,
-    incoming: Option<TcpListener>,
-    listener: &QueryListener<'_>,
-    readiness: &Readiness,
-) -> Result<GrpcServer, tonic_reflection::server::Error>
-where
-    S: Service<Request<Body>, Response = Response<Body>, Error = Infallible>
-        + NamedService
-        + Clone
-        + Send
-        + Sync
-        + 'static,
-    S::Future: Send + 'static,
-{
-    serve_listener(
-        runtime,
-        (chain_service, None::<S>),
-        incoming,
-        listener,
-        readiness,
-    )
-}
-
 /// Builds the listener around `chain_service` and, when present,
 /// `wallet_service`, and returns the server. The server binds `listen_addr`
 /// when it starts unless `incoming` is supplied.

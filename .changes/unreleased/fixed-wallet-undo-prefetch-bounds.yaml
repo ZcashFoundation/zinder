@@ -1,0 +1,7 @@
+kind: fixed
+body: |
+    PostgreSQL wallet transition planning now prefetches reorg undo records in small adaptive windows sized from observed row sizes within a fraction of the remaining logical-byte budget and verifies retained undo suffixes in bounded windows instead of loading the entire suffix at once, falling back to single-row reads when the prefetch budget is reached. RocksDB behavior is unchanged.
+time: 2026-12-15T18:41:00Z
+custom:
+    Bump: patch
+    Upgrade: compatible

@@ -1505,7 +1505,7 @@ fn postgres_light_wallet_query_shares_the_compat_reorg_window() -> eyre::Result<
 }
 
 #[test]
-fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
+fn postgres_engine_serves_wallet_index_and_rejects_combined_serve() {
     use zinder::{
         cli::{ConfigScopeArgs, Preset},
         config::{ConfigScope, prepare_supervision_plan_with_env},
@@ -1535,8 +1535,6 @@ fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
         data_dir: None,
         config_path: None,
     });
-    let wallet_err = prepare_supervision_plan_with_env(&wallet_scope, index_env)
-        .err()
-        .map_or_default(|err| err.to_string());
-    assert!(wallet_err.contains("wallet projections"), "{wallet_err}");
+    let wallet_plan = prepare_supervision_plan_with_env(&wallet_scope, index_env);
+    assert!(wallet_plan.is_ok(), "{:?}", wallet_plan.as_ref().err());
 }

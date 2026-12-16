@@ -64,6 +64,18 @@ pub enum WalletProjectionContractError {
         /// The only schema version this release reads.
         supported: u16,
     },
+    /// A wallet store was built against a canonical contract identity other
+    /// than `"canonical"`.
+    #[error(
+        "wallet store was built against canonical contract identity {recorded:?}, and canonical \
+         stores use {expected:?}; rebuild the wallet store from the canonical store"
+    )]
+    CanonicalContractIdentityMismatch {
+        /// Canonical contract identity recorded in the wallet store.
+        recorded: String,
+        /// Canonical contract identity required by this release.
+        expected: &'static str,
+    },
     /// A wallet store was built against a canonical store contract version
     /// other than the one canonical stores carry.
     #[error(

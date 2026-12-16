@@ -86,7 +86,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 - Decision 7, the certification of each preset: measured. On the same host and data, the PostgreSQL build took 1.33 times the RocksDB build time, within the factor of four. The PostgreSQL stores were 2.85 times the RocksDB size, above the factor of two, and the excess came from the wallet tables, which the `light-wallet` preset does not store. A production load test of stateless `light-wallet` readers on Cloud Run over PostgreSQL and R2 sustained 911 requests per second from 64 concurrent clients with a p99 latency of 127 ms and no errors. The `wallet` preset is certified only when all four thresholds pass on its own stored set.
 - Decisions 3 and 8, native `ChainIndex` on both engines: judgment. The PostgreSQL engine already holds every canonical fact `ChainIndex` serves, so only the wallet projection limits native serving there. The parity suite is the gate because both engines share one logical canonical model. A conformance difference that the PostgreSQL reader cannot remove reopens it.
 - Decision 6, nullable mempool columns: judgment. A required column would make a redeployed earlier writer fail its inserts, so rollback would need a schema change. An earlier writer also leaves a certification time it does not know unchanged, so readers trust that time only under the lease term that wrote it. The cost is a fallback path for rows without values, which ends once the earlier writer's entries leave the mempool. A reader that cannot serve correctly from such a row reopens it.
-- Decision 9 is a judgment. Reindexing chain history for every schema change interrupts serving or requires a second deployment. Adjacent steps limit the conversion and recovery tests to one pair per change. A step that cannot reproduce the source sequence digest or recover after interruption reopens the decision.
+- Decision 9 is a judgment. Reindexing chain history for every schema change interrupts serving or requires a second deployment. Adjacent steps limit the conversion and recovery tests to one pair per change. A step that cannot reproduce the source sequence digest or recover after interruption reopens the decision. For PostgreSQL schema 13 (`CANONICAL_SCHEMA_FORMAT_VERSION = 13`), `chain_epoch` adds the sealed and full-tip visible sequence-digest columns (`sequence_digest_version`, `sequence_block_count`, `sequence_digest`, `visible_sequence_digest_version`, `visible_sequence_block_count`, and `visible_sequence_digest`) and `store_metadata` adds the matching full-tip `visible_sequence_digest_*` columns (`NOT NULL`) so readers can admit a historical canonical snapshot at an older epoch `E_w` and reconstruct its `CanonicalEventFence` and `WalletCanonicalSourceIdentity` across unsealed live tails and live replacements after later epochs advance `store_metadata`. Because existing schema 8 through 12 stores lack those columns and are pre-baseline under 0.x rules, refusing earlier schemas at open without an in-place column backfill keeps historical and live fences exact until 1.x `zinder migrate` lands.
 - Decision 10: Judgment. Sharing settled objects saves repeated transfers of chain history while keeping writer ownership and recovery per host. Regional recovery measurements that miss the operator's recovery objective with a shared pool would reopen the design.
 
 ## Consequences
@@ -125,6 +125,39 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 - **A dedicated regional gRPC replication listener.** Static HTTPS can distribute the same immutable objects to each region without adding a replication protocol or writer dependency.
 
 ## Revision history
+
+- 2026-12-15. Under decision 9, PostgreSQL `CANONICAL_SCHEMA_FORMAT_VERSION`
+  moves from 12 to 13 (on top of schema 12) to add
+  `sequence_digest_version`, `sequence_block_count`, `sequence_digest`,
+  `visible_sequence_digest_version`, `visible_sequence_block_count`, and
+  `visible_sequence_digest` (`NOT NULL`) to `chain_epoch`, and
+  `visible_sequence_digest_version`, `visible_sequence_block_count`, and
+  `visible_sequence_digest` (`NOT NULL`) to `store_metadata`. `PostgresCanonicalReader`
+  exposes `open_at_epoch`, `open_at_epoch_with_reorg_policy`, and
+  `snapshot_at_epoch` to admit a historical epoch `E_w` in one `REPEATABLE READ`
+  transaction, verify `E_w`'s tip against `block_header` (`SnapshotInvalidated`
+  on reorg, `StoreNotReady` when `E_w` exceeds `visible_epoch_id`), read the
+  current `settled_segment_catalog` so sealed-and-pruned blocks remain readable,
+  and reconstruct `ChainEpoch` and `CanonicalEventFence` carrying the full-tip
+  source digest across unsealed live tails and live replacements (while segment
+  sealing and `settled_segment_catalog` continue to advance from the sealed
+  checkpoint in `sequence_digest_*`). Existing schema 8 through 12 stores are
+  refused at open without migration and require a fresh canonical rebuild.
+  Configuration validation refuses non-zero `retention.chain_event_retention_hours`
+  windows shorter than `storage.serving_pair_staleness_ceiling_ms + query.epoch_pin_retention_seconds`
+  when those sections are loaded together; separated PostgreSQL writer and
+  reader deployments without cross-writer pruning leases still require operators
+  to keep those settings aligned.
+
+- 2026-12-15. Under decision 9, `WALLET_PROJECTION_SCHEMA_VERSION` bumps from 5
+  to 6 so the durable wallet control record binds to the engine-neutral
+  `REQUIRED_CANONICAL_CONTRACT_IDENTITY` (`"canonical"`) and canonical replay
+  contract (`REQUIRED_CANONICAL_REPLAY_CONTRACT`) rather than RocksDB's
+  `CANONICAL_STORE_SCHEMA_VERSION`. `CanonicalEventFence` carries each storage
+  engine's real physical schema version alongside `CanonicalReplayContract`, and
+  wallet-serving pair admission validates the engine-neutral contract. Existing
+  version 5 wallet projections are refused without mutation and rebuild from
+  canonical storage.
 
 - 2026-12-15. RocksDB canonical schema 9 and PostgreSQL canonical schema 12 record proof retention and add per-height history rows. Decision 9 requires a canonical rebuild even when proofs are disabled.
 - 2026-12-15. Decision 6 uses a single NGINX reference so operators can test the same readiness, routing, and client identity rules they deploy. Measurements through a different proxy do not establish production capacity.

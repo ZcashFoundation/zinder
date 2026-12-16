@@ -597,9 +597,10 @@ async fn postgres_follower_stops_when_its_lease_is_taken_mid_request() -> eyre::
     };
     // The node answers only after the run, and the read cannot time out
     // within it, so the writer can stop only by renewing during the read.
-    let joined = tokio::time::timeout(SlowNodeFollower::RUN_DEADLINE, async {
-        tokio::join!(Box::pin(follower.follow(&mut writer)), take_lease)
-    })
+    let joined = Box::pin(tokio::time::timeout(
+        SlowNodeFollower::RUN_DEADLINE,
+        async { tokio::join!(Box::pin(follower.follow(&mut writer)), take_lease) },
+    ))
     .await;
     follower.checkpoint_read.answer();
     let (follow_outcome, successor) = joined

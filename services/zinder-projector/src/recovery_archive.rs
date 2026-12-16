@@ -1533,7 +1533,10 @@ mod tests {
     #[test]
     fn restore_refuses_an_unsupported_schema_backup_before_copying_its_payload()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_schema in [4_u16, 6_u16] {
+        for unsupported_schema in [
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION + 1,
+        ] {
             let temporary = TempDir::new()?;
             let archive = temporary.path().join("backup");
             let expected =
@@ -1564,7 +1567,10 @@ mod tests {
     #[test]
     fn verification_refuses_an_unsupported_schema_backup_before_walking_its_payload()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_schema in [4_u16, 6_u16] {
+        for unsupported_schema in [
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION + 1,
+        ] {
             let temporary = TempDir::new()?;
             let archive = temporary.path().join("backup");
             let expected =

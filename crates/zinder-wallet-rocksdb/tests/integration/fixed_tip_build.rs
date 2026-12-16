@@ -31,11 +31,11 @@ use zinder_store::{
 #[cfg(unix)]
 use zinder_testkit::process_crash;
 use zinder_wallet_projection::{
-    REQUIRED_CANONICAL_FACTS_DIGEST_VERSION, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
-    REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION, REQUIRED_CANONICAL_STORE_SCHEMA_VERSION,
-    WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY, WalletAddressTransactionKey,
-    WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity, WalletProjectionContractError,
-    WalletProjectionFamilyRowCounts,
+    REQUIRED_CANONICAL_CONTRACT_IDENTITY, REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+    REQUIRED_CANONICAL_REPLAY_CONTRACT, REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+    REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION, WALLET_PROJECTION_STORE_IDENTITY,
+    WALLET_STORE_CONTROL_KEY, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
+    WalletCanonicalSourceIdentity, WalletProjectionContractError, WalletProjectionFamilyRowCounts,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
@@ -505,7 +505,11 @@ fn fixed_tip_build_matches_exact_version_one_wallet_contract()
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     assert_eq!(
         canonical_store.ready_evidence().schema_version,
-        zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+        zinder_store::CANONICAL_STORE_SCHEMA_VERSION
+    );
+    assert_eq!(
+        canonical_store.ready_evidence().replay_contract(),
+        REQUIRED_CANONICAL_REPLAY_CONTRACT
     );
 
     let outcome = build_wallet_from_canonical(
@@ -1242,7 +1246,7 @@ fn schema_version_mismatch_source<'a>(
     scan_invocations: &'a AtomicU64,
 ) -> SchemaVersionMismatchReplaySource<'a> {
     let mut ready = canonical_store.ready_evidence();
-    ready.schema_version = REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.saturating_add(1);
+    ready.schema_version = zinder_store::CANONICAL_STORE_SCHEMA_VERSION.saturating_add(1);
     SchemaVersionMismatchReplaySource {
         canonical_store,
         ready,
@@ -1259,8 +1263,9 @@ fn canonical_ready_evidence_records_the_versions_the_wallet_store_requires()
 
     assert_eq!(
         ready.schema_version,
-        REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
+        zinder_store::CANONICAL_STORE_SCHEMA_VERSION
     );
+    assert_eq!(ready.replay_contract(), REQUIRED_CANONICAL_REPLAY_CONTRACT);
     assert_eq!(
         ready.replay_format_version.value(),
         REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION
@@ -1298,7 +1303,13 @@ fn a_wallet_store_recording_another_canonical_facts_digest_is_refused()
         let mut control = wallet
             .get(WALLET_STORE_CONTROL_KEY)?
             .ok_or("missing wallet store control")?;
-        let facts_digest_offset = WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2 + 4;
+        let facts_digest_offset = WALLET_PROJECTION_STORE_IDENTITY.len()
+            + 2
+            + 2
+            + 4
+            + 2
+            + REQUIRED_CANONICAL_CONTRACT_IDENTITY.len()
+            + 4;
         let facts_digest = control
             .get_mut(facts_digest_offset..facts_digest_offset + 2)
             .ok_or("short wallet store control")?;

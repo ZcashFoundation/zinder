@@ -1,0 +1,7 @@
+kind: fixed
+body: |
+    PostgreSQL canonical stores (schema version 10) now track the full visible-tip source digest separately from the sealed segment checkpoint across live appends, unsealed live tails, live chain replacements, and historical epoch snapshots. Wallet serving pair admission now sees matching source digests between PostgreSQL canonical snapshots and wallet `READY` state even when the visible tip extends past the last sealed segment, while segment sealing continues to advance from the sealed checkpoint. Rebuild the PostgreSQL canonical store and dependent wallet projections from empty on a fresh schema; keep a backup of the previous schema to roll back.
+time: 2026-12-15T18:40:00Z
+custom:
+    Bump: minor
+    Upgrade: canonical-rebuild

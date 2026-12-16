@@ -6,6 +6,7 @@ use url::Url;
 use zinder_core::{BlockHeight, ShieldedProtocol};
 use zinder_segment_store::SegmentBlobError;
 use zinder_store::ArtifactFamily;
+use zinder_wallet_projection::WalletProjectionContractError;
 
 /// Redacts credentials, passwords, and query strings from a PostgreSQL DSN before logging.
 #[must_use]
@@ -60,6 +61,19 @@ pub enum PostgresSnapshotInvalidation {
     TipReplaced {
         /// Height of the pinned tip.
         pinned_height: BlockHeight,
+    },
+    /// The historical chain epoch row is absent from `chain_epoch`.
+    #[error("pinned chain epoch row is absent")]
+    MissingEpoch,
+    /// The event stream after the pinned epoch is no longer retained.
+    #[error(
+        "events after pinned epoch event {epoch_event_sequence} were pruned; oldest retained is {oldest_retained_event_sequence}"
+    )]
+    EventsPruned {
+        /// Event sequence of the pinned epoch.
+        epoch_event_sequence: u64,
+        /// Oldest event sequence the store still retains.
+        oldest_retained_event_sequence: u64,
     },
 }
 
@@ -309,6 +323,49 @@ pub enum PostgresStoreError {
         #[source]
         source: zinder_store::CanonicalStoreError,
     },
+
+    /// A wallet projection contract or encoding rule was violated.
+    #[error("wallet projection contract failed: {source}")]
+    WalletContract {
+        /// Underlying wallet projection contract error.
+        #[from]
+        source: WalletProjectionContractError,
+    },
+
+    /// A pinned wallet snapshot can no longer serve consistent reads at `(V, hash_V)`.
+    #[error(
+        "wallet snapshot at height {} invalidated: {reason}",
+        .pinned_height.value()
+    )]
+    WalletSnapshotInvalidated {
+        /// Pinned visible tip height `V`.
+        pinned_height: BlockHeight,
+        /// Exact reason the snapshot's pinned fork is no longer valid.
+        reason: String,
+    },
+
+    /// Wallet transition compare-and-swap failed on `wallet_control.writer_generation`.
+    #[error("wallet writer generation mismatch: expected {expected}, observed {observed}")]
+    WalletWriterGenerationMismatch {
+        /// Generation expected by the transition publication.
+        expected: u64,
+        /// Persisted generation observed in `wallet_control`.
+        observed: u64,
+    },
+
+    /// A wallet transition publication was rejected for violating store invariants.
+    #[error("wallet transition rejected: {reason}")]
+    WalletTransitionRejected {
+        /// Rejection reason.
+        reason: String,
+    },
+
+    /// Stored wallet projection rows failed integrity validation.
+    #[error("corrupt wallet projection state: {reason}")]
+    WalletProjectionCorrupt {
+        /// Integrity failure detail.
+        reason: String,
+    },
 }
 
 impl From<zinder_store::CanonicalStoreError> for PostgresStoreError {
@@ -316,6 +373,9 @@ impl From<zinder_store::CanonicalStoreError> for PostgresStoreError {
         Self::SpentOutputRecord { source }
     }
 }
+
+pub(crate) const ACTIVE_WALLET_FENCE_HELD_REASON: &str =
+    "wallet_writer_fence is held by another active owner";
 
 impl PostgresStoreError {
     pub(crate) fn config(reason: impl Into<String>) -> Self {
@@ -345,6 +405,28 @@ impl PostgresStoreError {
 
     pub(crate) fn tree_state_unavailable(reason: impl Into<String>) -> Self {
         Self::TreeStateUnavailable {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn wallet_corrupt(reason: impl Into<String>) -> Self {
+        Self::WalletProjectionCorrupt {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn wallet_snapshot_invalidated(
+        pinned_height: BlockHeight,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::WalletSnapshotInvalidated {
+            pinned_height,
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn wallet_transition_rejected(reason: impl Into<String>) -> Self {
+        Self::WalletTransitionRejected {
             reason: reason.into(),
         }
     }
@@ -427,6 +509,7 @@ impl PostgresStoreError {
                 | Self::AdmissionRefused { .. }
                 | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::ArtifactCorrupt { .. }
+                | Self::WalletProjectionCorrupt { .. }
         )
     }
 
@@ -441,6 +524,33 @@ impl PostgresStoreError {
                 | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }
+                | Self::WalletProjectionCorrupt { .. }
+        )
+    }
+
+    /// Returns whether initial wallet writer fence acquisition failed solely
+    /// because another active owner currently holds the lease.
+    #[must_use]
+    pub fn is_active_wallet_fence_held(&self) -> bool {
+        matches!(
+            self,
+            Self::WriterFenceLost {
+                expected_term: 0,
+                reason,
+            } if reason == ACTIVE_WALLET_FENCE_HELD_REASON
+        )
+    }
+
+    /// Returns whether PostgreSQL rejected the query with `SQLSTATE 42501`
+    /// (`insufficient_privilege`).
+    #[must_use]
+    pub fn is_insufficient_privilege(&self) -> bool {
+        matches!(
+            self,
+            Self::Sql {
+                code: Some(code),
+                ..
+            } if SqlState::from_code(code) == SqlState::INSUFFICIENT_PRIVILEGE
         )
     }
 }

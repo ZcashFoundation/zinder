@@ -1085,7 +1085,7 @@ async fn assert_replaced_fence_reads<H: ReaderHarness>(
 }
 
 /// Requires `read` to have failed because its reader was invalidated.
-fn ensure_invalidated<Output: std::fmt::Debug>(
+pub(super) fn ensure_invalidated<Output: std::fmt::Debug>(
     read_name: &str,
     read: &Result<Output, StorageReadError>,
 ) -> eyre::Result<()> {

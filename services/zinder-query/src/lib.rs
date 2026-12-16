@@ -52,6 +52,7 @@ pub use light_wallet::{AsCanonicalReader, LightWalletNodeQuery, VerifiedNodeTarg
 mod postgres_canonical_follow;
 mod postgres_mempool_feed;
 mod postgres_serving_readers;
+mod postgres_wallet_follow;
 mod rocksdb_serving_readers;
 pub mod runtime;
 mod served_canonical_reader;
@@ -108,8 +109,12 @@ pub use postgres_mempool_feed::{
     PostgresMempoolEventFeed, PostgresMempoolEvents, PostgresMempoolFeedError,
 };
 pub use postgres_serving_readers::{
-    PostgresCanonicalReader, build_postgres_pool_config, build_segment_blob_store,
-    map_postgres_store_error,
+    PostgresCanonicalReader, PostgresWalletReader, build_postgres_pool_config,
+    build_segment_blob_store, map_postgres_store_error,
+};
+pub use postgres_wallet_follow::{
+    OpenedPostgresWalletPair, PostgresWalletFollowError, PostgresWalletFollowPolicy,
+    PostgresWalletRefresh, open_postgres_wallet_serving_pair, spawn_postgres_wallet_refresh,
 };
 pub use rocksdb_serving_readers::{
     MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,
@@ -1752,12 +1757,25 @@ impl QueryError {
         .then(|| ChainEpochId::new(*epoch_id))
     }
 
+    /// Returns whether this read failed because a `PostgreSQL` snapshot (either
+    /// canonical or wallet) was invalidated by a reorg or fork replacement, so
+    /// a pinned read must fail immediately instead of waiting for replacement.
+    pub(crate) fn is_postgres_pin_lost_to_reorg(&self) -> bool {
+        self.postgres_pin_lost_to_reorg().is_some()
+            || matches!(
+                self.postgres_snapshot_invalidation(),
+                Some(zinder_postgres::PostgresStoreError::WalletSnapshotInvalidated { .. })
+            )
+    }
+
     /// Returns the `PostgreSQL` store error behind a reader invalidated
     /// because its snapshot no longer matches the store.
     pub(crate) fn postgres_snapshot_invalidation(
         &self,
     ) -> Option<&zinder_postgres::PostgresStoreError> {
-        let Self::CanonicalStore(StorageReadError::ReaderInvalidated { source }) = self else {
+        let (Self::CanonicalStore(StorageReadError::ReaderInvalidated { source })
+        | Self::WalletStore(StorageReadError::ReaderInvalidated { source })) = self
+        else {
             return None;
         };
         // Shared replays retain the original storage error in an Arc.
@@ -1782,6 +1800,7 @@ impl QueryError {
                 matches!(
                     error,
                     zinder_postgres::PostgresStoreError::SnapshotInvalidated { .. }
+                        | zinder_postgres::PostgresStoreError::WalletSnapshotInvalidated { .. }
                 )
             })
     }

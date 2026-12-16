@@ -632,6 +632,37 @@ impl WalletServingQuery<(), PostgresLiveMempool> {
             cold_transactions: None,
         }
     }
+
+    /// Builds the `ChainIndex` and `WalletIndex` query of a deployment on
+    /// `PostgreSQL` storage over a slot of converged canonical and wallet
+    /// projection pairs.
+    ///
+    /// It reads the live mempool from the writer's mempool tables through
+    /// `mempool`, so it serves transaction lookup and mempool reads without
+    /// ingest control, and advertises both `ChainIndex` and `WalletIndex`
+    /// capabilities. It advertises no transaction broadcast until
+    /// [`WalletServingQuery::with_node_broadcast`] installs a node endpoint.
+    #[must_use]
+    pub fn postgres_wallet_index(
+        serving_pair_slot: WalletServingPairSlot,
+        mempool: PostgresLiveMempool,
+    ) -> Self {
+        let (raw_blob_retention, issues_checkpoints) = served_canonical_traits(&serving_pair_slot);
+        let storage_only = WalletServingQuery::from_serving_pair_slot(serving_pair_slot);
+        Self {
+            native_endpoint_capabilities:
+                NativeWalletEndpointCapabilities::for_postgres_wallet_index(raw_blob_retention)
+                    .with_follow_checkpoints(issues_checkpoints),
+            serving_pair_slot: storage_only.serving_pair_slot,
+            broadcaster: (),
+            native_ingest: mempool,
+            tree_state_replays: storage_only.tree_state_replays,
+            compact_block_stream_sub_read_bytes: storage_only.compact_block_stream_sub_read_bytes,
+            broadcast_bytes: storage_only.broadcast_bytes,
+            node_verifications: None,
+            cold_transactions: None,
+        }
+    }
 }
 
 impl<Broadcaster> WalletServingQuery<Broadcaster, PostgresLiveMempool> {

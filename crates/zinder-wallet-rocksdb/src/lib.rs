@@ -3,10 +3,41 @@
 #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
 compile_error!("Zinder supports only 32-bit and 64-bit pointer-width targets.");
 
-const _: () = assert!(
-    zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION
-        == zinder_store::CANONICAL_STORE_SCHEMA_VERSION
-);
+/// Compares two strings by their UTF-8 bytes in a `const` context.
+const fn const_str_eq(left: &str, right: &str) -> bool {
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    if left_bytes.len() != right_bytes.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left_bytes.len() {
+        if left_bytes[index] != right_bytes[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = {
+    assert!(const_str_eq(
+        zinder_wallet_projection::REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+        zinder_store::CANONICAL_STORE_IDENTITY,
+    ));
+    assert!(
+        zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT.replay_format_version()
+            == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
+    );
+    assert!(
+        zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT.block_digest_version()
+            == zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
+    );
+    assert!(
+        zinder_wallet_projection::REQUIRED_CANONICAL_REPLAY_CONTRACT.sequence_digest_version()
+            == zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+    );
+};
 
 mod accumulator_hashing;
 mod build;

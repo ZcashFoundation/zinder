@@ -7,7 +7,44 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 12;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 13;
+
+/// [`CANONICAL_SCHEMA_FORMAT_VERSION`] as `u16` for engine fence construction.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "compile-time assertions prove CANONICAL_SCHEMA_FORMAT_VERSION fits in u16"
+)]
+pub const CANONICAL_SCHEMA_FORMAT_VERSION_U16: u16 = {
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION >= 0);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION <= u16::MAX as i32);
+    CANONICAL_SCHEMA_FORMAT_VERSION as u16
+};
+
+/// Canonical replay contract implied by [`CANONICAL_SCHEMA_FORMAT_VERSION`].
+///
+/// PostgreSQL stores no separate replay or block-digest version: admitting the
+/// physical schema admits this contract. The assertions below stop the build
+/// when a canonical contract version moves without a PostgreSQL schema
+/// decision, so a fence never reports a contract the stored rows cannot hold.
+pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract =
+    zinder_core::CanonicalReplayContract::new(zinder_core::CANONICAL_CONTRACT_IDENTITY, 5, 5, 1);
+
+const _: () = {
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 13);
+    assert!(
+        CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
+            == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()
+    );
+    assert!(
+        CANONICAL_SCHEMA_REPLAY_CONTRACT.block_digest_version()
+            == zinder_core::CanonicalBlockFactsDigestVersion::CURRENT.value()
+    );
+    assert!(
+        CANONICAL_SCHEMA_REPLAY_CONTRACT.sequence_digest_version()
+            == zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+    );
+};
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -137,22 +174,40 @@ async fn initialize_empty_schema(
     .await
 }
 
-pub(crate) async fn require_empty_store(
+pub(crate) async fn schema_has_non_fence_rows(
     txn: &Transaction<'_>,
     schema: &str,
-) -> Result<(), PostgresStoreError> {
+    tables: &[&str],
+    exempt_fence_table: &str,
+    sql_context: &'static str,
+) -> Result<bool, PostgresStoreError> {
     // The fence commits separately and can survive an interrupted first construction.
-    let rows = REQUIRED_TABLES
+    let rows = tables
         .iter()
-        .filter(|table| **table != "canonical_writer_fence")
+        .filter(|table| **table != exempt_fence_table)
         .map(|table| format!("SELECT 1 FROM {schema}.{table}"))
         .collect::<Vec<_>>()
         .join(" UNION ALL ");
     let populated = txn
         .query_typed_one(&format!("SELECT EXISTS ({rows})"), &[])
         .await
-        .map_err(|err| PostgresStoreError::sql("checking for existing canonical rows", &err))?;
-    if populated.get(0) {
+        .map_err(|err| PostgresStoreError::sql(sql_context, &err))?;
+    Ok(populated.get(0))
+}
+
+pub(crate) async fn require_empty_store(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    if schema_has_non_fence_rows(
+        txn,
+        schema,
+        REQUIRED_TABLES,
+        "canonical_writer_fence",
+        "checking for existing canonical rows",
+    )
+    .await?
+    {
         return Err(PostgresStoreError::admission(format!(
             "schema '{schema}' contains canonical rows without store_metadata row 1"
         )));
@@ -485,6 +540,9 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
     sequence_digest_version INT4 NOT NULL,
     sequence_block_count INT8 NOT NULL,
     sequence_digest BYTEA NOT NULL,
+    visible_sequence_digest_version INT4 NOT NULL,
+    visible_sequence_block_count INT8 NOT NULL,
+    visible_sequence_digest BYTEA NOT NULL,
     oldest_retained_event_sequence INT8 NOT NULL,
     epoch_created_at_ms INT8 NOT NULL,
     visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
@@ -510,7 +568,13 @@ CREATE TABLE IF NOT EXISTS {schema}.chain_epoch (
     settled_tip_hash BYTEA NOT NULL,
     event_sequence INT8 NOT NULL,
     created_at_ms INT8 NOT NULL,
-    visible_tip_frontiers BYTEA NOT NULL
+    visible_tip_frontiers BYTEA NOT NULL,
+    sequence_digest_version INT4 NOT NULL,
+    sequence_block_count INT8 NOT NULL,
+    sequence_digest BYTEA NOT NULL,
+    visible_sequence_digest_version INT4 NOT NULL,
+    visible_sequence_block_count INT8 NOT NULL,
+    visible_sequence_digest BYTEA NOT NULL
 );
 "
     )
@@ -579,7 +643,7 @@ CREATE TABLE IF NOT EXISTS {schema}.transaction_location (
     serialized_digest BYTEA NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_{schema}_transaction_location_height
+CREATE INDEX IF NOT EXISTS idx_transaction_location_height
     ON {schema}.transaction_location (block_height);
 "
     )
@@ -619,7 +683,7 @@ CREATE TABLE IF NOT EXISTS {schema}.displaced_block (
     PRIMARY KEY (displacement_event_sequence, block_height, block_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_{schema}_displaced_block_hash
+CREATE INDEX IF NOT EXISTS idx_displaced_block_hash
     ON {schema}.displaced_block (block_hash, displacement_event_sequence DESC);
 
 CREATE TABLE IF NOT EXISTS {schema}.displaced_root (
@@ -662,4 +726,19 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_event (
 );
 "
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_index_names_stay_within_postgres_identifier_limit_for_max_schema() {
+        let max_schema = "s".repeat(63);
+        assert!(validate_schema_name(&max_schema).is_ok());
+        let ddl = render_schema_ddl(&max_schema);
+        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_transaction_location_height"));
+        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_displaced_block_hash"));
+        assert!(!ddl.contains(&format!("idx_{max_schema}_")));
+    }
 }

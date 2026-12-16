@@ -219,6 +219,19 @@ impl WalletServingReadiness {
         readiness
     }
 
+    /// Starts the composition for `PostgreSQL` wallet serving: the storage
+    /// admission unadmitted, and the node source as the only dependency input
+    /// (withholding traffic until the node probe's first observation), with no
+    /// `IngestControl` input.
+    #[must_use]
+    pub fn for_postgres(runtime: Readiness) -> Self {
+        let mut readiness = Self::with_dependencies(runtime, &[ReadinessInput::NodeSource]);
+        readiness.composed = readiness
+            .composed
+            .holding_traffic_while_starting(ReadinessInput::NodeSource);
+        readiness
+    }
+
     fn with_dependencies(runtime: Readiness, dependency_inputs: &[ReadinessInput]) -> Self {
         Self {
             composed: ComposedReadiness::with_dependency_inputs(runtime, dependency_inputs),

@@ -190,7 +190,7 @@ where
     // report keeps the slot from answering a later pin from the pair's
     // cached epoch.
     if let Some(pinned) = chain_epoch_id
-        && error.postgres_pin_lost_to_reorg().is_some()
+        && error.is_postgres_pin_lost_to_reorg()
     {
         slot.report_missing_table_file(&pair, &error);
         return Err(QueryError::ChainEpochPinUnavailable {

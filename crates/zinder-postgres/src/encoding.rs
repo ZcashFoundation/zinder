@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use zinder_core::{
     ArtifactSchemaVersion, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact,
-    BlockHeight, BlockId, CanonicalBlockFacts, ChainEpoch, ChainEpochId, ChainTipMetadata,
+    BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata,
     CommitmentTreeFrontier, CommitmentTreeFrontiers, ConsensusBranchId, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprint, ShieldedProtocol, TransparentLock, TransparentOutputFact,
@@ -806,6 +807,106 @@ impl From<&TransparentOutputFact> for PersistedCoinbaseOutput {
             lock,
         }
     }
+}
+
+pub(crate) fn decode_sequence_digest_parts(
+    seq_ver_raw: i32,
+    seq_cnt_raw: i64,
+    seq_digest_raw: &[u8],
+) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
+    let seq_ver_typed = match seq_ver_raw {
+        1 => CanonicalBlockFactsSequenceDigestVersion::V1,
+        other => {
+            return Err(PostgresStoreError::corrupt(
+                ArtifactFamily::BlockHeader,
+                format!("unsupported sequence_digest_version {other}"),
+            ));
+        }
+    };
+    let seq_block_count = i64_to_u64(
+        seq_cnt_raw,
+        ArtifactFamily::BlockHeader,
+        "sequence_block_count",
+    )?;
+    let seq_digest_bytes = slice_to_array32(
+        seq_digest_raw,
+        ArtifactFamily::BlockHeader,
+        "sequence_digest",
+    )?;
+    Ok(
+        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            seq_ver_typed,
+            seq_block_count,
+            seq_digest_bytes,
+        ),
+    )
+}
+
+pub(crate) fn expected_block_count_through(
+    first_available: BlockHeight,
+    tip: BlockHeight,
+    field: &'static str,
+) -> Result<u64, PostgresStoreError> {
+    let Some(span) = tip.value().checked_sub(first_available.value()) else {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "{field} tip {} precedes first_available {}",
+                tip.value(),
+                first_available.value()
+            ),
+        ));
+    };
+    Ok(u64::from(span) + 1)
+}
+
+pub(crate) fn validate_admitted_sequence_digest_counts(
+    first_available: BlockHeight,
+    visible_tip: BlockHeight,
+    visible_block_count: u64,
+    sealed_tip_raw: i64,
+    sealed_block_count: u64,
+) -> Result<(), PostgresStoreError> {
+    let expected_visible =
+        expected_block_count_through(first_available, visible_tip, "visible_sequence_block_count")?;
+    if visible_block_count != expected_visible {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "visible_sequence_block_count {visible_block_count} != expected {expected_visible} (first_available={}, visible_tip={})",
+                first_available.value(),
+                visible_tip.value()
+            ),
+        ));
+    }
+    let expected_sealed = if sealed_tip_raw == -1 {
+        0
+    } else {
+        let sealed_tip = BlockHeight::new(i64_to_u32(
+            sealed_tip_raw,
+            ArtifactFamily::BlockHeader,
+            "sealed_tip",
+        )?);
+        expected_block_count_through(first_available, sealed_tip, "sequence_block_count")?
+    };
+    if sealed_block_count != expected_sealed {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "sequence_block_count {sealed_block_count} != expected {expected_sealed} (first_available={}, sealed_tip={sealed_tip_raw})",
+                first_available.value(),
+            ),
+        ));
+    }
+    if sealed_block_count > visible_block_count {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::BlockHeader,
+            format!(
+                "sealed sequence_block_count {sealed_block_count} exceeds visible_sequence_block_count {visible_block_count}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 impl From<PersistedCoinbaseOutput> for TransparentOutputFact {

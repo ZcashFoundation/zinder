@@ -9,10 +9,11 @@ use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
 use zinder_core::history::HistoryTree;
 use zinder_core::{
-    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, ChainEpoch,
-    ChainEpochId, ChainTipMetadata, Network, NetworkUpgradeActivations, ShieldedProtocol,
-    StandardFee, UnixTimestampMillis, decode_canonical_block_replay,
+    ArtifactSchemaVersion, BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigest,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, ChainEpoch, ChainEpochId, ChainTipMetadata, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, StandardFee, UnixTimestampMillis,
+    decode_canonical_block_replay,
 };
 use zinder_segment_store::SegmentBlobStore;
 use zinder_store::{
@@ -27,9 +28,9 @@ use crate::encoding::{
     EVENT_KIND_COMMITTED, EVENT_KIND_REVERTED, PersistedActivationJournal,
     PersistedChainEventRecord, PersistedCoinbaseOutput, PersistedDisplacedDetail,
     PersistedDisplacedSummary, decode_frontiers_bytes, decode_raw_blob_retention,
-    encode_block_header_bytes, encode_chain_tip_metadata_bytes, encode_frontiers_bytes,
-    encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16, slice_to_array32,
-    u32_to_i32, u64_to_i64,
+    decode_sequence_digest_parts, encode_block_header_bytes, encode_chain_tip_metadata_bytes,
+    encode_frontiers_bytes, encode_raw_blob_retention, i64_to_u32, i64_to_u64, protocol_to_i16,
+    slice_to_array32, u32_to_i32, u64_to_i64, validate_admitted_sequence_digest_counts,
 };
 use crate::reader::PostgresWriterUpgradePark;
 use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
@@ -271,6 +272,7 @@ pub struct PostgresCanonicalBuilder {
     next_unsealed_height: BlockHeight,
     sealed_tip_height: BlockHeight,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
+    visible_sequence_digest: CanonicalBlockFactsSequenceDigest,
     last_loaded_tip: Option<(BlockHeight, BlockHash, ChainTipMetadata, Vec<u8>)>,
     ancestors: Vec<(u32, [u8; 32])>,
     // Blocks at or below this height are sealed from memory and never staged in
@@ -418,6 +420,7 @@ impl PostgresCanonicalBuilder {
             next_unsealed_height: first_h,
             sealed_tip_height,
             sequence_digest: initial_seq,
+            visible_sequence_digest: initial_seq,
             last_loaded_tip: None,
             ancestors: Vec::new(),
             memory_seal_limit,
@@ -485,6 +488,10 @@ impl PostgresCanonicalBuilder {
         let started_at = Instant::now();
         let prepared = self.insert_block_batch(prepared, subtree_roots).await?;
         self.stage_timers.batch_insert.record(started_at.elapsed());
+        self.visible_sequence_digest = fold_sequence_digests(
+            self.visible_sequence_digest,
+            prepared.iter().map(|row| row.settled_block.block_digest),
+        )?;
         if let (Some(history), Some(staged)) = (self.light_client_history.as_mut(), staged_history)
         {
             history.commit(staged);
@@ -870,17 +877,34 @@ impl PostgresCanonicalBuilder {
                 visible_epoch,
                 tip_frontiers_bytes: tip_frontiers.clone(),
                 sequence_digest: self.sequence_digest,
+                visible_sequence_digest: self.visible_sequence_digest,
                 schedule_json,
                 event_payload,
             },
         )
         .await?;
 
-        let fence =
-            CanonicalEventFence::new(visible_epoch.id, 1, visible_tip, self.sequence_digest);
-        let tip_frontiers_typed =
-            decode_frontiers_bytes(&tip_frontiers, ArtifactFamily::TreeState)?;
-        let writer = PostgresCanonicalWriter {
+        let fence = CanonicalEventFence::new(
+            crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+            visible_epoch.id,
+            1,
+            visible_tip,
+            self.visible_sequence_digest,
+        );
+        let writer = self.into_ready_writer(visible_epoch, &tip_frontiers, journal, schedule)?;
+        Ok((writer, fence))
+    }
+
+    fn into_ready_writer(
+        self,
+        visible_epoch: ChainEpoch,
+        tip_frontiers: &[u8],
+        journal: PersistedActivationJournal,
+        schedule: CanonicalActivationSchedule,
+    ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
+        let visible_tip_frontiers =
+            decode_frontiers_bytes(tip_frontiers, ArtifactFamily::TreeState)?;
+        Ok(PostgresCanonicalWriter {
             pool: self.pool,
             blob_store: self.blob_store,
             owner_id: self.owner_id,
@@ -896,16 +920,16 @@ impl PostgresCanonicalBuilder {
             schedule,
             cursor_auth_key: self.cursor_auth_key,
             visible_epoch,
-            visible_tip_frontiers: tip_frontiers_typed,
+            visible_tip_frontiers,
             sealed_tip_height: self.sealed_tip_height,
             live_tail_prune: LiveTailPrune::default(),
             sequence_digest: self.sequence_digest,
+            visible_sequence_digest: self.visible_sequence_digest,
             visible_event_sequence: 1,
             oldest_retained_event_sequence: 1,
             light_client_proofs: self.light_client_history.is_some(),
             history_tree: self.light_client_history.map(|history| history.tree),
-        };
-        Ok((writer, fence))
+        })
     }
 
     /// Requires stored history rows for every loaded block under the published schedule.
@@ -1033,8 +1057,97 @@ struct BaselineReadyCommit {
     visible_epoch: ChainEpoch,
     tip_frontiers_bytes: Vec<u8>,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
+    visible_sequence_digest: CanonicalBlockFactsSequenceDigest,
     schedule_json: String,
     event_payload: Vec<u8>,
+}
+
+async fn write_baseline_ready_rows(
+    txn: &Transaction<'_>,
+    schema: &str,
+    ready: &BaselineReadyCommit,
+) -> Result<(), PostgresStoreError> {
+    let epoch = ready.visible_epoch;
+    let tip_hash = epoch.visible_tip_hash.as_bytes();
+    let settled_hash = epoch.settled_tip_hash.as_bytes();
+    let seq_digest = ready.sequence_digest.as_bytes();
+    let seq_ver = i32::from(ready.sequence_digest.version().value());
+    let seq_cnt = u64_to_i64(ready.sequence_digest.block_count(), "sequence_block_count")?;
+    let vis_seq_digest = ready.visible_sequence_digest.as_bytes();
+    let vis_seq_ver = i32::from(ready.visible_sequence_digest.version().value());
+    let vis_seq_cnt = u64_to_i64(
+        ready.visible_sequence_digest.block_count(),
+        "visible_sequence_block_count",
+    )?;
+    let tip_meta_bytes = encode_chain_tip_metadata_bytes(epoch.tip_metadata);
+    let created_ms = u64_to_i64(epoch.created_at.value(), "created_at_ms")?;
+
+    let epoch_sql = format!(
+        "INSERT INTO {schema}.chain_epoch \
+         (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers, sequence_digest_version, sequence_block_count, sequence_digest, visible_sequence_digest_version, visible_sequence_block_count, visible_sequence_digest) \
+         VALUES (1, $1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12)"
+    );
+    txn.execute_typed(
+        &epoch_sql,
+        &[
+            (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+            (&tip_hash.as_slice(), Type::BYTEA),
+            (&i64::from(epoch.settled_tip_height.value()), Type::INT8),
+            (&settled_hash.as_slice(), Type::BYTEA),
+            (&created_ms, Type::INT8),
+            (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
+            (&seq_ver, Type::INT4),
+            (&seq_cnt, Type::INT8),
+            (&seq_digest.as_slice(), Type::BYTEA),
+            (&vis_seq_ver, Type::INT4),
+            (&vis_seq_cnt, Type::INT8),
+            (&vis_seq_digest.as_slice(), Type::BYTEA),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("inserting baseline chain_epoch", &err))?;
+
+    let evt_sql = format!(
+        "INSERT INTO {schema}.chain_event (event_sequence, event_kind, epoch_id, payload_bytes) \
+         VALUES (1, 1, 1, $1)"
+    );
+    txn.execute_typed(&evt_sql, &[(&ready.event_payload.as_slice(), Type::BYTEA)])
+        .await
+        .map_err(|err| PostgresStoreError::sql("inserting baseline chain_event", &err))?;
+
+    let meta_sql = format!(
+        "UPDATE {schema}.store_metadata SET \
+             activation_schedule_json = $1, ready = TRUE, visible_epoch_id = 1, \
+             visible_tip_height = $2, visible_tip_hash = $3, \
+             visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
+             visible_event_sequence = 1, settled_tip_height = $6, settled_tip_hash = $7, \
+             sequence_digest_version = $8, sequence_block_count = $9, sequence_digest = $10, \
+             visible_sequence_digest_version = $11, visible_sequence_block_count = $12, visible_sequence_digest = $13, \
+             oldest_retained_event_sequence = 1, epoch_created_at_ms = $14, visible_tip_published_at = clock_timestamp(), updated_at = clock_timestamp() \
+         WHERE id = 1"
+    );
+    txn.execute_typed(
+        &meta_sql,
+        &[
+            (&ready.schedule_json, Type::TEXT),
+            (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+            (&tip_hash.as_slice(), Type::BYTEA),
+            (&tip_meta_bytes.as_slice(), Type::BYTEA),
+            (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
+            (&i64::from(epoch.settled_tip_height.value()), Type::INT8),
+            (&settled_hash.as_slice(), Type::BYTEA),
+            (&seq_ver, Type::INT4),
+            (&seq_cnt, Type::INT8),
+            (&seq_digest.as_slice(), Type::BYTEA),
+            (&vis_seq_ver, Type::INT4),
+            (&vis_seq_cnt, Type::INT8),
+            (&vis_seq_digest.as_slice(), Type::BYTEA),
+            (&created_ms, Type::INT8),
+        ],
+    )
+    .await
+    .map_err(|err| PostgresStoreError::sql("marking store_metadata READY", &err))?;
+    Ok(())
 }
 
 async fn commit_baseline_ready_txn(
@@ -1046,74 +1159,13 @@ async fn commit_baseline_ready_txn(
 ) -> Result<(), PostgresStoreError> {
     let schema = pool.schema_name().to_owned();
     let owner_owned = owner_id.to_owned();
-    let epoch = ready.visible_epoch;
-    let tip_hash = epoch.visible_tip_hash.as_bytes();
-    let settled_hash = epoch.settled_tip_hash.as_bytes();
-    let seq_digest = ready.sequence_digest.as_bytes();
-    let seq_ver = i32::from(ready.sequence_digest.version().value());
-    let seq_cnt = u64_to_i64(ready.sequence_digest.block_count(), "sequence_block_count")?;
-    let tip_meta_bytes = encode_chain_tip_metadata_bytes(epoch.tip_metadata);
-    let created_ms = u64_to_i64(epoch.created_at.value(), "created_at_ms")?;
-
-    pool.with_write_transaction("publishing postgres READY canonical baseline", move |txn| Box::pin(async move {
-        verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
-        let epoch_sql = format!(
-            "INSERT INTO {schema}.chain_epoch \
-             (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers) \
-             VALUES (1, $1, $2, $3, $4, 1, $5, $6)"
-        );
-        txn.execute_typed(
-            &epoch_sql,
-            &[
-                (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
-                (&tip_hash.as_slice(), Type::BYTEA),
-                (&i64::from(epoch.settled_tip_height.value()), Type::INT8),
-                (&settled_hash.as_slice(), Type::BYTEA),
-                (&created_ms, Type::INT8),
-                (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("inserting baseline chain_epoch", &err))?;
-
-        let evt_sql = format!(
-            "INSERT INTO {schema}.chain_event (event_sequence, event_kind, epoch_id, payload_bytes) \
-             VALUES (1, 1, 1, $1)"
-        );
-        txn.execute_typed(&evt_sql, &[(&ready.event_payload.as_slice(), Type::BYTEA)])
-            .await
-            .map_err(|err| PostgresStoreError::sql("inserting baseline chain_event", &err))?;
-
-        let meta_sql = format!(
-            "UPDATE {schema}.store_metadata SET \
-                 activation_schedule_json = $1, ready = TRUE, visible_epoch_id = 1, \
-                 visible_tip_height = $2, visible_tip_hash = $3, \
-                 visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
-                 visible_event_sequence = 1, settled_tip_height = $6, settled_tip_hash = $7, \
-                 sequence_digest_version = $8, sequence_block_count = $9, sequence_digest = $10, \
-                 oldest_retained_event_sequence = 1, epoch_created_at_ms = $11, visible_tip_published_at = clock_timestamp(), updated_at = clock_timestamp() \
-             WHERE id = 1"
-        );
-        txn.execute_typed(
-            &meta_sql,
-            &[
-                (&ready.schedule_json, Type::TEXT),
-                (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
-                (&tip_hash.as_slice(), Type::BYTEA),
-                (&tip_meta_bytes.as_slice(), Type::BYTEA),
-                (&ready.tip_frontiers_bytes.as_slice(), Type::BYTEA),
-                (&i64::from(epoch.settled_tip_height.value()), Type::INT8),
-                (&settled_hash.as_slice(), Type::BYTEA),
-                (&seq_ver, Type::INT4),
-                (&seq_cnt, Type::INT8),
-                (&seq_digest.as_slice(), Type::BYTEA),
-                (&created_ms, Type::INT8),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("marking store_metadata READY", &err))?;
-        Ok((txn, ()))
-    }))
+    pool.with_write_transaction("publishing postgres READY canonical baseline", move |txn| {
+        Box::pin(async move {
+            verify_and_renew_fence_txn(&txn, &schema, &owner_owned, lease_term, lease_ttl).await?;
+            write_baseline_ready_rows(&txn, &schema, &ready).await?;
+            Ok((txn, ()))
+        })
+    })
     .await
 }
 
@@ -1138,6 +1190,7 @@ pub struct PostgresCanonicalWriter {
     sealed_tip_height: BlockHeight,
     live_tail_prune: LiveTailPrune,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
+    visible_sequence_digest: CanonicalBlockFactsSequenceDigest,
     visible_event_sequence: u64,
     oldest_retained_event_sequence: u64,
     /// Whether the store keeps light-client proofs, fixed at construction.
@@ -1202,13 +1255,14 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub fn event_fence(&self) -> CanonicalEventFence {
         CanonicalEventFence::new(
+            crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16,
             self.visible_epoch.id,
             self.visible_event_sequence,
             BlockId::new(
                 self.visible_epoch.visible_tip_height,
                 self.visible_epoch.visible_tip_hash,
             ),
-            self.sequence_digest,
+            self.visible_sequence_digest,
         )
     }
 
@@ -1216,6 +1270,12 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub const fn sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
         self.sequence_digest
+    }
+
+    /// Returns the writer's full-tip source sequence digest through the visible tip.
+    #[must_use]
+    pub const fn visible_sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
+        self.visible_sequence_digest
     }
 
     /// Returns the highest block height sealed into immutable `.zseg` bundles.
@@ -1633,6 +1693,10 @@ impl PostgresCanonicalWriter {
             Some((end_h, bundles, digest)) => (Some(end_h), bundles, digest),
             None => (None, Vec::new(), self.sequence_digest),
         };
+        let next_visible_seq_digest = fold_sequence_digests(
+            self.visible_sequence_digest,
+            [prepared.settled_block.block_digest],
+        )?;
 
         self.apply_live_append_txn(LiveAppendTxnInput {
             prepared,
@@ -1642,6 +1706,7 @@ impl PostgresCanonicalWriter {
             next_event_seq,
             next_frontiers_bytes: encode_frontiers_bytes(&next_frontiers),
             next_seq_digest,
+            next_visible_seq_digest,
             event_payload,
         })
         .await?;
@@ -1655,6 +1720,7 @@ impl PostgresCanonicalWriter {
             self.live_tail_prune.pending = true;
         }
         self.sequence_digest = next_seq_digest;
+        self.visible_sequence_digest = next_visible_seq_digest;
         self.live_tail_prune
             .step(&self.pool, (&self.owner_id, self.lease_term), None, 2)
             .await;
@@ -1820,6 +1886,12 @@ impl PostgresCanonicalWriter {
         let seq_ver = i32::from(input.next_seq_digest.version().value());
         let seq_cnt = u64_to_i64(input.next_seq_digest.block_count(), "sequence_block_count")?;
         let seq_bytes = input.next_seq_digest.as_bytes();
+        let vis_seq_ver = i32::from(input.next_visible_seq_digest.version().value());
+        let vis_seq_cnt = u64_to_i64(
+            input.next_visible_seq_digest.block_count(),
+            "visible_sequence_block_count",
+        )?;
+        let vis_seq_bytes = input.next_visible_seq_digest.as_bytes();
         let new_blk = input.prepared;
 
         self.pool
@@ -1849,6 +1921,9 @@ impl PostgresCanonicalWriter {
                             seq_ver,
                             seq_cnt,
                             seq_bytes,
+                            vis_seq_ver,
+                            vis_seq_cnt,
+                            vis_seq_bytes,
                         },
                     )
                     .await?;
@@ -1870,6 +1945,9 @@ impl PostgresCanonicalWriter {
         self.validate_replacement_bounds(first_replaced_height, &replacement)?;
         let (first_parent_hash, mut prepared_blocks, all_roots, next_epoch, next_frontiers) =
             self.prepare_replacement_state(first_replaced_height, &replacement, created_at)?;
+        let next_visible_seq_digest = self
+            .compute_replacement_visible_digest(first_replaced_height, &prepared_blocks)
+            .await?;
         let history_tree = self
             .stage_replacement_history(
                 (first_replaced_height, first_parent_hash),
@@ -1887,6 +1965,7 @@ impl PostgresCanonicalWriter {
             prepared_blocks,
             all_roots,
             next_epoch,
+            next_visible_seq_digest,
             next_event_seq,
             next_frontiers_bytes,
             event_payload,
@@ -1896,9 +1975,51 @@ impl PostgresCanonicalWriter {
 
         self.visible_epoch = next_epoch;
         self.visible_tip_frontiers = next_frontiers;
+        self.visible_sequence_digest = next_visible_seq_digest;
         self.visible_event_sequence = next_event_seq;
         self.history_tree = history_tree;
         Ok(self.event_fence())
+    }
+
+    async fn compute_replacement_visible_digest(
+        &self,
+        first_replaced_height: BlockHeight,
+        prepared_blocks: &[PreparedBlockRows],
+    ) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
+        let Some(prefix_end) = first_replaced_height.value().checked_sub(1) else {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "replacement start height cannot be zero".to_owned(),
+            });
+        };
+        if prefix_end < self.sealed_tip_height.value() {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: format!(
+                    "replacement prefix end {prefix_end} precedes sealed tip {}",
+                    self.sealed_tip_height.value()
+                ),
+            });
+        }
+        let prefix = if prefix_end == self.sealed_tip_height.value() {
+            self.sequence_digest
+        } else {
+            let tail_start = self.sealed_tip_height.next().ok_or_else(|| {
+                PostgresStoreError::InvalidRequest {
+                    reason: "sealed tip height overflow".to_owned(),
+                }
+            })?;
+            let tail_end = BlockHeight::new(prefix_end);
+            let blocks = read_live_tail_range_for_digest(&self.pool, tail_start, tail_end).await?;
+            fold_sequence_digests(
+                self.sequence_digest,
+                blocks.into_iter().map(|blk| blk.block_digest),
+            )?
+        };
+        fold_sequence_digests(
+            prefix,
+            prepared_blocks
+                .iter()
+                .map(|blk| blk.settled_block.block_digest),
+        )
     }
 
     async fn execute_live_replacement_txn(
@@ -1917,11 +2038,29 @@ impl PostgresCanonicalWriter {
         let epoch_i64 = u64_to_i64(input.next_epoch.id.value(), "epoch_id")?;
         let created_ms = u64_to_i64(input.created_at.value(), "displaced_at_ms")?;
         let seq_digest = self.sequence_digest;
+        let vis_seq_digest = input.next_visible_seq_digest;
         let next_epoch = input.next_epoch;
         let prepared_blocks = input.prepared_blocks;
         let all_roots = input.all_roots;
-        let next_frontiers_bytes = input.next_frontiers_bytes;
-        let event_payload = input.event_payload;
+        let epoch_event = EpochEventTxnRow {
+            epoch_i64,
+            visible_h_i64: i64::from(next_epoch.visible_tip_height.value()),
+            visible_hash: next_epoch.visible_tip_hash.as_bytes(),
+            settled_i64: i64::from(next_epoch.settled_tip_height.value()),
+            settled_hash: next_epoch.settled_tip_hash.as_bytes(),
+            evt_seq_i64,
+            created_ms,
+            event_kind: EVENT_KIND_REVERTED,
+            frontiers_bytes: input.next_frontiers_bytes,
+            meta_sizes: encode_chain_tip_metadata_bytes(next_epoch.tip_metadata),
+            event_payload: input.event_payload,
+            seq_ver: i32::from(seq_digest.version().value()),
+            seq_cnt: u64_to_i64(seq_digest.block_count(), "sequence_block_count")?,
+            seq_bytes: seq_digest.as_bytes(),
+            vis_seq_ver: i32::from(vis_seq_digest.version().value()),
+            vis_seq_cnt: u64_to_i64(vis_seq_digest.block_count(), "visible_sequence_block_count")?,
+            vis_seq_bytes: vis_seq_digest.as_bytes(),
+        };
 
         self.pool
             .with_write_transaction(
@@ -1951,32 +2090,7 @@ impl PostgresCanonicalWriter {
                         .await?;
                         insert_prepared_block_batches(&txn, &schema, &prepared_blocks, &all_roots)
                             .await?;
-                        insert_epoch_and_event_txn(
-                            &txn,
-                            &schema,
-                            EpochEventTxnRow {
-                                epoch_i64,
-                                visible_h_i64: i64::from(next_epoch.visible_tip_height.value()),
-                                visible_hash: next_epoch.visible_tip_hash.as_bytes(),
-                                settled_i64: i64::from(next_epoch.settled_tip_height.value()),
-                                settled_hash: next_epoch.settled_tip_hash.as_bytes(),
-                                evt_seq_i64,
-                                created_ms,
-                                event_kind: EVENT_KIND_REVERTED,
-                                frontiers_bytes: next_frontiers_bytes,
-                                meta_sizes: encode_chain_tip_metadata_bytes(
-                                    next_epoch.tip_metadata,
-                                ),
-                                event_payload,
-                                seq_ver: i32::from(seq_digest.version().value()),
-                                seq_cnt: u64_to_i64(
-                                    seq_digest.block_count(),
-                                    "sequence_block_count",
-                                )?,
-                                seq_bytes: seq_digest.as_bytes(),
-                            },
-                        )
-                        .await?;
+                        insert_epoch_and_event_txn(&txn, &schema, epoch_event).await?;
                         Ok((txn, ()))
                     })
                 },
@@ -2212,6 +2326,7 @@ struct LiveReplacementTxnInput {
     prepared_blocks: Vec<PreparedBlockRows>,
     all_roots: Vec<CanonicalBuildSubtreeRoot>,
     next_epoch: ChainEpoch,
+    next_visible_seq_digest: CanonicalBlockFactsSequenceDigest,
     next_event_seq: u64,
     next_frontiers_bytes: Vec<u8>,
     event_payload: Vec<u8>,
@@ -2282,6 +2397,7 @@ struct LiveAppendTxnInput {
     next_event_seq: u64,
     next_frontiers_bytes: Vec<u8>,
     next_seq_digest: CanonicalBlockFactsSequenceDigest,
+    next_visible_seq_digest: CanonicalBlockFactsSequenceDigest,
     event_payload: Vec<u8>,
 }
 
@@ -2300,6 +2416,9 @@ struct EpochEventTxnRow {
     seq_ver: i32,
     seq_cnt: i64,
     seq_bytes: [u8; 32],
+    vis_seq_ver: i32,
+    vis_seq_cnt: i64,
+    vis_seq_bytes: [u8; 32],
 }
 
 async fn insert_epoch_and_event_txn(
@@ -2309,8 +2428,8 @@ async fn insert_epoch_and_event_txn(
 ) -> Result<(), PostgresStoreError> {
     let epoch_sql = format!(
         "INSERT INTO {schema}.chain_epoch \
-         (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
+         (epoch_id, visible_tip_height, visible_tip_hash, settled_tip_height, settled_tip_hash, event_sequence, created_at_ms, visible_tip_frontiers, sequence_digest_version, sequence_block_count, sequence_digest, visible_sequence_digest_version, visible_sequence_block_count, visible_sequence_digest) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)"
     );
     txn.execute_typed(
         &epoch_sql,
@@ -2323,6 +2442,12 @@ async fn insert_epoch_and_event_txn(
             (&row.evt_seq_i64, Type::INT8),
             (&row.created_ms, Type::INT8),
             (&row.frontiers_bytes.as_slice(), Type::BYTEA),
+            (&row.seq_ver, Type::INT4),
+            (&row.seq_cnt, Type::INT8),
+            (&row.seq_bytes.as_slice(), Type::BYTEA),
+            (&row.vis_seq_ver, Type::INT4),
+            (&row.vis_seq_cnt, Type::INT8),
+            (&row.vis_seq_bytes.as_slice(), Type::BYTEA),
         ],
     )
     .await
@@ -2349,7 +2474,8 @@ async fn insert_epoch_and_event_txn(
              visible_tip_commitment_sizes = $4, visible_tip_frontiers = $5, \
              visible_event_sequence = $6, settled_tip_height = $7, settled_tip_hash = $8, \
              sequence_digest_version = $9, sequence_block_count = $10, sequence_digest = $11, \
-             epoch_created_at_ms = $12, visible_tip_published_at = clock_timestamp(), updated_at = clock_timestamp() \
+             visible_sequence_digest_version = $12, visible_sequence_block_count = $13, visible_sequence_digest = $14, \
+             epoch_created_at_ms = $15, visible_tip_published_at = clock_timestamp(), updated_at = clock_timestamp() \
          WHERE id = 1"
     );
     txn.execute_typed(
@@ -2366,6 +2492,9 @@ async fn insert_epoch_and_event_txn(
             (&row.seq_ver, Type::INT4),
             (&row.seq_cnt, Type::INT8),
             (&row.seq_bytes.as_slice(), Type::BYTEA),
+            (&row.vis_seq_ver, Type::INT4),
+            (&row.vis_seq_cnt, Type::INT8),
+            (&row.vis_seq_bytes.as_slice(), Type::BYTEA),
             (&row.created_ms, Type::INT8),
         ],
     )
@@ -3336,9 +3465,10 @@ async fn upsert_initial_metadata_txn(
              visible_tip_hash, visible_tip_time, visible_tip_commitment_sizes, visible_tip_frontiers, \
              visible_event_sequence, settled_tip_height, settled_tip_hash, \
              sequence_digest_version, sequence_block_count, sequence_digest, \
+             visible_sequence_digest_version, visible_sequence_block_count, visible_sequence_digest, \
              oldest_retained_event_sequence, epoch_created_at_ms, light_client_proofs \
          ) VALUES ( \
-             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,1,0,$18 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,$16,0,$17,1,0,$18 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
              schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
@@ -3542,7 +3672,9 @@ async fn load_ready_writer(
                         visible_tip_hash, visible_tip_commitment_sizes, visible_tip_frontiers, \
                         visible_event_sequence, settled_tip_height, settled_tip_hash, \
                         sequence_digest_version, sequence_block_count, sequence_digest, \
-                        oldest_retained_event_sequence, epoch_created_at_ms, light_client_proofs \
+                        visible_sequence_digest_version, visible_sequence_block_count, \
+                        visible_sequence_digest, oldest_retained_event_sequence, \
+                        epoch_created_at_ms, light_client_proofs \
                  FROM {schema}.store_metadata WHERE id = 1"
             ),
             &[],
@@ -3559,21 +3691,35 @@ async fn load_ready_writer(
         .query_typed_opt(
             "reading max sealed end_height for writer reopen",
             &format!(
-                "SELECT COALESCE(MAX(end_height), $1)::INT8 FROM {schema}.settled_segment_catalog"
+                "SELECT COALESCE(MAX(end_height), -1)::INT8 FROM {schema}.settled_segment_catalog"
             ),
-            &[(&pred_h, Type::INT8)],
+            &[],
         )
         .await?
         .ok_or_else(|| PostgresStoreError::StoreNotReady {
             schema: schema.clone(),
         })?;
-    let sealed_tip_height = BlockHeight::new(i64_to_u32(
-        sealed_row.get(0),
-        ArtifactFamily::CompactBlock,
-        "sealed_tip_height",
-    )?);
+    let sealed_tip_raw: i64 = sealed_row.get(0);
+    let sealed_tip_height = if sealed_tip_raw == -1 {
+        BlockHeight::new(i64_to_u32(
+            pred_h,
+            ArtifactFamily::CompactBlock,
+            "history_predecessor_height",
+        )?)
+    } else {
+        BlockHeight::new(i64_to_u32(
+            sealed_tip_raw,
+            ArtifactFamily::CompactBlock,
+            "sealed_tip_height",
+        )?)
+    };
     let effective_reorg = params.expected_reorg;
-    let writer = decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)?;
+    let writer = decode_ready_writer_from_row(
+        params,
+        effective_reorg,
+        (sealed_tip_height, sealed_tip_raw),
+        &row,
+    )?;
     Ok(LoadedReadyWriter {
         writer,
         raises_reorg_window,
@@ -3655,7 +3801,7 @@ fn admit_ready_metadata_policy(
             params.expected_retention
         )));
     }
-    let stored_proofs: bool = row.get(22);
+    let stored_proofs: bool = row.get(25);
     if stored_proofs != params.expected_light_client_proofs {
         return Err(PostgresStoreError::admission(format!(
             "stored light_client_proofs {stored_proofs} != configured {}; changing it requires a rebuild",
@@ -3752,7 +3898,7 @@ fn decode_ready_history_bounds(
 fn decode_ready_writer_from_row(
     params: ReadyWriterOpenParams,
     effective_reorg: CanonicalReorgPolicy,
-    sealed_tip_height: BlockHeight,
+    (sealed_tip_height, sealed_tip_raw): (BlockHeight, i64),
     row: &tokio_postgres::Row,
 ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
     let history_bounds = decode_ready_history_bounds(row)?;
@@ -3781,27 +3927,21 @@ fn decode_ready_writer_from_row(
         ArtifactFamily::BlockHeader,
         "visible_event_sequence",
     )?;
-    let seq_cnt = i64_to_u64(
-        row.get(18),
-        ArtifactFamily::CompactBlock,
-        "sequence_block_count",
-    )?;
-    let seq_bytes = slice_to_array32(
-        row.get::<_, &[u8]>(19),
-        ArtifactFamily::CompactBlock,
-        "sequence_digest",
+    let sequence_digest = decode_sequence_digest_parts(row.get(17), row.get(18), row.get(19))?;
+    let visible_sequence_digest =
+        decode_sequence_digest_parts(row.get(20), row.get(21), row.get(22))?;
+    validate_admitted_sequence_digest_counts(
+        history_bounds.first_available_height(),
+        visible_epoch.visible_tip_height,
+        visible_sequence_digest.block_count(),
+        sealed_tip_raw,
+        sequence_digest.block_count(),
     )?;
     let oldest_retained_event_sequence = i64_to_u64(
-        row.get(20),
+        row.get(23),
         ArtifactFamily::BlockHeader,
         "oldest_retained_event_sequence",
     )?;
-    let sequence_digest =
-        zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            CanonicalBlockFactsSequenceDigestVersion::V1,
-            seq_cnt,
-            seq_bytes,
-        );
 
     Ok(PostgresCanonicalWriter {
         pool: params.pool,
@@ -3823,6 +3963,7 @@ fn decode_ready_writer_from_row(
         sealed_tip_height,
         live_tail_prune: LiveTailPrune::default(),
         sequence_digest,
+        visible_sequence_digest,
         visible_event_sequence,
         oldest_retained_event_sequence,
         light_client_proofs: params.expected_light_client_proofs,
@@ -3860,7 +4001,7 @@ fn decode_ready_epoch(
         "settled_tip_hash",
     )?);
     let created_ms = i64_to_u64(
-        row.get(21),
+        row.get(24),
         ArtifactFamily::BlockHeader,
         "epoch_created_at_ms",
     )?;
@@ -3875,6 +4016,44 @@ fn decode_ready_epoch(
         tip_metadata,
         created_at: UnixTimestampMillis::new(created_ms),
     })
+}
+
+async fn read_live_tail_range_for_digest(
+    pool: &PostgresClientPool,
+    start_height: BlockHeight,
+    end_height: BlockHeight,
+) -> Result<Vec<SettledSegmentBlock>, PostgresStoreError> {
+    let schema = pool.schema_name();
+    let sql = format!(
+        "SELECT height, compact_block_bytes, canonical_replay_bytes, NULL::BYTEA, NULL::BYTEA \
+         FROM {schema}.live_tail_block WHERE height >= $1 AND height <= $2 ORDER BY height ASC"
+    );
+    let rows = pool
+        .query_typed(
+            "reading live_tail_block prefix for replacement digest",
+            &sql,
+            &[
+                (&i64::from(start_height.value()), Type::INT8),
+                (&i64::from(end_height.value()), Type::INT8),
+            ],
+        )
+        .await?;
+    extract_and_decode_live_tail_rows(rows, Some((start_height, end_height))).await
+}
+
+fn fold_sequence_digests(
+    prefix: CanonicalBlockFactsSequenceDigest,
+    digests: impl IntoIterator<Item = CanonicalBlockFactsDigest>,
+) -> Result<CanonicalBlockFactsSequenceDigest, PostgresStoreError> {
+    let mut builder = CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(prefix);
+    for digest in digests {
+        builder
+            .try_append(digest)
+            .map_err(|err| PostgresStoreError::SegmentCodec {
+                reason: format!("sequence digest length overflow: {err}"),
+            })?;
+    }
+    Ok(builder.finish())
 }
 
 async fn read_live_tail_segment_blocks(

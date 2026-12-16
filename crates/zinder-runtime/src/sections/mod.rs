@@ -28,7 +28,10 @@ pub use projector_control::{
     ProjectorControlSection, ResolvedProjectorControl, resolve_projector_control,
     resolve_projector_control_with_data_dir,
 };
-pub use retention::{ResolvedRetention, RetentionSection, resolve_retention};
+pub use retention::{
+    DEFAULT_EPOCH_PIN_RETENTION_SECONDS, ResolvedRetention, RetentionSection, resolve_retention,
+    validate_chain_event_retention_covers_serving_window,
+};
 pub use roles::{
     CipherscanSection, CompatSection, CompatServing, ExplorerSection, IngestConstructionSection,
     IngestCoverage, IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
@@ -41,10 +44,13 @@ mod postgres_storage;
 pub use postgres_storage::{
     DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS, DEFAULT_POSTGRES_MAX_CONNECTIONS, DEFAULT_POSTGRES_SCHEMA,
     DEFAULT_POSTGRES_STATEMENT_TIMEOUT_MS, DEFAULT_SEGMENT_STORE_REGION,
-    DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, PostgresSslModeSetting, PostgresStorageSection,
-    ResolvedPostgresPoolSettings, ResolvedSegmentStoreSettings, S3AddressingStyleSetting,
-    SegmentStoreSection, StorageEngine, resolve_postgres_reader_storage,
-    resolve_postgres_writer_storage, resolve_segment_store_settings,
+    DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, DEFAULT_WALLET_POSTGRES_SCHEMA,
+    PostgresSslModeSetting, PostgresStorageSection, ResolvedPostgresPoolSettings,
+    ResolvedSegmentStoreSettings, S3AddressingStyleSetting, SegmentStoreSection, StorageEngine,
+    WalletPostgresSection, resolve_postgres_projector_canonical_reader_storage,
+    resolve_postgres_reader_storage, resolve_postgres_wallet_reader_storage,
+    resolve_postgres_wallet_writer_storage, resolve_postgres_writer_storage,
+    resolve_segment_store_settings,
 };
 pub use security::{DEFAULT_ALLOW_PUBLIC_BIND, SecuritySection, resolve_allow_public_bind};
 pub use storage::{

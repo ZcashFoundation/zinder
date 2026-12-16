@@ -13,12 +13,99 @@ use crate::wire::{
 };
 use crate::{
     AuthDigest, BlockHash, BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts,
-    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion, CanonicalTransactionFacts,
-    ConsensusBranchId, LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest,
-    TransactionComponentCounts, TransactionId, TransactionIntrinsicValueBalances,
-    TransactionPublicFacts, TransactionVersion, TransparentInputFact, TransparentLock,
-    TransparentOutPoint, TransparentOutputFact, UnsupportedSection, Wtxid,
+    CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
+    CanonicalBlockFactsSequenceDigestVersion, CanonicalTransactionFacts, ConsensusBranchId,
+    LockTime, LockboxDeposit, PrivacyShape, SerializedBytesDigest, TransactionComponentCounts,
+    TransactionId, TransactionIntrinsicValueBalances, TransactionPublicFacts, TransactionVersion,
+    TransparentInputFact, TransparentLock, TransparentOutPoint, TransparentOutputFact,
+    UnsupportedSection, Wtxid,
 };
+
+/// Engine-neutral canonical contract identity shared across canonical storage
+/// engines.
+pub const CANONICAL_CONTRACT_IDENTITY: &str = "canonical";
+
+/// Engine-neutral canonical replay and digest contract versions.
+///
+/// Canonical writers and readers of any storage engine publish this contract
+/// alongside the canonical contract identity so derived projections bind to
+/// the replay and digest contract rather than an engine's physical schema
+/// version. The identity is a forward hook: it is currently always
+/// [`CANONICAL_CONTRACT_IDENTITY`], and it lets a later contract distinguish
+/// another canonical producer without reusing a version number.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CanonicalReplayContract {
+    contract_identity: &'static str,
+    replay_format_version: u32,
+    block_digest_version: u16,
+    sequence_digest_version: u16,
+}
+
+impl CanonicalReplayContract {
+    /// Engine-neutral canonical contract for the current replay and digest
+    /// versions.
+    pub const CURRENT: Self = Self::new(
+        CANONICAL_CONTRACT_IDENTITY,
+        CanonicalBlockReplayFormatVersion::CURRENT.value(),
+        CanonicalBlockFactsDigestVersion::CURRENT.value(),
+        CanonicalBlockFactsSequenceDigestVersion::CURRENT.value(),
+    );
+
+    /// Creates a canonical replay contract from its explicit identity and
+    /// version numbers.
+    #[must_use]
+    pub const fn new(
+        contract_identity: &'static str,
+        replay_format_version: u32,
+        block_digest_version: u16,
+        sequence_digest_version: u16,
+    ) -> Self {
+        Self {
+            contract_identity,
+            replay_format_version,
+            block_digest_version,
+            sequence_digest_version,
+        }
+    }
+
+    /// Creates the current canonical replay contract with an explicit
+    /// `sequence_digest_version`.
+    #[must_use]
+    pub const fn current_for_sequence(
+        sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion,
+    ) -> Self {
+        Self::new(
+            CANONICAL_CONTRACT_IDENTITY,
+            CanonicalBlockReplayFormatVersion::CURRENT.value(),
+            CanonicalBlockFactsDigestVersion::CURRENT.value(),
+            sequence_digest_version.value(),
+        )
+    }
+
+    /// Returns the canonical contract identity.
+    #[must_use]
+    pub const fn contract_identity(self) -> &'static str {
+        self.contract_identity
+    }
+
+    /// Returns the semantic replay envelope format version.
+    #[must_use]
+    pub const fn replay_format_version(self) -> u32 {
+        self.replay_format_version
+    }
+
+    /// Returns the per-block fact digest version.
+    #[must_use]
+    pub const fn block_digest_version(self) -> u16 {
+        self.block_digest_version
+    }
+
+    /// Returns the ordered sequence digest version.
+    #[must_use]
+    pub const fn sequence_digest_version(self) -> u16 {
+        self.sequence_digest_version
+    }
+}
 
 /// Version of the durable semantic replay format for [`CanonicalBlockFacts`].
 ///

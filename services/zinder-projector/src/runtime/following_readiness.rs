@@ -30,8 +30,8 @@ pub(crate) const FOLLOWING_TRAIL_TOLERANCE: Duration = Duration::from_mins(2);
 /// Publishes the projector's following readiness, holding `ready` while a
 /// ready projector trails the canonical fence within its bounds.
 #[derive(Debug)]
-pub(crate) struct FollowingReadiness<'a> {
-    readiness: &'a Readiness,
+pub(crate) struct FollowingReadiness {
+    readiness: Readiness,
     bounds: TrailBounds,
     /// Authenticated wallet tip height, when a wallet store is open.
     wallet_height: Option<u32>,
@@ -90,31 +90,32 @@ fn remaining_trail(
     stall.min(tolerance)
 }
 
-impl<'a> FollowingReadiness<'a> {
+impl FollowingReadiness {
     /// Returns the readiness of a projector that has no wallet store open.
-    pub(crate) const fn new(readiness: &'a Readiness) -> Self {
+    pub(crate) fn new(readiness: &Readiness) -> Self {
         Self::with_bounds(readiness, None, TrailBounds::FOLLOWING)
     }
 
     /// Returns the readiness of a projector whose wallet tip is at
     /// `wallet_height`.
-    pub(crate) const fn for_wallet(readiness: &'a Readiness, wallet_height: u32) -> Self {
+    pub(crate) fn for_wallet(readiness: &Readiness, wallet_height: u32) -> Self {
         Self::with_bounds(readiness, Some(wallet_height), TrailBounds::FOLLOWING)
     }
 
-    const fn with_bounds(
-        readiness: &'a Readiness,
-        wallet_height: Option<u32>,
-        bounds: TrailBounds,
-    ) -> Self {
+    fn with_bounds(readiness: &Readiness, wallet_height: Option<u32>, bounds: TrailBounds) -> Self {
         Self {
-            readiness,
+            readiness: readiness.clone(),
             bounds,
             wallet_height,
             trail: None,
             secondary_stale: false,
             startup_complete: false,
         }
+    }
+
+    /// Returns a reference to the underlying [`Readiness`] handle.
+    pub(crate) const fn readiness(&self) -> &Readiness {
+        &self.readiness
     }
 
     /// Reports that the wallet matches the canonical fence at `height`.

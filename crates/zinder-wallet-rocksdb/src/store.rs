@@ -6453,7 +6453,10 @@ mod tests {
     #[test]
     fn ready_entry_points_refuse_unsupported_schema_versions()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_version in [4_u16, 6_u16] {
+        for unsupported_version in [
+            WALLET_PROJECTION_SCHEMA_VERSION - 1,
+            WALLET_PROJECTION_SCHEMA_VERSION + 1,
+        ] {
             let temporary = TempDir::new()?;
             let wallet_path = temporary
                 .path()

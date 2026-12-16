@@ -107,6 +107,12 @@ impl ZinderConfig {
         if self.storage.postgres.write_url_path.is_some() {
             forbidden.push("storage.postgres.write_url_path".to_owned());
         }
+        if self.wallet.postgres.write_url.is_some() {
+            forbidden.push("wallet.postgres.write_url".to_owned());
+        }
+        if self.wallet.postgres.write_url_path.is_some() {
+            forbidden.push("wallet.postgres.write_url_path".to_owned());
+        }
         if self.node.indexer_tls.client_key_pem.is_some() {
             forbidden.push("node.indexer_tls.client_key_pem".to_owned());
         }
@@ -410,6 +416,26 @@ fn extract_storage_secrets(
         "ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH".to_owned(),
         secret_env,
     );
+    extract_secret_input(
+        &mut non_secret.wallet.postgres.read_url,
+        "ZINDER_WALLET__POSTGRES__READ_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.wallet.postgres.read_url_path,
+        "ZINDER_WALLET__POSTGRES__READ_URL_PATH".to_owned(),
+        secret_env,
+    );
+    extract_secret_input(
+        &mut non_secret.wallet.postgres.write_url,
+        "ZINDER_WALLET__POSTGRES__WRITE_URL",
+        secret_env,
+    );
+    extract_utf8_path(
+        &mut non_secret.wallet.postgres.write_url_path,
+        "ZINDER_WALLET__POSTGRES__WRITE_URL_PATH".to_owned(),
+        secret_env,
+    );
     extract_redacted_url(
         &mut non_secret.storage.segment_store.public_base_url,
         "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",
@@ -571,7 +597,7 @@ mod tests {
     #[test]
     fn reject_writer_only_secrets_catches_every_writer_secret_field() -> Result<(), ConfigError> {
         type SecretFieldCase = (&'static str, fn(&mut ZinderConfig));
-        let cases: [SecretFieldCase; 10] = [
+        let cases: [SecretFieldCase; 12] = [
             ("ingest_control.checkpoint_bearer_token", |cfg| {
                 cfg.ingest_control.checkpoint_bearer_token =
                     SecretInput::new("secret-cp-token").ok();
@@ -612,6 +638,15 @@ mod tests {
             ("storage.postgres.write_url_path", |cfg| {
                 cfg.storage.postgres.write_url_path =
                     Some(std::path::PathBuf::from("/etc/zinder/pg-write.url"));
+            }),
+            ("wallet.postgres.write_url", |cfg| {
+                cfg.wallet.postgres.write_url =
+                    SecretInput::new("postgres://wallet_writer:secret@db.internal:5432/zinder")
+                        .ok();
+            }),
+            ("wallet.postgres.write_url_path", |cfg| {
+                cfg.wallet.postgres.write_url_path =
+                    Some(std::path::PathBuf::from("/etc/zinder/wallet-pg-write.url"));
             }),
         ];
 
@@ -686,6 +721,13 @@ mod tests {
             "postgres://writer:pg-write-secret@db.internal:5432/zinder",
         )?);
         cfg.storage.postgres.ssl_root_cert_pem = Some(SecretInput::new("pg-ca-pem-secret")?);
+        cfg.wallet.postgres.read_url = Some(SecretInput::new(
+            "postgres://wallet_reader:wallet-pg-read-secret@db.internal:5432/zinder",
+        )?);
+        cfg.wallet.postgres.write_url = Some(SecretInput::new(
+            "postgres://wallet_writer:wallet-pg-write-secret@db.internal:5432/zinder",
+        )?);
+        cfg.wallet.postgres.schema = Some("wallet_custom".to_owned());
         cfg.storage.segment_store.backend = Some("s3".to_owned());
         cfg.storage.segment_store.endpoint =
             Some(RedactedUrl::new("https://s3seg:secret@r2.example.com")?);
@@ -717,6 +759,8 @@ mod tests {
             "cs-bearer-secret",
             "pg-read-secret",
             "pg-write-secret",
+            "wallet-pg-read-secret",
+            "wallet-pg-write-secret",
             "pg-ca-pem-secret",
             "r2.example.com",
             "cdn.example.com",

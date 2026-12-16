@@ -30,6 +30,7 @@ pub(crate) struct RoleWiring {
     pub(super) network: Network,
     pub(super) storage_engine: StorageEngine,
     pub(super) postgres_reader_pool: Option<ResolvedPostgresPoolSettings>,
+    pub(super) postgres_wallet_reader_pool: Option<ResolvedPostgresPoolSettings>,
     pub(super) ops_listen_addr: Option<SocketAddr>,
     pub(super) full_blocks: bool,
     pub(super) effective_data_dir: Option<PathBuf>,
@@ -112,23 +113,41 @@ pub(crate) fn projector(
 ) -> Result<(), UnifiedConfigError> {
     drop_node(config);
     config.wallet.secondary_path = None;
+    config.wallet.postgres.read_url = None;
+    config.wallet.postgres.read_url_path = None;
     config.deployment.profile = Some(wiring.profile);
     let storage = &mut config.storage;
     storage.materialized_views = StorageRoleSection::default();
-    clear_postgres_write_url(storage);
-    clear_reader_catchup_fields(storage);
+    storage.postgres.writer_id = None;
+    let wallet_has_write = config.wallet.postgres.write_url.is_some()
+        || config.wallet.postgres.write_url_path.is_some();
+    let canonical_has_read =
+        storage.postgres.read_url.is_some() || storage.postgres.read_url_path.is_some();
+    if wiring.storage_engine != StorageEngine::Postgres || (wallet_has_write && canonical_has_read)
+    {
+        clear_postgres_write_url(storage);
+    }
+    if wiring.storage_engine == StorageEngine::Postgres {
+        storage.initial_catchup_timeout_ms = None;
+        storage.secondary_replica_lag_threshold_chain_epochs = None;
+        storage.serving_pair_staleness_ceiling_ms = None;
+    } else {
+        clear_reader_catchup_fields(storage);
+    }
     if apply_storage_wiring(storage, wiring) {
         let slug = ServiceRole::Projector.label();
         place_canonical_secondary(storage, wiring, slug, |base| base.join(slug));
     }
     call_ingest_control(&mut config.ingest_control, wiring, true)?;
 
-    let control = &mut config.projector_control;
-    if let Some(staging) = &wiring.checkpoint_staging_root {
-        control.checkpoint_staging_root = Some(staging.clone());
-    }
-    if let Some(token) = &wiring.generated_projector_token {
-        control.bearer_token = Some(wrap_secret(token.clone())?);
+    if wiring.storage_engine != StorageEngine::Postgres {
+        let control = &mut config.projector_control;
+        if let Some(staging) = &wiring.checkpoint_staging_root {
+            control.checkpoint_staging_root = Some(staging.clone());
+        }
+        if let Some(token) = &wiring.generated_projector_token {
+            control.bearer_token = Some(wrap_secret(token.clone())?);
+        }
     }
     Ok(())
 }
@@ -263,6 +282,9 @@ fn fit_wallet_reader(
 ) -> Result<(), UnifiedConfigError> {
     keep_node_json_rpc_only(config);
     config.deployment.profile = Some(wiring.profile);
+    config.wallet.postgres.write_url = None;
+    config.wallet.postgres.write_url_path = None;
+    config.wallet.postgres.writer_id = None;
     let storage = &mut config.storage;
     storage.materialized_views = StorageRoleSection::default();
     clear_postgres_write_url(storage);
@@ -431,4 +453,143 @@ fn wrap_secret(raw: String) -> Result<SecretInput, UnifiedConfigError> {
     SecretInput::new(raw)
         .map_err(ConfigError::invalid)
         .map_err(UnifiedConfigError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn postgres_wiring(profile: DeploymentProfile) -> RoleWiring {
+        RoleWiring {
+            profile,
+            network: Network::ZcashRegtest,
+            storage_engine: StorageEngine::Postgres,
+            postgres_reader_pool: None,
+            postgres_wallet_reader_pool: None,
+            ops_listen_addr: None,
+            full_blocks: false,
+            effective_data_dir: None,
+            canonical_path: PathBuf::new(),
+            wallet_path: None,
+            secondary_base: None,
+            checkpoint_staging_root: None,
+            ingest_control_addr: None,
+            ingest_control_url: None,
+            query_listen_addr: None,
+            query_tls: false,
+            compat_reorg_window_blocks: None,
+            explorer_tls: false,
+            explorer_listen_addr: None,
+            generated_read_token: None,
+            generated_checkpoint_token: None,
+            generated_projector_token: None,
+        }
+    }
+
+    #[test]
+    fn postgres_projector_wiring_preserves_reused_write_url_and_clears_canonical_writer_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = ZinderConfig::default();
+        config.storage.engine = Some(StorageEngine::Postgres);
+        config.storage.secondary_catchup_interval_ms = Some(150);
+        config.storage.postgres.read_url = Some(SecretInput::new(
+            "postgres://canon_ro@127.0.0.1:5432/zinder",
+        )?);
+        config.storage.postgres.write_url = Some(SecretInput::new(
+            "postgres://shared_rw@127.0.0.1:5432/zinder",
+        )?);
+        config.storage.postgres.writer_id = Some("ingest-slot-1".to_owned());
+        config.wallet.postgres.read_url = Some(SecretInput::new(
+            "postgres://wallet_ro@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.writer_id = Some("projector-slot-1".to_owned());
+
+        projector(&mut config, &postgres_wiring(DeploymentProfile::Wallet))?;
+
+        assert_eq!(
+            config
+                .storage
+                .postgres
+                .write_url
+                .as_ref()
+                .map(SecretInput::expose_secret),
+            Some("postgres://shared_rw@127.0.0.1:5432/zinder")
+        );
+        assert!(config.storage.postgres.writer_id.is_none());
+        assert!(config.wallet.postgres.read_url.is_none());
+        assert_eq!(
+            config.wallet.postgres.writer_id.as_deref(),
+            Some("projector-slot-1")
+        );
+        assert_eq!(config.storage.secondary_catchup_interval_ms, Some(150));
+
+        // When wallet.postgres.write_url is explicit, storage.postgres.write_url is cleared.
+        config.wallet.postgres.write_url = Some(SecretInput::new(
+            "postgres://wallet_rw@127.0.0.1:5432/wallet",
+        )?);
+        projector(&mut config, &postgres_wiring(DeploymentProfile::Wallet))?;
+        assert!(config.storage.postgres.write_url.is_none());
+        assert_eq!(
+            config
+                .wallet
+                .postgres
+                .write_url
+                .as_ref()
+                .map(SecretInput::expose_secret),
+            Some("postgres://wallet_rw@127.0.0.1:5432/wallet")
+        );
+        // With wallet.postgres.write_url explicit but no canonical read URL,
+        // the canonical write URL stays as the projector's read fallback.
+        config.storage.postgres.read_url = None;
+        config.storage.postgres.write_url = Some(SecretInput::new(
+            "postgres://shared_rw@127.0.0.1:5432/zinder",
+        )?);
+        projector(&mut config, &postgres_wiring(DeploymentProfile::Wallet))?;
+        assert_eq!(
+            config
+                .storage
+                .postgres
+                .write_url
+                .as_ref()
+                .map(SecretInput::expose_secret),
+            Some("postgres://shared_rw@127.0.0.1:5432/zinder")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_wallet_reader_wiring_scrubs_wallet_write_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = ZinderConfig::default();
+        config.storage.engine = Some(StorageEngine::Postgres);
+        config.storage.postgres.read_url = Some(SecretInput::new(
+            "postgres://canon_ro@127.0.0.1:5432/zinder",
+        )?);
+        config.storage.postgres.write_url = Some(SecretInput::new(
+            "postgres://canon_rw@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.read_url = Some(SecretInput::new(
+            "postgres://wallet_ro@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.write_url = Some(SecretInput::new(
+            "postgres://wallet_rw@127.0.0.1:5432/zinder",
+        )?);
+        config.wallet.postgres.writer_id = Some("projector-slot-1".to_owned());
+
+        query(&mut config, &postgres_wiring(DeploymentProfile::Wallet))?;
+
+        assert!(config.storage.postgres.write_url.is_none());
+        assert!(config.wallet.postgres.write_url.is_none());
+        assert!(config.wallet.postgres.writer_id.is_none());
+        assert_eq!(
+            config
+                .wallet
+                .postgres
+                .read_url
+                .as_ref()
+                .map(SecretInput::expose_secret),
+            Some("postgres://wallet_ro@127.0.0.1:5432/zinder")
+        );
+        Ok(())
+    }
 }

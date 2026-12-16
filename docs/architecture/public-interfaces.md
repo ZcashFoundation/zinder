@@ -52,7 +52,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 | `DataCoverage` | The client's view of a snapshot's `ChainCoverage`, which fails every check when coverage is unknown. | `zinder-client` |
 | `ChainFreshness` | The canonical writer's attestation of how current the served chain is: a state such as `Current` or `Disconnected`, the observation time and age, the block the writer confirmed against its node, and the node's heights. [Chain freshness](wallet-data-plane.md#chain-freshness) lists the states. | `zinder-core` |
 | `FollowCheckpoint` | Opaque, versioned position in a `FollowBlocks` stream. Only the store that issued it accepts it. | `zinder-client` |
-| `CanonicalEventFence` | Proof of one writer position: chain epoch, event sequence, visible tip, and sequence digest. A reader compares fences to prove it sees exactly what the writer committed. | `zinder-store` |
+| `CanonicalEventFence` | Proof of one writer position: engine schema version, engine-neutral `CanonicalReplayContract`, chain epoch, event sequence, visible tip, and sequence digest. A reader compares fences to prove it sees exactly what the writer committed. | `zinder-store` |
 | `CanonicalWriterFence` | The wire form of the writer's fence, returned by `CanonicalControl.WriterStatus`. Writer and readers both encode it with `zinder_proto::wire::canonical_writer_fence_message`. | `zinder.v1.ingest` |
 | `CanonicalActivationSchedule` | The network-upgrade activation table the writer admitted, with its revision and admission tip. | `zinder-store` |
 | `EdgeSnapshotManifest` | Signed checkpoint inventory and consensus commitments for initializing a canonical writer. [ADR-0024](../adrs/0024-verified-edge-snapshot-bootstrap.md) defines the artifact. | `zinder-store` |
@@ -72,7 +72,7 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 Native services advertise network contract revision 22. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
 RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 9`, and PostgreSQL requires
-`CANONICAL_SCHEMA_FORMAT_VERSION = 12`.
+`CANONICAL_SCHEMA_FORMAT_VERSION = 13`.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 5) have
 their own versions.

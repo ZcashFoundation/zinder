@@ -43,6 +43,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 mod chain_event_retention;
 mod fee_commit_proxy;
+mod historical_snapshot;
 mod light_client_proofs;
 mod memory_seal_parity;
 mod mempool_membership;

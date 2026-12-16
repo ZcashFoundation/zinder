@@ -20,13 +20,16 @@ mod segment_sealer;
 mod spent_outputs;
 mod tls;
 mod tree_state_verification;
+mod wallet_schema;
+mod wallet_store;
 mod writer;
 mod writer_freshness;
 mod writer_mempool;
 mod writer_sql;
 
 pub use connection::{
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT, PostgresPoolConfig,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT,
+    PostgresPoolConfig, PostgresProbePool,
 };
 pub use error::{PostgresSnapshotInvalidation, PostgresStoreError, redact_postgres_url};
 pub use mempool::{
@@ -39,18 +42,36 @@ pub use reader::{
     PreparedTreeStateReplay, probe_ready_store, probe_ready_store_summary,
 };
 pub use reorg_halt::PostgresWriterReorgHalt;
-pub use schema::{CANONICAL_SCHEMA_FORMAT_VERSION, render_schema_ddl, validate_schema_name};
+pub use schema::{
+    CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
+    CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
+};
 
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.
 const _: () = {
     assert!(zinder_store::CANONICAL_STORE_SCHEMA_VERSION == 9);
-    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 12);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 13);
 };
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};
 pub use tls::PostgresSslMode;
 pub use tree_state_verification::{PostgresTreeStateVerificationRecord, PostgresTreeStateVerifier};
+pub use wallet_schema::{
+    WALLET_ADDRESS_TX_CHUNK_ENTRIES, WALLET_PACKED_ENTRY_BYTES,
+    WALLET_READER_CANONICAL_READ_TABLES, WALLET_REQUIRED_INDEX_SUFFIXES, WALLET_REQUIRED_TABLES,
+    WALLET_ROLE_INVENTORY, WALLET_SCHEMA_FORMAT_VERSION, WALLET_SCHEMA_FORMAT_VERSION_U16,
+    WALLET_WRITER_CANONICAL_READ_TABLES, WalletRolePrivilegeSpec, WalletSchemaRole,
+    WalletSchemaRoles, admit_live_block_sql, displace_live_blocks_sql,
+    prune_displaced_live_blocks_sql, render_wallet_role_grants_ddl, render_wallet_schema_ddl,
+    require_empty_wallet_store, settled_outpoint_spend_status_sql,
+    settled_unspent_outputs_by_address_sql, validate_postgres_identifier,
+    wallet_required_index_names,
+};
+pub use wallet_store::{
+    PostgresWalletBuildSession, PostgresWalletReadTxn, PostgresWalletSnapshot, PostgresWalletStore,
+    PostgresWalletWriterFence, probe_ready_wallet_store,
+};
 pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
     PostgresStandardFeePublisher, PostgresWriterConfig,

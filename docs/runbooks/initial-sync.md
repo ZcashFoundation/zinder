@@ -88,7 +88,7 @@ To rebuild:
 3. Start the writers. The projector builds a schema-5 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
 4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
 
-Upgrading to RocksDB canonical schema 9 or PostgreSQL canonical schema 12
+Upgrading to RocksDB canonical schema 9 or PostgreSQL canonical schema 13
 requires a fresh canonical store, even with proofs disabled. Keep the existing
 store and projections together for rollback. Choose
 [`storage.light_client_proofs`](../reference/configuration.md) before the

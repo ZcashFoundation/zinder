@@ -7,24 +7,26 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use thiserror::Error;
 use zinder_core::BlockHeight;
 pub use zinder_runtime::IngestCoverage;
 use zinder_runtime::{
-    ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
-    IngestConstructionSection, IngestControlSection, IngestFollowSection, IngestMempoolSection,
-    IngestPhaseClassificationSection, IngestRunOverridesSection, IngestSection,
-    IngestTreeStateDensificationSection, IngestTreeStateVerificationSection, NetworkSection,
-    OpsSection, OpsServerError, PostgresStorageSection, ResolvedIngestControlWriter,
-    ResolvedRetention, RetentionSection, SecuritySection, SegmentStoreSection, StorageEngine,
-    StorageRoleSection, StorageSection, Toggle, TreeStateSelectionName, ZinderConfig,
-    derive_canonical_path, duration_as_millis_u64, guard_optional_serving_bind, require_field,
-    resolve_allow_public_bind, resolve_canonical_writer_rocksdb_budget,
-    resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
-    resolve_ops_listen_addr, resolve_postgres_writer_storage, resolve_retention,
-    resolve_segment_store_settings, section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir,
+    ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DEFAULT_EPOCH_PIN_RETENTION_SECONDS,
+    DeploymentProfile, DeploymentSection, IngestConstructionSection, IngestControlSection,
+    IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
+    IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
+    IngestTreeStateVerificationSection, NetworkSection, OpsSection, OpsServerError,
+    PostgresStorageSection, ResolvedIngestControlWriter, ResolvedRetention, RetentionSection,
+    SecuritySection, SegmentStoreSection, StorageEngine, StorageRoleSection, StorageSection,
+    Toggle, TreeStateSelectionName, ZinderConfig, derive_canonical_path, duration_as_millis_u64,
+    guard_optional_serving_bind, require_field, resolve_allow_public_bind,
+    resolve_canonical_writer_rocksdb_budget, resolve_ingest_control_writer_with_data_dir,
+    resolve_manual_raw_blob_retention, resolve_ops_listen_addr, resolve_postgres_writer_storage,
+    resolve_retention, resolve_segment_store_settings, section_defaults::DEFAULT_DATA_DIR,
+    validate_chain_event_retention_covers_serving_window, validate_optional_data_dir,
     validate_optional_path,
 };
 use zinder_source::{
@@ -620,15 +622,6 @@ pub fn resolve_ingest_config_from_raw(
 ) -> Result<IngestCommandConfig, IngestConfigError> {
     let storage_engine = config.storage.engine.unwrap_or_default();
     apply_deployment_profile(&mut config)?;
-    if storage_engine == StorageEngine::Postgres
-        && let Some(profile @ DeploymentProfile::Wallet) = config.deployment.profile
-    {
-        return Err(ConfigError::invalid(format!(
-            "storage.engine = \"postgres\" does not support deployment.profile = \"{}\"; select `light-wallet` or `explorer`",
-            profile.as_str(),
-        ))
-        .into());
-    }
     let network = config.network.resolve()?;
     let node_target = NodeTarget::resolve(network, config.node).map_err(ConfigError::from)?;
     let node_fallbacks =
@@ -663,6 +656,7 @@ pub fn resolve_ingest_config_from_raw(
         .unwrap_or_else(|| node_source_name(NodeSourceKind::ZebraJsonRpc).to_owned());
     let node_source = parse_node_source(&node_source_text)?;
     validate_node_source_targets(node_source, &node_target, &node_fallbacks)?;
+    let staleness_ceiling = config.storage.resolve_serving_pair_staleness_ceiling()?;
     let configured_raw_blob_policy = config.storage.raw_blob_policy.map(RawBlobPolicy::from);
     let storage_data_dir = validate_optional_data_dir(config.storage.data_dir)?;
     let storage_full_blocks = config.storage.full_blocks;
@@ -872,6 +866,17 @@ pub fn resolve_ingest_config_from_raw(
         storage_data_dir.as_deref(),
     )?;
     let retention = resolve_retention(config.retention)?;
+    let epoch_pin_retention = Duration::from_secs(
+        config
+            .query
+            .epoch_pin_retention_seconds
+            .unwrap_or(DEFAULT_EPOCH_PIN_RETENTION_SECONDS),
+    );
+    validate_chain_event_retention_covers_serving_window(
+        retention,
+        staleness_ceiling,
+        epoch_pin_retention,
+    )?;
     let tree_state_verification =
         resolve_tree_state_verification(config.ingest.tree_state_verification)?;
     let ops_listen_addr = resolve_ops_listen_addr(config.ops)?;
@@ -1559,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn postgres_storage_rejects_wallet_profile() {
+    fn postgres_storage_serves_wallet_profile() {
         let wallet_env = [
             ("ZINDER_DEPLOYMENT__PROFILE".to_owned(), "wallet".to_owned()),
             (
@@ -1584,10 +1589,41 @@ mod tests {
                 "/tmp/segments".to_owned(),
             ),
         ];
-        let wallet_err =
-            load_ingest_config_with_env(None, IngestConfigOverrides::default(), wallet_env)
-                .err()
-                .map_or_default(|err| err.to_string());
-        assert!(wallet_err.contains("light-wallet"), "{wallet_err}");
+        let wallet =
+            load_ingest_config_with_env(None, IngestConfigOverrides::default(), wallet_env);
+        assert!(wallet.is_ok(), "{:?}", wallet.as_ref().err());
+    }
+
+    #[test]
+    fn chain_event_retention_shorter_than_serving_pin_window_is_rejected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let env = postgres_ingest_env().into_iter().chain([
+            (
+                "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_HOURS".to_owned(),
+                "1".to_owned(),
+            ),
+            (
+                "ZINDER_RETENTION__CURSOR_AT_RISK_WARNING_HOURS".to_owned(),
+                "0".to_owned(),
+            ),
+            (
+                "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS".to_owned(),
+                "3600000".to_owned(),
+            ),
+            (
+                "ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS".to_owned(),
+                "60".to_owned(),
+            ),
+        ]);
+        let error = load_ingest_config_with_env(None, IngestConfigOverrides::default(), env)
+            .err()
+            .ok_or("accepted retention window shorter than staleness ceiling + pin retention")?;
+        assert!(
+            error
+                .to_string()
+                .contains("retention.chain_event_retention_hours"),
+            "{error}"
+        );
+        Ok(())
     }
 }

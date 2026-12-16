@@ -1973,7 +1973,13 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Chain-event retention window in hours, enforced by `zinder-ingest`. \
-                      Defaults to 168 (7 days). `0` disables eviction.",
+                      Defaults to 168 (7 days). `0` disables eviction. When loaded alongside \
+                      `[storage]` and `[query]`, non-zero values shorter than \
+                      `storage.serving_pair_staleness_ceiling_ms + \
+                      query.epoch_pin_retention_seconds` are rejected so retained chain events \
+                      cover active serving pins; on separated PostgreSQL writer and reader \
+                      processes, operators must keep this window at least as long as the reader \
+                      serving and pin window until cross-writer pruning leases are added.",
     },
     EnvVarDoc {
         name: "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_CHECK_INTERVAL_MS",
@@ -2233,6 +2239,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.engine",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2242,29 +2249,34 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         description: "Canonical storage engine (`rocksdb` default or `postgres`). `postgres` \
                       stores canonical and mempool data in PostgreSQL and settled segments in \
                       the segment store, and requires a separate `zinder index` writer and \
-                      `zinder serve --readers-only` readers. It supports the `light-wallet` \
-                      preset, whose native query serves `ChainIndex` and no `WalletIndex`, and, \
-                      under the `explorer` preset, canonical `ExplorerQuery` reads only. The `wallet` preset, materialized Explorer views, and Cipherscan \
+                      `zinder serve --readers-only` readers. It serves the `light-wallet` preset \
+                      (native `ChainIndex` plus lightwalletd), the `wallet` preset for the native \
+                      `WalletIndex` and its projector (lightwalletd wallet serving is not yet \
+                      available on PostgreSQL), and, under the `explorer` preset, canonical \
+                      `ExplorerQuery` reads only. Materialized Explorer views and Cipherscan \
                       require `rocksdb`.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__READ_URL",
         toml_path: "storage.postgres.read_url",
         used_by: &[
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
         ],
         requirement: Requirement::ConditionalOn("storage.engine=postgres"),
         sensitive: true,
-        description: "Read-only PostgreSQL connection URL (`postgres://...`) for serving readers. \
-                      Mutually exclusive with `ZINDER_STORAGE__POSTGRES__READ_URL_PATH`. Redacted in \
-                      `--print-config` and structured logs.",
+        description: "Read-only PostgreSQL connection URL (`postgres://...`) for serving readers \
+                      and `zinder-projector` canonical reads. Mutually exclusive with \
+                      `ZINDER_STORAGE__POSTGRES__READ_URL_PATH`. Redacted in `--print-config` and \
+                      structured logs.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__READ_URL_PATH",
         toml_path: "storage.postgres.read_url_path",
         used_by: &[
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2277,23 +2289,25 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__WRITE_URL",
         toml_path: "storage.postgres.write_url",
-        used_by: &["zinder-ingest"],
+        used_by: &["zinder-ingest", "zinder-projector"],
         requirement: Requirement::ConditionalOn("storage.engine=postgres"),
         sensitive: true,
-        description: "Read-write PostgreSQL connection URL (`postgres://...`) for `zinder-ingest`. \
-                      Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` and \
-                      rejected in `--readers-only` mode. Redacted in `--print-config` and \
+        description: "Read-write PostgreSQL connection URL (`postgres://...`) for `zinder-ingest` \
+                      (and reused by `zinder-projector` when `wallet.postgres.write_url*` is \
+                      omitted). Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH` \
+                      and rejected in `--readers-only` mode. Redacted in `--print-config` and \
                       structured logs.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__WRITE_URL_PATH",
         toml_path: "storage.postgres.write_url_path",
-        used_by: &["zinder-ingest"],
+        used_by: &["zinder-ingest", "zinder-projector"],
         requirement: Requirement::ConditionalOn("storage.engine=postgres"),
         sensitive: false,
         description: "Path to a file containing the read-write PostgreSQL connection URL for \
-                      `zinder-ingest`. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__WRITE_URL` \
-                      and rejected in `--readers-only` mode.",
+                      `zinder-ingest` (and reused by `zinder-projector` when \
+                      `wallet.postgres.write_url*` is omitted). Mutually exclusive with \
+                      `ZINDER_STORAGE__POSTGRES__WRITE_URL` and rejected in `--readers-only` mode.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__POSTGRES__WRITER_ID",
@@ -2310,6 +2324,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.schema",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2324,6 +2339,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.ssl_mode",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2338,6 +2354,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.ssl_root_cert_pem",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2354,6 +2371,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.ssl_root_cert_path",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2369,6 +2387,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.max_connections",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2385,6 +2404,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.connect_timeout_ms",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2398,6 +2418,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.postgres.statement_timeout_ms",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2412,6 +2433,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.backend",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2426,6 +2448,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.path",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2439,6 +2462,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         name: "ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL",
         toml_path: "storage.segment_store.public_base_url",
         used_by: &[
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2454,6 +2478,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.endpoint",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2468,6 +2493,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.bucket",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2482,6 +2508,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.region",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2496,6 +2523,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.prefix",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2510,6 +2538,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.addressing_style",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2524,6 +2553,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.access_key_id",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2540,6 +2570,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.access_key_id_path",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2554,6 +2585,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.secret_access_key",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2570,6 +2602,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.secret_access_key_path",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2584,6 +2617,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         toml_path: "storage.segment_store.request_timeout_ms",
         used_by: &[
             "zinder-ingest",
+            "zinder-projector",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -2595,12 +2629,85 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
     },
 ];
 
+const WALLET_POSTGRES_DOCS: &[EnvVarDoc] = &[
+    EnvVarDoc {
+        name: "ZINDER_WALLET__POSTGRES__READ_URL",
+        toml_path: "wallet.postgres.read_url",
+        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: true,
+        description: "Read-only PostgreSQL connection URL override (`postgres://...`) for wallet \
+                      serving readers. Falls back to `storage.postgres.read_url*` when unset. \
+                      Mutually exclusive with `ZINDER_WALLET__POSTGRES__READ_URL_PATH`. Redacted \
+                      in `--print-config` and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_WALLET__POSTGRES__READ_URL_PATH",
+        toml_path: "wallet.postgres.read_url_path",
+        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Path to a file containing the read-only PostgreSQL connection URL override \
+                      for wallet serving readers. Falls back to `storage.postgres.read_url*` when \
+                      unset. Mutually exclusive with `ZINDER_WALLET__POSTGRES__READ_URL`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_WALLET__POSTGRES__WRITE_URL",
+        toml_path: "wallet.postgres.write_url",
+        used_by: &["zinder-projector"],
+        requirement: Requirement::Optional,
+        sensitive: true,
+        description: "Read-write PostgreSQL connection URL override (`postgres://...`) for \
+                      `zinder-projector`. Falls back to `storage.postgres.write_url*` when unset. \
+                      Mutually exclusive with `ZINDER_WALLET__POSTGRES__WRITE_URL_PATH` and \
+                      rejected in `--readers-only` mode. Redacted in `--print-config` and \
+                      structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_WALLET__POSTGRES__WRITE_URL_PATH",
+        toml_path: "wallet.postgres.write_url_path",
+        used_by: &["zinder-projector"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Path to a file containing the read-write PostgreSQL connection URL override \
+                      for `zinder-projector`. Falls back to `storage.postgres.write_url*` when \
+                      unset. Mutually exclusive with `ZINDER_WALLET__POSTGRES__WRITE_URL` and \
+                      rejected in `--readers-only` mode.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_WALLET__POSTGRES__WRITER_ID",
+        toml_path: "wallet.postgres.writer_id",
+        used_by: &["zinder-projector"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Stable slot name for one PostgreSQL wallet projector across restarts. A new \
+                      process with the same name reclaims `wallet_writer_fence` immediately; a \
+                      process with a random or different ID waits with backoff until the prior \
+                      lease expires. Omit for a random ID per process. Use a nonempty name without \
+                      control characters or surrounding whitespace.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_WALLET__POSTGRES__SCHEMA",
+        toml_path: "wallet.postgres.schema",
+        used_by: &[
+            "zinder-projector",
+            "zinder-query",
+            "zinder-compat-lightwalletd",
+        ],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "PostgreSQL schema name owning the wallet projection tables. Defaults to \
+                      `wallet`. Must be distinct from `storage.postgres.schema`.",
+    },
+];
+
 const DOC_GROUPS: &[&[EnvVarDoc]] = &[
     CORE_HEAD_DOCS,
     &NODE_PRIMARY_DOCS,
     &NODE_FALLBACK_DOCS,
     OPS_CONTROL_STORAGE_DOCS,
     &WALLET_ROCKSDB_DOCS,
+    WALLET_POSTGRES_DOCS,
     &CANONICAL_ROCKSDB_DOCS,
     POSTGRES_AND_SEGMENT_STORE_DOCS,
     QUERY_COMPAT_DOCS,

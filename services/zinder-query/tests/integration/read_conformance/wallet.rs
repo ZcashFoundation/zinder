@@ -18,7 +18,7 @@ use zinder_wallet_projection::{
     WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity,
 };
 
-use super::WalletReaderHarness;
+use super::{ReplacedFence, WalletReaderHarness, canonical::ensure_invalidated};
 
 /// Address that holds every output and spend of the wallet chain.
 const SCRIPT_PUB_KEY: &[u8] = &[0x51];
@@ -361,12 +361,37 @@ pub(crate) async fn a_reorg_reverts_a_spend_only_for_readers_opened_after_it<
     harness.replace_live_blocks(&replacement_chain, spend_height)?;
     let after = harness.wallet_reader()?;
 
-    assert_eq!(
-        before
-            .outpoint_spend_statuses(vec![wallet_chain.spent], SpendStatusReadEnd::AllOutpoints)
-            .await?,
-        vec![wallet_chain.spent_status()]
-    );
+    let before_spend = before
+        .outpoint_spend_statuses(vec![wallet_chain.spent], SpendStatusReadEnd::AllOutpoints)
+        .await;
+    match H::WALLET_REPLACED_FENCE {
+        ReplacedFence::Kept => {
+            assert_eq!(before_spend?, vec![wallet_chain.spent_status()]);
+        }
+        ReplacedFence::Invalidated => {
+            ensure_invalidated("outpoint_spend_statuses", &before_spend)?;
+            let before_balance = before.total_address_balance(vec![address()]).await;
+            ensure_invalidated("total_address_balance", &before_balance)?;
+            let before_unspent = before
+                .address_unspent_outputs_page_from_height(
+                    address(),
+                    BlockHeight::new(0),
+                    None,
+                    NonZeroU16::MAX,
+                )
+                .await;
+            ensure_invalidated("address_unspent_outputs_page_from_height", &before_unspent)?;
+            let before_history = before
+                .address_transaction_history_range_page(
+                    address(),
+                    range(1, 2),
+                    None,
+                    NonZeroU16::MAX,
+                )
+                .await;
+            ensure_invalidated("address_transaction_history_range_page", &before_history)?;
+        }
+    }
     assert_eq!(
         after
             .outpoint_spend_statuses(vec![wallet_chain.spent], SpendStatusReadEnd::AllOutpoints)

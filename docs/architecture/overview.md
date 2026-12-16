@@ -19,7 +19,7 @@ On a single host, [choose a preset](../runbooks/deploying.md#step-1-choose-a-pre
 | On one host with `rocksdb` | The writers and readers share a disk or a Kubernetes `ReadWriteOnce` volume. All three presets work here. |
 | Across hosts with `postgres` | One writer updates PostgreSQL and puts settled blocks in object storage. New readers can start in other regions without building another index. |
 
-The Foundation uses [stateless readers](../runbooks/deploying.md#stateless-readers-on-postgresql) for its public lightwalletd service. On PostgreSQL, `light-wallet` also supports `ChainIndex` for private deployments. The `explorer` preset serves only canonical `ExplorerQuery` reads. For `WalletIndex`, explorer analytics, or Cipherscan, use RocksDB.
+The Foundation uses [stateless readers](../runbooks/deploying.md#stateless-readers-on-postgresql) for its public lightwalletd service. On PostgreSQL, `light-wallet` also supports `ChainIndex` for private deployments. The `explorer` preset serves only canonical `ExplorerQuery` reads. The `wallet` preset serves the native `WalletIndex` from a PostgreSQL wallet projection, pending the [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) benchmark certification. lightwalletd wallet serving, explorer analytics, and Cipherscan still require RocksDB.
 
 See [deployment examples](../../deploy/README.md), [host sizing](../runbooks/deploying.md#step-3-size-your-host), and [the storage decision](../adrs/0004-storage-and-deployment-topologies.md).
 
@@ -60,9 +60,9 @@ Each RocksDB store has one writer. Other roles read it through a read-only secon
 | Role | What it does | Writes | Reads | Presets |
 | --- | --- | --- | --- | --- |
 | `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC, and optionally Indexer gRPC ([node source boundary](node-source-boundary.md)) | All |
-| `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store | Canonical store, ingest control | `wallet`, `explorer` |
+| `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store (RocksDB primary or `[wallet.postgres]` schema) | Canonical store and ingest control (on RocksDB); canonical PostgreSQL schema and segment store (on PostgreSQL) | `wallet`, `explorer` (RocksDB); `wallet` on PostgreSQL |
 | `zinder-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` |
-| `zinder-query` | Serves the native `ChainIndex` and `WalletIndex` gRPC services on one listener and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast (on `postgres`, the canonical store with the writer's mempool tables and the node, serving `ChainIndex` alone) | `wallet`, `explorer`, and `light-wallet` on `postgres` |
+| `zinder-query` | Serves the native `ChainIndex` and `WalletIndex` gRPC services on one listener and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast (on `postgres`, the canonical store with the writer's mempool tables, the optional wallet store, and the node, serving `ChainIndex` alone or `ChainIndex` and `WalletIndex` when a wallet is configured) | `wallet`, `explorer`, and `light-wallet` on `postgres` |
 | `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
 | `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `ChainIndex`, optional `[node]` for tip observation | `explorer` (or standalone) |
 | `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `ChainIndex` | `explorer` (or standalone) |

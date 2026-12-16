@@ -13,6 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use zinder_store::{RawBlobRetention, RocksDbResourceBudget, RocksDbStatisticsLevel};
 
+use super::postgres_storage::WalletPostgresSection;
 use crate::{
     ConfigError, canonical_reader_block_cache_bytes, canonical_reader_max_open_files,
     config::{duration_as_millis_u64, validate_optional_path},
@@ -329,13 +330,19 @@ pub struct WalletSection {
         skip_serializing_if = "RocksDbResourceBudgetSection::is_empty"
     )]
     pub rocksdb: RocksDbResourceBudgetSection,
+    /// PostgreSQL wallet schema and optional connection overrides.
+    #[serde(default, skip_serializing_if = "WalletPostgresSection::is_empty")]
+    pub postgres: WalletPostgresSection,
 }
 
 impl WalletSection {
     /// Reports whether every field in `[wallet]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.path.is_none() && self.secondary_path.is_none() && self.rocksdb.is_empty()
+        self.path.is_none()
+            && self.secondary_path.is_none()
+            && self.rocksdb.is_empty()
+            && self.postgres.is_empty()
     }
 
     /// Builds a `[wallet]` projection for a wallet projection writer.
@@ -345,6 +352,7 @@ impl WalletSection {
             path: Some(path),
             secondary_path: None,
             rocksdb: RocksDbResourceBudgetSection::from_resolved(budget),
+            postgres: WalletPostgresSection::default(),
         }
     }
 
@@ -359,6 +367,7 @@ impl WalletSection {
             path: Some(path),
             secondary_path: Some(secondary_path),
             rocksdb: RocksDbResourceBudgetSection::from_resolved(budget),
+            postgres: WalletPostgresSection::default(),
         }
     }
 }

@@ -137,6 +137,23 @@ impl NativeWalletEndpointCapabilities {
         }
     }
 
+    /// Derives the capabilities of a `ChainIndex` and `WalletIndex` query over
+    /// `PostgreSQL` storage, which pairs historical canonical snapshots with a
+    /// `PostgreSQL` wallet projection and reads the live mempool from the
+    /// writer's mempool tables.
+    ///
+    /// The `PostgreSQL` writer publishes no chain value pools, so a node
+    /// endpoint the query broadcasts through also answers them.
+    pub(crate) fn for_postgres_wallet_index(raw_blob_retention: RawBlobRetention) -> Self {
+        Self {
+            node_reads_chain_value_pools: true,
+            ..Self::from_predicate(|capability| {
+                Self::wallet_serving_pair_supports(capability, raw_blob_retention)
+                    || Self::live_mempool_supports(capability, raw_blob_retention)
+            })
+        }
+    }
+
     /// Drops `FollowBlocks` from an endpoint whose canonical reader issues no
     /// follow checkpoints, so the endpoint never advertises a stream it
     /// refuses.
@@ -376,5 +393,43 @@ impl UpstreamNodeCapabilities {
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.capabilities.iter().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_wallet_index_advertises_wallet_and_chain_surfaces() {
+        let chain_only =
+            NativeWalletEndpointCapabilities::for_postgres_chain_index(RawBlobRetention::None);
+        let wallet_enabled =
+            NativeWalletEndpointCapabilities::for_postgres_wallet_index(RawBlobRetention::None);
+
+        for spec in capabilities::capabilities_for_surface(CapabilitySurface::Wallet) {
+            assert!(
+                !chain_only.contains(spec.string),
+                "chain-only postgres query must not advertise {}",
+                spec.string
+            );
+            assert!(
+                wallet_enabled.contains(spec.string),
+                "wallet-enabled postgres query must advertise {}",
+                spec.string
+            );
+        }
+
+        for capability in chain_only.iter() {
+            assert!(
+                wallet_enabled.contains(capability),
+                "wallet-enabled postgres query must preserve chain capability {capability}"
+            );
+        }
+        assert!(
+            wallet_enabled
+                .with_node_broadcast()
+                .contains(capabilities::CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)
+        );
     }
 }

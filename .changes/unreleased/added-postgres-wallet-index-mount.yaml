@@ -1,0 +1,6 @@
+kind: added
+body: Native `zinder-query` now mounts both `ChainIndex` and `WalletIndex` over PostgreSQL when a wallet projection store is configured, converging historical canonical snapshots at the wallet's ready source position `E_w`, advertising every `wallet.*` capability, and publishing wallet-pair staleness and lag readiness without ingest control. Deployment preset admission for PostgreSQL `wallet` remains gated separately.
+time: 2026-12-15T20:35:00Z
+custom:
+    Bump: minor
+    Upgrade: compatible

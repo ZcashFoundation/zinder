@@ -11,6 +11,7 @@ mod contract_error;
 mod control;
 mod digest;
 mod rows;
+mod transition;
 
 pub use contract_error::WalletProjectionContractError;
 pub use control::{
@@ -30,20 +31,34 @@ pub use rows::{
     WalletOutpointKey, WalletReorgUndo, WalletSpentOutput, WalletStoredTransactionPosition,
     WalletTransactionPosition, WalletUnspentOutput,
 };
+pub use transition::{
+    MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES, PlannedWalletTransition, WalletDurableReadMemo,
+    WalletPlannedRows, WalletTransitionBatch, WalletTransitionByteAccounting,
+    WalletTransitionError, WalletTransitionPlanLimits, WalletTransitionPlanner,
+    WalletTransitionPublication, WalletTransitionRead, WalletTransitionRequest,
+    WalletTransitionStore, WalletUndoSuffixCheck, apply_wallet_transition,
+    checked_transition_bytes, extend_source_sequence_digest, logical_entry_bytes,
+    plan_wallet_transition, spending_inputs, validate_resulting_settled_tip,
+    validate_transition_logical_byte_limit,
+};
 
 /// Physical wallet schema version under the clean `wallet` identity.
 ///
-/// Version 5 tracks script and post-quantum outputs alike, keys every
-/// transparent address row by its [`zinder_core::TransparentLockHash`], stores
-/// spend positions, and keeps displaced UTXOs in reorg undo.
-pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 5;
+/// Version 6 replaces the RocksDB-specific canonical store schema binding in
+/// the wallet control record with the engine-neutral canonical contract
+/// identity and replay contract versions. Version 5 tracked script and
+/// post-quantum outputs alike, keyed every transparent address row by its
+/// [`zinder_core::TransparentLockHash`], stored spend positions, and kept
+/// displaced UTXOs in reorg undo.
+pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 6;
 
 /// Wallet row-value encoding version with post-quantum locks and spending
 /// inputs, compact spends, and self-contained undo.
 pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 4;
 
-/// Canonical store schema admitted by this projection schema.
-pub const REQUIRED_CANONICAL_STORE_SCHEMA_VERSION: u16 = 9;
+/// Engine-neutral canonical contract identity admitted by this projection
+/// schema.
+pub const REQUIRED_CANONICAL_CONTRACT_IDENTITY: &str = zinder_core::CANONICAL_CONTRACT_IDENTITY;
 
 /// Canonical replay format admitted by this projection schema: the format
 /// canonical writers record.
@@ -59,6 +74,15 @@ pub const REQUIRED_CANONICAL_FACTS_DIGEST_VERSION: u16 =
 /// canonical writers record.
 pub const REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION: u16 =
     zinder_core::CanonicalBlockFactsSequenceDigestVersion::CURRENT.value();
+
+/// Engine-neutral canonical replay contract admitted by this projection schema.
+pub const REQUIRED_CANONICAL_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract =
+    zinder_core::CanonicalReplayContract::new(
+        REQUIRED_CANONICAL_CONTRACT_IDENTITY,
+        REQUIRED_CANONICAL_REPLAY_FORMAT_VERSION,
+        REQUIRED_CANONICAL_FACTS_DIGEST_VERSION,
+        REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION,
+    );
 
 /// Fixed key of the singleton wallet control record.
 pub const WALLET_STORE_CONTROL_KEY: &[u8] = b"store_control";

@@ -66,6 +66,7 @@ path = "src/main.rs"
 [dev-dependencies]
 rcgen.workspace = true
 rust-rocksdb.workspace = true
+tokio-postgres.workspace = true
 tokio-stream.workspace = true
 base64.workspace = true
 eyre.workspace = true
@@ -76,6 +77,7 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-th
 tonic-health.workspace = true
 tonic-types.workspace = true
 zebra-chain.workspace = true
+zinder-segment-store.workspace = true
 zinder-testkit.workspace = true
 zinder-wallet-projection.workspace = true
 

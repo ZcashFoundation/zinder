@@ -2290,18 +2290,24 @@ pub(crate) mod tests {
         for (pointer, unsupported, observed) in [
             (
                 "/wallet_checkpoint/schema_version",
-                4_u16,
-                "wallet schema version 4",
+                WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+                format!(
+                    "wallet schema version {}",
+                    WALLET_ROCKSDB_SCHEMA_VERSION - 1
+                ),
             ),
             (
                 "/wallet_checkpoint/schema_version",
-                6_u16,
-                "wallet schema version 6",
+                WALLET_ROCKSDB_SCHEMA_VERSION + 1,
+                format!(
+                    "wallet schema version {}",
+                    WALLET_ROCKSDB_SCHEMA_VERSION + 1
+                ),
             ),
             (
                 "/wallet_checkpoint/utxo_commitment_scheme",
                 1_u16,
-                "UTXO commitment scheme 1",
+                "UTXO commitment scheme 1".to_owned(),
             ),
         ] {
             let mut stale = valid.clone();
@@ -2314,7 +2320,7 @@ pub(crate) mod tests {
                 .err()
                 .ok_or("a incompatible wallet checkpoint was admitted")?
                 .to_string();
-            assert!(message.contains(observed), "{message}");
+            assert!(message.contains(&observed), "{message}");
             assert!(message.contains("this release reads only"), "{message}");
             assert!(message.contains("rebuild the wallet store"), "{message}");
         }
@@ -2397,7 +2403,10 @@ pub(crate) mod tests {
     fn checkpoint_evidence_names_the_unsupported_wallet_schema_and_the_rebuild()
     -> Result<(), Box<dyn std::error::Error>> {
         let admitted = sample_wallet_admission(7)?;
-        for unsupported_schema in [4_u16, 6_u16] {
+        for unsupported_schema in [
+            WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+            WALLET_ROCKSDB_SCHEMA_VERSION + 1,
+        ] {
             let message = WalletAdmission::from_ready(
                 Network::ZcashRegtest,
                 &admitted.ready,
@@ -2480,8 +2489,14 @@ pub(crate) mod tests {
                 "/canonical_checkpoint/build_plan/history_predecessor/block_id/hash",
                 Value::String(hex::encode([0x99; 32])),
             ),
-            ("/wallet_checkpoint/schema_version", Value::from(4)),
-            ("/wallet_checkpoint/schema_version", Value::from(6)),
+            (
+                "/wallet_checkpoint/schema_version",
+                Value::from(WALLET_ROCKSDB_SCHEMA_VERSION - 1),
+            ),
+            (
+                "/wallet_checkpoint/schema_version",
+                Value::from(WALLET_ROCKSDB_SCHEMA_VERSION + 1),
+            ),
             ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(1)),
             (
                 "/wallet_checkpoint/database_identity_sha256",

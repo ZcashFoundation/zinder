@@ -798,6 +798,39 @@ impl RetainedEventRow {
     }
 }
 
+pub(crate) async fn read_retained_visible_events_after_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    identity: &ArchiveReadIdentity,
+    after_event_sequence: u64,
+    max_events: NonZeroU32,
+) -> Result<Vec<ChainEventEnvelope>, PostgresStoreError> {
+    let oldest_retained_sequence = read_retention_floor(txn, schema).await?;
+    let start_seq =
+        after_event_sequence
+            .checked_add(1)
+            .ok_or(PostgresStoreError::EventCursorInvalid {
+                reason: "cursor sequence cannot advance",
+            })?;
+    if start_seq > identity.visible_event_sequence {
+        return Ok(Vec::new());
+    }
+    if start_seq < oldest_retained_sequence {
+        return Err(PostgresStoreError::EventCursorExpired {
+            event_sequence: after_event_sequence,
+            oldest_retained_sequence,
+        });
+    }
+    let rows = read_contiguous_event_rows(
+        txn,
+        schema,
+        start_seq,
+        batch_end(start_seq, u64::from(max_events.get()), identity),
+    )
+    .await?;
+    decode_visible_event_rows(&rows, identity)
+}
+
 async fn read_retained_events(
     txn: &Transaction<'_>,
     schema: &str,
@@ -820,20 +853,27 @@ async fn read_retained_events(
                 ),
             )
             .await?;
-            let ctx = crate::encoding::ChainEventDecodeContext {
-                network: identity.network,
-                cursor_auth_key: identity.cursor_auth_key,
-                artifact_schema_version: identity.artifact_schema_version,
-            };
-            rows.iter()
-                .map(|row| {
-                    let row = RetainedEventRow::decode(row)?;
-                    row.record.to_visible_envelope(row.event_sequence, &ctx)
-                })
-                .collect()
+            decode_visible_event_rows(&rows, identity)
         }
         ChainEventStreamFamily::Settled => settled_envelopes(txn, schema, identity, window).await,
     }
+}
+
+fn decode_visible_event_rows(
+    rows: &[Row],
+    identity: &ArchiveReadIdentity,
+) -> Result<Vec<ChainEventEnvelope>, PostgresStoreError> {
+    let ctx = crate::encoding::ChainEventDecodeContext {
+        network: identity.network,
+        cursor_auth_key: identity.cursor_auth_key,
+        artifact_schema_version: identity.artifact_schema_version,
+    };
+    rows.iter()
+        .map(|row| {
+            let row = RetainedEventRow::decode(row)?;
+            row.record.to_visible_envelope(row.event_sequence, &ctx)
+        })
+        .collect()
 }
 
 /// Fewest rows a Settled page reads per query while it skips transitions
