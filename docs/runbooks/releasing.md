@@ -335,8 +335,8 @@ usable while their artifacts are available.
    digests for Compose. Assembly reads the original candidates from the
    four compile jobs and checks their SBOMs and attestations in parallel.
    All four checks must pass before signing `SHA256SUMS`. After publication,
-   the workflow verifies the immutable release and each asset, up to four
-   assets at a time. Only then can it move `latest` and `latest-portable`
+   the workflow verifies the immutable release and then each asset in
+   turn. Only then can it move `latest` and `latest-portable`
    to the corresponding verified indexes for a stable release.
 
 The workflow publishes one tag at a time and has no manual trigger. For a

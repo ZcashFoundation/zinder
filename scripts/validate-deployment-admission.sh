@@ -1511,8 +1511,9 @@ EOF
   if ! grep -Fq 'GH_REPO: ${{ github.repository }}' <<< "$publish_release_job" \
     || ! grep -Fq '.isImmutable == true' <<< "$verify_release_job" \
     || ! grep -Fq 'gh release verify "$RELEASE_TAG"' <<< "$verify_release_job" \
-    || ! grep -Fq 'find dist -maxdepth 1 -type f -print0' <<< "$verify_release_job" \
-    || ! grep -Fxq '            | xargs -0 -n 1 -P 4 gh release verify-asset "$RELEASE_TAG"' <<< "$verify_release_job" \
+    || ! grep -Fxq '            gh release verify-asset "$RELEASE_TAG" "$asset"' <<< "$verify_release_job" \
+    || ! grep -Fxq '          done < <(find dist -maxdepth 1 -type f | LC_ALL=C sort)' <<< "$verify_release_job" \
+    || grep -Fq 'xargs' <<< "$verify_release_job" \
     || ! grep -Fq 'cosign verify' <<< "$promote_latest_job" \
     || ! grep -Fq 'gh attestation verify' <<< "$promote_latest_job" \
     || ! grep -Fq -- '--cert-identity "$certificate_identity"' \
