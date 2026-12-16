@@ -20,11 +20,10 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push can arrive between the edit workflow's PR read and this
-  # call. An edit must neither cancel a running push nor replace a pending one.
-  group: ci-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  # ci-pr-edits already holds the PR group when it calls us. github.workflow
+  # names the caller, so the nested run never waits on its own lock.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
-  queue: ${{ github.event.action == 'edited' && 'max' || 'single' }}
 
 # Swatinem/rust-cache hashes every CARGO_* and RUST* variable into its key, so
 # jobs that share a cache key must keep this block identical, and tool versions
@@ -860,7 +859,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require every selected job to pass
+      # The Actions runs API identifies the PR head, not the tested merge.
+      - name: Require every selected job to pass (${{ github.ref }} into ${{ github.base_ref || github.ref_name }} at ${{ github.sha }})
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |

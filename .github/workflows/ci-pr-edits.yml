@@ -7,16 +7,24 @@ on:
 permissions:
   contents: read
 
+# Decide whether to recover only after the push has had a chance to pass.
+# An edit must neither cancel a running push nor replace a pending one.
+concurrency:
+  group: ci-pr-pull_request-${{ github.event.pull_request.number }}
+  queue: max
+
 jobs:
   declaration:
     if: github.event.changes.base != null || (github.event.changes.body != null && !github.event.pull_request.draft)
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       recheck: ${{ steps.current.outputs.recheck }}
+      verified: ${{ steps.previous.outputs.verified }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,15 +34,9 @@ jobs:
         with:
           version: v1.26.0
 
-      - name: Read the current pull request
-        id: read
-        uses: ./.github/actions/read-pr-declaration
-
-      - name: Check whether the edit still requires CI
-        id: current
-        if: steps.read.outputs.body-file != ''
+      - name: Identify changes to the release note declaration
+        id: change
         env:
-          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}
           BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
           HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
@@ -52,22 +54,103 @@ jobs:
               echo invalid
             fi
           }
-          if [[ "$PR_DRAFT" != true ]]; then
-            # A later prose edit can preserve a waiver that still needs a build.
+          if [[ "$PR_DRAFT" == true ]]; then
+            proposed=draft
+          else
             proposed=$(declaration "$PR_BODY")
             if [[ "$RETARGET" != true && "$proposed" == valid && "$(declaration "$PREVIOUS_BODY")" == valid ]]; then
               exit 0
             fi
-            latest=$(<"$PR_BODY_FILE")
-            if [[ "$latest" != "$PR_BODY" && "$proposed" != "$(declaration "$latest")" ]]; then
-              exit 0
+          fi
+          echo "proposed=$proposed" >> "$GITHUB_OUTPUT"
+
+      - name: Check the latest CI attempt for this merge
+        id: previous
+        if: steps.change.outputs.proposed == 'valid' && github.event.changes.base == null
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GATE_STEP: Require every selected job to pass (${{ github.ref }} into ${{ github.base_ref || github.ref_name }} at ${{ github.sha }})
+        run: |
+          set -euo pipefail
+          # A rerun of this edit could hide its own earlier failed attempt.
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 0
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          # Reruns keep their original ID. Walk both workflows newest first.
+          # A gate must have finished after the next run's last update.
+          if ! runs=$(gh api "$actions/runs?event=pull_request&head_sha=$PR_HEAD&per_page=100" |
+            jq -er '
+              select(.total_count == (.workflow_runs | length)) |
+              [.workflow_runs[] | select(.id != (env.GITHUB_RUN_ID | tonumber) and
+                (.path == ".github/workflows/ci-pr.yml" or .path == ".github/workflows/ci-pr-edits.yml"))] |
+              select(all(.[]; .head_sha == env.PR_HEAD and .event == "pull_request" and
+                .status == "completed" and (.id | type == "number") and (.run_attempt | type == "number"))) |
+              map(.updated_at |= fromdateiso8601) | sort_by(.updated_at) | reverse |
+              range(length) as $i | .[$i] as $run |
+              ["\($run.id)/attempts/\($run.run_attempt)", $run.path, ($run.conclusion // "unknown"),
+               (.[$i + 1].updated_at // 0)] | @tsv'); then
+            exit 0
+          fi
+          while read -r run path conclusion after; do
+            [[ "$conclusion" == success || "$conclusion" == failure ]] || exit 0
+            jobs=$(gh api "$actions/runs/$run/jobs?per_page=100") || exit 0
+            jq -e '.total_count == (.jobs | length)' <<< "$jobs" >/dev/null || exit 0
+            gate='ci gate'
+            if [[ "$path" == .github/workflows/ci-pr-edits.yml ]]; then
+              # Only skip edits where the reusable workflow never started.
+              if [[ "$run" == */attempts/1 ]] && jq -e '
+                any(.jobs[]; .name == "checks" and .conclusion == "skipped") and
+                all(.jobs[]; .name | startswith("checks / ") | not)' <<< "$jobs" >/dev/null; then
+                continue
+              fi
+              gate='checks / ci gate'
             fi
+            if [[ "$conclusion" == success ]] && jq -e --arg gate "$gate" --argjson after "$after" '
+              [.jobs[] | select(.name == $gate)] |
+              length == 1 and .[0].conclusion == "success" and
+              (.[0].completed_at | fromdateiso8601) > $after and
+              any(.[0].steps[]; .name == env.GATE_STEP and .conclusion == "success")
+            ' <<< "$jobs" >/dev/null; then
+              echo "Reusing the successful CI gate from $run"
+              echo 'verified=true' >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          done <<< "$runs"
+
+      - name: Read the current pull request
+        id: read
+        if: steps.change.outputs.proposed != ''
+        uses: ./.github/actions/read-pr-declaration
+
+      - name: Check whether the edit still applies
+        id: current
+        if: steps.read.outputs.body-file != ''
+        env:
+          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
+          HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+          PROPOSED: ${{ steps.change.outputs.proposed }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          latest=$(<"$PR_BODY_FILE")
+          if [[ "$PROPOSED" != draft && "$latest" != "$PR_BODY" ]]; then
+            # A later prose edit can preserve a waiver that still needs a build.
+            if scripts/validate-changelog.sh pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"; then
+              [[ "$PROPOSED" == valid ]] || exit 0
+            else
+              [[ "$PROPOSED" == invalid ]] || exit 0
+            fi
+          fi
+          if [[ "$PROPOSED" == invalid ]]; then
+            echo "::error::The release note declaration is invalid. Add a valid fragment or check the no-note waiver."
+            exit 1
           fi
           echo 'recheck=true' >> "$GITHUB_OUTPUT"
 
   checks:
     needs: declaration
-    if: needs.declaration.outputs.recheck == 'true'
+    if: needs.declaration.outputs.recheck == 'true' && needs.declaration.outputs.verified != 'true'
     permissions:
       contents: read
       actions: read
@@ -82,4 +165,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "${{ needs.checks.result }}" = success
+      - name: Require a successful declaration and matching CI result
+        id: result
+        env:
+          DECLARATION: ${{ needs.declaration.result }}
+          VERIFIED: ${{ needs.declaration.outputs.verified }}
+          CHECKS: ${{ needs.checks.result }}
+        run: |
+          set -euo pipefail
+          test "$DECLARATION" = success
+          if [[ "$VERIFIED" == true ]]; then
+            test "$CHECKS" = skipped
+          else
+            test "$CHECKS" = success
+          fi

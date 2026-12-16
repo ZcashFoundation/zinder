@@ -261,12 +261,16 @@ if [[ -n "$ci_pr_workflow" ]]; then
     exit 1
   fi
   # shellcheck disable=SC2016
-  if ! grep -Fxq '  workflow_call:' "$ci_pr_workflow" \
+  if ! grep -Fxq 'name: ci-pr' "$ci_pr_workflow" \
+    || ! grep -Fxq '  workflow_call:' "$ci_pr_workflow" \
     || ! grep -Eq '^    types: .*[, ]synchronize(,|])' "$ci_pr_workflow" \
     || grep -Eq '^    types: .*[, ]edited(,|])' "$ci_pr_workflow" \
-    || ! grep -Fxq '  group: ci-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}' "$ci_pr_workflow" \
+    || ! grep -Fxq '  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}' "$ci_pr_workflow" \
     || ! grep -Fxq "  cancel-in-progress: \${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}" "$ci_pr_workflow" \
-    || ! grep -Fxq "  queue: \${{ github.event.action == 'edited' && 'max' || 'single' }}" "$ci_pr_workflow" \
+    || ! grep -Fxq 'name: ci-pr-edits' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '  group: ci-pr-pull_request-${{ github.event.pull_request.number }}' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '  queue: max' "$ci_pr_edits_workflow" \
+    || grep -q '^  cancel-in-progress:' "$ci_pr_edits_workflow" \
     || ! grep -Fxq '        uses: ./.github/actions/read-pr-declaration' <<< "$ci_changes" \
     || ! grep -Fxq '          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}' <<< "$ci_changes" \
     || ! grep -Fxq '    types: [edited]' "$ci_pr_edits_workflow" \
@@ -275,16 +279,29 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fxq "        if: steps.read.outputs.body-file != ''" "$ci_pr_edits_workflow" \
     || ! grep -Fq 'github.event.changes.body.from' "$ci_pr_edits_workflow" \
     || ! grep -Fq 'declaration "$PREVIOUS_BODY"' "$ci_pr_edits_workflow" \
-    || ! grep -Fq 'declaration "$latest"' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "        if: steps.change.outputs.proposed != ''" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '          PROPOSED: ${{ steps.change.outputs.proposed }}' "$ci_pr_edits_workflow" \
     || ! grep -Fxq '      recheck: ${{ steps.current.outputs.recheck }}' "$ci_pr_edits_workflow" \
-    || ! grep -Fxq "    if: needs.declaration.outputs.recheck == 'true'" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "    if: needs.declaration.outputs.recheck == 'true' && needs.declaration.outputs.verified != 'true'" "$ci_pr_edits_workflow" \
     || ! grep -Fxq "    if: always() && (needs.declaration.outputs.recheck == 'true' || needs.declaration.result == 'failure')" "$ci_pr_edits_workflow" \
     || ! grep -Fxq '    uses: ./.github/workflows/ci-pr.yml' "$ci_pr_edits_workflow" \
     || ! grep -Fq "&& 'metadata checks' || github.event.pull_request.draft && 'draft checks' || 'ci gate'" "$ci_pr_edits_workflow" \
-    || ! grep -Fxq '      - run: test "${{ needs.checks.result }}" = success' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '          CHECKS: ${{ needs.checks.result }}' "$ci_pr_edits_workflow" \
     || ! grep -Fxq '    if: always()' <<< "$ci_gate" \
     || ! grep -Fxq "    if: needs.changes.outputs.packaging_needed == 'true'" "$ci_pr_workflow"; then
     echo "CI admission rejected: retain per-PR cancellation, isolated metadata edits, and required archive builds" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2016
+  gate_step='Require every selected job to pass (${{ github.ref }} into ${{ github.base_ref || github.ref_name }} at ${{ github.sha }})'
+  # shellcheck disable=SC2016
+  if ! grep -Fxq "      - name: $gate_step" "$ci_pr_workflow" \
+    || ! grep -Fxq "          GATE_STEP: $gate_step" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "        if: steps.change.outputs.proposed == 'valid' && github.event.changes.base == null" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '      verified: ${{ steps.previous.outputs.verified }}' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '          VERIFIED: ${{ needs.declaration.outputs.verified }}' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '          DECLARATION: ${{ needs.declaration.result }}' "$ci_pr_edits_workflow"; then
+    echo "CI admission rejected: only waiver recovery may reuse a matching merge gate" >&2
     exit 1
   fi
   if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \
