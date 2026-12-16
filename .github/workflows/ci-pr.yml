@@ -41,6 +41,9 @@ jobs:
   # can acquire its PR number before the author writes the release note.
   changes:
     name: changes
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -68,17 +71,25 @@ jobs:
         with:
           version: v1.26.0
 
+      - name: Read the current release note declaration
+        id: read
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        uses: ./.github/actions/read-pr-declaration
+
       - name: Require release note fragment or waiver
+        id: validate
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
           HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}
         run: |
-          pr_body_file="${RUNNER_TEMP}/pr-body.md"
-          printf '%s\n' "$PR_BODY" > "$pr_body_file"
+          if [[ -z "$PR_BODY_FILE" ]]; then
+            echo "::error::The pull request changed before validation"
+            exit 1
+          fi
           scripts/validate-changelog.sh \
-            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$pr_body_file"
+            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"
 
       - name: Select checks from the complete diff
         id: scope

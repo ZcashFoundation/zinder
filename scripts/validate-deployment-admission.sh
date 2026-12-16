@@ -192,7 +192,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fxq '          PR_DRAFT: ${{ github.event.pull_request.draft }}' <<< "$ci_changes" \
     || ! grep -Fq "github.event.pull_request.draft && 'draft checks' || 'ci gate'" <<< "$ci_gate" \
     || ! grep -Fxq "          scripts/validate-changelog.sh \\" <<< "$ci_changes" \
-    || ! grep -Fxq '            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$pr_body_file"' <<< "$ci_changes" \
+    || ! grep -Fxq '            pr "$BASE_COMMIT" "$HEAD_COMMIT" "$PR_BODY_FILE"' <<< "$ci_changes" \
     || ! grep -Fxq "          scripts/test-mutations.sh \\" "$ci_pr_workflow" \
     || ! grep -Fq 'echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"' "$ci_pr_workflow" \
     || [[ "$(grep -Fc "    if: needs.changes.outputs.cpu_needed == 'true'" "$ci_pr_workflow")" -ne 2 ]]; then
@@ -205,12 +205,18 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || grep -Eq '^    types: .*[, ]edited(,|])' "$ci_pr_workflow" \
     || ! grep -Fxq '  group: ci-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}' "$ci_pr_workflow" \
     || ! grep -Fxq "  cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$ci_pr_workflow" \
+    || ! grep -Fxq '        uses: ./.github/actions/read-pr-declaration' <<< "$ci_changes" \
+    || ! grep -Fxq '          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}' <<< "$ci_changes" \
     || ! grep -Fxq '    types: [edited]' "$ci_pr_edits_workflow" \
+    || ! grep -Fq 'if: github.event.changes.base != null || (github.event.changes.body != null && !github.event.pull_request.draft)' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq '        uses: ./.github/actions/read-pr-declaration' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "        if: steps.read.outputs.body-file != ''" "$ci_pr_edits_workflow" \
     || ! grep -Fq 'github.event.changes.body.from' "$ci_pr_edits_workflow" \
-    || ! grep -Fq 'validate_body "$PREVIOUS_BODY"' "$ci_pr_edits_workflow" \
-    || ! grep -Fq '&& validate_body "$PR_BODY"' "$ci_pr_edits_workflow" \
+    || ! grep -Fq 'declaration "$PREVIOUS_BODY"' "$ci_pr_edits_workflow" \
+    || ! grep -Fq 'declaration "$latest"' "$ci_pr_edits_workflow" \
     || ! grep -Fxq '      recheck: ${{ steps.current.outputs.recheck }}' "$ci_pr_edits_workflow" \
-    || ! grep -Fxq "      !cancelled() && (github.event.changes.base != null || needs.declaration.outputs.recheck == 'true')" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "    if: needs.declaration.outputs.recheck == 'true'" "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "    if: always() && (needs.declaration.outputs.recheck == 'true' || needs.declaration.result == 'failure')" "$ci_pr_edits_workflow" \
     || ! grep -Fxq '    uses: ./.github/workflows/ci-pr.yml' "$ci_pr_edits_workflow" \
     || ! grep -Fq "&& 'metadata checks' || github.event.pull_request.draft && 'draft checks' || 'ci gate'" "$ci_pr_edits_workflow" \
     || ! grep -Fxq '      - run: test "${{ needs.checks.result }}" = success' "$ci_pr_edits_workflow" \

@@ -244,6 +244,7 @@ class Selection(unittest.TestCase):
             ("scripts/ci-pr-scope.py", ALL),
             (".github/workflows/ci-pr.yml", ALL),
             (".github/workflows/ci-pr-edits.yml", {"policy"}),
+            (".github/actions/read-pr-declaration/action.yml", {"policy"}),
             ("Cargo.toml", code | {"packaging", "nodes", "cpu"}),
             # Node, Darkside, and CPU parity inputs.
             ("deploy/zebra/regtest.toml", {"policy", "nodes", "packaging"}),
@@ -458,16 +459,19 @@ class History(unittest.TestCase):
 
 
 class Gate(unittest.TestCase):
-    def test_waiver_recovery_only_starts_checks_for_a_current_ready_pr(self):
-        workflows = SCRIPT.parents[1] / ".github/workflows"
-        edits = (workflows / "ci-pr-edits.yml").read_text()
+    def test_only_current_edits_can_start_checks_and_the_preflight_reads_again(self):
+        github = SCRIPT.parents[1] / ".github"
 
-        def step(name):
-            block = edits.split(f"        id: {name}\n", 1)[1].split("        run: |\n", 1)[1]
+        def step(path, name):
+            block = (github / path).read_text().split(f"id: {name}\n", 1)[1].split("run: |\n", 1)[1]
             return textwrap.dedent(block.split("\n\n", 1)[0])
 
+        read = step("actions/read-pr-declaration/action.yml", "read")
+        select = step("workflows/ci-pr-edits.yml", "current")
+        validate = step("workflows/ci-pr.yml", "validate")
         waiver = "- [x] No release note required"
-        revision = {"state": "open", "draft": False, "head": {"sha": "HEAD"}, "base": {"ref": "main"}}
+        revision = {"state": "open", "draft": False, "head": {"sha": "HEAD"},
+                    "base": {"ref": "main"}, "body": waiver}
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "outputs"
 
@@ -477,24 +481,40 @@ class Gate(unittest.TestCase):
                     ["bash", "-e", "-c", script], cwd=SCRIPT.parents[1], check=True,
                     env=dict(os.environ, GITHUB_OUTPUT=str(output), RUNNER_TEMP=scratch,
                              BASE_COMMIT="HEAD", HEAD_COMMIT="HEAD", BASE_REF="main", PR_NUMBER="42",
-                             **env), capture_output=True,
+                             GITHUB_REPOSITORY="owner/repo", PR_DRAFT="false", **env), capture_output=True,
                 )
                 return output.read_text().strip()
 
-            self.assertEqual(run(step("compare"), PREVIOUS_BODY=waiver, PR_BODY="New summary\r\n" + waiver),
-                             "unchanged=true")
-            for old, new in (("", waiver), (waiver.replace("[x]", "[X]"), waiver), (waiver, "")):
-                self.assertEqual(run(step("compare"), PREVIOUS_BODY=old, PR_BODY=new), "")
+            def current(**changes):
+                result = run('gh() { printf "%s" "$LATEST"; }\n' + read, LATEST=json.dumps(revision | changes))
+                return result.removeprefix("body-file=")
 
-            # A push or draft conversion can arrive between comparison and the workflow call.
-            current = 'gh() { echo "$LATEST"; }\n' + step("current")
-            self.assertEqual(run(current, LATEST=json.dumps(revision)), "recheck=true")
+            def recheck(previous, proposed, live, retarget=False):
+                return run(select, PR_BODY_FILE=current(body=live), PREVIOUS_BODY=previous,
+                           PR_BODY=proposed, RETARGET=str(retarget).lower()) == "recheck=true"
+
+            self.assertTrue(recheck("", waiver, waiver))
+            self.assertTrue(recheck(waiver.replace("[x]", "[X]"), waiver, waiver))
+            self.assertTrue(recheck("", waiver, "Later summary\r\n" + waiver))
+            self.assertTrue(recheck(waiver, "", None))
+            self.assertFalse(recheck(waiver, "Summary\n" + waiver, "Summary\n" + waiver))
+            self.assertFalse(recheck("", waiver, None))
+            self.assertFalse(recheck(waiver, "", waiver))
+            self.assertTrue(recheck(waiver, waiver, waiver, retarget=True))
+            self.assertFalse(recheck(waiver, waiver, "", retarget=True))
+
             for change in ({"head": {"sha": "new"}}, {"draft": True},
                            {"base": {"ref": "new-base"}}, {"state": "closed"}):
                 with self.subTest(change=change):
-                    self.assertEqual(run(current, LATEST=json.dumps(revision | change)), "recheck=false")
+                    self.assertEqual(current(**change), "")
             with self.assertRaises(subprocess.CalledProcessError):
-                run("gh() { return 1; }\n" + step("current"))
+                run("gh() { return 1; }\n" + read)
+
+            # The waiver can be withdrawn after routing but before the called workflow starts.
+            run(validate, PR_BODY_FILE=current(), PR_BODY="")
+            for path in (current(body=None), ""):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run(validate, PR_BODY_FILE=path, PR_BODY=waiver)
 
     def test_only_selected_jobs_may_run_and_each_must_pass(self):
         workflow = (SCRIPT.parents[1] / ".github/workflows/ci-pr.yml").read_text()

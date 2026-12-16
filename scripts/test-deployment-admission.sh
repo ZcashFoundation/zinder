@@ -104,7 +104,8 @@ for pattern in 'ready_for_review' 'converted_to_draft' 'PR_DRAFT:' 'draft checks
     --ci-pr-workflow "$temporary_directory/incomplete-preflight.yml"
 done
 
-for pattern in 'workflow_call:' 'cancel-in-progress:' 'if: needs.changes.outputs.packaging_needed'; do
+for pattern in 'workflow_call:' 'cancel-in-progress:' 'if: needs.changes.outputs.packaging_needed' \
+  'uses: ./.github/actions/read-pr-declaration' 'PR_BODY_FILE: ${{ steps.read.outputs.body-file }}'; do
   grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-ci.yml"
   expect_rejected_because "core CI without $pattern" "retain per-PR cancellation" \
     --ci-pr-workflow "$temporary_directory/incomplete-ci.yml"
@@ -115,8 +116,9 @@ for mutation in 's/github.event.pull_request.number || github.run_id/github.run_
   expect_rejected_because "isolated recovery or disruptive metadata edit" "retain per-PR cancellation" \
     --ci-pr-workflow "$temporary_directory/wrong-ci-group.yml"
 done
-for pattern in 'types: [edited]' 'github.event.changes.body.from' 'validate_body "$PR_BODY"' 'steps.current.outputs.recheck' \
-  'needs.declaration.outputs.recheck' 'uses: ./.github/workflows/ci-pr.yml' 'metadata checks' 'needs.checks.result }}" = success'; do
+for pattern in 'types: [edited]' 'github.event.changes.body.from' 'declaration "$latest"' 'steps.current.outputs.recheck' \
+  'uses: ./.github/actions/read-pr-declaration' 'if: steps.read.outputs.body-file' 'if: github.event.changes.base' \
+  'if: needs.declaration.outputs.recheck' 'if: always()' 'uses: ./.github/workflows/ci-pr.yml' 'metadata checks' 'needs.checks.result }}" = success'; do
   grep -Fv "$pattern" "$repository_root/.github/workflows/ci-pr-edits.yml" > "$temporary_directory/incomplete-edits.yml"
   expect_rejected_because "PR edits without $pattern" "retain per-PR cancellation" \
     --ci-pr-workflow "$ci_pr_workflow" --ci-pr-edits-workflow "$temporary_directory/incomplete-edits.yml"

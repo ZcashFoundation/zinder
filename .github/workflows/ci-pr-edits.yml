@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   declaration:
-    if: github.event.changes.body && !github.event.changes.base && !github.event.pull_request.draft
+    if: github.event.changes.base != null || (github.event.changes.body != null && !github.event.pull_request.draft)
     permissions:
       contents: read
       pull-requests: read
@@ -26,56 +26,59 @@ jobs:
         with:
           version: v1.26.0
 
-      - name: Check both release note declarations against the same commits
-        id: compare
+      - name: Read the current pull request
+        id: read
+        uses: ./.github/actions/read-pr-declaration
+
+      - name: Check whether the edit still requires CI
+        id: current
+        if: steps.read.outputs.body-file != ''
         env:
+          PR_BODY_FILE: ${{ steps.read.outputs.body-file }}
           BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
           HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          RETARGET: ${{ github.event.changes.base != null }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PREVIOUS_BODY: ${{ github.event.changes.body.from }}
         run: |
-          validate_body() {
-            local pr_body_file="${RUNNER_TEMP}/pr-body.md"
-            printf '%s\n' "$1" > "$pr_body_file"
-            scripts/validate-changelog.sh pr "$BASE_COMMIT" "$HEAD_COMMIT" "$pr_body_file"
+          set -euo pipefail
+          declaration() {
+            local file="$RUNNER_TEMP/pr-body.md"
+            printf '%s\n' "$1" > "$file"
+            if scripts/validate-changelog.sh pr "$BASE_COMMIT" "$HEAD_COMMIT" "$file" >/dev/null 2>&1; then
+              echo valid
+            else
+              echo invalid
+            fi
           }
-          if validate_body "$PREVIOUS_BODY" >/dev/null 2>&1 && validate_body "$PR_BODY"; then
-            echo 'unchanged=true' >> "$GITHUB_OUTPUT"
+          if [[ "$PR_DRAFT" != true ]]; then
+            # A later prose edit can preserve a waiver that still needs a build.
+            proposed=$(declaration "$PR_BODY")
+            if [[ "$RETARGET" != true && "$proposed" == valid && "$(declaration "$PREVIOUS_BODY")" == valid ]]; then
+              exit 0
+            fi
+            latest=$(<"$PR_BODY_FILE")
+            if [[ "$latest" != "$PR_BODY" && "$proposed" != "$(declaration "$latest")" ]]; then
+              exit 0
+            fi
           fi
-
-      - name: Check for a newer push, retarget, or draft conversion
-        id: current
-        if: steps.compare.outputs.unchanged != 'true'
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
-            jq -er '(.state == "open" and (.draft | not) and
-              .head.sha == env.HEAD_COMMIT and .base.ref == env.BASE_REF)
-              | "recheck=\(.)"' >> "$GITHUB_OUTPUT"
+          echo 'recheck=true' >> "$GITHUB_OUTPUT"
 
   checks:
     needs: declaration
-    if: >-
-      !cancelled() && (github.event.changes.base != null || needs.declaration.outputs.recheck == 'true')
+    if: needs.declaration.outputs.recheck == 'true'
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     uses: ./.github/workflows/ci-pr.yml
 
   # Reusable workflows prefix job names. Keep the same gate name on the PR.
   gate:
     needs: [declaration, checks]
-    name: >-
-      ${{ !github.event.changes.base && needs.declaration.outputs.recheck != 'true' &&
-          needs.declaration.result != 'failure' && 'metadata checks' || github.event.pull_request.draft && 'draft checks' || 'ci gate' }}
-    if: >-
-      always() && (github.event.changes.base != null || needs.declaration.outputs.recheck == 'true' ||
-        needs.declaration.result == 'failure')
+    name: ${{ needs.declaration.outputs.recheck != 'true' && needs.declaration.result != 'failure' && 'metadata checks' || github.event.pull_request.draft && 'draft checks' || 'ci gate' }}
+    if: always() && (needs.declaration.outputs.recheck == 'true' || needs.declaration.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
