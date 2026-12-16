@@ -31,6 +31,7 @@ mod pacing;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroUsize,
     ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -104,9 +105,10 @@ const RUN_INPUTS: usize = 4 * RESOLVE_BATCH_INPUTS;
 /// signal.
 const CREATING_BLOCK_READ_HEIGHTS: usize = 32;
 
-/// Transactions a lookup locates in one read between checks of the
-/// resolver's stop signal, so one batch never reads its locations at once.
-const TRANSACTION_LOCATION_READ_IDS: usize = 512;
+/// Transactions a `RocksDB` lookup locates in one read between checks of
+/// the resolver's stop signal and paces, so one batch never reads its
+/// locations at once on the resolving thread.
+const TRANSACTION_LOCATION_READ_IDS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(511);
 
 /// Kept outputs an eviction visits between paces of a paced resolver.
 const EVICTION_PACE_ENTRIES: usize = 4_096;
@@ -160,6 +162,18 @@ pub trait SpentOutputSource {
         transaction_ids: &[TransactionId],
     ) -> Result<Vec<Option<TransactionLocation>>, Self::Error>;
 
+    /// Most transactions one [`transaction_locations`](Self::transaction_locations)
+    /// call locates, or `None`, the default, to locate a whole batch in one
+    /// call.
+    ///
+    /// A bound suits an engine that reads on the resolving thread: the
+    /// resolver checks its stop signal and paces between the bounded reads.
+    /// An engine whose read is one round trip, such as a remote database,
+    /// keeps the default, so a batch costs one read.
+    fn transaction_location_read_ids(&self) -> Option<NonZeroUsize> {
+        None
+    }
+
     /// Visits the facts of the block at each of `heights`, in request order,
     /// as `None` for a height outside the retained visible chain.
     ///
@@ -198,6 +212,10 @@ impl<S: CanonicalServingRead> SpentOutputSource for ServingSource<'_, S> {
             }
         }
         Ok(())
+    }
+
+    fn transaction_location_read_ids(&self) -> Option<NonZeroUsize> {
+        Some(TRANSACTION_LOCATION_READ_IDS)
     }
 
     fn transaction_locations(
@@ -1036,14 +1054,18 @@ struct CreatingBlockLookup<'run, S> {
 }
 
 impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
-    /// Locates `transaction_ids` a bounded number at a time, or returns
-    /// `None` once the resolver stops between reads.
+    /// Locates `transaction_ids` as many at a time as the source bounds a
+    /// read to, or returns `None` once the resolver stops between reads.
     fn locate(
         &self,
         transaction_ids: &[TransactionId],
     ) -> Result<Option<Vec<Option<TransactionLocation>>>, S::Error> {
+        let read_ids = self
+            .source
+            .transaction_location_read_ids()
+            .map_or(usize::MAX, NonZeroUsize::get);
         let mut locations = Vec::with_capacity(transaction_ids.len());
-        for transaction_ids in transaction_ids.chunks(TRANSACTION_LOCATION_READ_IDS) {
+        for transaction_ids in transaction_ids.chunks(read_ids) {
             if self.stopping.stop_at_checkpoint() {
                 return Ok(None);
             }
@@ -1052,9 +1074,10 @@ impl<S: SpentOutputSource> CreatingBlockLookup<'_, S> {
         Ok(Some(locations))
     }
 
-    /// Reads each of `missing` from the block that created it, locating a
-    /// bounded number of transactions and reading a few blocks at a time,
-    /// and breaks before the next read once the resolver stops.
+    /// Reads each of `missing` from the block that created it, locating
+    /// transactions as many at a time as the source allows and reading a few
+    /// blocks at a time, and breaks before the next read once the resolver
+    /// stops.
     fn read(
         &mut self,
         missing: &[TransparentOutPoint],
@@ -2838,10 +2861,14 @@ mod tests {
     }
 
     /// Serves a block at height 2,000 that spends one output of each of
-    /// `spends` transactions created below the retained floor, and sets
-    /// `stop` during the location read numbered `stop_at`, counting from 1.
+    /// `spends` transactions created below the retained floor.
+    ///
+    /// It locates at most `read_ids` of them per read, as `RocksDB` does, and
+    /// sets `stop` during the location read numbered `stop_at`, counting
+    /// from 1.
     struct LocatingSource {
         spending: CanonicalBlockFacts,
+        read_ids: Option<NonZeroUsize>,
         stop: Arc<AtomicBool>,
         stop_at: usize,
         located: std::cell::RefCell<Vec<usize>>,
@@ -2850,6 +2877,14 @@ mod tests {
     impl LocatingSource {
         fn new(spends: u32) -> Self {
             Self::stopping_at(spends, 1)
+        }
+
+        /// Locates a whole batch per read, as a remote database does.
+        fn in_one_read(spends: u32) -> Self {
+            Self {
+                read_ids: None,
+                ..Self::new(spends)
+            }
         }
 
         fn stopping_at(spends: u32, stop_at: usize) -> Self {
@@ -2862,6 +2897,7 @@ mod tests {
                 .collect::<Vec<_>>();
             Self {
                 spending: spending_block(2_000, 10, &spent),
+                read_ids: Some(TRANSACTION_LOCATION_READ_IDS),
                 stop: Arc::new(AtomicBool::new(false)),
                 stop_at,
                 located: std::cell::RefCell::new(Vec::new()),
@@ -2897,6 +2933,10 @@ mod tests {
             Ok(vec![None; transaction_ids.len()])
         }
 
+        fn transaction_location_read_ids(&self) -> Option<NonZeroUsize> {
+            self.read_ids
+        }
+
         fn visit_blocks_at_heights(
             &self,
             _: &[BlockHeight],
@@ -2911,7 +2951,8 @@ mod tests {
     #[test]
     fn a_batch_locates_its_transactions_in_bounded_reads() -> Result<(), CanonicalStoreError> {
         let range = BlockHeightRange::inclusive(BlockHeight::new(2_000), BlockHeight::new(2_000));
-        let spends = 2 * TRANSACTION_LOCATION_READ_IDS + 7;
+        let read_ids = TRANSACTION_LOCATION_READ_IDS.get();
+        let spends = 2 * read_ids + 7;
 
         let source = LocatingSource::new(u32::try_from(spends).unwrap_or(u32::MAX));
         #[cfg(target_os = "linux")]
@@ -2919,36 +2960,53 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let mut resolver = SpentOutputResolver::new(0);
         let whole = resolver.paced_step(|resolver| resolver.resolve_run(&source, range))?;
-        assert_eq!(TRANSACTION_LOCATION_READ_IDS, 512);
+        assert_eq!(read_ids, 512);
         assert_eq!(whole.records().len(), 1);
         assert_eq!(
             Ok(whole.resolution_counts().below_retained_floor),
             u64::try_from(spends)
         );
-        assert_eq!(
-            *source.located.borrow(),
-            [
-                TRANSACTION_LOCATION_READ_IDS,
-                TRANSACTION_LOCATION_READ_IDS,
-                7
-            ]
-        );
+        assert_eq!(*source.located.borrow(), [read_ids, read_ids, 7]);
 
         let source = LocatingSource::new(u32::try_from(spends).unwrap_or(u32::MAX));
         let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
         let stopped = resolver.resolve_run(&source, range)?;
         assert!(stopped.blocks().is_none());
-        assert_eq!(*source.located.borrow(), [TRANSACTION_LOCATION_READ_IDS]);
+        assert_eq!(*source.located.borrow(), [read_ids]);
 
         // A stop during a later read ends the lookup before the next chunk.
         let source = LocatingSource::stopping_at(u32::try_from(spends).unwrap_or(u32::MAX), 2);
         let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
         let stopped = resolver.resolve_run(&source, range)?;
         assert!(stopped.blocks().is_none());
+        assert_eq!(*source.located.borrow(), [read_ids, read_ids]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_round_trip_source_locates_a_batch_in_one_read() -> Result<(), CanonicalStoreError> {
+        let range = BlockHeightRange::inclusive(BlockHeight::new(2_000), BlockHeight::new(2_000));
+        let spends = 8 * TRANSACTION_LOCATION_READ_IDS.get();
+        let spends_u32 = u32::try_from(spends).unwrap_or(u32::MAX);
+
+        // A PostgreSQL batch of 4,096 transactions costs one read, so one
+        // read transaction and one check of the pinned branch.
+        let source = LocatingSource::in_one_read(spends_u32);
+        let mut resolver = SpentOutputResolver::new(0);
+        let whole = resolver.resolve_run(&source, range)?;
         assert_eq!(
-            *source.located.borrow(),
-            [TRANSACTION_LOCATION_READ_IDS, TRANSACTION_LOCATION_READ_IDS]
+            Ok(whole.resolution_counts().below_retained_floor),
+            u64::try_from(spends)
         );
+        assert_eq!(*source.located.borrow(), [spends]);
+
+        // The resolver still checks its stop signal before that read.
+        let source = LocatingSource::in_one_read(spends_u32);
+        source.stop.store(true, Ordering::Relaxed);
+        let mut resolver = SpentOutputResolver::new(0).with_stop_signal(Arc::clone(&source.stop));
+        let stopped = resolver.resolve_run(&source, range)?;
+        assert!(stopped.blocks().is_none());
+        assert!(source.located.borrow().is_empty());
         Ok(())
     }
 

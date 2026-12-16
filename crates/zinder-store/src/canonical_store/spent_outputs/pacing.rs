@@ -4,13 +4,23 @@
 //! Under contention every unit of CPU time the worker uses since it last
 //! resumed is owed back as seven units of time off the CPU. Time the worker
 //! spent waiting in the run queue during that sample already counts, so the
-//! sleep it owes is seven times its CPU time less that wait, and CPU, queue
-//! wait, and sleep span at least eight times the CPU used. Time spent waiting
-//! on a disk never pays the debt down: it only lowers the share further.
+//! sleep it owes is seven times its CPU time less that wait. Each wait runs
+//! from the instant paired with the sample that charged it, read after the
+//! counters, and the next sample starts from counters read at wake-up, so
+//! no queue wait is credited twice: once by the charge and again by the
+//! deadline. While contention lasts, CPU, queue wait, and sleep therefore
+//! span at least eight times the CPU used. Time spent waiting on a disk
+//! never pays the debt down: it only lowers the share further.
 //!
-//! Two queue delays within 80 ms of awake time start contention, and 16 ms of
-//! awake time without one ends it and drops the debt. The debt is bounded at
-//! 100 ms, so one long stretch of work never stalls the worker for long.
+//! A wait repays the whole debt before the worker resumes, so even a long
+//! stretch of work between checkpoints stays within the share. It sleeps
+//! toward its deadline at most 20 ms at a time and ends early on a stop, and
+//! the debt a stop leaves unpaid carries to the next step.
+//!
+//! Two queue delays within 80 ms of awake time start contention. Contention
+//! ends, and drops any unpaid debt, only after 16 ms of the worker's CPU
+//! time without a queue delay; disk waits and the gaps between steps add no
+//! CPU time, so neither ends it.
 
 use std::{
     thread::ThreadId,
@@ -21,20 +31,23 @@ use parking_lot::Mutex;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(2);
 const CONTENDED_SAMPLE_INTERVAL: Duration = Duration::from_micros(500);
-const QUEUE_DELAY: Duration = Duration::from_micros(150);
+/// Shortest queue delay that can start contention, so a stray preemption in
+/// a short sample does not.
+const ENTRY_QUEUE_DELAY: Duration = Duration::from_micros(150);
+/// Shortest queue delay that renews contention. Contended samples are
+/// short, so a steady share of queueing renews it even when each sample's
+/// delay is below [`ENTRY_QUEUE_DELAY`].
+const RENEWAL_QUEUE_DELAY: Duration = Duration::from_micros(20);
 /// A sample shows CPU demand only when the worker also waited for a CPU at
 /// least this fraction of the time it ran.
 const QUEUE_SHARE_OF_CPU: u32 = 16;
 /// Awake time within which a second queue delay starts contention.
 const ENTRY_INTERVAL: Duration = Duration::from_millis(80);
-/// Awake time without a new queue delay after which contention has ended.
-const EXIT_AWAKE_INTERVAL: Duration = Duration::from_millis(16);
+/// CPU time without a new queue delay after which contention has ended.
+const EXIT_CPU: Duration = Duration::from_millis(16);
 /// Time off the CPU owed per unit of CPU time under contention: one core
 /// divided by the one-eighth share, less the CPU time itself.
 const SLEEP_PER_CPU: u32 = 7;
-/// Most sleep the worker owes at once, so neither a long stretch of work
-/// nor a counter jump stalls it.
-const MAX_OWED: Duration = Duration::from_millis(100);
 /// Longest single sleep, so a stop ends a wait promptly.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -50,14 +63,14 @@ impl BackgroundPacing {
     /// next run such as catching a secondary up, and first waits out the
     /// sleep the previous step still owes.
     pub(super) fn begin_step(&mut self, stopped: impl Fn() -> bool) {
-        let now = Instant::now();
         let schedule = self.schedule.get_mut();
-        schedule.rebase(now, Usage::read());
+        let sample = Sample::read();
+        schedule.rebase(sample);
         self.step = Some(std::thread::current().id());
-        let wait = schedule.settle(now);
-        if !wait.is_zero() {
-            let woke = sleep_until(now + wait, stopped, Instant::now, std::thread::sleep);
-            schedule.wake(now, woke);
+        let from = sample.map_or_else(Instant::now, |sample| sample.at);
+        if let Some(wait) = schedule.settle(from) {
+            sleep_until(wait.until, stopped, Instant::now, std::thread::sleep);
+            schedule.wake(wait, Sample::read());
         }
     }
 
@@ -72,27 +85,22 @@ impl BackgroundPacing {
         // Runs may land on different blocking threads. Charge only CPU used
         // by this step, even when the thread just handled another job.
         if self.step.take() != Some(std::thread::current().id()) {
-            self.schedule
-                .get_mut()
-                .rebase(Instant::now(), Usage::read());
+            self.schedule.get_mut().rebase(Sample::read());
         }
     }
 
     /// Charges the CPU time the run used after its last checkpoint. The
     /// next step waits it out, so the commit is not delayed.
     pub(super) fn end_run(&mut self) {
-        let schedule = self.schedule.get_mut();
-        schedule.charge_tail(Instant::now(), Usage::read());
+        self.schedule.get_mut().charge_tail(Sample::read());
     }
 
     pub(super) fn yield_if_contended(&self, stopped: impl Fn() -> bool) {
-        let now = Instant::now();
-        let wait = self.schedule.lock().delay(now, Usage::read);
-        if wait.is_zero() {
+        let Some(wait) = self.schedule.lock().delay(Instant::now(), Sample::read) else {
             return;
-        }
-        let woke = sleep_until(now + wait, stopped, Instant::now, std::thread::sleep);
-        self.schedule.lock().wake(now, woke);
+        };
+        sleep_until(wait.until, stopped, Instant::now, std::thread::sleep);
+        self.schedule.lock().wake(wait, Sample::read());
     }
 
     /// Whether no step is armed and no run baseline is held.
@@ -141,49 +149,78 @@ impl Usage {
     }
 }
 
+/// The worker's counters and the instant they describe.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    at: Instant,
+    usage: Usage,
+}
+
+impl Sample {
+    /// Reads the counters, then the clock, so a queue delay during the read
+    /// is credited by the counters and never again by a wait timed from
+    /// `at`.
+    fn read() -> Option<Self> {
+        let usage = Usage::read()?;
+        Some(Self {
+            at: Instant::now(),
+            usage,
+        })
+    }
+}
+
+/// A sleep the worker owes, from the sample that charged it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wait {
+    from: Instant,
+    until: Instant,
+}
+
 #[derive(Debug, Default)]
 struct Schedule {
-    /// When the worker last resumed and its counters then.
-    resume: Option<(Instant, Usage)>,
+    /// The counters when the worker last resumed.
+    resume: Option<Sample>,
     /// Time off the CPU charged but not yet taken.
     owed: Duration,
     /// When the worker last waited for CPU, moved later by its own sleeps so
-    /// the entry and exit intervals measure awake time.
+    /// the entry interval measures awake time.
     last_delay: Option<Instant>,
+    /// CPU time charged since the last queue delay while contended.
+    cpu_since_delay: Duration,
     contended: bool,
 }
 
 impl Schedule {
-    fn rebase(&mut self, now: Instant, usage: Option<Usage>) {
-        self.resume = usage.map(|usage| (now, usage));
+    fn rebase(&mut self, sample: Option<Sample>) {
+        self.resume = sample;
     }
 
-    fn delay(&mut self, now: Instant, read: impl FnOnce() -> Option<Usage>) -> Duration {
-        let Some((resume, _)) = self.resume else {
-            return Duration::ZERO;
-        };
+    /// Charges the sample `read` takes once enough time has passed since
+    /// the worker resumed, and returns the wait it owes.
+    fn delay(&mut self, now: Instant, read: impl FnOnce() -> Option<Sample>) -> Option<Wait> {
+        let resume = self.resume?;
         let interval = if self.contended {
             CONTENDED_SAMPLE_INTERVAL
         } else {
             SAMPLE_INTERVAL
         };
-        if now.saturating_duration_since(resume) < interval {
-            return Duration::ZERO;
+        if now.saturating_duration_since(resume.at) < interval {
+            return None;
         }
-        let Some(usage) = read() else {
+        let Some(sample) = read() else {
             *self = Self::default();
-            return Duration::ZERO;
+            return None;
         };
-        self.charge(now, usage);
-        self.settle(now)
+        self.charge(sample);
+        self.settle(sample.at)
     }
 
-    fn charge_tail(&mut self, now: Instant, usage: Option<Usage>) {
+    fn charge_tail(&mut self, sample: Option<Sample>) {
         if self.resume.is_none() {
             return;
         }
-        match usage {
-            Some(usage) => self.charge(now, usage),
+        match sample {
+            Some(sample) => self.charge(sample),
             None => *self = Self::default(),
         }
         self.resume = None;
@@ -192,59 +229,77 @@ impl Schedule {
     /// Charges the CPU time used since the worker resumed, less the time it
     /// waited in the run queue meanwhile. Time on a disk never reduces the
     /// charge.
-    fn charge(&mut self, now: Instant, usage: Usage) {
-        let Some((since, previous)) = self.resume.replace((now, usage)) else {
+    fn charge(&mut self, sample: Sample) {
+        let Some(since) = self.resume.replace(sample) else {
             return;
         };
-        let running = usage.running.saturating_sub(previous.running);
-        let queued = usage.queued.saturating_sub(previous.queued);
-        // A long sample collects stray preemptions even on an idle machine.
-        if queued >= QUEUE_DELAY.max(running / QUEUE_SHARE_OF_CPU) {
-            // The delay fell somewhere in this sample, so only the quiet time
-            // before the sample began can end contention. A single
-            // preemption also occurs on an otherwise idle machine, so it
-            // takes a second delay within the entry interval to start.
-            self.expire_contention(since);
-            self.contended = self.last_delay.is_some();
-            self.last_delay = Some(now);
+        let running = sample.usage.running.saturating_sub(since.usage.running);
+        let queued = sample.usage.queued.saturating_sub(since.usage.queued);
+        let floor = if self.contended {
+            RENEWAL_QUEUE_DELAY
         } else {
-            self.expire_contention(now);
+            ENTRY_QUEUE_DELAY
+        };
+        // A long sample collects stray preemptions even on an idle machine.
+        if queued >= floor.max(running / QUEUE_SHARE_OF_CPU) {
+            // The delay fell somewhere in this sample, so only the awake time
+            // before the sample began counts toward the entry interval. A
+            // single preemption also occurs on an otherwise idle machine, so
+            // it takes a second delay within that interval to start.
+            self.forget_stale_delay(since.at);
+            self.contended |= self.last_delay.is_some();
+            self.last_delay = Some(sample.at);
+            self.cpu_since_delay = Duration::ZERO;
+        } else {
+            self.forget_stale_delay(sample.at);
+            if self.contended {
+                self.cpu_since_delay = self.cpu_since_delay.saturating_add(running);
+                if self.cpu_since_delay >= EXIT_CPU {
+                    self.contended = false;
+                    self.owed = Duration::ZERO;
+                    self.cpu_since_delay = Duration::ZERO;
+                }
+            }
         }
         if self.contended {
             let sample_owed = running.saturating_mul(SLEEP_PER_CPU).saturating_sub(queued);
-            self.owed = self.owed.saturating_add(sample_owed).min(MAX_OWED);
+            self.owed = self.owed.saturating_add(sample_owed);
         }
     }
 
-    /// Returns the sleep owed, to take now.
-    fn settle(&mut self, now: Instant) -> Duration {
-        self.expire_contention(now);
+    /// Returns the wait that repays the whole debt from `from`.
+    fn settle(&mut self, from: Instant) -> Option<Wait> {
         let wait = std::mem::take(&mut self.owed);
-        if self.contended { wait } else { Duration::ZERO }
+        (self.contended && !wait.is_zero()).then(|| Wait {
+            from,
+            until: from + wait,
+        })
     }
 
-    /// Records a sleep that began at `slept_from` and ended at `woke`: the
-    /// next sample starts at the actual wake-up, and the sleep does not count
-    /// toward the awake time that ends contention.
-    fn wake(&mut self, slept_from: Instant, woke: Instant) {
-        if let Some((resume, _)) = &mut self.resume {
-            *resume = woke;
-        }
-        if let Some(last) = &mut self.last_delay {
-            *last += woke.saturating_duration_since(slept_from);
-        }
-    }
-
-    fn expire_contention(&mut self, now: Instant) {
-        let Some(last) = self.last_delay else {
+    /// Records a wait that ended at the `woke` sample. Its deadline already
+    /// absorbed every wake-up delay, so the next sample starts from the
+    /// counters at wake-up, and the sleep does not count toward the awake
+    /// time of the entry interval. A wait a stop cut short still owes the
+    /// rest.
+    fn wake(&mut self, wait: Wait, woke: Option<Sample>) {
+        let Some(woke) = woke else {
+            *self = Self::default();
             return;
         };
-        let quiet = now.saturating_duration_since(last);
-        if self.contended && quiet >= EXIT_AWAKE_INTERVAL {
-            self.contended = false;
-            self.owed = Duration::ZERO;
+        self.resume = Some(woke);
+        self.owed = self
+            .owed
+            .saturating_add(wait.until.saturating_duration_since(woke.at));
+        if let Some(last) = &mut self.last_delay {
+            *last += woke.at.saturating_duration_since(wait.from);
         }
-        if quiet >= ENTRY_INTERVAL {
+    }
+
+    fn forget_stale_delay(&mut self, at: Instant) {
+        if self
+            .last_delay
+            .is_some_and(|last| at.saturating_duration_since(last) >= ENTRY_INTERVAL)
+        {
             self.last_delay = None;
         }
     }
@@ -256,124 +311,178 @@ mod tests {
 
     use super::*;
 
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn us(micros: u64) -> Duration {
+        Duration::from_micros(micros)
+    }
+
     fn usage(running_ms: u64, queued_ms: u64) -> Usage {
         Usage {
-            running: Duration::from_millis(running_ms),
-            queued: Duration::from_millis(queued_ms),
+            running: ms(running_ms),
+            queued: ms(queued_ms),
         }
+    }
+
+    fn sample(at: Instant, usage: Usage) -> Sample {
+        Sample { at, usage }
+    }
+
+    fn length(wait: Option<Wait>) -> Duration {
+        wait.map_or(Duration::ZERO, |wait| wait.until - wait.from)
     }
 
     fn contended(start: Instant) -> Schedule {
         Schedule {
-            resume: Some((start, usage(0, 0))),
-            owed: Duration::ZERO,
+            resume: Some(sample(start, usage(0, 0))),
             last_delay: Some(start),
             contended: true,
+            ..Schedule::default()
         }
     }
 
-    /// Samples at `now` and sleeps exactly the delay owed, returning it.
+    /// Samples at `now` and sleeps exactly the wait owed, without using CPU
+    /// or waiting for one meanwhile, returning the wait.
     fn paced(schedule: &mut Schedule, now: Instant, counters: Usage) -> Duration {
-        let wait = schedule.delay(now, || Some(counters));
-        if !wait.is_zero() {
-            schedule.wake(now, now + wait);
+        let Some(wait) = schedule.delay(now, || Some(sample(now, counters))) else {
+            return Duration::ZERO;
+        };
+        schedule.wake(wait, Some(sample(wait.until, counters)));
+        wait.until - wait.from
+    }
+
+    /// A worker's clock and counters, advanced one sample at a time.
+    struct Worker {
+        schedule: Schedule,
+        start: Instant,
+        now: Instant,
+        counters: Usage,
+    }
+
+    impl Worker {
+        fn new(schedule: Schedule, start: Instant) -> Self {
+            Self {
+                schedule,
+                start,
+                now: start,
+                counters: Usage::default(),
+            }
         }
-        wait
+
+        /// Runs `running`, waits `queued` for a CPU and `blocked` on a disk,
+        /// then sleeps what it owes, returning the sleep.
+        fn work(&mut self, running: Duration, queued: Duration, blocked: Duration) -> Duration {
+            self.counters.running += running;
+            self.counters.queued += queued;
+            self.now += running + queued + blocked;
+            let wait = paced(&mut self.schedule, self.now, self.counters);
+            self.now += wait;
+            wait
+        }
+
+        fn share(&self) -> f64 {
+            self.counters.running.as_secs_f64() / (self.now - self.start).as_secs_f64()
+        }
     }
 
     #[test]
-    fn a_busy_worker_yields_in_place_and_recovers_after_quiet_samples() {
-        let mut schedule = Schedule::default();
+    fn a_busy_worker_yields_in_place_and_recovers_after_quiet_cpu_time() {
         let start = Instant::now();
-        schedule.rebase(start, Some(usage(0, 0)));
-        let mut at = |millis, running, queued| {
-            paced(
-                &mut schedule,
-                start + Duration::from_millis(millis),
-                usage(running, queued),
-            )
-            .as_millis()
-        };
-        assert_eq!(at(0, 0, 0), 0);
-        assert_eq!(at(2, 2, 0), 0);
+        let mut schedule = Schedule::default();
+        schedule.rebase(Some(sample(start, usage(0, 0))));
+        let mut worker = Worker::new(schedule, start);
+        assert!(worker.work(ms(2), ms(0), ms(0)).is_zero());
         // The first queue delay alone is not contention.
-        assert_eq!(at(5, 4, 1), 0);
+        assert!(worker.work(ms(2), ms(1), ms(0)).is_zero());
         // The second within 80 ms is: two milliseconds of CPU owe fourteen,
         // less the millisecond spent in the run queue.
-        assert_eq!(at(8, 6, 2), 13);
-        // The 13 ms sleep is not awake time, so 16 ms of wall time after the
-        // last queue delay does not end contention.
-        assert_eq!(at(24, 8, 2), 14);
-        // 16 ms of awake time after the last queue delay ends it, although
-        // 44 ms of wall time passed.
-        assert_eq!(at(52, 10, 2), 0);
-        assert_eq!(at(56, 14, 2), 0);
+        assert_eq!(worker.work(ms(2), ms(1), ms(0)), ms(13));
+        // Neither the sleep nor a 50 ms disk wait is CPU time, so neither
+        // ends contention.
+        assert_eq!(worker.work(ms(2), ms(0), ms(50)), ms(14));
+        for _ in 0..6 {
+            assert_eq!(worker.work(ms(2), ms(0), ms(0)), ms(14));
+        }
+        assert!(worker.schedule.contended);
+        // 16 ms of CPU time after the last queue delay ends it.
+        assert!(worker.work(ms(2), ms(0), ms(0)).is_zero());
+        assert!(!worker.schedule.contended);
+        assert!(worker.work(ms(4), ms(0), ms(0)).is_zero());
     }
 
     #[test]
-    fn entry_and_exit_use_separate_awake_windows() {
+    fn two_queue_delays_within_80_ms_of_awake_time_start_contention() {
         let start = Instant::now();
-        let ms = Duration::from_millis;
 
-        // Two queue delays 70 ms apart start contention: longer than the
-        // exit window, shorter than the entry window.
+        // Two queue delays 70 ms apart start contention.
         let mut entering = Schedule::default();
-        entering.rebase(start, Some(usage(0, 0)));
-        assert!(
-            entering
-                .delay(start + ms(2), || Some(usage(1, 1)))
-                .is_zero()
-        );
-        assert!(
-            entering
-                .delay(start + ms(40), || Some(usage(20, 1)))
-                .is_zero()
-        );
+        entering.rebase(Some(sample(start, usage(0, 0))));
+        let at = |millis, running, queued| {
+            move || Some(sample(start + ms(millis), usage(running, queued)))
+        };
+        assert!(entering.delay(start + ms(2), at(2, 1, 1)).is_none());
+        assert!(entering.delay(start + ms(40), at(40, 20, 1)).is_none());
         assert_eq!(
-            entering.delay(start + ms(72), || Some(usage(22, 2))),
+            length(entering.delay(start + ms(72), at(72, 22, 2))),
             ms(13)
         );
         assert!(entering.contended);
 
         // Two queue delays more than 80 ms apart do not.
         let mut sparse = Schedule::default();
-        sparse.rebase(start, Some(usage(0, 0)));
-        assert!(sparse.delay(start + ms(2), || Some(usage(1, 1))).is_zero());
-        assert!(
-            sparse
-                .delay(start + ms(84), || Some(usage(20, 1)))
-                .is_zero()
-        );
-        assert!(
-            sparse
-                .delay(start + ms(87), || Some(usage(22, 2)))
-                .is_zero()
-        );
+        sparse.rebase(Some(sample(start, usage(0, 0))));
+        assert!(sparse.delay(start + ms(2), at(2, 1, 1)).is_none());
+        assert!(sparse.delay(start + ms(84), at(84, 20, 1)).is_none());
+        assert!(sparse.delay(start + ms(87), at(87, 22, 2)).is_none());
         assert!(!sparse.contended);
+    }
 
-        // Once contended, 16 ms of awake time without a queue delay ends
-        // contention and drops the debt.
-        let owing = || {
-            let mut schedule = contended(start);
-            schedule.charge_tail(start + ms(5), Some(usage(3, 1)));
-            assert_eq!(schedule.owed, ms(20));
-            schedule
-        };
-        assert_eq!(owing().settle(start + ms(20)), ms(20));
-        let mut exited = owing();
-        assert!(exited.settle(start + ms(21)).is_zero());
-        assert!(!exited.contended);
-        assert!(exited.owed.is_zero());
-        // A queue delay still inside the entry window starts it again.
-        exited.rebase(start + ms(21), Some(usage(3, 1)));
-        assert_eq!(exited.delay(start + ms(24), || Some(usage(4, 2))), ms(6));
-        assert!(exited.contended);
+    #[test]
+    fn disk_waits_and_gaps_between_steps_do_not_end_contention() {
+        let start = Instant::now();
+
+        // A contended sample of 4 ms of CPU and a 20 ms disk wait owes
+        // 28 ms: the disk wait is not CPU time, so contention lasts.
+        let mut schedule = contended(start);
+        assert_eq!(
+            length(schedule.delay(start + ms(24), || Some(sample(start + ms(24), usage(4, 0))))),
+            ms(28)
+        );
+        assert!(schedule.contended);
+
+        // A run's tail stays owed across a slow commit and a long pause
+        // before the next step.
+        let mut schedule = contended(start);
+        schedule.charge_tail(Some(sample(start + ms(5), usage(3, 1))));
+        assert!(schedule.resume.is_none());
+        assert_eq!(schedule.owed, ms(20));
+        let step = start + Duration::from_secs(1);
+        schedule.rebase(Some(sample(step, usage(9, 9))));
+        assert_eq!(length(schedule.settle(step)), ms(20));
+        assert!(schedule.contended);
+
+        // Only 16 ms of CPU time without a queue delay ends contention, and
+        // drops the debt.
+        schedule.charge(Sample {
+            at: step + ms(20),
+            usage: usage(24, 9),
+        });
+        assert!(schedule.contended);
+        assert_eq!(schedule.owed, ms(105));
+        schedule.charge(Sample {
+            at: step + ms(22),
+            usage: usage(25, 9),
+        });
+        assert!(!schedule.contended);
+        assert!(schedule.owed.is_zero());
+        assert!(schedule.settle(step + ms(22)).is_none());
     }
 
     #[test]
     fn an_io_stall_does_not_erase_the_backoff() {
         let start = Instant::now();
-        let ms = Duration::from_millis;
         let mut schedule = contended(start);
         // 2 ms of CPU across 50 ms spent mostly waiting on a disk, with a
         // 1 ms queue delay that renews contention, owes 14 ms less the queue
@@ -388,19 +497,64 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_delay_during_the_counter_read_is_credited_once() {
+        let start = Instant::now();
+        let mut schedule = contended(start);
+        // The worker ran 3 ms, then waited 10 ms for a CPU while reading its
+        // counters, so the sample's instant is 10 ms after the check began.
+        let check = start + ms(3);
+        let read = start + ms(13);
+        let wait = schedule.delay(check, || Some(sample(read, usage(3, 10))));
+        // It owes 21 ms less the 10 ms queued, timed from the read: CPU,
+        // queue wait, and sleep span 24 ms, eight times the CPU used.
+        assert_eq!(
+            wait,
+            Some(Wait {
+                from: read,
+                until: read + ms(11)
+            })
+        );
+    }
+
+    #[test]
+    fn a_steady_share_of_short_queue_delays_keeps_contention() {
+        let start = Instant::now();
+        // Each contended sample runs 500 microseconds and waits 50 for a
+        // CPU: a tenth of its CPU time, below the 150 microseconds that
+        // start contention.
+        let mut worker = Worker::new(contended(start), start);
+        for _ in 0..2_000 {
+            assert_eq!(worker.work(us(500), us(50), Duration::ZERO), us(3_450));
+        }
+        assert!(worker.schedule.contended);
+        assert!(worker.share() <= 1.0 / 8.0, "share {}", worker.share());
+
+        // The same delays do not start contention.
+        let mut schedule = Schedule::default();
+        schedule.rebase(Some(sample(start, usage(0, 0))));
+        let mut idle = Worker::new(schedule, start);
+        for _ in 0..1_000 {
+            assert!(idle.work(ms(2), us(50), Duration::ZERO).is_zero());
+        }
+        assert!(!idle.schedule.contended);
+    }
+
+    #[test]
     fn checkpoints_further_apart_than_the_quiet_interval_still_detect_contention() {
         let start = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.rebase(start, Some(usage(0, 0)));
+        schedule.rebase(Some(sample(start, usage(0, 0))));
         // Each 130 ms sample holds 10 ms of CPU and 10 ms in the run queue.
+        let first = start + ms(130);
         assert!(
             schedule
-                .delay(start + Duration::from_millis(130), || Some(usage(10, 10)))
-                .is_zero()
+                .delay(first, || Some(sample(first, usage(10, 10))))
+                .is_none()
         );
+        let second = start + ms(260);
         assert_eq!(
-            schedule.delay(start + Duration::from_millis(260), || Some(usage(20, 20))),
-            Duration::from_millis(60)
+            length(schedule.delay(second, || Some(sample(second, usage(20, 20))))),
+            ms(60)
         );
     }
 
@@ -408,13 +562,13 @@ mod tests {
     fn stray_preemptions_in_a_long_sample_are_not_contention() {
         let start = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.rebase(start, Some(usage(0, 0)));
+        schedule.rebase(Some(sample(start, usage(0, 0))));
         let mut at = start;
-        for sample in 1..=10 {
-            at += Duration::from_millis(100);
+        for millis in 1..=10 {
+            at += ms(100);
             // 1 ms of queueing for each 30 ms of CPU.
-            let delay = schedule.delay(at, || Some(usage(30 * sample, sample)));
-            assert!(delay.is_zero());
+            let delay = schedule.delay(at, || Some(sample(at, usage(30 * millis, millis))));
+            assert!(delay.is_none());
         }
         assert!(!schedule.contended);
     }
@@ -423,68 +577,104 @@ mod tests {
     fn a_contended_worker_yields_after_half_a_millisecond_of_cpu() {
         let start = Instant::now();
         let mut schedule = contended(start);
-        let running = Duration::from_micros(500);
+        let running = us(500);
         let delay = schedule.delay(start + running, || {
-            Some(Usage {
-                running,
-                queued: Duration::ZERO,
-            })
+            Some(sample(
+                start + running,
+                Usage {
+                    running,
+                    queued: Duration::ZERO,
+                },
+            ))
         });
-        assert_eq!(delay, Duration::from_micros(3_500));
+        assert_eq!(length(delay), us(3_500));
     }
 
     #[test]
-    fn the_debt_is_capped_at_100_ms_and_repaid_in_full() {
+    fn long_samples_repay_their_whole_debt() {
         let start = Instant::now();
-        let ms = Duration::from_millis;
+        // Each sample runs 20 ms and waits 2 ms for a CPU, so it owes 138 ms.
+        let mut worker = Worker::new(contended(start), start);
+        for _ in 0..50 {
+            assert_eq!(worker.work(ms(20), ms(2), Duration::ZERO), ms(138));
+            assert!(worker.schedule.owed.is_zero());
+        }
+        assert!(worker.share() <= 1.0 / 8.0, "share {}", worker.share());
+
+        // A contended stretch of 200 ms of CPU owes 1,350 ms, slept to its
+        // deadline in slices of at most 20 ms.
         let mut schedule = contended(start);
-        // 10 ms of CPU in one stretch, mostly on a disk, owes 69 ms.
-        assert_eq!(paced(&mut schedule, start + ms(60), usage(10, 1)), ms(69));
-        // A contended stretch of 200 ms of CPU owes at most 100 ms.
-        let at = start + ms(400);
-        let wait = schedule.delay(at, || Some(usage(210, 51)));
-        assert_eq!(wait, MAX_OWED);
-        assert!(schedule.owed.is_zero());
-        // The whole capped debt is slept, to its deadline.
+        let at = start + ms(250);
+        let wait = schedule.delay(at, || Some(sample(at, usage(200, 50))));
+        assert_eq!(length(wait), ms(1_350));
         let clock = Cell::new(at);
+        let mut slices = 0;
         let woke = sleep_until(
-            at + wait,
+            at + ms(1_350),
             || false,
             || clock.get(),
-            |slice| clock.set(clock.get() + slice),
+            |slice| {
+                assert!(slice <= CANCEL_POLL_INTERVAL);
+                slices += 1;
+                clock.set(clock.get() + slice);
+            },
         );
-        assert_eq!(woke, at + MAX_OWED);
-        schedule.wake(at, woke);
-        assert_eq!(schedule.last_delay, Some(at + MAX_OWED));
-        // A run's tail is capped the same way.
-        schedule.charge_tail(woke + ms(1), Some(usage(400, 51)));
-        assert_eq!(schedule.owed, MAX_OWED);
-        assert_eq!(schedule.settle(woke + ms(1)), MAX_OWED);
+        assert_eq!(woke, at + ms(1_350));
+        assert_eq!(slices, 68);
     }
 
     #[test]
-    fn a_sleep_overshoot_restarts_the_sample_at_the_wake_up() {
+    fn a_stop_during_a_wait_carries_the_rest_of_the_debt() -> Result<(), &'static str> {
         let start = Instant::now();
-        let ms = Duration::from_millis;
+        let mut schedule = contended(start);
+        let at = start + ms(10);
+        let wait = schedule
+            .delay(at, || Some(sample(at, usage(10, 0))))
+            .ok_or("a contended sample owes a wait")?;
+        assert_eq!(wait.until, at + ms(70));
+        // A stop ends the wait after its first slice.
+        schedule.wake(wait, Some(sample(at + CANCEL_POLL_INTERVAL, usage(10, 0))));
+        assert_eq!(schedule.owed, ms(50));
+        let step = at + ms(500);
+        schedule.rebase(Some(sample(step, usage(10, 0))));
+        assert_eq!(length(schedule.settle(step)), ms(50));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wait_restarts_both_counters_at_the_wake_up() -> Result<(), &'static str> {
+        let start = Instant::now();
         let mut schedule = contended(start);
         let at = start + ms(1);
-        let wait = schedule.delay(at, || Some(usage(1, 0)));
-        assert_eq!(wait, ms(7));
-        // The sleep overshoots its deadline by 5 ms.
-        let woke = at + wait + ms(5);
-        schedule.wake(at, woke);
-        assert_eq!(schedule.resume.map(|(resume, _)| resume), Some(woke));
+        let wait = schedule
+            .delay(at, || Some(sample(at, usage(1, 0))))
+            .ok_or("a contended sample owes a wait")?;
+        assert_eq!(wait.until, at + ms(7));
+        // Each slice woke late, 2 ms in all spent waiting for a CPU, and
+        // the last overshot the deadline by 5 ms. The deadline absorbed it.
+        let woke = wait.until + ms(5);
+        schedule.wake(wait, Some(sample(woke, usage(1, 2))));
+        assert_eq!(schedule.resume.map(|resume| resume.at), Some(woke));
+        assert!(schedule.owed.is_zero());
         // The whole 12 ms asleep is not awake time.
         assert_eq!(schedule.last_delay, Some(start + ms(12)));
         // The next check right after waking reads no counters.
         let mut sampled = false;
-        let delay = schedule.delay(woke + Duration::from_micros(100), || {
+        let delay = schedule.delay(woke + us(100), || {
             sampled = true;
             None
         });
-        assert!(delay.is_zero());
+        assert!(delay.is_none());
         assert!(!sampled);
         assert!(schedule.contended);
+        // The next sample owes its whole 1 ms of CPU: the wake-up delays
+        // already counted toward the deadline and are not credited again.
+        let next = woke + ms(1);
+        assert_eq!(
+            length(schedule.delay(next, || Some(sample(next, usage(2, 2))))),
+            ms(7)
+        );
+        Ok(())
     }
 
     /// Simulates a worker that alternates CPU work and disk reads on a host
@@ -499,9 +689,8 @@ mod tests {
     ) -> ((Duration, Duration), (Duration, Duration)) {
         let start = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.rebase(start, Some(usage(0, 0)));
-        let mut now = start;
-        let mut counters = Usage::default();
+        schedule.rebase(Some(sample(start, usage(0, 0))));
+        let mut worker = Worker::new(schedule, start);
         let mut paced_from = None;
         for unit in 0..units {
             // A long unpaced stretch every hundred units.
@@ -510,32 +699,28 @@ mod tests {
             } else {
                 cpu_per_unit
             };
-            let queued = Duration::from_micros(200);
-            counters.running += cpu;
-            counters.queued += queued;
-            now += cpu + queued + io_per_unit;
-            let wait = paced(&mut schedule, now, counters);
-            now += wait;
+            let wait = worker.work(cpu, us(200), io_per_unit);
             if !wait.is_zero() && paced_from.is_none() {
-                paced_from = Some((counters.running, now));
+                paced_from = Some((worker.counters.running, worker.now));
             }
         }
-        let (running_from, paced_start) = paced_from.unwrap_or((counters.running, now));
+        let (running_from, paced_start) =
+            paced_from.unwrap_or((worker.counters.running, worker.now));
         (
             (
-                counters.running.saturating_sub(running_from),
-                now - paced_start,
+                worker.counters.running.saturating_sub(running_from),
+                worker.now - paced_start,
             ),
-            (counters.running, now - start),
+            (worker.counters.running, worker.now - start),
         )
     }
 
     #[test]
     fn a_contended_worker_stays_within_its_share_and_advances() {
         for (cpu, io) in [
-            (Duration::from_micros(300), Duration::ZERO),
-            (Duration::from_micros(300), Duration::from_millis(3)),
-            (Duration::from_micros(100), Duration::from_millis(20)),
+            (us(300), Duration::ZERO),
+            (us(300), ms(3)),
+            (us(100), ms(20)),
         ] {
             let ((running, wall), (total_running, total_wall)) = simulate(cpu, io, 3_000);
             assert!(!running.is_zero(), "never paced for {cpu:?} and {io:?}");
@@ -548,7 +733,7 @@ mod tests {
             // Pacing adds only the sleep it owes, so the worker keeps at
             // least an eighth of the speed it has with the same I/O.
             let share = total_running.as_secs_f64() / total_wall.as_secs_f64();
-            let unpaced = cpu.as_secs_f64() / (cpu + io + Duration::from_micros(200)).as_secs_f64();
+            let unpaced = cpu.as_secs_f64() / (cpu + io + us(200)).as_secs_f64();
             assert!(
                 share >= unpaced / 8.0,
                 "share {share} below the floor for {cpu:?} and {io:?}"
@@ -560,14 +745,13 @@ mod tests {
     fn an_idle_host_never_delays_the_worker() {
         let start = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.rebase(start, Some(usage(0, 0)));
+        schedule.rebase(Some(sample(start, usage(0, 0))));
         for millis in 1..=1_000 {
             // One isolated preemption a second is not contention.
             let queued = u64::from(millis == 500);
-            let delay = schedule.delay(start + Duration::from_millis(millis * 2), || {
-                Some(usage(millis * 2, queued))
-            });
-            assert!(delay.is_zero());
+            let at = start + ms(millis * 2);
+            let delay = schedule.delay(at, || Some(sample(at, usage(millis * 2, queued))));
+            assert!(delay.is_none());
         }
     }
 
@@ -575,25 +759,29 @@ mod tests {
     fn sparse_checks_and_unavailable_counters_do_not_delay_a_run() {
         let start = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.rebase(start, Some(usage(1, 0)));
+        schedule.rebase(Some(sample(start, usage(1, 0))));
         let mut sampled = false;
-        assert_eq!(
-            schedule.delay(start, || {
-                sampled = true;
-                None
-            }),
-            Duration::ZERO
+        assert!(
+            schedule
+                .delay(start, || {
+                    sampled = true;
+                    None
+                })
+                .is_none()
         );
         assert!(!sampled);
-        let later = start + Duration::from_millis(20);
-        assert_eq!(schedule.delay(later, || Some(usage(2, 2))), Duration::ZERO);
-        assert_eq!(
-            schedule.delay(later + SAMPLE_INTERVAL, || None),
-            Duration::ZERO
+        let later = start + ms(20);
+        assert!(
+            schedule
+                .delay(later, || Some(sample(later, usage(2, 2))))
+                .is_none()
         );
-        assert_eq!(
-            schedule.delay(later + SAMPLE_INTERVAL * 2, || Some(usage(6, 2))),
-            Duration::ZERO
+        assert!(schedule.delay(later + SAMPLE_INTERVAL, || None).is_none());
+        let last = later + SAMPLE_INTERVAL * 2;
+        assert!(
+            schedule
+                .delay(last, || Some(sample(last, usage(6, 2))))
+                .is_none()
         );
         assert!(schedule.resume.is_none());
     }
@@ -602,46 +790,50 @@ mod tests {
     fn changing_workers_does_not_charge_another_jobs_cpu_or_queue_time() {
         let start = Instant::now();
         let mut schedule = Schedule::default();
-        schedule.rebase(start, Some(usage(1, 0)));
-        let _ = schedule.delay(start + SAMPLE_INTERVAL, || Some(usage(2, 1)));
-        schedule.rebase(start + SAMPLE_INTERVAL * 2, Some(usage(500, 300)));
-        let delay = schedule.delay(start + SAMPLE_INTERVAL * 3, || Some(usage(502, 300)));
-        assert!(delay.is_zero());
+        schedule.rebase(Some(sample(start, usage(1, 0))));
+        let first = start + SAMPLE_INTERVAL;
+        let _ = schedule.delay(first, || Some(sample(first, usage(2, 1))));
+        schedule.rebase(Some(sample(start + SAMPLE_INTERVAL * 2, usage(500, 300))));
+        let next = start + SAMPLE_INTERVAL * 3;
+        let delay = schedule.delay(next, || Some(sample(next, usage(502, 300))));
+        assert!(delay.is_none());
         assert!(!schedule.contended);
     }
 
     #[test]
-    fn a_runs_tail_is_owed_to_the_next_step_unless_contention_ended() {
+    fn a_runs_tail_is_owed_to_the_next_step() {
         let start = Instant::now();
         let mut schedule = contended(start);
-        schedule.charge_tail(start + Duration::from_millis(5), Some(usage(3, 1)));
+        schedule.charge_tail(Some(sample(start + ms(5), usage(3, 1))));
         assert!(schedule.resume.is_none());
-        assert_eq!(schedule.owed, Duration::from_millis(20));
-        let mut next = schedule;
-        let step = start + Duration::from_millis(10);
-        next.rebase(step, Some(usage(9, 9)));
-        assert_eq!(next.settle(step), Duration::from_millis(20));
-
-        let mut idle = contended(start);
-        idle.charge_tail(start + Duration::from_millis(5), Some(usage(3, 1)));
-        let later = start + Duration::from_secs(1);
-        idle.rebase(later, Some(usage(9, 9)));
-        assert!(idle.settle(later).is_zero());
-        assert!(!idle.contended);
+        assert_eq!(schedule.owed, ms(20));
+        let step = start + ms(10);
+        schedule.rebase(Some(sample(step, usage(9, 9))));
+        assert_eq!(
+            schedule.settle(step),
+            Some(Wait {
+                from: step,
+                until: step + ms(20)
+            })
+        );
+        assert!(schedule.owed.is_zero());
     }
 
     #[test]
     fn a_step_sets_the_baseline_its_run_continues_on_the_same_thread() {
         let mut pacing = BackgroundPacing::default();
         pacing.begin_step(|| false);
-        let stepped = pacing.schedule.get_mut().resume.map(|(at, _)| at);
+        let stepped = pacing.schedule.get_mut().resume.map(|resume| resume.at);
         pacing.begin_run();
-        assert_eq!(pacing.schedule.get_mut().resume.map(|(at, _)| at), stepped);
+        assert_eq!(
+            pacing.schedule.get_mut().resume.map(|resume| resume.at),
+            stepped
+        );
         assert!(pacing.step.is_none());
         // A run without a step on this thread takes its own baseline.
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(ms(1));
         pacing.begin_run();
-        let rebased = pacing.schedule.get_mut().resume.map(|(at, _)| at);
+        let rebased = pacing.schedule.get_mut().resume.map(|resume| resume.at);
         assert!(stepped.is_none() || rebased > stepped);
     }
 
@@ -667,15 +859,14 @@ mod tests {
         let mut slices = Vec::new();
         // Each slice wakes 3 ms late; the deadline absorbs it.
         let woke = sleep_until(
-            start + Duration::from_millis(100),
+            start + ms(100),
             || false,
             || clock.get(),
             |slice| {
                 slices.push(slice);
-                clock.set(clock.get() + slice + Duration::from_millis(3));
+                clock.set(clock.get() + slice + ms(3));
             },
         );
-        let ms = Duration::from_millis;
         assert_eq!(slices, [ms(20), ms(20), ms(20), ms(20), ms(8)]);
         assert_eq!(woke, start + ms(103));
     }
@@ -687,7 +878,7 @@ mod tests {
         let stopped = Cell::new(false);
         let mut slept = Duration::ZERO;
         let woke = sleep_until(
-            start + MAX_OWED,
+            start + ms(100),
             || stopped.get(),
             || clock.get(),
             |slice| {
