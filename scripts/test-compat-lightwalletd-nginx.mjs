@@ -112,8 +112,8 @@ try {
     request.end(Buffer.alloc(5));
     held.push(request);
   }
-  for (let waited = 0; calls.length < 32 && refused.length === 0; waited++) {
-    assert(waited < 250, "the reader did not receive the held calls");
+  for (let waited = 0; calls.length + refused.length < 32; waited++) {
+    assert(waited < 250, "the reader did not settle the held calls");
     await delay(20);
   }
   assert(calls.length >= 20, `only ${calls.length} streams were admitted`);
