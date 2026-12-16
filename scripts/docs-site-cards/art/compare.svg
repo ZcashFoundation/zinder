@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 540">
+  <defs>
+    <path id="compare-file" d="M0 50Q0 37 15 37H104Q113 37 116 25L120 12Q123 0 136 0H224Q238 0 238 14V364Q238 378 224 378H14Q0 378 0 364Z"/>
+    <g id="compare-marks">
+      <path d="M19 54H219M19 297H219" stroke="#151b1c" stroke-width="2" opacity=".8"/>
+      <rect x="20" y="219" width="198" height="60" fill="url(#ruling)"/>
+      <path d="M22 320H218" stroke="#171e21" stroke-dasharray="3 4" stroke-width="3"/>
+      <path d="M26 344H211" stroke="#242924" stroke-width="12" stroke-dasharray="6 7"/>
+    </g>
+    <g id="compare-tab">
+      <circle cx="211" cy="19" r="6" fill="#312419"/>
+      <circle cx="187" cy="19" r="6" fill="#312419"/>
+      <circle cx="163" cy="19" r="6" fill="#312419"/>
+    </g>
+    <path id="compare-arrow" d="M-78 -17H78L54 -41M78 -17 54 7" fill="none" stroke="#faf8f3" stroke-width="11"/>
+  </defs>
+  <path d="M41 440 548 470 584 430 226 396Z" fill="#121a1f" opacity=".23" filter="url(#soft-shadow)"/>
+  <g transform="translate(61 72) rotate(-8 119 189)">
+    <g stroke="#1d262b" stroke-width="2.2" stroke-linejoin="round">
+      <use href="#compare-file" x="8" y="10" fill="#bdbbb2"/>
+      <use href="#compare-file" x="4" y="5" fill="#f3f1e8"/>
+      <use href="#compare-file" fill="url(#paper)"/>
+    </g>
+    <use href="#compare-tab"/>
+    <use href="#compare-marks"/>
+    <path fill="#131e23" fill-rule="evenodd" d="M60 196 97 85H132L169 196H143L136 171H93L86 196ZM100 149H129L115 102Z"/>
+  </g>
+  <g transform="translate(317 68) rotate(8 119 189)">
+    <g stroke="#622408" stroke-width="2.2">
+      <use href="#compare-file" x="8" y="10" fill="#a33a08"/>
+      <use href="#compare-file" x="4" y="5" fill="#ffc297"/>
+      <use href="#compare-file" fill="url(#orange)"/>
+    </g>
+    <use href="#compare-tab"/>
+    <use href="#compare-marks"/>
+    <path fill="#131e23" fill-rule="evenodd" d="M76 85H130Q165 85 165 115Q165 131 149 139Q170 145 170 166Q170 196 134 196H76ZM102 106V129H128Q140 129 140 117Q140 106 127 106ZM102 150V175H130Q144 175 144 162Q144 150 130 150Z"/>
+  </g>
+  <g transform="translate(307 309)" filter="url(#lift)">
+    <rect x="-114" y="-62" width="228" height="124" rx="62" fill="url(#ink)" stroke="#10171c" stroke-width="2"/>
+    <use href="#compare-arrow"/>
+    <use href="#compare-arrow" transform="rotate(180)"/>
+  </g>
+</svg>

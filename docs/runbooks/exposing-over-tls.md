@@ -1,7 +1,6 @@
 # Exposing over TLS
 
-Zinder can terminate TLS on its lightwalletd-compatible, native query
-(`ChainIndex` and `WalletIndex`), and `ExplorerQuery` gRPC listeners. Use the [NGINX reference](#production-proxy-setup) for a public wallet edge with per-client limits. Keep ops, control, and
+Zinder can terminate TLS on its lightwalletd-compatible, [native query](../reference/integration-surfaces.md#match-your-client-to-the-server), and `ExplorerQuery` gRPC listeners. Use the [NGINX reference](#production-proxy-setup) for a public wallet edge with per-client limits. Keep ops, control, and
 observability ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
 ## Choose a certificate trusted by wallets
@@ -193,6 +192,8 @@ to the browser application's `location.origin` and restart that runtime.
 The NGINX wallet route forwards OPTIONS preflights and gRPC-Web POST
 requests. Check the browser network panel for the allowed origin and a
 successful RPC. Verify that `GetBlockRange` advances the scanned height.
+
+For a [personal wallet server](deploying.md#connect-a-browser-wallet) on Mainnet, point NGINX at `127.0.0.1:9067` on the same host. Keep the ops port `9108` private.
 
 If preflight fails, check `/readyz` first. Compare the browser's `Origin`
 including its port with the configured origin. If ExplorerQuery requires

@@ -1,0 +1,10 @@
+{
+  "name": "zinder-docs-cards",
+  "private": true,
+  "scripts": {
+    "install-browser": "playwright-core install chromium --only-shell"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

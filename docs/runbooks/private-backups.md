@@ -1,5 +1,7 @@
 # Backups and Edge Snapshots
 
+<!-- description: Restore a wallet server from a private backup, or start a new index from a signed snapshot and check it against your node. -->
+
 Use this runbook for two distinct recovery and bootstrap workflows:
 
 | Mechanism | Scope | When to use | Trust & cursor behavior |

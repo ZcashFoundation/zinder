@@ -1,6 +1,6 @@
 //! Validated shielded wire frames retained by one canonical secondary generation.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use parking_lot::RwLock;
 use zinder_core::{BlockHash, BlockHeight, BlockId};
@@ -16,52 +16,149 @@ use super::{
 const MAX_CACHE_BYTES: usize = 5 * 1024 * 1024;
 // Allow for the shared allocation bookkeeping used by Bytes.
 const FRAME_OVERHEAD: usize = 64;
-const BUCKET_BYTES: usize = size_of::<(BlockHeight, CachedLiveTailBlock)>() + 1;
-// Allow for hashbrown's trailing group of replicated control tags.
-const CONTROL_TRAILER_BYTES: usize = 16;
+
+// std's `BTreeMap` uses B = 6: a node holds at most 2 * B - 1 = 11 entries,
+// and after every insertion or removal each node except the root holds at
+// least B - 1 = 5.
+const NODE_CAPACITY: usize = 11;
+const MIN_NODE_LEN: usize = 5;
+const NODE_ALIGN: usize = max_align(
+    align_of::<usize>(),
+    max_align(align_of::<BlockHeight>(), align_of::<CachedLiveTailBlock>()),
+);
+// A leaf holds a parent pointer, its index in the parent and its length (two
+// `u16`s), and arrays of `NODE_CAPACITY` keys and values. Padding each field
+// to the largest alignment bounds the leaf under any field order.
+const LEAF_NODE_BYTES: usize = padded(size_of::<usize>())
+    + padded(2 * size_of::<u16>())
+    + padded(NODE_CAPACITY * size_of::<BlockHeight>())
+    + padded(NODE_CAPACITY * size_of::<CachedLiveTailBlock>());
+// An internal node is a leaf followed by one child pointer per edge.
+const INTERNAL_EDGE_BYTES: usize = (NODE_CAPACITY + 1) * size_of::<usize>();
+
+const fn max_align(left: usize, right: usize) -> usize {
+    if left > right { left } else { right }
+}
+
+const fn padded(bytes: usize) -> usize {
+    bytes.next_multiple_of(NODE_ALIGN)
+}
+
+/// Upper bound on the node memory of a map that holds `len` entries.
+///
+/// Each entry lives in exactly one node. The root holds at least one and
+/// every other node at least `MIN_NODE_LEN`, so the map has at most
+/// `(len - 1) / MIN_NODE_LEN + 1` nodes. Every node but the root is the child
+/// of one internal node, an internal root has at least two children, and any
+/// other internal node at least `MIN_NODE_LEN + 1`, so
+/// `nodes - 1 >= 2 + (MIN_NODE_LEN + 1) * (internal - 1)`. The root stays
+/// allocated after its last entry is removed, so an empty map is charged one
+/// leaf. Insertion only allocates and removal only frees, so the bound for
+/// the larger length covers every intermediate state.
+const fn node_bytes(len: usize) -> usize {
+    let nodes = len.saturating_sub(1) / MIN_NODE_LEN + 1;
+    let internal = (nodes + MIN_NODE_LEN - 2) / (MIN_NODE_LEN + 1);
+    nodes * LEAF_NODE_BYTES + internal * INTERNAL_EDGE_BYTES
+}
+
+// Whether `len` cached frames of `frame_bytes` leave room for one more frame
+// of `charge` bytes.
+const fn fits_new_frame(frame_bytes: usize, len: usize, charge: usize) -> bool {
+    frame_bytes
+        .saturating_add(charge)
+        .saturating_add(node_bytes(len + 1))
+        <= MAX_CACHE_BYTES
+}
+
+const fn frame_charge(payload_len: usize) -> usize {
+    payload_len + EncodedBlock::PREFIX_LEN + FRAME_OVERHEAD
+}
+
+/// Heights one READY generation reads from the live tail, and which of them
+/// no later chain event can replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LiveTailCacheBounds {
+    /// Tip of the admitted sealed segments, whose heights never read the live tail.
+    pub(super) sealed: Option<BlockHeight>,
+    /// Settled tip: cached frames at or below it are immutable.
+    pub(super) settled: BlockHeight,
+    /// Visible tip.
+    pub(super) visible: BlockHeight,
+}
+
+impl LiveTailCacheBounds {
+    fn admits(&self, height: BlockHeight) -> bool {
+        self.sealed.is_none_or(|sealed| height > sealed) && height <= self.visible
+    }
+}
 
 pub(super) struct LiveTailShieldedCache {
-    settled_height: BlockHeight,
-    visible_height: BlockHeight,
+    bounds: LiveTailCacheBounds,
     entries: RwLock<CacheEntries>,
 }
 
 #[derive(Default)]
 struct CacheEntries {
-    blocks: HashMap<BlockHeight, CachedLiveTailBlock>,
+    blocks: BTreeMap<BlockHeight, CachedLiveTailBlock>,
     frame_bytes: usize,
 }
 
 impl CacheEntries {
     fn total_bytes(&self) -> usize {
-        self.frame_bytes + table_bytes(buckets(self.blocks.capacity()))
+        self.frame_bytes + node_bytes(self.blocks.len())
     }
 
-    fn bytes_before_new_frame(&self) -> usize {
-        let capacity = self.blocks.capacity();
-        if self.blocks.len() == capacity {
-            self.frame_bytes + table_bytes(buckets(capacity).saturating_mul(2).max(4))
-        } else {
-            self.total_bytes()
+    /// Makes room for a frame at `height` by displacing the lowest frames
+    /// below it, as long as they are settled. A frame above the settled tip
+    /// is never displaced, so the unsettled window keeps the whole cap, as it
+    /// had before settled frames were cached. Returns whether the frame now
+    /// fits; when it cannot, the cache is left unchanged.
+    fn displace_settled_below(
+        &mut self,
+        height: BlockHeight,
+        charge: usize,
+        settled_height: BlockHeight,
+    ) -> bool {
+        let mut kept_len = self.blocks.len();
+        let mut kept_frame_bytes = self.frame_bytes;
+        let mut displaced_count = 0;
+        for (&cached, entry) in &self.blocks {
+            if fits_new_frame(kept_frame_bytes, kept_len, charge) {
+                break;
+            }
+            if cached >= height || cached > settled_height {
+                return false;
+            }
+            kept_len -= 1;
+            kept_frame_bytes -= entry.charge();
+            displaced_count += 1;
+        }
+        if !fits_new_frame(kept_frame_bytes, kept_len, charge) {
+            return false;
+        }
+        for _ in 0..displaced_count {
+            if let Some((_, displaced)) = self.blocks.pop_first() {
+                self.frame_bytes -= displaced.charge();
+            }
+        }
+        debug_assert_eq!(self.frame_bytes, kept_frame_bytes);
+        true
+    }
+
+    fn remove_through(&mut self, height: BlockHeight) {
+        while let Some(lowest) = self.blocks.first_entry()
+            && *lowest.key() <= height
+        {
+            self.frame_bytes -= lowest.remove().charge();
         }
     }
-}
 
-// The map only inserts, so capacity reflects the bucket count at hashbrown's
-// load limit. Small tables keep one slot empty instead of applying the 7/8 limit.
-fn buckets(capacity: usize) -> usize {
-    match capacity {
-        0 => 0,
-        1..=3 => 4,
-        _ => capacity.saturating_mul(8).div_ceil(7).next_power_of_two(),
-    }
-}
-
-const fn table_bytes(bucket_count: usize) -> usize {
-    if bucket_count == 0 {
-        0
-    } else {
-        bucket_count * BUCKET_BYTES + CONTROL_TRAILER_BYTES
+    fn remove_above(&mut self, height: BlockHeight) {
+        while let Some(highest) = self.blocks.last_entry()
+            && *highest.key() > height
+        {
+            self.frame_bytes -= highest.remove().charge();
+        }
     }
 }
 
@@ -77,6 +174,10 @@ pub(super) struct CachedLiveTailBlock {
 }
 
 impl CachedLiveTailBlock {
+    fn charge(&self) -> usize {
+        self.frame.as_length_prefixed().len() + FRAME_OVERHEAD
+    }
+
     pub(super) fn wire(&self) -> LiveTailShieldedWire<'_> {
         LiveTailShieldedWire {
             block_id: self.block_id,
@@ -90,12 +191,46 @@ impl CachedLiveTailBlock {
 }
 
 impl LiveTailShieldedCache {
-    pub(super) fn new(settled_height: BlockHeight, visible_height: BlockHeight) -> Self {
+    pub(super) fn new(bounds: LiveTailCacheBounds) -> Self {
         Self {
-            settled_height,
-            visible_height,
+            bounds,
             entries: RwLock::default(),
         }
+    }
+
+    /// Carries frames at or below `keep_through` into a generation with
+    /// `bounds`, dropping heights the new generation reads from sealed
+    /// segments. The caller must know that no chain event since these frames
+    /// were admitted replaced a block at or below `keep_through`.
+    pub(super) fn follow(self, bounds: LiveTailCacheBounds, keep_through: BlockHeight) -> Self {
+        let mut entries = self.entries.into_inner();
+        if let Some(sealed) = bounds.sealed {
+            entries.remove_through(sealed);
+        }
+        entries.remove_above(keep_through.min(bounds.visible));
+        debug_assert!(entries.total_bytes() <= MAX_CACHE_BYTES);
+        Self {
+            bounds,
+            entries: RwLock::new(entries),
+        }
+    }
+
+    /// The cached heights, lowest first.
+    #[cfg(test)]
+    pub(super) fn cached_heights(&self) -> Vec<BlockHeight> {
+        self.entries.read().blocks.keys().copied().collect()
+    }
+
+    /// Checks the frame accounting against the entries and the cap.
+    #[cfg(test)]
+    pub(super) fn holds_exact_accounting_within_cap(&self) -> bool {
+        let entries = self.entries.read();
+        let charges = entries
+            .blocks
+            .values()
+            .map(CachedLiveTailBlock::charge)
+            .sum::<usize>();
+        entries.frame_bytes == charges && entries.total_bytes() <= MAX_CACHE_BYTES
     }
 
     pub(super) fn lookup(&self, heights: &[BlockHeight]) -> Vec<Option<CachedLiveTailBlock>> {
@@ -112,15 +247,17 @@ impl LiveTailShieldedCache {
         stored_row_bytes: usize,
     ) -> Result<Option<CachedLiveTailBlock>, CanonicalStoreError> {
         let height = wire.block_id.height;
-        if height <= self.settled_height || height > self.visible_height {
+        if !self.bounds.admits(height) {
             return Ok(None);
         }
         let mut entries = self.entries.write();
         if let Some(entry) = entries.blocks.get(&height) {
             return Ok(Some(entry.clone()));
         }
-        let charge = wire.shielded_payload.len() + EncodedBlock::PREFIX_LEN + FRAME_OVERHEAD;
-        if entries.bytes_before_new_frame() + charge > MAX_CACHE_BYTES {
+        let charge = frame_charge(wire.shielded_payload.len());
+        if !fits_new_frame(entries.frame_bytes, entries.blocks.len(), charge)
+            && !entries.displace_settled_below(height, charge, self.bounds.settled)
+        {
             return Ok(None);
         }
         let entry = CachedLiveTailBlock {
@@ -142,6 +279,8 @@ impl LiveTailShieldedCache {
 
 #[cfg(test)]
 mod tests {
+    use std::{mem::MaybeUninit, ptr::NonNull};
+
     use super::*;
 
     fn wire(height: u32, payload: &[u8]) -> LiveTailShieldedWire<'_> {
@@ -156,14 +295,89 @@ mod tests {
         }
     }
 
+    fn bounds(sealed: u32, settled: u32, visible: u32) -> LiveTailCacheBounds {
+        LiveTailCacheBounds {
+            sealed: Some(BlockHeight::new(sealed)),
+            settled: BlockHeight::new(settled),
+            visible: BlockHeight::new(visible),
+        }
+    }
+
+    fn cached_heights(cache: &LiveTailShieldedCache) -> Vec<u32> {
+        cache
+            .entries
+            .read()
+            .blocks
+            .keys()
+            .map(|height| height.value())
+            .collect()
+    }
+
+    fn assert_exact_accounting(cache: &LiveTailShieldedCache) {
+        let (frame_bytes, charges, total_bytes) = {
+            let entries = cache.entries.read();
+            let charges = entries
+                .blocks
+                .values()
+                .map(CachedLiveTailBlock::charge)
+                .sum::<usize>();
+            (entries.frame_bytes, charges, entries.total_bytes())
+        };
+        assert_eq!(frame_bytes, charges);
+        assert!(total_bytes <= MAX_CACHE_BYTES);
+    }
+
+    fn test_failure(reason: &str) -> CanonicalStoreError {
+        CanonicalStoreError::ArtifactCorrupt {
+            family: crate::ArtifactFamily::CompactBlock,
+            reason: reason.to_owned(),
+        }
+    }
+
+    // The fields of std's `LeafNode` and `InternalNode`, laid out as the
+    // compiler lays out the originals.
+    #[allow(dead_code, reason = "the mirror only measures std's leaf layout")]
+    struct LeafNodeMirror {
+        parent: Option<NonNull<InternalNodeMirror>>,
+        parent_idx: MaybeUninit<u16>,
+        len: u16,
+        keys: [MaybeUninit<BlockHeight>; NODE_CAPACITY],
+        vals: [MaybeUninit<CachedLiveTailBlock>; NODE_CAPACITY],
+    }
+
+    #[repr(C)]
+    #[allow(
+        dead_code,
+        reason = "the mirror only measures std's internal node layout"
+    )]
+    struct InternalNodeMirror {
+        leaf: LeafNodeMirror,
+        edges: [MaybeUninit<NonNull<LeafNodeMirror>>; NODE_CAPACITY + 1],
+    }
+
     #[test]
-    fn descending_tiny_frames_stay_within_cap_as_table_grows() -> Result<(), CanonicalStoreError> {
+    fn node_bound_covers_std_node_layouts() {
+        let leaf = size_of::<LeafNodeMirror>();
+        let internal = size_of::<InternalNodeMirror>();
+        assert!(leaf <= LEAF_NODE_BYTES);
+        assert!(internal <= LEAF_NODE_BYTES + INTERNAL_EDGE_BYTES);
+        // An emptied map keeps its root leaf, and one leaf holds a full node.
+        assert!(node_bytes(0) >= leaf);
+        assert!(node_bytes(NODE_CAPACITY) >= leaf);
+        // The first split leaves two leaves under an internal root.
+        assert!(node_bytes(NODE_CAPACITY + 1) >= 2 * leaf + internal);
+        // A root of one entry over two minimal leaves holds 2 * 5 + 1.
+        assert!(node_bytes(2 * MIN_NODE_LEN + 1) >= 2 * leaf + internal);
+        for len in 1..=100_000 {
+            assert!(node_bytes(len) >= node_bytes(len - 1), "len {len}");
+        }
+    }
+
+    #[test]
+    fn descending_tiny_frames_stay_within_cap() -> Result<(), CanonicalStoreError> {
         const LAST_HEIGHT: u32 = 4_096;
-        let cache = LiveTailShieldedCache::new(BlockHeight::new(0), BlockHeight::new(LAST_HEIGHT));
+        let cache = LiveTailShieldedCache::new(bounds(0, 0, LAST_HEIGHT));
         let payload = [0];
-        let charge = payload.len() + EncodedBlock::PREFIX_LEN + FRAME_OVERHEAD;
-        let mut previous_buckets = 0;
-        let mut growths = 0;
         for height in (1..=LAST_HEIGHT).rev() {
             assert!(
                 cache
@@ -171,17 +385,13 @@ mod tests {
                     .is_some()
             );
             let entries = cache.entries.read();
-            let current_buckets = buckets(entries.blocks.capacity());
-            if current_buckets != previous_buckets {
-                assert_eq!(current_buckets, (previous_buckets * 2).max(4));
-                previous_buckets = current_buckets;
-                growths += 1;
-            }
-            assert_eq!(entries.frame_bytes, entries.blocks.len() * charge);
+            assert_eq!(
+                entries.frame_bytes,
+                entries.blocks.len() * frame_charge(payload.len())
+            );
             assert!(entries.total_bytes() <= MAX_CACHE_BYTES);
             drop(entries);
         }
-        assert!(growths > 1);
         let heights = [
             BlockHeight::new(1),
             BlockHeight::new(LAST_HEIGHT),
@@ -194,45 +404,44 @@ mod tests {
     }
 
     #[test]
-    fn admission_rejects_table_growth_that_would_exceed_the_cap() -> Result<(), CanonicalStoreError>
+    fn admission_rejects_node_growth_that_would_exceed_the_cap() -> Result<(), CanonicalStoreError>
     {
-        let cache = LiveTailShieldedCache::new(BlockHeight::new(0), BlockHeight::new(4));
+        let cache = LiveTailShieldedCache::new(bounds(0, 0, 6));
         let tiny = [0];
-        let tiny_charge = tiny.len() + EncodedBlock::PREFIX_LEN + FRAME_OVERHEAD;
-        // Leave space for three tiny frames in the initial table. Only two
-        // can fit beside the larger frame before inserting requires growth.
+        let tiny_charge = frame_charge(tiny.len());
+        // Fill the cap exactly with one large and four tiny frames. A sixth
+        // frame needs another node and is refused.
+        assert!(node_bytes(6) > node_bytes(5));
         let large = vec![
             0;
             MAX_CACHE_BYTES
-                - table_bytes(4)
-                - 3 * tiny_charge
+                - node_bytes(5)
+                - 4 * tiny_charge
                 - EncodedBlock::PREFIX_LEN
                 - FRAME_OVERHEAD
         ];
         assert!(cache.admit(&wire(1, &large), large.len())?.is_some());
-        for height in [2, 3] {
+        for height in 2..=5 {
             assert!(cache.admit(&wire(height, &tiny), tiny.len())?.is_some());
         }
-        let before = cache.entries.read().total_bytes();
-        assert_eq!(before + tiny_charge, MAX_CACHE_BYTES);
-        assert!(cache.admit(&wire(3, &tiny), tiny.len())?.is_some());
-        assert!(cache.admit(&wire(4, &tiny), tiny.len())?.is_none());
+        assert_eq!(cache.entries.read().total_bytes(), MAX_CACHE_BYTES);
+        assert!(cache.admit(&wire(5, &tiny), tiny.len())?.is_some());
+        assert!(cache.admit(&wire(6, &tiny), tiny.len())?.is_none());
 
-        let entries = cache.entries.read();
-        assert_eq!(entries.blocks.capacity(), 3);
-        assert_eq!(entries.blocks.len(), 3);
-        assert_eq!(entries.total_bytes(), before);
+        assert_eq!(cached_heights(&cache), [1, 2, 3, 4, 5]);
+        assert_eq!(cache.entries.read().total_bytes(), MAX_CACHE_BYTES);
+        assert_exact_accounting(&cache);
         Ok(())
     }
 
     #[test]
     fn admission_charges_large_frames_and_ignores_duplicate_and_out_of_range_heights()
     -> Result<(), CanonicalStoreError> {
-        let cache = LiveTailShieldedCache::new(BlockHeight::new(1), BlockHeight::new(4));
+        let cache = LiveTailShieldedCache::new(bounds(1, 1, 4));
         let payload =
             vec![
                 0;
-                (MAX_CACHE_BYTES - table_bytes(4)) / 2 - EncodedBlock::PREFIX_LEN - FRAME_OVERHEAD
+                (MAX_CACHE_BYTES - node_bytes(2)) / 2 - EncodedBlock::PREFIX_LEN - FRAME_OVERHEAD
             ];
         for height in [1, 5] {
             assert!(
@@ -241,7 +450,7 @@ mod tests {
                     .is_none()
             );
         }
-        assert_eq!(cache.entries.read().total_bytes(), 0);
+        assert!(cache.entries.read().blocks.is_empty());
         for height in [3, 2] {
             assert!(
                 cache
@@ -249,14 +458,172 @@ mod tests {
                     .is_some()
             );
         }
-        assert_eq!(cache.entries.read().total_bytes(), MAX_CACHE_BYTES);
+        let full = cache.entries.read().total_bytes();
+        assert!(full <= MAX_CACHE_BYTES);
         assert!(cache.admit(&wire(2, &payload), payload.len())?.is_some());
+        // Both frames are unsettled, so nothing is displaced for a third.
         assert!(cache.admit(&wire(4, &[0]), 1)?.is_none());
 
-        let entries = cache.entries.read();
-        assert_eq!(entries.blocks.capacity(), 3);
-        assert_eq!(entries.blocks.len(), 2);
-        assert_eq!(entries.total_bytes(), MAX_CACHE_BYTES);
+        assert_eq!(cached_heights(&cache), [2, 3]);
+        assert_eq!(cache.entries.read().total_bytes(), full);
+        assert_exact_accounting(&cache);
+        Ok(())
+    }
+
+    // Three frames of this payload fill the cap.
+    fn third_of_cap() -> Vec<u8> {
+        vec![0; (MAX_CACHE_BYTES - node_bytes(3)) / 3 - EncodedBlock::PREFIX_LEN - FRAME_OVERHEAD]
+    }
+
+    #[test]
+    fn admissions_displace_only_lower_settled_frames() -> Result<(), CanonicalStoreError> {
+        let cache = LiveTailShieldedCache::new(bounds(1, 10, 12));
+        let payload = third_of_cap();
+        for height in [3, 4, 5] {
+            assert!(cache.admit(&wire(height, &payload), 1)?.is_some());
+        }
+        let full = cache.entries.read().total_bytes();
+        assert!(full + frame_charge(payload.len()) > MAX_CACHE_BYTES);
+        // Nothing settled lies below height 2, and height 1 is sealed.
+        assert!(cache.admit(&wire(2, &payload), 1)?.is_none());
+        assert!(cache.admit(&wire(1, &[0]), 1)?.is_none());
+        assert_eq!(cached_heights(&cache), [3, 4, 5]);
+
+        // An unsettled frame displaces the lowest settled frame.
+        assert!(cache.admit(&wire(11, &payload), 1)?.is_some());
+        assert_eq!(cached_heights(&cache), [4, 5, 11]);
+        // A higher settled frame displaces a lower one.
+        assert!(cache.admit(&wire(6, &payload), 1)?.is_some());
+        assert_eq!(cached_heights(&cache), [5, 6, 11]);
+        assert!(cache.admit(&wire(12, &payload), 1)?.is_some());
+        assert!(cache.admit(&wire(7, &payload), 1)?.is_some());
+        assert_eq!(cached_heights(&cache), [7, 11, 12]);
+        // Unsettled frames are never displaced.
+        assert!(cache.admit(&wire(8, &payload), 1)?.is_some());
+        assert!(cache.admit(&wire(9, &payload), 1)?.is_some());
+        assert_eq!(cached_heights(&cache), [9, 11, 12]);
+        assert!(cache.admit(&wire(4, &payload), 1)?.is_none());
+        assert!(
+            cache
+                .admit(&wire(10, &vec![0; 2 * payload.len()]), 1)?
+                .is_none()
+        );
+        assert_eq!(cached_heights(&cache), [9, 11, 12]);
+        assert_exact_accounting(&cache);
+        Ok(())
+    }
+
+    #[test]
+    fn displacement_keeps_the_cache_when_the_frame_cannot_fit() -> Result<(), CanonicalStoreError> {
+        let cache = LiveTailShieldedCache::new(bounds(0, 2, 4));
+        let payload = third_of_cap();
+        for height in [1, 3, 4] {
+            assert!(cache.admit(&wire(height, &payload), 1)?.is_some());
+        }
+        let before = cache.lookup(&[BlockHeight::new(1)]);
+        let frame_bytes = cache.entries.read().frame_bytes;
+        // Displacing the one settled frame below it leaves too little room.
+        let oversized = vec![0; 2 * payload.len()];
+        assert!(cache.admit(&wire(2, &oversized), 1)?.is_none());
+        assert_eq!(cached_heights(&cache), [1, 3, 4]);
+        assert_eq!(cache.entries.read().frame_bytes, frame_bytes);
+        let after = cache.lookup(&[BlockHeight::new(1)]);
+        let (Some(Some(before)), Some(Some(after))) = (before.first(), after.first()) else {
+            return Err(test_failure("a refused admission displaced height 1"));
+        };
+        assert_eq!(
+            before.frame.as_length_prefixed().as_ptr(),
+            after.frame.as_length_prefixed().as_ptr()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn over_cap_ascending_read_displaces_one_frame_per_admission() -> Result<(), CanonicalStoreError>
+    {
+        // Frames large enough that tens of them fill the cap, and the
+        // smallest frames, whose node memory dominates their charge.
+        for (payload_len, settled) in [(64 * 1024, 3_000), (1, 40_000)] {
+            let payload = vec![0; payload_len];
+            let unsettled = [settled + 1, settled + 2];
+            let cache = LiveTailShieldedCache::new(bounds(0, settled, settled + 2));
+            for height in unsettled {
+                assert!(cache.admit(&wire(height, &payload), 1)?.is_some());
+            }
+            let mut filled = false;
+            for height in 1..=settled {
+                let len_before = cache.entries.read().blocks.len();
+                assert!(
+                    cache.admit(&wire(height, &payload), 1)?.is_some(),
+                    "ascending frame {height} is admitted"
+                );
+                let entries = cache.entries.read();
+                assert!(entries.total_bytes() <= MAX_CACHE_BYTES);
+                // Once full, each admission displaces at most one frame.
+                if entries.blocks.len() == len_before {
+                    filled = true;
+                } else {
+                    assert_eq!(entries.blocks.len(), len_before + 1);
+                    assert!(!filled, "the cache shrank and grew again at {height}");
+                }
+                drop(entries);
+            }
+            assert!(filled, "the ascending read filled the cap");
+            assert_exact_accounting(&cache);
+            // Only the lowest settled frames were displaced, so the cache
+            // holds a contiguous settled suffix and every unsettled frame.
+            let heights = cached_heights(&cache);
+            let (kept_settled, kept_unsettled) = heights
+                .split_at_checked(heights.len() - unsettled.len())
+                .ok_or_else(|| test_failure("unsettled frames were displaced"))?;
+            assert_eq!(kept_unsettled, unsettled);
+            assert_eq!(kept_settled.last(), Some(&settled));
+            assert!(kept_settled.windows(2).all(|pair| pair[0] + 1 == pair[1]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn follow_keeps_settled_frames_above_the_new_sealed_tip() -> Result<(), CanonicalStoreError> {
+        let cache = LiveTailShieldedCache::new(bounds(0, 5, 8));
+        let payload = [7; 32];
+        for height in 1..=8 {
+            assert!(
+                cache
+                    .admit(&wire(height, &payload), payload.len())?
+                    .is_some()
+            );
+        }
+        let before = cache.lookup(&[BlockHeight::new(3)]);
+        let followed = cache.follow(bounds(2, 7, 9), BlockHeight::new(5));
+        assert_eq!(cached_heights(&followed), [3, 4, 5]);
+        let after = followed.lookup(&[BlockHeight::new(3)]);
+        let (Some(Some(before)), Some(Some(after))) = (before.first(), after.first()) else {
+            return Err(test_failure("followed cache lost height 3"));
+        };
+        assert_eq!(
+            before.frame.as_length_prefixed().as_ptr(),
+            after.frame.as_length_prefixed().as_ptr()
+        );
+        assert_eq!(
+            followed.entries.read().frame_bytes,
+            3 * frame_charge(payload.len())
+        );
+        assert_exact_accounting(&followed);
+        // The followed generation admits the newly settled and visible heights.
+        for height in [6, 9] {
+            assert!(
+                followed
+                    .admit(&wire(height, &payload), payload.len())?
+                    .is_some()
+            );
+        }
+        assert!(followed.admit(&wire(2, &payload), payload.len())?.is_none());
+        assert_eq!(cached_heights(&followed), [3, 4, 5, 6, 9]);
+        // Following past every frame leaves an empty cache.
+        let emptied = followed.follow(bounds(9, 9, 10), BlockHeight::new(9));
+        assert_eq!(cached_heights(&emptied), Vec::<u32>::new());
+        assert_eq!(emptied.entries.read().frame_bytes, 0);
         Ok(())
     }
 }

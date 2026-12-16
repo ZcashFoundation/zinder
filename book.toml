@@ -1,0 +1,32 @@
+# Use scripts/build-docs-site.sh to stage only public, tracked files.
+[book]
+title = "Zinder"
+description = "Connect a Zcash wallet, build an app, or run the Zinder indexer."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = ".tmp/book"
+create-missing = false
+
+[output.html]
+theme = "book-assets"
+git-repository-url = "https://github.com/ZcashFoundation/zinder"
+edit-url-template = "https://github.com/ZcashFoundation/zinder/edit/main/{path}"
+site-url = "/docs/"
+no-section-label = true
+sidebar-header-nav = true
+additional-css = ["book-assets/docs.css"]
+additional-js = ["book-assets/docs.js"]
+
+[output.html.fold]
+enable = true
+level = 0
+
+[output.html.playground]
+runnable = false
+copyable = false
+
+[output.html.search]
+enable = true
+boost-title = 6

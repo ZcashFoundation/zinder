@@ -8,6 +8,73 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.42.0] - 2026-12-15
+
+**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.
+
+### Release highlights
+
+Zinder 0.42.0 lets wallets check what an indexer serves against a block they already trust. Wallets can verify historical tree states with ZIP 221 history proofs and authenticate shielded compact scans before scanning them. PostgreSQL deployments keep a deep-fork halt across writer restarts and lease takeovers, and their readers refuse to serve while it stands. Several fixes close paths that could serve stale or unsettled data. The release also speeds up secondary catch-up and repeated wallet range reads.
+
+**Links:** [Full changelog](https://github.com/ZcashFoundation/zinder/blob/v0.42.0/CHANGELOG.md) · [All commits (v0.41.1...v0.42.0)](https://github.com/ZcashFoundation/zinder/compare/v0.41.1...v0.42.0)
+
+> [!CAUTION]
+> **Plan downtime and rebuild.** The canonical layout advances to RocksDB schema 9 and PostgreSQL schema 12 on every deployment, even with proofs disabled, and this release refuses stores built by earlier releases. Build a fresh canonical store, rebuild the wallet projection and any Explorer materialized views from it, and keep the previous stores or a matching backup for rollback. PostgreSQL schema 11, which the #1263 and #1281 entries mention, was never released. Build schema 12 directly.
+
+### Impact by role
+
+| Setup | Replace and restart? | Summary |
+| --- | --- | --- |
+| **RocksDB indexer operators** | **Yes, then rebuild** | Canonical schema 9 adds the `light_client_proof` family. Build a new canonical store, then rebuild the wallet projection and Explorer views. |
+| **PostgreSQL operators** | **Yes, then rebuild** | Canonical schema 12 adds `canonical_writer_reorg_halt` and `light_client_proof`. Build a fresh schema, grant the new tables, and switch all roles together. |
+| **Light wallet and lightwalletd clients** | **Yes, restart only** | No contract revision or capability is removed. PostgreSQL readers can now answer `REORG_WINDOW_EXCEEDED` while a deep-fork halt stands. |
+| **Native SDK consumers** | **Only if they bump** | Additive API: the `history-proofs` feature and `ChainIndex::authenticated_scan`, gated on the new `chain.read.*_v1` capabilities. |
+| **Explorer and Cipherscan consumers** | **Yes, then rebuild views** | Views rebuild from the new canonical store. Their schemas are unchanged. |
+
+### What you need to do
+
+#### Change setup first
+
+- **Back up and rebuild:** keep the previous canonical store, wallet projection and Explorer materialized views. The new release refuses older stores instead of migrating them.
+- **Decide on proofs before you build:** set `storage.light_client_proofs = true` on the writer to serve history proofs and consensus headers. Add `storage.full_blocks = true` to serve authenticated scans. Both settings require a store built from genesis and cannot be changed without another rebuild.
+- **PostgreSQL:** on a least-privilege deployment, grant the writer `SELECT`, `INSERT`, and `UPDATE` on `canonical_writer_reorg_halt` and each reader `SELECT`. Include `light_client_proof` in the writer's and readers' canonical table grants. Drain traffic and switch the writer and every reader together.
+- **Wallet edge:** the reference proxy template now uses NGINX instead of Caddy. Set the hostname, certificate paths, and loopback ports before loading it. Configure HTTP/3 separately.
+
+#### Update integrations
+
+- **Native clients:** check for `chain.read.history_proof_v1`, `chain.read.consensus_header_v1`, or `chain.read.compact_block_witnesses_v1` before requesting proofs, consensus headers, or authenticated scans.
+- **Readers of PostgreSQL endpoints:** treat `REORG_WINDOW_EXCEEDED` as a temporary refusal that clears once the writer confirms or replaces its tip.
+
+### Notable changes
+
+- **Light-client verification:** historical tree states verify against a trusted block through ZIP 221 history proofs, and authenticated compact scans check shielded payments and spends before a wallet scans them.
+- **PostgreSQL safety:** a deep-fork halt survives writer restarts and lease takeovers, and readers refuse requests and end open streams while it stands.
+- **Fail-closed reads:** unsettled tree states are confirmed against a replaced PostgreSQL tip, encoded compact ranges refuse sealed gaps and report a lowered tip as `OUT_OF_RANGE`, and a stored header mismatch fails only proof and header requests while intact blocks stay readable.
+- **Performance:** secondary catch-up validates only new settled segment index rows, the live-tail cache keeps settled frames across tip-only catch-ups, and wallet projection drains reuse one value buffer.
+- **Documentation:** the Zinder site gathers the landing page, wallet connection guide, operator handbook, and indexer comparison.
+
+### Added
+
+- Wallets can verify historical tree states against an independently trusted block with the Rust SDK’s `history-proofs` feature. Set `storage.light_client_proofs = true` before indexing from genesis to serve proofs. Rebuild the canonical store and dependent projections for RocksDB schema 9 or PostgreSQL schema 12, even with proofs disabled. PostgreSQL schema 12 includes the deep-fork halt from schema 11. Build directly to schema 12, then drain traffic and switch all roles together. Retain the previous binaries and matching stores for rollback. ([#1307](https://github.com/ZcashFoundation/zinder/pull/1307))
+- Wallets can call `ChainIndex::authenticated_scan` with an independently trusted later block to check shielded payments and spends before scanning. To serve these requests, enable both `storage.full_blocks` and `storage.light_client_proofs` when indexing from genesis. Existing compact reads are unchanged. ([#1344](https://github.com/ZcashFoundation/zinder/pull/1344))
+- The Zinder site brings the landing page, wallet connection guide, operator handbook, and indexer comparison together. ([#1350](https://github.com/ZcashFoundation/zinder/pull/1350))
+
+### Changed
+
+- PostgreSQL canonical schema 11 keeps a deep-fork halt across restarts and lease takeovers. Earlier 0.x layouts and schema 11 require matching binaries. Build a fresh schema and dependent projections. Grant SELECT, INSERT, and UPDATE on `canonical_writer_reorg_halt` to the writer and SELECT to readers. Schedule downtime to drain traffic and switch all roles together. Retain the old schema, segment blobs, and projections to roll back with the previous binaries. RocksDB stores are unchanged. ([#1263](https://github.com/ZcashFoundation/zinder/pull/1263))
+- A canonical secondary's catch-up now compares the settled segment index rows it already admitted with the entries it holds and fully validates only the rows added after them, falling back to the whole-index check when any held row changed or is missing. Admission, refusals, and errors are unchanged. ([#1353](https://github.com/ZcashFoundation/zinder/pull/1353))
+- The public wallet proxy template now uses NGINX in place of Caddy. Set the hostname, certificate paths, and loopback ports before loading it. The template serves HTTP/2 and requires separate configuration for HTTP/3. ([#1356](https://github.com/ZcashFoundation/zinder/pull/1356))
+- The wallet projection's sorted-record drains reuse one value buffer per drain instead of allocating one per record, and the address-transaction drain holds its canonical value on the stack. Memory budgets, run formats, validators, and exported evidence are unchanged. ([#1357](https://github.com/ZcashFoundation/zinder/pull/1357))
+- The live-tail shielded cache now keeps settled-but-unsealed frames across tip-only catch-ups within its existing 5 MiB cap, evicting the lowest settled frames first. Repeated wallet range reads over that window avoid RocksDB MultiGets and row hashing. ([#1360](https://github.com/ZcashFoundation/zinder/pull/1360))
+
+### Fixed
+
+- PostgreSQL ChainIndex, lightwalletd compatibility, and Explorer readers refuse requests with `REORG_WINDOW_EXCEEDED` while a recorded deep-fork halt stands. Open chain and mempool streams end with that reason. Serving resumes after the writer clears the halt. Use the schema 11 rebuild in #1263, including dependent projections. Grant SELECT on `canonical_writer_reorg_halt` to readers and SELECT, INSERT, and UPDATE to the writer. Schedule downtime to switch all roles together. For rollback, use the previous binaries with their matching schema, segment blobs, and projections. ([#1281](https://github.com/ZcashFoundation/zinder/pull/1281))
+- On PostgreSQL, an unpinned tree-state read above the settled tip now confirms the serving pair's snapshot before answering from its cache or a joined replay, so a replaced tip cannot serve pre-reorg state. Settled heights keep the fast path, and a replayed state is cached only after its epoch is confirmed. ([#1358](https://github.com/ZcashFoundation/zinder/pull/1358))
+- Ascending encoded compact-block ranges now refuse a sealed height with no settled segment instead of serving an unpruned live-tail row. A chunk whose read sees a lowered tip now ends OUT_OF_RANGE at the epoch actually read, not NOT_FOUND. ([#1359](https://github.com/ZcashFoundation/zinder/pull/1359))
+- On RocksDB and PostgreSQL, a mismatch in separately stored header fields now fails the proof or header request while keeping intact blocks and transactions readable. This fix uses the same storage layout and requires no downtime or extra rebuild. To roll it back, redeploy the previous binary for that schema. ([#1361](https://github.com/ZcashFoundation/zinder/pull/1361))
+
+
 ## [0.41.1] - 2026-12-15
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.

@@ -1,7 +1,0 @@
-kind: changed
-body: A canonical secondary's catch-up now compares the settled segment index rows it already admitted with the entries it holds and fully validates only the rows added after them, falling back to the whole-index check when any held row changed or is missing. Admission, refusals, and errors are unchanged.
-time: 2026-12-15T18:46:04Z
-custom:
-    Bump: patch
-    PR: "1353"
-    Upgrade: compatible

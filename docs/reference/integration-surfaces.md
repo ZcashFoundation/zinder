@@ -1,108 +1,35 @@
-# Integration surfaces
+<a id="integration-surfaces"></a>
 
-This page tells you how to connect a client to Zinder: which endpoint to use, the smallest working call, and what the client must handle. It is for wallet, SDK, and backend developers. To match Zinder to your product, read [Use cases](../use-cases.md) and [Indexer comparison](indexer-comparison.md).
+# Choose a client API
+
+<!-- description: Choose between the lightwalletd API, native Zinder services, and explorer queries. Match your client to the version your server runs. -->
+
+If you have a lightwalletd wallet, [connect to a public server](public-endpoints.md) and try a Testnet request. If you need native wallet or explorer queries, [run your own server](../runbooks/deploying.md). The [Rust quickstart](#quickstart) shows a complete native client.
+
+## Match your client to the server
+
+Use `ChainIndex` for blocks, events, mempool queries, and broadcasts. Use `WalletIndex` for transparent address history and to find which transaction spent an output.
+
+[Generate bindings](#generate-bindings-from-a-pinned-release) from the release your server runs. Check `ServerInfo` for the network, contract revision, and [capabilities](capabilities.md#native-index-capabilities) your app needs.
 
 ## Choose a path
 
-You make two independent choices: which protocol your client speaks, and which Zcash network it reads.
+Pick the protocol your client speaks and the network it needs. The [use cases](../use-cases.md) cover payment tracking, faucets, explorers, and wallet tests.
 
 ### Choose a protocol
 
-Zinder serves two wallet protocols on separate endpoints. A client speaks one of them.
+| Your client | Use | Mainnet Compose port |
+| --- | --- | --- |
+| Lightwalletd wallet or SDK | [`CompactTxStreamer`](#lightwalletd-clients) | `9067` |
+| App or backend that needs a consistent chain snapshot or resumable events | [`ChainIndex` and `WalletIndex`](#native-grpc-clients) or [`zinder-client` in Rust](#rust-applications) | `9102` |
+| Explorer or analytics backend | [`ExplorerQuery` and `ChainIndex`](#explorer-and-analytics-backends) | `9068` and `9102` |
+| Cipherscan frontend | [REST and WebSocket](../architecture/cipherscan-adapter.md) | `9070` |
 
-- **You have a lightwalletd wallet or SDK.** Keep it. It speaks `CompactTxStreamer`, and `zinder-compat-lightwalletd` serves that protocol unchanged.
-- **You are writing a new client.** Use the native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` API, served by `zinder-query`. It adds reads pinned to one chain snapshot and a resumable event stream, which [Use cases](../use-cases.md) describes for wallets, backends, and payment tracking. The Rust `zinder-client` crate is a typed wrapper over this same API, so it needs a native endpoint.
+Browsers can use [lightwalletd](#browser-wallets) and [native APIs](#browser-clients-for-the-native-apis) over gRPC-Web on the same ports. A [server-side wallet](#server-side-wallets) also needs a wallet library to scan notes and sign transactions.
 
-| You have | Use | Service | Compose port |
-| --- | --- | --- | --- |
-| An existing lightwalletd client or SDK | `CompactTxStreamer` | `zinder-compat-lightwalletd` | 9067 |
-| A browser wallet using lightwalletd | gRPC-Web on the same `CompactTxStreamer` endpoint | `zinder-compat-lightwalletd` | 9067 |
-| A new native application or backend | Native `zinder.v1.chain.ChainIndex` and `zinder.v1.wallet.WalletIndex` gRPC | `zinder-query` | 9102 |
-| A new browser wallet or dashboard | gRPC-Web on the configured native query or `ExplorerQuery` listener | `zinder-query` or `zinder-explorer` | 9102 or 9068 |
-| A Rust application | The `zinder-client` crate over `ChainIndex` and `WalletIndex` | `zinder-query` | 9102 |
-| An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, through `zinder-client`'s `ExplorerIndex` in Rust, plus `ChainIndex` | `zinder-explorer` (`--preset explorer`) | 9068 |
-| A Cipherscan frontend | Cipherscan-compatible REST and WebSocket | `zinder-compat-cipherscan` (`--preset explorer`) | 9070 |
-| A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-query` | 9102 |
-| A wallet SDK test suite | `DarksideStreamer` plus `CompactTxStreamer` | `zinder dev darkside` | Not in Compose (`127.0.0.1:9067` by default) |
+For [wallet privacy](wallet-privacy.md), configure the sync route and private lookups separately. A wallet can use [an OHTTP gateway](../runbooks/oblivious-http-gateway.md) for lightwalletd and [a PIR service](../runbooks/private-wallet-lookup.md) for supported lookups.
 
-A wallet that supports private information retrieval (PIR) can [select a
-private query server separately](../runbooks/private-wallet-lookup.md)
-and keep using `CompactTxStreamer` for sync.
-
-All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports. To test a wallet SDK against a scripted in-memory chain with no node, see [Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
-
-#### Generate bindings from a pinned release
-
-Pin a Zinder tag and record it, with your generator versions, in your build.
-Each release publishes `zinder-api-docs-<tag>.tar.gz`. Download the archive and
-its signed checksum manifest in an empty directory. Replace `vX.Y.Z` with your
-chosen tag. These commands use GitHub CLI, Cosign, and `sha256sum`.
-
-```bash
-tag=vX.Y.Z
-archive="zinder-api-docs-${tag}.tar.gz"
-gh release download "$tag" --repo ZcashFoundation/zinder \
-  --pattern "$archive" \
-  --pattern SHA256SUMS \
-  --pattern SHA256SUMS.sigstore.json
-cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/${tag}" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  SHA256SUMS &&
-  awk -v asset="$archive" '$2 == asset' SHA256SUMS | sha256sum --check --strict
-```
-
-After verification succeeds, extract the archive and run Buf from its root.
-The included generation template uses the `protoc` on your `PATH` to generate
-Python message bindings for all schemas. Zinder CI uses Buf 1.75.0 and
-protoc 36.2.
-
-```bash
-mkdir contract
-tar -xzf "$archive" -C contract
-cd contract
-buf build
-buf generate
-```
-
-For example, install `grpcio-tools` at your project's pinned version in a
-Python environment. Generate the `ChainIndex` and `WalletIndex` clients and
-their messages from the extracted archive.
-
-```bash
-mkdir -p gen/grpc-python
-python -m grpc_tools.protoc -I proto \
-  --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
-  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
-  proto/zinder/v1/wallet/wallet.proto
-```
-
-For other languages, pin the Protobuf and gRPC plugins in your own template
-and pass it to `buf generate --template`. Use `--path proto/zinder` to limit
-generation to native Zinder. With `protoc`, use `-I proto` for native Zinder,
-`-I proto/compat/lightwalletd` for lightwalletd, `-I proto/compat/darkside` for
-Darkside, and `-I proto/external/zebra` for Zebra. When compiling multiple
-schema families together, list the vendored include paths before `-I proto`.
-
-`darkside.proto` is a commit-pinned schema for wallet test drivers. It shares
-lightwalletd's `cash.z.wallet.sdk.rpc` package and imports its `service.proto`,
-so pass both compatibility include paths when generating Darkside bindings.
-Keep `LICENSE`, `UPSTREAM.md`, and `COMMIT` alongside any vendored schemas you
-redistribute, plus `VERSION` for lightwalletd and Zebra.
-
-The archive includes `zinder.contract.descriptor.bin` for native and vendored
-schemas and `zinder.v1.descriptor.bin` for native-only tooling. For an upgrade,
-verify and extract the new tag into a separate directory. From the new
-directory, compare the full descriptors.
-
-```bash
-buf breaking zinder.contract.descriptor.bin \
-  --against ../old-contract/zinder.contract.descriptor.bin --config buf.yaml
-```
-
-Regenerate with your pinned tools, review the generated changes and release
-notes, and test against the server versions you support. Check `ServerInfo`
-capabilities before using newly added native behavior.
+For wallet SDK tests, [run Darkside](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci) on a scripted chain with no node. It uses `127.0.0.1:9067` by default.
 
 ### Choose a network
 
@@ -115,9 +42,9 @@ Regtest is a private chain for local development and exists only on a Zinder you
 
 ### Endpoints
 
-Use the endpoint that matches both choices. On your own deployment, that is the Compose port from the protocol table. Compose adds 10000 to each port on Testnet and 20000 on Regtest. [Deploying Zinder](../runbooks/deploying.md) starts a deployment beside your own node.
+The [two-container Compose deployment](../runbooks/deploying.md#processes-and-canonical-ports) publishes the ports above on loopback. Add 10000 on Testnet or 20000 on Regtest. The [personal wallet server](../runbooks/deploying.md#personal-node-compose) uses `9067` on loopback. Check with your operator for other deployments.
 
-The Zcash Foundation also runs public Mainnet and Testnet lightwalletd endpoints. [Public endpoints](public-endpoints.md) lists the hosts and how to retry against them. The Foundation hosts no native `ChainIndex`, `WalletIndex`, or `ExplorerQuery` endpoint.
+The Foundation’s [public endpoints](public-endpoints.md) serve lightwalletd only. To build your own client bindings, use the [protocol files from a pinned release](#generate-bindings-from-a-pinned-release).
 
 ## What every client must handle
 
@@ -133,10 +60,10 @@ issuance, HTTP/3, and per-client request-rate limits.
 
 **Readiness.** A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`. Retry with backoff. A request that fails with `REORG_WINDOW_EXCEEDED` cannot succeed until an operator repairs the indexer; stop creating spends against it. [Readiness](readiness.md) lists the causes.
 
-**Capability discovery.** On connect, call `ServerInfo` and check three things:
+**Native capability discovery.** When connecting to a native endpoint, call `ServerInfo` and check the following.
 
 1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
-2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 17 or later.
+2. `contract_revision` meets your client’s minimum. The Rust client accepts revision 20 or later. Check capabilities before using newer methods.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
 On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `ChainIndex` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
@@ -149,21 +76,21 @@ On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECON
 
 ## Lightwalletd clients
 
-Point the client's server address at the compatibility endpoint. Both wallet and light-wallet serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. When the operator sets [`compat.grpc_reflection = false`](configuration.md#public-status-and-reflection), or a proxy does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
+On a local Zinder with default gRPC reflection, ask the server which network it serves. The public servers have reflection turned off. To call one, [pass the local protocol files to `grpcurl`](public-endpoints.md#read-the-latest-block-on-testnet).
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
   cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
 ```
 
-Wallet and light-wallet endpoints answer with `"taddrSupport": true`. Light-wallet forwards selected wallet calls, so a node outage can interrupt those calls while the endpoint still serves local data. See [Lightwalletd compatibility](lightwalletd-compatibility.md) for method behavior and [During a node outage](readiness.md#during-a-node-outage) for retry conditions. A named wallet is supported once it passes end-to-end certification, as the [claim boundary](lightwalletd-compatibility.md#claim-boundary) states.
+Check that `chainName` is `main` for Mainnet or `test` for Testnet. Wallet and light-wallet endpoints answer with `"taddrSupport": true`. Light-wallet forwards selected wallet calls, so a node outage can interrupt those calls while the endpoint still serves local data. See [Lightwalletd compatibility](lightwalletd-compatibility.md) for method behavior and [During a node outage](readiness.md#during-a-node-outage) for retry conditions. A named wallet is supported once it passes end-to-end certification, as the [claim boundary](lightwalletd-compatibility.md#claim-boundary) states.
 
 ### Browser wallets
 
-Give your browser wallet the same HTTPS lightwalletd URL as a native wallet. The operator [enables your wallet site's origin](../runbooks/exposing-over-tls.md#enable-browser-clients) on that endpoint. For example, once your application has initialized WebZjs, read the Testnet tip using your operator's Testnet URL:
+After initializing WebZjs, read the Testnet tip from the Foundation’s public server. On a self-hosted server, [allow your app’s origin](../runbooks/exposing-over-tls.md#enable-browser-clients) first.
 
 ```javascript
-const wallet = new WebWallet("test", "https://lightwalletd.example.org", 1, 1);
+const wallet = new WebWallet("test", "https://testnet.lwd.zfnd.org", 1, 1);
 const tip = await wallet.get_latest_block();
 ```
 
@@ -206,7 +133,9 @@ grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
   zinder.v1.chain.ChainIndex/CompactBlocksInRange
 ```
 
-It also serves `grpc.health.v1.Health`, which agrees with `/readyz`; see [gRPC health](readiness.md#grpc-health). The Foundation's [public endpoints](public-endpoints.md) serve neither reflection nor health.
+Check `info.common.network` and `info.common.contractRevision` in the first reply. The second call returns one header for the snapshot, then ten items at heights 1 through 10.
+
+The listener also serves [gRPC health](readiness.md#grpc-health). The Foundation’s [public endpoints](public-endpoints.md) serve neither reflection nor health.
 
 To generate a client, vendor the `.proto` files from `crates/zinder-proto/proto/` and keep the `zinder/v1/...` layout. The files import nothing outside this set.
 
@@ -233,14 +162,16 @@ Opening the TCP and TLS connection also has a 10-second limit. The client then s
 
 ### Quickstart
 
-This quickstart builds a small program that connects to a native endpoint, confirms the server and its network, and prints the chain tip from one pinned snapshot. You need Rust 1.100 or later and the address of a `zinder-query` endpoint.
+This program checks the server’s network and prints the chain tip from one snapshot. You need Rust 1.100 or later and a native server built from the same checkout. The personal Compose file and public servers expose only lightwalletd.
+
+Start in the directory containing your `zinder` checkout. Use the local client so the example and server share the same protocol.
 
 1. Create the project and add the client and an async runtime:
 
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add 'zinder-client@=0.37.1'
+   cargo add zinder-client --path ../zinder/crates/zinder-client
    cargo add tokio --features macros,rt-multi-thread
    ```
 
@@ -286,13 +217,13 @@ This quickstart builds a small program that connects to a native endpoint, confi
    }
    ```
 
-3. Run it with the endpoint and the network you expect it to serve. The Zcash Foundation does not host a native endpoint, so run Zinder with the `wallet` preset yourself. Against a Zinder you run with the [Compose quickstart](../runbooks/deploying.md#quickstart-with-docker-compose) on Testnet:
+3. Pass the address of your native listener and the network you expect. For a local `wallet` server on the [Testnet Compose ports](../runbooks/deploying.md#processes-and-canonical-ports), run this command.
 
    ```bash
    cargo run -- http://127.0.0.1:19102 testnet
    ```
 
-   The program prints the server identity and three values from one snapshot. The placeholders stand for the server's own values:
+   Check the network and contract revision in the first line. The epoch ID and both heights come from one snapshot.
 
    ```text
    zinder-query <version> on ZcashTestnet, contract revision <revision>
@@ -352,7 +283,9 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 
 ### Beyond the quickstart
 
-- `ChainIndex` holds every read and live endpoint call. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
+To check wallet data against a later block you trust, enable the Rust SDK’s `history-proofs` feature and check the server’s [proof capabilities](capabilities.md#native-index-capabilities). Use [`verified_tree_state_at`](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) for a historical tree state or [`authenticated_scan`](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) for shielded payments and spends.
+
+- Use `ChainIndex` for chain reads and live updates. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
 - `compact_blocks_in_range` accepts any range inside retained history.
   - With `chain.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
   - Without that capability, a request wider than 1,000 blocks fails closed with `IndexerError::FailedPrecondition`.
@@ -465,3 +398,75 @@ To read several answers from one chain state, call `explorer.snapshot_at(epoch)`
 ## Server-side wallets
 
 Pair `zinder-client` with a wallet library. Zinder serves chain reads, chain events, mempool state, and broadcast. Your process keeps keys, trial decryption, note and account state, transaction building, and proving. Zinder never receives viewing or spending keys.
+
+## Generate bindings from a pinned release
+
+Pin a Zinder tag and record it, with your generator versions, in your build.
+Each release publishes `zinder-api-docs-<tag>.tar.gz`. Download the archive and
+its signed checksum manifest in an empty directory. This example uses a
+signed-in GitHub CLI, Cosign, and `sha256sum`. Set `tag` to the release you run.
+
+```bash
+read -r -p "Zinder release tag: " tag
+archive="zinder-api-docs-${tag}.tar.gz"
+gh release download "$tag" --repo ZcashFoundation/zinder \
+  --pattern "$archive" \
+  --pattern SHA256SUMS \
+  --pattern SHA256SUMS.sigstore.json
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/${tag}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS &&
+  awk -v asset="$archive" '$2 == asset' SHA256SUMS | sha256sum --check --strict
+```
+
+After verification succeeds, extract the archive and run Buf from its root.
+The included generation template uses the `protoc` on your `PATH` to generate
+Python message bindings for all schemas. Zinder CI uses Buf 1.75.0 and
+protoc 36.2.
+
+```bash
+mkdir contract
+tar -xzf "$archive" -C contract
+cd contract
+buf build
+buf generate
+```
+
+For Python, install your project’s pinned `grpcio-tools` in a virtual
+environment. Generate the `ChainIndex` and `WalletIndex` clients together.
+
+```bash
+mkdir -p gen/grpc-python
+python3 -m grpc_tools.protoc -I proto \
+  --python_out=gen/grpc-python --grpc_python_out=gen/grpc-python \
+  proto/zinder/v1/ops/server_info.proto proto/zinder/v1/chain/chain.proto \
+  proto/zinder/v1/wallet/wallet.proto
+```
+
+For other languages, pin the Protobuf and gRPC plugins in your own template
+and pass it to `buf generate --template`. Use `--path proto/zinder` to limit
+generation to native Zinder. With `protoc`, use `-I proto` for native Zinder,
+`-I proto/compat/lightwalletd` for lightwalletd, `-I proto/compat/darkside` for
+Darkside, and `-I proto/external/zebra` for Zebra. When compiling multiple
+schema families together, list the vendored include paths before `-I proto`.
+
+`darkside.proto` is a commit-pinned schema for wallet test drivers. It shares
+lightwalletd's `cash.z.wallet.sdk.rpc` package and imports its `service.proto`,
+so pass both compatibility include paths when generating Darkside bindings.
+Keep `LICENSE`, `UPSTREAM.md`, and `COMMIT` alongside any vendored schemas you
+redistribute, plus `VERSION` for lightwalletd and Zebra.
+
+The archive includes `zinder.contract.descriptor.bin` for native and vendored
+schemas and `zinder.v1.descriptor.bin` for native-only tooling. For an upgrade,
+verify and extract the new tag into a separate directory. From the new
+directory, compare the full descriptors.
+
+```bash
+buf breaking zinder.contract.descriptor.bin \
+  --against ../old-contract/zinder.contract.descriptor.bin --config buf.yaml
+```
+
+Regenerate with your pinned tools, review the generated changes and release
+notes, and test against the server versions you support. Check `ServerInfo`
+capabilities before using newly added native behavior.

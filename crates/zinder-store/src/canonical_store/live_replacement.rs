@@ -467,7 +467,8 @@ impl PreparedLiveReplacement {
             &self.ready_evidence,
             common_parent_height,
             &mut store.replay_tail,
-        )
+        )?;
+        Ok(())
     }
 }
 

@@ -27,3 +27,19 @@ Upstream `release/v0.7.0` absorbs Zinder's previous local
 transparent data (`CompactTx.pqVin`, `CompactTx.pqVout`, `CompactPqTxOut`,
 `PoolType.PQ_TRANSPARENT`, and `LightdInfo.pqCompactSupport`). No local `.proto`
 deviation patches remain.
+
+## Pin-bump checklist
+
+1. Update `COMMIT` and `VERSION` together and record the verification date.
+2. List new fields, their tags, and new RPCs. For each
+   [consumer pin](../../../../../docs/reference/lightwalletd-compatibility.md#consumer-protocol-pins),
+   identify which fields its decoder cannot read and which methods its client
+   lacks. Check each new field number against consumer extensions, such as
+   Zkool's use of
+   [`CompactTx` field 10](../../../../../docs/reference/lightwalletd-compatibility.md#compacttx-field-10).
+3. Check the gateway's hand-written field tables. Unknown top-level
+   `BlockRange` fields bypass the cache in `gateway/src/block_cache.rs`.
+   Check `completed_subtrees` in `gateway/src/prefetch.rs` for changes to
+   the three shielded pools (Sapling, Orchard, and Ironwood).
+4. Check new read RPCs against the gateway's `REPLAY_READ_ROUTES` list.
+   The gateway treats unlisted lightwalletd routes as writes for replay checks.

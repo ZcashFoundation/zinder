@@ -1,58 +1,56 @@
 # Summary
 
-[Zinder documentation](README.md)
+[Get started](README.md)
 
-# Start & Evaluate
+# Use Zinder
 
-- [Features and roadmap](features.md)
+- [Connect a wallet](reference/public-endpoints.md)
+- [Wallet privacy](reference/wallet-privacy.md)
+- [Choose a client API](reference/integration-surfaces.md)
 - [Use cases](use-cases.md)
-- [Indexer comparison](reference/indexer-comparison.md)
-- [How Zinder works](architecture/overview.md)
+- [Features and roadmap](features.md)
+- [Compare indexers](reference/indexer-comparison.md)
 
-# Deploy & Operate
+# Run a server
 
-- [Deploying Zinder](runbooks/deploying.md)
-  - [Deploying on a VM](runbooks/deploying-on-a-vm.md)
-  - [Deploying the single-volume container & Kubernetes](runbooks/deploying-single-volume.md)
-  - [Exposing over TLS](runbooks/exposing-over-tls.md)
-  - [Serve wallets over Tor](runbooks/tor-onion-service.md)
-  - [Pair Zinder with a private query server](runbooks/private-wallet-lookup.md)
-  - [Serve wallets behind an Oblivious HTTP gateway](runbooks/oblivious-http-gateway.md)
+- [Deploy Zinder](runbooks/deploying.md)
+  - [Run on a VM](runbooks/deploying-on-a-vm.md)
+  - [Use a single volume or Kubernetes](runbooks/deploying-single-volume.md)
 - [Initial sync](runbooks/initial-sync.md)
-- [Bulk-catchup resource tuning](runbooks/bulk-catchup-resource-tuning.md)
-- [Upgrading the node](runbooks/upgrading-the-node.md)
+  - [Tune resources](runbooks/bulk-catchup-resource-tuning.md)
+- [Expose a server over TLS](runbooks/exposing-over-tls.md)
+  - [Serve wallets over Tor](runbooks/tor-onion-service.md)
+  - [Check a PIR server](runbooks/private-wallet-lookup.md)
+  - [Use an OHTTP gateway](runbooks/oblivious-http-gateway.md)
+- [Upgrade the node](runbooks/upgrading-the-node.md)
 - [Backups and edge snapshots](runbooks/private-backups.md)
-
-# Integrate Clients
-
-- [Integration surfaces](reference/integration-surfaces.md)
-- [Public endpoints](reference/public-endpoints.md)
-- [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
-- [Wallet data plane](architecture/wallet-data-plane.md)
-- [Chain events](architecture/chain-events.md)
-- [Explorer plane](architecture/explorer-plane.md)
-- [Cipherscan adapter](architecture/cipherscan-adapter.md)
 
 # Reference
 
 - [Configuration](reference/configuration.md)
-- [Readiness](reference/readiness.md)
+- [Readiness and status](reference/readiness.md)
 - [Metrics and logs](reference/metrics.md)
+- [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
 - [Capabilities](reference/capabilities.md)
 - [Error vocabulary](reference/error-vocabulary.md)
 - [Chain data catalog](reference/chain-data-catalog.md)
 
-# Architecture, ADRs & Contribute
+# Architecture
 
-- [Service operations](architecture/service-operations.md)
+- [How Zinder works](architecture/overview.md)
   - [Chain ingestion](architecture/chain-ingestion.md)
   - [Node source boundary](architecture/node-source-boundary.md)
   - [Storage backend](architecture/storage-backend.md)
-  - [Materialized-view plane](architecture/materialized-view-plane.md)
+  - [Materialized views](architecture/materialized-view-plane.md)
   - [Public interfaces](architecture/public-interfaces.md)
   - [Zcash chain workload eras](architecture/zcash-chain-workload-eras.md)
+- [Wallet data plane](architecture/wallet-data-plane.md)
+- [Chain events](architecture/chain-events.md)
+- [Explorer](architecture/explorer-plane.md)
+  - [Cipherscan adapter](architecture/cipherscan-adapter.md)
+- [Service operations](architecture/service-operations.md)
 - [Architecture decision records](adrs/README.md)
-  - [ADR-0001: Store chain data in RocksDB](adrs/0001-rocksdb-canonical-store.md)
+  - [ADR-0001: RocksDB chain storage](adrs/0001-rocksdb-canonical-store.md)
   - [ADR-0002: Serialization and byte order](adrs/0002-serialization-and-byte-order.md)
   - [ADR-0003: Epoch-bound reads and storage roles](adrs/0003-epoch-bound-reads-and-storage-roles.md)
   - [ADR-0004: Storage and deployment topologies](adrs/0004-storage-and-deployment-topologies.md)
@@ -78,8 +76,11 @@
   - [ADR-0024: Verified edge snapshot bootstrap](adrs/0024-verified-edge-snapshot-bootstrap.md)
   - [ADR-0025: Terminate Oblivious HTTP at an external gateway](adrs/0025-oblivious-http-gateway-boundary.md)
   - [ADR-0026: Serve single-server PIR from an external sidecar](adrs/0026-private-information-retrieval-sidecar-boundary.md)
-  - [ADR-0027: Extend Zinder through external Rust plugins on the published crates](adrs/0027-plugin-architecture.md)
+  - [ADR-0027: External Rust plugins](adrs/0027-plugin-architecture.md)
   - [ADR-0028: Count ZIP 317 Revision 3 logical actions and post-quantum input bytes](adrs/0028-zip317-revision-3-action-counting.md)
+
+# Contribute
+
 - [Testing](runbooks/testing.md)
   - [Measure a wallet-serving deployment](runbooks/serving-census.md)
   - [Compare wallet reader performance](runbooks/wallet-performance-qualification.md)

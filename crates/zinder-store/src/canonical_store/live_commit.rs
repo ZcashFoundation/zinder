@@ -1260,7 +1260,8 @@ fn validate_live_commit_readback(
         &prepared.ready_evidence,
         previous_visible_height,
         replay_tail,
-    )
+    )?;
+    Ok(())
 }
 
 fn validate_sealed_entries_and_pruned_tail_readback(

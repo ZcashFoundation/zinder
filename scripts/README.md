@@ -52,6 +52,21 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [verify-published-sdk.sh](verify-published-sdk.sh) | Smoke-tests published `zinder-core`, `zinder-proto`, and `zinder-client` crates |
 | [verify-sdk-packages.sh](verify-sdk-packages.sh) | Packages and offline-verifies workspace SDK crates via `cargo package`, and runs `check-dependency-boundary.py` |
 
+## Documentation site
+
+See [Publish the documentation](publishing-the-docs-site.md) for a local preview and the publication process.
+
+| File | Purpose |
+| --- | --- |
+| [check-docs-nav.sh](check-docs-nav.sh) | Checks that the book lists every tracked chapter. mdBook reads the contents and the 404 page separately. |
+| [build-docs-site.sh](build-docs-site.sh) | Builds the landing page and mdBook in a temporary directory, then checks the output paths |
+| [stage-docs-site.py](stage-docs-site.py) | Copies public, tracked sources and resolves links to repository files |
+| [docs-site-cards/index.mjs](docs-site-cards/index.mjs) | Builds a share image, description, and social tags for each public page |
+| [check-docs-links.sh](check-docs-links.sh) | Checks local links and fragments in the rendered site with lychee |
+| [test-docs-site.sh](test-docs-site.sh) | Exercises the build, private file exclusions, and manifest in a temporary checkout |
+| [docs-site-manifest.py](docs-site-manifest.py) | Records the source run, destination, and digest of each asset for publication |
+| [verify-docs-deploy.sh](verify-docs-deploy.sh) | Checks the landing page, book, link previews, deep links, response headers, and 404 page over HTTP |
+
 ## Release Build, SBOM & Provenance
 
 | File | Purpose |

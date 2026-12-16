@@ -1,5 +1,7 @@
 # Compare wallet reader performance
 
+<!-- description: Compare two Zinder builds on the same wallet workload. Reproduce the Testnet measurements and see which conclusions the results support. -->
+
 Run the private Regtest comparison for a quick PR decision. Use the frozen Testnet profiles for claims about warm wallet reads on real block data. Mainnet construction, cold startup, completed wallet restores, and reader replacement each need their own qualification.
 
 ## Compare two binaries locally

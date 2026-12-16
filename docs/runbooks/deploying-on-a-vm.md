@@ -6,7 +6,7 @@ Read [Deploying Zinder](deploying.md) first for presets, host sizing, and ports.
 ## Before you start
 
 - A Linux VM with Docker Engine and the Docker Compose v2 plugin, sized per [Size your host](deploying.md#what-you-need).
-- An archive Zebra 7.3.0 or Zakura 1.9.1 node on the same Docker host, running as UID 10001 (image default) so Zinder containers can read its mode-0600 RPC `.cookie` volume. Do not override `user:` on the node or Zinder containers ([Runtime image](../architecture/service-operations.md#runtime-image)).
+- An archive node for your network on the same Docker host ([check Mainnet support](upgrading-the-node.md#check-mainnet-support) or [check NU8 for Testnet](upgrading-the-node.md#public-testnet-after-nu8)), running as UID 10001 (image default) so Zinder containers can read its mode-0600 RPC `.cookie` volume. Do not override `user:` on the node or Zinder containers ([Runtime image](../architecture/service-operations.md#runtime-image)).
 - A reverse proxy for TLS termination, client limits, and authentication ([Exposing over TLS](exposing-over-tls.md)).
 
 ## Install
@@ -218,6 +218,10 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
+When the canonical layout changes, build a fresh store and its dependent projections even if [wallet verification](deploying.md#wallet-verification) is disabled. Keep the old binaries and matching stores for rollback. On [PostgreSQL](../architecture/storage-backend.md#postgresql-engine), drain traffic and switch all readers and the writer together.
+
+If an upgrade invalidates event cursors, [take a new snapshot and cursor together](../architecture/chain-events.md#start-from-a-snapshot) before resuming payment tracking.
+
 Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the notes of every release up to and including the target, and complete the upgrade steps of each one in release order: a skipped release can require a migration or a rebuild that a later release does not repeat. The [upgrade classes](../../.changes/README.md#upgrade-classes) define each class and its rollback contract.
 
 - **`compatible`:** Upgrade in place against the existing stores. Roll back by redeploying the previous release against the same stores.
@@ -386,6 +390,8 @@ and lightwalletd compatibility. Each dependent unit waits for its prerequisite's
 keeps the dependent units waiting during the automatic retry. The first sync
 can take hours. While a service is syncing, systemd shows it as `activating`.
 Check progress using [Initial sync](initial-sync.md).
+
+If the native check returns `UNIMPLEMENTED`, [check which services your endpoint offers](../reference/integration-surfaces.md#match-your-client-to-the-server).
 
 ```bash
 systemctl status 'zinder-native-*'

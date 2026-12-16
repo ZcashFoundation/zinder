@@ -1,7 +1,0 @@
-kind: added
-body: Wallets can verify historical tree states against an independently trusted block with the Rust SDK’s `history-proofs` feature. Set `storage.light_client_proofs = true` before indexing from genesis to serve proofs. Rebuild the canonical store and dependent projections for RocksDB schema 9 or PostgreSQL schema 12, even with proofs disabled. PostgreSQL schema 12 includes the deep-fork halt from schema 11. Build directly to schema 12, then drain traffic and switch all roles together. Retain the previous binaries and matching stores for rollback.
-time: 2026-12-14T06:13:57.452992474Z
-custom:
-    Bump: minor
-    PR: "1307"
-    Upgrade: canonical-rebuild

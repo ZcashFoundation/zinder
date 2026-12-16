@@ -1,41 +1,50 @@
 # Deploying Zinder
 
-This page takes an operator from an empty host to a running, verified Zinder deployment that serves wallets from your own Zcash node. It covers choosing a preset, choosing a runtime target (VM Compose, single-volume PaaS, Kubernetes `StatefulSet`, or stateless readers on PostgreSQL), host sizing, the canonical port matrix, and a zero-TOML Testnet Docker Compose quickstart.
+<!-- description: Run a wallet server with a synced Zcash node. Choose a preset, check how much disk space you need, and verify that the server is ready. -->
 
-Every deployment builds its stores from your node. The `rocksdb` topology keeps them on persistent storage on one host, including a single-replica Kubernetes `StatefulSet` on `ReadWriteOnce` storage, and serves every preset. The `postgres` topology keeps them in PostgreSQL and object storage, so `light-wallet` readers run as stateless containers ([Stateless readers on PostgreSQL](#stateless-readers-on-postgresql)). Pin an exact release tag. Before upgrading, read the release notes of the target release and of every release you skip.
+To connect a wallet without installing anything, [use a public server](../reference/public-endpoints.md). If you run a synced node, [start a local wallet server](#personal-node-compose). For an app or a hosted service, [choose a preset](#step-1-choose-a-preset).
+
+**Check your node before you start.** Confirm that it [supports Mainnet](upgrading-the-node.md#check-mainnet-support) or [follows the correct Testnet chain](upgrading-the-node.md#public-testnet-after-nu8).
+
+Zinder is in alpha. Pin an exact release, [match your client to the server](../reference/integration-surfaces.md#match-your-client-to-the-server), and [check whether you need a fresh index](deploying-on-a-vm.md#upgrade-restart-and-roll-back) before upgrading.
 
 <a id="choose-a-profile"></a>
 
 ## Step 1: Choose a preset
 
-Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, or `--preset <light-wallet|wallet|explorer>` on direct CLI invocations) that matches what your clients read. Every preset builds complete canonical history from block 1 and rejects a checkpoint override. To see which wallets each preset can serve, read [Which wallets an endpoint can serve](#which-wallets-an-endpoint-can-serve) before you pick one.
+Choose for the data your clients need. Set `--preset` on the command line or `ZINDER_DEPLOYMENT__PROFILE` in the environment. Every preset indexes the chain from block 1. Check [your wallet’s requirements](#which-wallets-an-endpoint-can-serve) before the first sync.
 
-| Preset (`deployment.profile`) | Roles run | Disk | Transaction bodies & transparent reads |
-| --- | --- | --- | --- |
-| **`wallet`** *(recommended production default)* | `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd` | Canonical store plus wallet store | Local transparent index (`wallet` store); verified mined transaction bodies forwarded from your primary `[node]` and cached. |
-| **`light-wallet`** (`lightwalletd`) | `zinder-ingest`, `zinder-compat-lightwalletd` | Canonical store | No projector or `zinder-query`. Forwards transparent address reads and omitted transaction bodies to one archive node with transparent address indexes. |
-| **`explorer`** | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer`, and `zinder-compat-cipherscan` | The `wallet` footprint plus the Explorer view store | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require materializer catch-up/backfill coverage and/or `ChainIndex`. |
-| **Add `--full-blocks`** (`storage.full_blocks = true`) | Combinable with any preset above | Adds single-copy full consensus block storage (`ZSBLKB01` + `live_tail_raw_block`) | Sets `raw_blob_policy = "all"` to retain full serialized blocks and indexed transaction slices locally (`FullBlocksInRange` + local tx bodies). |
+| On one host with RocksDB | What you get |
+| --- | --- |
+| `light-wallet` | The lightwalletd API. Zinder forwards transparent address requests to a node with address indexes. The [personal wallet server](#personal-node-compose) uses this preset. |
+| `wallet` (default) | Lightwalletd, local transparent indexes, and the [native wallet API](../reference/integration-surfaces.md#match-your-client-to-the-server). |
+| `explorer` | Everything in `wallet` plus `ExplorerQuery`, materialized views for analytics, and the Cipherscan adapter. Some queries need [the views to catch up](../architecture/explorer-plane.md). |
 
-Raw block retention dominates the footprint, so plan storage for the `--full-blocks` setting before the first sync: changing retention on an existing canonical store requires a rebuild. `storage.raw_blob_policy` accepts `none` or `all`; enable `--full-blocks` (`storage.full_blocks = true`, which sets `raw_blob_policy = "all"`) to retain local raw transaction and block bytes. See [Deployment profiles](../reference/configuration.md#deployment-profiles) for setting conflicts and [ADR-0023](../adrs/0023-deployment-profiles.md) for the design contract.
+The `light-wallet` preset also serves native `ChainIndex` queries on [PostgreSQL](#stateless-readers-on-postgresql). On RocksDB it serves only lightwalletd.
+
+**Decide whether to keep full blocks before the first sync.** By default Zinder fetches mined transaction bodies from the node and checks them against the index. Add `--full-blocks` to store blocks and transaction bodies locally. Changing retention later requires a rebuild. See [disk requirements](#mainnet-disk) and [deployment settings](../reference/configuration.md#deployment-profiles).
 
 Use the `wallet` preset for public Slipstream endpoints. See [UTXO streaming and tip consistency](../reference/lightwalletd-compatibility.md#getaddressutxos-and-getaddressutxosstream).
 
 First sync time depends on writer cores, node throughput, and disk speed; see [Initial sync](initial-sync.md) and [Bulk catch-up resource tuning](bulk-catchup-resource-tuning.md).
 
+### Wallet verification
+
+A wallet can check a [historical tree state](../architecture/wallet-data-plane.md#verify-a-historical-tree-state) against a later block it trusts. Set `ZINDER_STORAGE__LIGHT_CLIENT_PROOFS=true` on the writer before indexing from genesis. To let wallets [verify shielded scans](../architecture/wallet-data-plane.md#authenticate-a-shielded-scan) too, also enable `--full-blocks` before the build.
+
+Serve these requests through [`ChainIndex`](../reference/configuration.md#deployment-profiles) with `wallet` or `explorer` on RocksDB, or `light-wallet` on PostgreSQL. Changing either storage setting requires a rebuild.
+
 <a id="choose-a-deployment"></a>
 
 ## Step 2: Choose how to run it
 
-| Option | Status | Pick it when | Guide |
-| --- | --- | --- | --- |
-| **Docker Compose + systemd on a Linux VM** *(recommended production)* | Supported | You run a long-lived two-container deployment (`zinder-index` writer + `zinder-serve --readers-only`) on a VM you manage, or alongside a Z3/Zakura stack. | [Testnet quickstart](#quickstart-with-docker-compose) below; [Deploying on a VM](deploying-on-a-vm.md) and [deploy/README.md](../../deploy/README.md) |
-| **Personal-node Compose** | Supported | You want a private light-wallet endpoint and a bundled Zebra node. | [Personal-node Compose](#personal-node-compose) |
-| **Single-volume container (`ghcr.io/zcashfoundation/zinder`)** | Supported | Your PaaS attaches one persistent volume to one container (`zinder serve`), such as Railway. | [Deploying the single-volume container](deploying-single-volume.md) |
-| **Kubernetes (`StatefulSet`)** | Supported *(Single-host RWO)* | You run single-replica pods on a cluster with a `ReadWriteOnce` `PersistentVolumeClaim` (`deploy/kubernetes/statefulset.yaml`, `fsGroup: 10001`). | [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) |
-| **Standalone `zinder` binary** | Supported | You run Zinder natively on Linux or Apple Silicon macOS. | [Run the release binary without Docker](deploying-on-a-vm.md#run-the-release-binary-without-docker) |
-| **Stateless readers on PostgreSQL (Google Cloud Run, Cloudflare Containers with gRPC-Web only, Kubernetes `Deployment`)** | Supported *(`light-wallet` preset)* | You serve lightwalletd wallets from readers that scale and upgrade one at a time, over managed PostgreSQL and S3-compatible object storage. | [Stateless readers on PostgreSQL](#stateless-readers-on-postgresql) below |
-| **Public Foundation endpoints** | Supported | You want to evaluate or integrate a client without operating an indexer. | [Public endpoints](../reference/public-endpoints.md) |
+| You want to | Start here |
+| --- | --- |
+| Run a wallet server on the same computer as your node | [Personal wallet server](#personal-node-compose) |
+| Use an existing Zebra or Zakura node | [Testnet with Docker Compose](#quickstart-with-docker-compose) or [a Linux VM with systemd](deploying-on-a-vm.md) |
+| Run one container with a persistent disk | [Single-volume container](deploying-single-volume.md) or [Kubernetes StatefulSet](deploying-single-volume.md#kubernetes-statefulset) |
+| Run on Linux or Apple Silicon without Docker | [Standalone binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) |
+| Scale lightwalletd readers across hosts | [PostgreSQL and object storage](#stateless-readers-on-postgresql) |
 
 <a id="cloud-and-serverless-boundaries"></a>
 
@@ -46,6 +55,8 @@ A `rocksdb` deployment cannot spread readers across hosts. The shipped [deploy/k
 <a id="stateless-readers-on-postgresql"></a>
 
 ### Stateless readers on PostgreSQL
+
+The Zcash Foundation runs its public `light-wallet` endpoints this way. The [PostgreSQL benchmark qualification](../adrs/0004-storage-and-deployment-topologies.md#decision) is still open. Check your own load and recovery requirements before sizing a fleet.
 
 With `storage.engine = "postgres"` (`ZINDER_STORAGE__ENGINE=postgres`), readers keep no local state. You can replace and scale them one at a time. Rolling upgrades require compatible layouts. For a [canonical rebuild](../architecture/storage-backend.md#postgresql-engine), switch all readers and the writer together during a maintenance window.
 
@@ -70,7 +81,11 @@ write endpoint. Leave ingest running while PostgreSQL recovers. Check that
 another block. If ingest exits with a lost fence, check for a competing
 writer before restarting it. See [PostgreSQL engine](../architecture/storage-backend.md#postgresql-engine).
 
-The topology supports the `light-wallet` preset. Its readers run `zinder-compat-lightwalletd` and a `zinder-query` that serves native `ChainIndex` reads from the canonical store and the writer's mempool tables, without `WalletIndex` ([Capabilities by preset](../reference/capabilities.md#capabilities-by-preset)). Under the `explorer` preset it runs only `zinder-explorer` for canonical `ExplorerQuery` reads, without materialized views or Cipherscan. Zinder refuses the `wallet` preset on `postgres`, because the wallet projection runs only on `rocksdb`. Use `rocksdb` for the `wallet` preset and for the full `explorer` preset.
+**Before restarting a writer**, confirm that a populated store still has its `store_metadata` row. If it is missing, keep the writer stopped and preserve the database.
+
+If a fork exceeds the configured reorg window, PostgreSQL readers refuse requests and close affected streams with [`REORG_WINDOW_EXCEEDED`](../reference/error-vocabulary.md#failed_precondition). The halt survives a restart and ends when the writer confirms the stored tip or commits a valid replacement.
+
+On PostgreSQL, [`light-wallet`](../reference/capabilities.md#capabilities-by-preset) serves lightwalletd and `ChainIndex`, including mempool queries. The `explorer` preset serves only canonical `ExplorerQuery` reads. Use RocksDB for `WalletIndex`, materialized views, or Cipherscan.
 
 A reader can face a managed load balancer without a reverse proxy beside it. Bind `compat.listen_addr` to the platform's container port, which needs `security.allow_public_bind = true`, and have the platform send cleartext HTTP/2 to it (on Cloud Run, name the container port `h2c`). Set `compat.public_status = true` to serve `GET /status` on that port, `compat.grpc_reflection = false` to keep the schema undiscoverable, `compat.trust_proxy_client_address = true` when the load balancer replaces the `x-zinder-client-address` header, and `observability.wallet_rpc_log_sampling_rate` to log each call's gRPC outcome. [Public status and reflection](../reference/configuration.md#public-status-and-reflection) and [Wallet RPC logs](../reference/configuration.md#wallet-rpc-logs) describe them.
 
@@ -82,7 +97,11 @@ The Zcash Foundation's public endpoints ([Public endpoints](../reference/public-
 
 ## Step 3: Size your host
 
-You need an archive Zebra or Zakura node on the same network. Ingest reads every historical block to build its store, so it refuses a pruned node when no store exists. Once the store is built, `[node]` and any `[node_fallbacks.N]` can be pruned nodes that keep block bodies from one reorg window below the store's settled tip. A pruned endpoint short of that at startup stays excluded until ingest restarts. One that falls short while ingest follows it holds ingest: `/readyz` reports `node_retained_history_insufficient` and ingest commits nothing until the node covers the window again or you point ingest at another node. See [Chain ingestion](../architecture/chain-ingestion.md#what-ingest-checks-before-it-writes) and [Configuration](../reference/configuration.md#the-node-sections). A store without transaction bodies that only a pruned node backs cannot serve the bodies that node pruned. The certified node versions are **Zebra 7.3.0** and **Zakura 1.9.1**. For a Mainnet first sync, use a Zakura node that was not built with fast sync, because fast sync omits per-height commitment trees below its last checkpoint. Give the node its own disk on top of the Zinder storage below.
+The first build needs an archive node on the same network and enough disk for **both** the node and Zinder. Check [Mainnet support](upgrading-the-node.md#check-mainnet-support). For Zakura, build the node without fast sync. Fast sync omits the per-height commitment trees before the last checkpoint. For Testnet, [check the network upgrade first](upgrading-the-node.md#public-testnet-after-nu8).
+
+After the first build, a pruned node can work if it retains blocks from one reorg window below the settled tip. Zinder skips a node that lacks this history at startup until the next restart. If the active node prunes too far, `/readyz` reports `node_retained_history_insufficient` and indexing pauses. Restore the required history or [switch to another node](../reference/configuration.md#the-node-sections).
+
+If neither Zinder nor the node retains a transaction body, Zinder cannot return it. See [the history checks](../architecture/chain-ingestion.md#what-ingest-checks-before-it-writes).
 
 ### Private or standard Mainnet VM
 
@@ -123,16 +142,14 @@ describes.
 
 The first build needs more space than the finished stores. While the projector builds the wallet store, it writes temporary sort files to `<wallet path>.projection-load-staging`, a directory beside the wallet store on the same volume. It deletes them when construction completes. A build that stops before then starts again from scratch.
 
-The table shows the disk Zinder v0.37.0 used to build its RocksDB stores from an empty index to Mainnet height 3,593,347. The node had its own disk. The projector had 4 GiB of outpoint sort memory, its default under a container memory limit of 10 GiB or more. Sizes are decimal gigabytes. The peak comes from samples taken every 5 seconds, so the true peak can be slightly higher.
+These measurements cover one cold build per preset and node with Zinder v0.40.0 at Mainnet height 3,593,347. Sizes are decimal gigabytes and exclude the node’s own disk. The peak includes temporary files. Actual usage can exceed the sampled peak. See the [Zebra results](https://perf.zinder.zfnd.org/data/build.csv), [Zakura results](https://perf.zinder.zfnd.org/data/zakura-build.csv), and [test conditions](https://perf.zinder.zfnd.org/#method).
 
 | Preset | Peak with Zebra 7.3.0 | Peak with Zakura 1.9.1 | Finished stores |
 | --- | ---: | ---: | ---: |
-| `light-wallet` | 34.32 GB | 34.27 GB | 32.49 GB |
-| `wallet` | 88.29 GB | 91.93 GB | 52.98 GB |
+| `light-wallet` | 33.77 GB | 34.36 GB | 32.49 GB |
+| `wallet` | 92.98 GB | 92.48 GB | 52.98 GB |
 
-The finished `wallet` stores are the 32.49 GB canonical store and the 20.49 GB wallet store. The wallet store and its temporary files used an estimated 59 GB at the peak: the highest measured peak minus the finished canonical store. If you put the wallet store on its own volume, give it at least **78 GB** of free space before the build starts, which adds the same margin as the figures below.
-
-Plan the volume as follows:
+The finished `wallet` stores include 32.49 GB of canonical data and 20.49 GB of wallet data. Subtracting the finished canonical store from the highest peak leaves about 60.5 GB for the wallet store and its temporary files. If you put them on their own volume, allow at least **79 GB** of free space before starting.
 
 - Before the first build starts, give the Zinder volume at least **120 GB** of free space for `wallet` and **45 GB** for `light-wallet`. These figures add about 30 percent to the highest measured peak, for chain growth and the sampling interval.
 - The build consumes this space: the peak counts the stores and the temporary files together, so the volume needs no further free space on top of it. After the build, the space above the finished stores covers their growth with the chain, and the build peak grows with the chain too.
@@ -149,64 +166,41 @@ Builds with less sort memory, and `--full-blocks` builds, have not been measured
 | **Testnet** | `12g` / `4g` | Fits within a few hours on SSD/NVMe. |
 | **Regtest** | `4g` / `2g` | Minutes from genesis. |
 
-## Personal-node Compose
+<a id="personal-node-compose"></a>
 
-Use Docker Engine with the Compose plugin on AMD64 or ARM64 Linux, or Docker
-Desktop on Apple Silicon.
-The bundle starts an archive Zebra node and `zinder serve` with `ZINDER_DEPLOYMENT__PROFILE=light-wallet`.
-Give the stack at least 12 GiB of container memory plus headroom for the host
-or Docker VM. The manifest caps Zebra at 4 GiB and Zinder at 8 GiB by default.
-Use `DEPLOY_SERVE_MEMORY_LIMIT=4g` for a small Regtest stack. For Mainnet,
-reserve the [Zinder disk space above](#choose-a-profile), plus initial-sync
-headroom and [Zebra's separate disk budget](https://zebra.zfnd.org/user/requirements.html).
+<a id="run-a-personal-node-with-docker-compose"></a>
 
-1. Choose a release that includes the manifest for your CPU. If your AMD64
-   host lacks the [optimized CPU features](#private-or-standard-mainnet-vm),
-   set `manifest=zinder-personal-compose-portable.yaml` in the commands below.
-   Verify the downloaded asset with GitHub CLI before you start it.
+## Run a personal wallet server
 
-   ```bash
-   release=vX.Y.Z
-   manifest=zinder-personal-compose.yaml
-   gh release download "$release" --repo ZcashFoundation/zinder \
-     --pattern "$manifest"
-   gh release verify-asset "$release" "$manifest" \
-     --repo ZcashFoundation/zinder
-   ```
+If you already run a synced archive Zebra node, use the `light-wallet` preset to serve a wallet on the same computer. For Docker Compose with a separately managed node, follow [the VM guide](deploying-on-a-vm.md).
 
-2. Start the bundle. The release manifest pins both images by digest.
+**Check the Zebra image in your Compose file.** Don’t start a new sync with Zebra 7.3.0. It stops after [Mainnet block 3,676,768](upgrading-the-node.md#check-mainnet-support) and follows the wrong [Testnet chain after NU8](upgrading-the-node.md#public-testnet-after-nu8). If you already use it, keep your volumes and [check the node upgrade steps](upgrading-the-node.md) before restarting.
 
-   ```bash
-   docker compose -f "$manifest" up -d
-   ```
+### Start Zinder with an existing node
 
-   The defaults use Mainnet and `http://zebra:8232`. For Testnet, export
-   `ZINDER_NETWORK__NAME=zcash-testnet` and `ZEBRA_NETWORK__NETWORK=Testnet`
-   before starting. Keep these variables set for subsequent commands. If the
-   bundled node needs a different RPC service address, set
-   `ZINDER_NODE__JSON_RPC_ADDR`. Zinder authenticates with the bundled
-   node's cookie and generates its own internal control tokens. The two
-   published host ports bind only to `127.0.0.1`. Keep the default loopback
-   mappings when using a proxy.
+Install the [release binary](deploying-on-a-vm.md#run-the-release-binary-without-docker) and put `zinder` on your path. Allow at least [45 GB for Zinder](#mainnet-disk) in addition to the node. This example uses Mainnet, Zebra’s local JSON-RPC port, and cookie authentication. Replace the cookie path with the path your node uses. Start with a new data directory.
 
-3. Check progress and readiness. The container health check reports liveness
-   while the node syncs and Zinder builds its canonical store.
+```bash
+export ZINDER_NETWORK__NAME=zcash-mainnet
+export ZINDER_NODE__JSON_RPC_ADDR=http://127.0.0.1:8232
+export ZINDER_NODE__AUTH__METHOD=cookie
+export ZINDER_NODE__AUTH__PATH=/path/to/zebra/.cookie
+zinder serve --preset light-wallet --data-dir "$HOME/zinder-mainnet"
+```
 
-   ```bash
-   docker compose -f "$manifest" ps
-   curl -fsS http://127.0.0.1:9108/readyz
-   ```
+Leave the process running. In another terminal, check when the server is ready.
 
-   When readiness returns HTTP 200, point a local lightwalletd-compatible
-   client at `127.0.0.1:9067`. For another device, follow
-   [Exposing over TLS](exposing-over-tls.md) before publishing the wallet port.
+```bash
+curl -i http://127.0.0.1:9108/readyz
+```
 
-4. Stop the bundle and keep its state. The Zinder store and Zebra chain state
-   live in separate named volumes.
+HTTP 503 is expected during [initial sync](initial-sync.md). If progress stops, check `phase` and the node’s tip. Once you get HTTP 200 and `status` is `ready`, connect a local wallet to `127.0.0.1:9067` without TLS. [Check the network with `GetLightdInfo`](../reference/integration-surfaces.md#lightwalletd-clients).
 
-   ```bash
-   docker compose -f "$manifest" down
-   ```
+Both ports listen on this computer only. To serve another device, [set up TLS](exposing-over-tls.md) on the wallet port. Keep the operations port private. To stop the server, press Ctrl+C in the first terminal. Use the same settings and directory to restart it.
+
+### Connect a browser wallet
+
+Set `ZINDER_COMPAT__CORS_ORIGINS` to the wallet’s exact origin, including the port if it uses one, before starting Zinder. For example, run `export ZINDER_COMPAT__CORS_ORIGINS=https://wallet.example.org` in the first terminal. Then [configure TLS and check the browser request](exposing-over-tls.md#enable-browser-clients).
 
 <a id="what-you-deploy"></a>
 
@@ -219,7 +213,7 @@ In `deploy/docker-compose.yml`, `zinder-index` (`zinder index`) writes the canon
 | `zinder serve` ops | Supervisor `/healthz`, `/readyz`, `/metrics` | `9108` | Default ops listener for `zinder serve` |
 | `zinder index` ops | Writer supervisor `/healthz`, `/readyz`, `/metrics` | `9105` | Default ops listener for `zinder index` (and standalone `zinder-ingest`) |
 | `zinder-compat-lightwalletd` | lightwalletd `CompactTxStreamer` gRPC + gRPC-Web | `9067` | All presets |
-| `zinder-query` | Native `ChainIndex` and `WalletIndex` gRPC | `9102` | `wallet` and `explorer` presets |
+| `zinder-query` | [Native gRPC](../reference/integration-surfaces.md#match-your-client-to-the-server) | `9102` | `wallet` and `explorer` presets |
 | `zinder-explorer` | `ExplorerQuery` gRPC | `9068` | `explorer` preset |
 | `zinder-compat-cipherscan` | Cipherscan-compatible REST & WebSocket | `9070` | `explorer` preset |
 
@@ -240,15 +234,20 @@ Compose also exposes these internal/observability ports:
 
 ## Testnet Docker Compose quickstart
 
-This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](https://github.com/ZcashFoundation/z3) with zero TOML configuration files, using Docker Engine, the Compose v2 plugin, `git`, `curl`, and `grpcurl`. For Zakura, use `deploy/profiles/zakura-testnet/deploy.env` and follow [Attach a Zakura node](deploying-on-a-vm.md#attach-a-zakura-node) for step 1.
+Use this path to connect Zinder to an **existing, synced Testnet node**. You need Docker Engine with Compose v2, Git, `curl`, and `grpcurl`. To try the API alone, [query the public server](../reference/public-endpoints.md#read-the-latest-block-on-testnet).
 
-1. Start a Zebra Testnet node with Z3 and wait until it is synced (this creates the `z3-testnet` Docker network and `z3-testnet-cookie` volume):
+1. **Check the node and network.** Verify that the node follows [public Testnet after NU8](upgrading-the-node.md#public-testnet-after-nu8) and that your Zinder release can decode its blocks. A node can report a tip on the wrong fork.
+
+   For Zebra, the [Testnet profile](../../deploy/profiles/testnet/deploy.env) expects the [Z3](https://github.com/ZcashFoundation/z3) network `z3-testnet`, the cookie volume `z3-testnet-cookie`, and RPC at `http://zebra:18232`. These commands check that the network and volume exist.
 
    ```bash
-   Z3_NETWORK=testnet docker compose up -d
+   docker network inspect z3-testnet --format '{{.Name}}'
+   docker volume inspect z3-testnet-cookie --format '{{.Name}}'
    ```
 
-2. Check out a Zinder release tag:
+   For Zakura, follow [Attach a Zakura node](deploying-on-a-vm.md#attach-a-zakura-node) instead. Use `deploy/profiles/zakura-testnet/deploy.env` for every Compose command below.
+
+2. **Check out the matching Zinder release.** Replace `vX.Y.Z` here and in step 4 with the same tag.
 
    ```bash
    git clone https://github.com/ZcashFoundation/zinder.git
@@ -256,7 +255,7 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
    git checkout vX.Y.Z
    ```
 
-3. Provision the required host control tokens (`ingest.token` and `checkpoint.token`):
+3. **Create control tokens on a new host.** If the deployment already has tokens, keep them.
 
    ```bash
    sudo install -d -o root -g 10001 -m 0750 /etc/zinder/control-secrets
@@ -264,8 +263,7 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo install -o root -g 10001 -m 0440 /dev/stdin /etc/zinder/control-secrets/checkpoint.token
    ```
 
-4. Set `DEPLOY_VERSION` to your release tag, adding `-portable` for a baseline
-   x86-64 host. Pull the signed image and start Zinder (select the runtime profile via `ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, defaulting to `wallet`; keep `--no-build` so Compose uses the published image; add `--profile observability` to also start Prometheus on `19095` and Grafana on `13002`):
+4. **Pull the signed image and start Zinder.** Add `-portable` to the tag for baseline x86-64. Keep `--no-build` to use the published image. The default profile is `wallet`. To change it, set `ZINDER_DEPLOYMENT__PROFILE` in the matching `zinder.env`. The optional `--profile observability` adds Prometheus on `19095` and Grafana on `13002`.
 
    ```bash
    export DEPLOY_VERSION=vX.Y.Z
@@ -286,16 +284,21 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
    curl -fsS http://127.0.0.1:19108/readyz   # zinder-serve (readers)
    ```
 
-6. Verify one native RPC and one lightwalletd RPC:
+6. **Check the wallet connection.** For every preset, confirm that `chainName` is `test` and `blockHeight` is close to your node’s tip.
 
    ```bash
-   grpcurl -plaintext -d '{}' 127.0.0.1:19102 \
-     zinder.v1.chain.ChainIndex/ServerInfo
    grpcurl -plaintext -d '{}' 127.0.0.1:19067 \
      cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
    ```
 
-   `ServerInfo` reports `network: "zcash-testnet"` and `zinder-query`; `GetLightdInfo` reports `chainName: "test"` and a `blockHeight` near your node's tip.
+   With `wallet` or `explorer`, also check the native service.
+
+   ```bash
+   grpcurl -plaintext -d '{}' 127.0.0.1:19102 \
+     zinder.v1.chain.ChainIndex/ServerInfo
+   ```
+
+   Look for `zcash-testnet` in `info.common.network` and [check that your client supports the server’s contract revision](../reference/integration-surfaces.md#match-your-client-to-the-server).
 
 <a id="build-from-source"></a>
 
@@ -312,9 +315,9 @@ docker compose --env-file deploy/profiles/testnet/deploy.env \
 
 ## Which wallets an endpoint can serve
 
-A configuration can pass a smoke test and still fail a wallet's restore or first sync. Pick the configuration from the wallets you plan to advertise the endpoint to. `wallet` is the recommended configuration for every wallet below, and Zallet has a hard requirement for full blocks. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md) describes each method.
+Use this table to choose what to test. Before advertising support, [verify the exact wallet release](../reference/lightwalletd-compatibility.md#claim-boundary) on your network, including first sync and restore. Zallet requires full blocks from the first build.
 
-| Wallet | Configuration to advertise | Wallet behavior behind it |
+| Wallet | Configuration to test | Wallet behavior behind it |
 | --- | --- | --- |
 | ZODL Android | `wallet`, [complete history](#history-from-block-1), [tree-state coverage](#tree-state-coverage) | Fetches subtree roots before it processes blocks and a tree state for each block batch (`CompactBlockProcessor.kt`). |
 | ZODL iOS | Same as ZODL Android | Requests tree states at chunk boundaries through Slipstream (`scheduler.rs`) and fetches transactions to enhance them (`BlockEnhancer.swift`). |
@@ -324,13 +327,13 @@ A configuration can pass a smoke test and still fail a wallet's restore or first
 | Zingo (zingolib) | `wallet` with complete history | Calls `GetBlockRangeNullifiers` (`fetch.rs`) and starts a first sync from the block before the wallet birthday (`sync.rs`). Its sync is transparent-heavy. |
 | Edge | `wallet` | Reads UTXOs and `GetTaddressTxids` on its live path (`fetch.rs`). |
 | Zkool | `wallet`, plus `--full-blocks` for Ledger signing | Sends one `GetTaddressTxids` per address during gap-limit discovery and calls `GetTransaction` (`lwd.rs`, `transparent.rs`). |
-| Zallet | `wallet` with `--full-blocks` from the first build (hard requirement) | Scans full blocks through native `ChainIndex` (`steps.rs`), and its backend preflight refuses a store without them (`chain.rs`). |
+| Zallet | `wallet` with `--full-blocks` from the first build (hard requirement) | Scans full blocks through the native API (`steps.rs`) and refuses a store without them (`chain.rs`). [Match the native service version](../reference/integration-surfaces.md#match-your-client-to-the-server). |
 
 The file names point into each wallet's repository.
 
 ### Serving mode
 
-`wallet` serves every lightwalletd method from the local canonical and wallet stores. `light-wallet` serves block reads, tree states, and subtree roots locally and forwards transparent address reads, omitted transaction bodies, broadcasts, and fee reads to `[node]`. See [Runtime serving selection](../reference/lightwalletd-compatibility.md#runtime-serving-selection).
+Both presets read compact blocks, tree states, and subtree roots locally. `wallet` also indexes transparent addresses locally. `light-wallet` forwards those lookups to the node. Broadcasts still need a node, as do reads of transaction bodies you did not retain. See [which requests reach the node](../reference/lightwalletd-compatibility.md#node-forwarded-reads).
 
 <a id="history-from-block-1"></a>
 

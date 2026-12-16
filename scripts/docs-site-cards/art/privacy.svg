@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 560">
+  <defs>
+    <linearGradient id="envelope" x2=".12" y2="1">
+      <stop stop-color="#ffab70"/><stop offset=".64" stop-color="#ff853d"/><stop offset="1" stop-color="#e75a16"/>
+    </linearGradient>
+    <path id="letter" d="M0 10Q0 0 10 0H435Q445 0 445 10V284Q445 294 435 294H10Q0 294 0 284Z"/>
+    <path id="flap" d="M0 6Q0 -2 12 -2H432Q447 -2 445 6L242 170Q222 185 202 170Z"/>
+    <g id="edge-dashes" stroke="#383f3d" stroke-width="3.5" stroke-dasharray="16 10">
+      <path d="M17 32v198M428 32v198"/>
+    </g>
+  </defs>
+  <ellipse cx="339" cy="436" rx="249" ry="48" fill="#05090b" filter="url(#soft-shadow)"/>
+  <g transform="translate(95 93) rotate(9 222 147)" filter="url(#lift)">
+    <use href="#letter" fill="url(#paper)" stroke="#10171c" stroke-width="2"/>
+    <path d="M28 34H300M28 52H207" stroke="#505958" stroke-width="7"/>
+    <path d="M365 23H422V77H365Z" stroke="#06606c" stroke-width="3" stroke-dasharray="5 3" fill="none"/>
+    <path d="M377 34h33v33h-33z" fill="#00606c"/>
+    <rect x="31" y="84" width="381" height="152" fill="url(#ruling)"/>
+  </g>
+  <g transform="translate(89 124) rotate(-1 222 147)" filter="url(#lift)">
+    <use href="#letter" fill="#d0d2cf" stroke="#22292b" stroke-width="2"/>
+    <path d="M22 18H425" stroke="#f9faf9" stroke-width="4"/>
+    <use href="#edge-dashes"/>
+  </g>
+  <g transform="translate(84 173) rotate(-13 222 147)">
+    <use href="#letter" y="9" fill="#a09e95" stroke="#272526" stroke-width="2"/>
+    <use href="#letter" fill="url(#paper)" stroke="#212727" stroke-width="2"/>
+    <use href="#edge-dashes" opacity=".65"/>
+    <path d="M1 285 180 130Q222 92 265 130L444 285Q445 294 432 294H10Q0 294 1 285Z" fill="url(#paper)" stroke="#8f8b82" stroke-width="1.6"/>
+    <path d="M21 275 196 130H251L423 275" stroke="#fff" stroke-width="2.5" fill="none"/>
+    <path d="M90 270H355" stroke="#878881" stroke-dasharray="3 6" stroke-width="2"/>
+    <use href="#flap" y="5" fill="#944214" filter="url(#lift)"/>
+    <use href="#flap" fill="url(#envelope)" stroke="#9e3906" stroke-width="2"/>
+    <path d="M20 6H426M22 11l188 149q12 9 24 0L423 11" fill="none" stroke="#ffe1bd" stroke-width="2" stroke-opacity=".8"/>
+    <path d="M52 24H392" stroke="#83320c" stroke-width="2" stroke-dasharray="4 7"/>
+    <g transform="translate(222 154)" filter="url(#lift)">
+      <circle r="61" fill="url(#ink)" stroke="#111a1f" stroke-width="2"/>
+      <circle r="53" fill="none" stroke="#899094" stroke-width="1.5"/>
+      <path d="M-19 -5v-12a19 19 0 0 1 38 0v12" fill="none" stroke="#f7f5ec" stroke-width="7"/>
+      <rect x="-29" y="-7" width="58" height="42" rx="6" fill="#f7f5ec"/>
+      <path d="M0 1 10 11 0 21 -10 11Z" fill="#10171c"/>
+      <path d="M0 14V25" stroke="#10171c" stroke-width="5"/>
+    </g>
+  </g>
+</svg>

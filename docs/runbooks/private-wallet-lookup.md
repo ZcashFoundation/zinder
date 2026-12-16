@@ -1,19 +1,21 @@
-# Pair Zinder with a private query server
+<a id="pair-zinder-with-a-private-query-server"></a>
 
-Operators can check a wallet's sync and private query endpoints together
-without a wallet, an address, or a transaction ID. Run this check before
-offering a pairing and when a wallet reports missing transparent history
-or transaction details. Existing wallets and Zinder's sync defaults stay
-unchanged.
+# Check a PIR server against Zinder
 
-To host the private endpoint yourself, [run a Mainnet PIR replica](../../deploy/pir/README.md).
-You can also use an existing provider.
+<!-- description: A missing payment can mean a private lookup service is still syncing. Compare its latest block with Zinder without sending a wallet address or transaction ID. -->
+
+Use this check when a wallet syncs with Zinder but a payment is missing from its private history. A separate [private information retrieval (PIR) service](../reference/wallet-privacy.md#private-lookups-with-pir) can be online and still a few blocks behind.
+
+`zinder pir check` compares the two services using only their public endpoints. It sends no wallet address or transaction ID.
+
+Use a compatible provider or [run a Mainnet PIR replica](../../deploy/pir/README.md) separately. Zinder continues to serve compact blocks either way.
 
 ## Check the two endpoints
 
+If you need the CLI, [download a release](https://github.com/ZcashFoundation/zinder/releases) for your platform.
+
 Use the lightwalletd listener of a [Zinder deployment](deploying.md) and
-the HTTPS origin of a compatible private information retrieval (PIR)
-service. Replace both example hosts with the addresses the wallet uses.
+the HTTPS origin of the PIR service. Replace both example hosts with the addresses the wallet uses.
 
 ```bash
 zinder pir check --lightwalletd https://sync.example.org:443 --server https://pir.example.org
