@@ -185,12 +185,22 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fq 'converted_to_draft' "$ci_pr_workflow" \
     || ! grep -Fxq '          PR_DRAFT: ${{ github.event.pull_request.draft }}' <<< "$ci_changes" \
     || ! grep -Fq "github.event.pull_request.draft && 'draft checks' || 'ci gate'" <<< "$ci_gate" \
-    || ! grep -Fxq "          scripts/validate-changelog.sh \\" <<< "$ci_changes" \
-    || ! grep -Fxq "            pr \\" <<< "$ci_changes" \
+    || ! grep -Fxq "            scripts/validate-changelog.sh \\" <<< "$ci_changes" \
+    || ! grep -Fxq '              pr "$BASE_COMMIT" "$HEAD_COMMIT" "$pr_body_file"' <<< "$ci_changes" \
     || ! grep -Fxq "          scripts/test-mutations.sh \\" "$ci_pr_workflow" \
     || ! grep -Fq 'echo "NEXTEST_EXTRACTED=${extracted}" >> "${GITHUB_ENV}"' "$ci_pr_workflow" \
     || [[ "$(grep -Fc "    if: needs.changes.outputs.cpu_needed == 'true'" "$ci_pr_workflow")" -ne 2 ]]; then
     echo "CI admission rejected: retain draft promotion, release note preflight, archive reuse, mutation selection, and both CPU checks" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2016
+  if ! grep -Eq '^    types: .*[, ]edited(,|])' "$ci_pr_workflow" \
+    || ! grep -Fq 'github.event.changes.body.from' <<< "$ci_changes" \
+    || ! grep -Fxq '          validate_body "$PR_BODY"' <<< "$ci_changes" \
+    || ! grep -Fq "metadata_only == 'true' && 'metadata checks'" <<< "$ci_gate" \
+    || ! grep -Fxq "    if: always() && needs.changes.outputs.metadata_only != 'true'" <<< "$ci_gate" \
+    || ! grep -Fxq "    if: needs.changes.outputs.packaging_needed == 'true'" "$ci_pr_workflow"; then
+    echo "CI admission rejected: retain waiver revalidation, separate metadata checks, and required archive builds" >&2
     exit 1
   fi
   if ! grep -Fxq '      - test-tiers' <<< "$ci_gate" \

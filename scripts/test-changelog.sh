@@ -95,6 +95,8 @@ run_validator pr \
   "$fragment_commit" \
   "$exact_no_note_body" \
   "$fixture_repository"
+printf '%s\r\n' '## Release note' '- [x] No release note required' 'More text' > "$temporary_directory/crlf.md"
+run_validator pr "$fragment_commit" "$fragment_commit" "$temporary_directory/crlf.md" "$fixture_repository"
 expect_rejected \
   "inexact no-release-note checkbox" \
   run_validator pr \

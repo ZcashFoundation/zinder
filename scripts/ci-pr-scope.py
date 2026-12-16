@@ -24,8 +24,13 @@ BUILD = (
     ".github/actions/setup-rust/**", ".github/workflows/ci-pr.yml",
     "scripts/ci-pr-scope.py", "scripts/test-ci-pr-scope.py",
 )
+RUNTIME_SMOKE = (
+    "deploy/profiles/*/zinder.env", "deploy/personal/compose.yaml",
+    "deploy/zebra/regtest.toml", "scripts/test-personal-compose.sh",
+)
 # Nightly builds cover ordinary Rust edits on all four platforms.
 PACKAGING = (
+    *RUNTIME_SMOKE,
     "tools/**", "LICENSE", ".dockerignore", "deploy/Dockerfile",
     "deploy/release-images.json", "deploy/systemd/native/**", ".github/actions/**",
     ".github/workflows/binary-archives.yml", ".github/workflows/release.yml",
@@ -282,7 +287,7 @@ def file_needs(path, cpu_dirs):
         return {"policy"}
     if "/" not in path and path not in KNOWN_ROOT and not matches(path, BUILD):
         return set(JOBS)
-    needs = {"rust", "policy"}
+    needs = {"policy"} if matches(path, RUNTIME_SMOKE) else {"rust", "policy"}
     if matches(path, BUILD):
         needs |= {"packaging", "nodes", "cpu"}
     if matches(path, PACKAGING) or PACKAGED_SOURCE.fullmatch(path):

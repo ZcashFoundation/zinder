@@ -245,7 +245,11 @@ class Selection(unittest.TestCase):
             (".github/workflows/ci-pr.yml", ALL),
             ("Cargo.toml", code | {"packaging", "nodes", "cpu"}),
             # Node, Darkside, and CPU parity inputs.
-            ("deploy/zebra/regtest.toml", code | {"nodes"}),
+            ("deploy/zebra/regtest.toml", {"policy", "nodes", "packaging"}),
+            ("deploy/profiles/mainnet/zinder.env", {"policy", "packaging"}),
+            ("deploy/profiles/ohttp-gateway.env", code),
+            ("deploy/personal/compose.yaml", {"policy", "packaging"}),
+            ("scripts/test-personal-compose.sh", {"policy", "packaging"}),
             ("scripts/verify-nu8-regtest.sh", code | {"nodes"}),
             ("scripts/load-nu8-regtest-chain.sh", code | {"nodes"}),
             (".config/nextest.toml", code | {"nodes"}),
@@ -429,7 +433,7 @@ class History(unittest.TestCase):
         # Protocol provenance a Rust test reads, beside a reference page.
         "206ec92798dd22289b0a37473ed76043e2b9a2fa": {"rust", "policy"},
         # Deployment profiles and configuration reference.
-        "547e0cfbfd11154cc699cfaca7f06cf7fef03b5e": {"rust", "policy"},
+        "547e0cfbfd11154cc699cfaca7f06cf7fef03b5e": {"rust", "policy", "packaging"},
         # Version-only release preparation.
         "d9fceb301d66c332cd526d8d865a87d8cfdd40fc": PREP,
         # A Rust contract test, NGINX configuration, and a runbook.
@@ -490,8 +494,12 @@ class Gate(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertFalse(passes(needs | {job: {"result": result}}))
 
-        # A draft can format code without running the workspace tests.
         outputs = needs["changes"]["outputs"]
+        outputs["packaging_needed"] = "true"
+        self.assertFalse(passes(needs))
+        self.assertTrue(passes(needs | {"binary-archives": {"result": "success"}}))
+
+        # A draft can format code without running the workspace tests.
         for flag in outputs:
             outputs[flag] = "true" if flag == "fmt_needed" else "false"
         for job in needs.keys() - {"changes", "fmt"}:

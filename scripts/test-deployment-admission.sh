@@ -104,6 +104,19 @@ for pattern in 'ready_for_review' 'converted_to_draft' 'PR_DRAFT:' 'draft checks
     --ci-pr-workflow "$temporary_directory/incomplete-preflight.yml"
 done
 
+for pattern in 'github.event.changes.body.from' 'validate_body "$PR_BODY"' \
+  'if: always() && needs.changes.outputs.metadata_only' 'if: needs.changes.outputs.packaging_needed'; do
+  grep -Fv "$pattern" "$ci_pr_workflow" > "$temporary_directory/incomplete-edits.yml"
+  expect_rejected_because "core CI without $pattern" "retain waiver revalidation" \
+    --ci-pr-workflow "$temporary_directory/incomplete-edits.yml"
+done
+sed 's/metadata checks/ci gate/' "$ci_pr_workflow" > "$temporary_directory/metadata-gate.yml"
+expect_rejected_because "a metadata edit reporting the code gate" "retain waiver revalidation" \
+  --ci-pr-workflow "$temporary_directory/metadata-gate.yml"
+sed 's/, edited]/]/' "$ci_pr_workflow" > "$temporary_directory/no-edits.yml"
+expect_rejected_because "CI ignoring waiver edits" "retain waiver revalidation" \
+  --ci-pr-workflow "$temporary_directory/no-edits.yml"
+
 sed '/^  qualification:/a\    continue-on-error: true' \
   "$repository_root/.github/workflows/release.yml" > "$temporary_directory/optional-qualification.yml"
 expect_rejected_because "nonblocking release qualification" "approval must require successful CI and node checks" \

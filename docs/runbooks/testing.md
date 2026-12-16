@@ -368,6 +368,13 @@ merge. A later Markdown edit cannot erase the earlier code changes. If you
 need several rounds of edits, return the PR to draft and mark it ready again
 when the changes are complete.
 
+If the release note check fails because you missed the waiver, check
+`- [x] No release note required` in the PR description. Saving the edit
+starts the selected checks without another push. Removing the waiver fails
+the check unless the PR meets the release note requirements another way.
+Other title and description edits leave the running checks and their
+`ci gate` result alone. Changing the base branch checks the new merge diff.
+
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and vendored protocol checks. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
@@ -401,7 +408,11 @@ an unexpected skip, failure, or cancellation. The separate `docs-site` and
   [release commit](releasing.md#confirm-both-node-runtimes) gets its own node checks.
 - The two native Linux image checks run on the corresponding archive runner.
   Each loads and exports the image, checks the user, CLI, health check, and
-  profiles, and starts the personal Compose deployment.
+  profiles, and starts the personal Compose deployment. Editing a runtime
+  profile, the personal Compose file, its smoke test, or its Zebra Regtest
+  config selects these archive checks. Those inputs alone skip the Rust
+  workspace tests and the separate source image build. The Zebra config
+  also selects node tests.
 
 The `ci-pr` jobs run in parallel where their inputs allow:
 
