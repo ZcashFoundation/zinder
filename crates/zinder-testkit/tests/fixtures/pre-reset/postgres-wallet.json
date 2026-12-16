@@ -1,0 +1,290 @@
+{
+  "ddl": "CREATE SCHEMA IF NOT EXISTS zinder_pre_reset_wallet;\nCOMMENT ON SCHEMA zinder_pre_reset_wallet IS 'Zinder wallet projection schema v6 bound to canonical schema zinder_pre_reset_canonical';\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.wallet_control (\n    id SMALLINT PRIMARY KEY CHECK (id = 1),\n    store_identity TEXT NOT NULL CHECK (store_identity = 'wallet'),\n    schema_version INT4 NOT NULL CHECK (schema_version = 6),\n    value_encoding_version INT4 NOT NULL CHECK (value_encoding_version = 4),\n    network_id INT4 NOT NULL CHECK (network_id IN (1, 2, 3)),\n    canonical_contract_identity TEXT NOT NULL CHECK (canonical_contract_identity = 'canonical' AND octet_length(canonical_contract_identity) BETWEEN 1 AND 65535),\n    required_canonical_replay_format_version INT8 NOT NULL CHECK (required_canonical_replay_format_version = 5),\n    required_canonical_facts_digest_version INT4 NOT NULL CHECK (required_canonical_facts_digest_version = 5),\n    required_canonical_sequence_digest_version INT4 NOT NULL CHECK (required_canonical_sequence_digest_version = 1),\n    supported_reorg_depth INT8 NOT NULL CHECK (supported_reorg_depth BETWEEN 0 AND 4294967295),\n    writer_generation INT8 NOT NULL CHECK (writer_generation >= 0),\n    build_state SMALLINT NOT NULL CHECK (build_state IN (1, 2)),\n    settled_tip_height INT8 NOT NULL CHECK (settled_tip_height BETWEEN 0 AND 4294967295),\n    settled_tip_hash BYTEA NOT NULL CHECK (octet_length(settled_tip_hash) = 32),\n    source_chain_epoch_id INT8 NULL CHECK (source_chain_epoch_id >= 0),\n    source_tip_height INT8 NULL CHECK (source_tip_height BETWEEN 0 AND 4294967295),\n    source_tip_hash BYTEA NULL CHECK (octet_length(source_tip_hash) = 32),\n    source_event_sequence INT8 NULL CHECK (source_event_sequence >= 1),\n    source_event_cursor BYTEA NULL CHECK (octet_length(source_event_cursor) = 9),\n    source_sequence_digest_version INT4 NULL CHECK (source_sequence_digest_version = 1),\n    source_sequence_block_count INT8 NULL CHECK (source_sequence_block_count >= 1),\n    source_sequence_digest BYTEA NULL CHECK (octet_length(source_sequence_digest) = 32),\n    accumulator_version INT4 NULL CHECK (accumulator_version = 1),\n    projection_accumulator BYTEA NULL CHECK (octet_length(projection_accumulator) = 2048),\n    transparent_unspent_output_count INT8 NULL CHECK (transparent_unspent_output_count >= 0),\n    transparent_unspent_output_by_address_count INT8 NULL CHECK (transparent_unspent_output_by_address_count >= 0),\n    transparent_spent_output_count INT8 NULL CHECK (transparent_spent_output_count >= 0),\n    transparent_address_transaction_count INT8 NULL CHECK (transparent_address_transaction_count >= 0),\n    transparent_address_balance_count INT8 NULL CHECK (transparent_address_balance_count >= 0),\n    reorg_undo_count INT8 NULL CHECK (reorg_undo_count >= 0),\n    block_hash_by_height_count INT8 NULL CHECK (block_hash_by_height_count >= 0),\n    utxo_count INT8 NULL CHECK (utxo_count >= 0),\n    total_value_zat INT8 NULL CHECK (total_value_zat >= 0),\n    utxo_commitment_scheme_id INT4 NULL CHECK (utxo_commitment_scheme_id = 2),\n    utxo_commitment BYTEA NULL CHECK (octet_length(utxo_commitment) = 2048),\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),\n    CHECK (\n        (build_state = 1\n            AND source_chain_epoch_id IS NULL\n            AND source_tip_height IS NULL\n            AND source_tip_hash IS NULL\n            AND source_event_sequence IS NULL\n            AND source_event_cursor IS NULL\n            AND source_sequence_digest_version IS NULL\n            AND source_sequence_block_count IS NULL\n            AND source_sequence_digest IS NULL\n            AND accumulator_version IS NULL\n            AND projection_accumulator IS NULL\n            AND transparent_unspent_output_count IS NULL\n            AND transparent_unspent_output_by_address_count IS NULL\n            AND transparent_spent_output_count IS NULL\n            AND transparent_address_transaction_count IS NULL\n            AND transparent_address_balance_count IS NULL\n            AND reorg_undo_count IS NULL\n            AND block_hash_by_height_count IS NULL\n            AND utxo_count IS NULL\n            AND total_value_zat IS NULL\n            AND utxo_commitment_scheme_id IS NULL\n            AND utxo_commitment IS NULL)\n        OR (build_state = 2\n            AND source_chain_epoch_id IS NOT NULL\n            AND source_tip_height IS NOT NULL\n            AND source_tip_hash IS NOT NULL\n            AND source_event_sequence IS NOT NULL\n            AND source_event_cursor IS NOT NULL\n            AND source_sequence_digest_version IS NOT NULL\n            AND source_sequence_block_count IS NOT NULL\n            AND source_sequence_digest IS NOT NULL\n            AND accumulator_version IS NOT NULL\n            AND projection_accumulator IS NOT NULL\n            AND transparent_unspent_output_count IS NOT NULL\n            AND transparent_unspent_output_by_address_count IS NOT NULL\n            AND transparent_spent_output_count IS NOT NULL\n            AND transparent_address_transaction_count IS NOT NULL\n            AND transparent_address_balance_count IS NOT NULL\n            AND reorg_undo_count IS NOT NULL\n            AND block_hash_by_height_count IS NOT NULL\n            AND utxo_count IS NOT NULL\n            AND total_value_zat IS NOT NULL\n            AND utxo_commitment_scheme_id IS NOT NULL\n            AND utxo_commitment IS NOT NULL\n            AND settled_tip_height <= source_tip_height\n            AND (settled_tip_height < source_tip_height OR settled_tip_hash = source_tip_hash)\n            AND (source_tip_height - settled_tip_height) <= supported_reorg_depth\n            AND reorg_undo_count = (source_tip_height - settled_tip_height)\n            AND block_hash_by_height_count = source_sequence_block_count\n            AND transparent_unspent_output_count = transparent_unspent_output_by_address_count\n            AND transparent_unspent_output_count = utxo_count)\n    ),\n    CHECK (\n        CASE\n            WHEN build_state = 2 AND octet_length(source_event_cursor) = 9 THEN\n                get_byte(source_event_cursor, 0) = 1\n                AND ((get_byte(source_event_cursor, 1)::INT8 << 56) | (get_byte(source_event_cursor, 2)::INT8 << 48) | (get_byte(source_event_cursor, 3)::INT8 << 40) | (get_byte(source_event_cursor, 4)::INT8 << 32) | (get_byte(source_event_cursor, 5)::INT8 << 24) | (get_byte(source_event_cursor, 6)::INT8 << 16) | (get_byte(source_event_cursor, 7)::INT8 << 8) | get_byte(source_event_cursor, 8)::INT8) = source_event_sequence\n            WHEN build_state = 1 THEN\n                source_event_cursor IS NULL\n            ELSE FALSE\n        END\n    )\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.wallet_writer_fence (\n    id SMALLINT PRIMARY KEY CHECK (id = 1),\n    owner_id TEXT NOT NULL CHECK (octet_length(owner_id) > 0),\n    instance_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),\n    lease_term INT8 NOT NULL CHECK (lease_term >= 1),\n    lease_expires_at TIMESTAMPTZ NOT NULL,\n    fenced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()\n);\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.settled_unspent_output (\n    creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),\n    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),\n    lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),\n    encoded_lock BYTEA NOT NULL CHECK (\n            CASE\n                WHEN octet_length(encoded_lock) = 0 THEN FALSE\n                WHEN get_byte(encoded_lock, 0) = 0 THEN octet_length(encoded_lock) >= 2\n                WHEN get_byte(encoded_lock, 0) IN (1, 2) THEN octet_length(encoded_lock) = 21\n                WHEN get_byte(encoded_lock, 0) = 3 THEN octet_length(encoded_lock) = 35\n                ELSE FALSE\n            END\n        ),\n    creating_height INT8 NOT NULL CHECK (creating_height BETWEEN 0 AND 4294967295),\n    creating_tx_index INT8 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND 4294967295),\n    value_zat INT8 NOT NULL CHECK (value_zat >= 0),\n    PRIMARY KEY (creating_txid, output_index)\n);\n\nCREATE INDEX IF NOT EXISTS idx_settled_unspent_output_address\n    ON zinder_pre_reset_wallet.settled_unspent_output (lock_hash, creating_height, creating_txid, output_index);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.settled_spent_output (\n    creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),\n    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),\n    spending_txid BYTEA NOT NULL CHECK (octet_length(spending_txid) = 32),\n    spending_height INT8 NOT NULL CHECK (spending_height BETWEEN 0 AND 4294967295),\n    spending_tx_index INT8 NOT NULL CHECK (spending_tx_index BETWEEN 0 AND 4294967295),\n    input_index INT8 NOT NULL CHECK (input_index BETWEEN 0 AND 4294967295),\n    input_kind SMALLINT NOT NULL CHECK (input_kind IN (0, 1)),\n    PRIMARY KEY (creating_txid, output_index)\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.settled_address_tx_chunk (\n    lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),\n    first_height INT8 NOT NULL CHECK (first_height BETWEEN 0 AND 4294967295),\n    first_tx_index INT8 NOT NULL CHECK (first_tx_index BETWEEN 0 AND 4294967295),\n    last_height INT8 NOT NULL CHECK (last_height BETWEEN 0 AND 4294967295),\n    last_tx_index INT8 NOT NULL CHECK (last_tx_index BETWEEN 0 AND 4294967295),\n    entry_count SMALLINT NOT NULL CHECK (entry_count BETWEEN 1 AND 128),\n    entries BYTEA NOT NULL,\n    PRIMARY KEY (lock_hash, first_height, first_tx_index),\n    CHECK (octet_length(entries) = 40 * entry_count),\n    CHECK (last_height > first_height OR (last_height = first_height AND last_tx_index >= first_tx_index)),\n    CHECK (entry_count > 1 OR (last_height = first_height AND last_tx_index = first_tx_index))\n);\n\nALTER TABLE zinder_pre_reset_wallet.settled_address_tx_chunk ALTER COLUMN entries SET STORAGE EXTERNAL;\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.settled_address_balance (\n    lock_hash BYTEA PRIMARY KEY CHECK (octet_length(lock_hash) = 32),\n    balance_zat INT8 NOT NULL CHECK (balance_zat > 0)\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.settled_block_hash (\n    height INT8 PRIMARY KEY CHECK (height BETWEEN 0 AND 4294967295),\n    block_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(block_hash) = 32)\n);\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.live_block (\n    block_hash BYTEA PRIMARY KEY CHECK (octet_length(block_hash) = 32),\n    height INT8 NOT NULL CHECK (height BETWEEN 0 AND 4294967295),\n    parent_hash BYTEA NOT NULL CHECK (octet_length(parent_hash) = 32),\n    displaced BOOLEAN NOT NULL DEFAULT FALSE,\n    displaced_at TIMESTAMPTZ NULL,\n    source_sequence_digest_before BYTEA NULL CHECK (octet_length(source_sequence_digest_before) = 42),\n    source_sequence_digest_after BYTEA NULL CHECK (octet_length(source_sequence_digest_after) = 42),\n    same_block_created_outpoints BYTEA NULL CHECK (octet_length(same_block_created_outpoints) % 36 = 0),\n    CHECK (block_hash <> parent_hash),\n    CHECK ((displaced = FALSE AND displaced_at IS NULL) OR (displaced = TRUE AND displaced_at IS NOT NULL)),\n    CHECK (\n        (source_sequence_digest_before IS NULL AND source_sequence_digest_after IS NULL)\n        OR (source_sequence_digest_before IS NOT NULL AND source_sequence_digest_after IS NOT NULL)\n    )\n);\n\nCREATE UNIQUE INDEX IF NOT EXISTS idx_live_block_active_height\n    ON zinder_pre_reset_wallet.live_block (height) WHERE displaced = FALSE;\n\nCREATE INDEX IF NOT EXISTS idx_live_block_displaced_at\n    ON zinder_pre_reset_wallet.live_block (displaced_at) WHERE displaced = TRUE;\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.live_created_output (\n    block_hash BYTEA NOT NULL REFERENCES zinder_pre_reset_wallet.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),\n    creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),\n    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),\n    lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),\n    encoded_lock BYTEA NOT NULL CHECK (\n            CASE\n                WHEN octet_length(encoded_lock) = 0 THEN FALSE\n                WHEN get_byte(encoded_lock, 0) = 0 THEN octet_length(encoded_lock) >= 2\n                WHEN get_byte(encoded_lock, 0) IN (1, 2) THEN octet_length(encoded_lock) = 21\n                WHEN get_byte(encoded_lock, 0) = 3 THEN octet_length(encoded_lock) = 35\n                ELSE FALSE\n            END\n        ),\n    creating_height INT8 NOT NULL CHECK (creating_height BETWEEN 0 AND 4294967295),\n    creating_tx_index INT8 NOT NULL CHECK (creating_tx_index BETWEEN 0 AND 4294967295),\n    value_zat INT8 NOT NULL CHECK (value_zat >= 0),\n    PRIMARY KEY (block_hash, creating_txid, output_index)\n);\n\nCREATE INDEX IF NOT EXISTS idx_live_created_output_address\n    ON zinder_pre_reset_wallet.live_created_output (block_hash, lock_hash, creating_height, creating_txid, output_index);\n\nCREATE INDEX IF NOT EXISTS idx_live_created_output_outpoint\n    ON zinder_pre_reset_wallet.live_created_output (creating_txid, output_index) INCLUDE (block_hash);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.live_spent_output (\n    block_hash BYTEA NOT NULL REFERENCES zinder_pre_reset_wallet.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),\n    creating_txid BYTEA NOT NULL CHECK (octet_length(creating_txid) = 32),\n    output_index INT8 NOT NULL CHECK (output_index BETWEEN 0 AND 4294967295),\n    spending_txid BYTEA NOT NULL CHECK (octet_length(spending_txid) = 32),\n    spending_height INT8 NOT NULL CHECK (spending_height BETWEEN 0 AND 4294967295),\n    spending_tx_index INT8 NOT NULL CHECK (spending_tx_index BETWEEN 0 AND 4294967295),\n    input_index INT8 NOT NULL CHECK (input_index BETWEEN 0 AND 4294967295),\n    input_kind SMALLINT NOT NULL CHECK (input_kind IN (0, 1)),\n    PRIMARY KEY (block_hash, creating_txid, output_index)\n);\n\nCREATE INDEX IF NOT EXISTS idx_live_spent_output_outpoint\n    ON zinder_pre_reset_wallet.live_spent_output (creating_txid, output_index) INCLUDE (block_hash);\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.live_address_transaction (\n    block_hash BYTEA NOT NULL REFERENCES zinder_pre_reset_wallet.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),\n    lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),\n    block_height INT8 NOT NULL CHECK (block_height BETWEEN 0 AND 4294967295),\n    tx_index_in_block INT8 NOT NULL CHECK (tx_index_in_block BETWEEN 0 AND 4294967295),\n    transaction_id BYTEA NOT NULL CHECK (octet_length(transaction_id) = 32),\n    PRIMARY KEY (block_hash, lock_hash, block_height, tx_index_in_block)\n);\n\nCREATE INDEX IF NOT EXISTS idx_live_address_transaction_address\n    ON zinder_pre_reset_wallet.live_address_transaction (lock_hash, block_height, tx_index_in_block) INCLUDE (block_hash, transaction_id);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_wallet.live_address_balance_delta (\n    block_hash BYTEA NOT NULL REFERENCES zinder_pre_reset_wallet.live_block (block_hash) ON DELETE CASCADE CHECK (octet_length(block_hash) = 32),\n    lock_hash BYTEA NOT NULL CHECK (octet_length(lock_hash) = 32),\n    balance_delta INT8 NOT NULL,\n    PRIMARY KEY (block_hash, lock_hash)\n);\n\nCREATE INDEX IF NOT EXISTS idx_live_address_balance_delta_address\n    ON zinder_pre_reset_wallet.live_address_balance_delta (lock_hash) INCLUDE (block_hash, balance_delta);",
+  "tables": {
+    "live_address_balance_delta": [
+      {
+        "balance_delta": 300,
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451"
+      },
+      {
+        "balance_delta": -500,
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "lock_hash": "\\xf1ea35fcb96e9cc6c9e6ac807b3bca887d2207df9888d5b38797d1870d12d200"
+      },
+      {
+        "balance_delta": 250,
+        "block_hash": "\\xb3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451"
+      }
+    ],
+    "live_address_transaction": [
+      {
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "block_height": 102,
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451",
+        "transaction_id": "\\x2020202020202020202020202020202020202020202020202020202020202020",
+        "tx_index_in_block": 0
+      },
+      {
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "block_height": 102,
+        "lock_hash": "\\xf1ea35fcb96e9cc6c9e6ac807b3bca887d2207df9888d5b38797d1870d12d200",
+        "transaction_id": "\\x2020202020202020202020202020202020202020202020202020202020202020",
+        "tx_index_in_block": 0
+      },
+      {
+        "block_hash": "\\xb3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        "block_height": 103,
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451",
+        "transaction_id": "\\x3030303030303030303030303030303030303030303030303030303030303030",
+        "tx_index_in_block": 0
+      }
+    ],
+    "live_block": [
+      {
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "displaced": true,
+        "displaced_at": "2026-12-16T20:53:51.689484+00:00",
+        "height": 102,
+        "parent_hash": "\\xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "same_block_created_outpoints": null,
+        "source_sequence_digest_after": "\\x00010000000000000003762c4e03c9ab88494ed2ea2ae78b566e67ef296b438f7c7d3c2bca949921797b",
+        "source_sequence_digest_before": "\\x000100000000000000028aa7c35d7a8cb9ec2628e4583c789bb93c2e3ba8698a92524bda54adf434d45b"
+      },
+      {
+        "block_hash": "\\xb3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        "displaced": false,
+        "displaced_at": null,
+        "height": 103,
+        "parent_hash": "\\xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "same_block_created_outpoints": null,
+        "source_sequence_digest_after": "\\x00010000000000000004cb6511b2fd4dd82c8c9fb55614fde2a7972795f75549285795c130e33ae8a1d8",
+        "source_sequence_digest_before": "\\x00010000000000000003eda5497eea4a14a90e57e962df25a0466686d4e85a0d9a0d5c6519c6e375df67"
+      },
+      {
+        "block_hash": "\\xb4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4",
+        "displaced": false,
+        "displaced_at": null,
+        "height": 104,
+        "parent_hash": "\\xb3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        "same_block_created_outpoints": null,
+        "source_sequence_digest_after": "\\x0001000000000000000560b972e98675dfee26dae8308709e68c07c20e117d7b4b80d59007cd904f1c51",
+        "source_sequence_digest_before": "\\x00010000000000000004cb6511b2fd4dd82c8c9fb55614fde2a7972795f75549285795c130e33ae8a1d8"
+      }
+    ],
+    "live_created_output": [
+      {
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "creating_height": 102,
+        "creating_tx_index": 0,
+        "creating_txid": "\\x2020202020202020202020202020202020202020202020202020202020202020",
+        "encoded_lock": "\\x022222222222222222222222222222222222222222",
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451",
+        "output_index": 0,
+        "value_zat": 300
+      },
+      {
+        "block_hash": "\\xb3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        "creating_height": 103,
+        "creating_tx_index": 0,
+        "creating_txid": "\\x3030303030303030303030303030303030303030303030303030303030303030",
+        "encoded_lock": "\\x022222222222222222222222222222222222222222",
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451",
+        "output_index": 0,
+        "value_zat": 250
+      }
+    ],
+    "live_spent_output": [
+      {
+        "block_hash": "\\xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "creating_txid": "\\x1010101010101010101010101010101010101010101010101010101010101010",
+        "input_index": 0,
+        "input_kind": 0,
+        "output_index": 0,
+        "spending_height": 102,
+        "spending_tx_index": 0,
+        "spending_txid": "\\x2020202020202020202020202020202020202020202020202020202020202020"
+      }
+    ],
+    "settled_address_balance": [
+      {
+        "balance_zat": 400,
+        "lock_hash": "\\xeb58a298566237e5fc4c5a0c879bb9e1537019391ec06968e498290fb82938b7"
+      },
+      {
+        "balance_zat": 900,
+        "lock_hash": "\\xf1ea35fcb96e9cc6c9e6ac807b3bca887d2207df9888d5b38797d1870d12d200"
+      }
+    ],
+    "settled_address_tx_chunk": [
+      {
+        "entries": "\\x0000006500000000101010101010101010101010101010101010101010101010101010101010101000000066000000002121212121212121212121212121212121212121212121212121212121212121",
+        "entry_count": 2,
+        "first_height": 101,
+        "first_tx_index": 0,
+        "last_height": 102,
+        "last_tx_index": 0,
+        "lock_hash": "\\x364feb01629b9ecd5875d14b7e6b99bd5bdaa3c3739061a9bbcab2cbf800461b"
+      },
+      {
+        "entries": "\\x0000006500000000101010101010101010101010101010101010101010101010101010101010101000000065000000011111111111111111111111111111111111111111111111111111111111111111",
+        "entry_count": 2,
+        "first_height": 101,
+        "first_tx_index": 0,
+        "last_height": 101,
+        "last_tx_index": 1,
+        "lock_hash": "\\x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d"
+      },
+      {
+        "entries": "\\x0000006500000000101010101010101010101010101010101010101010101010101010101010101000000066000000002121212121212121212121212121212121212121212121212121212121212121",
+        "entry_count": 2,
+        "first_height": 101,
+        "first_tx_index": 0,
+        "last_height": 102,
+        "last_tx_index": 0,
+        "lock_hash": "\\xd849da7cf3f93730b96b406b7923e1235ad5017dfd9ba7f5cbb3a0a58f753451"
+      },
+      {
+        "entries": "\\x00000065000000011111111111111111111111111111111111111111111111111111111111111111",
+        "entry_count": 1,
+        "first_height": 101,
+        "first_tx_index": 1,
+        "last_height": 101,
+        "last_tx_index": 1,
+        "lock_hash": "\\xeb58a298566237e5fc4c5a0c879bb9e1537019391ec06968e498290fb82938b7"
+      },
+      {
+        "entries": "\\x0000006500000000101010101010101010101010101010101010101010101010101010101010101000000066000000002121212121212121212121212121212121212121212121212121212121212121",
+        "entry_count": 2,
+        "first_height": 101,
+        "first_tx_index": 0,
+        "last_height": 102,
+        "last_tx_index": 0,
+        "lock_hash": "\\xf1ea35fcb96e9cc6c9e6ac807b3bca887d2207df9888d5b38797d1870d12d200"
+      }
+    ],
+    "settled_block_hash": [
+      {
+        "block_hash": "\\xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        "height": 100
+      },
+      {
+        "block_hash": "\\xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "height": 101
+      },
+      {
+        "block_hash": "\\xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "height": 102
+      }
+    ],
+    "settled_spent_output": [
+      {
+        "creating_txid": "\\x1010101010101010101010101010101010101010101010101010101010101010",
+        "input_index": 0,
+        "input_kind": 0,
+        "output_index": 1,
+        "spending_height": 102,
+        "spending_tx_index": 0,
+        "spending_txid": "\\x2121212121212121212121212121212121212121212121212121212121212121"
+      },
+      {
+        "creating_txid": "\\x1010101010101010101010101010101010101010101010101010101010101010",
+        "input_index": 0,
+        "input_kind": 1,
+        "output_index": 2,
+        "spending_height": 102,
+        "spending_tx_index": 0,
+        "spending_txid": "\\x2121212121212121212121212121212121212121212121212121212121212121"
+      },
+      {
+        "creating_txid": "\\x1010101010101010101010101010101010101010101010101010101010101010",
+        "input_index": 0,
+        "input_kind": 0,
+        "output_index": 3,
+        "spending_height": 101,
+        "spending_tx_index": 1,
+        "spending_txid": "\\x1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    ],
+    "settled_unspent_output": [
+      {
+        "creating_height": 101,
+        "creating_tx_index": 0,
+        "creating_txid": "\\x1010101010101010101010101010101010101010101010101010101010101010",
+        "encoded_lock": "\\x011111111111111111111111111111111111111111",
+        "lock_hash": "\\xf1ea35fcb96e9cc6c9e6ac807b3bca887d2207df9888d5b38797d1870d12d200",
+        "output_index": 0,
+        "value_zat": 500
+      },
+      {
+        "creating_height": 101,
+        "creating_tx_index": 1,
+        "creating_txid": "\\x1111111111111111111111111111111111111111111111111111111111111111",
+        "encoded_lock": "\\x000151",
+        "lock_hash": "\\xeb58a298566237e5fc4c5a0c879bb9e1537019391ec06968e498290fb82938b7",
+        "output_index": 0,
+        "value_zat": 400
+      },
+      {
+        "creating_height": 102,
+        "creating_tx_index": 0,
+        "creating_txid": "\\x2121212121212121212121212121212121212121212121212121212121212121",
+        "encoded_lock": "\\x011111111111111111111111111111111111111111",
+        "lock_hash": "\\xf1ea35fcb96e9cc6c9e6ac807b3bca887d2207df9888d5b38797d1870d12d200",
+        "output_index": 0,
+        "value_zat": 400
+      }
+    ],
+    "wallet_control": [
+      {
+        "accumulator_version": 1,
+        "block_hash_by_height_count": 5,
+        "build_state": 2,
+        "canonical_contract_identity": "canonical",
+        "id": 1,
+        "network_id": 3,
+        "projection_accumulator": "\\xc23193f79e920b3a8a5a0e6ea0d833eb672b927222db07479d371106a52c4a81e1c04867c1dd340e916f6ebca905a79e7f625a81a364713be3623f1191da97fa2948735320abaf1d9632fa8772be5954e66dd00358159994cc848840a37d4aec9556806b686e92089e029be914089d884e450eb43a00a29c10aa7f4feff217d3d9934eee7894bcc615b5cdef3a6d623c8ec4163e1cc3454f8546f75d9b6c0d36f05e9d3e117b938168f9601f473c2caafba7987021fc62b32b4bc9b3c3b5139558c5c73318148ea65d5fefdc89419ab6fde557ca7d3664d6bf16044d1e79cbeaa1b18da2105c81d7779f4aff216c024f1e67c77dd4788b7d793965a5a83435f511bafd25070e196efd263c54360a31fd4085d0b396277335afe1492d2cdcf223a33e667e924fe1ac3d44b3cc279357d1e2ce95325357f2fd4653f27d00f97beeb6d77471c5a94ed7792d8c3e7cc6f63eb05d576b10105dcf404636e6f52f75c8384452ae1e8fddc9e428a9021a20507b45a01f1e495acf64abbe0f6b3b679f8cd135ac47708a8e1ec2206e58baa563085bf50085cbfd73ed5af065b1222d05fb13e889fc9d082795769c9f36964b286f1b23df463d2899d532e9c98f8134c0b535d1d9c403d98036d0ca09539d3104dfe9d054c44591acf807a125ec8c16695871489dda359f875027eeeb359712f1b92930c75da5fec49ef286f2759ab862bfa53cc246a21d7cf13e83de8066d7149b3a67e21ebb310986199adce4d878e94aede7c93f03e366242f1a7c8343378205bbd2ca85bfed293af891dc6b1b7d78d70b0e804e9ded58621b6a9eb94da8f2619b8b4a549d7f6bdf44a5630ab6a2012dc74baa3e4d95dfdc078aacbb329e884490a5865eb33aba5ecf7d0dd05d5b8cabff9d6db52181c56e4c434e3c56264d47512f7f753da8b6add7561a9b775cac5d319cb1db6af4eeb86dd7149de6297141a3e4132e932558878f374f7369c777ba6cf95c81428eea4880ecfbe0bcd974cc4772756dbd28e24f1cafa5ef4296bbac737567a2b82f05fca9f78dbf26e9ca604416de6be31998f790857a747ed54c5bf48f1b47d7d9c799749b111516714e4f1ceaea00c28d7d28899efd1bd6262cb35985f3a084d78c97692e7ff26b3fd68f7e7b4e49f67b63d6320918706cfb546e94d260f9c5bf9f885fb7852e1e2dc9dd56095f31f055ae748a896201d2022b9792c1a813354c4e1ee86c1edb5ae8719a422a849ecd694c2923bd8646b2bf1261b28d8122080d152ab27d0808fe41c9e407e141c8cbf465ef51485126df58608c065f943dc5ec808c332c57293e7deec5e59a8b8920291e7d990e53b5d7ebb4f9bf0a26b5a743033f7e424e91b3f3da3dfb00c4c7172616ef5db1e86fc9df983156585f21de34dcd1801be28a3ed1aed5558b5ca09d933cd1e3dc5f8d4eb8ffa85ceffa3004849bb34d7a3d7f50cf13311b98150bc1758be3423aa549172a386cfc596a677bbf9578fa38f756d79aede4ae4e32dc4adb464af973cb958acdab8b7735686d9d610ef8bd29d992e69a8e001ee5161584a54436afadf9646abf82a3832bf64d2e3491ee539de738f9bde926286ad57bdcf969c3f633ba527045ced3b02c8d5582d00d2cf43dab956c28d1fa57f06a5518cbcef40b0b97c6b5a5e2761ad1d75f99fe7514eb31eb2b3762a67df7fca6cb2d848de6572bcd2456395029896ebda7b0a09b8fec6970209a995393fca21d739ec5e293fa789795fb69d9b8dc650c26613b0b33ce4cd36dcf27a577e2f86e59fe7babef4ac20add7cf27c2eb4420f784ca9d53f82bdb4874b316cf4ef576ffcd4f64f08af36adb7be8d1d7c5a68527f3360235105048ff5ccc537784118ec49ad6e8d185152a3a5f61f6e397c305603ff89ce07c1047d1eee6829774a5ff34c60b0bf93836e1e5db4c36405ffe81d626c677d00bd5aaabad127531619197a7655771f30bbcf7a101f4f5549f5e09e0845741317e6071d57d6dbfd321abb146aeef688a053e91c8963c0630a2188e062544cab03961cb15f596010d681951c4f96d20f14aafc2574f81049df0f7f9f0472a509fa4d1ba9a53ce86b3320a52370c7e3308e0c210e7abebdd186ca2bca46849128c4f125c6d5eb6bc62f5038413dc62115e36159d6c26e4cc16b6ad1257e6e19f546bea98a3d55a6f00a755126c6e62d8234e35cc3197302682aca011ce9bf5cf93ef147d069ab95fe7513dbc95499f2117bce4d1190da6e7a3cda530ffba3ec257310072caf6581949ea38c9c7a1eec7ed80bef27e0eb87cadc15c551353f3479e2d98c4c55fddec2da1740b7f8756df7db94fe311b184482bcb01931e7991b43c8ab136e4ee6a1dc78a7433cc21e9bd583ed5e6bad56e9fe2f5561c10acf42177ba61359e7a1272f4732cf7926fb1b6edb0342d42d86dbbbba8dc2aecd8d771e620547c6a66ebbeeb0545faf27a1a213025af861470de108506355b161807486e642f122b7db4557e2da9ef9c4f8790c719377925a5dc56d0db6f5b9ba1500f61a38e24d7a9fa01dace5f2bb036d1edcd47abd14d21098c08bd347845543aeb347dab78a95c0fa0d8da9cb9f1da9a08a6f725c75b494926119c99ada4762b716cea3c42e48e6657da46cb15feb2440371c4f02273a998c491b932ac211eb336e431cd5e0f023ecf64fbb20f60a575ed5e0b1fa7cce2858de3df9d77ea9cf9be2bab03ce4c3087c4eae27c24a728e2df87c5b4a02b4884d31e8004fb4675a443ed0a1aa589c4d6cabbf90b2b72008f15cc877d5f4c56f1287bd4030af9bb90316ddda1f54de87e55bd2808db80a2c83d6232f292d76c6d378f09098f80ca18f900c6cf7e776bc6b15e64714bd703a073e9ec571c2c7d5fac9fd",
+        "reorg_undo_count": 2,
+        "required_canonical_facts_digest_version": 5,
+        "required_canonical_replay_format_version": 5,
+        "required_canonical_sequence_digest_version": 1,
+        "schema_version": 6,
+        "settled_tip_hash": "\\xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "settled_tip_height": 102,
+        "source_chain_epoch_id": 1,
+        "source_event_cursor": "\\x010000000000000006",
+        "source_event_sequence": 6,
+        "source_sequence_block_count": 5,
+        "source_sequence_digest": "\\x60b972e98675dfee26dae8308709e68c07c20e117d7b4b80d59007cd904f1c51",
+        "source_sequence_digest_version": 1,
+        "source_tip_hash": "\\xb4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4",
+        "source_tip_height": 104,
+        "store_identity": "wallet",
+        "supported_reorg_depth": 3,
+        "total_value_zat": 1550,
+        "transparent_address_balance_count": 3,
+        "transparent_address_transaction_count": 10,
+        "transparent_spent_output_count": 3,
+        "transparent_unspent_output_by_address_count": 4,
+        "transparent_unspent_output_count": 4,
+        "updated_at": "2026-12-16T20:53:51.707887+00:00",
+        "utxo_commitment": "\\x182b6cc502921e84908d0dcba986f7632590bbbf666c1320d3da3b5f12e3789beadca08d3fae380e1cd391830e2b62afac048ed6d9a09a889076217ce46ddfe8a937efc96debf7ae98666d48b4e28995eebecaa87fffe45129fa693d81a6828a89986865486adafbc2d301a02d958562fbf234f02ce1d40931d08f384d856466aa061ea081f74848520a106d23c4e465011354f67c97e41d7e0ff622633e8630555556b12a1243fccf90f4ca4726eb5dd3877fdc672a9d628312f56956444593192c9ec2c86eb3a91e85b75f3e72d3a06359003111c28322022ee087b17160127ef3315b28eff24ed916915f5108af4882f3afb852b79ec15309bd242efdd30d9e0a6557b4e87805f8e2a6f5c53e904dff49acfbbe84a10d47cce1856af8923f424a56ea885e47472706b0ab00acb4955d4d32f2256d17f703f3540b52cc2ff4124313d1ea1f7fac1f70892919ae0dc408042f9fbea2e3d5388aa083ad4145a5e5b9efcfe62355448bb229c46d3db61026c1954d5b400ead621af03640aaeef516882fd3d45efea854d859ee964d6405e2dfe094757e6710d2d10d5938dfba7d532decbc36f904490cdb3e0ea6b637c9118ea0ad96ab570c89b2a41d89fe857c51e14a93ce0fd89a96fa48104b71dbdd2a546efeb0b23eb6a9bf36d96fa8de48937d56892e3de0f490f453511fdb252079317612c54adffeb1bbf29f70a2b1681b7326629b6dfc97974e0e51dbf7dbc5e03820b3a487280c81c614ed167ac8438b82cde7e015a51d1decefc1f79f2776052e430ef1b88b9206a5754203dd7b3b9d07e7828c94003969679cf645891f955e1326d27f666b309854d4ace0b17525fbfad4ef1f13bb5c1d37ee3f224343323316c9df3292cd11349420bbf746972c58c4453e773ed12a455664d9f64f732ee8fcff764934a3ab4b700817b633d2fb558437b77e7b2ebc1dd6dff1df0b34074391a2aef8b9702919110c7ee3c5350b353021f1969f0aaca523cb8a56207a350965caf50595add476c1fabef03634940f84c3d723bd74ccf237b611ff44bcdac9732c0887dd8f83bc9b7e6171f16f21da1d70dc16529cfcd6975db35bdde98bd8750ecbbb9a25e21ec3875509dfb9afd9699a0ce5031eff9828f0d26105e5b887e50ba664f696ed0b7e8c57f2f19b57641d12f353288bc85f6b69dfb8d795c5b1cf084cbbc41ce3967801cdde31ecfee5df5bbcba778cfeb5f9564eba5d509c31ca94f020c1e4cb29ef7d73b748e99478c7d192c1cad8e8a473c8e3744246e0643be0ad23ea86a93434fe762d155ad5f450541d8645250be4be7374b76662846a56a36e615c0cdd6fc6ae1817fd439beccd4bfa9363f73a4bf9827e6db606728a01f4dfacd7aa80d30e4be18c3d0c91189fb4478bb11d1f75222cba332967948fd3bfeb33f970df3d86a2d411c530e23d0c43334079e2e9063880bcc315871e0d8f1c5f7ee481915a4ab7f12ee66832ac2af24f131fc970ef49868eceb85f8ae8569552eeffbbe546d67459e92d69d7a4f1339ccb1bdaa28cf51f15b2e37ed88409203ecf9a96c34080ba26d71f336a0d529a8b08e3d47eed83814cfb2d21204fc65420b8e6c19070bdc3c534e188e47ebe2e5379a0675b05589c3b174da3c9d0110ba63f75cc9747f282eb3cbbc68465e4d389fcde8bb56013bf6c55565ec8bfcdf43c272f33c441820c0d11546bc6c7a47b232642e55338c3f15ea16261b65294fa5b1bd687196c84636650a467d2d1f04d500dded2f3fe633324ee1f736c142833268385fe9f0bcfe89738826a8e9dae8415ed97014ed365d0cd97a2505bde4c001c316ec7f24f213a5f21c4ced80fd123b8da20de64979c04ce11e1924fa14852cbc61dee15ba7ae4c3b158c6f216a0726246ce4a7ed5c0075d814bf8b76bd2e9f3f7399130237711fb9cee525292169b0a0647cee4a4e56a82d5b5282684a077d2892f12196e7974ad450ffa051baa436af1acb8af5ed2b6552b432a3460097ca001f1d150ffe887ac82e3cf9b73c69c9edd0e49befbd7dae699dc2f5d8f96be42dbfaac6784fa4a11d03c012ba1a0b252dd417cdc263637179cd207b8d26e850177fb661c53a866480a2c832a0205fcb8c9190e39afb69a76831ace94b707fca0fcfdf2a6cf3d565920522c4c506719aabb3e68ebbdd745fb2e4375546708b609ecb6b4f60c37db8e5ed4a340e52c5a63dc07fdaae4686d70ddc236f5e48bd3f30c7a8537c7e7646b80dc072a7e423f421584280fc72889bf003f0b087228c26e575d9bd9244e893e09c7b02e673df610ec1ed14fd4746a9f85d0850e21d7dc661b8bb1403190e5b91d5df02e9c251527bf23b805b220f040bd39d08b420017c4b7d90b4e5a82c8202831eb5248d490bdf3e444cd3123fe7e7d0cb47d53d29d8efbf2d4d802e7b9437404bd1fe894795b2333fbdb8d959818db58eca05eb58b82b7a2394f6fc6cd6447666e26fe4f50eaa9238d256b123f9b510e3149713b538db1167aace9df09d4ddf7c10a3a242880d4ece0b12995f3fa5400bb1265bb8b839127351f2d0c7ac5b613745379f1114f17cebb192e5e2b6db77e71d25c0ddccba7c64930d7197afc0514cd651cbb9b0bbc3a88e83a91c322a0fd344214ad3073d49e4064b3defb8c8ee5298cecd1eacd9205f5248123e2c1ed18be9eb353fe22d4491855195e363a1ad0d7f6c1a12637d0a866d2f22d246afeef7590b9e14137937ad09059be82375e9caea2dbe494108d84f9767391de9718fb0593f5455b3286d639b9eae9a5c7acde57fe113b010662c4b17e611a59970e11626583c7a11a2c37efd0b4aef825615a2088443af758dc70bde93f30b6c9e6f074620566f15eaac0607f887a364e21957197",
+        "utxo_commitment_scheme_id": 2,
+        "utxo_count": 4,
+        "value_encoding_version": 4,
+        "writer_generation": 4
+      }
+    ],
+    "wallet_writer_fence": [
+      {
+        "fenced_at": "2026-12-16T20:53:51.620395+00:00",
+        "id": 1,
+        "instance_id": "9c75d595-d17d-43b6-9d55-5b6991860736",
+        "lease_expires_at": "2026-12-16T20:54:51.620394+00:00",
+        "lease_term": 1,
+        "owner_id": "pre-reset-projector"
+      }
+    ]
+  }
+}

@@ -34,6 +34,8 @@ use zinder_wallet_projection::{
     apply_wallet_transition, logical_entry_bytes, plan_wallet_transition,
 };
 
+mod pre_reset_source;
+
 struct PgStoreHarness {
     url: String,
     client: Client,

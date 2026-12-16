@@ -1,0 +1,241 @@
+{
+  "evidence": "candidate",
+  "evidence_scope": "Captured by the test writers of the source commit, not from a published release binary. The source commit is one release-tooling commit after v0.43.0 and changes no storage, projection, or core source, so released v0.43.0 writers are expected to produce the same bytes. Issue #1108 verifies that against the release binary and restores a backup's full physical payload; neither is checked here.",
+  "source_commit": "b2a1aa0b0e7ed0766c3e64eff3adc9e87ce2d640",
+  "source_release_ancestor": "v0.43.0",
+  "workspace_version": "0.43.0",
+  "capture_command": "ZINDER_TEST_WRITE_PRE_RESET_FIXTURES=1 cargo nextest run -p zinder-testkit -p zinder-postgres -p zinder --run-ignored=all -E 'test(/pre_reset/)'",
+  "artifacts": {
+    "canonical-rocksdb": {
+      "file": "canonical-rocksdb.json",
+      "sha256": "f7568f2be180190d2b7720a346782e3831c796102c7afdd47030beadc928063e",
+      "source_versions": {
+        "CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION": 2,
+        "CANONICAL_STORE_SCHEMA_VERSION": 9,
+        "CanonicalBlockFactsDigestVersion": 5,
+        "CanonicalBlockFactsSequenceDigestVersion": 1,
+        "CanonicalBlockReplayFormatVersion": 5
+      },
+      "identity": "default/store_control starts with the ASCII identity \"canonical\" and the little-endian u16 schema 9. The construction manifest file is canonical-construction-manifest.v2.json with format_version 2. No frozen header row exists.",
+      "volatile": {
+        "default/73746f72655f636f6e74726f6c": [
+          [
+            821,
+            853
+          ]
+        ]
+      },
+      "empty_families": [
+        "light_client_proof"
+      ],
+      "embedded_versions": {
+        "default/store_control#schema_version": 9,
+        "file:canonical-construction-manifest.v2.json#/block_evidence/block_digest_version": 5,
+        "file:canonical-construction-manifest.v2.json#/block_evidence/replay_format_version": 5,
+        "file:canonical-construction-manifest.v2.json#/block_evidence/sequence_digest_version": 1,
+        "file:canonical-construction-manifest.v2.json#/build_plan/network_upgrade_activations_fingerprint_version": 1,
+        "file:canonical-construction-manifest.v2.json#/format_version": 2,
+        "file:canonical-construction-manifest.v2.json#/subtree_evidence/sequence_digest_version": 1,
+        "file:segments-manifest.json#/entries/0/end_sequence_checkpoint/sequence_digest_version": 1,
+        "file:segments-manifest.json#/entries/0/shielded_identity/artifact_schema_version": 1,
+        "file:segments-manifest.json#/entries/0/supplement_identity/artifact_schema_version": 1,
+        "file:segments-manifest.json#/schema_version": 2
+      }
+    },
+    "edge-snapshot": {
+      "file": "edge-snapshot.json",
+      "sha256": "e2f143a7d2f6ed8981ed234cd1c11d80e82699c6cc9439a10b7374822485fb33",
+      "source_versions": {
+        "CANONICAL_STORE_SCHEMA_VERSION": 9
+      },
+      "identity": "manifest.v1.json with format \"zinder-edge-snapshot.v1\" and the signature domain \"zinder-edge-snapshot.v1\\u0000\". This is a legacy version 1 without a frozen header; anchors.canonical_schema_version 9 identifies it. The payload is a logical copy of the exported canonical-rocksdb checkpoint, so the manifest's file digests describe the original physical files.",
+      "volatile": {
+        "default/73746f72655f636f6e74726f6c": [
+          [
+            246,
+            278
+          ]
+        ]
+      },
+      "empty_families": [
+        "block_spent_output_scripts",
+        "block_spent_outputs",
+        "displaced_block_facts",
+        "light_client_proof",
+        "live_tail_raw_block",
+        "mempool_event",
+        "settled_segment_index",
+        "subtree_root",
+        "transaction_location"
+      ],
+      "embedded_versions": {
+        "default/store_control#schema_version": 9,
+        "file:canonical-construction-manifest.v2.json#/block_evidence/block_digest_version": 5,
+        "file:canonical-construction-manifest.v2.json#/block_evidence/replay_format_version": 5,
+        "file:canonical-construction-manifest.v2.json#/block_evidence/sequence_digest_version": 1,
+        "file:canonical-construction-manifest.v2.json#/build_plan/network_upgrade_activations_fingerprint_version": 1,
+        "file:canonical-construction-manifest.v2.json#/format_version": 2,
+        "file:canonical-construction-manifest.v2.json#/subtree_evidence/sequence_digest_version": 1,
+        "file:segments-manifest.json#/schema_version": 2,
+        "manifest.v1.json#/anchors/canonical_schema_version": 9
+      }
+    },
+    "materialized-views-rocksdb": {
+      "file": "materialized-views-rocksdb.json",
+      "sha256": "35b3985f14206a790528f6970776fe75f44e4e56d33c822164d008fc712dbdb5",
+      "source_versions": {
+        "MATERIALIZED_VIEW_STORE_FORMAT_VERSION": 2,
+        "view:block_production_time": 1,
+        "view:block_summary": 4,
+        "view:commitment_root_search": 1,
+        "view:conventional_fee_distribution": 3,
+        "view:ironwood_migration": 1,
+        "view:mempool_event_counts": 2,
+        "view:paid_fee_distribution": 2,
+        "view:recent_transactions": 3,
+        "view:reorg_incidents": 2,
+        "view:transaction_component_summary": 2,
+        "view:transaction_fees": 4,
+        "view:transaction_history": 3,
+        "view:transparent_address_activity": 2,
+        "view:transparent_address_deltas": 2,
+        "view:transparent_address_ranking": 3,
+        "view:transparent_outpoint_spend": 2,
+        "view:value_pool_balance_history": 1,
+        "view:value_pool_flow_history": 3
+      },
+      "identity": "consumer_metadata holds the big-endian u16 container version 2 under \\u0000\\u0001schema_version, and each view's big-endian u16 schema version and owned families under \\u0000\\u0003consumer_schema:<view>. Four views are at schema 1: block_production_time, commitment_root_search, ironwood_migration, and value_pool_balance_history. The frozen manifests, not the live bundle, define the view inventory, and their owned families with the container's chain_event_cursor, consumer_metadata, default, and mempool_event_cursor account for every family. Bytes 5..11 of \\u0000\\u0002materialized_view_status hold the wall-clock update time as a protobuf varint. Replayed from the five-block complete-history scenario, because views need history from height 1.",
+      "volatile": {
+        "consumer_metadata/00026d6174657269616c697a65645f766965775f737461747573": [
+          [
+            5,
+            11
+          ]
+        ]
+      },
+      "empty_families": [
+        "block_production_time_coverage",
+        "commitment_root_search_coverage",
+        "default",
+        "ironwood_migrations",
+        "mempool_event_counts",
+        "mempool_event_cursor",
+        "value_pool_balance_history",
+        "value_pool_balance_history_metadata",
+        "value_pool_flow_history"
+      ]
+    },
+    "wallet-rocksdb": {
+      "file": "wallet-rocksdb.json",
+      "sha256": "32d0e6235233302ba8f43aaacb4c446c8302849d5b221b22f8cf75c72cce3983",
+      "source_versions": {
+        "WALLET_PROJECTION_ACCUMULATOR_VERSION": 1,
+        "WALLET_PROJECTION_SCHEMA_VERSION": 6,
+        "WALLET_PROJECTION_VALUE_ENCODING_VERSION": 4
+      },
+      "identity": "default/store_control starts with the ASCII identity \"wallet\", the big-endian u16 schema 6, and the big-endian u16 value encoding 4. The ready record then carries the canonical contract \"canonical\" at replay format 5, facts digest 5, and sequence digest 1, the source sequence digest version 1, the projection accumulator version 1, and the UTXO commitment scheme 2; embedded_versions lists each, read by walking the pre-reset layout to its last byte. The accumulator and digest versions 1 must not be mistaken for a reset header.",
+      "embedded_versions": {
+        "default/store_control#accumulator_version": 1,
+        "default/store_control#build_state": 2,
+        "default/store_control#canonical_facts_digest_version": 5,
+        "default/store_control#canonical_replay_format_version": 5,
+        "default/store_control#canonical_sequence_digest_version": 1,
+        "default/store_control#schema_version": 6,
+        "default/store_control#source_sequence_digest_version": 1,
+        "default/store_control#utxo_commitment_scheme": 2,
+        "default/store_control#value_encoding_version": 4
+      }
+    },
+    "postgres-canonical": {
+      "empty_families": [
+        "block_spent_output",
+        "block_spent_output_script",
+        "canonical_standard_fee",
+        "canonical_writer_park",
+        "canonical_writer_reorg_halt",
+        "displaced_root",
+        "light_client_proof",
+        "mempool_event",
+        "mempool_tx",
+        "mempool_writer_state",
+        "subtree_root",
+        "tree_state_verification",
+        "writer_freshness"
+      ],
+      "file": "postgres-canonical.json",
+      "identity": "store_metadata.schema_version 13 in the single metadata row. canonical_identity is \"canonical:\" and a UUID that each store generates. The row carries construction_manifest_version 1, sequence_digest_version 1, and visible_sequence_digest_version 1, all legacy version 1 values a reset header must not be confused with. The DDL is render_schema_ddl for schema zinder_pre_reset_source and creates every frozen table. Settled segment blobs are content addressed by SHA-256. The writer schema check adds a missing writer_freshness table to a schema-13 store, an additive change without a version bump.",
+      "sha256": "7521811fc8a2c9945547f438b8d081e0bd6377b669b20fa06b7af00565c5ec75",
+      "source_versions": {
+        "CANONICAL_SCHEMA_FORMAT_VERSION": 13
+      },
+      "volatile": {
+        "column:canonical_writer_fence.fenced_at": [],
+        "column:canonical_writer_fence.instance_id": [],
+        "column:canonical_writer_fence.lease_expires_at": [],
+        "column:store_metadata.canonical_identity": [],
+        "column:store_metadata.updated_at": [],
+        "column:store_metadata.visible_tip_published_at": []
+      },
+      "embedded_versions": {
+        "store_metadata.construction_manifest_version": 1,
+        "store_metadata.schema_version": 13,
+        "store_metadata.sequence_digest_version": 1,
+        "store_metadata.visible_sequence_digest_version": 1
+      }
+    },
+    "postgres-wallet": {
+      "file": "postgres-wallet.json",
+      "sha256": "10487332d8c30e0b2063066ac64f2ddf9f63602caf60715514ba1778af65e8d1",
+      "source_versions": {
+        "WALLET_PROJECTION_ACCUMULATOR_VERSION": 1,
+        "WALLET_PROJECTION_VALUE_ENCODING_VERSION": 4,
+        "WALLET_SCHEMA_FORMAT_VERSION": 6
+      },
+      "identity": "wallet_control.schema_version 6 in the single control row, with store_identity \"wallet\", value_encoding_version 4, and canonical_contract_identity \"canonical\" at replay format 5, facts digest 5, and sequence digest 1. A ready store records source_sequence_digest_version 1, accumulator_version 1, and utxo_commitment_scheme_id 2. The accumulator and digest versions are legacy version 1 values a reset header must not be confused with. The DDL is render_wallet_schema_ddl for schemas zinder_pre_reset_wallet and zinder_pre_reset_canonical; its CHECK constraints pin each version. Written by PostgresWalletStore from a checkpoint at 100: an append of 101 and 102, a reorg to another 102, and an append of 103 and 104 that settles 102, so the live window keeps the displaced block.",
+      "volatile": {
+        "column:live_block.displaced_at": [],
+        "column:wallet_control.updated_at": [],
+        "column:wallet_writer_fence.fenced_at": [],
+        "column:wallet_writer_fence.instance_id": [],
+        "column:wallet_writer_fence.lease_expires_at": []
+      },
+      "embedded_versions": {
+        "wallet_control.accumulator_version": 1,
+        "wallet_control.build_state": 2,
+        "wallet_control.required_canonical_facts_digest_version": 5,
+        "wallet_control.required_canonical_replay_format_version": 5,
+        "wallet_control.required_canonical_sequence_digest_version": 1,
+        "wallet_control.schema_version": 6,
+        "wallet_control.source_sequence_digest_version": 1,
+        "wallet_control.utxo_commitment_scheme_id": 2,
+        "wallet_control.value_encoding_version": 4
+      }
+    },
+    "recovery-archive": {
+      "file": "recovery-archive.json",
+      "identity": "Exact state-bundle.json (identity \"state-bundle\", format_version 2, topology \"rocksdb\") and recovery-archive.json (identity \"zinder-recovery-archive\", format_version 1, canonical_construction_manifest_version 2) bytes from a zinder backup end-to-end run. The state bundle embeds a canonical checkpoint (store_identity \"canonical\", schema_version 9, construction_manifest_version 2) and a wallet checkpoint (store_identity \"wallet\", schema_version 6, utxo_commitment_scheme 2); embedded_versions lists every version field. The recovery archive is a legacy version 1 without a frozen header. It binds the exact state-bundle bytes, the construction manifest digest, and both checkpoint database identities. Its 31 physical payload files (715,607 bytes) are not frozen; the archive binds them only by digest.",
+      "sha256": "fe710ecd6fc8e829d50ec5573189968bc734ca9345ec9efd7c02d8192f4b1f0f",
+      "source_versions": {
+        "CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION": 2,
+        "RECOVERY_ARCHIVE_FORMAT_VERSION": 1,
+        "STATE_BUNDLE_FORMAT_VERSION": 2
+      },
+      "embedded_versions": {
+        "recovery-archive.json#/canonical_construction_manifest_version": 2,
+        "recovery-archive.json#/format_version": 1,
+        "state-bundle.json#/canonical_checkpoint/block_digest_version": 5,
+        "state-bundle.json#/canonical_checkpoint/build_plan/activation_fingerprint_version": 1,
+        "state-bundle.json#/canonical_checkpoint/construction_manifest_version": 2,
+        "state-bundle.json#/canonical_checkpoint/replay_format_version": 5,
+        "state-bundle.json#/canonical_checkpoint/schema_version": 9,
+        "state-bundle.json#/canonical_checkpoint/settled_sequence_digest/version": 1,
+        "state-bundle.json#/fence/network_upgrade_schedule/fingerprint_version": 1,
+        "state-bundle.json#/fence/sequence_digest/version": 1,
+        "state-bundle.json#/format_version": 2,
+        "state-bundle.json#/wallet_checkpoint/schema_version": 6,
+        "state-bundle.json#/wallet_checkpoint/source_sequence_digest/version": 1,
+        "state-bundle.json#/wallet_checkpoint/utxo_commitment_scheme": 2
+      }
+    }
+  }
+}

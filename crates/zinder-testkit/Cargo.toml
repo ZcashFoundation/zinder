@@ -70,6 +70,11 @@ zinder-wallet-rocksdb.workspace = true
 zip32.workspace = true
 
 [dev-dependencies]
+ring.workspace = true
+rust-rocksdb.workspace = true
+sha2.workspace = true
+zinder-materializer.workspace = true
+zinder-wallet-projection.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 tokio-stream.workspace = true
 

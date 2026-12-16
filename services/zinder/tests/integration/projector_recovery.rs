@@ -1,4 +1,10 @@
-use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use eyre::{Result, bail, ensure};
 use serde_json::json;
@@ -31,6 +37,8 @@ use zinder_testkit::{
     sample_regtest_upgrade_activations,
 };
 
+mod pre_reset;
+
 const NETWORK: Network = Network::ZcashRegtest;
 const TOKEN: &str = "fixture-control-token";
 const WAIT: Duration = Duration::from_secs(30);
@@ -39,6 +47,16 @@ const WAIT: Duration = Duration::from_secs(30);
 async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let root = scratch.path();
+    let (archive, pin) = capture_backup(root).await?;
+    assert_state_bundle_format_and_topology_are_pinned(root, &archive, &pin).await?;
+    verify_and_restore_offline(root, &archive, &pin).await
+}
+
+/// Publishes a two-block canonical store, follows it with an owner-managed
+/// projector, and takes a private backup through the owner endpoint.
+///
+/// Returns the backup directory under `root` and the SHA-256 receipt pin.
+async fn capture_backup(root: &Path) -> Result<(PathBuf, String)> {
     let staging = root.join("staging");
     fs::create_dir(&staging)?;
     let activations = Arc::new(sample_regtest_upgrade_activations());
@@ -98,19 +116,18 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
     );
     let archive = root.join("wallet-backup");
     let pin = tokio::select! {
-        result = capture_with_owner(root, owner_port, &archive) => result?,
-        result = follow_canonical_tip_with_control(store, follower, commands) => {
-            result?;
+        captured = capture_with_owner(root, owner_port, &archive) => captured?,
+        follow_exit = follow_canonical_tip_with_control(store, follower, commands) => {
+            follow_exit?;
             bail!("canonical follower exited before the backup")
         },
-        result = Server::builder().add_service(service).serve_with_incoming(TcpListenerStream::new(listener)) => {
-            result?;
+        served = Server::builder().add_service(service).serve_with_incoming(TcpListenerStream::new(listener)) => {
+            served?;
             bail!("canonical control exited before the backup")
         },
     };
     drop(node);
-    assert_state_bundle_format_and_topology_are_pinned(root, &archive, &pin).await?;
-    verify_and_restore_offline(root, &archive, &pin).await
+    Ok((archive, pin))
 }
 
 /// A fresh bundle carries format 2 and topology `rocksdb`.

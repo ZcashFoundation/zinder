@@ -1,0 +1,337 @@
+{
+  "ddl": "\nCREATE SCHEMA IF NOT EXISTS zinder_pre_reset_source;\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.store_metadata (\n    id SMALLINT PRIMARY KEY CHECK (id = 1),\n    canonical_identity TEXT NOT NULL,\n    schema_version INT4 NOT NULL,\n    network TEXT NOT NULL,\n    raw_blob_retention TEXT NOT NULL,\n    light_client_proofs BOOLEAN NOT NULL,\n    reorg_window_blocks INT4 NOT NULL,\n    history_first_height INT8 NOT NULL,\n    history_predecessor_height INT8 NOT NULL,\n    history_predecessor_hash BYTEA NOT NULL,\n    history_predecessor_timestamp INT8 NOT NULL,\n    history_predecessor_seed BYTEA NOT NULL,\n    history_predecessor_digest BYTEA NOT NULL,\n    construction_manifest_version INT4 NOT NULL,\n    construction_manifest_sha256 BYTEA NOT NULL,\n    cursor_auth_key BYTEA NOT NULL,\n    activation_schedule_json TEXT NULL,\n    segment_blocks INT4 NOT NULL,\n    ready BOOLEAN NOT NULL,\n    visible_epoch_id INT8 NOT NULL,\n    visible_tip_height INT8 NOT NULL,\n    visible_tip_hash BYTEA NOT NULL,\n    visible_tip_time INT8 NOT NULL,\n    visible_tip_commitment_sizes BYTEA NOT NULL,\n    visible_tip_frontiers BYTEA NOT NULL,\n    visible_event_sequence INT8 NOT NULL,\n    settled_tip_height INT8 NOT NULL,\n    settled_tip_hash BYTEA NOT NULL,\n    sequence_digest_version INT4 NOT NULL,\n    sequence_block_count INT8 NOT NULL,\n    sequence_digest BYTEA NOT NULL,\n    visible_sequence_digest_version INT4 NOT NULL,\n    visible_sequence_block_count INT8 NOT NULL,\n    visible_sequence_digest BYTEA NOT NULL,\n    oldest_retained_event_sequence INT8 NOT NULL,\n    epoch_created_at_ms INT8 NOT NULL,\n    visible_tip_published_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),\n    CONSTRAINT light_client_proofs_need_complete_history\n        CHECK (NOT light_client_proofs OR history_predecessor_height = 0)\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.canonical_writer_fence (\n    id SMALLINT PRIMARY KEY CHECK (id = 1),\n    owner_id TEXT NOT NULL,\n    instance_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),\n    lease_term INT8 NOT NULL,\n    lease_expires_at TIMESTAMPTZ NOT NULL,\n    fenced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.chain_epoch (\n    epoch_id INT8 PRIMARY KEY,\n    visible_tip_height INT8 NOT NULL,\n    visible_tip_hash BYTEA NOT NULL,\n    settled_tip_height INT8 NOT NULL,\n    settled_tip_hash BYTEA NOT NULL,\n    event_sequence INT8 NOT NULL,\n    created_at_ms INT8 NOT NULL,\n    visible_tip_frontiers BYTEA NOT NULL,\n    sequence_digest_version INT4 NOT NULL,\n    sequence_block_count INT8 NOT NULL,\n    sequence_digest BYTEA NOT NULL,\n    visible_sequence_digest_version INT4 NOT NULL,\n    visible_sequence_block_count INT8 NOT NULL,\n    visible_sequence_digest BYTEA NOT NULL\n);\n\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.settled_segment_catalog (\n    start_height INT8 PRIMARY KEY,\n    end_height INT8 NOT NULL UNIQUE,\n    end_hash BYTEA NOT NULL,\n    segment_blocks INT4 NOT NULL,\n    modules_mask INT4 NOT NULL,\n    shielded_content_sha256 BYTEA NOT NULL,\n    shielded_file_sha256 BYTEA NOT NULL,\n    shielded_index_sha256 BYTEA NOT NULL,\n    shielded_byte_len INT8 NOT NULL,\n    supplement_content_sha256 BYTEA NULL,\n    supplement_file_sha256 BYTEA NULL,\n    supplement_index_sha256 BYTEA NULL,\n    supplement_byte_len INT8 NULL,\n    raw_block_content_sha256 BYTEA NULL,\n    raw_block_file_sha256 BYTEA NULL,\n    raw_block_index_sha256 BYTEA NULL,\n    raw_block_byte_len INT8 NULL,\n    end_sequence_digest_version INT4 NOT NULL,\n    end_sequence_block_count INT8 NOT NULL,\n    end_sequence_digest BYTEA NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.block_header (\n    height INT8 PRIMARY KEY,\n    block_hash BYTEA NOT NULL UNIQUE,\n    previous_block_hash BYTEA NOT NULL,\n    block_time INT8 NOT NULL,\n    header_bytes BYTEA NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.light_client_proof (\n    height INT8 PRIMARY KEY,\n    proof_row BYTEA NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.live_tail_block (\n    height INT8 PRIMARY KEY,\n    block_hash BYTEA NOT NULL,\n    previous_block_hash BYTEA NOT NULL,\n    compact_block_bytes BYTEA NOT NULL,\n    compact_block_proto BYTEA NOT NULL,\n    canonical_replay_bytes BYTEA NOT NULL,\n    raw_block_bytes BYTEA NULL,\n    raw_tx_slices_bytes BYTEA NULL\n);\n\nALTER TABLE zinder_pre_reset_source.live_tail_block ALTER COLUMN raw_block_bytes SET STORAGE EXTERNAL;\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.transaction_location (\n    transaction_id BYTEA PRIMARY KEY,\n    block_height INT8 NOT NULL,\n    block_hash BYTEA NOT NULL,\n    tx_index INT4 NOT NULL,\n    is_coinbase BOOLEAN NOT NULL,\n    raw_offset INT8 NOT NULL,\n    raw_len INT8 NOT NULL,\n    serialized_digest BYTEA NULL\n);\n\nCREATE INDEX IF NOT EXISTS idx_transaction_location_height\n    ON zinder_pre_reset_source.transaction_location (block_height);\n\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.subtree_root (\n    protocol INT2 NOT NULL,\n    subtree_index INT4 NOT NULL,\n    root_hash BYTEA NOT NULL,\n    completing_height INT8 NOT NULL,\n    PRIMARY KEY (protocol, subtree_index)\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.tree_state_checkpoint (\n    height INT8 PRIMARY KEY,\n    block_hash BYTEA NOT NULL,\n    block_time INT8 NOT NULL,\n    frontiers_bytes BYTEA NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.chain_event (\n    event_sequence INT8 PRIMARY KEY,\n    event_kind INT2 NOT NULL,\n    epoch_id INT8 NOT NULL,\n    payload_bytes BYTEA NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.displaced_block (\n    displacement_event_sequence INT8 NOT NULL,\n    block_height INT8 NOT NULL,\n    block_hash BYTEA NOT NULL,\n    summary_payload BYTEA NOT NULL,\n    detail_payload BYTEA NOT NULL,\n    PRIMARY KEY (displacement_event_sequence, block_height, block_hash)\n);\n\nCREATE INDEX IF NOT EXISTS idx_displaced_block_hash\n    ON zinder_pre_reset_source.displaced_block (block_hash, displacement_event_sequence DESC);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.displaced_root (\n    final_root_bytes BYTEA NOT NULL,\n    protocol INT2 NOT NULL,\n    displacement_event_sequence INT8 NOT NULL,\n    block_height INT8 NOT NULL,\n    block_hash BYTEA NOT NULL,\n    PRIMARY KEY (final_root_bytes, protocol, displacement_event_sequence, block_height, block_hash)\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.mempool_writer_state (\n    id SMALLINT PRIMARY KEY CHECK (id = 1),\n    writer_term INT8 NOT NULL,\n    writer_identity TEXT NOT NULL,\n    snapshot_epoch INT8 NOT NULL,\n    certified_tip_height INT8,\n    certified_tip_hash BYTEA,\n    certification_lost_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),\n    snapshot_certified_at TIMESTAMPTZ,\n    snapshot_certified_term INT8,\n    CHECK ((certified_tip_height IS NULL) = (certified_tip_hash IS NULL)),\n    latest_sequence INT8 NOT NULL,\n    oldest_retained_sequence INT8 NOT NULL,\n    heartbeat_expires_at TIMESTAMPTZ NOT NULL,\n    network TEXT NOT NULL,\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.mempool_tx (\n    transaction_id BYTEA PRIMARY KEY,\n    added_sequence INT8 NOT NULL,\n    entry_bytes BYTEA NOT NULL,\n    snapshot_wire_bytes INT8 CHECK (snapshot_wire_bytes > 0)\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.mempool_event (\n    event_sequence INT8 PRIMARY KEY,\n    envelope_bytes BYTEA NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.canonical_standard_fee (\n            id SMALLINT PRIMARY KEY CHECK (id = 1),\n            standard_fee_zatoshis INT8 NOT NULL CHECK (standard_fee_zatoshis > 0),\n            estimator_version INT8 NOT NULL CHECK (estimator_version BETWEEN 0 AND 4294967295),\n            epoch_id INT8 NOT NULL,\n            tip_height INT8 NOT NULL,\n            tip_hash BYTEA NOT NULL,\n            lease_term INT8 NOT NULL,\n            observed_at TIMESTAMPTZ NOT NULL\n        );\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.canonical_writer_park (\n            id SMALLINT PRIMARY KEY CHECK (id = 1),\n            undecodable_height INT8 NOT NULL CHECK (undecodable_height BETWEEN 0 AND 4294967295),\n            consensus_branch_id INT8 NOT NULL CHECK (consensus_branch_id BETWEEN 0 AND 4294967295),\n            transaction_version INT8 NULL CHECK (transaction_version BETWEEN 0 AND 4294967295),\n            tip_unconfirmed BOOLEAN NOT NULL,\n            lease_term INT8 NOT NULL,\n            observed_at TIMESTAMPTZ NOT NULL\n        );\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.canonical_writer_reorg_halt (\n            id SMALLINT PRIMARY KEY CHECK (id = 1),\n            required_depth INT8 NULL CHECK (required_depth BETWEEN 0 AND 4294967295),\n            configured_window_blocks INT8 NULL\n                CHECK (configured_window_blocks BETWEEN 0 AND 4294967295),\n            covered_depth_blocks INT8 NULL CHECK (covered_depth_blocks BETWEEN 0 AND 4294967295),\n            lease_term INT8 NOT NULL,\n            revision INT8 NOT NULL CHECK (revision >= 1),\n            recorded_at TIMESTAMPTZ NOT NULL,\n            CHECK ((required_depth IS NULL) = (configured_window_blocks IS NULL)),\n            CHECK ((required_depth IS NULL) = (covered_depth_blocks IS NULL))\n        );\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.tree_state_verification (\n            id SMALLINT PRIMARY KEY CHECK (id = 1),\n            next_height INT8 NOT NULL CHECK (next_height BETWEEN 0 AND 4294967295),\n            damage_site TEXT NULL CHECK (damage_site IN ('row', 'at_or_above', 'unknown')),\n            damage_height INT8 NULL CHECK (damage_height BETWEEN 0 AND 4294967295),\n            damage_pool TEXT NULL,\n            lease_term INT8 NOT NULL,\n            revision INT8 NOT NULL CHECK (revision >= 1),\n            recorded_at TIMESTAMPTZ NOT NULL,\n            CHECK ((damage_height IS NULL) = (damage_site IS NULL OR damage_site = 'unknown')),\n            CHECK (damage_pool IS NULL OR damage_site IS NOT NULL)\n        );\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.block_spent_output (\n            height INT8 PRIMARY KEY,\n            row_bytes BYTEA NOT NULL\n        );\n\n        CREATE TABLE IF NOT EXISTS zinder_pre_reset_source.block_spent_output_script (\n            height INT8 NOT NULL,\n            chunk_index INT4 NOT NULL CHECK (chunk_index >= 0),\n            chunk_bytes BYTEA NOT NULL,\n            PRIMARY KEY (height, chunk_index)\n        );\nCREATE TABLE IF NOT EXISTS zinder_pre_reset_source.writer_freshness (\n            id SMALLINT PRIMARY KEY CHECK (id = 1),\n            state INT2 NOT NULL,\n            confirmed_height INT8 NULL CHECK (confirmed_height BETWEEN 0 AND 4294967295),\n            confirmed_hash BYTEA NULL CHECK (octet_length(confirmed_hash) = 32),\n            upstream_committed_height INT8 NULL\n                CHECK (upstream_committed_height BETWEEN 0 AND 4294967295),\n            upstream_estimated_height INT8 NULL\n                CHECK (upstream_estimated_height BETWEEN 0 AND 4294967295),\n            lease_term INT8 NOT NULL,\n            observed_at TIMESTAMPTZ NOT NULL,\n            CHECK ((confirmed_height IS NULL) = (confirmed_hash IS NULL))\n        );",
+  "tables": {
+    "block_header": [
+      {
+        "block_hash": "\\x0100000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000001,
+        "header_bytes": "\\x00000001010000000101010101010101010101010101010101010101010101010101010127e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f0203030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000000006553f1011d00ffff0505050505050505050505050505050505050505050505050505050505050505000000040000000000000009",
+        "height": 1,
+        "previous_block_hash": "\\x27e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f02"
+      },
+      {
+        "block_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000002,
+        "header_bytes": "\\x000000020200000001010101010101010101010101010101010101010101010101010101010000000101010101010101010101010101010101010101010101010101010103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000000006553f1021d00ffff0505050505050505050505050505050505050505050505050505050505050505000000040000000000000009",
+        "height": 2,
+        "previous_block_hash": "\\x0100000001010101010101010101010101010101010101010101010101010101"
+      },
+      {
+        "block_hash": "\\x0300000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000003,
+        "header_bytes": "\\x000000030300000001010101010101010101010101010101010101010101010101010101020000000101010101010101010101010101010101010101010101010101010103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000000006553f1031d00ffff0505050505050505050505050505050505050505050505050505050505050505000000040000000000000009",
+        "height": 3,
+        "previous_block_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101"
+      },
+      {
+        "block_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000004,
+        "header_bytes": "\\x000000040400000001010101010101010101010101010101010101010101010101010101030000000101010101010101010101010101010101010101010101010101010103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000000006553f1041d00ffff0505050505050505050505050505050505050505050505050505050505050505000000040000000000000009",
+        "height": 4,
+        "previous_block_hash": "\\x0300000001010101010101010101010101010101010101010101010101010101"
+      },
+      {
+        "block_hash": "\\x0500000009090909090909090909090909090909090909090909090909090909",
+        "block_time": 1700000005,
+        "header_bytes": "\\x000000050500000009090909090909090909090909090909090909090909090909090909040000000101010101010101010101010101010101010101010101010101010103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000000006553f1051d00ffff0505050505050505050505050505050505050505050505050505050505050505000000040000000000000009",
+        "height": 5,
+        "previous_block_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101"
+      }
+    ],
+    "block_spent_output": [],
+    "block_spent_output_script": [],
+    "canonical_standard_fee": [],
+    "canonical_writer_fence": [
+      {
+        "fenced_at": "2026-12-16T20:16:03.907983+00:00",
+        "id": 1,
+        "instance_id": "011f66d3-42e1-48cd-92dc-5ed88104bb69",
+        "lease_expires_at": "2026-12-16T20:16:03.909256+00:00",
+        "lease_term": 1,
+        "owner_id": "pre-reset-source"
+      }
+    ],
+    "canonical_writer_park": [],
+    "canonical_writer_reorg_halt": [],
+    "chain_epoch": [
+      {
+        "created_at_ms": 1700000000000,
+        "epoch_id": 1,
+        "event_sequence": 1,
+        "sequence_block_count": 2,
+        "sequence_digest": "\\xbec463ceed5a6b6082043718af8f6433549cd364e87386eff90949adb56689d8",
+        "sequence_digest_version": 1,
+        "settled_tip_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "settled_tip_height": 2,
+        "visible_sequence_block_count": 4,
+        "visible_sequence_digest": "\\x33845236cd23fd9aeca5a9512fbab482193bfeadd0d3f1906023656599eb228e",
+        "visible_sequence_digest_version": 1,
+        "visible_tip_frontiers": "\\x000000",
+        "visible_tip_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101",
+        "visible_tip_height": 4
+      },
+      {
+        "created_at_ms": 1700000000001,
+        "epoch_id": 2,
+        "event_sequence": 2,
+        "sequence_block_count": 2,
+        "sequence_digest": "\\xbec463ceed5a6b6082043718af8f6433549cd364e87386eff90949adb56689d8",
+        "sequence_digest_version": 1,
+        "settled_tip_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "settled_tip_height": 2,
+        "visible_sequence_block_count": 5,
+        "visible_sequence_digest": "\\xd58b5d93bc4cd27dfbc008b21f75c61e4bdfb256f469442fa410f6951ace345d",
+        "visible_sequence_digest_version": 1,
+        "visible_tip_frontiers": "\\x000000",
+        "visible_tip_hash": "\\x0500000001010101010101010101010101010101010101010101010101010101",
+        "visible_tip_height": 5
+      },
+      {
+        "created_at_ms": 1700000000002,
+        "epoch_id": 3,
+        "event_sequence": 3,
+        "sequence_block_count": 2,
+        "sequence_digest": "\\xbec463ceed5a6b6082043718af8f6433549cd364e87386eff90949adb56689d8",
+        "sequence_digest_version": 1,
+        "settled_tip_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "settled_tip_height": 2,
+        "visible_sequence_block_count": 5,
+        "visible_sequence_digest": "\\x4884a0b33ed419e1d97eff5b6153cc06febb4408e4b09e093d8e417f8db1ac58",
+        "visible_sequence_digest_version": 1,
+        "visible_tip_frontiers": "\\x000000",
+        "visible_tip_hash": "\\x0500000009090909090909090909090909090909090909090909090909090909",
+        "visible_tip_height": 5
+      }
+    ],
+    "chain_event": [
+      {
+        "epoch_id": 1,
+        "event_kind": 1,
+        "event_sequence": 1,
+        "payload_bytes": "\\x7b226576656e745f6b696e64223a312c2276697369626c655f65706f63685f6964223a312c2276697369626c655f7469705f686569676874223a342c2276697369626c655f7469705f68617368223a5b342c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c22736574746c65645f7469705f686569676874223a322c22736574746c65645f7469705f68617368223a5b322c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c22637265617465645f61745f6d73223a313730303030303030303030302c227361706c696e675f747265655f73697a65223a302c226f7263686172645f747265655f73697a65223a302c2269726f6e776f6f645f747265655f73697a65223a302c2272616e67655f7374617274223a312c2272616e67655f656e64223a342c226c6f6361746f725f656e7472696573223a5b5b342c5b342c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d5d5d2c2272657665727465645f65706f63685f6964223a6e756c6c2c2272657665727465645f7469705f686569676874223a6e756c6c2c2272657665727465645f7469705f68617368223a6e756c6c2c2272657665727465645f736574746c65645f686569676874223a6e756c6c2c2272657665727465645f736574746c65645f68617368223a6e756c6c2c2272657665727465645f637265617465645f61745f6d73223a6e756c6c2c2272657665727465645f7361706c696e675f73697a65223a6e756c6c2c2272657665727465645f6f7263686172645f73697a65223a6e756c6c2c2272657665727465645f69726f6e776f6f645f73697a65223a6e756c6c2c2272657665727465645f72616e67655f656e64223a6e756c6c7d"
+      },
+      {
+        "epoch_id": 2,
+        "event_kind": 1,
+        "event_sequence": 2,
+        "payload_bytes": "\\x7b226576656e745f6b696e64223a312c2276697369626c655f65706f63685f6964223a322c2276697369626c655f7469705f686569676874223a352c2276697369626c655f7469705f68617368223a5b352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c22736574746c65645f7469705f686569676874223a322c22736574746c65645f7469705f68617368223a5b322c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c22637265617465645f61745f6d73223a313730303030303030303030312c227361706c696e675f747265655f73697a65223a302c226f7263686172645f747265655f73697a65223a302c2269726f6e776f6f645f747265655f73697a65223a302c2272616e67655f7374617274223a352c2272616e67655f656e64223a352c226c6f6361746f725f656e7472696573223a5b5b352c5b352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d5d2c5b342c5b342c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d5d5d2c2272657665727465645f65706f63685f6964223a6e756c6c2c2272657665727465645f7469705f686569676874223a6e756c6c2c2272657665727465645f7469705f68617368223a6e756c6c2c2272657665727465645f736574746c65645f686569676874223a6e756c6c2c2272657665727465645f736574746c65645f68617368223a6e756c6c2c2272657665727465645f637265617465645f61745f6d73223a6e756c6c2c2272657665727465645f7361706c696e675f73697a65223a6e756c6c2c2272657665727465645f6f7263686172645f73697a65223a6e756c6c2c2272657665727465645f69726f6e776f6f645f73697a65223a6e756c6c2c2272657665727465645f72616e67655f656e64223a6e756c6c7d"
+      },
+      {
+        "epoch_id": 3,
+        "event_kind": 2,
+        "event_sequence": 3,
+        "payload_bytes": "\\x7b226576656e745f6b696e64223a322c2276697369626c655f65706f63685f6964223a332c2276697369626c655f7469705f686569676874223a352c2276697369626c655f7469705f68617368223a5b352c302c302c302c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c395d2c22736574746c65645f7469705f686569676874223a322c22736574746c65645f7469705f68617368223a5b322c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c22637265617465645f61745f6d73223a313730303030303030303030322c227361706c696e675f747265655f73697a65223a302c226f7263686172645f747265655f73697a65223a302c2269726f6e776f6f645f747265655f73697a65223a302c2272616e67655f7374617274223a352c2272616e67655f656e64223a352c226c6f6361746f725f656e7472696573223a5b5b352c5b352c302c302c302c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c392c395d5d5d2c2272657665727465645f65706f63685f6964223a322c2272657665727465645f7469705f686569676874223a352c2272657665727465645f7469705f68617368223a5b352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c2272657665727465645f736574746c65645f686569676874223a322c2272657665727465645f736574746c65645f68617368223a5b322c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c2272657665727465645f637265617465645f61745f6d73223a313730303030303030303030312c2272657665727465645f7361706c696e675f73697a65223a302c2272657665727465645f6f7263686172645f73697a65223a302c2272657665727465645f69726f6e776f6f645f73697a65223a302c2272657665727465645f72616e67655f656e64223a357d"
+      }
+    ],
+    "displaced_block": [
+      {
+        "block_hash": "\\x0500000001010101010101010101010101010101010101010101010101010101",
+        "block_height": 5,
+        "detail_payload": "\\x7b2263616e6f6e6963616c5f7265706c61795f6279746573223a5b382c352c31382c3231302c322c31302c3138382c312c382c352c31382c33322c352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c32362c33322c342c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c33342c33322c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c34322c33322c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c34382c3133382c3139362c3135392c3231332c31322c35362c3235352c3235352c3133312c3233322c312c36362c33322c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c37322c342c38302c392c31382c3131312c31302c35312c31302c33322c352c302c302c302c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c33342c322c382c382c35302c322c382c312c36342c352c37342c302c3130342c382c3132322c312c312c31382c302c34322c33322c3233342c3137332c39302c31342c382c372c3135332c3234392c39352c3132392c3231392c3139322c3233312c3138312c35302c39362c39322c3232382c3136342c3231332c31302c39322c31372c36342c32342c332c33362c3234382c3232312c38312c31352c3234392c36362c32302c33342c322c382c312c33342c322c382c322c33342c322c382c332c33342c322c382c342c33342c322c382c352c32362c33322c3136312c35382c3134382c3135392c3137342c32382c332c3232332c3132392c3138372c36312c31342c3135382c3232372c3130352c3234382c3234382c3234352c3132362c3135332c31362c3134342c3230322c382c35362c3135392c3133382c3131312c3135392c3232342c352c3138382c32342c352c33342c33322c3138372c3134372c3230312c3130332c39372c31392c36352c3133392c3234382c38322c34392c3131382c35372c3135392c3132302c3230342c3138372c31362c3134382c31302c33322c31322c3139322c3137372c3130332c39322c3132342c3230302c3136302c3231392c3134392c32355d2c227261775f626c6f636b5f6279746573223a5b3137302c3138372c3230342c3232312c312c322c332c352c315d2c2266696e616c5f726f6f7473223a5b5b352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c6e756c6c2c6e756c6c2c6e756c6c5d2c22646973706c6163656d656e745f65706f63685f6964223a332c22646973706c616365645f61745f6d73223a313730303030303030303030327d",
+        "displacement_event_sequence": 3,
+        "summary_payload": "\\x7b22626c6f636b5f68617368223a5b352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c315d2c226865616465725f6279746573223a5b302c302c302c352c352c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c342c302c302c302c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c312c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c332c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c342c302c302c302c302c3130312c38332c3234312c352c32392c302c3235352c3235352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c352c302c302c302c342c302c302c302c302c302c302c302c395d2c227472616e73616374696f6e5f696473223a5b5b352c302c302c302c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31372c31375d5d2c22636f696e626173655f6f757470757473223a5b5d2c22646973706c6163656d656e745f65706f63685f6964223a332c22646973706c616365645f61745f6d73223a313730303030303030303030327d"
+      }
+    ],
+    "displaced_root": [],
+    "light_client_proof": [],
+    "live_tail_block": [
+      {
+        "block_hash": "\\x0300000001010101010101010101010101010101010101010101010101010101",
+        "canonical_replay_bytes": "\\x080512d2020abc010803122003000000010101010101010101010101010101010101010101010101010101011a200200000001010101010101010101010101010101010101010101010101010101222003030303030303030303030303030303030303030303030303030303030303032a2004040404040404040404040404040404040404040404040404040404040404043086c49fd50c38ffff83e8014220050505050505050505050505050505050505050505050505050505050505050548045009126f0a330a200300000011111111111111111111111111111111111111111111111111111111220208083202080140054a0068087a010112002a200fa946456c879edc68958f08512b84921b0adf679ba8e03f72276ea7d21fa3db421422020801220208022202080322020804220208051a200ebd94f76960c82f77de0b009f1524ea51bbe181b303f27fc9e46fd0d6ac308518052220c0ad334620641f6e4c1dc27e4381a8c9051389267c88b5e86b6cd950fd2b798d",
+        "compact_block_bytes": "\\x08031240303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130303030303030331a40303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130303030303030322083e2cfaa063200",
+        "compact_block_proto": "\\x10031a200300000001010101010101010101010101010101010101010101010101010101222002000000010101010101010101010101010101010101010101010101010101012883e2cfaa064200",
+        "height": 3,
+        "previous_block_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "raw_block_bytes": "\\xaabbccdd0102030301",
+        "raw_tx_slices_bytes": "\\x000000010000000400000005"
+      },
+      {
+        "block_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101",
+        "canonical_replay_bytes": "\\x080512d2020abc010804122004000000010101010101010101010101010101010101010101010101010101011a200300000001010101010101010101010101010101010101010101010101010101222003030303030303030303030303030303030303030303030303030303030303032a2004040404040404040404040404040404040404040404040404040404040404043088c49fd50c38ffff83e8014220050505050505050505050505050505050505050505050505050505050505050548045009126f0a330a200400000011111111111111111111111111111111111111111111111111111111220208083202080140054a0068087a010112002a2038887d07175de7ede07eb74eaa1a5ad8fa5673e44a293c4092364dd6bd03020d421422020801220208022202080322020804220208051a20503e36fe395b887d616dcd362af84c3ee81de8b4ea6ae041c9379ea7ba0f510c18052220a88e69051127a141c0a1bf8f216bda505ee481f746caef644d360eb40b64f5b8",
+        "compact_block_bytes": "\\x08041240303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130303030303030341a40303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130303030303030332084e2cfaa063200",
+        "compact_block_proto": "\\x10041a200400000001010101010101010101010101010101010101010101010101010101222003000000010101010101010101010101010101010101010101010101010101012884e2cfaa064200",
+        "height": 4,
+        "previous_block_hash": "\\x0300000001010101010101010101010101010101010101010101010101010101",
+        "raw_block_bytes": "\\xaabbccdd0102030401",
+        "raw_tx_slices_bytes": "\\x000000010000000400000005"
+      },
+      {
+        "block_hash": "\\x0500000009090909090909090909090909090909090909090909090909090909",
+        "canonical_replay_bytes": "\\x080512d2020abc010805122005000000090909090909090909090909090909090909090909090909090909091a200400000001010101010101010101010101010101010101010101010101010101222003030303030303030303030303030303030303030303030303030303030303032a200404040404040404040404040404040404040404040404040404040404040404308ac49fd50c38ffff83e8014220050505050505050505050505050505050505050505050505050505050505050548045009126f0a330a200500000019191919191919191919191919191919191919191919191919191919220208083202080140054a0068087a010112002a207ad38235048a5db4f21ad703f28d8a0a134b6acd5b6e9bdabaaecc5c9ae4e248421422020801220208022202080322020804220208051a200e66fbe008d865df485a2b2da1735062b3cdefefa856e676a0ce487be84d311b18052220de8a82e24e5d2ccf2c16c5a70ab4cb46aacf968a71c5268ff09932046aa3cbed",
+        "compact_block_bytes": "\\x08051240303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930393039303930303030303030351a40303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130313031303130303030303030342085e2cfaa063200",
+        "compact_block_proto": "\\x10051a200500000009090909090909090909090909090909090909090909090909090909222004000000010101010101010101010101010101010101010101010101010101012885e2cfaa064200",
+        "height": 5,
+        "previous_block_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101",
+        "raw_block_bytes": "\\xaabbccdd0102030509",
+        "raw_tx_slices_bytes": "\\x000000010000000400000005"
+      }
+    ],
+    "mempool_event": [],
+    "mempool_tx": [],
+    "mempool_writer_state": [],
+    "settled_segment_catalog": [
+      {
+        "end_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "end_height": 2,
+        "end_sequence_block_count": 2,
+        "end_sequence_digest": "\\xbec463ceed5a6b6082043718af8f6433549cd364e87386eff90949adb56689d8",
+        "end_sequence_digest_version": 1,
+        "modules_mask": 7,
+        "raw_block_byte_len": 540,
+        "raw_block_content_sha256": "\\x299f751b994c6515f3acc3fc57a2da00fd0352b70985e4840b7ed512cc1ac335",
+        "raw_block_file_sha256": "\\x29ad2eea6b00e273c333d15eda9c3f85d4654cffabdbe650dd6dbc03cc14a966",
+        "raw_block_index_sha256": "\\x5c4ca051cd8af5f46fffc51874883bcc5b7458ed6f7f44a173ee9b0dda762245",
+        "segment_blocks": 2,
+        "shielded_byte_len": 486,
+        "shielded_content_sha256": "\\x9b1bc494a29d0c64f7e7281775dac8a319095019eec1c8ebc9ca5f2fc76b0e0f",
+        "shielded_file_sha256": "\\x8fb4d54d841d5c79f0ad99464f53a77dc80f8fbd940728fceaae910524574f9d",
+        "shielded_index_sha256": "\\x9c3ff35fd92a5eb5a8f538b984c6cc8eac98b23961f1f315e950072cf664f02c",
+        "start_height": 1,
+        "supplement_byte_len": 654,
+        "supplement_content_sha256": "\\x259082dd660c1c7ad9c5d166a83c9e81c31927eb913d5e929830ceffb0a43d08",
+        "supplement_file_sha256": "\\x7db6035a1dbe54050f9475b7fab10872b969112e762a2ff1995232e7cd7d716c",
+        "supplement_index_sha256": "\\x8f3956110b09d6ec1dacd869e621480eafcd6bee764b9d0b30afeb2eaf8e5356"
+      }
+    ],
+    "store_metadata": [
+      {
+        "activation_schedule_json": "{\"construction_fingerprint\":[145,222,60,177,245,35,245,121,193,44,57,61,46,251,41,235,74,44,220,119,55,128,78,54,118,58,175,65,214,208,135,29],\"revisions\":[{\"admitted_height\":4,\"admitted_hash\":[4,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],\"entries\":[{\"branch_id\":1537743641,\"name\":\"Overwinter\",\"activation_height\":1},{\"branch_id\":1991772603,\"name\":\"Sapling\",\"activation_height\":1},{\"branch_id\":733220448,\"name\":\"Blossom\",\"activation_height\":1},{\"branch_id\":4122551051,\"name\":\"Heartwood\",\"activation_height\":1},{\"branch_id\":3925833126,\"name\":\"Canopy\",\"activation_height\":1},{\"branch_id\":3268858036,\"name\":\"NU5\",\"activation_height\":2},{\"branch_id\":3370586197,\"name\":\"NU6\",\"activation_height\":2},{\"branch_id\":1307332080,\"name\":\"NU6.1\",\"activation_height\":3},{\"branch_id\":1412952880,\"name\":\"NU6.2\",\"activation_height\":3},{\"branch_id\":933566043,\"name\":\"NU6.3\",\"activation_height\":603},{\"branch_id\":1998129881,\"name\":\"NU7\",\"activation_height\":703}]}]}",
+        "canonical_identity": "canonical:1dbe5968-beb2-4575-ab7e-16ac66e9656b",
+        "construction_manifest_sha256": "\\x0000000000000000000000000000000000000000000000000000000000000000",
+        "construction_manifest_version": 1,
+        "cursor_auth_key": "\\x4242424242424242424242424242424242424242424242424242424242424242",
+        "epoch_created_at_ms": 1700000000002,
+        "history_first_height": 1,
+        "history_predecessor_digest": "\\xd6429e585f1a3fb11d89bce4160a16cda97b97ce90b11c054b1135c4dfe12c3b",
+        "history_predecessor_hash": "\\x27e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f02",
+        "history_predecessor_height": 0,
+        "history_predecessor_seed": "\\x000000",
+        "history_predecessor_timestamp": 0,
+        "id": 1,
+        "light_client_proofs": false,
+        "network": "zcash-regtest",
+        "oldest_retained_event_sequence": 1,
+        "raw_blob_retention": "all",
+        "ready": true,
+        "reorg_window_blocks": 10,
+        "schema_version": 13,
+        "segment_blocks": 2,
+        "sequence_block_count": 2,
+        "sequence_digest": "\\xbec463ceed5a6b6082043718af8f6433549cd364e87386eff90949adb56689d8",
+        "sequence_digest_version": 1,
+        "settled_tip_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "settled_tip_height": 2,
+        "updated_at": "2026-12-16T20:16:03.909864+00:00",
+        "visible_epoch_id": 3,
+        "visible_event_sequence": 3,
+        "visible_sequence_block_count": 5,
+        "visible_sequence_digest": "\\x4884a0b33ed419e1d97eff5b6153cc06febb4408e4b09e093d8e417f8db1ac58",
+        "visible_sequence_digest_version": 1,
+        "visible_tip_commitment_sizes": "\\x000000000000000000000000",
+        "visible_tip_frontiers": "\\x000000",
+        "visible_tip_hash": "\\x0500000009090909090909090909090909090909090909090909090909090909",
+        "visible_tip_height": 5,
+        "visible_tip_published_at": "2026-12-16T20:16:03.909864+00:00",
+        "visible_tip_time": 0
+      }
+    ],
+    "subtree_root": [],
+    "transaction_location": [
+      {
+        "block_hash": "\\x0100000001010101010101010101010101010101010101010101010101010101",
+        "block_height": 1,
+        "is_coinbase": false,
+        "raw_len": 5,
+        "raw_offset": 4,
+        "serialized_digest": "\\xf0e5742cb8968975ed8ef9696e8c2b1aacfbb4a4b88a50e3be6361c30050a28d",
+        "transaction_id": "\\x0100000011111111111111111111111111111111111111111111111111111111",
+        "tx_index": 0
+      },
+      {
+        "block_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "block_height": 2,
+        "is_coinbase": false,
+        "raw_len": 5,
+        "raw_offset": 4,
+        "serialized_digest": "\\x5b720eecbb7fe310fd5d2b67f4c2235615002ac6c137d8bf1a0da01156a137e3",
+        "transaction_id": "\\x0200000011111111111111111111111111111111111111111111111111111111",
+        "tx_index": 0
+      },
+      {
+        "block_hash": "\\x0300000001010101010101010101010101010101010101010101010101010101",
+        "block_height": 3,
+        "is_coinbase": false,
+        "raw_len": 5,
+        "raw_offset": 4,
+        "serialized_digest": "\\x0fa946456c879edc68958f08512b84921b0adf679ba8e03f72276ea7d21fa3db",
+        "transaction_id": "\\x0300000011111111111111111111111111111111111111111111111111111111",
+        "tx_index": 0
+      },
+      {
+        "block_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101",
+        "block_height": 4,
+        "is_coinbase": false,
+        "raw_len": 5,
+        "raw_offset": 4,
+        "serialized_digest": "\\x38887d07175de7ede07eb74eaa1a5ad8fa5673e44a293c4092364dd6bd03020d",
+        "transaction_id": "\\x0400000011111111111111111111111111111111111111111111111111111111",
+        "tx_index": 0
+      },
+      {
+        "block_hash": "\\x0500000009090909090909090909090909090909090909090909090909090909",
+        "block_height": 5,
+        "is_coinbase": false,
+        "raw_len": 5,
+        "raw_offset": 4,
+        "serialized_digest": "\\x7ad38235048a5db4f21ad703f28d8a0a134b6acd5b6e9bdabaaecc5c9ae4e248",
+        "transaction_id": "\\x0500000019191919191919191919191919191919191919191919191919191919",
+        "tx_index": 0
+      }
+    ],
+    "tree_state_checkpoint": [
+      {
+        "block_hash": "\\x27e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f02",
+        "block_time": 0,
+        "frontiers_bytes": "\\x000000",
+        "height": 0
+      },
+      {
+        "block_hash": "\\x0100000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000001,
+        "frontiers_bytes": "\\x000000",
+        "height": 1
+      },
+      {
+        "block_hash": "\\x0200000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000002,
+        "frontiers_bytes": "\\x000000",
+        "height": 2
+      },
+      {
+        "block_hash": "\\x0300000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000003,
+        "frontiers_bytes": "\\x000000",
+        "height": 3
+      },
+      {
+        "block_hash": "\\x0400000001010101010101010101010101010101010101010101010101010101",
+        "block_time": 1700000004,
+        "frontiers_bytes": "\\x000000",
+        "height": 4
+      },
+      {
+        "block_hash": "\\x0500000009090909090909090909090909090909090909090909090909090909",
+        "block_time": 1700000005,
+        "frontiers_bytes": "\\x000000",
+        "height": 5
+      }
+    ],
+    "tree_state_verification": [],
+    "writer_freshness": []
+  },
+  "segment_blobs": {
+    "25/259082dd660c1c7ad9c5d166a83c9e81c31927eb913d5e929830ceffb0a43d08.zseg": "5a53545355503031000000030001000000010010000000010000000227e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f0202000000010101010101010101010101010101010101010101010101010101010000000000000080000000000000019e00000000000001ce00000000000000000000000028b52ffd609a01a50800840d0100000000010127e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f026553f10100010002040002ed9e5d017c2c98e99130d981a123a1cd25d9f87fc2c0f170ad59ea1c135a3c0729110000080000050101f0e5742cb8968975ed8ef9696e8c2b1aacfbb4a4b88a50e3be6361c30050a28d14220208012202080222020803220208042202080502026553f1020a73f3379ab92d0dbfd67592d40065980da505cbb6178a3c0350dabc93592278025b720eecbb7fe310fd5d2b67f4c2235615002ac6c137d8bf1a0da01156a137e3180030909ec17401dc835a85e0160750dbf08d29188040001f5c9073402b42a622808b70712c1bb805a60bc287f56022a28c010a9602bb20942d00000000000000000000011e0000029ae6d46cce30989e12aea357c09af9c932f7fcf6f06a29be19fc01252fe554e3ac010000000101010101010101010101010101010101010101010101010101010124940366a7ad896c61701d695be28201f23ce2c84d85c884e231fc5e68498fab000000000000014d6553f101020000000200000001010101010101010101010101010101010101010101010101010101908319eb92b000625e43547d3cb0ba06abe7fb88ece4cf63c93f9b8ff6b679c40000014d0000014d6553f102020000007db6035a1dbe54050f9475b7fab10872b969112e762a2ff1995232e7cd7d716c",
+    "29/299f751b994c6515f3acc3fc57a2da00fd0352b70985e4840b7ed512cc1ac335.zseg": "5a53424c4b4230310000000300000001000000010000000227e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f020200000001010101010101010101010101010101010101010101010101010101000000000000008000000000000000ac00000000000000fc000000000000000000000000000000000000001228b52ffd2009490000aabbccdd01020301010000001228b52ffd2009490000aabbccdd01020302010000000400000005f0e5742cb8968975ed8ef9696e8c2b1aacfbb4a4b88a50e3be6361c30050a28d00000004000000055b720eecbb7fe310fd5d2b67f4c2235615002ac6c137d8bf1a0da01156a137e30100000001010101010101010101010101010101010101010101010101010101c4e545b780a87bfc59c11fa42ee723fada4297fa98d59db4856298f986ccb5679e5d017c2c98e99130d981a123a1cd25d9f87fc2c0f170ad59ea1c135a3c0729000000000000000900000000000000010000000000000000000000000000000002000000010101010101010101010101010101010101010101010101010101019ff3651cd45f8d4f337320f2a2e5f85950147db6cd932488ad4fc77a23790fab0a73f3379ab92d0dbfd67592d40065980da505cbb6178a3c0350dabc93592278000000160000000900000001000000010000000000000000000000000000000029ad2eea6b00e273c333d15eda9c3f85d4654cffabdbe650dd6dbc03cc14a966",
+    "9b/9b1bc494a29d0c64f7e7281775dac8a319095019eec1c8ebc9ca5f2fc76b0e0f.zseg": "5a5348524e4730320000000300010000000000010000000227e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f02020000000101010101010101010101010101010101010101010101010101010100000000000000800000000000000126000000000000000000000000000000000000000000000000000000004e10011a200100000001010101010101010101010101010101010101010101010101010101222027e30134d620e9fe61f719938320bab63e7e72c91b5e23025676f90ed8119f022881e2cfaa064200000000004e10021a200200000001010101010101010101010101010101010101010101010101010101222001000000010101010101010101010101010101010101010101010101010101012882e2cfaa0642000100000001010101010101010101010101010101010101010101010101010101ca330aa0ef4545f6afc6ebdec848b4c5dd34146965c497ba9f7db930b6381f896553f101000000000000008e00000000020000000101010101010101010101010101010101010101010101010101010114ffba530e1878d7162f0e5bc89714dd7ca2120ba1efc6d45fa9b0bdcd8377936553f102000000530000008e000000008fb4d54d841d5c79f0ad99464f53a77dc80f8fbd940728fceaae910524574f9d"
+  }
+}

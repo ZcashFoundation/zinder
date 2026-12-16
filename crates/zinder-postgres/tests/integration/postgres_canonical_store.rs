@@ -47,6 +47,7 @@ mod historical_snapshot;
 mod light_client_proofs;
 mod memory_seal_parity;
 mod mempool_membership;
+pub(crate) mod pre_reset_source;
 mod reorg_window_admission;
 mod replay_facts_batch;
 mod replica_admission;
