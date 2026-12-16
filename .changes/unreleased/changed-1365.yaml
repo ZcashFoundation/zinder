@@ -1,0 +1,7 @@
+kind: changed
+body: Spent-output backfill now charges only CPU time and holds itself to one eighth of a core while wallets are active, crediting run-queue wait but never disk wait. It checks between bounded units of work and clears its pacing state on every step return.
+time: 2026-12-16T07:23:00Z
+custom:
+    Bump: patch
+    PR: "1365"
+    Upgrade: compatible
