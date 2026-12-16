@@ -1,3 +1,4 @@
+mod checked_retry;
 mod coinbase_unwind;
 
 use std::{num::NonZeroU32, sync::Arc};
