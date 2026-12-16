@@ -356,7 +356,7 @@ mod tests {
         assert!(facts.refusal().is_none(), "{facts:?}");
         let payload = collect_payload_files(&archive, PayloadLayout::SealedArchive)?;
         assert_eq!(facts.payload_file_count(), u64::try_from(payload.len())?);
-        let StateBundleInspection::Decoded(inner) = facts.state_bundle() else {
+        let Some(StateBundleInspection::Decoded(inner)) = facts.state_bundle() else {
             return Err("the inner state bundle was not decoded".into());
         };
         assert!(inner.refusal().is_none(), "{inner:?}");

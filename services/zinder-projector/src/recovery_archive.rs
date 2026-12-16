@@ -1395,7 +1395,9 @@ mod tests {
     use zinder_core::Network;
 
     use super::*;
-    use crate::state_bundle::{StateBundleInspection, inspect::tests::tree_contents};
+    use crate::state_bundle::{
+        StateBundleAttestation, StateBundleInspection, inspect::tests::tree_contents,
+    };
 
     const COPY_WORKERS: RecoveryCopyWorkers = RecoveryCopyWorkers::DEFAULT_MAX;
 
@@ -1517,9 +1519,6 @@ mod tests {
         archive: &Path,
         unsupported_schema: u16,
     ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
-        fs::create_dir(archive)?;
-        fs::create_dir(archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
-        fs::create_dir(archive.join(WALLET_CHECKPOINT_DIRECTORY_NAME))?;
         let state_bundle = crate::state_bundle::tests::sample_manifest()?;
         let mut inner = serde_json::to_value(&state_bundle)?;
         *inner
@@ -1533,8 +1532,22 @@ mod tests {
                 .ok_or("inner manifest has wallet row_counts")?
                 .remove("block_hash_by_height");
         }
-        let inner = serde_json::to_vec(&inner)?;
-        fs::write(archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME), &inner)?;
+        backup_committing_inner(archive, &serde_json::to_vec(&inner)?)
+    }
+
+    /// Writes a backup whose outer manifest, built from the sample bundle,
+    /// commits exactly `inner` and one payload file that does not exist.
+    fn backup_committing_inner(
+        archive: &Path,
+        inner: &[u8],
+    ) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        if !archive.exists() {
+            fs::create_dir(archive)?;
+            fs::create_dir(archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
+            fs::create_dir(archive.join(WALLET_CHECKPOINT_DIRECTORY_NAME))?;
+        }
+        let state_bundle = crate::state_bundle::tests::sample_manifest()?;
+        fs::write(archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME), inner)?;
         let missing = RecoveryArchiveFile {
             path: format!("{WALLET_CHECKPOINT_DIRECTORY_NAME}/000001.sst"),
             byte_length: MAX_RECOVERY_ARCHIVE_FILE_BYTES,
@@ -1542,7 +1555,7 @@ mod tests {
         };
         let outer = RecoveryArchiveManifest::from_state_bundle(
             &state_bundle,
-            hex::encode(Sha256::digest(&inner)),
+            hex::encode(Sha256::digest(inner)),
             vec![missing],
         )?;
         let outer = serde_json::to_vec(&outer)?;
@@ -1664,7 +1677,7 @@ mod tests {
             // The one payload file the manifest commits does not exist.
             assert_eq!(facts.payload_file_count(), 1);
             assert_eq!(facts.payload_byte_length(), MAX_RECOVERY_ARCHIVE_FILE_BYTES);
-            let StateBundleInspection::Decoded(state_bundle) = facts.state_bundle() else {
+            let Some(StateBundleInspection::Decoded(state_bundle)) = facts.state_bundle() else {
                 return Err("the inner state bundle was not decoded".into());
             };
             assert!(state_bundle.is_current_canonical_schema());
@@ -1706,10 +1719,16 @@ mod tests {
             return Err("a current backup format was not decoded".into());
         };
         assert_eq!(facts.payload_file_count(), outer.payload_file_count);
-        let StateBundleInspection::Decoded(inner) = facts.state_bundle() else {
+        let Some(StateBundleInspection::Decoded(inner)) = facts.state_bundle() else {
             return Err("the inner state bundle was not decoded".into());
         };
         assert!(inner.refusal().is_none(), "{inner:?}");
+        assert_eq!(
+            inner.attestation(),
+            StateBundleAttestation::RetainedBackupManifest {
+                outer_manifest_sha256: expected
+            }
+        );
         // The fixture's construction sidecar is not a real manifest, so both
         // inspection and verification refuse it, with the same reason.
         let refusal = facts
@@ -1733,11 +1752,105 @@ mod tests {
         let RecoveryArchiveInspection::Decoded(other_network) = other_network else {
             return Err("a current backup format was not decoded".into());
         };
+        assert!(other_network.state_bundle().is_some());
         assert!(matches!(
             other_network.refusal(),
             Some(RecoveryArchiveError::Contract { reason })
                 if reason == "recovery archive network does not match"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_reports_the_outer_refusal_before_an_unreadable_inner_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let archive = temporary.path().join("backup");
+        let expected = unsupported_schema_backup_with_unreadable_payload(
+            &archive,
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+        )?;
+        let inner_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+        let committed = fs::read(&inner_path)?;
+        let network_refusal = |refusal: Option<&RecoveryArchiveError>| {
+            matches!(
+                refusal,
+                Some(RecoveryArchiveError::Contract { reason })
+                    if reason == "recovery archive network does not match"
+            )
+        };
+
+        // A missing, uncommitted, or malformed inner manifest leaves the
+        // inner facts empty and the outer refusal first, as verification
+        // reports it.
+        let mut foreign: serde_json::Value = serde_json::from_slice(&committed)?;
+        foreign["identity"] = "state_bundle".into();
+        for inner in [
+            None,
+            Some(b"not JSON".to_vec()),
+            Some(serde_json::to_vec(&foreign)?),
+        ] {
+            let expected = match &inner {
+                None => {
+                    fs::remove_file(&inner_path)?;
+                    expected
+                }
+                Some(inner) => backup_committing_inner(&archive, inner)?,
+            };
+            let before = tree_contents(temporary.path())?;
+            let RecoveryArchiveInspection::Decoded(facts) =
+                inspect_private_backup(&archive, Network::ZcashTestnet, &expected)?
+            else {
+                return Err("a current backup format was not decoded".into());
+            };
+            assert_eq!(tree_contents(temporary.path())?, before);
+            assert!(facts.state_bundle().is_none(), "{facts:?}");
+            assert!(network_refusal(facts.refusal()), "{facts:?}");
+            let verified = verify_private_backup(
+                &archive,
+                Network::ZcashTestnet,
+                &expected,
+                RecoveryValidationBudget::default(),
+            )
+            .err()
+            .ok_or("a backup for another network was verified")?;
+            assert!(network_refusal(Some(&verified)), "{verified}");
+
+            // Without an outer refusal, the inner failure is the error.
+            assert!(inspect_private_backup(&archive, Network::ZcashRegtest, &expected).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_attests_an_unsupported_inner_format_by_the_retained_outer_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let archive = temporary.path().join("backup");
+        let inner = serde_json::to_vec(&serde_json::json!({
+            "identity": crate::state_bundle::STATE_BUNDLE_IDENTITY,
+            "format_version": 3,
+            "header": {"schema": 1},
+        }))?;
+        let expected = backup_committing_inner(&archive, &inner)?;
+        let RecoveryArchiveInspection::Decoded(facts) =
+            inspect_unchanged(temporary.path(), &archive, &expected)??
+        else {
+            return Err("a current backup format was not decoded".into());
+        };
+        let Some(StateBundleInspection::UnsupportedFormat { format_version, .. }) =
+            facts.state_bundle()
+        else {
+            return Err("the inner format was not reported as unsupported".into());
+        };
+        assert_eq!(*format_version, 3);
+        assert_eq!(
+            facts.state_bundle().map(StateBundleInspection::attestation),
+            Some(StateBundleAttestation::RetainedBackupManifest {
+                outer_manifest_sha256: expected
+            })
+        );
+        assert!(facts.refusal().is_some());
         Ok(())
     }
 

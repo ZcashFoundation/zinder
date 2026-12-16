@@ -32,9 +32,42 @@ pub enum StateBundleInspection {
     /// The format is reported by its identifier, `state-bundle`, and this
     /// version number. Format numbers from before and after a format reset can coincide, so
     /// the number alone does not order this format against the current one.
+    #[non_exhaustive]
     UnsupportedFormat {
         /// Format version the manifest records.
         format_version: u16,
+        /// What authenticated the manifest bytes this report comes from.
+        attestation: StateBundleAttestation,
+    },
+}
+
+impl StateBundleInspection {
+    /// What authenticated the manifest bytes this report comes from.
+    #[must_use]
+    pub const fn attestation(&self) -> StateBundleAttestation {
+        match self {
+            Self::Decoded(facts) => facts.attestation,
+            Self::UnsupportedFormat { attestation, .. } => *attestation,
+        }
+    }
+}
+
+/// What authenticated the state-bundle manifest bytes an inspection read.
+///
+/// It covers the manifest bytes only. Neither variant says anything about the
+/// checkpoint payloads, which inspection never reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum StateBundleAttestation {
+    /// The manifest was read on its own, as [`StateBundleManifest::inspect`]
+    /// reads a bare bundle: no outer record authenticates its bytes.
+    Unattested,
+    /// The manifest bytes match the SHA-256 that a private backup's outer
+    /// manifest commits, and that outer manifest matched this independently
+    /// retained SHA-256 before it was decoded.
+    RetainedBackupManifest {
+        /// Retained SHA-256 of the outer backup manifest.
+        outer_manifest_sha256: [u8; 32],
     },
 }
 
@@ -42,10 +75,17 @@ pub enum StateBundleInspection {
 #[derive(Debug)]
 pub struct StateBundleFacts {
     manifest: StateBundleManifest,
+    attestation: StateBundleAttestation,
     refusal: Option<StateBundleError>,
 }
 
 impl StateBundleFacts {
+    /// What authenticated the manifest bytes these facts come from.
+    #[must_use]
+    pub const fn attestation(&self) -> StateBundleAttestation {
+        self.attestation
+    }
+
     /// Canonical store schema the bundle captured.
     #[must_use]
     pub const fn canonical_schema_version(&self) -> u16 {
@@ -118,28 +158,33 @@ impl StateBundleFacts {
     /// Whether the bundle records every field of this release's
     /// [`CanonicalReplayContract::CURRENT`]: the canonical contract identity,
     /// the replay format, the block digest version, and the sequence digest
-    /// version of both the fence and the settled digest.
+    /// version of the fence, the canonical settled digest, and the wallet's
+    /// source digest.
     #[must_use]
     pub fn is_current_replay_contract(&self) -> bool {
         let current = CanonicalReplayContract::CURRENT;
-        let recorded = (
-            self.canonical_contract_identity(),
-            self.replay_format_version(),
-            self.block_digest_version(),
+        let sequence_digest_versions = [
             self.sequence_digest_version(),
             self.manifest
                 .canonical_checkpoint
                 .settled_sequence_digest
                 .version,
-        );
-        recorded
-            == (
-                current.contract_identity(),
-                current.replay_format_version(),
-                current.block_digest_version(),
-                current.sequence_digest_version(),
-                current.sequence_digest_version(),
-            )
+            self.manifest
+                .wallet_checkpoint
+                .source_sequence_digest
+                .version,
+        ];
+        (
+            self.canonical_contract_identity(),
+            self.replay_format_version(),
+            self.block_digest_version(),
+        ) == (
+            current.contract_identity(),
+            current.replay_format_version(),
+            current.block_digest_version(),
+        ) && sequence_digest_versions
+            .iter()
+            .all(|version| *version == current.sequence_digest_version())
     }
 
     /// Version of the shared canonical sequence digest at the bundle fence.
@@ -164,8 +209,9 @@ impl StateBundleFacts {
     ///
     /// It covers the manifest fields and the bundle root's top-level entries
     /// only. `None` does not admit the bundle: it does not check checkpoint
-    /// payload bytes, the receiving deployment's configuration, cold admission
-    /// of either database, or any outer attestation such as a backup digest.
+    /// payload bytes, the receiving deployment's configuration, or cold
+    /// admission of either database. [`Self::attestation`] says whether an
+    /// outer record authenticated the manifest bytes.
     #[must_use]
     pub const fn refusal(&self) -> Option<&StateBundleError> {
         self.refusal.as_ref()
@@ -186,7 +232,9 @@ impl StateBundleManifest {
     /// state bundle in a format this release cannot decode is reported as
     /// [`StateBundleInspection::UnsupportedFormat`] with nothing else. A
     /// decoded manifest reports its captured stores and canonical binding
-    /// with the refusal [`Self::read`] returns for `expected_network`.
+    /// with the refusal [`Self::read`] returns for `expected_network`. No
+    /// outer record authenticates a bare bundle, so the report's attestation
+    /// is [`StateBundleAttestation::Unattested`].
     ///
     /// # Errors
     ///
@@ -198,22 +246,43 @@ impl StateBundleManifest {
         expected_network: Network,
     ) -> Result<StateBundleInspection, StateBundleError> {
         let (root, manifest_path, encoded) = read_manifest_bytes(root.as_ref())?;
-        inspect_manifest_bytes(&root, &manifest_path, &encoded, expected_network, &[])
+        inspect_manifest_bytes(
+            &ManifestBytes {
+                root: &root,
+                manifest_path: &manifest_path,
+                encoded: &encoded,
+                attestation: StateBundleAttestation::Unattested,
+            },
+            expected_network,
+            &[],
+        )
     }
 }
 
-/// Inspects manifest bytes a caller already read from `manifest_path` inside
-/// the resolved `root`, without reading the manifest again.
+/// Manifest bytes a caller already read from `manifest_path` inside the
+/// resolved `root`, with what authenticated them.
+pub(crate) struct ManifestBytes<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) manifest_path: &'a Path,
+    pub(crate) encoded: &'a [u8],
+    pub(crate) attestation: StateBundleAttestation,
+}
+
+/// Inspects manifest bytes without reading the manifest again.
 ///
 /// The additional entries are compile-time names another projector boundary
 /// places beside the bundle, never caller-selected paths.
 pub(crate) fn inspect_manifest_bytes(
-    root: &Path,
-    manifest_path: &Path,
-    encoded: &[u8],
+    bytes: &ManifestBytes<'_>,
     expected_network: Network,
     additional_root_entries: &[&str],
 ) -> Result<StateBundleInspection, StateBundleError> {
+    let ManifestBytes {
+        root,
+        manifest_path,
+        encoded,
+        attestation,
+    } = *bytes;
     let decode_error = |source| StateBundleError::ManifestDecode {
         path: manifest_path.to_path_buf(),
         source,
@@ -227,6 +296,7 @@ pub(crate) fn inspect_manifest_bytes(
     if probe.format_version != STATE_BUNDLE_FORMAT_VERSION {
         return Ok(StateBundleInspection::UnsupportedFormat {
             format_version: probe.format_version,
+            attestation,
         });
     }
     let manifest: StateBundleManifest = serde_json::from_slice(encoded).map_err(decode_error)?;
@@ -235,6 +305,7 @@ pub(crate) fn inspect_manifest_bytes(
         .err();
     Ok(StateBundleInspection::Decoded(Box::new(StateBundleFacts {
         manifest,
+        attestation,
         refusal,
     })))
 }
@@ -348,7 +419,7 @@ pub(crate) mod tests {
     fn decoded(manifest: &Value, network: Network) -> TestResult<Box<StateBundleFacts>> {
         match inspect_unchanged(manifest, network)?? {
             StateBundleInspection::Decoded(facts) => Ok(facts),
-            StateBundleInspection::UnsupportedFormat { format_version } => {
+            StateBundleInspection::UnsupportedFormat { format_version, .. } => {
                 Err(format!("format {format_version} was not decoded").into())
             }
         }
@@ -359,6 +430,7 @@ pub(crate) mod tests {
         let manifest = serde_json::to_value(sample_manifest()?)?;
         let facts = decoded(&manifest, Network::ZcashRegtest)?;
         assert!(facts.refusal().is_none(), "{facts:?}");
+        assert_eq!(facts.attestation(), StateBundleAttestation::Unattested);
         assert!(facts.is_current_canonical_schema());
         assert!(facts.is_current_canonical_construction_manifest());
         assert!(facts.is_current_wallet_schema());
@@ -434,6 +506,11 @@ pub(crate) mod tests {
                 Value::from(sequence_digest),
                 (true, true, false),
             ),
+            (
+                "/wallet_checkpoint/source_sequence_digest/version",
+                Value::from(sequence_digest),
+                (true, true, false),
+            ),
         ] {
             let manifest = mutated(pointer, replacement)?;
             let facts = decoded(&manifest, Network::ZcashRegtest)?;
@@ -478,9 +555,11 @@ pub(crate) mod tests {
                 "format_version": format_version,
                 "header": {"schema": 1},
             });
+            let inspection = inspect_unchanged(&manifest, Network::ZcashRegtest)??;
+            assert_eq!(inspection.attestation(), StateBundleAttestation::Unattested);
             assert!(matches!(
-                inspect_unchanged(&manifest, Network::ZcashRegtest)??,
-                StateBundleInspection::UnsupportedFormat { format_version: observed }
+                inspection,
+                StateBundleInspection::UnsupportedFormat { format_version: observed, .. }
                     if observed == format_version
             ));
             let temporary = TempDir::new()?;

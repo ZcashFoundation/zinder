@@ -51,6 +51,10 @@ pub const DEFAULT_SPOT_CHECK_BLOCKS: NonZeroU32 = NonZeroU32::MIN.saturating_add
 
 const FORMAT: &str = "zinder-edge-snapshot.v1";
 const SIGNATURE_DOMAIN: &[u8] = b"zinder-edge-snapshot.v1\0";
+/// Every edge snapshot format is this prefix and a decimal version number.
+const FORMAT_PREFIX: &str = "zinder-edge-snapshot.v";
+/// Longest version number inspection accepts in a format identifier.
+const MAX_FORMAT_VERSION_DIGITS: usize = 10;
 const WORKSPACE_MARKER: &str = ".zinder-snapshot-workspace";
 const MAX_SNAPSHOT_ENTRIES: usize = 65_536;
 const CANONICAL: &str = "canonical-rocksdb";
@@ -157,7 +161,7 @@ impl EdgeSnapshotManifest {
         signature: &[u8],
         trusted_keys: &[[u8; 32]],
     ) -> Result<Self, EdgeSnapshotError> {
-        authenticate(manifest, signature, trusted_keys)?;
+        authenticate(SIGNATURE_DOMAIN, manifest, signature, trusted_keys)?;
         let decoded: Self = serde_json::from_slice(manifest)?;
         decoded.validate_inventory()?;
         Ok(decoded)
@@ -165,25 +169,44 @@ impl EdgeSnapshotManifest {
 
     /// Reports what a signed manifest records without admitting it.
     ///
-    /// The signature is checked over the exact bytes first, so nothing
-    /// unauthenticated is reported. The manifest's own `format` is read before
-    /// the rest of it: a format this release cannot decode is reported as
-    /// [`EdgeSnapshotInspection::UnsupportedFormat`] with nothing else. A
-    /// decoded manifest reports the canonical store schema and identity it
-    /// was captured from separately, together with the refusal [`Self::verify`]
-    /// would return. Inspection reads only the given bytes.
+    /// A publisher signs the manifest's ASCII format identifier, a NUL byte,
+    /// and the exact manifest bytes, so a signature is checked under the
+    /// format the manifest names. Inspection checks the manifest and
+    /// signature lengths, then reads only the `format` field. The format must
+    /// be `zinder-edge-snapshot.v` followed by a decimal version number with
+    /// no leading zero; any other identifier, including one with a NUL byte,
+    /// is refused. The signature is then checked under that format's domain
+    /// before anything is reported, so a signature made for one format never
+    /// authenticates another. A signed format this release cannot decode is
+    /// reported as [`EdgeSnapshotInspection::UnsupportedFormat`] with nothing
+    /// else. A decoded manifest reports the canonical store schema and
+    /// identity it was captured from separately, together with the refusal
+    /// [`Self::verify`] would return. Bytes that name no format are checked
+    /// under this release's domain, as [`Self::verify`] checks them, before
+    /// their decode error is returned. Inspection reads only the given bytes.
     ///
     /// # Errors
     ///
-    /// Refuses the same lengths and signatures as [`Self::verify`], and returns
-    /// a manifest error when the bytes are not this release's exact encoding.
+    /// Refuses the same lengths as [`Self::verify`], a format identifier
+    /// outside the edge snapshot formats, and a signature no trusted key
+    /// verifies under the named format. Returns a manifest error when the
+    /// authenticated bytes are not this release's exact encoding.
     pub fn inspect(
         manifest: &[u8],
         signature: &[u8],
         trusted_keys: &[[u8; 32]],
     ) -> Result<EdgeSnapshotInspection, EdgeSnapshotError> {
-        authenticate(manifest, signature, trusted_keys)?;
-        let probe: ManifestFormatProbe = serde_json::from_slice(manifest)?;
+        require_lengths(manifest, signature)?;
+        let probe: ManifestFormatProbe = match serde_json::from_slice(manifest) {
+            Ok(probe) => probe,
+            Err(error) => {
+                authenticate(SIGNATURE_DOMAIN, manifest, signature, trusted_keys)?;
+                return Err(error.into());
+            }
+        };
+        let domain = format_signature_domain(&probe.format)
+            .ok_or_else(|| refused("manifest format is not an edge snapshot format"))?;
+        authenticate(&domain, manifest, signature, trusted_keys)?;
         if probe.format != FORMAT {
             return Ok(EdgeSnapshotInspection::UnsupportedFormat {
                 format: probe.format,
@@ -286,15 +309,22 @@ impl EdgeSnapshotManifest {
     }
 }
 
+fn require_lengths(manifest: &[u8], signature: &[u8]) -> Result<(), EdgeSnapshotError> {
+    if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() != 64 {
+        return Err(refused("invalid manifest or signature length"));
+    }
+    Ok(())
+}
+
+/// Checks a signature over `domain` followed by the exact manifest bytes.
 fn authenticate(
+    domain: &[u8],
     manifest: &[u8],
     signature: &[u8],
     trusted_keys: &[[u8; 32]],
 ) -> Result<(), EdgeSnapshotError> {
-    if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() != 64 {
-        return Err(refused("invalid manifest or signature length"));
-    }
-    let message = signature_message(manifest);
+    require_lengths(manifest, signature)?;
+    let message = [domain, manifest].concat();
     if !trusted_keys.iter().any(|key| {
         UnparsedPublicKey::new(&ED25519, key)
             .verify(&message, signature)
@@ -311,13 +341,28 @@ struct ManifestFormatProbe {
     format: String,
 }
 
+/// Signature domain of an edge snapshot format: its ASCII identifier and a
+/// NUL byte, or `None` when `format` is not exactly `zinder-edge-snapshot.v`
+/// followed by a decimal version number with no leading zero.
+///
+/// The restriction keeps every domain unambiguous: no identifier contains a
+/// NUL byte or is a prefix of another, and none names an unrelated artifact.
+fn format_signature_domain(format: &str) -> Option<Vec<u8>> {
+    let version = format.strip_prefix(FORMAT_PREFIX)?;
+    let canonical_version = (1..=MAX_FORMAT_VERSION_DIGITS).contains(&version.len())
+        && version.bytes().all(|byte| byte.is_ascii_digit())
+        && !version.starts_with('0');
+    canonical_version.then(|| [format.as_bytes(), b"\0"].concat())
+}
+
 /// What an authenticated edge snapshot manifest records, before admission.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EdgeSnapshotInspection {
     /// The manifest uses this release's encoding.
     Decoded(Box<EdgeSnapshotFacts>),
-    /// The manifest is signed but names a format this release cannot decode.
+    /// The manifest is signed under the domain of the format it names, which
+    /// this release cannot decode.
     ///
     /// An edge snapshot names its format with one string, so the format is
     /// reported as that string, with no separate identity or version number.
@@ -342,6 +387,7 @@ impl std::fmt::Debug for EdgeSnapshotFacts {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("EdgeSnapshotFacts")
+            .field("format", &self.manifest.format)
             .field("anchors", &self.manifest.anchors)
             .field("files", &self.manifest.files.len())
             .field("refusal", &self.refusal)
@@ -384,6 +430,14 @@ impl EdgeSnapshotFacts {
     #[must_use]
     pub const fn snapshot_height(&self) -> u32 {
         self.manifest.anchors.snapshot.height
+    }
+
+    /// Hash of the settled snapshot boundary block, in canonical store byte
+    /// order. Together with [`Self::snapshot_height`] it names the boundary:
+    /// two snapshots at one height on different chains differ only here.
+    #[must_use]
+    pub const fn snapshot_hash(&self) -> [u8; 32] {
+        self.manifest.anchors.snapshot.hash
     }
 
     /// Refusal [`EdgeSnapshotManifest::verify`] returns for these bytes, if any.

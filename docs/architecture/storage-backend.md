@@ -1060,12 +1060,21 @@ A private recovery archive binds every payload file to that bundle.
 Each of these artifacts and the signed edge snapshot has a read-only
 inspection: `StateBundleManifest::inspect`, `inspect_private_backup`, and
 `EdgeSnapshotManifest::inspect`. Inspection first authenticates what it reads.
-An edge snapshot needs a trusted signature over its exact bytes. A backup's
-outer manifest needs its retained SHA-256. The backup inspection then reads the
-inner state-bundle manifest once, as a regular file that is neither a symlink
-nor a hard link, and checks those bytes against the SHA-256 the outer manifest
+An edge snapshot needs a trusted signature over its exact bytes. A publisher
+signs the format identifier, a NUL byte, and those bytes, so inspection checks
+the lengths, reads only the `format` field, and checks the signature under that
+format. The format must be `zinder-edge-snapshot.v` and a decimal version with
+no leading zero; any other identifier is refused. A backup's outer manifest
+needs its retained SHA-256, and its outer fields are checked first, as
+verification checks them. The backup inspection then reads the inner
+state-bundle manifest once, as a regular file that is neither a symlink nor a
+hard link, and checks those bytes against the SHA-256 the outer manifest
 commits before decoding them. Every inner fact and refusal comes from those
-same bytes.
+same bytes. When the outer manifest is refused and the inner one cannot be
+read, authenticated, or decoded, inspection reports the outer refusal and no
+inner facts. Each state-bundle report names its attestation: unattested for a
+bare bundle, or bound to the retained outer SHA-256 inside a backup. Either
+covers the manifest bytes, never the payload.
 
 Inspection then reads the artifact's format before the rest of the manifest.
 A state bundle or backup in a format this release cannot decode is reported by
@@ -1081,7 +1090,9 @@ A decoded manifest reports three facts separately:
 - the canonical binding: network, checkpoint identity, replay contract, and
   sequence digest. A bundle has the current replay contract only when its
   canonical contract identity, replay format, block digest version, and
-  sequence digest version all match this release.
+  every sequence digest version it records (fence, canonical settled, and
+  wallet source) match this release. An edge snapshot names its boundary by
+  height and block hash in canonical store byte order.
 
 An edge snapshot records no replay contract or sequence digest. Its canonical
 schema fixes both. Inspection also returns the first refusal that the

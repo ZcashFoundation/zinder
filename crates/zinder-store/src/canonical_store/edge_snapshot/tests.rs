@@ -340,18 +340,6 @@ fn inspection_reports_the_captured_schema_apart_from_the_snapshot_format() -> Te
         assert_eq!(refusal.to_string(), verified.to_string());
     }
 
-    // Another snapshot format is reported by name, whatever shape follows it.
-    let other_format = serde_json::to_vec(&serde_json::json!({
-        "format": "zinder-edge-snapshot.v2",
-        "header": {"schema": 1},
-    }))?;
-    let signature = sign(&other_format);
-    assert!(matches!(
-        EdgeSnapshotManifest::inspect(&other_format, signature.as_ref(), &[key])?,
-        EdgeSnapshotInspection::UnsupportedFormat { format } if format == "zinder-edge-snapshot.v2"
-    ));
-    assert!(EdgeSnapshotManifest::verify(&other_format, signature.as_ref(), &[key]).is_err());
-
     // Nothing unauthenticated or malformed is reported.
     assert!(matches!(
         EdgeSnapshotManifest::inspect(&current, sign(&current).as_ref(), &[[0; 32]]),
@@ -374,6 +362,130 @@ fn inspection_reports_the_captured_schema_apart_from_the_snapshot_format() -> Te
             Err(EdgeSnapshotError::Manifest(_))
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn inspection_reports_the_snapshot_boundary_by_height_and_hash() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let mut boundaries = Vec::new();
+    for hash in [Network::ZcashRegtest.genesis_hash().as_bytes(), [7; 32]] {
+        let mut manifest = minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION);
+        manifest.anchors.snapshot.hash = hash;
+        let bytes = serde_json::to_vec(&manifest)?;
+        let signature = publisher.sign(&signature_message(&bytes));
+        let EdgeSnapshotInspection::Decoded(facts) =
+            EdgeSnapshotManifest::inspect(&bytes, signature.as_ref(), &[key])?
+        else {
+            return Err("a current snapshot was not decoded".into());
+        };
+        assert_eq!(facts.snapshot_hash(), hash);
+        boundaries.push((facts.snapshot_height(), facts.snapshot_hash()));
+    }
+    // Same height, different block: only the hash tells the boundaries apart.
+    assert_eq!(boundaries[0].0, boundaries[1].0);
+    assert_ne!(boundaries[0], boundaries[1]);
+    Ok(())
+}
+
+/// Signs `bytes` the way a publisher of `format` signs: the ASCII format
+/// identifier, a NUL byte, and the exact bytes.
+fn sign_under(publisher: &Ed25519KeyPair, format: &str, bytes: &[u8]) -> Vec<u8> {
+    let message = [format.as_bytes(), b"\0", bytes].concat();
+    publisher.sign(&message).as_ref().to_vec()
+}
+
+#[test]
+fn inspection_authenticates_each_format_under_its_own_signature_domain() -> TestResult {
+    let (publisher, key) = test_publisher()?;
+    let v2_format = "zinder-edge-snapshot.v2";
+    assert_eq!(
+        format_signature_domain(FORMAT).as_deref(),
+        Some(SIGNATURE_DOMAIN)
+    );
+
+    // A genuine v2 publisher signs under the v2 domain, and a later layout
+    // may differ in every field but `format`.
+    let v2 = serde_json::to_vec(&serde_json::json!({
+        "format": v2_format,
+        "header": {"schema": 1},
+    }))?;
+    let v2_signature = sign_under(&publisher, v2_format, &v2);
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(&v2, &v2_signature, &[key])?,
+        EdgeSnapshotInspection::UnsupportedFormat { format } if format == v2_format
+    ));
+    // Strict verification stays v1-only.
+    assert!(matches!(
+        EdgeSnapshotManifest::verify(&v2, &v2_signature, &[key]),
+        Err(EdgeSnapshotError::Refused(reason))
+            if reason == "manifest signature verification failed"
+    ));
+
+    // A signature made for one format authenticates no other: neither v2
+    // bytes signed under the v1 domain, nor v1 bytes signed under the v2
+    // domain, nor v2 bytes changed after signing.
+    let v1 = serde_json::to_vec(&minimal_manifest(CANONICAL_STORE_SCHEMA_VERSION))?;
+    let mut tampered_v2 = v2.clone();
+    let schema_digit = tampered_v2
+        .iter()
+        .rposition(|byte| *byte == b'1')
+        .ok_or("the v2 header has a schema digit")?;
+    tampered_v2[schema_digit] = b'2';
+    for (bytes, signature) in [
+        (&v2, sign_under(&publisher, FORMAT, &v2)),
+        (&v1, sign_under(&publisher, v2_format, &v1)),
+        (&tampered_v2, v2_signature.clone()),
+    ] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(bytes, &signature, &[key]),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason == "manifest signature verification failed"
+        ));
+    }
+
+    // Only `zinder-edge-snapshot.v<N>` names a domain, so a NUL byte, an
+    // unrelated artifact, or a second spelling of a version is refused, even
+    // when signed under exactly that identifier.
+    for format in [
+        "zinder-edge-snapshot.v2\0x",
+        "zinder-edge-snapshot.v1\0",
+        "zinder-edge-snapshot.v02",
+        "zinder-edge-snapshot.v",
+        "zinder-edge-snapshot.v12345678901",
+        "zinder-edge-snapshot.v\u{0662}",
+        "zinder-edge-snapshot",
+        "state-bundle",
+        "",
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({ "format": format }))?;
+        assert!(
+            matches!(
+                EdgeSnapshotManifest::inspect(&bytes, &sign_under(&publisher, format, &bytes), &[key]),
+                Err(EdgeSnapshotError::Refused(reason))
+                    if reason == "manifest format is not an edge snapshot format"
+            ),
+            "{format:?}"
+        );
+    }
+
+    // Lengths are enforced before the format is read.
+    let oversized = vec![b' '; usize::try_from(MAX_MANIFEST_BYTES)? + 1];
+    for (bytes, signature) in [(&oversized, v2_signature), (&v2, vec![0; 63])] {
+        assert!(matches!(
+            EdgeSnapshotManifest::inspect(bytes, &signature, &[key]),
+            Err(EdgeSnapshotError::Refused(reason))
+                if reason == "invalid manifest or signature length"
+        ));
+    }
+
+    // Bytes that name no format are authenticated as v1 before their decode
+    // error is returned.
+    let unnamed = br#"{"anchors":{}}"#;
+    assert!(matches!(
+        EdgeSnapshotManifest::inspect(unnamed, &sign_under(&publisher, v2_format, unnamed), &[key]),
+        Err(EdgeSnapshotError::Refused(_))
+    ));
     Ok(())
 }
 

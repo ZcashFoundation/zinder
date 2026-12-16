@@ -1,14 +1,14 @@
 //! Read-only inspection of a private backup before verification or restore.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zinder_core::Network;
 
 use crate::state_bundle::{
-    STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleInspection, StateBundleManifest,
-    inspect_manifest_bytes,
+    ManifestBytes, STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleAttestation, StateBundleInspection,
+    StateBundleManifest, inspect_manifest_bytes,
 };
 
 use super::{
@@ -20,6 +20,8 @@ use super::{
 };
 
 const INNER_MANIFEST_PURPOSE: &str = "recovery archive inner state-bundle manifest";
+/// Entries a backup places beside the inner state bundle.
+const ROOT_ENTRIES: [&str; 1] = [RECOVERY_ARCHIVE_MANIFEST_FILE_NAME];
 
 /// What a private backup's manifests record, before verification.
 #[derive(Debug)]
@@ -49,7 +51,7 @@ pub enum RecoveryArchiveInspection {
 pub struct RecoveryArchiveFacts {
     payload_file_count: u64,
     payload_byte_length: u64,
-    state_bundle: StateBundleInspection,
+    state_bundle: Option<StateBundleInspection>,
     refusal: Option<RecoveryArchiveError>,
 }
 
@@ -67,14 +69,22 @@ impl RecoveryArchiveFacts {
     }
 
     /// Inner state bundle the outer manifest authenticates.
+    ///
+    /// Its [`StateBundleInspection::attestation`] is
+    /// [`StateBundleAttestation::RetainedBackupManifest`]: the inner manifest
+    /// bytes match the outer manifest's commitment, which says nothing about
+    /// payload bytes. It is `None` only when the outer manifest is refused
+    /// and the inner manifest could not be read, authenticated, or decoded;
+    /// [`Self::refusal`] then reports the outer refusal.
     #[must_use]
-    pub const fn state_bundle(&self) -> &StateBundleInspection {
-        &self.state_bundle
+    pub const fn state_bundle(&self) -> Option<&StateBundleInspection> {
+        self.state_bundle.as_ref()
     }
 
     /// First refusal the manifests give before any payload byte is read.
     ///
-    /// It covers the outer manifest, the inner state-bundle manifest, the
+    /// It is the first refusal in verification order: the outer manifest
+    /// before the inner one. It covers the outer manifest, the inner state-bundle manifest, the
     /// bindings between them and the canonical construction-manifest sidecar,
     /// and the archive's top-level entries. `None` does not admit the backup:
     /// it does not check payload bytes or the receiving deployment's
@@ -100,20 +110,25 @@ struct ManifestFormatProbe {
 /// the independently retained `expected_sha256` before it is decoded. The
 /// outer identity and format are read before the rest of the manifest, and a
 /// format this release cannot decode is reported with nothing else. A decoded
-/// backup reads the inner state-bundle manifest once, as a regular unlinked
-/// file within its byte limit, and checks those bytes against the SHA-256 the
-/// outer manifest commits before decoding them. The inner facts and the
-/// refusal both come from those exact bytes. Inspection reads the two
-/// manifests and the canonical construction-manifest sidecar, and never
-/// walks, copies, or opens the payload.
+/// backup's outer manifest is validated first, as verification validates it.
+/// Inspection then reads the inner state-bundle manifest once, as a regular
+/// unlinked file within its byte limit, and checks those bytes against the
+/// SHA-256 the outer manifest commits before decoding them. The inner facts
+/// and the refusal both come from those exact bytes. When the outer manifest
+/// is refused, a missing, unreadable, unauthenticated, or malformed inner
+/// manifest leaves [`RecoveryArchiveFacts::state_bundle`] empty and the outer
+/// refusal is reported. Inspection reads the two manifests and the canonical
+/// construction-manifest sidecar, and never walks, copies, or opens the
+/// payload.
 ///
 /// # Errors
 ///
-/// Returns an error when a manifest is a symlink, a hard link, or another
-/// file type, or cannot be read within its byte limit, when the outer bytes
-/// differ from `expected_sha256`, when the outer manifest does not commit the
-/// inner manifest bytes, or when either manifest is not this release's exact
-/// encoding of its declared identity.
+/// Returns an error when the outer manifest is a symlink, a hard link, or
+/// another file type, or cannot be read within its byte limit, when its bytes
+/// differ from `expected_sha256`, or when it is not this release's exact
+/// encoding of its declared identity. When the outer manifest is not refused,
+/// the same conditions on the inner manifest, and an outer manifest that does
+/// not commit the inner bytes, are errors too.
 pub fn inspect_private_backup(
     archive: &Path,
     network: Network,
@@ -140,35 +155,79 @@ pub fn inspect_private_backup(
     }
     let manifest: RecoveryArchiveManifest =
         serde_json::from_slice(&encoded).map_err(decode_error)?;
-    let inner_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
-    let inner = read_bounded_regular_file(
-        &inner_path,
-        INNER_MANIFEST_PURPOSE,
-        STATE_BUNDLE_MANIFEST_MAX_BYTES,
-    )?;
-    require_inner_manifest_digest(&manifest, Sha256::digest(&inner).into())?;
-    let root_entries = [RECOVERY_ARCHIVE_MANIFEST_FILE_NAME];
-    let state_bundle =
-        inspect_manifest_bytes(&archive, &inner_path, &inner, network, &root_entries)?;
-    let refusal = validate_decoded_manifest(&manifest, None, network)
-        .and_then(|()| {
-            let admitted = StateBundleManifest::admit_manifest_bytes(
-                &archive,
-                &inner_path,
-                &inner,
-                network,
-                &root_entries,
-            )?;
+    let outer_refusal = validate_decoded_manifest(&manifest, None, network).err();
+    let facts = |state_bundle, refusal| {
+        Ok(RecoveryArchiveInspection::Decoded(Box::new(
+            RecoveryArchiveFacts {
+                payload_file_count: manifest.payload_file_count,
+                payload_byte_length: manifest.payload_byte_length,
+                state_bundle,
+                refusal,
+            },
+        )))
+    };
+    let inner = match inspect_inner_manifest(&archive, &manifest, network, expected_sha256) {
+        Ok(inner) => inner,
+        Err(error) => {
+            // The outer refusal comes first; the inner error stands alone.
+            return outer_refusal.map_or(Err(error), |outer| facts(None, Some(outer)));
+        }
+    };
+    let refusal = outer_refusal.or_else(|| {
+        StateBundleManifest::admit_manifest_bytes(
+            &archive,
+            &inner.path,
+            &inner.encoded,
+            network,
+            &ROOT_ENTRIES,
+        )
+        .map_err(RecoveryArchiveError::from)
+        .and_then(|admitted| {
             bind_inner_manifest(&manifest, &admitted)?;
             bind_checkpoint_identities(&archive, &manifest, &admitted)
         })
-        .err();
-    Ok(RecoveryArchiveInspection::Decoded(Box::new(
-        RecoveryArchiveFacts {
-            payload_file_count: manifest.payload_file_count,
-            payload_byte_length: manifest.payload_byte_length,
-            state_bundle,
-            refusal,
+        .err()
+    });
+    facts(Some(inner.inspection), refusal)
+}
+
+/// Inner manifest bytes the outer manifest authenticated, with their report.
+struct InnerManifest {
+    path: PathBuf,
+    encoded: Vec<u8>,
+    inspection: StateBundleInspection,
+}
+
+/// Reads the inner manifest once and checks it against the outer manifest's
+/// commitment before decoding it.
+fn inspect_inner_manifest(
+    archive: &Path,
+    manifest: &RecoveryArchiveManifest,
+    network: Network,
+    outer_manifest_sha256: &[u8; 32],
+) -> Result<InnerManifest, RecoveryArchiveError> {
+    let path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+    let encoded = read_bounded_regular_file(
+        &path,
+        INNER_MANIFEST_PURPOSE,
+        STATE_BUNDLE_MANIFEST_MAX_BYTES,
+    )?;
+    require_inner_manifest_digest(manifest, Sha256::digest(&encoded).into())?;
+    let inspection = inspect_manifest_bytes(
+        &ManifestBytes {
+            root: archive,
+            manifest_path: &path,
+            encoded: &encoded,
+            attestation: StateBundleAttestation::RetainedBackupManifest {
+                outer_manifest_sha256: *outer_manifest_sha256,
+            },
         },
-    )))
+        network,
+        &ROOT_ENTRIES,
+    )?;
+    Ok(InnerManifest {
+        path,
+        encoded,
+        inspection,
+    })
 }

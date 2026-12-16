@@ -56,8 +56,8 @@ pub const STATE_BUNDLE_MANIFEST_FILE_NAME: &str = "state-bundle.json";
 /// Maximum inner state-bundle manifest bytes decoded before allocation.
 pub const STATE_BUNDLE_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 
-pub(crate) use inspect::inspect_manifest_bytes;
-pub use inspect::{StateBundleFacts, StateBundleInspection};
+pub(crate) use inspect::{ManifestBytes, inspect_manifest_bytes};
+pub use inspect::{StateBundleAttestation, StateBundleFacts, StateBundleInspection};
 
 const MANIFEST_TEMPORARY_FILE_NAME: &str = ".state-bundle.json.incomplete";
 
