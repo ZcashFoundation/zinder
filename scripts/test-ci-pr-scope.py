@@ -523,56 +523,6 @@ class Gate(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     run(validate, PR_BODY_FILE=path, PR_BODY=waiver)
 
-    def test_waiver_recovery_requires_an_exact_successful_direct_gate(self):
-        lookup = self.step("workflows/ci-pr-edits.yml", "previous")
-        marker = "Require every selected job to pass (refs/pull/42/merge into main at MERGE)"
-        run = dict(id=19, run_attempt=2, event="pull_request", path=".github/workflows/ci-pr.yml",
-                   status="completed", conclusion="success", head_sha="HEAD")
-        checked = dict(name=marker, conclusion="success")
-        gate = dict(name="ci gate", conclusion="success", steps=[checked])
-        api = '''gh() {
-          case "$2" in
-            'repos/org/repo/actions/workflows/ci-pr.yml/runs?event=pull_request&head_sha=HEAD&per_page=1')
-              echo "$RUNS" ;;
-            'repos/org/repo/actions/runs/19/attempts/2/jobs?per_page=100')
-              echo "$JOBS" ;;
-            *) return 1 ;;
-          esac
-          [[ "$2" != *"$ERROR"* ]]
-        }
-        '''
-
-        def verify(runs, jobs, error="never"):
-            with tempfile.TemporaryDirectory() as scratch:
-                output = Path(scratch) / "output"
-                output.touch()
-                subprocess.run(
-                    ["bash", "-e", "-c", api + lookup], check=True, capture_output=True,
-                    env=dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="org/repo",
-                             PR_HEAD="HEAD", GATE_STEP=marker, ERROR=error,
-                             RUNS=json.dumps({"workflow_runs": runs}), JOBS=json.dumps({"jobs": jobs})),
-                )
-                return output.read_text().strip()
-
-        self.assertEqual(verify([run], [gate]), "verified=true")
-        self.assertEqual(verify([], [gate]), "")
-        for error in ("workflows", "jobs"):
-            self.assertEqual(verify([run], [gate], error), "")
-        for change in (dict(status="in_progress"), dict(conclusion="failure"), dict(conclusion="cancelled"),
-                       dict(path=".github/workflows/ci-pr-edits.yml"), dict(event="push"),
-                       dict(head_sha="other"), dict(run_attempt=3)):
-            with self.subTest(change=change):
-                # Never fall back to an older green run.
-                self.assertEqual(verify([run | change, run], [gate]), "")
-        for jobs in ([], [gate, gate], [gate | dict(name="draft checks")],
-                     [gate | dict(conclusion="failure")], [gate | dict(steps=[])],
-                     [gate | dict(steps=[checked | dict(conclusion="skipped")])]):
-            with self.subTest(jobs=jobs):
-                self.assertEqual(verify([run], jobs), "")
-        for field in ("42", "main", "MERGE"):
-            stale = checked | dict(name=marker.replace(field, "different"))
-            self.assertEqual(verify([run], [gate | dict(steps=[stale])]), "")
-
     def test_edit_gate_only_accepts_a_verified_skip_or_successful_checks(self):
         gate = self.step("workflows/ci-pr-edits.yml", "result")
         for declaration in ("success", "failure", "cancelled"):
@@ -639,6 +589,116 @@ class Gate(unittest.TestCase):
         self.assertTrue(passes(needs))
         del outputs["cpu_needed"]
         self.assertFalse(passes(needs))
+
+
+class WaiverRecovery(unittest.TestCase):
+    marker = "Require every selected job to pass (refs/pull/42/merge into main at MERGE)"
+    direct = dict(id=19, run_attempt=1, event="pull_request", path=".github/workflows/ci-pr.yml",
+                  status="completed", conclusion="success", head_sha="HEAD", updated_at="2026-01-01T10:00:00Z")
+    edit = direct | dict(id=20, path=".github/workflows/ci-pr-edits.yml", updated_at="2026-01-01T11:00:00Z")
+    checked = dict(name=marker, conclusion="success")
+    gate = dict(name="ci gate", conclusion="success", steps=[checked], completed_at="2026-01-01T10:00:00Z")
+    nested = gate | dict(name="checks / ci gate", completed_at="2026-01-01T11:00:00Z")
+    skipped = [dict(name="declaration", conclusion="success"), dict(name="checks", conclusion="skipped"),
+               dict(name="ci gate", conclusion="skipped")]
+
+    def verify(self, runs, jobs=None, *, error="never", total=None, job_total=None, attempt=1):
+        lookup = Gate.step("workflows/ci-pr-edits.yml", "previous")
+        api = '''gh() {
+          case "$2" in
+            'repos/org/repo/actions/runs?event=pull_request&head_sha=HEAD&per_page=100')
+              echo "$RUNS" ;;
+            'repos/org/repo/actions/runs/'*/attempts/*'/jobs?per_page=100')
+              jq -e --arg key "${2%/jobs*}" '.[$key]' <<< "$JOBS" || return 1 ;;
+            *) return 1 ;;
+          esac
+          [[ "$2" != *"$ERROR"* ]]
+        }
+        '''
+        if jobs is None:
+            jobs = {(19, 1): [self.gate]}
+        responses = {
+            f"repos/org/repo/actions/runs/{run}/attempts/{number}": dict(jobs=items, total_count=job_total or len(items))
+            for (run, number), items in jobs.items()
+        }
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "output"
+            output.touch()
+            subprocess.run(
+                ["bash", "-e", "-c", api + lookup], check=True, capture_output=True,
+                env=dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="org/repo",
+                         GITHUB_RUN_ID="21", GITHUB_RUN_ATTEMPT=str(attempt),
+                         PR_HEAD="HEAD", GATE_STEP=self.marker, ERROR=error,
+                         RUNS=json.dumps(dict(workflow_runs=runs, total_count=total or len(runs))),
+                         JOBS=json.dumps(responses)),
+            )
+            return output.read_text().strip()
+
+    def test_only_the_latest_build_counts_including_fallbacks_and_reruns(self):
+        older_rerun = self.direct | dict(id=17, run_attempt=2, updated_at="2026-01-01T12:00:00Z")
+        fallback = [self.nested, dict(name="ci gate", conclusion="success")]
+        for later in (self.edit, older_rerun):
+            for conclusion in ("failure", "cancelled"):
+                with self.subTest(later=later, conclusion=conclusion):
+                    failed = later | dict(conclusion=conclusion)
+                    jobs = {(19, 1): [self.gate], (later["id"], later["run_attempt"]): [
+                        (self.nested if later == self.edit else self.gate) | dict(conclusion=conclusion)]}
+                    self.assertEqual(self.verify([self.direct, failed], jobs), "")
+        # A newer successful build supersedes an earlier failure in either workflow.
+        self.assertEqual(self.verify([self.direct | dict(conclusion="failure"), self.edit],
+                                     {(20, 1): fallback}), "verified=true")
+        self.assertEqual(self.verify([self.edit | dict(conclusion="failure"), older_rerun],
+                                     {(17, 2): [self.gate | dict(completed_at=older_rerun["updated_at"])]}),
+                         "verified=true")
+        # A wrapper gate alone never proves that the underlying checks ran.
+        self.assertEqual(self.verify([self.edit], {(20, 1): [self.gate]}), "")
+        self.assertEqual(self.verify([self.edit], {(20, 1): [self.nested | dict(steps=[]), self.gate]}), "")
+
+    def test_skip_only_edits_that_did_not_launch_checks(self):
+        current = self.edit | dict(id=21, status="in_progress", conclusion=None)
+        unrelated = self.edit | dict(path=".github/workflows/docs-site.yml", conclusion="failure")
+        runs = [current, unrelated, self.edit, self.direct]
+        jobs = {(19, 1): [self.gate], (20, 1): self.skipped}
+        self.assertEqual(self.verify(runs, jobs), "verified=true")
+        self.assertEqual(self.verify(runs, jobs, attempt=2), "")
+        self.assertEqual(self.verify(runs), "")
+        withdrawal = [dict(name="declaration", conclusion="failure"), self.skipped[1],
+                      dict(name="ci gate", conclusion="failure")]
+        invalid = self.edit | dict(conclusion="failure")
+        self.assertEqual(self.verify([invalid, self.direct], jobs | {(20, 1): withdrawal}), "verified=true")
+        self.assertEqual(self.verify([invalid, self.direct | dict(conclusion="failure")],
+                                     jobs | {(20, 1): withdrawal}), "")
+        self.assertEqual(self.verify([self.edit | dict(conclusion="cancelled"), self.direct], jobs), "")
+        self.assertEqual(self.verify([invalid, self.direct],
+                                     jobs | {(20, 1): [*withdrawal, self.nested | dict(conclusion="failure")]}), "")
+
+    def test_incomplete_or_ambiguous_history_runs_checks(self):
+        self.assertEqual(self.verify([self.direct]), "verified=true")
+        self.assertEqual(self.verify([]), "")
+        self.assertEqual(self.verify([self.direct], total=101), "")
+        self.assertEqual(self.verify([self.direct], job_total=101), "")
+        for error in ("runs?", "jobs"):
+            self.assertEqual(self.verify([self.direct], error=error), "")
+        for change in (dict(status="in_progress"), dict(conclusion="failure"), dict(conclusion="cancelled"),
+                       dict(event="push"), dict(head_sha="other"), dict(run_attempt=3), dict(updated_at=None)):
+            with self.subTest(change=change):
+                self.assertEqual(self.verify([self.direct | change]), "")
+        for updated in ("2026-01-01T10:00:00Z", "2026-01-01T10:30:00Z"):
+            # A later metadata update cannot turn an old successful gate into a new build.
+            newer = self.direct | dict(id=18, conclusion="failure", updated_at=updated)
+            touched = self.direct | dict(updated_at="2026-01-01T10:30:00Z")
+            self.assertEqual(self.verify([touched, newer]), "")
+
+    def test_exact_merge_gate_is_required(self):
+        gate = self.gate
+        for jobs in ([], [gate, gate], [gate | dict(name="draft checks")],
+                     [gate | dict(conclusion="failure")], [gate | dict(steps=[])],
+                     [gate | dict(steps=[self.checked | dict(conclusion="skipped")])]):
+            with self.subTest(jobs=jobs):
+                self.assertEqual(self.verify([self.direct], {(19, 1): jobs}), "")
+        for field in ("42", "main", "MERGE"):
+            stale = self.checked | dict(name=self.marker.replace(field, "different"))
+            self.assertEqual(self.verify([self.direct], {(19, 1): [gate | dict(steps=[stale])]}), "")
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ jobs:
           fi
           echo "proposed=$proposed" >> "$GITHUB_OUTPUT"
 
-      - name: Check the latest direct CI gate for this merge
+      - name: Check the latest CI attempt for this merge
         id: previous
         if: steps.change.outputs.proposed == 'valid' && github.event.changes.base == null
         env:
@@ -73,24 +73,49 @@ jobs:
           GATE_STEP: Require every selected job to pass (${{ github.ref }} into ${{ github.base_ref || github.ref_name }} at ${{ github.sha }})
         run: |
           set -euo pipefail
+          # A rerun of this edit could hide its own earlier failed attempt.
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] || exit 0
           actions="repos/$GITHUB_REPOSITORY/actions"
-          # A failed lookup or an incomplete attempt must run the selected jobs.
-          if run=$(gh api "$actions/workflows/ci-pr.yml/runs?event=pull_request&head_sha=$PR_HEAD&per_page=1" |
-            jq -er '.workflow_runs[0] |
-              select(.head_sha == env.PR_HEAD and .event == "pull_request" and
-                     .path == ".github/workflows/ci-pr.yml" and
-                     (.id | type == "number") and (.run_attempt | type == "number") and
-                     .status == "completed" and .conclusion == "success") |
-              "\(.id)/attempts/\(.run_attempt)"') &&
-            gh api "$actions/runs/$run/jobs?per_page=100" |
-              jq -e --arg step "$GATE_STEP" '
-                [.jobs[] | select(.name == "ci gate")] |
-                length == 1 and .[0].conclusion == "success" and
-                any(.[0].steps[]; .name == $step and .conclusion == "success")
-              ' >/dev/null; then
-            echo "Reusing the successful CI gate from $run"
-            echo 'verified=true' >> "$GITHUB_OUTPUT"
+          # Reruns keep their original ID. Walk both workflows newest first.
+          # A gate must have finished after the next run's last update.
+          if ! runs=$(gh api "$actions/runs?event=pull_request&head_sha=$PR_HEAD&per_page=100" |
+            jq -er '
+              select(.total_count == (.workflow_runs | length)) |
+              [.workflow_runs[] | select(.id != (env.GITHUB_RUN_ID | tonumber) and
+                (.path == ".github/workflows/ci-pr.yml" or .path == ".github/workflows/ci-pr-edits.yml"))] |
+              select(all(.[]; .head_sha == env.PR_HEAD and .event == "pull_request" and
+                .status == "completed" and (.id | type == "number") and (.run_attempt | type == "number"))) |
+              map(.updated_at |= fromdateiso8601) | sort_by(.updated_at) | reverse |
+              range(length) as $i | .[$i] as $run |
+              ["\($run.id)/attempts/\($run.run_attempt)", $run.path, ($run.conclusion // "unknown"),
+               (.[$i + 1].updated_at // 0)] | @tsv'); then
+            exit 0
           fi
+          while read -r run path conclusion after; do
+            [[ "$conclusion" == success || "$conclusion" == failure ]] || exit 0
+            jobs=$(gh api "$actions/runs/$run/jobs?per_page=100") || exit 0
+            jq -e '.total_count == (.jobs | length)' <<< "$jobs" >/dev/null || exit 0
+            gate='ci gate'
+            if [[ "$path" == .github/workflows/ci-pr-edits.yml ]]; then
+              # Only skip edits where the reusable workflow never started.
+              if [[ "$run" == */attempts/1 ]] && jq -e '
+                any(.jobs[]; .name == "checks" and .conclusion == "skipped") and
+                all(.jobs[]; .name | startswith("checks / ") | not)' <<< "$jobs" >/dev/null; then
+                continue
+              fi
+              gate='checks / ci gate'
+            fi
+            if [[ "$conclusion" == success ]] && jq -e --arg gate "$gate" --argjson after "$after" '
+              [.jobs[] | select(.name == $gate)] |
+              length == 1 and .[0].conclusion == "success" and
+              (.[0].completed_at | fromdateiso8601) > $after and
+              any(.[0].steps[]; .name == env.GATE_STEP and .conclusion == "success")
+            ' <<< "$jobs" >/dev/null; then
+              echo "Reusing the successful CI gate from $run"
+              echo 'verified=true' >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          done <<< "$runs"
 
       - name: Read the current pull request
         id: read

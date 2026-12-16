@@ -373,12 +373,11 @@ If the release note check fails because you missed the waiver, check
 Removing the waiver fails the gate unless another valid declaration remains.
 
 The [PR edit workflow](../../.github/workflows/ci-pr-edits.yml) waits behind
-running and queued builds for the PR. When you restore a waiver, it checks
-the latest direct `ci-pr` run for the head commit. If that run and its
-`ci gate` passed for this PR, base branch, and exact merge commit, the edit
-reports the gate without repeating the build. Missing or inconclusive
-results trigger the selected checks. Changing the base branch always
-requires fresh checks.
+running and queued builds for the PR. When you restore a waiver, it looks
+for the latest build of the head commit, including reruns and builds started
+by earlier edits. It reuses the result only if that build and its `ci gate`
+passed for this PR, base branch, and exact merge commit. A failed or cancelled
+build, incomplete history, or a change of base branch triggers fresh checks.
 
 Before acting on the edit, the workflow confirms that the PR still has
 the same head commit, base branch, draft state, and release note decision.

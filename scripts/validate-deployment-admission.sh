@@ -279,7 +279,7 @@ if [[ -n "$ci_pr_workflow" ]]; then
     || ! grep -Fxq "        if: steps.read.outputs.body-file != ''" "$ci_pr_edits_workflow" \
     || ! grep -Fq 'github.event.changes.body.from' "$ci_pr_edits_workflow" \
     || ! grep -Fq 'declaration "$PREVIOUS_BODY"' "$ci_pr_edits_workflow" \
-    || ! grep -Fq 'if: steps.change.outputs.proposed' "$ci_pr_edits_workflow" \
+    || ! grep -Fxq "        if: steps.change.outputs.proposed != ''" "$ci_pr_edits_workflow" \
     || ! grep -Fxq '          PROPOSED: ${{ steps.change.outputs.proposed }}' "$ci_pr_edits_workflow" \
     || ! grep -Fxq '      recheck: ${{ steps.current.outputs.recheck }}' "$ci_pr_edits_workflow" \
     || ! grep -Fxq "    if: needs.declaration.outputs.recheck == 'true' && needs.declaration.outputs.verified != 'true'" "$ci_pr_edits_workflow" \
