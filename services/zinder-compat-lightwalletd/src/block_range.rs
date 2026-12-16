@@ -1096,13 +1096,20 @@ impl BlockRangeContinuity {
     /// The chunk read finds the lowered tip before it reads, so the stream
     /// ends with this code rather than the `NOT_FOUND` of a read above the
     /// tip.
-    pub(crate) fn end_below_tip(&self, next_chunk: BlockHeightRange, view: &ChainEpoch) -> Status {
-        self.record_reorg_ending(ReorgEndingCause::TipLowered, next_chunk, view.id);
+    /// The status of a chunk whose read found the tip below it, without
+    /// recording a stream ending. A retry of the checked prefix may still
+    /// continue the stream.
+    pub(crate) fn below_tip(&self, next_chunk: BlockHeightRange, view: &ChainEpoch) -> Status {
         Status::out_of_range(format!(
             "block {} is newer than latest block {} after a reorg",
             next_chunk.end.value(),
             view.visible_tip_height.value(),
         ))
+    }
+
+    pub(crate) fn end_below_tip(&self, next_chunk: BlockHeightRange, view: &ChainEpoch) -> Status {
+        self.record_reorg_ending(ReorgEndingCause::TipLowered, next_chunk, view.id);
+        self.below_tip(next_chunk, view)
     }
 
     /// Checks whether `blocks`, the compact blocks a read of `next_chunk` at
