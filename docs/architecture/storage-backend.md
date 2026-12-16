@@ -1057,6 +1057,43 @@ because independently timed copies can describe different chain states.
 A private recovery archive binds every payload file to that bundle.
 [Private backups](../runbooks/private-backups.md) describes how to verify and restore it.
 
+Each of these artifacts and the signed edge snapshot has a read-only
+inspection: `StateBundleManifest::inspect`, `inspect_private_backup`, and
+`EdgeSnapshotManifest::inspect`. Inspection first authenticates what it reads.
+An edge snapshot needs a trusted signature over its exact bytes. A backup's
+outer manifest needs its retained SHA-256. The backup inspection then reads the
+inner state-bundle manifest once, as a regular file that is neither a symlink
+nor a hard link, and checks those bytes against the SHA-256 the outer manifest
+commits before decoding them. Every inner fact and refusal comes from those
+same bytes.
+
+Inspection then reads the artifact's format before the rest of the manifest.
+A state bundle or backup in a format this release cannot decode is reported by
+its identifier and version number. An edge snapshot names its format with one
+string and is reported by that string. Neither report orders the format
+against the current one, because numbers from before and after a format reset
+can coincide.
+
+A decoded manifest reports three facts separately:
+
+- the artifact format;
+- the schema of each store it captured;
+- the canonical binding: network, checkpoint identity, replay contract, and
+  sequence digest. A bundle has the current replay contract only when its
+  canonical contract identity, replay format, block digest version, and
+  sequence digest version all match this release.
+
+An edge snapshot records no replay contract or sequence digest. Its canonical
+schema fixes both. Inspection also returns the first refusal that the
+manifest checks give: the manifest fields, the bindings between manifests,
+and the artifact's top-level entries. No refusal does not admit the artifact.
+Inspection does not check payload bytes, the receiving deployment's
+configuration, or cold admission of either database, and a bare state bundle
+has no outer attestation. Inspection never opens a checkpoint, walks or copies
+a payload, or changes the artifact. No conversion between artifact formats
+exists, so an artifact that records another format or schema is refused,
+never converted.
+
 ## PostgreSQL engine
 
 With `storage.engine = "postgres"`, the `zinder-postgres` crate stores

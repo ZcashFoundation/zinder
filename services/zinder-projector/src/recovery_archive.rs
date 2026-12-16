@@ -35,6 +35,7 @@ use crate::state_bundle::{
 
 mod copy;
 mod export;
+mod inspect;
 mod restore;
 mod workspace;
 
@@ -45,6 +46,7 @@ use workspace::{
     create_private_directory, create_private_file, publish_directory, with_private_workspace,
 };
 
+pub use inspect::{RecoveryArchiveFacts, RecoveryArchiveInspection, inspect_private_backup};
 pub use restore::{restore_private_backup, verify_private_backup};
 
 /// Exact outer recovery-artifact identity admitted by this release.
@@ -339,11 +341,22 @@ fn admit_archive_bindings(
     expected_network: Network,
 ) -> Result<StateBundleManifest, RecoveryArchiveError> {
     let state_bundle = admit_recovery_archive_state_bundle(root, manifest, expected_network)?;
+    bind_checkpoint_identities(root, manifest, &state_bundle)?;
+    Ok(state_bundle)
+}
+
+/// Binds an inner manifest, already bound to the outer manifest, to the
+/// canonical construction-manifest sidecar and both checkpoint identities.
+fn bind_checkpoint_identities(
+    root: &Path,
+    manifest: &RecoveryArchiveManifest,
+    state_bundle: &StateBundleManifest,
+) -> Result<(), RecoveryArchiveError> {
     let construction_binding = RocksDbCanonicalStore::read_construction_manifest_binding(
         root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
     )
     .map_err(RecoveryArchiveError::ConstructionManifest)?;
-    require_construction_manifest_binding(&state_bundle, construction_binding)?;
+    require_construction_manifest_binding(state_bundle, construction_binding)?;
     require_contract(
         state_bundle.canonical_checkpoint_database_identity_sha256()
             == manifest.canonical_checkpoint_database_identity_sha256,
@@ -353,8 +366,7 @@ fn admit_archive_bindings(
         state_bundle.wallet_checkpoint_database_identity_sha256()
             == manifest.wallet_checkpoint_database_identity_sha256,
         "recovery archive wallet checkpoint identity does not match the inner manifest",
-    )?;
-    Ok(state_bundle)
+    )
 }
 
 fn read_archive_manifest(
@@ -363,10 +375,25 @@ fn read_archive_manifest(
     expected_network: Network,
     expected_sha256: Option<&[u8; 32]>,
 ) -> Result<(RecoveryArchiveManifest, Vec<u8>), RecoveryArchiveError> {
+    let (manifest_path, encoded) = read_archive_manifest_bytes(root, expected_sha256)?;
+    let manifest: RecoveryArchiveManifest = serde_json::from_slice(&encoded).map_err(|source| {
+        RecoveryArchiveError::ManifestDecode {
+            path: manifest_path.clone(),
+            source,
+        }
+    })?;
+    validate_decoded_manifest(&manifest, candidate_id, expected_network)?;
+    Ok((manifest, encoded))
+}
+
+/// Reads the outer manifest within its byte limit and, when a trusted digest
+/// is given, checks it before anything decodes the bytes.
+fn read_archive_manifest_bytes(
+    root: &Path,
+    expected_sha256: Option<&[u8; 32]>,
+) -> Result<(PathBuf, Vec<u8>), RecoveryArchiveError> {
     require_directory(root, "recovery archive candidate")?;
     let manifest_path = root.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME);
-    require_regular_file(&manifest_path, "recovery archive manifest")?;
-    require_not_hard_link(&manifest_path, "recovery archive manifest")?;
     let encoded = read_bounded_regular_file(
         &manifest_path,
         "recovery archive manifest",
@@ -378,12 +405,14 @@ fn read_archive_manifest(
             "recovery archive outer manifest SHA-256 differs from the trusted digest",
         )?;
     }
-    let manifest: RecoveryArchiveManifest = serde_json::from_slice(&encoded).map_err(|source| {
-        RecoveryArchiveError::ManifestDecode {
-            path: manifest_path.clone(),
-            source,
-        }
-    })?;
+    Ok((manifest_path, encoded))
+}
+
+fn validate_decoded_manifest(
+    manifest: &RecoveryArchiveManifest,
+    candidate_id: Option<&str>,
+    expected_network: Network,
+) -> Result<(), RecoveryArchiveError> {
     manifest.validate_shape()?;
     require_contract(
         candidate_id.is_none_or(|expected| manifest.candidate_id == expected),
@@ -392,8 +421,7 @@ fn read_archive_manifest(
     require_contract(
         parse_network(&manifest.network) == Some(expected_network),
         "recovery archive network does not match",
-    )?;
-    Ok((manifest, encoded))
+    )
 }
 
 fn admit_recovery_archive_state_bundle(
@@ -406,10 +434,17 @@ fn admit_recovery_archive_state_bundle(
         expected_network,
         &[RECOVERY_ARCHIVE_MANIFEST_FILE_NAME],
     )?;
-    require_contract(
-        hex::encode(digest) == manifest.source_state_bundle_manifest_sha256,
-        "recovery archive inner state-bundle manifest SHA-256 does not match",
-    )?;
+    require_inner_manifest_digest(manifest, digest)?;
+    bind_inner_manifest(manifest, &state_bundle)?;
+    Ok(state_bundle)
+}
+
+/// Binds an admitted inner manifest, whose bytes match the outer manifest's
+/// committed SHA-256, to the fields the outer manifest repeats.
+fn bind_inner_manifest(
+    manifest: &RecoveryArchiveManifest,
+    state_bundle: &StateBundleManifest,
+) -> Result<(), RecoveryArchiveError> {
     require_contract(
         state_bundle.candidate_id() == manifest.candidate_id,
         "recovery archive inner state-bundle candidate does not match",
@@ -423,8 +458,17 @@ fn admit_recovery_archive_state_bundle(
         state_bundle.canonical_construction_manifest_sha256()
             == manifest.canonical_construction_manifest_sha256,
         "recovery archive construction-manifest SHA-256 does not match the inner manifest",
-    )?;
-    Ok(state_bundle)
+    )
+}
+
+fn require_inner_manifest_digest(
+    manifest: &RecoveryArchiveManifest,
+    inner_sha256: [u8; 32],
+) -> Result<(), RecoveryArchiveError> {
+    require_contract(
+        hex::encode(inner_sha256) == manifest.source_state_bundle_manifest_sha256,
+        "recovery archive inner state-bundle manifest SHA-256 does not match",
+    )
 }
 
 /// Recovery packaging or byte-admission failure.
@@ -1032,21 +1076,6 @@ fn require_absent(path: &Path, _purpose: &'static str) -> Result<(), RecoveryArc
 }
 
 #[cfg(unix)]
-fn require_not_hard_link(path: &Path, purpose: &'static str) -> Result<(), RecoveryArchiveError> {
-    let metadata = fs::metadata(path).map_err(|source| RecoveryArchiveError::io(path, source))?;
-    require_not_hard_link_metadata(path, &metadata, purpose)
-}
-
-#[cfg(not(unix))]
-fn require_not_hard_link(path: &Path, purpose: &'static str) -> Result<(), RecoveryArchiveError> {
-    Err(RecoveryArchiveError::UnsafePath {
-        path: path.to_path_buf(),
-        purpose,
-        reason: "hard-link verification requires a Unix filesystem",
-    })
-}
-
-#[cfg(unix)]
 fn require_not_hard_link_metadata(
     path: &Path,
     metadata: &fs::Metadata,
@@ -1311,6 +1340,13 @@ fn sync_directory(path: &Path) -> Result<(), RecoveryArchiveError> {
         .map_err(|source| RecoveryArchiveError::io(path, source))
 }
 
+/// Reads a manifest that must be a regular file with exactly one link,
+/// within `maximum_bytes`.
+///
+/// The path is checked without following a symlink, then opened with
+/// `O_NOFOLLOW`, and the opened file's own metadata is checked for type,
+/// size, and link count, so a symlink, dangling or not, and a hard link are
+/// both refused as [`RecoveryArchiveError::UnsafePath`].
 fn read_bounded_regular_file(
     path: &Path,
     purpose: &'static str,
@@ -1337,6 +1373,7 @@ fn read_bounded_regular_file(
         opened.is_file() && opened.len() <= maximum_bytes,
         "recovery manifest changed while admission opened it",
     )?;
+    require_not_hard_link_metadata(path, &opened, purpose)?;
     let mut bounded = file.take(maximum_bytes.saturating_add(1));
     bounded
         .read_to_end(&mut bytes)
@@ -1358,6 +1395,7 @@ mod tests {
     use zinder_core::Network;
 
     use super::*;
+    use crate::state_bundle::{StateBundleInspection, inspect::tests::tree_contents};
 
     const COPY_WORKERS: RecoveryCopyWorkers = RecoveryCopyWorkers::DEFAULT_MAX;
 
@@ -1586,6 +1624,239 @@ mod tests {
             .ok_or("an unsupported-schema backup was verified")?;
 
             require_unsupported_schema_refusal(&error, unsupported_schema);
+        }
+        Ok(())
+    }
+
+    fn inspect_unchanged(
+        scratch: &Path,
+        archive: &Path,
+        expected: &[u8; 32],
+    ) -> Result<Result<RecoveryArchiveInspection, RecoveryArchiveError>, Box<dyn std::error::Error>>
+    {
+        let before = tree_contents(scratch)?;
+        let inspection = inspect_private_backup(archive, Network::ZcashRegtest, expected);
+        assert_eq!(
+            tree_contents(scratch)?,
+            before,
+            "inspection changed the backup"
+        );
+        Ok(inspection)
+    }
+
+    #[test]
+    fn inspection_reports_an_unsupported_wallet_schema_without_reading_the_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for unsupported_schema in [
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION + 1,
+        ] {
+            let temporary = TempDir::new()?;
+            let archive = temporary.path().join("backup");
+            let expected =
+                unsupported_schema_backup_with_unreadable_payload(&archive, unsupported_schema)?;
+
+            let RecoveryArchiveInspection::Decoded(facts) =
+                inspect_unchanged(temporary.path(), &archive, &expected)??
+            else {
+                return Err("a current backup format was not decoded".into());
+            };
+            // The one payload file the manifest commits does not exist.
+            assert_eq!(facts.payload_file_count(), 1);
+            assert_eq!(facts.payload_byte_length(), MAX_RECOVERY_ARCHIVE_FILE_BYTES);
+            let StateBundleInspection::Decoded(state_bundle) = facts.state_bundle() else {
+                return Err("the inner state bundle was not decoded".into());
+            };
+            assert!(state_bundle.is_current_canonical_schema());
+            assert!(state_bundle.is_current_replay_contract());
+            assert!(!state_bundle.is_current_wallet_schema());
+            assert_eq!(state_bundle.wallet_schema_version(), unsupported_schema);
+            require_unsupported_schema_refusal(
+                facts
+                    .refusal()
+                    .ok_or("an unsupported schema was admissible")?,
+                unsupported_schema,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_reports_the_refusal_that_verification_returns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let source = temporary.path().join("source");
+        fs::create_dir(&source)?;
+        write_nested_segments_bundle(&source)?;
+        let archive = temporary.path().join("bundle-a");
+        create_private_directory(&archive)?;
+        let copied = copy_archive_payload(&source, &archive, None, COPY_WORKERS)?;
+        let (state_bundle, inner_digest) =
+            StateBundleManifest::read_with_sha256(&archive, Network::ZcashRegtest)?;
+        let outer = RecoveryArchiveManifest::from_state_bundle(
+            &state_bundle,
+            hex::encode(inner_digest),
+            copied,
+        )?;
+        let expected = publish_manifest_last(&archive, &outer)?;
+
+        let RecoveryArchiveInspection::Decoded(facts) =
+            inspect_unchanged(temporary.path(), &archive, &expected)??
+        else {
+            return Err("a current backup format was not decoded".into());
+        };
+        assert_eq!(facts.payload_file_count(), outer.payload_file_count);
+        let StateBundleInspection::Decoded(inner) = facts.state_bundle() else {
+            return Err("the inner state bundle was not decoded".into());
+        };
+        assert!(inner.refusal().is_none(), "{inner:?}");
+        // The fixture's construction sidecar is not a real manifest, so both
+        // inspection and verification refuse it, with the same reason.
+        let refusal = facts
+            .refusal()
+            .ok_or("a placeholder sidecar was admissible")?;
+        assert!(
+            matches!(refusal, RecoveryArchiveError::ConstructionManifest(_)),
+            "{refusal}"
+        );
+        let verified = verify_private_backup(
+            &archive,
+            Network::ZcashRegtest,
+            &expected,
+            RecoveryValidationBudget::default(),
+        )
+        .err()
+        .ok_or("a placeholder sidecar was verified")?;
+        assert_eq!(refusal.to_string(), verified.to_string());
+
+        let other_network = inspect_private_backup(&archive, Network::ZcashTestnet, &expected)?;
+        let RecoveryArchiveInspection::Decoded(other_network) = other_network else {
+            return Err("a current backup format was not decoded".into());
+        };
+        assert!(matches!(
+            other_network.refusal(),
+            Some(RecoveryArchiveError::Contract { reason })
+                if reason == "recovery archive network does not match"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_refuses_untrusted_or_unbound_manifests_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let archive = temporary.path().join("backup");
+        let expected = unsupported_schema_backup_with_unreadable_payload(
+            &archive,
+            zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+        )?;
+
+        let mut untrusted = expected;
+        untrusted[0] ^= 1;
+        assert!(matches!(
+            inspect_unchanged(temporary.path(), &archive, &untrusted)?,
+            Err(RecoveryArchiveError::Contract { reason })
+                if reason.contains("differs from the trusted digest")
+        ));
+
+        // The trusted outer manifest no longer commits the inner bytes, so
+        // the digest refuses them before anything decodes them: malformed
+        // JSON and a foreign identity both fail on the digest.
+        let inner_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+        let original = fs::read(&inner_path)?;
+        let mut foreign: serde_json::Value = serde_json::from_slice(&original)?;
+        foreign["identity"] = "state_bundle".into();
+        let mut trailing = original;
+        trailing.push(b'\n');
+        for tampered in [
+            trailing,
+            b"not JSON".to_vec(),
+            serde_json::to_vec(&foreign)?,
+        ] {
+            fs::write(&inner_path, tampered)?;
+            assert!(matches!(
+                inspect_unchanged(temporary.path(), &archive, &expected)?,
+                Err(RecoveryArchiveError::Contract { reason })
+                    if reason == "recovery archive inner state-bundle manifest SHA-256 does not match"
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspection_refuses_linked_manifests_with_committed_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for manifest_name in [
+            RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+            STATE_BUNDLE_MANIFEST_FILE_NAME,
+        ] {
+            let temporary = TempDir::new()?;
+            let archive = temporary.path().join("backup");
+            let expected = unsupported_schema_backup_with_unreadable_payload(
+                &archive,
+                zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION - 1,
+            )?;
+            let linked = archive.join(manifest_name);
+            let outside = temporary.path().join("outside.json");
+            fs::rename(&linked, &outside)?;
+            let refuses = |reason_fragment: &str| -> Result<bool, Box<dyn std::error::Error>> {
+                Ok(matches!(
+                    inspect_unchanged(temporary.path(), &archive, &expected)?,
+                    Err(RecoveryArchiveError::UnsafePath { path, reason, .. })
+                        if path == linked && reason.contains(reason_fragment)
+                ))
+            };
+
+            // The symlink and the hard link serve the exact committed bytes,
+            // so only the archive's regular-file rules refuse them.
+            std::os::unix::fs::symlink(temporary.path().join("missing.json"), &linked)?;
+            assert!(refuses("not a symlink")?, "dangling {manifest_name}");
+            fs::remove_file(&linked)?;
+            std::os::unix::fs::symlink(&outside, &linked)?;
+            assert!(refuses("not a symlink")?, "symlinked {manifest_name}");
+            fs::remove_file(&linked)?;
+            fs::hard_link(&outside, &linked)?;
+            assert!(refuses("hard-linked")?, "hard-linked {manifest_name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_reports_another_archive_format_without_decoding_its_shape()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (outer, format) in [
+            (
+                serde_json::json!({
+                    "identity": RECOVERY_ARCHIVE_IDENTITY,
+                    "format_version": 2,
+                    "header": {"schema": 1},
+                }),
+                Some(2),
+            ),
+            (
+                serde_json::json!({"identity": "state-bundle", "format_version": 1}),
+                None,
+            ),
+            (serde_json::json!({"format_version": 1}), None),
+        ] {
+            let temporary = TempDir::new()?;
+            let archive = temporary.path().join("backup");
+            fs::create_dir(&archive)?;
+            let encoded = serde_json::to_vec(&outer)?;
+            fs::write(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME), &encoded)?;
+            let expected: [u8; 32] = Sha256::digest(&encoded).into();
+            let inspection = inspect_unchanged(temporary.path(), &archive, &expected)?;
+            match (inspection, format) {
+                (
+                    Ok(RecoveryArchiveInspection::UnsupportedFormat { format_version }),
+                    Some(format),
+                ) => assert_eq!(format_version, format),
+                (Err(RecoveryArchiveError::Contract { .. }), None)
+                    if outer.get("identity").is_some() => {}
+                (Err(RecoveryArchiveError::ManifestDecode { .. }), None) => {}
+                (other, _) => return Err(format!("unexpected inspection {other:?}").into()),
+            }
         }
         Ok(())
     }

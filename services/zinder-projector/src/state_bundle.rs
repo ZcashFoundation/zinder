@@ -6,6 +6,7 @@
 //! module compares evidence from both reopened databases with that manifest.
 //! [`crate::recovery_archive`] owns backup publication and installation.
 
+pub(crate) mod inspect;
 mod recovery;
 
 use std::{
@@ -54,6 +55,9 @@ pub const WALLET_CHECKPOINT_DIRECTORY_NAME: &str = "wallet.rocksdb";
 pub const STATE_BUNDLE_MANIFEST_FILE_NAME: &str = "state-bundle.json";
 /// Maximum inner state-bundle manifest bytes decoded before allocation.
 pub const STATE_BUNDLE_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
+
+pub(crate) use inspect::inspect_manifest_bytes;
+pub use inspect::{StateBundleFacts, StateBundleInspection};
 
 const MANIFEST_TEMPORARY_FILE_NAME: &str = ".state-bundle.json.incomplete";
 
@@ -298,49 +302,44 @@ impl StateBundleManifest {
         expected_network: Network,
         additional_root_entries: &[&str],
     ) -> Result<(Self, [u8; 32]), StateBundleError> {
-        let root = resolve_existing_directory(root, "state-bundle root")?;
-        let manifest_path = root.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
-        require_regular_file(&manifest_path, "state-bundle manifest")?;
-        let metadata = fs::metadata(&manifest_path)
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        require_manifest_value(
-            metadata.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
-            "state-bundle manifest exceeds the fixed byte limit",
+        let (root, manifest_path, encoded) = read_manifest_bytes(root)?;
+        let manifest = Self::admit_manifest_bytes(
+            &root,
+            &manifest_path,
+            &encoded,
+            expected_network,
+            additional_root_entries,
         )?;
-        let capacity = usize::try_from(metadata.len()).map_err(|_| {
-            StateBundleError::manifest_contract("state-bundle manifest length exceeds usize")
-        })?;
-        let mut encoded = Vec::new();
-        encoded.try_reserve_exact(capacity).map_err(|_| {
-            StateBundleError::manifest_contract("state-bundle manifest allocation failed")
-        })?;
-        let file = File::open(&manifest_path)
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        let opened = file
-            .metadata()
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        require_manifest_value(
-            opened.is_file() && opened.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
-            "state-bundle manifest changed while admission opened it",
-        )?;
-        let mut bounded = file.take(STATE_BUNDLE_MANIFEST_MAX_BYTES.saturating_add(1));
-        bounded
-            .read_to_end(&mut encoded)
-            .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-        require_manifest_value(
-            u64::try_from(encoded.len())
-                .is_ok_and(|length| length <= STATE_BUNDLE_MANIFEST_MAX_BYTES),
-            "state-bundle manifest exceeds the fixed byte limit",
-        )?;
-        let manifest: Self = serde_json::from_slice(&encoded).map_err(|source| {
-            StateBundleError::ManifestDecode {
-                path: manifest_path.clone(),
-                source,
-            }
-        })?;
-        manifest.validate(expected_network)?;
-        validate_complete_layout(&root, additional_root_entries)?;
         Ok((manifest, Sha256::digest(&encoded).into()))
+    }
+
+    /// Admits manifest bytes a caller already read from `manifest_path`
+    /// inside the resolved `root`, without reading the manifest again.
+    pub(crate) fn admit_manifest_bytes(
+        root: &Path,
+        manifest_path: &Path,
+        encoded: &[u8],
+        expected_network: Network,
+        additional_root_entries: &[&str],
+    ) -> Result<Self, StateBundleError> {
+        let manifest: Self =
+            serde_json::from_slice(encoded).map_err(|source| StateBundleError::ManifestDecode {
+                path: manifest_path.to_path_buf(),
+                source,
+            })?;
+        manifest.validate_admission(root, expected_network, additional_root_entries)?;
+        Ok(manifest)
+    }
+
+    /// Checks a decoded manifest and the bundle root layout, in admission order.
+    fn validate_admission(
+        &self,
+        root: &Path,
+        expected_network: Network,
+        additional_root_entries: &[&str],
+    ) -> Result<(), StateBundleError> {
+        self.validate(expected_network)?;
+        validate_complete_layout(root, additional_root_entries)
     }
 
     /// Exact shared canonical-wallet fence admitted from this manifest.
@@ -456,6 +455,44 @@ impl StateBundleManifest {
         self.wallet_checkpoint.validate(network, &self.fence)?;
         Ok(())
     }
+}
+
+/// Resolves a bundle root and reads its manifest within the fixed byte limit.
+fn read_manifest_bytes(root: &Path) -> Result<(PathBuf, PathBuf, Vec<u8>), StateBundleError> {
+    let root = resolve_existing_directory(root, "state-bundle root")?;
+    let manifest_path = root.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+    require_regular_file(&manifest_path, "state-bundle manifest")?;
+    let metadata = fs::metadata(&manifest_path)
+        .map_err(|source| StateBundleError::io(&manifest_path, source))?;
+    require_manifest_value(
+        metadata.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
+        "state-bundle manifest exceeds the fixed byte limit",
+    )?;
+    let capacity = usize::try_from(metadata.len()).map_err(|_| {
+        StateBundleError::manifest_contract("state-bundle manifest length exceeds usize")
+    })?;
+    let mut encoded = Vec::new();
+    encoded.try_reserve_exact(capacity).map_err(|_| {
+        StateBundleError::manifest_contract("state-bundle manifest allocation failed")
+    })?;
+    let file = File::open(&manifest_path)
+        .map_err(|source| StateBundleError::io(&manifest_path, source))?;
+    let opened = file
+        .metadata()
+        .map_err(|source| StateBundleError::io(&manifest_path, source))?;
+    require_manifest_value(
+        opened.is_file() && opened.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
+        "state-bundle manifest changed while admission opened it",
+    )?;
+    let mut bounded = file.take(STATE_BUNDLE_MANIFEST_MAX_BYTES.saturating_add(1));
+    bounded
+        .read_to_end(&mut encoded)
+        .map_err(|source| StateBundleError::io(&manifest_path, source))?;
+    require_manifest_value(
+        u64::try_from(encoded.len()).is_ok_and(|length| length <= STATE_BUNDLE_MANIFEST_MAX_BYTES),
+        "state-bundle manifest exceeds the fixed byte limit",
+    )?;
+    Ok((root, manifest_path, encoded))
 }
 
 /// Creates one fresh, unpublished candidate below a configured staging root.

@@ -1,0 +1,554 @@
+//! Read-only inspection of a state-bundle manifest before admission.
+//!
+//! Inspection keeps three facts apart: the bundle's own format, the physical
+//! schema of each store it captured, and the canonical source it binds. It
+//! reports them with the refusal that admission would return, so a caller can
+//! tell an unsupported bundle format from a supported bundle of an
+//! unsupported store. It reads the manifest and lists the bundle root, and
+//! never opens, converts, or changes either checkpoint.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use zinder_core::{CanonicalReplayContract, Network};
+use zinder_store::{
+    CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION, CANONICAL_STORE_SCHEMA_VERSION,
+};
+use zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION;
+
+use super::{
+    STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_IDENTITY, StateBundleError, StateBundleManifest,
+    parse_network, read_manifest_bytes,
+};
+
+/// What a state-bundle manifest records, before admission.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StateBundleInspection {
+    /// The manifest uses this release's format.
+    Decoded(Box<StateBundleFacts>),
+    /// The manifest is a state bundle in a format this release cannot decode.
+    ///
+    /// The format is reported by its identifier, `state-bundle`, and this
+    /// version number. Format numbers from before and after a format reset can coincide, so
+    /// the number alone does not order this format against the current one.
+    UnsupportedFormat {
+        /// Format version the manifest records.
+        format_version: u16,
+    },
+}
+
+/// Facts of a decoded state-bundle manifest, kept apart from its admission.
+#[derive(Debug)]
+pub struct StateBundleFacts {
+    manifest: StateBundleManifest,
+    refusal: Option<StateBundleError>,
+}
+
+impl StateBundleFacts {
+    /// Canonical store schema the bundle captured.
+    #[must_use]
+    pub const fn canonical_schema_version(&self) -> u16 {
+        self.manifest.canonical_checkpoint.schema_version
+    }
+
+    /// Whether this release opens the captured canonical schema.
+    #[must_use]
+    pub const fn is_current_canonical_schema(&self) -> bool {
+        self.canonical_schema_version() == CANONICAL_STORE_SCHEMA_VERSION
+    }
+
+    /// Construction-manifest format of the captured canonical store.
+    #[must_use]
+    pub const fn canonical_construction_manifest_version(&self) -> u16 {
+        self.manifest
+            .canonical_checkpoint
+            .construction_manifest_version
+    }
+
+    /// Whether this release reads the captured construction-manifest format.
+    #[must_use]
+    pub const fn is_current_canonical_construction_manifest(&self) -> bool {
+        self.canonical_construction_manifest_version()
+            == CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION
+    }
+
+    /// Wallet store schema the bundle captured.
+    #[must_use]
+    pub const fn wallet_schema_version(&self) -> u16 {
+        self.manifest.wallet_checkpoint.schema_version
+    }
+
+    /// Whether this release opens the captured wallet schema.
+    #[must_use]
+    pub const fn is_current_wallet_schema(&self) -> bool {
+        self.wallet_schema_version() == WALLET_ROCKSDB_SCHEMA_VERSION
+    }
+
+    /// Network the manifest names, or `None` for an unknown spelling.
+    #[must_use]
+    pub fn network(&self) -> Option<Network> {
+        parse_network(&self.manifest.network)
+    }
+
+    /// SHA-256 identity of the captured canonical checkpoint, in lower-case hex.
+    #[must_use]
+    pub fn canonical_database_identity_sha256(&self) -> &str {
+        &self.manifest.canonical_checkpoint.database_identity_sha256
+    }
+
+    /// Canonical contract identity the captured canonical store records.
+    #[must_use]
+    pub fn canonical_contract_identity(&self) -> &str {
+        &self.manifest.canonical_checkpoint.store_identity
+    }
+
+    /// Canonical block replay format the wallet checkpoint was projected from.
+    #[must_use]
+    pub const fn replay_format_version(&self) -> u32 {
+        self.manifest.canonical_checkpoint.replay_format_version
+    }
+
+    /// Canonical block-facts digest version the sequence digest folds.
+    #[must_use]
+    pub const fn block_digest_version(&self) -> u16 {
+        self.manifest.canonical_checkpoint.block_digest_version
+    }
+
+    /// Whether the bundle records every field of this release's
+    /// [`CanonicalReplayContract::CURRENT`]: the canonical contract identity,
+    /// the replay format, the block digest version, and the sequence digest
+    /// version of both the fence and the settled digest.
+    #[must_use]
+    pub fn is_current_replay_contract(&self) -> bool {
+        let current = CanonicalReplayContract::CURRENT;
+        let recorded = (
+            self.canonical_contract_identity(),
+            self.replay_format_version(),
+            self.block_digest_version(),
+            self.sequence_digest_version(),
+            self.manifest
+                .canonical_checkpoint
+                .settled_sequence_digest
+                .version,
+        );
+        recorded
+            == (
+                current.contract_identity(),
+                current.replay_format_version(),
+                current.block_digest_version(),
+                current.sequence_digest_version(),
+                current.sequence_digest_version(),
+            )
+    }
+
+    /// Version of the shared canonical sequence digest at the bundle fence.
+    #[must_use]
+    pub const fn sequence_digest_version(&self) -> u16 {
+        self.manifest.fence.sequence_digest.version
+    }
+
+    /// Visible blocks the shared canonical sequence digest covers.
+    #[must_use]
+    pub const fn sequence_digest_block_count(&self) -> u64 {
+        self.manifest.fence.sequence_digest.block_count
+    }
+
+    /// Shared canonical sequence digest at the bundle fence, in lower-case hex.
+    #[must_use]
+    pub fn sequence_digest_sha256(&self) -> &str {
+        &self.manifest.fence.sequence_digest.sha256
+    }
+
+    /// First refusal that manifest admission returns for this bundle, if any.
+    ///
+    /// It covers the manifest fields and the bundle root's top-level entries
+    /// only. `None` does not admit the bundle: it does not check checkpoint
+    /// payload bytes, the receiving deployment's configuration, cold admission
+    /// of either database, or any outer attestation such as a backup digest.
+    #[must_use]
+    pub const fn refusal(&self) -> Option<&StateBundleError> {
+        self.refusal.as_ref()
+    }
+}
+
+/// Reads only the identity and format, so they decode before the rest of the shape.
+#[derive(Deserialize)]
+struct ManifestFormatProbe {
+    identity: String,
+    format_version: u16,
+}
+
+impl StateBundleManifest {
+    /// Reports what a complete bundle records without admitting it.
+    ///
+    /// The manifest's identity and format are read before the rest of it. A
+    /// state bundle in a format this release cannot decode is reported as
+    /// [`StateBundleInspection::UnsupportedFormat`] with nothing else. A
+    /// decoded manifest reports its captured stores and canonical binding
+    /// with the refusal [`Self::read`] returns for `expected_network`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the root or manifest cannot be read within the
+    /// fixed byte limit, when the manifest is not a state bundle, or when it
+    /// is not exact JSON for this release's format.
+    pub fn inspect(
+        root: impl AsRef<Path>,
+        expected_network: Network,
+    ) -> Result<StateBundleInspection, StateBundleError> {
+        let (root, manifest_path, encoded) = read_manifest_bytes(root.as_ref())?;
+        inspect_manifest_bytes(&root, &manifest_path, &encoded, expected_network, &[])
+    }
+}
+
+/// Inspects manifest bytes a caller already read from `manifest_path` inside
+/// the resolved `root`, without reading the manifest again.
+///
+/// The additional entries are compile-time names another projector boundary
+/// places beside the bundle, never caller-selected paths.
+pub(crate) fn inspect_manifest_bytes(
+    root: &Path,
+    manifest_path: &Path,
+    encoded: &[u8],
+    expected_network: Network,
+    additional_root_entries: &[&str],
+) -> Result<StateBundleInspection, StateBundleError> {
+    let decode_error = |source| StateBundleError::ManifestDecode {
+        path: manifest_path.to_path_buf(),
+        source,
+    };
+    let probe: ManifestFormatProbe = serde_json::from_slice(encoded).map_err(decode_error)?;
+    if probe.identity != STATE_BUNDLE_IDENTITY {
+        return Err(StateBundleError::manifest_contract(
+            "identity must be exactly state-bundle",
+        ));
+    }
+    if probe.format_version != STATE_BUNDLE_FORMAT_VERSION {
+        return Ok(StateBundleInspection::UnsupportedFormat {
+            format_version: probe.format_version,
+        });
+    }
+    let manifest: StateBundleManifest = serde_json::from_slice(encoded).map_err(decode_error)?;
+    let refusal = manifest
+        .validate_admission(root, expected_network, additional_root_entries)
+        .err();
+    Ok(StateBundleInspection::Decoded(Box::new(StateBundleFacts {
+        manifest,
+        refusal,
+    })))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use zinder_core::Network;
+
+    use super::*;
+    use crate::state_bundle::{
+        CANONICAL_CHECKPOINT_DIRECTORY_NAME, STATE_BUNDLE_MANIFEST_FILE_NAME,
+        WALLET_CHECKPOINT_DIRECTORY_NAME, tests::sample_manifest,
+    };
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// One entry of a tree, recorded without following a link.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum TreeEntry {
+        /// A directory; its entries are recorded separately.
+        Directory,
+        /// A regular file with its bytes and link count.
+        File { bytes: Vec<u8>, links: u64 },
+        /// A symlink, dangling or not, with the target it names.
+        Symlink(PathBuf),
+        /// Any other file type.
+        Other,
+    }
+
+    /// Every entry below `root`, recorded without following any link, so a
+    /// dangling symlink is recorded and a change to a hard link count shows.
+    pub(crate) fn tree_contents(root: &Path) -> TestResult<BTreeMap<PathBuf, TreeEntry>> {
+        let mut contents = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let path = entry?.path();
+                let relative = path.strip_prefix(root)?.to_path_buf();
+                let metadata = fs::symlink_metadata(&path)?;
+                let file_type = metadata.file_type();
+                let recorded = if file_type.is_symlink() {
+                    TreeEntry::Symlink(fs::read_link(&path)?)
+                } else if file_type.is_dir() {
+                    pending.push(path);
+                    TreeEntry::Directory
+                } else if file_type.is_file() {
+                    TreeEntry::File {
+                        bytes: fs::read(&path)?,
+                        links: link_count(&metadata),
+                    }
+                } else {
+                    TreeEntry::Other
+                };
+                contents.insert(relative, recorded);
+            }
+        }
+        Ok(contents)
+    }
+
+    #[cfg(unix)]
+    fn link_count(metadata: &fs::Metadata) -> u64 {
+        std::os::unix::fs::MetadataExt::nlink(metadata)
+    }
+
+    #[cfg(not(unix))]
+    fn link_count(_metadata: &fs::Metadata) -> u64 {
+        1
+    }
+
+    fn bundle_with(temporary: &TempDir, manifest: &Value) -> TestResult<PathBuf> {
+        let root = temporary.path().join("bundle-a");
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
+        fs::create_dir(root.join(WALLET_CHECKPOINT_DIRECTORY_NAME))?;
+        fs::write(
+            root.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(manifest)?,
+        )?;
+        Ok(root)
+    }
+
+    fn mutated(pointer: &str, replacement: Value) -> TestResult<Value> {
+        let mut manifest = serde_json::to_value(sample_manifest()?)?;
+        *manifest
+            .pointer_mut(pointer)
+            .ok_or("test mutation pointer must resolve")? = replacement;
+        Ok(manifest)
+    }
+
+    /// Inspects `manifest` in a fresh bundle and checks that nothing changed.
+    fn inspect_unchanged(
+        manifest: &Value,
+        network: Network,
+    ) -> TestResult<Result<StateBundleInspection, StateBundleError>> {
+        let temporary = TempDir::new()?;
+        let root = bundle_with(&temporary, manifest)?;
+        let before = tree_contents(temporary.path())?;
+        let inspection = StateBundleManifest::inspect(&root, network);
+        assert_eq!(tree_contents(temporary.path())?, before);
+        Ok(inspection)
+    }
+
+    fn decoded(manifest: &Value, network: Network) -> TestResult<Box<StateBundleFacts>> {
+        match inspect_unchanged(manifest, network)?? {
+            StateBundleInspection::Decoded(facts) => Ok(facts),
+            StateBundleInspection::UnsupportedFormat { format_version } => {
+                Err(format!("format {format_version} was not decoded").into())
+            }
+        }
+    }
+
+    #[test]
+    fn current_bundle_reports_current_stores_and_its_canonical_binding() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let facts = decoded(&manifest, Network::ZcashRegtest)?;
+        assert!(facts.refusal().is_none(), "{facts:?}");
+        assert!(facts.is_current_canonical_schema());
+        assert!(facts.is_current_canonical_construction_manifest());
+        assert!(facts.is_current_wallet_schema());
+        assert!(facts.is_current_replay_contract());
+        assert_eq!(
+            facts.canonical_contract_identity(),
+            CanonicalReplayContract::CURRENT.contract_identity()
+        );
+        assert_eq!(facts.network(), Some(Network::ZcashRegtest));
+        assert_eq!(facts.sequence_digest_version(), 1);
+        assert_eq!(facts.sequence_digest_block_count(), 7);
+        let admitted = sample_manifest()?;
+        assert_eq!(
+            facts.canonical_database_identity_sha256(),
+            admitted.canonical_checkpoint_database_identity_sha256()
+        );
+        assert_eq!(
+            facts.sequence_digest_sha256(),
+            admitted.fence.sequence_digest.sha256
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn each_captured_store_is_reported_apart_from_the_bundle_format() -> TestResult {
+        let canonical = CANONICAL_STORE_SCHEMA_VERSION + 1;
+        let wallet_older = WALLET_ROCKSDB_SCHEMA_VERSION - 1;
+        let wallet_newer = WALLET_ROCKSDB_SCHEMA_VERSION + 1;
+        let current = CanonicalReplayContract::CURRENT;
+        let replay = current.replay_format_version() + 1;
+        let block_digest = current.block_digest_version() + 1;
+        let sequence_digest = current.sequence_digest_version() + 1;
+        // Expected (canonical schema, wallet schema, replay contract) currency.
+        for (pointer, replacement, expected) in [
+            (
+                "/canonical_checkpoint/schema_version",
+                Value::from(canonical),
+                (false, true, true),
+            ),
+            (
+                "/wallet_checkpoint/schema_version",
+                Value::from(wallet_older),
+                (true, false, true),
+            ),
+            (
+                "/wallet_checkpoint/schema_version",
+                Value::from(wallet_newer),
+                (true, false, true),
+            ),
+            // Each field of the replay contract is checked on its own.
+            (
+                "/canonical_checkpoint/store_identity",
+                Value::from("canonical-next"),
+                (true, true, false),
+            ),
+            (
+                "/canonical_checkpoint/replay_format_version",
+                Value::from(replay),
+                (true, true, false),
+            ),
+            (
+                "/canonical_checkpoint/block_digest_version",
+                Value::from(block_digest),
+                (true, true, false),
+            ),
+            (
+                "/fence/sequence_digest/version",
+                Value::from(sequence_digest),
+                (true, true, false),
+            ),
+            (
+                "/canonical_checkpoint/settled_sequence_digest/version",
+                Value::from(sequence_digest),
+                (true, true, false),
+            ),
+        ] {
+            let manifest = mutated(pointer, replacement)?;
+            let facts = decoded(&manifest, Network::ZcashRegtest)?;
+            assert_eq!(
+                (
+                    facts.is_current_canonical_schema(),
+                    facts.is_current_wallet_schema(),
+                    facts.is_current_replay_contract(),
+                ),
+                expected,
+                "{pointer}"
+            );
+            let refusal = facts.refusal().ok_or("a foreign store was admissible")?;
+            let admitted = serde_json::from_value::<StateBundleManifest>(manifest)?
+                .validate(Network::ZcashRegtest)
+                .err()
+                .ok_or("admission accepted a foreign store")?;
+            assert_eq!(refusal.to_string(), admitted.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_network_is_reported_and_refused() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let facts = decoded(&manifest, Network::ZcashTestnet)?;
+        assert_eq!(facts.network(), Some(Network::ZcashRegtest));
+        assert!(matches!(
+            facts.refusal(),
+            Some(StateBundleError::ManifestContract { reason })
+                if reason == "manifest network does not match"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn another_bundle_format_is_reported_without_decoding_its_shape() -> TestResult {
+        for format_version in [0_u16, 1, 3] {
+            // A different format may lay out every other field differently.
+            let manifest = serde_json::json!({
+                "identity": STATE_BUNDLE_IDENTITY,
+                "format_version": format_version,
+                "header": {"schema": 1},
+            });
+            assert!(matches!(
+                inspect_unchanged(&manifest, Network::ZcashRegtest)??,
+                StateBundleInspection::UnsupportedFormat { format_version: observed }
+                    if observed == format_version
+            ));
+            let temporary = TempDir::new()?;
+            let root = bundle_with(&temporary, &manifest)?;
+            assert!(StateBundleManifest::read(&root, Network::ZcashRegtest).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_malformed_and_incomplete_manifests_are_refused_unchanged() -> TestResult {
+        let mut missing_wallet = serde_json::to_value(sample_manifest()?)?;
+        missing_wallet
+            .as_object_mut()
+            .ok_or("manifest is an object")?
+            .remove("wallet_checkpoint");
+        for (manifest, foreign) in [
+            (mutated("/identity", "state_bundle".into())?, true),
+            (serde_json::json!({"format_version": 2}), false),
+            (serde_json::json!(["state-bundle", 2]), false),
+            (missing_wallet, false),
+            (mutated("/fence/chain_epoch_id", "one".into())?, false),
+        ] {
+            let error = inspect_unchanged(&manifest, Network::ZcashRegtest)?
+                .err()
+                .ok_or("a malformed manifest was inspected")?;
+            if foreign {
+                assert!(
+                    matches!(error, StateBundleError::ManifestContract { .. }),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    matches!(error, StateBundleError::ManifestDecode { .. }),
+                    "{error}"
+                );
+            }
+        }
+
+        let temporary = TempDir::new()?;
+        let root = temporary.path().join("bundle-a");
+        fs::create_dir(&root)?;
+        let before = tree_contents(temporary.path())?;
+        assert!(StateBundleManifest::inspect(&root, Network::ZcashRegtest).is_err());
+        assert_eq!(tree_contents(temporary.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_layout_is_reported_as_the_admission_refusal() -> TestResult {
+        let temporary = TempDir::new()?;
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let root = bundle_with(&temporary, &manifest)?;
+        fs::remove_dir(root.join(WALLET_CHECKPOINT_DIRECTORY_NAME))?;
+        let before = tree_contents(temporary.path())?;
+        let StateBundleInspection::Decoded(facts) =
+            StateBundleManifest::inspect(&root, Network::ZcashRegtest)?
+        else {
+            return Err("a current manifest was not decoded".into());
+        };
+        assert_eq!(tree_contents(temporary.path())?, before);
+        let refusal = facts
+            .refusal()
+            .ok_or("an incomplete bundle was admissible")?;
+        let admitted = StateBundleManifest::read(&root, Network::ZcashRegtest)
+            .err()
+            .ok_or("admission accepted an incomplete bundle")?;
+        assert_eq!(refusal.to_string(), admitted.to_string());
+        Ok(())
+    }
+}

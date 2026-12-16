@@ -191,10 +191,14 @@ mod tests {
     use super::*;
     use crate::{
         recovery_archive::{
-            PayloadLayout, RecoveryArchiveManifest, admit_recovery_archive, collect_payload_files,
-            export_private_backup,
+            PayloadLayout, RecoveryArchiveInspection, RecoveryArchiveManifest,
+            admit_recovery_archive, collect_payload_files, export_private_backup,
+            inspect_private_backup,
         },
-        state_bundle::{StateBundleManifest, prepare_state_bundle_capture},
+        state_bundle::{
+            StateBundleInspection, StateBundleManifest, inspect::tests::tree_contents,
+            prepare_state_bundle_capture,
+        },
     };
 
     fn capture_checkpoints(
@@ -324,6 +328,50 @@ mod tests {
         assert!(!destination.exists());
         verify_private_backup(&archive, network, &digest, sufficient)?;
         restore_private_backup(&archive, &destination, network, &digest, sufficient.into())?;
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_of_an_exported_backup_agrees_with_verification() -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let root = temporary.path();
+        let network = Network::ZcashRegtest;
+        let (staging, capture_digest) = capture_fixture(root)?;
+        let archive = root.join("backup");
+        let budget = RecoveryValidationBudget::default();
+        let digest =
+            export_private_backup(&staging, &archive, network, &capture_digest, budget.into())?;
+
+        let before = tree_contents(root)?;
+        let RecoveryArchiveInspection::Decoded(facts) =
+            inspect_private_backup(&archive, network, &digest)?
+        else {
+            return Err("a current backup format was not decoded".into());
+        };
+        assert_eq!(
+            tree_contents(root)?,
+            before,
+            "inspection changed the backup"
+        );
+        assert!(facts.refusal().is_none(), "{facts:?}");
+        let payload = collect_payload_files(&archive, PayloadLayout::SealedArchive)?;
+        assert_eq!(facts.payload_file_count(), u64::try_from(payload.len())?);
+        let StateBundleInspection::Decoded(inner) = facts.state_bundle() else {
+            return Err("the inner state bundle was not decoded".into());
+        };
+        assert!(inner.refusal().is_none(), "{inner:?}");
+        assert!(inner.is_current_canonical_schema());
+        assert!(inner.is_current_canonical_construction_manifest());
+        assert!(inner.is_current_wallet_schema());
+        assert!(inner.is_current_replay_contract());
+        assert_eq!(inner.network(), Some(network));
+        let admitted = StateBundleManifest::read(staging.join("backup"), network)?;
+        assert_eq!(
+            inner.canonical_database_identity_sha256(),
+            admitted.canonical_checkpoint_database_identity_sha256()
+        );
+
+        verify_private_backup(&archive, network, &digest, budget)?;
         Ok(())
     }
 

@@ -157,20 +157,43 @@ impl EdgeSnapshotManifest {
         signature: &[u8],
         trusted_keys: &[[u8; 32]],
     ) -> Result<Self, EdgeSnapshotError> {
-        if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() != 64 {
-            return Err(refused("invalid manifest or signature length"));
-        }
-        let message = signature_message(manifest);
-        if !trusted_keys.iter().any(|key| {
-            UnparsedPublicKey::new(&ED25519, key)
-                .verify(&message, signature)
-                .is_ok()
-        }) {
-            return Err(refused("manifest signature verification failed"));
-        }
+        authenticate(manifest, signature, trusted_keys)?;
         let decoded: Self = serde_json::from_slice(manifest)?;
         decoded.validate_inventory()?;
         Ok(decoded)
+    }
+
+    /// Reports what a signed manifest records without admitting it.
+    ///
+    /// The signature is checked over the exact bytes first, so nothing
+    /// unauthenticated is reported. The manifest's own `format` is read before
+    /// the rest of it: a format this release cannot decode is reported as
+    /// [`EdgeSnapshotInspection::UnsupportedFormat`] with nothing else. A
+    /// decoded manifest reports the canonical store schema and identity it
+    /// was captured from separately, together with the refusal [`Self::verify`]
+    /// would return. Inspection reads only the given bytes.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the same lengths and signatures as [`Self::verify`], and returns
+    /// a manifest error when the bytes are not this release's exact encoding.
+    pub fn inspect(
+        manifest: &[u8],
+        signature: &[u8],
+        trusted_keys: &[[u8; 32]],
+    ) -> Result<EdgeSnapshotInspection, EdgeSnapshotError> {
+        authenticate(manifest, signature, trusted_keys)?;
+        let probe: ManifestFormatProbe = serde_json::from_slice(manifest)?;
+        if probe.format != FORMAT {
+            return Ok(EdgeSnapshotInspection::UnsupportedFormat {
+                format: probe.format,
+            });
+        }
+        let manifest: Self = serde_json::from_slice(manifest)?;
+        let refusal = manifest.validate_inventory().err();
+        Ok(EdgeSnapshotInspection::Decoded(Box::new(
+            EdgeSnapshotFacts { manifest, refusal },
+        )))
     }
 
     /// Returns authenticated relative paths, lengths, and SHA-256 digests.
@@ -260,6 +283,131 @@ impl EdgeSnapshotManifest {
             return Err(refused("incomplete or conflicting snapshot inventory"));
         }
         Ok(())
+    }
+}
+
+fn authenticate(
+    manifest: &[u8],
+    signature: &[u8],
+    trusted_keys: &[[u8; 32]],
+) -> Result<(), EdgeSnapshotError> {
+    if manifest.len() as u64 > MAX_MANIFEST_BYTES || signature.len() != 64 {
+        return Err(refused("invalid manifest or signature length"));
+    }
+    let message = signature_message(manifest);
+    if !trusted_keys.iter().any(|key| {
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&message, signature)
+            .is_ok()
+    }) {
+        return Err(refused("manifest signature verification failed"));
+    }
+    Ok(())
+}
+
+/// Reads only the artifact format, so it decodes before the rest of the shape.
+#[derive(Deserialize)]
+struct ManifestFormatProbe {
+    format: String,
+}
+
+/// What an authenticated edge snapshot manifest records, before admission.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EdgeSnapshotInspection {
+    /// The manifest uses this release's encoding.
+    Decoded(Box<EdgeSnapshotFacts>),
+    /// The manifest is signed but names a format this release cannot decode.
+    ///
+    /// An edge snapshot names its format with one string, so the format is
+    /// reported as that string, with no separate identity or version number.
+    UnsupportedFormat {
+        /// Format the manifest names.
+        format: String,
+    },
+}
+
+/// Facts of a decoded edge snapshot manifest, kept apart from its admission.
+///
+/// The snapshot format, the canonical store schema it captured, and the
+/// canonical identity it binds are separate facts. An edge snapshot records
+/// neither a replay contract version nor a sequence digest: the canonical
+/// schema it carries fixes both.
+pub struct EdgeSnapshotFacts {
+    manifest: EdgeSnapshotManifest,
+    refusal: Option<EdgeSnapshotError>,
+}
+
+impl std::fmt::Debug for EdgeSnapshotFacts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EdgeSnapshotFacts")
+            .field("anchors", &self.manifest.anchors)
+            .field("files", &self.manifest.files.len())
+            .field("refusal", &self.refusal)
+            .finish()
+    }
+}
+
+impl EdgeSnapshotFacts {
+    /// Canonical store schema the snapshot captured.
+    #[must_use]
+    pub const fn canonical_schema_version(&self) -> u16 {
+        self.manifest.anchors.canonical_schema_version
+    }
+
+    /// Whether this release opens the captured canonical schema.
+    #[must_use]
+    pub const fn is_current_canonical_schema(&self) -> bool {
+        self.manifest.anchors.canonical_schema_version == CANONICAL_STORE_SCHEMA_VERSION
+    }
+
+    /// Network identifier the snapshot binds.
+    #[must_use]
+    pub const fn network_id(&self) -> u32 {
+        self.manifest.anchors.network_id
+    }
+
+    /// Genesis block hash the snapshot binds.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> [u8; 32] {
+        self.manifest.anchors.genesis_hash
+    }
+
+    /// Activation schedule fingerprint the snapshot binds.
+    #[must_use]
+    pub const fn activation_fingerprint(&self) -> [u8; 32] {
+        self.manifest.anchors.activation_fingerprint
+    }
+
+    /// Height of the settled snapshot boundary.
+    #[must_use]
+    pub const fn snapshot_height(&self) -> u32 {
+        self.manifest.anchors.snapshot.height
+    }
+
+    /// Refusal [`EdgeSnapshotManifest::verify`] returns for these bytes, if any.
+    ///
+    /// It covers the manifest's format, canonical schema, and file inventory
+    /// only. `None` does not admit the snapshot: it does not check payload
+    /// file bytes, the receiving store's configuration (see
+    /// [`Self::validate_store_config`]), or cold admission of the installed
+    /// checkpoint. The signature was already checked before inspection.
+    #[must_use]
+    pub const fn refusal(&self) -> Option<&EdgeSnapshotError> {
+        self.refusal.as_ref()
+    }
+
+    /// Refuses a snapshot whose store identity differs from the receiver's.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of [`EdgeSnapshotManifest::validate_store_config`].
+    pub fn validate_store_config(
+        &self,
+        config: &EdgeSnapshotStoreConfig<'_>,
+    ) -> Result<(), EdgeSnapshotError> {
+        self.manifest.validate_store_config(config)
     }
 }
 
