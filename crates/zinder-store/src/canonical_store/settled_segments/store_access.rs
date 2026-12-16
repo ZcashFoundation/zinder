@@ -3095,6 +3095,22 @@ mod tests {
         SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
         std::fs::remove_file(&manifest)?;
         SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+
+        // The same heights with different metadata is a mismatch, not a
+        // missing stride.
+        let mut mismatched = entries.clone();
+        mismatched[0].shielded_identity.sha256 = [0xab; 32];
+        write_segments_manifest_atomic(
+            dir.path(),
+            &CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, mismatched)?,
+        )?;
+        match SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &entries) {
+            Err(CanonicalStoreError::SettledSegment { reason }) => assert!(
+                reason.contains("disagrees with settled_segment_index at the same heights"),
+                "{reason}"
+            ),
+            other => return Err(format!("expected a metadata mismatch, got {other:?}").into()),
+        }
         Ok(())
     }
 
