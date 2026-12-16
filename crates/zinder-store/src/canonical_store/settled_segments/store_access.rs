@@ -3018,16 +3018,16 @@ mod tests {
             .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
             .ok_or("settled_segment_index family is absent")?;
         db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
-        assert_cold_admission_refused(
-            dir.path(),
-            &db,
-            Network::ZcashRegtest,
-            stored_all,
-            (
-                "index omits the trailing segment",
-                "segments manifest entries (2) disagree with settled_segment_index (1)",
-            ),
-        )
+        let refusal =
+            verify_cold_segments_and_manifest(dir.path(), &db, Network::ZcashRegtest, stored_all)
+                .map(|_| ());
+        let (path, start, end, indexed_through) = refused_stride(refusal)?;
+        assert!(
+            path.ends_with("segments/shielded/0000000003-0000000004.zshrng02"),
+            "{path:?}"
+        );
+        assert_eq!((start, end, indexed_through), (3, 4, Some(2)));
+        Ok(())
     }
 
     /// Evidence path, stride start and end, and indexed-through height.
