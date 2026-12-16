@@ -1619,9 +1619,9 @@ fn cleanup_primary_segments_and_build_cache(
     // proves a lost index row. Check before cleanup and the manifest rewrite
     // destroy that evidence.
     let witness = SealedStrideWitness::read(store_path);
-    cleanup_stale_staging_files(store_path)?;
     let entries = read_admitted_segment_entries(db, stored_set)?;
     witness.require_indexed(store_path, &entries)?;
+    cleanup_stale_staging_files(store_path)?;
     cleanup_unreferenced_segment_files(store_path, &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
     let database_identity =
