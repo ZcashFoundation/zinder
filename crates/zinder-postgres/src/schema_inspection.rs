@@ -12,9 +12,13 @@
 //! a consistent ledger can hold, with each checksum fetched only when it is
 //! exactly 32 bytes.
 //!
-//! A role that inspects needs `USAGE` on the schema and `SELECT` on the
-//! header and ledger tables; the catalogs are readable by every role.
+//! A role that inspects needs `USAGE` on an existing schema and `SELECT` on
+//! the header and ledger tables; the catalogs are readable by every role.
+//! The transaction turns `row_security` off for itself only, so a
+//! row-level security policy that would hide a header or ledger row fails
+//! the read instead of changing the observation.
 
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
@@ -88,9 +92,10 @@ pub fn canonical_schema_support() -> SchemaSupport {
 /// # Errors
 ///
 /// Returns a [`PostgresStoreError`] when the schema name is invalid or the
-/// database cannot be read, including a role that lacks `USAGE` on the schema
-/// or `SELECT` on the header or ledger table. These are never reported as an
-/// observation; the caller retries or stops.
+/// database cannot be read, including a role that lacks `USAGE` on an
+/// existing schema or `SELECT` on the header or ledger table, or that
+/// row-level security on either table applies to. These are never reported
+/// as an observation; the caller retries or stops.
 pub async fn inspect_canonical_store(
     pool_config: &PostgresPoolConfig,
 ) -> Result<StoreObservation, PostgresStoreError> {
@@ -116,6 +121,12 @@ async fn inspect_canonical_store_with_pool(
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     pool.with_read_transaction(OPERATION, move |txn| {
         Box::pin(async move {
+            // Transaction-local: a policy that would filter a header or
+            // ledger row raises `insufficient_privilege` rather than hiding
+            // an unfinished step or a second header.
+            txn.batch_execute("SET LOCAL row_security = off")
+                .await
+                .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
             let observation = observe(&txn, &schema).await?;
             Ok((txn, observation))
         })
@@ -128,7 +139,20 @@ async fn observe(
     schema: &str,
 ) -> Result<StoreObservation, PostgresStoreError> {
     let census = Census::read(txn, schema).await?;
-    if census.is_empty() {
+    if !census.namespace_exists {
+        return Ok(StoreObservation::new(StoreContents::Empty));
+    }
+    // The catalogs list a schema's objects to any role, but only a role that
+    // can use the schema may classify it; otherwise a missing grant would
+    // become an empty, pre-baseline, or unrecognized observation.
+    if !census.usage_granted {
+        return Err(PostgresStoreError::Sql {
+            operation: OPERATION,
+            code: Some(SqlState::INSUFFICIENT_PRIVILEGE.code().to_owned()),
+            detail: format!("permission denied for schema {schema}"),
+        });
+    }
+    if !census.holds_objects {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
     // A relation of any kind under a 1.x metadata name marks a v1 store, so
@@ -177,6 +201,41 @@ async fn observe(
         .with_rebuild(RebuildState::Absent))
 }
 
+/// Whether the schema `ns` holds any object at all; one that holds none is a
+/// fresh destination.
+///
+/// Every catalog with a namespace column is checked directly, such as
+/// `pg_collation` and `pg_statistic_ext`, whose objects need no relation in
+/// the schema. Any other object that records a dependency on the namespace
+/// counts too, so a kind a later PostgreSQL adds is not taken for emptiness.
+/// Default privileges and schema publications record such a dependency
+/// without putting an object in the schema, so they leave it empty. Implicit
+/// array types and row types are skipped because their base type or
+/// relation is checked. Each test stops at its first match, and the
+/// dependency test reads `pg_depend` through its reference index.
+const NAMESPACE_OBJECTS: &str = "(EXISTS (SELECT 1 FROM pg_class c JOIN ns ON ns.oid = c.relnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace) \
+     OR EXISTS (SELECT 1 FROM pg_type t JOIN ns ON ns.oid = t.typnamespace \
+                WHERE t.typrelid = 0 \
+                  AND NOT EXISTS (SELECT 1 FROM pg_type e \
+                    WHERE e.oid = t.typelem AND e.typarray = t.oid)) \
+     OR EXISTS (SELECT 1 FROM pg_collation o JOIN ns ON ns.oid = o.collnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_conversion o JOIN ns ON ns.oid = o.connamespace) \
+     OR EXISTS (SELECT 1 FROM pg_operator o JOIN ns ON ns.oid = o.oprnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_opclass o JOIN ns ON ns.oid = o.opcnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_opfamily o JOIN ns ON ns.oid = o.opfnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_extension o JOIN ns ON ns.oid = o.extnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_statistic_ext o JOIN ns ON ns.oid = o.stxnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_ts_config o JOIN ns ON ns.oid = o.cfgnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_ts_dict o JOIN ns ON ns.oid = o.dictnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_ts_parser o JOIN ns ON ns.oid = o.prsnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_ts_template o JOIN ns ON ns.oid = o.tmplnamespace) \
+     OR EXISTS (SELECT 1 FROM pg_constraint o JOIN ns ON ns.oid = o.connamespace) \
+     OR EXISTS (SELECT 1 FROM pg_depend d JOIN ns ON ns.oid = d.refobjid \
+                WHERE d.refclassid = 'pg_namespace'::regclass \
+                  AND d.classid NOT IN ('pg_default_acl'::regclass, \
+                                        'pg_publication_namespace'::regclass)))";
+
 /// A relation's catalog kind (`pg_class.relkind`).
 #[derive(Clone, Copy)]
 struct RelationKind(i8);
@@ -193,8 +252,8 @@ impl RelationKind {
 /// the catalogs in one bounded query.
 struct Census {
     namespace_exists: bool,
-    any_relation: bool,
-    other_objects: bool,
+    usage_granted: bool,
+    holds_objects: bool,
     header: Option<RelationKind>,
     ledger: Option<RelationKind>,
     pre_baseline: Option<RelationKind>,
@@ -204,20 +263,18 @@ impl Census {
     async fn read(txn: &Transaction<'_>, schema: &str) -> Result<Self, PostgresStoreError> {
         let row = txn
             .query_typed_one(
-                "WITH ns AS (SELECT oid FROM pg_namespace WHERE nspname = $1) \
+                &format!(
+                    "WITH ns AS (SELECT oid FROM pg_namespace WHERE nspname = $1) \
                  SELECT EXISTS (SELECT 1 FROM ns), \
-                        EXISTS (SELECT 1 FROM pg_class c JOIN ns ON ns.oid = c.relnamespace), \
-                        EXISTS (SELECT 1 FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace) \
-                     OR EXISTS (SELECT 1 FROM pg_type t JOIN ns ON ns.oid = t.typnamespace \
-                                WHERE t.typrelid = 0 \
-                                  AND NOT EXISTS (SELECT 1 FROM pg_type e \
-                                    WHERE e.oid = t.typelem AND e.typarray = t.oid)), \
+                        coalesce((SELECT has_schema_privilege(ns.oid, 'USAGE') FROM ns), false), \
+                        {NAMESPACE_OBJECTS}, \
                         (SELECT c.relkind FROM pg_class c JOIN ns ON ns.oid = c.relnamespace \
                           WHERE c.relname = $2), \
                         (SELECT c.relkind FROM pg_class c JOIN ns ON ns.oid = c.relnamespace \
                           WHERE c.relname = $3), \
                         (SELECT c.relkind FROM pg_class c JOIN ns ON ns.oid = c.relnamespace \
-                          WHERE c.relname = $4)",
+                          WHERE c.relname = $4)"
+                ),
                 &[
                     (&schema, Type::TEXT),
                     (&HEADER_TABLE, Type::TEXT),
@@ -232,18 +289,12 @@ impl Census {
         };
         Ok(Self {
             namespace_exists: catalog_field(&row, 0)?,
-            any_relation: catalog_field(&row, 1)?,
-            other_objects: catalog_field(&row, 2)?,
+            usage_granted: catalog_field(&row, 1)?,
+            holds_objects: catalog_field(&row, 2)?,
             header: kind(3)?,
             ledger: kind(4)?,
             pre_baseline: kind(5)?,
         })
-    }
-
-    /// Whether the location is a fresh destination: no schema, or one that
-    /// holds nothing at all.
-    fn is_empty(&self) -> bool {
-        !self.namespace_exists || (!self.any_relation && !self.other_objects)
     }
 }
 
@@ -346,7 +397,9 @@ struct LedgerStep {
 ///
 /// Each finished step raises the schema, so a consistent ledger for schema S
 /// holds at most `S - 1` finished steps and one unfinished step. Reading one
-/// more row than that is enough to prove a ledger inconsistent.
+/// more row than that is enough to prove a ledger inconsistent. The read is
+/// unordered, so `LIMIT` stops the scan early: the count check needs no
+/// particular rows, and [`ledger_state`] sorts the history itself.
 async fn read_ledger(
     txn: &Transaction<'_>,
     schema: &str,
@@ -359,8 +412,7 @@ async fn read_ledger(
                 "SELECT from_schema, to_schema, compat_floor, \
                         CASE WHEN octet_length(step_checksum) = 32 THEN step_checksum END, \
                         completed_units, total_units, finished_at IS NOT NULL \
-                 FROM \"{schema}\".{LEDGER_TABLE} \
-                 ORDER BY finished_at IS NULL, from_schema, to_schema LIMIT $1"
+                 FROM \"{schema}\".{LEDGER_TABLE} LIMIT $1"
             ),
             &[(&row_limit, Type::INT8)],
         )
@@ -395,9 +447,9 @@ fn ledger_step(row: &Row) -> Option<LedgerStep> {
 
 /// The journal a decoded ledger yields for `header`.
 ///
-/// The finished steps must form one contiguous chain with non-decreasing
-/// floors, each with complete progress, ending at the header's schema and
-/// floor. A store the owner provisioned directly at its schema has no
+/// The finished steps must form one contiguous chain of adjacent steps, each
+/// raising the schema by exactly one, with non-decreasing floors and
+/// complete progress, ending at the header's schema and floor. A store the owner provisioned directly at its schema has no
 /// finished steps, at any schema. Any contradiction, or more than one
 /// unfinished step, makes the journal unreadable. A single well-formed
 /// unfinished step is reported as recorded even when it does not continue
@@ -438,8 +490,11 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
         _ => false,
     });
     let complete = finished.iter().all(|step| {
-        step.progress()
-            .is_none_or(|progress| progress.completed_units() == progress.total_units())
+        let adjacent = step.from().get().checked_add(1) == Some(step.to().get());
+        let progressed = step
+            .progress()
+            .is_none_or(|progress| progress.completed_units() == progress.total_units());
+        adjacent && progressed
     });
     let reaches_header =
         (last.to(), last.compat_floor()) == (header.schema(), header.compat_floor());
@@ -559,12 +614,12 @@ mod tests {
         );
         // A store provisioned at 2 and upgraded since.
         assert_eq!(
-            state(header(4, 2), &[step(2, 4, 2, true)]),
+            state(header(4, 2), &[step(3, 4, 2, true), step(2, 3, 2, true)]),
             Some(JournalState::Absent)
         );
         let pending = step(4, 5, 2, false);
         assert_eq!(
-            state(header(4, 2), &[step(1, 4, 2, true), pending]),
+            state(header(4, 2), &[step(3, 4, 2, true), pending]),
             pending.map(|entry| JournalState::Recorded(entry.step))
         );
     }
@@ -572,11 +627,14 @@ mod tests {
     #[test]
     fn a_history_that_contradicts_itself_or_the_header_is_unreadable() {
         let unreadable = Some(JournalState::Unreadable);
-        let cases: [(Option<StoreHeader>, Vec<Option<LedgerStep>>); 9] = [
+        let cases: [(Option<StoreHeader>, Vec<Option<LedgerStep>>); 11] = [
             // Gapped.
             (header(4, 1), vec![step(1, 2, 1, true), step(3, 4, 1, true)]),
             // Overlapping.
             (header(4, 1), vec![step(1, 3, 1, true), step(2, 4, 1, true)]),
+            // A step that skips a schema, alone or after adjacent steps.
+            (header(3, 1), vec![step(1, 3, 1, true)]),
+            (header(4, 1), vec![step(1, 2, 1, true), step(2, 4, 1, true)]),
             // Duplicate.
             (header(2, 1), vec![step(1, 2, 1, true), step(1, 2, 1, true)]),
             // Decreasing floor.

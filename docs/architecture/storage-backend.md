@@ -1294,7 +1294,9 @@ shape that 1.x owner provisioning must create and that inspection reads now.
 
 Inspection runs in one repeatable-read, read-only transaction. It reads the
 system catalogs, the header table, and the ledger. It never takes the writer
-lease, runs DDL, writes a row, or reads writer control records.
+lease, runs DDL, writes a row, or reads writer control records. The
+transaction sets `row_security` off for itself only, so a row-level security
+policy cannot hide a header or ledger row from inspection.
 
 The header table `store_header` holds one row. The ledger
 `schema_migrations` holds one row per schema step. Inspection matches each
@@ -1314,23 +1316,30 @@ column by name and catalog type and ignores added columns:
 
 Inspection classifies the schema in this order:
 
-1. A missing schema, or one with no relation, function, or type, is `Empty`.
-2. A schema with no relation named `store_header` or `schema_migrations` is
+1. A missing schema is `Empty`. An existing schema is classified only when
+   the inspecting role has `USAGE` on it, even when it is empty.
+2. An existing schema that holds no object is `Empty`. Any relation,
+   function, type, collation, operator, operator class or family,
+   conversion, extension, statistics object, or text search object in it
+   counts, and so does any other object that records a dependency on the
+   schema. Default privileges and a publication of the schema's tables only
+   refer to it, so they leave it empty.
+3. A schema with no relation named `store_header` or `schema_migrations` is
    `PreBaseline` when it has a 0.x `store_metadata` table with
    `canonical_identity`, `schema_version`, and `network` columns. Any other
    schema is `Unrecognized`.
-3. A relation of any kind named `store_header` or `schema_migrations` marks a
+4. A relation of any kind named `store_header` or `schema_migrations` marks a
    1.x store, even beside a 0.x `store_metadata` table. Such a store is
    `Unrecognized` when `store_header` is not a table, lacks a header column,
    or holds zero or two rows.
-4. A header row that fails `StoreHeader::from_postgres_row` is
+5. A header row that fails `StoreHeader::from_postgres_row` is
    `InvalidHeader` with its first defect.
-5. A valid header is reported as `Header`, whatever its identity. The
+6. A valid header is reported as `Header`, whatever its identity. The
    decision then refuses a derived or foreign-network header with
    `check_store_path` before it reads any journal. A derived header reports
    no journal. If a ledger relation exists beside it, the journal is
    unreadable.
-6. A canonical header without a `schema_migrations` table that has the
+7. A canonical header without a `schema_migrations` table that has the
    ledger columns has an unreadable journal. The store refuses with
    `MIGRATION_IN_PROGRESS` and `recover_journal`.
 
@@ -1341,8 +1350,9 @@ The journal is unreadable when any of these holds:
   `to_schema`, a floor above `to_schema`, a checksum that is not exactly 32
   bytes, or progress that is one-sided, negative, or past its total.
 - A finished row's progress is not complete.
-- The finished rows do not form one contiguous chain. A duplicate, gap, or
-  overlap breaks the chain, and so does a floor that decreases.
+- The finished rows do not form one contiguous chain of adjacent steps,
+  each raising the schema by exactly one. A duplicate, gap, overlap, or
+  skipped schema breaks the chain, and so does a floor that decreases.
 - The last finished row does not end at the header's S and F.
 - More than one row is unfinished.
 
@@ -1356,12 +1366,19 @@ skips history.
 Every read is bounded. Header text is read up to 64 characters, which is
 longer than every known name. The ledger read returns at most S + 1 rows,
 because a consistent ledger holds at most S − 1 finished rows and one
-unfinished row. A checksum is fetched only when it is exactly 32 bytes.
+unfinished row. The read is unordered, so it stops after those rows;
+inspection orders the history itself. A checksum is fetched only when it is
+exactly 32 bytes.
 
 The inspecting role needs `USAGE` on the schema and `SELECT` on
-`store_header` and `schema_migrations`. Every role can read the catalogs. A
-missing grant or any other read failure is a `PostgresStoreError`, never an
-observation.
+`store_header` and `schema_migrations`. Every role can read the catalogs.
+Inspection also fails when row-level security on either table applies to
+the inspecting role. Inspect as a role it does not apply to: the table
+owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any
+granted role when the tables do not enable row-level security. A missing grant, an applicable
+policy, or any other read failure is a `PostgresStoreError`, never an
+observation. A denied grant or policy reports SQLSTATE `42501`
+(`insufficient_privilege`).
 
 ### PostgreSQL spent outputs
 

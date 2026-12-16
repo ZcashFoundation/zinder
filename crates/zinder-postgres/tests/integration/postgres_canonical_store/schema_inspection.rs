@@ -20,7 +20,8 @@ use secrecy::{ExposeSecret as _, SecretString};
 use tokio_postgres::NoTls;
 use zinder_core::Network;
 use zinder_postgres::{
-    PostgresProbePool, PostgresStoreError, probe_ready_store, render_wallet_schema_ddl,
+    PostgresPoolConfig, PostgresProbePool, PostgresStoreError, probe_ready_store,
+    render_wallet_schema_ddl,
 };
 use zinder_store::CanonicalReorgPolicy;
 use zinder_store::schema_admission::StoreHeader;
@@ -821,12 +822,15 @@ type LedgerChain = &'static [(i32, i32, i32)];
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsistent() -> Result<()> {
-    // Gapped, overlapping, and floor-lowering chains at schema 4, and more
-    // rows than a consistent ledger for the header can hold.
-    let chains: [(&str, LedgerChain); 4] = [
+    // Gapped, overlapping, version-skipping, and floor-lowering chains at
+    // schema 4, and more rows than a consistent ledger for the header can
+    // hold.
+    let chains: [(&str, LedgerChain); 6] = [
         ("gapped", &[(1, 2, 1), (3, 4, 1)]),
         ("overlapping", &[(1, 3, 1), (2, 4, 1)]),
-        ("floor_lowered", &[(1, 2, 2), (2, 4, 1)]),
+        ("skipping", &[(1, 2, 1), (2, 4, 1)]),
+        ("skipping_alone", &[(2, 4, 1)]),
+        ("floor_lowered", &[(1, 2, 2), (2, 3, 1), (3, 4, 1)]),
         (
             "too_many_rows",
             &[(1, 2, 1), (2, 3, 1), (3, 4, 1), (3, 4, 1), (3, 4, 1)],
@@ -1115,4 +1119,252 @@ async fn inspect_as(env: &PostgresTestEnv, role: &str, pass: &str) -> Result<()>
     }
     assert_eq!(probe.inspect_canonical_store().await?, observation);
     Ok(())
+}
+
+/// Creates a login role with no privileges and returns a pool configuration
+/// that connects as it. [`drop_role`] removes it.
+async fn create_login_role(
+    env: &PostgresTestEnv,
+    slug: &str,
+) -> Result<(String, PostgresPoolConfig)> {
+    let role = format!("zpg_{slug}_{}", std::process::id());
+    let pass = "local_inspect_pass_only";
+    drop_role(env, &role).await?;
+    env.execute_sql(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD '{pass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
+    ))
+    .await?;
+    let mut config = env.read_pool_config();
+    config.database_url = replace_postgres_credentials(env.write_url.expose_secret(), &role, pass)?;
+    Ok((role, config))
+}
+
+async fn drop_role(env: &PostgresTestEnv, role: &str) -> Result<()> {
+    env.execute_sql(&format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
+           EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$"
+    ))
+    .await
+}
+
+/// Inspects through both entry points and requires the same observation.
+async fn inspect_through_both(config: &PostgresPoolConfig) -> Result<StoreObservation> {
+    let observation = inspect_canonical_store(config).await?;
+    let probe = PostgresProbePool::new_async(config.clone()).await?;
+    assert_eq!(probe.inspect_canonical_store().await?, observation);
+    Ok(observation)
+}
+
+/// Requires both entry points to fail with `insufficient_privilege`, without
+/// changing the schema.
+async fn assert_denied_through_both(
+    env: &PostgresTestEnv,
+    config: &PostgresPoolConfig,
+    case: &str,
+) -> Result<()> {
+    let before = env.fingerprint().await?;
+    let denied = inspect_canonical_store(config).await;
+    assert!(
+        denied
+            .as_ref()
+            .is_err_and(PostgresStoreError::is_insufficient_privilege),
+        "{case}: {denied:?}"
+    );
+    let probe = PostgresProbePool::new_async(config.clone()).await?;
+    let pooled = probe.inspect_canonical_store().await;
+    assert!(
+        pooled
+            .as_ref()
+            .is_err_and(PostgresStoreError::is_insufficient_privilege),
+        "{case}: {pooled:?}"
+    );
+    assert_eq!(env.fingerprint().await?, before, "{case}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn any_object_in_the_schema_is_unrecognized_but_a_reference_to_it_is_not() -> Result<()> {
+    // Objects with no relation, function, or type of their own.
+    let fixtures = [
+        ("collation", "CREATE COLLATION {schema}.c_copy FROM \"C\""),
+        (
+            "text_search",
+            "CREATE TEXT SEARCH CONFIGURATION {schema}.ts (COPY = pg_catalog.simple)",
+        ),
+        (
+            "operator",
+            "CREATE OPERATOR {schema}.=== \
+             (FUNCTION = pg_catalog.int4eq, LEFTARG = INT4, RIGHTARG = INT4)",
+        ),
+        (
+            "operator_family",
+            "CREATE OPERATOR FAMILY {schema}.fam USING btree",
+        ),
+        (
+            "statistics",
+            "CREATE SCHEMA {schema}_rel; CREATE TABLE {schema}_rel.t (a INT4, b INT4); \
+             CREATE STATISTICS {schema}.st ON a, b FROM {schema}_rel.t",
+        ),
+    ];
+    for (slug, sql) in fixtures {
+        let env = PostgresTestEnv::setup(&format!("inspect_object_{slug}")).await?;
+        env.execute_sql(&format!("CREATE SCHEMA {{schema}}; {sql}"))
+            .await?;
+        let observation = env.inspect_unchanged().await?;
+        env.execute_sql("DROP SCHEMA IF EXISTS {schema}_rel CASCADE")
+            .await?;
+        env.cleanup().await?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{slug}"
+        );
+    }
+
+    // Default privileges and a schema publication name the schema without
+    // putting anything in it.
+    let env = PostgresTestEnv::setup("inspect_references").await?;
+    env.execute_sql(
+        "CREATE SCHEMA {schema};
+         ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT SELECT ON TABLES TO PUBLIC;
+         CREATE PUBLICATION {schema}_pub FOR TABLES IN SCHEMA {schema};",
+    )
+    .await?;
+    let observation = env.inspect_unchanged().await;
+    env.execute_sql("DROP PUBLICATION IF EXISTS {schema}_pub")
+        .await?;
+    env.cleanup().await?;
+    assert_eq!(observation?, StoreObservation::new(StoreContents::Empty));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_role_without_usage_cannot_classify_an_existing_schema() -> Result<()> {
+    let fixtures = [
+        ("empty", "CREATE SCHEMA {schema}", StoreContents::Empty),
+        (
+            "foreign",
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.accounts (id INT8)",
+            StoreContents::Unrecognized,
+        ),
+        (
+            "pre_baseline",
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_metadata \
+             (canonical_identity TEXT, schema_version INT4, network TEXT)",
+            StoreContents::PreBaseline,
+        ),
+    ];
+    for (slug, sql, granted) in fixtures {
+        let env = PostgresTestEnv::setup(&format!("inspect_usage_{slug}")).await?;
+        let (role, config) = create_login_role(&env, &format!("usage_{slug}")).await?;
+        let outcome = async {
+            // A missing schema stays a fresh destination for any role.
+            assert_eq!(
+                inspect_through_both(&config).await?,
+                StoreObservation::new(StoreContents::Empty),
+                "{slug}"
+            );
+            env.execute_sql(sql).await?;
+            assert_denied_through_both(&env, &config, slug).await?;
+            env.execute_sql(&format!("GRANT USAGE ON SCHEMA {{schema}} TO {role}"))
+                .await?;
+            let before = env.fingerprint().await?;
+            assert_eq!(
+                inspect_through_both(&config).await?,
+                StoreObservation::new(granted),
+                "{slug}"
+            );
+            assert_eq!(env.fingerprint().await?, before, "{slug}");
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+            .await?;
+        drop_role(&env, &role).await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn row_security_that_would_hide_a_row_fails_inspection() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_row_security").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    env.record_step(1, 2, 1, false).await?;
+    let (role, config) = create_login_role(&env, "row_security").await?;
+    let outcome = row_security_cases(&env, &role, &config).await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
+    outcome
+}
+
+async fn row_security_cases(
+    env: &PostgresTestEnv,
+    role: &str,
+    config: &PostgresPoolConfig,
+) -> Result<()> {
+    env.execute_sql(&format!(
+        "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+         GRANT SELECT ON {{schema}}.store_header, {{schema}}.schema_migrations TO {role};
+         ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY finished_only ON {{schema}}.schema_migrations FOR SELECT
+           USING (finished_at IS NOT NULL);"
+    ))
+    .await?;
+    // The policy hides the unfinished step from an ordinary read by the role.
+    assert_eq!(
+        count_as(config, "SELECT count(*) FROM {schema}.schema_migrations").await?,
+        0
+    );
+    assert_denied_through_both(env, config, "hidden unfinished step").await?;
+    // The owner is not subject to the policy and sees the fence.
+    assert_eq!(
+        env.inspect_unchanged().await?,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+            .with_rebuild(RebuildState::Absent)
+    );
+
+    env.execute_sql(
+        "ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY;
+         DELETE FROM {schema}.schema_migrations;
+         INSERT INTO {schema}.store_header VALUES (2, 'canonical', 'zcash-regtest', 1, 1);
+         ALTER TABLE {schema}.store_header ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY first_only ON {schema}.store_header FOR SELECT USING (id = 1);",
+    )
+    .await?;
+    assert_eq!(
+        count_as(config, "SELECT count(*) FROM {schema}.store_header").await?,
+        1
+    );
+    assert_denied_through_both(env, config, "hidden duplicate header").await?;
+
+    // Without the policy the role sees both header rows.
+    env.execute_sql("ALTER TABLE {schema}.store_header DISABLE ROW LEVEL SECURITY")
+        .await?;
+    assert_eq!(
+        inspect_through_both(config).await?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    Ok(())
+}
+
+/// Runs a counting query as the role behind `config`, with its default
+/// `row_security`.
+async fn count_as(config: &PostgresPoolConfig, sql_template: &str) -> Result<i64> {
+    let (client, connection) =
+        tokio_postgres::connect(config.database_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let sql = sql_template.replace("{schema}", &config.schema_name);
+    let count = client.query_one(&sql, &[]).await?.try_get(0)?;
+    drop(client);
+    driver.abort();
+    Ok(count)
 }
