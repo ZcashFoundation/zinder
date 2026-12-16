@@ -1230,7 +1230,8 @@ async fn read_first_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
 /// being replaced. A read failure, a reorg ending, or a chunk that cannot be
 /// converted ends the stream with that status after the blocks before it.
 /// A read that finds a height outside retained history, which fails with
-/// `NOT_FOUND`, is followed by a read of the heights an earlier read checked
+/// `NOT_FOUND`, or that sees the tip lowered under it, which fails with
+/// `OUT_OF_RANGE`, is followed by a read of the heights an earlier read checked
 /// and the stream has not sent, when there are any and the client still
 /// holds the response, so the stream sends them before it ends. Once the
 /// client has dropped the response, the task
@@ -1271,11 +1272,16 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
             chunk,
             chunks,
             continuity,
-            (conversion.clone(), max_bytes, Arc::clone(&cancel)),
+            (
+                conversion.clone(),
+                max_bytes,
+                Arc::clone(&cancel),
+                checked.is_none() || sink.is_closed(),
+            ),
         )
         .await;
         if let Err(status) = &outcome
-            && status.code() == Code::NotFound
+            && matches!(status.code(), Code::NotFound | Code::OutOfRange)
             && !sink.is_closed()
             && let Some((checked, only_checked)) = checked
         {
@@ -1284,7 +1290,7 @@ async fn stream_later_chunks<Reads: CompactBlockReads, Source: RangeSource<Reads
                 checked,
                 only_checked,
                 continuity,
-                (conversion.clone(), max_bytes, Arc::clone(&cancel)),
+                (conversion.clone(), max_bytes, Arc::clone(&cancel), true),
             )
             .await;
         }
@@ -1316,7 +1322,7 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     chunk: BlockHeightRange,
     mut chunks: BlockRangeChunks,
     mut continuity: BlockRangeContinuity,
-    (conversion, max_bytes, cancel): (Source, usize, Arc<AtomicBool>),
+    (conversion, max_bytes, cancel, record_ending): (Source, usize, Arc<AtomicBool>, bool),
 ) -> Result<
     (
         BlockRangeChunks,
@@ -1350,7 +1356,13 @@ async fn read_later_chunk<Reads: CompactBlockReads, Source: RangeSource<Reads>>(
     )
     .await
     .map_err(|failure| match failure {
-        ChunkReadFailure::TipBelowChunk(read_at) => continuity.end_below_tip(chunk, &read_at),
+        ChunkReadFailure::TipBelowChunk(read_at) => {
+            if record_ending {
+                continuity.end_below_tip(chunk, &read_at)
+            } else {
+                BlockRangeContinuity::below_tip(chunk, &read_at)
+            }
+        }
         ChunkReadFailure::Failed(status) => status,
     })?;
     continuity.accept(link)?;

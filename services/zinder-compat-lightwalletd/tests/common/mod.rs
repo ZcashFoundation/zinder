@@ -151,6 +151,17 @@ macro_rules! delegate_wallet_query_api {
                     .await
             }
 
+            async fn current_compact_blocks_in_range_up_to(
+                &self,
+                block_range: zinder_core::BlockHeightRange,
+                order: zinder_store::HeightOrder,
+                max_bytes: usize,
+            ) -> Result<zinder_query::CompactBlockRangeRead, zinder_query::QueryError> {
+                self.$field
+                    .current_compact_blocks_in_range_up_to(block_range, order, max_bytes)
+                    .await
+            }
+
             async fn encoded_compact_block_range_up_to(
                 &self,
                 request: zinder_store::EncodedCompactBlockRangeRequest,

@@ -146,6 +146,11 @@ pub(in crate::canonical_store) fn encoded_compact_block_at_for_context(
     if let Some(entry) = resolve_settled_segment_for_height(ctx.db, ctx.sealed_segments, height)? {
         return read_settled_unary_compact_block(ctx, &entry, height, selection);
     }
+    // As in `stream_ascending`, a height the sealed segments cover has no
+    // live-tail row to fall back to: an unpruned row there is stale.
+    if sealed_tip(ctx)?.is_some_and(|tip| height <= tip.height) {
+        return Err(missing_compact_block_row(height));
+    }
     let raw_row =
         crate::canonical_store::settled_segments::store_access::read_live_tail_raw_bytes_with_options(
             ctx.db,
@@ -1923,6 +1928,55 @@ mod tests {
                     .ok_or("expected a range beside the gap")?;
                     assert_eq!(served.covered, healthy);
                     assert_eq!(served.block_count, 2);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A single-block read at a sealed height with no settled segment refuses
+    /// the unpruned live-tail row there, as range reads do.
+    #[test]
+    fn unary_read_refuses_a_stale_live_tail_row_at_a_sealed_height() -> TestOutcome {
+        let dir = TempDir::new()?;
+        let (db, mut entries, cache, _) = seed_multi_segment_store(dir.path(), 8, 2, &[])?;
+        let gap_start = BlockHeight::new(3);
+        entries.retain(|entry| entry.start_height != gap_start);
+        forget_settled_segment_keeping_live_rows(&db, gap_start, [3, 4])?;
+
+        for sealed_segments in [Some(entries.as_slice()), None] {
+            let ctx = SegmentStoreContext {
+                db: &db,
+                segment_cache: Some(&cache),
+                sealed_segments,
+            };
+            for selection in [
+                CompactBlockSpliceSelection::DEFAULT_SHIELDED,
+                CompactBlockSpliceSelection::FULL_BLOCK,
+                CompactBlockSpliceSelection::BLOCK_NULLIFIERS,
+            ] {
+                for missing in [3_u32, 4] {
+                    let refusal = encoded_compact_block_at_for_context(
+                        ctx,
+                        BlockHeight::new(missing),
+                        selection,
+                    );
+                    assert!(
+                        matches!(
+                            &refusal,
+                            Err(CanonicalStoreError::PublicationRefused { reason })
+                                if *reason == format!("compact block at height {missing} is absent")
+                        ),
+                        "{selection:?} {missing} {:?}: {refusal:?}",
+                        sealed_segments.map(<[_]>::len)
+                    );
+                }
+                for served in [2_u32, 5] {
+                    let _ = encoded_compact_block_at_for_context(
+                        ctx,
+                        BlockHeight::new(served),
+                        selection,
+                    )?;
                 }
             }
         }

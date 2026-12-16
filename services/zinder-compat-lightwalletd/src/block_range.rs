@@ -1089,20 +1089,27 @@ impl BlockRangeContinuity {
         })
     }
 
-    /// Ends the stream at `view`, whose visible tip a reorg lowered below
-    /// `next_chunk`, records the ending, and returns lightwalletd's
-    /// `OUT_OF_RANGE`.
+    /// The status of a chunk whose read found the tip below it, without
+    /// recording a stream ending. A retry of the checked prefix may still
+    /// continue the stream.
     ///
     /// The chunk read finds the lowered tip before it reads, so the stream
     /// ends with this code rather than the `NOT_FOUND` of a read above the
     /// tip.
-    pub(crate) fn end_below_tip(&self, next_chunk: BlockHeightRange, view: &ChainEpoch) -> Status {
-        self.record_reorg_ending(ReorgEndingCause::TipLowered, next_chunk, view.id);
+    pub(crate) fn below_tip(next_chunk: BlockHeightRange, view: &ChainEpoch) -> Status {
         Status::out_of_range(format!(
             "block {} is newer than latest block {} after a reorg",
             next_chunk.end.value(),
             view.visible_tip_height.value(),
         ))
+    }
+
+    /// Ends the stream at `view`, whose visible tip a reorg lowered below
+    /// `next_chunk`, records the ending, and returns lightwalletd's
+    /// `OUT_OF_RANGE`.
+    pub(crate) fn end_below_tip(&self, next_chunk: BlockHeightRange, view: &ChainEpoch) -> Status {
+        self.record_reorg_ending(ReorgEndingCause::TipLowered, next_chunk, view.id);
+        Self::below_tip(next_chunk, view)
     }
 
     /// Checks whether `blocks`, the compact blocks a read of `next_chunk` at

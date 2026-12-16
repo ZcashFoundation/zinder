@@ -36,7 +36,7 @@ use zinder_wallet_projection::{
 use crate::{
     AdmittedIngestControl, ArtifactKey, BlockHeaderAtEpoch, BlockIdAtEpoch,
     COMPACT_BLOCK_STREAM_SUB_READ_BYTES, ChainEpochHold, ChainEvents, CompactBlockAtEpoch,
-    CompactBlockRange, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
+    CompactBlockRange, CompactBlockRangeRead, CompactBlockStream, DEFAULT_MAX_COMPACT_BLOCK_RANGE,
     DEFAULT_MAX_FULL_BLOCK_RANGE, EncodedCompactBlockRangeRead, FULL_BLOCK_STREAM_CHANNEL_CAPACITY,
     FULL_BLOCK_STREAM_SUB_READ_BLOCKS, FullBlock, FullBlockStream, IndexedTransaction,
     NativeWalletEndpointCapabilities, OrderedBroadcaster, PostgresLiveMempool, QueryError,
@@ -1962,22 +1962,36 @@ where
             validate_block_range(block_range, DEFAULT_MAX_COMPACT_BLOCK_RANGE)?;
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                let compact_blocks = pair
-                    .canonical()
-                    .compact_blocks_in_range_up_to(block_range, order, max_bytes)
+                read_compact_block_range(&pair, chain_epoch, block_range, order, max_bytes).await
+            })
+            .await
+        })
+        .await
+    }
+
+    async fn current_compact_blocks_in_range_up_to(
+        &self,
+        block_range: BlockHeightRange,
+        order: HeightOrder,
+        max_bytes: usize,
+    ) -> Result<CompactBlockRangeRead, QueryError> {
+        let requested_blocks = Some(block_range.into_iter().len());
+        serving_read::record("compact_blocks_in_range", requested_blocks, async {
+            validate_block_range(block_range, DEFAULT_MAX_COMPACT_BLOCK_RANGE)?;
+            serving_read::read_at(self.pin(None), move |pair| async move {
+                // The reach check reads the epoch the canonical read runs at,
+                // so a tip lowered since the caller looked answers here
+                // rather than as rows missing above it.
+                let chain_epoch = Self::chain_epoch(&pair, None)?;
+                if chain_epoch.visible_tip_height < block_range.end {
+                    // A pair another read already invalidated must be replaced,
+                    // not answered from its cached epoch.
+                    Self::confirm_cached_epoch(&pair, None).await?;
+                    return Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch });
+                }
+                read_compact_block_range(&pair, chain_epoch, block_range, order, max_bytes)
                     .await
-                    .map_err(QueryError::canonical_read)?;
-                let block_range = match (compact_blocks.first(), compact_blocks.last()) {
-                    (Some(lowest), Some(highest)) => {
-                        BlockHeightRange::inclusive(lowest.height(), highest.height())
-                    }
-                    _ => block_range,
-                };
-                Ok(CompactBlockRange {
-                    chain_epoch,
-                    block_range,
-                    compact_blocks,
-                })
+                    .map(CompactBlockRangeRead::Read)
             })
             .await
         })
@@ -2006,6 +2020,9 @@ where
                     // here rather than as rows missing above it.
                     let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                     if chain_epoch.visible_tip_height < request.range.end {
+                        // A pair another read already invalidated must be
+                        // replaced, not answered from its cached epoch.
+                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
                         return Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange {
                             chain_epoch,
                         }));
@@ -2683,6 +2700,32 @@ where
 ///
 /// A sub-read that finds a table file of the pair deleted continues on the
 /// pair that replaces it only at the range's epoch.
+/// Reads compact blocks from `pair` as the range kept at `chain_epoch`.
+async fn read_compact_block_range(
+    pair: &WalletServingReadPair,
+    chain_epoch: ChainEpoch,
+    block_range: BlockHeightRange,
+    order: HeightOrder,
+    max_bytes: usize,
+) -> Result<CompactBlockRange, QueryError> {
+    let compact_blocks = pair
+        .canonical()
+        .compact_blocks_in_range_up_to(block_range, order, max_bytes)
+        .await
+        .map_err(QueryError::canonical_read)?;
+    let block_range = match (compact_blocks.first(), compact_blocks.last()) {
+        (Some(lowest), Some(highest)) => {
+            BlockHeightRange::inclusive(lowest.height(), highest.height())
+        }
+        _ => block_range,
+    };
+    Ok(CompactBlockRange {
+        chain_epoch,
+        block_range,
+        compact_blocks,
+    })
+}
+
 async fn drive_serving_pair_full_block_range(
     slot: WalletServingPairSlot,
     mut pair: Arc<WalletServingReadPair>,
