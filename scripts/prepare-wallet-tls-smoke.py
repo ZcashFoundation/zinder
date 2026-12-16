@@ -19,7 +19,7 @@ subprocess.run([str(root / 'scripts/generate-live-indexer-tls.sh'), str(output)]
 # Keep the production route and readiness behavior; isolate only its listeners.
 config = (root / 'deploy/compat-lightwalletd.nginx.conf').read_text()
 replacements = {
-    'worker_processes 1;': 'worker_processes 1;\npid nginx.pid;\nerror_log stderr;',
+    'worker_processes auto;': 'worker_processes auto;\npid nginx.pid;\nerror_log stderr;',
     'http {': '''http {
     client_body_temp_path client_temp;
     proxy_temp_path proxy_temp;

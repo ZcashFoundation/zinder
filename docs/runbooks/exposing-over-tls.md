@@ -107,7 +107,11 @@ closed. The example uses a supplied certificate and does not advertise HTTP/3.
    Set `server_name`, `ssl_certificate`, and `ssl_certificate_key` to your
    public hostname and PEM paths. Set `grpc_pass` to the compatibility port
    (Mainnet `9067`) and `reader_ops` to the ops port (`9108` for `zinder serve`,
-   `9107` standalone). Use the host ports from your deployment.
+   `9107` standalone). Use the host ports from your deployment. Size
+   `worker_processes` for the CPUs you give the gateway: one worker saturated
+   a core under 16 concurrent restores, four nearly tripled restore
+   throughput, and fourteen reached the best measured rate on a 14-CPU
+   gateway. The template uses `auto`.
 2. Review [rate limits](#add-access-control-and-rate-limits). Run `nginx -t`,
    then start NGINX or run `nginx -s reload` on a running instance.
 3. Check [listener isolation](#keep-wallets-apart-in-the-receive-limit).
