@@ -1,7 +1,0 @@
-kind: changed
-body: The public wallet proxy template now uses four NGINX workers and a four-connection idle ops pool, so cached readiness connections stay well inside the ops listener's 64-connection budget. Four workers already nearly tripled restore throughput; more workers mostly add idle connections.
-time: 2026-12-16T10:19:33Z
-custom:
-    Bump: patch
-    PR: "1368"
-    Upgrade: compatible

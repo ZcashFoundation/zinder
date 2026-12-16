@@ -1,7 +1,0 @@
-kind: changed
-body: Spent-output backfill now charges only CPU time and holds itself to one eighth of a core while wallets are active, repaying CPU debt with elapsed wall time but never banking credit for a later burst. It repays its whole debt before resuming, stays paced through disk waits and pauses between steps, checks between bounded units of work, and clears its pacing state on every step return. PostgreSQL backfill still locates each batch's transactions in one read.
-time: 2026-12-16T07:23:00Z
-custom:
-    Bump: patch
-    PR: "1365"
-    Upgrade: compatible

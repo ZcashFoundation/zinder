@@ -1076,8 +1076,9 @@ store and any dependent projections. Keep the previous schema, segment
 blobs, and projections together for rollback. Schedule downtime to drain
 traffic, switch the writer and readers together, and check readiness before
 restoring traffic. Roll back by switching all roles to the previous binaries
-and their matching stores. RocksDB deployments also need a fresh
-store for canonical schema 9.
+and their matching stores. When upgrading from v0.42.0, RocksDB
+deployments can keep a compatible schema 9 canonical store. The `wallet` and
+`explorer` presets [rebuild the wallet projection](../runbooks/initial-sync.md#rebuild-a-refused-wallet-store).
 
 [Stateless readers on PostgreSQL](../runbooks/deploying.md#stateless-readers-on-postgresql)
 describes the deployment.

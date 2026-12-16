@@ -1,6 +1,0 @@
-kind: changed
-body: Wallet projections must be rebuilt once on upgrade. A wallet store now binds to Zinder's engine-neutral canonical replay contract - the replay format, block-facts digest and sequence digest versions - instead of RocksDB's physical schema version, so one projection contract can be served from PostgreSQL as well. An existing wallet store is refused without modification. Stop the projector, remove or archive the old wallet store, and let it rebuild from canonical history. To roll back, restore a matching wallet projection or rebuild with the previous release.
-time: 2026-12-15T06:30:00Z
-custom:
-    Bump: minor
-    Upgrade: projection-rebuild

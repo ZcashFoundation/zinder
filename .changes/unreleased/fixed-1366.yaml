@@ -1,7 +1,0 @@
-kind: fixed
-body: A single encoded compact-block read at a sealed height with no settled segment now refuses instead of serving an unpruned live-tail row. A direct lightwalletd range whose read sees a lowered tip now ends OUT_OF_RANGE at the read tip rather than NOT_FOUND.
-time: 2026-12-16T08:23:46Z
-custom:
-    Bump: patch
-    PR: "1366"
-    Upgrade: compatible
