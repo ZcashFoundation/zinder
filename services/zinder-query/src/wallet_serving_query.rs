@@ -1953,6 +1953,9 @@ where
                 // rather than as rows missing above it.
                 let chain_epoch = Self::chain_epoch(&pair, None)?;
                 if chain_epoch.visible_tip_height < block_range.end {
+                    // A pair another read already invalidated must be replaced,
+                    // not answered from its cached epoch.
+                    Self::confirm_cached_epoch(&pair, None).await?;
                     return Ok(CompactBlockRangeRead::TipBelowRange { chain_epoch });
                 }
                 read_compact_block_range(&pair, chain_epoch, block_range, order, max_bytes)
@@ -1986,6 +1989,9 @@ where
                     // here rather than as rows missing above it.
                     let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                     if chain_epoch.visible_tip_height < request.range.end {
+                        // A pair another read already invalidated must be
+                        // replaced, not answered from its cached epoch.
+                        Self::confirm_cached_epoch(&pair, at_epoch_id).await?;
                         return Ok(Some(EncodedCompactBlockRangeRead::TipBelowRange {
                             chain_epoch,
                         }));
