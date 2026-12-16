@@ -45,6 +45,7 @@ use super::{
     settled_segments::{
         SettledSegmentsError, VerifiedDir,
         cache::SettledSegmentReaderCache,
+        index_coverage::SealedStrideWitness,
         layout::SettledSegmentIndexEntry,
         store_access::{self, SegmentStoreContext},
         verification_record::{PayloadVouchers, record_file_stamp},
@@ -224,6 +225,9 @@ impl RocksDbCanonicalSecondary {
             ));
         }
         require_exact_primary_column_family_metadata(&primary_path, &resources)?;
+        // Read before the handle opens, so every stride the manifest names
+        // is durable in the index this handle catches up to.
+        let witness = SealedStrideWitness::read(&primary_path);
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
                 primary_path: &primary_path,
@@ -267,6 +271,7 @@ impl RocksDbCanonicalSecondary {
         let reorg_policy = opened_control.effective_reorg_policy();
         admission.mark(AdmissionPhase::Control);
         let sealed_segments = store_access::read_all_settled_segment_entries(&bounded_open.db)?;
+        witness.require_indexed(&primary_path, &sealed_segments)?;
         let expected_modules = store_access::segment_modules_for_stored_set(stored_set);
         for entry in &sealed_segments {
             if entry.modules != expected_modules {

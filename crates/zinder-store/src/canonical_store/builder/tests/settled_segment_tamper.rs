@@ -6,7 +6,9 @@
 //! must admit it again once the original bytes are restored. A secondary reading
 //! a kernel-verified file whose payload disagrees with its index must refuse the
 //! row by its payload digest unless the primary's verification record vouches
-//! for that file.
+//! for that file. A store whose `settled_segment_index` lost a sealed stride
+//! that its manifest or its immutable segment files still record is refused
+//! by every admission path.
 
 use std::io;
 
@@ -782,5 +784,167 @@ fn a_secondary_rereads_the_record_after_failing_to_read_the_database_identity() 
         "the secondary kept the vouchers of a failed identity read: {:?}",
         read.as_ref().map(Vec::len)
     );
+    Ok(())
+}
+
+fn sealed_index_family(
+    store: &RocksDbCanonicalStore,
+) -> Result<std::sync::Arc<rust_rocksdb::BoundColumnFamily<'_>>, Box<dyn std::error::Error>> {
+    Ok(store
+        .bounded_open
+        .db
+        .cf_handle(crate::canonical_store::rocksdb::SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+        .ok_or("settled_segment_index family is absent")?)
+}
+
+/// Asserts a refusal names the lost stride `1..=4096`, recorded by `evidence`,
+/// above `indexed_through`.
+fn assert_not_indexed<Admitted>(
+    outcome: Result<Admitted, CanonicalStoreError>,
+    label: &str,
+    evidence: &Path,
+    (start, end, indexed_through): (u32, u32, Option<u32>),
+) -> TestResult {
+    match outcome.err() {
+        Some(CanonicalStoreError::SealedSegmentNotIndexed {
+            path,
+            start_height,
+            end_height,
+            indexed_through: observed_through,
+        }) if path == evidence
+            && start_height == BlockHeight::new(start)
+            && end_height == BlockHeight::new(end)
+            && observed_through == indexed_through.map(BlockHeight::new) =>
+        {
+            Ok(())
+        }
+        Some(other) => Err(format!("{label}: refused with the wrong error: {other:?}").into()),
+        None => Err(format!("{label}: a store that lost its final stride was admitted").into()),
+    }
+}
+
+/// Every open refuses an index that lost the stride its manifest records.
+///
+/// A primary, a secondary, and a read-only probe each refuse the store while
+/// the manifest and segment files remain, and leave that evidence in place.
+/// Restoring the row admits the store.
+#[test]
+fn every_open_refuses_an_index_that_lost_its_final_sealed_stride() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    let published = published_sealed_store(&store_path)?;
+    let index_key = encode_block_position(BlockHeight::new(1));
+    let index_row = {
+        let family = sealed_index_family(&published)?;
+        let row = published
+            .bounded_open
+            .db
+            .get_cf(&family, index_key)?
+            .ok_or("sealed stride 1..=4096 has no index row")?;
+        published.bounded_open.db.delete_cf(&family, index_key)?;
+        row
+    };
+    drop(published);
+
+    let manifest = store_path.join(crate::SEGMENTS_MANIFEST_FILE_NAME);
+    let manifest_bytes = fs::read(&manifest)?;
+    let lost = (1, SETTLED_HEIGHT, None);
+    assert_not_indexed(
+        open_ready_sealed_store(&store_path)?,
+        "READY admission",
+        &manifest,
+        lost,
+    )?;
+    for (kind, _) in SEGMENT_FORMATS {
+        assert!(sealed_segment_file(&store_path, kind)?.is_file());
+    }
+    assert_eq!(fs::read(&manifest)?, manifest_bytes);
+
+    let activations =
+        crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    assert_not_indexed(
+        crate::RocksDbCanonicalSecondary::open_ready(
+            &store_path,
+            temporary.path().join("secondary"),
+            &activations,
+            crate::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All),
+            CanonicalReorgPolicy::new(REORG_WINDOW)?,
+            RocksDbResourceBudget::for_local_tests(),
+        ),
+        "secondary admission",
+        &manifest,
+        lost,
+    )?;
+    assert_not_indexed(
+        RocksDbCanonicalStore::probe_ready_tip(
+            &store_path,
+            &activations,
+            RawBlobRetention::All,
+            CanonicalReorgPolicy::new(REORG_WINDOW)?,
+            RocksDbResourceBudget::for_local_tests(),
+            false,
+        ),
+        "read-only probe",
+        &manifest,
+        lost,
+    )?;
+
+    let raw = rust_rocksdb::DB::open_cf(
+        &rust_rocksdb::Options::default(),
+        &store_path,
+        rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), &store_path)?,
+    )?;
+    raw.put_cf(
+        &raw.cf_handle(crate::canonical_store::rocksdb::SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_segment_index family is absent")?,
+        index_key,
+        index_row,
+    )?;
+    drop(raw);
+    drop(open_ready_sealed_store(&store_path)??);
+    Ok(())
+}
+
+/// Cold checkpoint admission refuses a segment file its index omits.
+///
+/// No writer could have promoted a file still awaiting its index row. A file
+/// that is not named like a segment is left alone.
+#[test]
+fn cold_checkpoint_admission_refuses_a_segment_file_its_index_omits() -> TestResult {
+    let temporary = TempDir::new()?;
+    let store_path = temporary.path().join("canonical");
+    let checkpoint_path = temporary.path().join("checkpoint");
+    let mut published = published_sealed_store(&store_path)?;
+    let admission = published.create_owner_checkpoint_physical(&checkpoint_path)?;
+    drop(published);
+
+    let unrelated = sealed_segment_file(&checkpoint_path, SettledSegmentKind::Shielded)?
+        .with_file_name("operator-notes.txt");
+    fs::write(&unrelated, b"not a segment")?;
+    for (kind, _) in SEGMENT_FORMATS {
+        let stray = segment_file_path(
+            &checkpoint_path,
+            kind,
+            BlockHeight::new(SETTLED_HEIGHT + 1),
+            BlockHeight::new(2 * SETTLED_HEIGHT),
+        )?;
+        fs::write(&stray, b"unindexed stride")?;
+        assert_not_indexed(
+            RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+                &checkpoint_path,
+                &admission,
+                RocksDbResourceBudget::for_local_tests(),
+            ),
+            &format!("cold checkpoint admission with an unindexed {kind:?} file"),
+            &stray,
+            (SETTLED_HEIGHT + 1, 2 * SETTLED_HEIGHT, Some(SETTLED_HEIGHT)),
+        )?;
+        fs::remove_file(&stray)?;
+    }
+    RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+        &checkpoint_path,
+        &admission,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
     Ok(())
 }

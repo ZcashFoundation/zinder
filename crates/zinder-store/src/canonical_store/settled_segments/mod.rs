@@ -4,6 +4,7 @@
 pub(crate) mod cache;
 pub(crate) mod deferred_payload_scan;
 pub(crate) mod file_container;
+pub(crate) mod index_coverage;
 pub(crate) mod layout;
 pub(super) mod page_cache;
 pub(crate) mod sealer;

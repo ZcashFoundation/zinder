@@ -41,6 +41,7 @@ use super::super::{
 use super::{
     ByteReader, SettledSegmentsError,
     cache::SettledSegmentReaderCache,
+    index_coverage::require_segment_files_indexed,
     layout::{
         CanonicalSegmentsManifest, SettledSegmentIndexEntry, SettledSegmentModules,
         read_segments_manifest, validate_contiguous_index_entries, write_segments_manifest_atomic,
@@ -1418,6 +1419,7 @@ pub(in crate::canonical_store) fn verify_cold_segments_and_manifest(
             ),
         });
     }
+    require_segment_files_indexed(store_root, &entries)?;
     let segment_cache = SettledSegmentReaderCache::with_admitted_corpus(store_root, &entries)?;
     verify_pinned_segments_into_cache(&entries, false, &segment_cache)?;
     Ok((entries, segment_cache))
@@ -3026,6 +3028,111 @@ mod tests {
                 "segments manifest entries (2) disagree with settled_segment_index (1)",
             ),
         )
+    }
+
+    /// Evidence path, stride start and end, and indexed-through height.
+    type RefusedStride = (std::path::PathBuf, u32, u32, Option<u32>);
+
+    fn refused_stride(
+        refusal: Result<(), CanonicalStoreError>,
+    ) -> Result<RefusedStride, Box<dyn std::error::Error>> {
+        match refusal {
+            Err(CanonicalStoreError::SealedSegmentNotIndexed {
+                path,
+                start_height,
+                end_height,
+                indexed_through,
+            }) => Ok((
+                path,
+                start_height.value(),
+                end_height.value(),
+                indexed_through.map(BlockHeight::value),
+            )),
+            other => Err(format!("expected SealedSegmentNotIndexed, got {other:?}").into()),
+        }
+    }
+
+    #[test]
+    fn manifest_witness_refuses_an_index_that_lost_a_recorded_stride() -> TestResult {
+        use super::super::index_coverage::SealedStrideWitness;
+
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        let entries = seeded_two_segment_store(dir.path(), &db, stored_all)?;
+        let witness = SealedStrideWitness::read(dir.path());
+        witness.require_indexed(dir.path(), &entries)?;
+
+        let index = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_segment_index family is absent")?;
+        db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        let shortened = read_all_settled_segment_entries(&db)?;
+        assert_eq!(shortened.len(), 1);
+        assert_eq!(read_sealed_tip(&db)?, Some(entries[0].end_block));
+        assert_eq!(
+            refused_stride(witness.require_indexed(dir.path(), &shortened))?,
+            (
+                dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME),
+                entries[1].start_height.value(),
+                entries[1].end_block.height.value(),
+                Some(entries[0].end_block.height.value()),
+            )
+        );
+
+        // A writer that crashed before rewriting the manifest leaves it
+        // behind the index, and an absent or unreadable manifest proves
+        // nothing: none of them refuses the index.
+        let behind =
+            CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, entries[..1].to_vec())?;
+        write_segments_manifest_atomic(dir.path(), &behind)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &entries)?;
+        let manifest = dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME);
+        std::fs::write(&manifest, b"{ not json")?;
+        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+        std::fs::remove_file(&manifest)?;
+        SealedStrideWitness::read(dir.path()).require_indexed(dir.path(), &shortened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cold_admission_refuses_segment_files_the_index_omits() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        let entries = seeded_two_segment_store(dir.path(), &db, stored_all)?;
+        let index = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_segment_index family is absent")?;
+        db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        // The manifest agrees with the shortened index; only the files remain.
+        sync_segments_manifest_from_db(&db, Network::ZcashRegtest)?;
+        let lost_shielded = SettledSegmentFilePaths::for_entry(dir.path(), &entries[1])?.shielded;
+        assert!(lost_shielded.is_file());
+        assert_eq!(
+            refused_stride(
+                verify_cold_segments_and_manifest(
+                    dir.path(),
+                    &db,
+                    Network::ZcashRegtest,
+                    stored_all
+                )
+                .map(drop)
+            )?,
+            (
+                lost_shielded,
+                entries[1].start_height.value(),
+                entries[1].end_block.height.value(),
+                Some(entries[0].end_block.height.value()),
+            )
+        );
+        Ok(())
     }
 
     #[test]

@@ -47,6 +47,7 @@ use super::{
     settled_segments::{
         cache::SettledSegmentReaderCache,
         deferred_payload_scan::{DeferredPayloadScan, DeferredPayloadScanHandle},
+        index_coverage::SealedStrideWitness,
         layout::SettledSegmentIndexEntry,
         sealer::{cleanup_stale_staging_files, cleanup_unreferenced_segment_files},
         snapshot::snapshot_pinned_segments,
@@ -1205,6 +1206,7 @@ impl RocksDbCanonicalStore {
             policy,
         )
         .requiring_light_client_proofs(light_client_proofs);
+        let witness = SealedStrideWitness::read(&path);
         let opened = open_canonical_admission_probe(&path, resource_budget)?;
         let (database_identity, control, manifest) =
             admit_open_store(&path, &opened.db, &expectation)?;
@@ -1217,6 +1219,7 @@ impl RocksDbCanonicalStore {
             .build_plan
             .admitted_stored_set(manifest.subtree_root_coverage);
         let entries = read_admitted_segment_entries(&opened.db, stored_set)?;
+        witness.require_indexed(&path, &entries)?;
         let cache = SettledSegmentReaderCache::with_admitted_corpus(&path, &entries)?;
         verify_probe_segments_into_cache(&database_identity, &entries, &cache)?;
         let ctx = SegmentStoreContext {
@@ -1612,8 +1615,13 @@ fn cleanup_primary_segments_and_build_cache(
     stored_set: super::CanonicalStoredSet,
     unvouched: UnvouchedPayloads,
 ) -> Result<AdmittedPrimarySegments, CanonicalStoreError> {
+    // Uncovered files may be crash residue, so the manifest, not the files,
+    // proves a lost index row. Check before cleanup and the manifest rewrite
+    // destroy that evidence.
+    let witness = SealedStrideWitness::read(store_path);
     cleanup_stale_staging_files(store_path)?;
     let entries = read_admitted_segment_entries(db, stored_set)?;
+    witness.require_indexed(store_path, &entries)?;
     cleanup_unreferenced_segment_files(store_path, &entries)?;
     let cache = SettledSegmentReaderCache::with_admitted_corpus(store_path, &entries)?;
     let database_identity =
