@@ -434,6 +434,7 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         order: HeightOrder,
         max_bytes: usize,
     ) -> Result<CompactBlockRangeRead, QueryError> {
+        validate_block_range(block_range, DEFAULT_MAX_COMPACT_BLOCK_RANGE)?;
         let chain_epoch = match self.current_chain_epoch() {
             Some(chain_epoch) => chain_epoch,
             None => self.hold_visible_tip_block().await?.0.chain_epoch,
