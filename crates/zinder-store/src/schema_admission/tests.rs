@@ -12,6 +12,7 @@ use crate::schema_admission::{
 };
 
 mod actor_inputs;
+mod defective_headers;
 
 type TestResult<T = ()> = Result<T, String>;
 

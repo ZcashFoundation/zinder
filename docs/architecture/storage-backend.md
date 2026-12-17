@@ -1083,8 +1083,22 @@ wallet schema, which admission never reads as a header. Stores written
 before the 1.0 baseline never start with the magic or carry a header row,
 so a 0.x store is `PreBaseline` even where it recorded schema 1.
 
+An engine classifies the record with `StoreContents::from_encoded_header`
+or `StoreContents::from_postgres_header_row`. A record whose magic or length
+is wrong names nothing and is `InvalidHeader` with that defect. A record
+whose frame is intact, and every PostgreSQL header row, is read field by
+field. When a field is defective, the record is `DefectiveHeader` with the
+first defect in identity, network, schema, floor order. It keeps each
+identity and network recognized on its own. For example, a row with
+schema 0 still names its lineage and network. Both report the
+`invalid_header` state with their `defect`. A `DefectiveHeader` also carries
+`identity` and `network`, each `null` when not recognized.
+`StoreHeader::decode` and `StoreHeader::from_postgres_row` report the same
+defect but keep no fields.
+
 The decision checks identity, network, journal and rebuild state, S, and F
-in that order, and only then lets the engine validate the admitted inventory
+in that order, reading the identity and network of a defective header as
+well as a valid one, and only then lets the engine validate the admitted inventory
 strictly. A binary built for schema B opens the store when `F <= B <= S` and
 nothing unfinished is recorded. When S is above B, the writer keeps the newer
 fields and leaves the header unchanged. Each engine numbers its schemas
@@ -1284,16 +1298,21 @@ never finishes it, refusing with `run_rebuild_schema` when the staged floor
 admits it and `STORE_NEWER_THAN_BINARY` otherwise.
 
 Both generations' identity and network are checked first, before readiness,
-journals, or schemas, so no role writes either generation beside a foreign
-one, and no actor builds a valid stage beside an active generation from
-another network. A staged generation is refused with
+journals, schemas, or any header defect, so no role writes either
+generation beside a foreign one, and no actor builds a valid stage beside an
+active generation from another network. A defective header that names
+another lineage or network is foreign in either generation, so a READY
+active generation never hides a foreign stage whose schema or floor is
+invalid. An unrecognized field names nothing and never makes a header
+foreign. A staged generation is refused with
 `REBUILD_REQUIRED` and `retire_staged_generation` when it has no usable
 header, an unreadable readiness record, any journal, or a schema not above
 the active one. On PostgreSQL a READY record is also refused. That refusal reaches every role whose admission depends on the
 staged generation, readers included, while roles the READY active
 generation admits keep serving. A staged generation beside an empty
 location or a canonical store is refused as `REBUILD_REQUIRED` with
-`rebuild_on_fresh_path`.
+`rebuild_on_fresh_path` unless either generation names another lineage or
+network.
 
 The engine projects `rebuild` from each generation's persisted readiness
 record, never from a separate flag. For a derived store it is `absent`
@@ -1409,8 +1428,8 @@ rebuilt in its place.
 | `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its interrupted promotion, whose S is above B, which F admits. | `run_rebuild_schema`: the writer built for that S finishes the rebuild or only the promotion. |
 | `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `REBUILD_REQUIRED` | Refused | A staged generation this binary depends on is damaged or contradicts the active one. | `retire_staged_generation` |
-| `STORE_IDENTITY_MISMATCH` | Refused | The header names another lineage. | `check_store_path` |
-| `CHAIN_EPOCH_NETWORK_MISMATCH` | Refused | The header names another network. | `check_store_path` |
+| `STORE_IDENTITY_MISMATCH` | Refused | Either generation's header, valid or defective, names another lineage. | `check_store_path` |
+| `CHAIN_EPOCH_NETWORK_MISMATCH` | Refused | Either generation's header, valid or defective, names another network. | `check_store_path` |
 | `STORE_NEWER_THAN_BINARY` | Refused | F, or a recorded step's floor, is above B. A READY active derived generation's F decides whatever is staged. | `use_compatible_binary` |
 | `INSUFFICIENT_SPACE` | Actor refuses blocked work | The reservation of the plan's measured steps, or of the measured rebuild, exceeds the actor's free space. | `free_space` |
 | `UPGRADE_INPUT_MISSING` | Actor refuses blocked work | A step or rebuild reads an input the actor lacks. | `provide_inputs` |

@@ -5,7 +5,10 @@ use serde::Serialize;
 use thiserror::Error;
 use zinder_core::Network;
 
-use super::header::{HeaderDefect, SchemaVersion, StoreHeader, StoreIdentity, serialize_network};
+use super::header::{
+    DefectiveHeader, HeaderDefect, HeaderFields, SchemaVersion, StoreHeader, StoreIdentity,
+    serialize_network,
+};
 use super::plan::{
     MigrationJournal, RebuildRequirements, RequiredInput, SchemaSupport, StepCompatibility,
     StoreEngine, UpgradePlan,
@@ -30,17 +33,69 @@ pub enum StoreContents {
     Empty,
     /// A decoded frozen header.
     Header(StoreHeader),
-    /// A header record that cannot be read.
+    /// A header record that cannot be read and of which no field is
+    /// recognized: its frame is broken, or the engine found no record where
+    /// one must exist.
     InvalidHeader {
         /// Why it cannot be read.
         defect: HeaderDefect,
     },
+    /// A header record whose frame is intact but whose fields cannot all be
+    /// admitted. Its recognized identity and network are checked like a
+    /// valid header's before any other fact, so a foreign store is refused
+    /// as foreign; otherwise it is refused like
+    /// [`Self::InvalidHeader`]. It reports the same `invalid_header` state,
+    /// with its `identity` and `network` beside the `defect`, each `null`
+    /// when not recognized.
+    #[serde(rename = "invalid_header")]
+    DefectiveHeader(DefectiveHeader),
     /// A recognized store written before the 1.0 baseline, which has no
     /// frozen header.
     PreBaseline,
     /// Something non-empty that is neither a Zinder header nor a recognized
     /// earlier store.
     Unrecognized,
+}
+
+impl StoreContents {
+    /// Classifies an encoded header record: [`Self::Header`] for a valid
+    /// one, [`Self::DefectiveHeader`] for an intact frame with a defective
+    /// field, keeping the fields recognized on their own, and
+    /// [`Self::InvalidHeader`] for a broken frame, of which nothing is
+    /// recognized. The defect is the one [`StoreHeader::decode`] reports.
+    #[must_use]
+    pub fn from_encoded_header(encoded: &[u8]) -> Self {
+        match HeaderFields::decode(encoded) {
+            Ok(fields) => Self::from_fields(fields),
+            Err(defect) => Self::InvalidHeader { defect },
+        }
+    }
+
+    /// Classifies a PostgreSQL 1.x header row, read as
+    /// [`StoreHeader::from_postgres_row`] reads it: [`Self::Header`] for a
+    /// valid row, and otherwise [`Self::DefectiveHeader`] with the
+    /// identity and network recognized on their own and the defect
+    /// [`StoreHeader::from_postgres_row`] reports.
+    #[must_use]
+    pub fn from_postgres_header_row(
+        identity: &str,
+        network: &str,
+        schema_version: i32,
+        compat_floor: i32,
+    ) -> Self {
+        Self::from_fields(HeaderFields::from_postgres_row(
+            identity,
+            network,
+            schema_version,
+            compat_floor,
+        ))
+    }
+
+    fn from_fields(fields: HeaderFields<'_>) -> Self {
+        fields
+            .parse()
+            .map_or_else(Self::DefectiveHeader, Self::Header)
+    }
 }
 
 /// The journal state an engine found beside the header.
@@ -373,6 +428,15 @@ impl AdmissionContext {
     }
 
     fn decide(&self, observation: StoreObservation) -> AdmissionDecision {
+        // Both generations' recognized identity and network are checked
+        // before any other fact, even in a defective header, so no role
+        // writes either generation beside a foreign one and no defect or
+        // READY active generation hides a foreign stage.
+        let mut generations = std::iter::once(observation.active).chain(observation.staged);
+        if let Some(foreign) = generations.find_map(|generation| self.foreign(generation.contents))
+        {
+            return foreign;
+        }
         let active = observation.active;
         let header = match active.contents {
             StoreContents::Header(header) => header,
@@ -398,18 +462,12 @@ impl AdmissionContext {
             StoreContents::InvalidHeader { defect } => {
                 return rebuild(RebuildCause::InvalidHeader { defect });
             }
+            StoreContents::DefectiveHeader(defective) => {
+                return rebuild(RebuildCause::InvalidHeader {
+                    defect: defective.defect(),
+                });
+            }
         };
-        if let Some(foreign) = self.foreign(header) {
-            return foreign;
-        }
-        // Both generations' identity and network are checked before any
-        // other fact, so no role writes either one beside a foreign store.
-        if let Some(StoreContents::Header(staged)) =
-            observation.staged.map(|staged| staged.contents)
-            && let Some(foreign) = self.foreign(staged)
-        {
-            return foreign;
-        }
         // Persisted state this binary cannot interpret stops every role
         // before any schema comparison or work.
         if active.rebuild == RebuildState::Unreadable {
@@ -428,20 +486,28 @@ impl AdmissionContext {
         }
     }
 
-    /// Refuses a header that names another lineage or network.
-    fn foreign(&self, header: StoreHeader) -> Option<AdmissionDecision> {
-        if header.identity() != self.support.identity() {
+    /// Refuses contents whose header, valid or defective, names another
+    /// lineage or network. A defective header's unrecognized fields name
+    /// nothing, so they never make it foreign.
+    fn foreign(&self, contents: StoreContents) -> Option<AdmissionDecision> {
+        let (identity, network) = match contents {
+            StoreContents::Header(header) => (Some(header.identity()), Some(header.network())),
+            StoreContents::DefectiveHeader(defective) => {
+                (defective.identity(), defective.network())
+            }
+            StoreContents::Empty
+            | StoreContents::InvalidHeader { .. }
+            | StoreContents::PreBaseline
+            | StoreContents::Unrecognized => return None,
+        };
+        if let Some(found) = identity.filter(|found| *found != self.support.identity()) {
             return Some(AdmissionDecision::Refused(
-                RefusalReason::StoreIdentityMismatch {
-                    found: header.identity(),
-                },
+                RefusalReason::StoreIdentityMismatch { found },
             ));
         }
-        (header.network() != self.network).then_some(AdmissionDecision::Refused(
-            RefusalReason::ChainEpochNetworkMismatch {
-                found: header.network(),
-            },
-        ))
+        network.filter(|found| *found != self.network).map(|found| {
+            AdmissionDecision::Refused(RefusalReason::ChainEpochNetworkMismatch { found })
+        })
     }
 
     /// The staged generation, or why it cannot be built on. Its identity
@@ -466,6 +532,11 @@ impl AdmissionContext {
             StoreContents::Unrecognized => return Err(RebuildCause::Unrecognized),
             StoreContents::InvalidHeader { defect } => {
                 return Err(RebuildCause::InvalidHeader { defect });
+            }
+            StoreContents::DefectiveHeader(defective) => {
+                return Err(RebuildCause::InvalidHeader {
+                    defect: defective.defect(),
+                });
             }
         };
         let ready = match (staged.rebuild, staged.journal) {

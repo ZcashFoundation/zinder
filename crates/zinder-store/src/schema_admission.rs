@@ -115,7 +115,9 @@ pub use assess::{
     RebuildCause, RebuildState, RefusalReason, Remedy, SchemaAssessment, SchemaWork, StoreContents,
     StoreObservation,
 };
-pub use header::{HeaderDefect, STORE_HEADER_MAGIC, SchemaVersion, StoreHeader, StoreIdentity};
+pub use header::{
+    DefectiveHeader, HeaderDefect, STORE_HEADER_MAGIC, SchemaVersion, StoreHeader, StoreIdentity,
+};
 pub use plan::{
     Estimate, MigrationJournal, MigrationStep, RebuildRequirements, RequiredInput, SchemaSupport,
     StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
