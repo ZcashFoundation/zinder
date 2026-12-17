@@ -68,7 +68,7 @@ impl StoreIdentity {
 
     /// Whether the store's writer rebuilds it from other stores instead of
     /// migrating it in place.
-    pub(crate) const fn is_derived(self) -> bool {
+    pub(super) const fn is_derived(self) -> bool {
         match self {
             Self::Canonical => false,
             Self::Wallet | Self::MaterializedViews => true,
@@ -97,6 +97,10 @@ pub enum HeaderDefect {
         /// Bytes found.
         found: usize,
     },
+    /// The bytes do not match the checksum stored with them, so no field can
+    /// be trusted. Only an engine that stores one reports this.
+    #[error("store header does not match its checksum")]
+    ChecksumMismatch,
     /// The identity is empty.
     #[error("store header has no identity")]
     MissingIdentity,

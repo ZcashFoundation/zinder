@@ -288,22 +288,6 @@ pub enum RocksDbWalletError {
         /// Failed admission invariant.
         reason: &'static str,
     },
-    /// A schema admission does not describe this wallet store, or the
-    /// store's column families do not match the admitted schema.
-    #[error("wallet RocksDB schema admission refused: {reason}")]
-    SchemaAdmission {
-        /// Why the admission does not apply.
-        reason: String,
-    },
-    /// The read-only schema probe could not read the store.
-    #[error("wallet RocksDB schema probe failed: {source}")]
-    SchemaProbe {
-        /// The probe failure. Its
-        /// [`is_transient_read_failure`](zinder_store::rocksdb_schema_probe::RocksDbSchemaProbeError::is_transient_read_failure)
-        /// tells the caller whether a bounded retry can help.
-        #[from]
-        source: zinder_store::rocksdb_schema_probe::RocksDbSchemaProbeError,
-    },
     /// Durable wallet bytes violate the clean version-1 contract.
     #[error(transparent)]
     Contract(#[from] WalletProjectionContractError),

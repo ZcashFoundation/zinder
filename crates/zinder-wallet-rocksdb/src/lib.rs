@@ -46,20 +46,6 @@ mod build_progress;
 mod error;
 mod projection_load;
 mod schema_probe;
-// The schema probe observes a `RocksDB` directory only where Unix file
-// identity exists, so its behavior suite runs there, and the refusal elsewhere.
-#[cfg(all(test, not(unix)))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe and inventory on throwaway stores they create"
-)]
-mod schema_probe_non_unix_tests;
-#[cfg(all(test, unix))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe and inventory on throwaway stores they create"
-)]
-mod schema_probe_tests;
 mod secondary;
 #[cfg(test)]
 mod serial_oracle;
@@ -75,7 +61,6 @@ pub use build::{
 };
 pub use error::RocksDbWalletError;
 pub use projection_load::address_transaction_sort_memory_bytes;
-pub use schema_probe::WalletSchemaInventory;
 pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
 pub use store::{
     RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,

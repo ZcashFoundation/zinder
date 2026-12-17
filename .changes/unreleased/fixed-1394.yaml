@@ -1,7 +1,0 @@
-kind: fixed
-body: If a RocksDB store or its parent directory is moved or removed before a bounded read-only probe opens it, the probe now fails without recreating the missing directories. This covers readiness and admission checks for canonical, wallet, and materialized-view stores, including wallet recovery checkpoints and unpublished wallet builds. No migration or additional downtime is required. To roll back, redeploy the previous binary.
-time: 2026-12-17T05:15:34Z
-custom:
-    Bump: patch
-    PR: "1394"
-    Upgrade: compatible
