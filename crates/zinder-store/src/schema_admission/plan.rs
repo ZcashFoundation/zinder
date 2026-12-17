@@ -3,7 +3,10 @@
 //! A declared step is a blocking schema transition by default: it holds the
 //! store exclusively, and readers wait until it finishes. A step declared
 //! [`StepCompatibility::Online`] still fences new opens, but a reader already
-//! serving the step's source keeps serving while it runs. A backfill that
+//! serving the step's source keeps serving while it runs. A reader serves
+//! through a later step only if it is admitted again at that step's source,
+//! so a plan's [`UpgradePlan::downtime_seconds`] counts every step after an
+//! online first step. A backfill that
 //! runs under supervision on an already admitted schema is not a step and
 //! records no journal here.
 
@@ -274,9 +277,9 @@ impl MigrationStep {
     }
 
     /// Sets the step's elapsed time measured for this store. New opens wait
-    /// for the whole of it whatever the step's class; it counts toward the
-    /// plan's [`UpgradePlan::downtime_seconds`] only for a blocking step. It
-    /// never changes who performs the step.
+    /// for the whole of it whatever the step's class. It counts toward the
+    /// plan's [`UpgradePlan::downtime_seconds`] unless the step is the
+    /// plan's online first step. It never changes who performs the step.
     #[must_use]
     pub const fn with_duration_seconds(mut self, duration_seconds: Estimate) -> Self {
         self.duration_seconds = duration_seconds;
@@ -547,20 +550,49 @@ impl UpgradePlan {
             .sum()
     }
 
-    /// Returns how long readers already serving the source are interrupted:
-    /// the sum of the blocking steps' elapsed times, unknown if any blocking
-    /// step's is. An online step interrupts no serving reader, so a plan of
-    /// online steps reports zero even when they are unmeasured. New opens
-    /// wait throughout every step, online or not; each step's own elapsed
-    /// estimate stays in [`Self::steps`].
+    /// Returns a conservative bound on how long the migration steps
+    /// interrupt a reader already admitted at [`Self::source`] whose binary
+    /// [`Self::target_compat_floor`] still admits: the sum of the counted
+    /// steps' elapsed times.
+    ///
+    /// An online first step is not counted, because such a reader keeps
+    /// serving the unchanged source while it runs. Every later step is
+    /// counted, online or not: the header changes when a step finishes, and
+    /// a reader that misses the journal-free gap before the next step, or
+    /// that is already waiting, no longer holds an admission at that step's
+    /// source and waits through it. The bound is unknown when any counted
+    /// step is unmeasured or the sum exceeds `u64::MAX`; an unmeasured
+    /// online first step leaves it known, so a single online step reports
+    /// zero.
+    ///
+    /// The bound covers only the steps' own elapsed times. It excludes the
+    /// time before the actor starts, between steps, and before a waiting
+    /// reader assesses again, including scheduling and retry delays. A
+    /// reader whose binary the target floor excludes is refused once the
+    /// step that raises the floor is recorded, and serves again only
+    /// through a compatible binary, so the bound promises it no return.
+    /// New opens wait through every step whatever its class; each step's
+    /// own estimate stays in [`Self::steps`].
+    ///
+    /// A plan that [`Self::resumes`] a journal starts at the header the
+    /// journal was recorded on, so it is bounded as a fresh plan from that
+    /// header: a recorded online step is excluded, and the time readers
+    /// already waited is not part of the bound. The estimate is the
+    /// recorded step's full elapsed time, not the remainder its progress
+    /// suggests.
     #[must_use]
     pub fn downtime_seconds(&self) -> Estimate {
+        let skipped = self.steps.first().map_or(0, |first| {
+            usize::from(first.compatibility == StepCompatibility::Online)
+        });
         self.steps
             .iter()
-            .filter(|step| step.compatibility == StepCompatibility::Blocking)
-            .fold(Estimate::AtMost(0), |total, step| {
-                total.plus(step.duration_seconds)
+            .skip(skipped)
+            .try_fold(0_u64, |total, step| match step.duration_seconds {
+                Estimate::AtMost(seconds) => total.checked_add(seconds),
+                Estimate::Unknown => None,
             })
+            .map_or(Estimate::Unknown, Estimate::AtMost)
     }
 
     /// Returns every input any step reads, without repeats.

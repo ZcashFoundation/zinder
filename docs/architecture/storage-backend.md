@@ -1353,10 +1353,25 @@ same way, and an unmeasured rebuild never blocks on space. The check is
 exact for any sum, and a sum above `u64::MAX` reports `u64::MAX`.
 A duration never changes the actor. Each step reports its own
 `duration_seconds`, its elapsed time, and new opens wait through every
-step. A plan's `downtime_seconds` is how long readers already serving the
-source are interrupted: the sum of its blocking steps' durations, unknown
-when any blocking step's is unknown, and zero for a plan of online steps,
-measured or not. Free space and inputs are measured by the
+step. A plan's `downtime_seconds` is a conservative bound on how long the
+steps interrupt a reader already admitted at the plan's source whose binary
+the plan's target floor still admits. It is the sum of every step's
+duration except an online first step's, and it is unknown when any counted
+step is unmeasured or the sum exceeds `u64::MAX`. A plan with a single
+online step reports zero. Later online steps count because the header
+changes when each step finishes: a reader that misses the journal-free gap
+before the next step, or that is still waiting, no longer holds an
+admission at that step's source, so it waits through the step. A plan that
+resumes a journal is bounded from the header the journal was recorded on,
+with the recorded step's full duration. The bound excludes time before and
+between steps and the delay before a waiting reader assesses again,
+including scheduling and retries. A reader whose binary a raised floor
+excludes is refused with `use_compatible_binary` and serves again only
+through a compatible binary, so the bound promises it no return. The
+policy for which forward steps a 1.x release ships, and so which steps
+this bound describes, is
+[ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) decision 9.
+Free space and inputs are measured by the
 assessing process and bind only the actor. When the acting process lacks
 space or an input, it refuses with `INSUFFICIENT_SPACE` or
 `UPGRADE_INPUT_MISSING`, while other roles keep waiting with the store's

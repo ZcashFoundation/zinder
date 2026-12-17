@@ -2948,78 +2948,459 @@ fn an_online_journal_that_changes_the_floor_is_refused() -> TestResult {
     Ok(())
 }
 
-/// A plan's downtime is how long readers already serving the source are
-/// interrupted: only its blocking steps count.
-///
-/// Every step keeps its own elapsed estimate, because new opens wait
-/// through all of them.
-#[test]
-fn downtime_counts_only_blocking_steps() -> TestResult {
-    let online = |from, to, floor| -> TestResult<MigrationStep> {
-        Ok(step(from, to, floor)?.with_compatibility(StepCompatibility::Online))
-    };
-    let plan = |steps: Vec<MigrationStep>| -> TestResult<UpgradePlan> {
-        let binary = support(StoreEngine::RocksDb, StoreIdentity::Canonical, 3, 1, steps)?;
-        performed_plan(
-            assess(&AdmissionContext::new(binary, NETWORK), canonical(1, 1)?)
-                .disposition(AdmissionRole::Writer),
-        )
-    };
+fn online_step(from: u16, to: u16, floor: u16) -> TestResult<MigrationStep> {
+    Ok(step(from, to, floor)?.with_compatibility(StepCompatibility::Online))
+}
+
+/// The role that performs a canonical upgrade on `engine`.
+const fn upgrade_actor(engine: StoreEngine) -> AdmissionRole {
+    match engine {
+        StoreEngine::RocksDb => AdmissionRole::Writer,
+        StoreEngine::Postgres => AdmissionRole::SchemaOwner,
+    }
+}
+
+/// The plan the actor of a binary at `binary` with floor `floor` performs
+/// from `observation`.
+fn actor_plan(
+    engine: StoreEngine,
+    binary: u16,
+    floor: u16,
+    steps: Vec<MigrationStep>,
+    observation: StoreObservation,
+) -> TestResult<UpgradePlan> {
+    let context = AdmissionContext::new(
+        support(engine, StoreIdentity::Canonical, binary, floor, steps)?,
+        NETWORK,
+    );
+    performed_plan(
+        context
+            .assess(observation)
+            .disposition(upgrade_actor(engine)),
+    )
+}
+
+/// Plans of measured steps in each order, as `(binary schema, steps,
+/// downtime)`, that a store at schema 1 and floor 1 upgrades through.
+fn downtime_cases() -> TestResult<Vec<(u16, Vec<MigrationStep>, Estimate)>> {
     let seconds = Estimate::AtMost;
-    for (steps, downtime) in [
+    Ok(vec![
+        // all online, 1 -> 2 -> 3: only the first step is excluded
         (
+            3,
+            vec![
+                online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
+            ],
+            seconds(20),
+        ),
+        // blocking then online: the online step still counts
+        (
+            3,
             vec![
                 step(1, 2, 1)?.with_duration_seconds(seconds(10)),
-                online(2, 3, 1)?.with_duration_seconds(seconds(20)),
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
             ],
-            seconds(10),
+            seconds(30),
+        ),
+        // online then blocking
+        (
+            3,
+            vec![
+                online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                step(2, 3, 1)?.with_duration_seconds(seconds(20)),
+            ],
+            seconds(20),
         ),
         (
+            3,
             vec![
                 step(1, 2, 1)?.with_duration_seconds(seconds(10)),
                 step(2, 3, 1)?.with_duration_seconds(seconds(20)),
             ],
             seconds(30),
         ),
+    ])
+}
+
+/// Plans whose bound depends on which steps are measured, as in
+/// [`downtime_cases`].
+fn downtime_estimate_cases() -> TestResult<Vec<(u16, Vec<MigrationStep>, Estimate)>> {
+    let seconds = Estimate::AtMost;
+    Ok(vec![
+        // an unmeasured online first step is excluded, not unknown
         (
+            3,
             vec![
-                step(1, 2, 1)?,
-                online(2, 3, 1)?.with_duration_seconds(seconds(20)),
+                online_step(1, 2, 1)?,
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
+            ],
+            seconds(20),
+        ),
+        // an unmeasured later online step is counted, so unknown
+        (
+            3,
+            vec![
+                online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                online_step(2, 3, 1)?,
             ],
             Estimate::Unknown,
         ),
+        // an unmeasured blocking first step
         (
+            3,
             vec![
-                step(1, 2, 1)?.with_duration_seconds(seconds(10)),
-                online(2, 3, 1)?,
+                step(1, 2, 1)?,
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
             ],
+            Estimate::Unknown,
+        ),
+        // a sum past u64::MAX is unknown, never saturated
+        (
+            3,
+            vec![
+                step(1, 2, 1)?.with_duration_seconds(seconds(u64::MAX)),
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(1)),
+            ],
+            Estimate::Unknown,
+        ),
+        // an excluded first step cannot overflow the bound
+        (
+            4,
+            vec![
+                online_step(1, 2, 1)?.with_duration_seconds(seconds(u64::MAX)),
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(1)),
+                step(3, 4, 1)?.with_duration_seconds(seconds(2)),
+            ],
+            seconds(3),
+        ),
+        // a single online step, measured or not
+        (2, vec![online_step(1, 2, 1)?], seconds(0)),
+        (
+            2,
+            vec![online_step(1, 2, 1)?.with_duration_seconds(seconds(10))],
+            seconds(0),
+        ),
+        (
+            2,
+            vec![step(1, 2, 1)?.with_duration_seconds(seconds(10))],
             seconds(10),
         ),
-        (vec![online(1, 2, 1)?, online(2, 3, 1)?], seconds(0)),
-    ] {
-        let found = plan(steps.clone())?;
-        assert_eq!(found.downtime_seconds(), downtime, "{steps:?}");
-        assert_eq!(found.steps(), steps.as_slice());
-    }
+    ])
+}
 
-    let online_only = AdmissionContext::new(
-        support(
-            StoreEngine::RocksDb,
+/// A plan's downtime bounds how long a reader already admitted at its
+/// source, whose binary the target still admits, is interrupted.
+///
+/// An online first step interrupts no such reader. Every later step counts,
+/// online or not, because a reader that missed the journal-free gap after
+/// an earlier step, or that was already waiting, cannot keep serving
+/// through it. An unmeasured counted step, or a sum past `u64::MAX`, leaves
+/// the bound unknown, and every step keeps its own elapsed estimate.
+#[test]
+fn downtime_bounds_every_step_after_an_online_first_step() -> TestResult {
+    let mut cases = downtime_cases()?;
+    cases.extend(downtime_estimate_cases()?);
+    for engine in ENGINES {
+        for (binary, steps, downtime) in &cases {
+            let found = actor_plan(
+                engine,
+                *binary,
+                1,
+                steps.clone(),
+                StoreObservation::new(canonical(1, 1)?),
+            )?;
+            assert_eq!(found.downtime_seconds(), *downtime, "{engine:?} {steps:?}");
+            assert_eq!(found.steps(), steps.as_slice(), "{engine:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A reader that misses the gap between online steps waits through the
+/// later one.
+///
+/// In an all-online 1 -> 2 -> 3 plan, a schema-1 reader keeps serving the
+/// second step only if it refreshed its admission during the journal-free
+/// gap after the first. One that missed the gap waits through the second
+/// step, which is why the plan's downtime counts it.
+#[test]
+fn a_reader_that_misses_the_gap_waits_through_a_later_online_step() -> TestResult {
+    let seconds = Estimate::AtMost;
+    for engine in ENGINES {
+        let steps = vec![
+            online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+            online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
+        ];
+        let plan = actor_plan(engine, 3, 1, steps, StoreObservation::new(canonical(1, 1)?))?;
+        assert_eq!(plan.downtime_seconds(), seconds(20), "{engine:?}");
+        let reader = SchemaSupport::baseline(engine, StoreIdentity::Canonical);
+        for context in engine_contexts(&reader, engine) {
+            let admitted = serving_admission(&context, canonical(1, 1)?)?;
+
+            let first = context.assess(journaled(canonical(1, 1)?, online_journal(1, 2, 1)?));
+            assert_eq!(
+                first.serving_reader_disposition(admitted),
+                Disposition::Open(admitted),
+                "{engine:?}: the first online step interrupts no serving reader"
+            );
+            assert_eq!(
+                first.disposition(AdmissionRole::Reader),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{engine:?}: a new open waits"
+            );
+
+            // The gap between the steps records no journal. A reader that
+            // assesses here is admitted again at the new header.
+            let gap = context.assess(StoreObservation::new(canonical(2, 1)?));
+            let refreshed = serving_admission(&context, canonical(2, 1)?)?;
+            assert_eq!(
+                gap.serving_reader_disposition(admitted),
+                Disposition::Open(refreshed),
+                "{engine:?}"
+            );
+
+            let second = context.assess(journaled(canonical(2, 1)?, online_journal(2, 3, 1)?));
+            assert_eq!(
+                second.serving_reader_disposition(refreshed),
+                Disposition::Open(refreshed),
+                "{engine:?}: the refreshed reader keeps serving"
+            );
+            assert_eq!(
+                second.serving_reader_disposition(admitted),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{engine:?}: the reader that missed the gap waits"
+            );
+
+            let finished = serving_admission(&context, canonical(3, 1)?)?;
+            assert_eq!(
+                context
+                    .assess(StoreObservation::new(canonical(3, 1)?))
+                    .serving_reader_disposition(admitted),
+                Disposition::Open(finished),
+                "{engine:?}: the target admits the reader again"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Blocking and online steps in either order interrupt serving readers.
+///
+/// A blocking step interrupts every reader, and a reader still waiting when
+/// it finishes may also wait through a following online step. After an
+/// online first step, a later blocking step interrupts even a refreshed
+/// reader.
+#[test]
+fn blocking_and_online_steps_interrupt_serving_readers_in_sequence() -> TestResult {
+    for engine in ENGINES {
+        let reader = SchemaSupport::baseline(engine, StoreIdentity::Canonical);
+        for context in engine_contexts(&reader, engine) {
+            let admitted = serving_admission(&context, canonical(1, 1)?)?;
+            // blocking 1 -> 2, then online 2 -> 3
+            assert_eq!(
+                context
+                    .assess(journaled(canonical(1, 1)?, journal(1, 2, 1)?))
+                    .serving_reader_disposition(admitted),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{engine:?}: the blocking step interrupts the reader"
+            );
+            assert_eq!(
+                context
+                    .assess(journaled(canonical(2, 1)?, online_journal(2, 3, 1)?))
+                    .serving_reader_disposition(admitted),
+                Disposition::Wait(ReasonCode::MigrationInProgress),
+                "{engine:?}: a reader still waiting misses the online step"
+            );
+
+            // online 1 -> 2, then blocking 2 -> 3
+            let refreshed = serving_admission(&context, canonical(2, 1)?)?;
+            for holder in [admitted, refreshed] {
+                assert_eq!(
+                    context
+                        .assess(journaled(canonical(2, 1)?, journal(2, 3, 1)?))
+                        .serving_reader_disposition(holder),
+                    Disposition::Wait(ReasonCode::MigrationInProgress),
+                    "{engine:?} {holder:?}: the blocking step interrupts every reader"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The bound covers only readers the target still admits.
+///
+/// Two readers serve the plan's source: B1 at schema 1, which a floor of
+/// 2 excludes, and B2 at schema 2, which it admits. Both keep serving the
+/// first, online step. The blocking step that raises the floor refuses B1
+/// with `use_compatible_binary`, and so does the target, so the plan's
+/// downtime promises B1 no return. B2 waits through that step and returns
+/// at the target.
+#[test]
+fn downtime_excludes_readers_a_raised_floor_refuses() -> TestResult {
+    let seconds = Estimate::AtMost;
+    for engine in ENGINES {
+        let plan = actor_plan(
+            engine,
+            4,
+            2,
+            vec![
+                step(1, 2, 1)?,
+                online_step(2, 3, 1)?.with_duration_seconds(seconds(10)),
+                step(3, 4, 2)?.with_duration_seconds(seconds(20)),
+            ],
+            StoreObservation::new(canonical(2, 1)?),
+        )?;
+        assert_eq!(plan.target_compat_floor(), schema(2));
+        assert_eq!(plan.downtime_seconds(), seconds(20), "{engine:?}");
+
+        let b1 = SchemaSupport::baseline(engine, StoreIdentity::Canonical);
+        let b2 = support(
+            engine,
             StoreIdentity::Canonical,
             2,
             1,
-            vec![online(1, 2, 1)?],
-        )?,
-        NETWORK,
-    );
-    let document = json(&assess(&online_only, canonical(1, 1)?))?;
-    assert!(
-        document.contains(concat!(
-            r#""compatibility":"online","space_bytes":null,"duration_seconds":null,"#,
-            r#""required_inputs":[]}],"space_bytes":null,"downtime_seconds":0,"#
-        )),
-        "{document}"
-    );
+            vec![online_step(1, 2, 1)?],
+        )?;
+        let online = journaled(canonical(2, 1)?, online_journal(2, 3, 1)?);
+        let raising = journaled(canonical(3, 1)?, journal(3, 4, 2)?);
+        let target = StoreObservation::new(canonical(4, 2)?);
+        for (reader, excluded) in [(&b1, true), (&b2, false)] {
+            for context in engine_contexts(reader, engine) {
+                let admitted = serving_admission(&context, canonical(2, 1)?)?;
+                assert_eq!(
+                    context.assess(online).serving_reader_disposition(admitted),
+                    Disposition::Open(admitted),
+                    "{engine:?} {admitted:?}: the online step interrupts no serving reader"
+                );
+                let during = context.assess(raising).serving_reader_disposition(admitted);
+                let after = context.assess(target).serving_reader_disposition(admitted);
+                if excluded {
+                    for disposition in [&during, &after] {
+                        assert_eq!(
+                            refusal(disposition).map(RefusalReason::remedy),
+                            Some(Remedy::UseCompatibleBinary),
+                            "{engine:?}: {disposition:?}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        during,
+                        Disposition::Wait(ReasonCode::MigrationInProgress),
+                        "{engine:?}"
+                    );
+                    let returned = serving_admission(&context, canonical(4, 2)?)?;
+                    assert_eq!(after, Disposition::Open(returned), "{engine:?}");
+                    assert_eq!(returned.binary_schema(), schema(2));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A plan is bounded from its own source. A plan that resumes a recorded
+/// online step excludes that step, as a fresh plan from the same header
+/// does, and counts the steps after it.
+#[test]
+fn a_resumed_plan_bounds_downtime_from_its_source() -> TestResult {
+    let seconds = Estimate::AtMost;
+    for engine in ENGINES {
+        let steps = vec![
+            step(1, 2, 1)?.with_duration_seconds(seconds(5)),
+            online_step(2, 3, 1)?.with_duration_seconds(seconds(10)),
+            online_step(3, 4, 1)?.with_duration_seconds(seconds(20)),
+        ];
+        let from_start = actor_plan(
+            engine,
+            4,
+            1,
+            steps.clone(),
+            StoreObservation::new(canonical(1, 1)?),
+        )?;
+        assert_eq!(from_start.downtime_seconds(), seconds(35), "{engine:?}");
+        let resumed = actor_plan(
+            engine,
+            4,
+            1,
+            steps.clone(),
+            journaled(canonical(2, 1)?, online_journal(2, 3, 1)?),
+        )?;
+        assert_eq!(resumed.resumes(), Some(online_journal(2, 3, 1)?));
+        assert_eq!(resumed.source(), header(StoreIdentity::Canonical, 2, 1)?);
+        assert_eq!(resumed.downtime_seconds(), seconds(20), "{engine:?}");
+        let fresh = actor_plan(engine, 4, 1, steps, StoreObservation::new(canonical(2, 1)?))?;
+        assert_eq!(fresh.downtime_seconds(), resumed.downtime_seconds());
+    }
+    Ok(())
+}
+
+/// The status document keeps the plan's shape on both engines: each step
+/// reports its own `duration_seconds`, and `downtime_seconds` is the
+/// bound, `null` when unknown.
+#[test]
+fn the_status_document_reports_the_downtime_bound() -> TestResult {
+    let seconds = Estimate::AtMost;
+    for engine in ENGINES {
+        for (steps, expected) in [
+            (
+                vec![
+                    online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                    online_step(2, 3, 1)?.with_duration_seconds(seconds(20)),
+                ],
+                concat!(
+                    r#""compatibility":"online","space_bytes":null,"duration_seconds":20,"#,
+                    r#""required_inputs":[]}],"space_bytes":null,"downtime_seconds":20,"#,
+                    r#""required_inputs":[]}"#,
+                ),
+            ),
+            (
+                vec![
+                    online_step(1, 2, 1)?.with_duration_seconds(seconds(10)),
+                    online_step(2, 3, 1)?,
+                ],
+                concat!(
+                    r#""compatibility":"online","space_bytes":null,"duration_seconds":null,"#,
+                    r#""required_inputs":[]}],"space_bytes":null,"downtime_seconds":null,"#,
+                    r#""required_inputs":[]}"#,
+                ),
+            ),
+            (
+                vec![online_step(1, 2, 1)?, online_step(2, 3, 1)?],
+                concat!(
+                    r#""compatibility":"online","space_bytes":null,"duration_seconds":null,"#,
+                    r#""required_inputs":[]}],"space_bytes":null,"downtime_seconds":null,"#,
+                    r#""required_inputs":[]}"#,
+                ),
+            ),
+        ] {
+            let context = AdmissionContext::new(
+                support(engine, StoreIdentity::Canonical, 3, 1, steps)?,
+                NETWORK,
+            );
+            let document = json(&assess(&context, canonical(1, 1)?))?;
+            assert!(document.contains(expected), "{engine:?}: {document}");
+        }
+        let single = AdmissionContext::new(
+            support(
+                engine,
+                StoreIdentity::Canonical,
+                2,
+                1,
+                vec![online_step(1, 2, 1)?],
+            )?,
+            NETWORK,
+        );
+        let document = json(&assess(&single, canonical(1, 1)?))?;
+        assert!(
+            document.contains(concat!(
+                r#""compatibility":"online","space_bytes":null,"duration_seconds":null,"#,
+                r#""required_inputs":[]}],"space_bytes":null,"downtime_seconds":0,"#
+            )),
+            "{engine:?}: {document}"
+        );
+    }
     Ok(())
 }
 
