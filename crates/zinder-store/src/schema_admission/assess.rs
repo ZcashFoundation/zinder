@@ -1709,6 +1709,13 @@ pub enum SchemaWork {
     /// The same [`SourceEvidence`] rules decide each check, so any check
     /// whose standing is not current switches nothing.
     ///
+    /// On PostgreSQL another writer can still commit to the READY active
+    /// generation, so the switching transaction takes that generation's
+    /// writer fence before it reads its position or rows, and holds it
+    /// through its commit. It compares retained consumer history under that
+    /// fence, before it takes the source fence below, so the source fence
+    /// covers only checks of bounded size.
+    ///
     /// The derived writer's own guards do not protect the source checks:
     /// the canonical writer can commit between those checks and the
     /// switch's commit. An ordinary append moves the source's tip, which
