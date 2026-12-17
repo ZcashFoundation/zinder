@@ -64,6 +64,61 @@ async fn absent_rows_read_as_absent_under_a_backend_statement_timeout() -> Resul
     env.cleanup().await
 }
 
+/// The attestation is read with the store's admitted schedule revision, so a
+/// reader can tell that a writer admitted a schedule revision at an unchanged
+/// tip after a serving snapshot was taken.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_attestation_is_read_with_the_admitted_schedule_revision() -> Result<()> {
+    let env = PostgresTestEnv::setup("freshness_schedule_revision").await?;
+    let mut writer = build_fee_test_writer(&env).await?;
+    let activations = sample_regtest_upgrade_activations();
+    let (reader, _, _) =
+        PostgresCanonicalReader::open(env.reader_config(activations.network(), false)).await?;
+    let mempool = reader.mempool_reader();
+    let published = writer
+        .writer_freshness_publisher()
+        .publish(
+            &attestation(
+                ChainFreshnessState::Current,
+                None,
+                UpstreamHeights::default(),
+            ),
+            Duration::ZERO,
+        )
+        .await?;
+    assert!(published, "the lease holder publishes");
+    let admitted = mempool
+        .writer_attestation()
+        .await?
+        .ok_or_else(|| eyre!("the published attestation was not read"))?;
+
+    let mut entries = activations.activations().to_vec();
+    let last = entries
+        .last_mut()
+        .filter(|upgrade| upgrade.activation_height > BlockHeight::new(2))
+        .ok_or_else(|| eyre!("the last upgrade must activate above the tip"))?;
+    last.activation_height = BlockHeight::new(last.activation_height.value() + 1);
+    writer
+        .admit_network_upgrade_schedule(&NetworkUpgradeActivations::new(
+            activations.network(),
+            entries,
+        )?)
+        .await?;
+    let revised = mempool
+        .writer_attestation()
+        .await?
+        .ok_or_else(|| eyre!("the attestation was not read after the revision"))?;
+
+    assert_eq!(
+        revised.network_upgrade_schedule_revision,
+        admitted.network_upgrade_schedule_revision + 1
+    );
+    assert_eq!(revised.freshness.state, admitted.freshness.state);
+    writer.release_lease().await?;
+    env.cleanup().await
+}
+
 /// A store created before `writer_freshness` gains the table from a writer
 /// that may create tables in its schema.
 ///

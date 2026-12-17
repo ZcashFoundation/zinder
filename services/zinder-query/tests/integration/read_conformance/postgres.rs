@@ -613,6 +613,9 @@ impl WriterAttestation for PostgresWriterFreshnessPublisher {
         ensure!(published, "the writer's lease refused its attestation");
         Ok(())
     }
+
+    /// The store reports the revision it holds with each attestation read.
+    fn report_schedule_revision(&self, _revision: Option<u64>) {}
 }
 
 impl FollowHarness for PostgresReaderHarness {

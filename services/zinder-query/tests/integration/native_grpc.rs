@@ -2946,6 +2946,7 @@ impl IngestControl for StaticIngestControl {
             upstream_not_ready: None,
             reorg_window_exceeded: None,
             freshness: None,
+            network_upgrade_schedule_revision: None,
         }))
     }
 

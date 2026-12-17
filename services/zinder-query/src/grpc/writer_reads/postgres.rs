@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tonic_types::ErrorDetails;
-use zinder_core::{ChainEpoch, ChainEpochId, ChainFreshness, TransactionId};
+use zinder_core::{ChainEpoch, ChainEpochId, TransactionId};
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, PostgresMempoolEventPage, PostgresMempoolReader,
     PostgresMempoolSnapshotPage, PostgresMempoolTransactionLookup, PostgresStoreError,
@@ -32,8 +32,8 @@ use zinder_store::{
 
 use super::MempoolEventMessages;
 use crate::{
-    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, grpc::status_from_query_error,
-    postgres_serving_readers::map_shared_postgres_store_error,
+    PostgresMempoolEventFeed, PostgresMempoolFeedError, QueryError, WriterAttestation,
+    grpc::status_from_query_error, postgres_serving_readers::map_shared_postgres_store_error,
 };
 
 /// The `MempoolSnapshot` page size for a request that names none, as
@@ -69,7 +69,7 @@ pub struct PostgresLiveMempool {
 /// [`FRESHNESS_REUSE`] with its age advanced by the reader's monotonic clock.
 #[derive(Clone, Copy, Debug)]
 struct CachedFreshness {
-    freshness: ChainFreshness,
+    attestation: WriterAttestation,
     read_at: Instant,
 }
 
@@ -101,29 +101,33 @@ impl PostgresLiveMempool {
     }
 
     /// Reads the writer's freshness attestation from the writer's table,
-    /// aged by the database clock.
+    /// aged by the database clock, with the schedule revision the store held
+    /// in the same statement.
     ///
     /// Responses within [`FRESHNESS_REUSE`] of one read share it, with the
     /// time since the read added to its age. A failed read or a store whose
-    /// writer has published nothing returns [`ChainFreshness::unknown`].
-    pub(super) async fn writer_freshness(&self) -> ChainFreshness {
+    /// writer has published nothing returns [`WriterAttestation::unknown`].
+    pub(super) async fn writer_attestation(&self) -> WriterAttestation {
         if let Some(cached) = *self.freshness.lock()
             && cached.read_at.elapsed() < FRESHNESS_REUSE
         {
             return aged(cached);
         }
-        let freshness = match self.reader.writer_freshness().await {
-            Ok(Some(freshness)) => freshness,
-            Ok(None) => ChainFreshness::unknown(),
+        let attestation = match self.reader.writer_attestation().await {
+            Ok(Some(read)) => WriterAttestation {
+                freshness: read.freshness,
+                network_upgrade_schedule_revision: Some(read.network_upgrade_schedule_revision),
+            },
+            Ok(None) => WriterAttestation::unknown(),
             Err(error) => {
                 tracing::debug!(%error, "could not read postgres writer freshness");
-                ChainFreshness::unknown()
+                WriterAttestation::unknown()
             }
         };
         // The database aged the attestation when the statement ran, so only
         // time after the read returns adds to it.
         let cached = CachedFreshness {
-            freshness,
+            attestation,
             read_at: Instant::now(),
         };
         *self.freshness.lock() = Some(cached);
@@ -440,10 +444,11 @@ where
 
 /// Returns the cached attestation with the time since its read added to its
 /// age.
-fn aged(cached: CachedFreshness) -> ChainFreshness {
-    let mut freshness = cached.freshness;
-    freshness.age = freshness
+fn aged(cached: CachedFreshness) -> WriterAttestation {
+    let mut attestation = cached.attestation;
+    attestation.freshness.age = attestation
+        .freshness
         .age
         .map(|age| age.saturating_add(cached.read_at.elapsed()));
-    freshness
+    attestation
 }

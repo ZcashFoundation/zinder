@@ -206,6 +206,8 @@ fn validate_transparent_history_cursor_key(
 }
 
 #[cfg(test)]
+mod schedule_attestation_tests;
+#[cfg(test)]
 mod subtree_root_tests;
 
 mod compact_witnesses;
@@ -1639,6 +1641,10 @@ where
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError> {
         fn schedule_of(pair: &WalletServingReadPair) -> NetworkUpgradeSchedule {
             NetworkUpgradeSchedule {
+                schedule_revision: pair
+                    .canonical()
+                    .network_upgrade_schedule()
+                    .map(zinder_store::CanonicalActivationSchedule::revision),
                 chain_epoch: pair.chain_epoch(),
                 activations: pair.network_upgrade_activations().clone(),
             }
@@ -4189,13 +4195,18 @@ mod tree_state_replay_limit_tests {
             let query = query.clone();
             async move { query.network_upgrade_schedule().await }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Publish only once the read captured the stale pair, so it reaches
+        // the replacement through recovery rather than by capturing it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !stale_pair.is_observed_for_epoch_pin() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the schedule read never captured the stale pair")?;
         slot.publish_for_test(Arc::clone(&replacement_pair));
         let schedule = reading.await??;
 
-        // The read captured the stale pair first, so it reached the
-        // replacement through recovery.
-        assert!(stale_pair.is_observed_for_epoch_pin());
         assert_eq!(schedule.chain_epoch, replacement_pair.chain_epoch());
         assert!(replacement_pair.is_observed_for_epoch_pin());
         slot.publish_for_test(later.pair);

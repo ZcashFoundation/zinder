@@ -393,8 +393,25 @@ impl PostgresMempoolReader {
     pub async fn writer_freshness(
         &self,
     ) -> Result<Option<zinder_core::ChainFreshness>, PostgresStoreError> {
+        Ok(self
+            .writer_attestation()
+            .await?
+            .map(|attestation| attestation.freshness))
+    }
+
+    /// Reads the canonical writer's latest freshness attestation as
+    /// [`Self::writer_freshness`] does, with the schedule revision the store
+    /// held in the same statement.
+    pub async fn writer_attestation(
+        &self,
+    ) -> Result<Option<crate::PostgresWriterAttestation>, PostgresStoreError> {
         self.pool.check_admission()?;
-        crate::writer_freshness::read_writer_freshness(&self.pool, &self.store_generation).await
+        crate::writer_freshness::read_writer_attestation(
+            &self.pool,
+            &self.store_generation,
+            self.network,
+        )
+        .await
     }
 
     /// Looks up a transaction in a live snapshot certified for the visible tip,

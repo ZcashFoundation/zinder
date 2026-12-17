@@ -7,12 +7,12 @@
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use tokio_postgres::types::Type;
-use zinder_core::{BlockHash, BlockHeight, BlockId, ChainFreshness, UpstreamHeights};
+use zinder_core::{BlockHash, BlockHeight, BlockId, ChainFreshness, Network, UpstreamHeights};
 use zinder_proto::wire::{decode_chain_freshness_state, encode_chain_freshness_state};
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
-use crate::encoding::{i64_to_u32, slice_to_array32, u64_to_i64};
+use crate::encoding::{PersistedActivationJournal, i64_to_u32, slice_to_array32, u64_to_i64};
 use zinder_store::ArtifactFamily;
 
 /// Publishes the canonical writer's freshness attestation under its lease.
@@ -108,24 +108,40 @@ impl PostgresWriterFreshnessPublisher {
     }
 }
 
-/// Reads the attestation of the writer that holds the current lease term
-/// in the ready store whose generation is `store_generation`, with its age
-/// on the database clock.
+/// The canonical writer's freshness attestation, with the network-upgrade
+/// schedule revision the store held when it was read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PostgresWriterAttestation {
+    /// The writer's attestation, aged by the database clock.
+    pub freshness: ChainFreshness,
+    /// Revision of the schedule the writer had admitted, read in the same
+    /// statement. Admission only advances it, so it is the revision the
+    /// attestation was made with or a later one.
+    pub network_upgrade_schedule_revision: u64,
+}
+
+/// Reads the attestation of the current lease term's writer, with the
+/// store's admitted schedule revision.
+///
+/// The store is the ready one whose generation is `store_generation`, and
+/// the age is measured on the database clock.
 ///
 /// Returns `None` when the current term has published none. A writer that
 /// takes the lease advances the term, so an attestation from an earlier
 /// term never speaks for it, including for a release that predates the
 /// table and publishes nothing.
-pub(crate) async fn read_writer_freshness(
+pub(crate) async fn read_writer_attestation(
     pool: &PostgresClientPool,
     store_generation: &str,
-) -> Result<Option<ChainFreshness>, PostgresStoreError> {
+    network: Network,
+) -> Result<Option<PostgresWriterAttestation>, PostgresStoreError> {
     let schema = pool.schema_name();
     let sql = format!(
         "SELECT w.state, w.confirmed_height, w.confirmed_hash, w.upstream_committed_height,
                 w.upstream_estimated_height,
                 (EXTRACT(EPOCH FROM w.observed_at) * 1000)::INT8,
-                GREATEST((EXTRACT(EPOCH FROM now() - w.observed_at) * 1000)::INT8, 0)
+                GREATEST((EXTRACT(EPOCH FROM now() - w.observed_at) * 1000)::INT8, 0),
+                s.activation_schedule_json
            FROM {schema}.writer_freshness w
            JOIN {schema}.store_metadata s ON s.id = 1
            JOIN {schema}.canonical_writer_fence f ON f.id = 1
@@ -139,7 +155,29 @@ pub(crate) async fn read_writer_freshness(
             &[(&store_generation, Type::TEXT)],
         )
         .await?;
-    rows.first().map(decode_writer_freshness_row).transpose()
+    rows.first()
+        .map(|row| {
+            Ok(PostgresWriterAttestation {
+                freshness: decode_writer_freshness_row(row)?,
+                network_upgrade_schedule_revision: admitted_schedule_revision(row, network)?,
+            })
+        })
+        .transpose()
+}
+
+fn admitted_schedule_revision(
+    row: &tokio_postgres::Row,
+    network: Network,
+) -> Result<u64, PostgresStoreError> {
+    let journal: PersistedActivationJournal = serde_json::from_str(
+        row.get::<_, Option<&str>>(7)
+            .ok_or_else(|| PostgresStoreError::admission("missing activation_schedule_json"))?,
+    )
+    .map_err(|error| PostgresStoreError::admission(error.to_string()))?;
+    journal
+        .to_schedule(network)?
+        .map(|schedule| schedule.revision())
+        .ok_or_else(|| PostgresStoreError::admission("empty schedule journal"))
 }
 
 fn decode_writer_freshness_row(

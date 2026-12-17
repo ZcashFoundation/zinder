@@ -6,6 +6,8 @@ use std::{
 };
 
 use thiserror::Error;
+
+use crate::WriterAttestation;
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
@@ -53,7 +55,7 @@ pub struct AdmittedIngestControl {
     network_name: &'static str,
     /// The writer's latest freshness attestation, as its last `WriterStatus`
     /// carried it, shared by every clone.
-    writer_freshness: Arc<parking_lot::Mutex<Option<ChainFreshness>>>,
+    writer_freshness: Arc<parking_lot::Mutex<Option<WriterAttestation>>>,
 }
 
 impl std::fmt::Debug for AdmittedIngestControl {
@@ -130,15 +132,23 @@ impl AdmittedIngestControl {
     /// reads as an age of zero.
     #[must_use]
     pub fn writer_freshness(&self) -> ChainFreshness {
-        let Some(mut freshness) = *self.writer_freshness.lock() else {
-            return ChainFreshness::unknown();
+        self.writer_attestation().freshness
+    }
+
+    /// Returns the writer's latest attestation, aged as
+    /// [`Self::writer_freshness`] ages it, with the schedule revision the
+    /// same `WriterStatus` response reported.
+    #[must_use]
+    pub fn writer_attestation(&self) -> WriterAttestation {
+        let Some(mut attestation) = *self.writer_freshness.lock() else {
+            return WriterAttestation::unknown();
         };
-        freshness.age = freshness.observed_at.map(|observed_at| {
+        attestation.freshness.age = attestation.freshness.observed_at.map(|observed_at| {
             SystemTime::now()
                 .duration_since(observed_at)
                 .unwrap_or(Duration::ZERO)
         });
-        freshness
+        attestation
     }
 
     /// Records the attestation a `WriterStatus` response carried. A response
@@ -150,7 +160,11 @@ impl AdmittedIngestControl {
         };
         match decode_chain_freshness(message) {
             Ok(freshness) if freshness.observed_at.is_some() => {
-                *self.writer_freshness.lock() = Some(freshness);
+                *self.writer_freshness.lock() = Some(WriterAttestation {
+                    freshness,
+                    network_upgrade_schedule_revision: writer_status
+                        .network_upgrade_schedule_revision,
+                });
             }
             Ok(_) => {}
             Err(error) => {
@@ -880,6 +894,7 @@ mod tests {
             upstream_not_ready: None,
             reorg_window_exceeded: None,
             freshness: None,
+            network_upgrade_schedule_revision: None,
         }
     }
 

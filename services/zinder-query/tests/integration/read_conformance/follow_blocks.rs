@@ -43,7 +43,7 @@ use zinder_testkit::{
 };
 
 use super::{
-    ReaderHarness,
+    ReaderHarness, ScheduleRevisionHarness,
     canonical::{block_id, with_coinbases},
 };
 
@@ -74,6 +74,11 @@ pub(crate) trait WriterAttestation {
     /// Publishes `freshness`, observed now, as the writer's latest
     /// attestation.
     fn attest(&self, freshness: &ChainFreshness) -> impl Future<Output = eyre::Result<()>>;
+
+    /// Reports `revision` as the network-upgrade schedule revision the
+    /// writer's later attestations are made with. An engine whose store
+    /// reports the revision it holds ignores it.
+    fn report_schedule_revision(&self, revision: Option<u64>);
 }
 
 /// A gRPC listener that serves `ChainIndex` from one canonical reader at a
@@ -606,6 +611,107 @@ fn observed_now(
         confirmed_block,
         upstream,
     )
+}
+
+/// A writer that admits a schedule revision without moving its tip, and
+/// attests `Current` at that tip, does not vouch for the older table the
+/// endpoint's serving pair still holds.
+///
+/// Once the reader learns the writer's revision, the old table is answered
+/// with an `Unknown` attestation that confirms no block, so a client never
+/// takes it as current. The pair holding the revision is answered with the
+/// writer's `Current` attestation again.
+pub(crate) async fn a_same_tip_schedule_revision_is_attested_only_with_its_table<
+    H: FollowHarness + ScheduleRevisionHarness,
+>() -> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+    let activations = sample_regtest_upgrade_activations();
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SETTLED)),
+        &activations,
+    )?;
+    let tip = block_id(&chain, 3)?;
+    let (mut endpoint, writer) = harness.serve_follow(ATTESTATION_IDLE).await?;
+    let attest_current = || {
+        observed_now(
+            ChainFreshnessState::Current,
+            Some(tip),
+            UpstreamHeights::default(),
+        )
+    };
+
+    writer.report_schedule_revision(admitted_schedule_revision(&mut harness)?);
+    writer.attest(&attest_current()).await?;
+    let (rows, served) = served_schedule_until(&mut endpoint, |_, freshness| {
+        freshness.state == ChainFreshnessState::Current
+    })
+    .await?;
+    assert_eq!(rows, activations.activations().len());
+    assert_eq!(served.confirmed_block, Some(tip));
+
+    let revised =
+        super::chain_index::schedule_with_a_later_upgrade_above(&activations, tip.height)?;
+    harness.admit_upgrade_schedule(&revised)?;
+    writer.report_schedule_revision(admitted_schedule_revision(&mut harness)?);
+    writer.attest(&attest_current()).await?;
+    let (rows, stale) = served_schedule_until(&mut endpoint, |_, freshness| {
+        freshness.state != ChainFreshnessState::Current
+    })
+    .await?;
+    assert_eq!(rows, activations.activations().len());
+    assert_eq!(stale.state, ChainFreshnessState::Unknown);
+    assert_eq!(stale.confirmed_block, None);
+
+    endpoint.publish(&mut harness)?;
+    let (rows, current) = served_schedule_until(&mut endpoint, |rows, freshness| {
+        rows == revised.activations().len() && freshness.state == ChainFreshnessState::Current
+    })
+    .await?;
+    assert_eq!(rows, revised.activations().len());
+    assert_eq!(current.confirmed_block, Some(tip));
+    endpoint.shut_down().await
+}
+
+/// The schedule revision a reader opened at the harness's current fence
+/// holds, which is the revision its writer admitted.
+fn admitted_schedule_revision<H: ReaderHarness>(harness: &mut H) -> eyre::Result<Option<u64>> {
+    Ok(canonical_only_pair(harness)?
+        .canonical()
+        .network_upgrade_schedule()
+        .map(zinder_store::CanonicalActivationSchedule::revision))
+}
+
+/// Reads the schedule with its chain view until `accept` takes the number of
+/// rows and the relayed attestation, and returns both.
+async fn served_schedule_until(
+    endpoint: &mut FollowEndpoint,
+    accept: impl Fn(usize, &ChainFreshness) -> bool,
+) -> eyre::Result<(usize, ChainFreshness)> {
+    let deadline = Instant::now() + STEP_WAIT;
+    loop {
+        let response = endpoint
+            .clients
+            .chain
+            .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {
+                include_chain_view: true,
+            })
+            .await?
+            .into_inner();
+        let freshness = response
+            .chain_view
+            .and_then(|chain_view| chain_view.freshness)
+            .ok_or_else(|| eyre!("the schedule's chain view omitted its freshness"))?;
+        let freshness = decode_chain_freshness(&freshness)?;
+        let rows = response.activations.len();
+        if accept(rows, &freshness) {
+            return Ok((rows, freshness));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the schedule was answered with {rows} rows and {freshness:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Reads `VisibleTipBlock` until its chain view carries an attestation in

@@ -971,10 +971,20 @@ fn visible_tip_height(chain_epoch: &chain::ChainEpoch) -> Option<u32> {
 fn schedule_with_a_later_upgrade(
     activations: &NetworkUpgradeActivations,
 ) -> eyre::Result<NetworkUpgradeActivations> {
+    schedule_with_a_later_upgrade_above(activations, BlockHeight::new(TIP))
+}
+
+/// The schedule `activations` admits with its last upgrade, which activates
+/// above `tip`, one block later: a revision a writer admits without moving
+/// its tip.
+pub(crate) fn schedule_with_a_later_upgrade_above(
+    activations: &NetworkUpgradeActivations,
+    tip: BlockHeight,
+) -> eyre::Result<NetworkUpgradeActivations> {
     let mut entries = activations.activations().to_vec();
     let last = entries
         .last_mut()
-        .filter(|upgrade| upgrade.activation_height.value() > TIP)
+        .filter(|upgrade| upgrade.activation_height > tip)
         .ok_or_else(|| eyre!("the schedule's last upgrade activates above the tip"))?;
     last.activation_height = last
         .activation_height

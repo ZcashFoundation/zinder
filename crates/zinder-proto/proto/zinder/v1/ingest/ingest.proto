@@ -98,6 +98,14 @@ message WriterStatusResponse {
   // reader's bound. `age_millis` is the age when the writer answered; a
   // reader measures the age again from `observed_at`.
   optional zinder.v1.chain.ChainFreshness freshness = 10;
+
+  // Revision of the network-upgrade schedule the writer had admitted when it
+  // made `freshness`, read from the same owner status. A reader stamps the
+  // attestation on a `NetworkUpgradeActivations` answer only when its serving
+  // pair holds this revision, so a `CURRENT` attestation never vouches for
+  // an older schedule at an unchanged tip. Unset by a writer that predates
+  // the field, which a reader treats as a mismatch.
+  optional uint64 network_upgrade_schedule_revision = 11;
 }
 
 // Private point lookup for one transaction in the writer's live mempool

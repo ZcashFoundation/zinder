@@ -111,6 +111,12 @@ macro_rules! schedule_revision_conformance {
             chain_index,
             the_upgrade_schedule_is_served_with_the_epoch_that_admitted_it,
         );
+        $crate::integration::read_conformance::conformance_cases!(
+            $(#[ignore = $reason])?
+            $harness,
+            follow_blocks,
+            a_same_tip_schedule_revision_is_attested_only_with_its_table,
+        );
     };
 }
 

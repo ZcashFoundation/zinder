@@ -77,6 +77,14 @@ pub struct WriterStatusResponse {
     /// reader measures the age again from `observed_at`.
     #[prost(message, optional, tag = "10")]
     pub freshness: ::core::option::Option<super::chain::ChainFreshness>,
+    /// Revision of the network-upgrade schedule the writer had admitted when it
+    /// made `freshness`, read from the same owner status. A reader stamps the
+    /// attestation on a `NetworkUpgradeActivations` answer only when its serving
+    /// pair holds this revision, so a `CURRENT` attestation never vouches for
+    /// an older schedule at an unchanged tip. Unset by a writer that predates
+    /// the field, which a reader treats as a mismatch.
+    #[prost(uint64, optional, tag = "11")]
+    pub network_upgrade_schedule_revision: ::core::option::Option<u64>,
 }
 /// Private point lookup for one transaction in the writer's live mempool
 /// index. Transaction ids use canonical RPC byte order.

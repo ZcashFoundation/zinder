@@ -63,6 +63,7 @@ mod tree_state_replay_limit;
 mod wallet_serving_pair;
 mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
+mod writer_attestation;
 
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
 pub use data_coverage::{
@@ -142,6 +143,7 @@ pub use wallet_serving_pair_publisher::{
     spawn_wallet_ingest_control_readiness_probe,
 };
 pub use wallet_serving_query::WalletServingQuery;
+pub use writer_attestation::WriterAttestation;
 pub use zinder_store::{
     EncodedCompactBlockLink as CanonicalEncodedCompactBlockLink,
     EncodedCompactBlockOutput as CanonicalEncodedCompactBlockOutput,
@@ -1064,6 +1066,10 @@ pub struct VisibleTipBlock {
 /// of the serving pair it was read from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkUpgradeSchedule {
+    /// Revision of the admitted schedule the serving pair holds, or `None`
+    /// when its reader exposes none. A writer attestation speaks for this
+    /// answer only when it was made with the same revision.
+    pub schedule_revision: Option<u64>,
     /// Chain epoch of the pair that answered.
     pub chain_epoch: ChainEpoch,
     /// Activation table the canonical writer admitted with that pair.

@@ -385,11 +385,12 @@ pub struct TransparentOutpointSpendStatuses {
 ///
 /// `freshness` is the canonical writer's attestation as the reader relayed
 /// it, not a check of the returned tip: a reader can serve an older or
-/// replaced tip while its writer reports itself current or catching up.
-/// Treat the returned tip as current only when the state is
-/// [`ChainFreshnessState::Current`](crate::ChainFreshnessState::Current)
-/// and `freshness.confirmed_block` is that tip, before treating a difference
-/// from your own schedule as a divergence.
+/// replaced tip while its writer reports itself current or catching up. The
+/// server relays it as `Unknown` when the writer made it with a schedule
+/// revision other than the one this table is, so a `Current` attestation
+/// never vouches for an older table at an unchanged tip. Before treating a
+/// difference from your own schedule as a divergence, check
+/// [`Self::current_tip_deadline`] with the time you sent the request.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkUpgradeSchedule {
     /// Chain epoch of the serving data the table was read from.
@@ -401,6 +402,45 @@ pub struct NetworkUpgradeSchedule {
     pub freshness: ChainFreshness,
     /// Activation table the index's canonical writer admitted from its node.
     pub activations: NetworkUpgradeActivations,
+}
+
+impl NetworkUpgradeSchedule {
+    /// Returns until when the writer's attestation vouches that
+    /// `chain_epoch`'s visible tip, and so this table, is current, or `None`
+    /// when it does not vouch for it now.
+    ///
+    /// `sent_at` is the monotonic time taken before the request was sent.
+    /// The attestation must be
+    /// [`ChainFreshnessState::Current`](crate::ChainFreshnessState::Current),
+    /// confirm exactly the returned tip, and carry an age below
+    /// [`DEFAULT_CHAIN_FRESHNESS_MAX_AGE`](zinder_core::DEFAULT_CHAIN_FRESHNESS_MAX_AGE).
+    /// Its remaining lifetime is counted from `sent_at`, so time the answer
+    /// spent in flight shortens it rather than being missed.
+    #[must_use]
+    pub fn current_tip_deadline(&self, sent_at: std::time::Instant) -> Option<std::time::Instant> {
+        self.current_tip_deadline_at(sent_at, std::time::Instant::now())
+    }
+
+    fn current_tip_deadline_at(
+        &self,
+        sent_at: std::time::Instant,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        let tip = BlockId::new(
+            self.chain_epoch.visible_tip_height,
+            self.chain_epoch.visible_tip_hash,
+        );
+        if self.freshness.state != zinder_core::ChainFreshnessState::Current
+            || self.freshness.confirmed_block != Some(tip)
+        {
+            return None;
+        }
+        let remaining = zinder_core::DEFAULT_CHAIN_FRESHNESS_MAX_AGE
+            .checked_sub(self.freshness.age?)
+            .filter(|remaining| !remaining.is_zero())?;
+        let deadline = sent_at.checked_add(remaining)?;
+        (now < deadline).then_some(deadline)
+    }
 }
 
 /// Chain view pinned to one [`ChainEpoch`].
@@ -997,27 +1037,25 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// node. Callers discover it directly from the index instead of through
     /// a snapshot, and judge each upgrade against the returned epoch's
     /// visible tip. The answer also relays the writer's freshness
-    /// attestation, which says nothing about the returned tip unless its
-    /// confirmed block is that tip. The remote client requires
+    /// attestation; take the tip as current only while
+    /// [`NetworkUpgradeSchedule::current_tip_deadline`], given the time taken
+    /// before the request, returns a deadline. The remote client requires
     /// [`crate::Capability::NetworkUpgradeSchedule`] and refuses a server
     /// without it with [`IndexerError::FailedPrecondition`].
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{BlockId, ChainFreshnessState, ChainIndex, IndexerError};
+    /// # use std::time::Instant;
+    /// # use zinder_client::{ChainIndex, IndexerError};
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
+    /// let sent_at = Instant::now();
     /// let schedule = client.network_upgrade_schedule().await?;
-    /// let returned_tip = BlockId::new(
-    ///     schedule.chain_epoch.visible_tip_height,
-    ///     schedule.chain_epoch.visible_tip_hash,
-    /// );
-    /// // The writer's attestation covers the returned tip only when the
-    /// // writer is current and confirmed exactly that block. Otherwise the
-    /// // reader may serve an older or held tip: ask again later.
-    /// if schedule.freshness.state != ChainFreshnessState::Current
-    ///     || schedule.freshness.confirmed_block != Some(returned_tip)
-    /// {
+    /// // The writer's attestation covers the returned tip only while it is
+    /// // current, confirms exactly that block, and has not expired since the
+    /// // request was sent. Otherwise the reader may serve an older or held
+    /// // tip: ask again later.
+    /// if schedule.current_tip_deadline(sent_at).is_none() {
     ///     return Ok(());
     /// }
     /// let tip = schedule.chain_epoch.visible_tip_height;
@@ -2041,6 +2079,117 @@ mod tests {
 
     use super::*;
     use crate::{Capability, NodeServerInfo};
+
+    /// A schedule at the stub's epoch whose attestation is `state`, confirms
+    /// `confirmed`, and was `age` old when the server relayed it.
+    fn schedule_attested(
+        state: zinder_core::ChainFreshnessState,
+        confirmed: Option<BlockId>,
+        age: Option<std::time::Duration>,
+    ) -> NetworkUpgradeSchedule {
+        let freshness = age.map_or_else(ChainFreshness::unknown, |age| {
+            ChainFreshness::observed(
+                state,
+                std::time::SystemTime::UNIX_EPOCH,
+                age,
+                confirmed,
+                zinder_core::UpstreamHeights::default(),
+            )
+        });
+        NetworkUpgradeSchedule {
+            chain_epoch: StubChainIndex::new().epoch,
+            freshness,
+            activations: NetworkUpgradeActivations::empty(Network::ZcashRegtest),
+        }
+    }
+
+    fn stub_tip() -> BlockId {
+        let epoch = StubChainIndex::new().epoch;
+        BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash)
+    }
+
+    #[test]
+    fn a_current_attestation_of_the_returned_tip_vouches_until_its_age_runs_out() {
+        use std::time::{Duration, Instant};
+        let sent_at = Instant::now();
+        let schedule = schedule_attested(
+            zinder_core::ChainFreshnessState::Current,
+            Some(stub_tip()),
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(
+            schedule.current_tip_deadline_at(sent_at, sent_at + Duration::from_secs(2)),
+            Some(sent_at + Duration::from_secs(19))
+        );
+    }
+
+    /// An answer built at age 19 s that arrives 2 s after it was requested no
+    /// longer vouches for anything, though it is `Current` and confirms the tip.
+    #[test]
+    fn an_attestation_that_expired_in_flight_vouches_for_nothing() {
+        use std::time::{Duration, Instant};
+        let sent_at = Instant::now();
+        let schedule = schedule_attested(
+            zinder_core::ChainFreshnessState::Current,
+            Some(stub_tip()),
+            Some(Duration::from_secs(19)),
+        );
+        assert_eq!(
+            schedule.current_tip_deadline_at(sent_at, sent_at + Duration::from_secs(2)),
+            None
+        );
+        assert!(
+            schedule
+                .current_tip_deadline_at(sent_at, sent_at + Duration::from_millis(500))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_attestation_at_the_age_bound_or_without_an_age_vouches_for_nothing() {
+        use std::time::{Duration, Instant};
+        let sent_at = Instant::now();
+        let at_bound = schedule_attested(
+            zinder_core::ChainFreshnessState::Current,
+            Some(stub_tip()),
+            Some(Duration::from_secs(20)),
+        );
+        assert_eq!(at_bound.current_tip_deadline_at(sent_at, sent_at), None);
+        let without_age = schedule_attested(
+            zinder_core::ChainFreshnessState::Current,
+            Some(stub_tip()),
+            None,
+        );
+        assert_eq!(without_age.current_tip_deadline_at(sent_at, sent_at), None);
+    }
+
+    #[test]
+    fn an_attestation_of_another_tip_or_state_vouches_for_nothing() {
+        use std::time::{Duration, Instant};
+        let sent_at = Instant::now();
+        let age = Some(Duration::from_secs(1));
+        let other_tip = BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([9u8; 32]));
+        for schedule in [
+            schedule_attested(
+                zinder_core::ChainFreshnessState::Current,
+                Some(other_tip),
+                age,
+            ),
+            schedule_attested(zinder_core::ChainFreshnessState::Current, None, age),
+            schedule_attested(
+                zinder_core::ChainFreshnessState::CatchingUp,
+                Some(stub_tip()),
+                age,
+            ),
+            schedule_attested(
+                zinder_core::ChainFreshnessState::Unknown,
+                Some(stub_tip()),
+                age,
+            ),
+        ] {
+            assert_eq!(schedule.current_tip_deadline_at(sent_at, sent_at), None);
+        }
+    }
 
     struct StubChainIndex {
         epoch: ChainEpoch,

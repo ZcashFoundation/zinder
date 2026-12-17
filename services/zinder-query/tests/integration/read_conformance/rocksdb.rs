@@ -250,6 +250,10 @@ impl WriterAttestation for IngestControlAttestation {
             .set_freshness(Some(chain_freshness_message(freshness)));
         std::future::ready(Ok(()))
     }
+
+    fn report_schedule_revision(&self, revision: Option<u64>) {
+        self.ingest.set_network_upgrade_schedule_revision(revision);
+    }
 }
 
 impl FollowHarness for RocksDbReaderHarness {

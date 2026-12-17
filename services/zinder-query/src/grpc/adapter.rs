@@ -1184,17 +1184,26 @@ where
                 None,
             )));
         }
-        let outcome = self
+        let schedule = self
             .query_api
             .network_upgrade_schedule()
             .await
-            .map(|schedule| {
-                build_network_upgrade_activations_response(
-                    &schedule.activations,
-                    Some(self.chain_view(schedule.chain_epoch)),
-                )
-            });
-        self.view_response(outcome).await
+            .map_err(query_status)?;
+        let mut response = build_network_upgrade_activations_response(
+            &schedule.activations,
+            Some(self.chain_view(schedule.chain_epoch)),
+        );
+        // The writer can admit a schedule revision without moving its tip, so
+        // its attestation speaks for this table only when it was made with
+        // the revision the serving pair holds.
+        let freshness = self
+            .query_api
+            .writer_attestation()
+            .await
+            .for_network_upgrade_schedule(schedule.schedule_revision)
+            .expire_after(freshness_max_age(self.follow_idle_interval));
+        response.stamp_freshness(&zinder_proto::wire::chain_freshness_message(&freshness));
+        Ok(Response::new(response))
     }
 }
 

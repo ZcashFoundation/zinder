@@ -138,6 +138,12 @@ impl IngestControlFixture {
         self.service.set_freshness(freshness);
     }
 
+    /// Sets the schedule revision `WriterStatus` reports with its
+    /// attestation, or clears it with `None`.
+    pub fn set_network_upgrade_schedule_revision(&self, revision: Option<u64>) {
+        self.service.set_network_upgrade_schedule_revision(revision);
+    }
+
     /// Stops the fixture and waits for its server task.
     pub async fn shutdown(mut self) -> eyre::Result<()> {
         self.cancel.cancel();
@@ -167,6 +173,7 @@ pub struct IngestControlFixtureService {
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
     writer_phase: Arc<Mutex<WriterPhase>>,
     freshness: Arc<Mutex<Option<chain::ChainFreshness>>>,
+    network_upgrade_schedule_revision: Arc<Mutex<Option<u64>>>,
 }
 
 impl IngestControlFixtureService {
@@ -186,6 +193,7 @@ impl IngestControlFixtureService {
             upstream_not_ready: Arc::new(Mutex::new(None)),
             writer_phase: Arc::new(Mutex::new(WriterPhase::FollowingTip)),
             freshness: Arc::new(Mutex::new(None)),
+            network_upgrade_schedule_revision: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -199,6 +207,12 @@ impl IngestControlFixtureService {
     /// time stays put ages like a writer that stopped observing its node.
     pub fn set_freshness(&self, freshness: Option<chain::ChainFreshness>) {
         *self.freshness.lock() = freshness;
+    }
+
+    /// Sets the schedule revision `WriterStatus` reports with its
+    /// attestation, or clears it with `None`.
+    pub fn set_network_upgrade_schedule_revision(&self, revision: Option<u64>) {
+        *self.network_upgrade_schedule_revision.lock() = revision;
     }
 
     /// Controls whether both health RPCs succeed with coherent evidence.
@@ -308,6 +322,7 @@ impl IngestControl for IngestControlFixtureService {
             upstream_not_ready: self.upstream_not_ready.lock().clone(),
             reorg_window_exceeded,
             freshness: self.freshness.lock().clone(),
+            network_upgrade_schedule_revision: *self.network_upgrade_schedule_revision.lock(),
         }))
     }
 
