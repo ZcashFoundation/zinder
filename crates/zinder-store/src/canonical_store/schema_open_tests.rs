@@ -141,9 +141,9 @@ fn assert_refused<T>(outcome: Result<T, CanonicalStoreError>, expected: &str) {
     );
 }
 
-const fn pre_baseline() -> Disposition {
+const fn unrecognized() -> Disposition {
     Disposition::Refuse(RefusalReason::RebuildRequired {
-        cause: RebuildCause::PreBaseline,
+        cause: RebuildCause::Unrecognized,
     })
 }
 
@@ -242,12 +242,12 @@ fn the_candidate_refuses_a_zero_x_store_that_the_shipping_rule_still_opens() -> 
     let before = files(&path)?;
     assert_eq!(
         disposition(open_writer(&path, CandidateV1)?)?,
-        pre_baseline()
+        unrecognized()
     );
     let secondary = temporary.path().join("secondary");
     assert_eq!(
         disposition(open_reader(&path, &secondary, CandidateV1)?)?,
-        pre_baseline()
+        unrecognized()
     );
     assert_eq!(files(&path)?, before);
     assert_eq!(open_writer(&path, ZeroX)??.admitted_schema, None);
@@ -443,7 +443,7 @@ fn a_fresh_build_initializes_only_a_path_that_does_not_exist() -> TestResult {
 
     let zero_x = temporary.path().join("zero-x");
     closed_store(&zero_x, ZeroX)?;
-    assert_eq!(disposition::<()>(Err(refusal(&zero_x)?))?, pre_baseline());
+    assert_eq!(disposition::<()>(Err(refusal(&zero_x)?))?, unrecognized());
     let stray = temporary.path().join("stray");
     fs::create_dir(&stray)?;
     fs::write(stray.join("notes.txt"), b"not a store")?;
@@ -490,7 +490,7 @@ fn an_owner_checkpoint_carries_the_header() -> TestResult {
     fs::remove_file(target.join(STORE_HEADER_FILE_NAME))?;
     assert_eq!(
         disposition(open_writer(&target, CandidateV1)?)?,
-        pre_baseline()
+        unrecognized()
     );
     Ok(())
 }
