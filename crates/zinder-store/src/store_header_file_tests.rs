@@ -141,6 +141,22 @@ fn the_longest_possible_record_is_read_and_one_byte_more_is_not() {
     );
 }
 
+/// The reported length is what was read, so it shows where the read stopped.
+#[test]
+fn a_larger_header_file_is_read_only_one_byte_past_the_limit() -> Result<(), Box<dyn Error>> {
+    let store = tempfile::tempdir()?;
+    let mut oversized = header(1)?.encode();
+    oversized.resize(64 * 1024, 0);
+    fs::write(store.path().join(STORE_HEADER_FILE_NAME), oversized)?;
+    assert_eq!(
+        observed(store.path())?.active().contents(),
+        StoreContents::InvalidHeader {
+            defect: HeaderDefect::Length { found: 370 }
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn a_state_that_does_not_decode_is_unreadable_beside_its_header() -> Result<(), Box<dyn Error>> {
     let sealed = |rest: &[u8]| -> Result<Vec<u8>, Box<dyn Error>> {
@@ -157,6 +173,26 @@ fn a_state_that_does_not_decode_is_unreadable_beside_its_header() -> Result<(), 
         decode(&sealed(b"\0ZNDRMJNL from a later release")?),
         valid.with_journal(JournalState::Unreadable)
     );
+    Ok(())
+}
+
+/// A later release may add a class or a progress tag. Read as a known one, it
+/// could admit a reader beside a step that must block it.
+#[test]
+fn an_unknown_class_or_progress_tag_leaves_the_journal_unreadable() -> Result<(), Box<dyn Error>> {
+    for progress in [None, Some((3, 9))] {
+        let encoded = encode(header(2)?, Rebuild::Finished, Some(journal(progress)?));
+        let class = header(2)?.encode().len() + 1 + JOURNAL_MAGIC.len() + 6 + 32;
+        for (index, field) in [(class, "class"), (class + 1, "progress tag")] {
+            let mut recorded = encoded[..encoded.len() - CHECKSUM_LENGTH].to_vec();
+            recorded[index] = 2;
+            assert_eq!(
+                decode(&[&recorded[..], &checksum(&recorded)].concat()),
+                self::recorded(header(2)?, JournalState::Unreadable),
+                "{field} beside {progress:?}"
+            );
+        }
+    }
     Ok(())
 }
 

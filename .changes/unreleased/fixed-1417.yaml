@@ -1,0 +1,7 @@
+kind: fixed
+body: The PostgreSQL wallet cold build now honors the configured transition logical-byte limit instead of a fixed 16 MiB default. A dense chunk that exceeded the default no longer aborts the build and forces it to restart from the beginning.
+time: 2026-12-17T17:39:19Z
+custom:
+    Bump: patch
+    PR: "1417"
+    Upgrade: compatible

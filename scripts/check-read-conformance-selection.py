@@ -50,6 +50,8 @@ SCOPED_FAMILIES = {
     "store_lineage_cases": {"postgres", "rocksdb"},
     "spent_output_cases": {"postgres", "rocksdb"},
     "follow_blocks_cases": {"postgres", "rocksdb"},
+    # The in-memory reference has no writer to admit a schedule revision.
+    "schedule_revision_cases": {"postgres", "rocksdb"},
     # Only a PostgreSQL query reads the mempool from the writer's tables.
     "chain_index_mempool": {"postgres"},
 }

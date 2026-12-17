@@ -7,8 +7,9 @@ cd "$repository_root"
 # Each node runtime is pinned to one image, by digest, everywhere the live and
 # parity lanes or their reference docs name it. Zebra has two: the certified
 # runtime, and Zebra 8.0.0 that speaks the NU8 encoding this build decodes.
-# Only the NU8 Regtest job, its configuration, and the runbook that describes
-# both lanes name the NU8 runtime.
+# Only the NU8 Regtest jobs of the live and parity workflows, the NU8
+# configuration, and the runbook that describes both lanes name the NU8
+# runtime.
 runtime_pin_files=(
   .github/workflows/live-tests.yml
   .github/workflows/parity-compat.yml
@@ -17,12 +18,12 @@ runtime_pin_files=(
   docs/runbooks/testing.md
 )
 certified_zebra_only_files=(
-  .github/workflows/parity-compat.yml
   docs/reference/lightwalletd-compatibility.md
   docs/runbooks/capturing-node-fixtures.md
 )
 both_zebra_files=(
   .github/workflows/live-tests.yml
+  .github/workflows/parity-compat.yml
   docs/runbooks/testing.md
 )
 zebra_image_pattern='(docker\.io/)?zfnd/zebra:[0-9A-Za-z._-]+(@sha256:[a-f0-9]{64})?'

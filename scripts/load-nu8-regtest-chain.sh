@@ -18,6 +18,11 @@
 # zinder-testkit splits the blocks into transactions; the script runs it with
 # `cargo run`, or runs the binary NU8_FIXTURE_TRANSACTIONS_BIN names. The
 # script needs `curl` and `jq`.
+#
+# With NU8_FIXTURE_PENDING_LAST_BLOCK=1 the script sends the last fixture
+# block's transactions to the mempool and leaves them pending instead of
+# mining that block, so the node serves a mempool of version 7 transactions
+# one block below the fixture tip. Mine one block to finish the fixture.
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -98,12 +103,23 @@ else
     >"$transactions"
 fi
 
+pending_last_block="${NU8_FIXTURE_PENDING_LAST_BLOCK:-0}"
+last_height="$(tail -n 1 "$transactions" | jq -r '.height')"
 replayed=0
 while IFS= read -r block; do
   height="$(jq -r '.height' <<<"$block")"
   sent="$(jq -c '.transactions[] | [.]' <<<"$block" | while IFS= read -r params; do
     rpc_stdin sendrawtransaction <<<"$params"
   done | jq -sc 'sort')"
+  if [[ "$pending_last_block" == 1 && "$height" == "$last_height" ]]; then
+    pending="$(rpc getrawmempool '[]' | jq -c 'sort')"
+    if [[ "$pending" != "$sent" ]]; then
+      echo >&2 "the mempool holds $pending, expected the pending block $height transactions $sent"
+      exit 1
+    fi
+    echo "left the $(jq 'length' <<<"$sent") transactions of fixture block $height pending"
+    break
+  fi
   hash="$(rpc generate '[1]' | jq -r '.[0]')"
   mined="$(rpc getblock "[\"$hash\",1]")"
   if [[ "$(jq -r '.height' <<<"$mined")" != "$height" ]]; then

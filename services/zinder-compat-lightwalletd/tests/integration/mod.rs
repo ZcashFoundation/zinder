@@ -14,3 +14,4 @@ mod standard_fee_node_replies;
 pub(crate) mod transparent_wallet_history_pipeline;
 mod transparent_wallet_serving;
 mod wallet_handshake;
+mod wire_diff;
