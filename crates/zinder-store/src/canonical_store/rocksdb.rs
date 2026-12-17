@@ -1867,8 +1867,11 @@ fn fresh_open_error(error: crate::kv::FreshRocksDbOpenError) -> CanonicalStoreEr
     use crate::kv::FreshRocksDbOpenError;
     match error {
         FreshRocksDbOpenError::NotEmpty { path } => CanonicalStoreError::PathNotFresh { path },
-        FreshRocksDbOpenError::Unlisted { path, source }
-        | FreshRocksDbOpenError::DirectIoProbe { path, source } => {
+        FreshRocksDbOpenError::Unlisted { path, source } => {
+            CanonicalStoreError::PathUnavailable { path, source }
+        }
+        #[cfg(target_os = "linux")]
+        FreshRocksDbOpenError::DirectIoProbe { path, source } => {
             CanonicalStoreError::PathUnavailable { path, source }
         }
         FreshRocksDbOpenError::DirectAttemptLeftEntries { source, .. } => {

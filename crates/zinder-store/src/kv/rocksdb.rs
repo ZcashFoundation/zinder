@@ -618,6 +618,7 @@ pub(crate) enum FreshRocksDbOpenError {
     },
     /// The direct I/O check could not create or remove its own file in the
     /// directory. A probe file another actor replaced is left in place.
+    #[cfg(target_os = "linux")]
     #[error("direct I/O check file {path:?} cannot be created or removed")]
     DirectIoProbe {
         /// The check's own file.
@@ -688,6 +689,7 @@ pub(crate) fn open_bounded_rocksdb_fresh_primary(
 
 /// Name of the file [`fresh_directory_io_mode`] creates, and removes, in a
 /// fresh store directory. `RocksDB` never names a file this way.
+#[cfg(target_os = "linux")]
 const DIRECT_IO_PROBE_FILE_NAME: &str = ".zinder-direct-io-probe";
 
 /// The I/O mode a new store in `path`, an empty directory, opens with first.
