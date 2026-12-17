@@ -1,5 +1,5 @@
 kind: changed
-body: The PostgreSQL wallet cold build now loads the next canonical chunk while the current one is planned and committed. At most one chunk is loaded ahead, a failed load surfaces only after earlier chunks commit, and a builder that lost its writer lease refuses further chunks. A cancelled or failed build starts no further chunk load, stops the load already in flight at its next 64-block section, and waits at most five seconds for it.
+body: The PostgreSQL wallet cold build now loads the next canonical chunk while the current one is planned and committed. At most one chunk is loaded ahead, a failed load surfaces only after earlier chunks commit, and a builder that lost its writer lease refuses further chunks. A cancelled build, or one that lost its writer lease, stops waiting for a chunk load within a tenth of a second instead of waiting for the load to finish. A cancelled or failed build starts no further chunk load, asks the load already in flight to stop, and waits at most five seconds for it.
 time: 2026-12-17T08:05:48Z
 custom:
     Bump: patch

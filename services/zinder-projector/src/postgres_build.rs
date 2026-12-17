@@ -21,7 +21,7 @@
 //!    `first_available_height()` through `settled_tip` (advancing `settled_tip`
 //!    with each batch) and then through `visible_tip` (retaining `reorg_undo` rows
 //!    for the live suffix), loading `chunk_blocks` canonical blocks at a time
-//!    in 64-block sections through
+//!    in one read through
 //!    [`zinder_postgres::PostgresCanonicalSnapshot::block_replay_facts_batch`] and
 //!    planning each batch inside a `REPEATABLE READ READ ONLY` wallet
 //!    transaction through `WalletTransitionPlanner`. Dense chunks that hit
@@ -70,8 +70,8 @@ use zinder_wallet_projection::{
 };
 
 use self::chunk_prefetch::{
-    CanonicalChunkSink, CanonicalChunkSource, ChunkRanges, LOAD_SECTION_BLOCKS, LoadCancellation,
-    load_in_sections, replay_chunks_one_ahead,
+    CanonicalChunkSink, CanonicalChunkSource, ChunkRanges, LoadCancellation, load_and_digest,
+    replay_chunks_one_ahead,
 };
 
 mod chunk_prefetch;
@@ -799,9 +799,11 @@ fn ensure_fence_alive(heartbeat: &LeaseHeartbeatGuard) -> Result<(), PostgresWal
     })
 }
 
-/// Fetches `range` and computes each block's replay digest, section by section.
+/// Fetches `range` in one canonical read and computes each block's replay
+/// digest.
 ///
-/// Digests run on a blocking worker, and the load stops at a section boundary
+/// The whole chunk is planned in one PostgreSQL read transaction. Digests run
+/// on a blocking worker, and the load stops before its read or its digests
 /// once `cancel` is requested. It runs ahead of the wallet writer, so it reads
 /// no build progress and checks no linkage.
 async fn load_canonical_chunk(
@@ -809,12 +811,10 @@ async fn load_canonical_chunk(
     range: BlockHeightRange,
     cancel: &LoadCancellation,
 ) -> Result<LoadedCanonicalChunk, PostgresWalletBuildError> {
-    load_in_sections(
-        range,
-        LOAD_SECTION_BLOCKS,
+    let heights: Vec<BlockHeight> = range.into_iter().collect();
+    load_and_digest(
         cancel,
-        move |section| async move {
-            let heights: Vec<BlockHeight> = section.into_iter().collect();
+        async {
             canonical
                 .block_replay_facts_batch(&heights)
                 .await
