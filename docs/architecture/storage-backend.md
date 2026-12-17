@@ -1651,16 +1651,36 @@ Inspection classifies the schema in this order:
    counts, and so does any other object that records a dependency on the
    schema. Default privileges and a publication of the schema's tables only
    refer to it, so they leave it empty.
-3. A schema with no relation named `store_header` or `schema_migrations` is
+3. A relation of any kind named `store_header` or `schema_migrations`
+   rules out `PreBaseline`, even beside a 0.x `store_metadata` table. The
+   name alone does not prove a 1.x store. A schema with neither name is
    `PreBaseline` when it has a 0.x `store_metadata` table with
    `canonical_identity`, `schema_version`, and `network` columns. Any other
-   schema is `Unrecognized`.
-4. A relation of any kind named `store_header` or `schema_migrations` marks a
-   1.x store, even beside a 0.x `store_metadata` table. Such a store is
-   `Unrecognized` when `store_header` is not an ordinary table, has an
-   inheriting or partition child, lacks a header column or has a virtual
-   one, or holds zero or two rows.
-5. A header row that fails `StoreHeader::from_postgres_row` is
+   schema with neither name is `Unrecognized`.
+4. Only a table with the owner's frozen shape proves a 1.x store. That
+   shape is an ordinary table with no inheriting or partition child. It has
+   every required column from the table above at its catalog type, and
+   each of those columns is stored, not virtual. Inspection ignores
+   additional columns. A schema is `Unrecognized` when any of these holds:
+   - Its `store_header` relation lacks the header shape, whatever else the
+     schema holds.
+   - It has no `store_header` relation, and its `schema_migrations`
+     relation lacks the ledger shape.
+   - Its header table holds more than one row.
+5. A store whose 1.x metadata proves it requires a header it lacks is
+   `InvalidHeader` with the `missing_header` defect. Either of these proves
+   it:
+   - A `store_header` table with the header shape holds zero rows.
+   - The schema has no relation named `store_header`, and its
+     `schema_migrations` relation has the ledger shape.
+
+   A missing header names no lineage, so inspection never locks or reads
+   the ledger behind it. The journal is unreadable when a relation named
+   `schema_migrations` exists, whatever its shape, and absent otherwise.
+   The writer, the reader, and the schema owner each refuse the store with
+   `REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Inspection reports that
+   refusal.
+6. A header row that fails `StoreHeader::from_postgres_row` is
    `DefectiveHeader`, built by `StoreContents::from_postgres_header_row`,
    with its first defect and the identity and network it names on their
    own. A null text column reads as an empty name and a null number as
@@ -1668,12 +1688,12 @@ Inspection classifies the schema in this order:
    no journal behind it, and the decision refuses one that names another
    lineage or network with `check_store_path` before it looks at the
    defect.
-6. A valid header is reported as `Header`, whatever its identity. The
+7. A valid header is reported as `Header`, whatever its identity. The
    decision then refuses a derived or foreign-network header with
    `check_store_path` before it reads any journal. A derived header reports
    no journal. If a ledger relation exists beside it, the journal is
    unreadable. Inspection never locks or reads that ledger.
-7. A canonical header without a `schema_migrations` ordinary table that has
+8. A canonical header without a `schema_migrations` ordinary table that has
    the ledger columns, none of them virtual, and no inheriting or partition
    child has an unreadable journal. The store refuses with `MIGRATION_IN_PROGRESS` and
    `recover_journal`.

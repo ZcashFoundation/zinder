@@ -399,11 +399,37 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
         );
         env.execute_sql(drop).await?;
     }
+    assert_missing_beside_zero_x(&env).await?;
     assert_eq!(
         env.inspect_unchanged().await?,
         StoreObservation::new(StoreContents::PreBaseline)
     );
     env.cleanup().await
+}
+
+/// Requires a frozen ledger or an empty frozen header table beside the real
+/// 0.x control table to be a 1.x store missing its header, and removes each.
+async fn assert_missing_beside_zero_x(env: &PostgresTestEnv) -> Result<()> {
+    let missing = [
+        (
+            "frozen ledger",
+            LEDGER_ONLY.replace("CREATE SCHEMA {schema};", ""),
+            "DROP TABLE {schema}.schema_migrations",
+            JournalState::Unreadable,
+        ),
+        (
+            "empty frozen header",
+            HEADER_ONLY.to_owned(),
+            "DROP TABLE {schema}.store_header",
+            JournalState::Absent,
+        ),
+    ];
+    for (case, create, drop, journal) in missing {
+        env.execute_sql(&create).await?;
+        assert_missing_header(env.inspect_unchanged().await?, journal, case)?;
+        env.execute_sql(drop).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -431,7 +457,6 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
             "zero_x_shape",
             "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_metadata (id INT2)",
         ),
-        ("no_header_row", OWNER_TABLES),
         (
             "ledger_without_header",
             "CREATE SCHEMA {schema}; CREATE TABLE {schema}.schema_migrations (from_schema INT4)",
@@ -490,6 +515,234 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
         StoreObservation::new(StoreContents::Unrecognized)
     );
     env.cleanup().await
+}
+
+/// The contents of a 1.x store that lacks its required header.
+const MISSING_HEADER: StoreContents = StoreContents::InvalidHeader {
+    defect: HeaderDefect::MissingHeader,
+};
+
+/// The frozen header table with no rows, inside an existing schema.
+const HEADER_ONLY: &str = "CREATE TABLE {schema}.store_header \
+    (identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
+
+/// A ledger with the owner's frozen columns, which only a 1.x store writes.
+const LEDGER_ONLY: &str = "CREATE SCHEMA {schema};
+    CREATE TABLE {schema}.schema_migrations (
+        from_schema INT4,
+        to_schema INT4,
+        compat_floor INT4,
+        step_checksum BYTEA,
+        completed_units INT8,
+        total_units INT8,
+        started_at TIMESTAMPTZ DEFAULT now(),
+        finished_at TIMESTAMPTZ
+    );";
+
+/// The canonical regtest inspector's exact status for a missing header
+/// beside a journal in `journal_state`.
+fn missing_header_status(journal_state: &str) -> String {
+    [
+        r#"{"engine":"postgres","identity":"canonical","network":"zcash-regtest","#,
+        r#""binary_schema":1,"store":{"state":"invalid_header","#,
+        r#""defect":{"kind":"missing_header"}},"journal":{"state":""#,
+        journal_state,
+        r#""},"rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
+        r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
+        r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
+        r#""remedy":"rebuild_on_fresh_path","#,
+        r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"missing_header"}}}}"#,
+    ]
+    .concat()
+}
+
+/// Requires `observation` to be a missing header beside `journal`, reported
+/// with the exact status, and refused by every role but the inspector with
+/// a rebuild on a fresh path.
+fn assert_missing_header(
+    observation: StoreObservation,
+    journal: JournalState,
+    case: &str,
+) -> Result<()> {
+    assert_eq!(
+        observation,
+        StoreObservation::new(MISSING_HEADER).with_journal(journal),
+        "{case}"
+    );
+    let journal_state = match journal {
+        JournalState::Absent => "absent",
+        JournalState::Unreadable => "unreadable",
+        JournalState::Recorded(_) => {
+            return Err(eyre!("{case}: a missing header never reports {journal:?}"));
+        }
+    };
+    let assessment = assess(canonical_schema_support(), observation);
+    assert_eq!(
+        serde_json::to_string(&assessment)?,
+        missing_header_status(journal_state),
+        "{case}"
+    );
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Inspector),
+        Disposition::Report,
+        "{case}"
+    );
+    for role in [
+        AdmissionRole::Writer,
+        AdmissionRole::Reader,
+        AdmissionRole::SchemaOwner,
+    ] {
+        let Disposition::Refuse(reason) = assessment.disposition(role) else {
+            return Err(eyre!("{case}: did not refuse {role:?}"));
+        };
+        assert_eq!(
+            reason.code(),
+            ReasonCode::RebuildRequired,
+            "{case} {role:?}"
+        );
+        assert_eq!(
+            reason.remedy(),
+            Remedy::RebuildOnFreshPath,
+            "{case} {role:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A store with 1.x metadata but no header row is missing its header.
+///
+/// It is never empty, pre-baseline, or unrecognized. The ledger behind a
+/// missing header is never read, so a ledger no header could explain does
+/// not change the observation.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_one_x_store_without_its_header_row_is_missing_its_header() -> Result<()> {
+    let ledger_view = "CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema";
+    let cases: [(&str, Vec<&str>, JournalState); 4] = [
+        (
+            "empty header",
+            vec!["CREATE SCHEMA {schema}", HEADER_ONLY],
+            JournalState::Absent,
+        ),
+        (
+            "empty header beside a ledger",
+            vec![OWNER_TABLES, UNREAD_LEDGER],
+            JournalState::Unreadable,
+        ),
+        (
+            "empty header beside a ledger view",
+            vec!["CREATE SCHEMA {schema}", HEADER_ONLY, ledger_view],
+            JournalState::Unreadable,
+        ),
+        (
+            "ledger only",
+            vec![LEDGER_ONLY, UNREAD_LEDGER],
+            JournalState::Unreadable,
+        ),
+    ];
+    for (index, (case, fixture, journal)) in cases.into_iter().enumerate() {
+        let env = PostgresTestEnv::setup(&format!("inspect_missing_header_{index}")).await?;
+        let outcome = async {
+            for sql in fixture {
+                env.execute_sql(sql).await?;
+            }
+            assert_missing_header(env.inspect_unchanged().await?, journal, case)
+        }
+        .await;
+        env.cleanup().await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+/// A ledger relation without the frozen columns or shape proves nothing
+/// about a missing header.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_ledger_name_without_the_frozen_ledger_is_unrecognized() -> Result<()> {
+    let unproven = [
+        (
+            "ledger view",
+            "CREATE SCHEMA {schema}; \
+             CREATE VIEW {schema}.schema_migrations AS SELECT 1::INT4 AS from_schema"
+                .to_owned(),
+        ),
+        (
+            "ledger with a retyped column",
+            LEDGER_ONLY.replace("finished_at TIMESTAMPTZ", "finished_at TEXT"),
+        ),
+        (
+            "partitioned ledger",
+            LEDGER_ONLY.replace(");", ") PARTITION BY RANGE (from_schema);"),
+        ),
+    ];
+    for (index, (case, sql)) in unproven.into_iter().enumerate() {
+        let env = PostgresTestEnv::setup(&format!("inspect_missing_unproven_{index}")).await?;
+        let outcome = async {
+            env.execute_sql(&sql).await?;
+            let observation = env.inspect_unchanged().await?;
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Unrecognized),
+                "{case}"
+            );
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        env.cleanup().await?;
+        outcome?;
+    }
+    Ok(())
+}
+
+/// A missing header is classified without the ledger grant.
+///
+/// A role with only `USAGE` and `SELECT` on the header table, or with only
+/// `USAGE` where no header table exists, needs nothing more, because the
+/// ledger behind a missing header is never read.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_missing_header_needs_no_ledger_grant() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_missing_grant").await?;
+    let (role, config) = create_login_role(&env, "missing_grant").await?;
+    let outcome = async {
+        env.execute_sql(OWNER_TABLES).await?;
+        env.execute_sql(UNREAD_LEDGER).await?;
+        env.execute_sql(&format!(
+            "GRANT USAGE ON SCHEMA {{schema}} TO {role};
+             GRANT SELECT ON {{schema}}.store_header TO {role};"
+        ))
+        .await?;
+        assert!(
+            count_as(&config, "SELECT count(*) FROM {schema}.schema_migrations")
+                .await
+                .is_err()
+        );
+        let before = env.fingerprint().await?;
+        let observation = inspect_through_both(&config).await?;
+        assert_eq!(env.fingerprint().await?, before, "empty header");
+        assert_eq!(env.inspect().await?, observation, "empty header: owner");
+        assert_missing_header(observation, JournalState::Unreadable, "empty header")?;
+
+        // The header table's grant is still required to see it is empty.
+        env.execute_sql(&format!(
+            "REVOKE SELECT ON {{schema}}.store_header FROM {role}"
+        ))
+        .await?;
+        assert_denied_through_both(&env, &config, "empty header without its grant").await?;
+
+        env.execute_sql("DROP TABLE {schema}.store_header").await?;
+        let before = env.fingerprint().await?;
+        let observation = inspect_through_both(&config).await?;
+        assert_eq!(env.fingerprint().await?, before, "ledger only");
+        assert_eq!(env.inspect().await?, observation, "ledger only: owner");
+        assert_missing_header(observation, JournalState::Unreadable, "ledger only")
+    }
+    .await;
+    env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
+        .await?;
+    drop_role(&env, &role).await?;
+    outcome
 }
 
 /// One header row, each column `None` for SQL `NULL`, and the identity,
@@ -899,8 +1152,8 @@ async fn assert_defective_rows(
     Ok(())
 }
 
-/// A header row the ledger can never explain, so a test fails if the ledger
-/// is read: a null step, an unfinished step, and a second unfinished step.
+/// Ledger rows that no header can explain, so a test fails if the ledger is
+/// read: a null step, an unfinished step, and a second unfinished step.
 const UNREAD_LEDGER: &str = "INSERT INTO {schema}.schema_migrations (from_schema) VALUES (NULL);
     INSERT INTO {schema}.schema_migrations (from_schema, to_schema, compat_floor) VALUES (9, 10, 9);
     INSERT INTO {schema}.schema_migrations (from_schema, to_schema, compat_floor) VALUES (9, 11, 9);";
@@ -980,9 +1233,6 @@ async fn identity_and_network_are_checked_before_the_journal_and_the_floor() -> 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first() -> Result<()> {
-    const HEADER_ONLY: &str = "CREATE TABLE {schema}.store_header \
-        (identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
-
     // A real wallet projection schema with its owner header has no ledger,
     // because derived stores rebuild. The canonical inspector sends the
     // operator to the store path, never to a rebuild.
@@ -1980,6 +2230,42 @@ async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_header_rewritten_after_the_snapshot_is_read_again_not_taken_as_missing() -> Result<()> {
+    // Each rewrite keeps the header, but a snapshot taken before it commits
+    // sees the rewritten table as empty.
+    let rewrites = [
+        (
+            "truncate",
+            "TRUNCATE {schema}.store_header;
+             INSERT INTO {schema}.store_header VALUES (1, 'canonical', 'zcash-regtest', 1, 1)",
+        ),
+        (
+            "rename_and_replace",
+            "ALTER TABLE {schema}.store_header RENAME TO store_header_old;
+             CREATE TABLE {schema}.store_header (LIKE {schema}.store_header_old INCLUDING ALL);
+             INSERT INTO {schema}.store_header SELECT * FROM {schema}.store_header_old",
+        ),
+    ];
+    for (slug, rewrite) in rewrites {
+        let env = PostgresTestEnv::setup(&format!("inspect_header_rewrite_{slug}")).await?;
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.record_step(1, 2, 1, false).await?;
+        let observation = inspect_during(&env, rewrite, "store_header").await;
+        env.cleanup().await?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+                .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+                .with_rebuild(RebuildState::Absent),
+            "{slug}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_schema_dropped_after_the_snapshot_is_read_again_not_an_error() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_dropped_schema").await?;
     env.provision_header("canonical", regtest_name(), 1, 1)
@@ -2150,7 +2436,7 @@ async fn ledger_grant_cases(
         (
             "zero",
             replace.to_owned(),
-            StoreObservation::new(StoreContents::Unrecognized),
+            StoreObservation::new(MISSING_HEADER).with_journal(JournalState::Unreadable),
         ),
         (
             "multiple",

@@ -312,8 +312,8 @@ async fn a_schema_replaced_before_a_read_is_never_read_in_its_place() -> eyre::R
               INSERT INTO @schema@.store_header VALUES (1, 'canonical', '@regtest@', 2, 1);",
     }];
     let cases: [(&str, &'static [Change], StoreObservation); 3] = [
-        // An empty header table read in place of the header, with the
-        // original schema back before the retry.
+        // An empty header table read in place of the header would report a
+        // missing header; the original schema is back before the retry.
         ("empty header", &EMPTY_HEADER, fenced()?),
         // An empty ledger read in place of the unfinished step would open
         // the fenced store.
