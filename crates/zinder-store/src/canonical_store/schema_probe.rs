@@ -116,9 +116,11 @@ impl RocksDbCanonicalStore {
     /// follows the store's unflushed writes and record sizes, and its caller
     /// rules apply unchanged: call it only on a trusted configured store
     /// while opening it, or inside a process whose resource limits cover the
-    /// open and every read. The workspace `clippy.toml` disallows every
-    /// direct call, so a caller states in an `expect` reason which condition
-    /// it meets.
+    /// open and every read. The only direct production caller is the
+    /// `zinder migrate` inspection worker, which caps its own address space
+    /// and core dumps before it calls this. The workspace `clippy.toml`
+    /// disallows every direct call, so a caller states in an `expect` reason
+    /// which condition it meets.
     ///
     /// # Errors
     ///

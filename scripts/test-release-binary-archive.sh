@@ -17,6 +17,10 @@ mkdir -p "$fixture_binaries"
 cat > "$fixture_binaries/zinder" <<'FIXTURE'
 #!/usr/bin/env bash
 # 0123456789abcdef0123456789abcdef01234567
+if [[ "${1:-}" == migrate ]]; then
+  printf "error: unrecognized subcommand '%s'\n" "$1" >&2
+  exit 2
+fi
 printf '%s 0.5.0-rc.1\n' "$(basename "$0")"
 FIXTURE
 chmod 755 "$fixture_binaries/zinder"
@@ -371,5 +375,37 @@ if "$checker" "$malicious_asset" \
   --source-date-epoch 1735689600 >/dev/null 2>&1; then
   fail "an archive containing a traversal path was admitted"
 fi
+
+# A 0.x zinder that runs `migrate`, or fails it for any reason other than an
+# unrecognized subcommand, ships the candidate command.
+for migrate_behaviour in accepts fails; do
+  migrate_binaries="$temporary_directory/migrate-$migrate_behaviour"
+  migrate_output="$temporary_directory/migrate-$migrate_behaviour-archive"
+  mkdir -p "$migrate_binaries" "$migrate_output"
+  if [[ "$migrate_behaviour" == accepts ]]; then
+    migrate_reply='printf "{}\n"; exit 0'
+  else
+    migrate_reply='echo "zinder migrate status: missing configuration field: network.name" >&2; exit 1'
+  fi
+  {
+    cat <<'FIXTURE'
+#!/usr/bin/env bash
+# 0123456789abcdef0123456789abcdef01234567
+if [[ "${1:-}" == migrate ]]; then
+FIXTURE
+    printf '  %s\n' "$migrate_reply"
+    cat <<'FIXTURE'
+fi
+printf '%s 0.5.0-rc.1\n' "$(basename "$0")"
+FIXTURE
+  } > "$migrate_binaries/zinder"
+  chmod 755 "$migrate_binaries/zinder"
+  "$builder" --binaries "$migrate_binaries" --output "$migrate_output" \
+    "${archive_options[@]}" --target x86_64-unknown-linux-gnu
+  if ZINDER_RELEASE_SKIP_ELF_CHECKS=true "$checker" "$migrate_output/$asset_name" \
+    "${archive_options[@]}" --target x86_64-unknown-linux-gnu >/dev/null 2>&1; then
+    fail "a 0.x archive whose zinder $migrate_behaviour zinder migrate was admitted"
+  fi
+done
 
 echo "release binary archive tests passed"

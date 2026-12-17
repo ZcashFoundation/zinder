@@ -69,7 +69,11 @@ git diff --check
 `scripts/test-nextest-selectors.sh` checks that every test-name predicate in
 the nextest profiles, qualification script, and the live and parity workflows selects a
 compiled test, including ignored tests. It checks exclusions individually and
-reuses the workspace test binaries. With `NEXTEST_ARCHIVE_FILE` set to a
+reuses the all-features workspace test binaries, which match the CI archive.
+It also requires the PostgreSQL 18 driver step to select the
+`zinder migrate` inspection tests and no other `zinder` test, and confirms
+that check fails on a listing without them or with another `zinder` test.
+With `NEXTEST_ARCHIVE_FILE` set to a
 `cargo nextest archive` of this tree, it lists the archived tests instead and
 needs neither Cargo nor rustc. If you already extracted that archive, set
 `NEXTEST_EXTRACTED` to the directory containing its `target/` tree. The
@@ -168,7 +172,9 @@ cargo check --locked -p zinder-client --no-default-features --features history-p
 ### PostgreSQL gate
 
 The direct PostgreSQL gate covers the benchmark, canonical store,
-lightwalletd compatibility, ingest lifecycle, explorer startup, and the
+lightwalletd compatibility, ingest lifecycle, explorer startup,
+[`zinder migrate`](../architecture/storage-backend.md#inspecting-with-zinder-migrate)
+inspection through a least-privilege reader role, and the
 shared, segment sealing, store lineage, spent-output, and `FollowBlocks` cases of the
 [read conformance suite](../architecture/storage-backend.md#read-interfaces)
 against the PostgreSQL reader. Use a disposable database.
@@ -181,7 +187,7 @@ shows how to start and remove that database.
 ```bash
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
   cargo nextest run --locked --workspace --all-features --profile=ci-postgres --run-ignored=all \
-    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client)'
+    -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
 ```
 
 The `transaction_work` cases compare two PostgreSQL batch reads with RocksDB
@@ -214,7 +220,9 @@ readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_
 to that pooler's admin console (database `pgbouncer`, a user in
 `admin_users`). A pooled run needs the admin console to confirm that every
 reader connects through the pooler and to record its settings. CI runs the
-six-package selection against PostgreSQL 18 directly. It also runs the
+seven-package selection and the `zinder migrate` inspection tests against
+PostgreSQL 18 directly. The other `zinder` PostgreSQL tests stay out of that
+step. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads
@@ -1364,6 +1372,22 @@ projection requires the schema the canonical store publishes.
 
 ```bash
 cargo nextest run --profile=ci -p zinder-store -p zinder-wallet-rocksdb
+```
+
+After changing `zinder migrate` or its
+[confined RocksDB inspection](../architecture/storage-backend.md#confined-rocksdb-inspection),
+run its tests on Linux. The confinement tests need `prlimit` from
+util-linux. They find the smallest address-space limit under which the
+command reads a valid store, add one step, and give it a record and a log
+as large as that limit. Both stores keep every log uncompressed, so the
+worker must end by an abort rather than a refusal, and each store must read
+under the fixed headroom alone. The uncompressed log takes a few hundred
+MiB in the temporary directory. A zstd-compressed log must be refused at
+every limit from 168 MiB to 320 MiB, around that limit, and with only the
+fixed headroom.
+
+```bash
+cargo nextest run --profile=ci -p zinder --features migrate -E 'test(/migrate/)'
 ```
 
 ### Reorg sweep

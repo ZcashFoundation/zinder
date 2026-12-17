@@ -5,6 +5,8 @@ pub mod config;
 mod darkside;
 pub mod healthcheck;
 mod http_origin;
+#[cfg(feature = "migrate")]
+mod migrate;
 pub mod ops;
 mod pir;
 pub mod roles;
@@ -18,14 +20,35 @@ use config::{ConfigScope, SupervisionPlan, render_combined_redacted_toml};
 use zinder_runtime::{TracingSubscriberError, install_tracing_subscriber};
 
 /// Entrypoint called by the `zinder` binary.
-pub async fn main_from_env() -> ExitCode {
-    let cli = Cli::parse();
-    Box::pin(dispatch_cli(cli)).await
+///
+/// A `zinder migrate` inspection worker runs and exits here, before the
+/// Tokio runtime and its threads exist. Every other invocation parses the
+/// command line and runs on a multi-threaded runtime.
+pub fn main_from_env() -> ExitCode {
+    #[cfg(all(feature = "migrate", target_os = "linux"))]
+    {
+        let arguments: Vec<OsString> = std::env::args_os().collect();
+        if let Some(exit) = migrate::worker::run_if_selected(&arguments) {
+            return exit;
+        }
+    }
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(async {
+            let cli = Cli::parse();
+            Box::pin(dispatch_cli(cli)).await
+        }),
+        Err(error) => emit_cli_error("runtime", &error.to_string()),
+    }
 }
 
 async fn dispatch_cli(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Healthcheck(args) => healthcheck::run_healthcheck(&args),
+        #[cfg(feature = "migrate")]
+        Command::Migrate(command) => migrate::run(command).await,
         Command::Pir(cli::PirCommand::Check(args)) => pir::check(&args).await,
         Command::Config(args) => run_config_command(args),
         Command::Run(args) => run_single_role(args).await,
@@ -152,7 +175,7 @@ fn emit_toml(rendered: &str) {
     clippy::print_stderr,
     reason = "CLI startup and configuration errors print on stderr before exiting non-zero"
 )]
-fn emit_cli_error(command: &str, message: &str) -> ExitCode {
+pub(crate) fn emit_cli_error(command: &str, message: &str) -> ExitCode {
     eprintln!("zinder {command}: {message}");
     ExitCode::FAILURE
 }

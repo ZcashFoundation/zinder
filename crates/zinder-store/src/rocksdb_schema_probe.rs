@@ -635,7 +635,9 @@ impl RocksDbSchemaProbe {
 /// workspace `clippy.toml` disallows every direct call, so a caller states
 /// in an `expect` reason which condition it meets, and a public wrapper that
 /// forwards to one is disallowed in turn so the obligation reaches its own
-/// callers. No production code calls one yet.
+/// callers. The only direct production caller of such an entry is the
+/// `zinder migrate` inspection worker, which caps its own address space and
+/// core dumps before it calls `RocksDbCanonicalStore::observe_schema`.
 ///
 /// [`rocksdb_column_families`] and the canonical and wallet inventories
 /// built on it never open the store or replay a write-ahead log, but they
