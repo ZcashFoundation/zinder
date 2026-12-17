@@ -1077,32 +1077,50 @@ async fn read_ledger(
             row_limit,
         )
         .await?;
-    if !i64::try_from(rows.len()).is_ok_and(|count| count < row_limit) {
-        return Ok(JournalState::Unreadable);
-    }
+    // Every row the bounded read returned is decoded before any is judged,
+    // so a malformed row, or a malformed field beside one, cannot hide a
+    // value the client failed to decode, which is a read error.
     let mut steps = Vec::with_capacity(rows.len());
     for row in &rows {
-        let Some(step) = ledger_step(row) else {
-            return Ok(JournalState::Unreadable);
-        };
-        steps.push(step);
+        steps.push(ledger_step(row)?);
     }
+    if !i64::try_from(steps.len()).is_ok_and(|count| count < row_limit) {
+        return Ok(JournalState::Unreadable);
+    }
+    let Some(steps) = steps.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(JournalState::Unreadable);
+    };
     Ok(ledger_state(header, &steps))
 }
 
-fn ledger_step(row: &Row) -> Option<LedgerStep> {
+/// Decodes one ledger row, or `None` when a field holds a null or a value
+/// no step can have.
+///
+/// Every field is fetched before any is checked. A value the client cannot
+/// decode is an error naming its column, never an unreadable journal:
+/// reporting it as unreadable would recommend journal recovery instead of
+/// checking the connection's encoding.
+fn ledger_step(row: &Row) -> Result<Option<LedgerStep>, PostgresStoreError> {
+    let from_schema = catalog_field(row, 0)?;
+    let to_schema = catalog_field(row, 1)?;
+    let compat_floor = catalog_field(row, 2)?;
+    let step_checksum = catalog_field(row, 3)?;
+    let progress = (catalog_field(row, 4)?, catalog_field(row, 5)?);
+    let compatibility = catalog_field::<Option<&str>>(row, 6)?;
+    let finished = catalog_field(row, 7)?;
     let step = decode_journal(
-        row.try_get(0).ok()?,
-        row.try_get(1).ok()?,
-        row.try_get(2).ok()?,
-        row.try_get(3).ok()?,
-        (row.try_get(4).ok()?, row.try_get(5).ok()?),
-    )?;
-    let compatibility = decode_step_compatibility(row.try_get(6).ok()?)?;
-    Some(LedgerStep {
-        step: step.with_compatibility(compatibility),
-        finished: row.try_get(7).ok()?,
-    })
+        from_schema,
+        to_schema,
+        compat_floor,
+        step_checksum,
+        progress,
+    );
+    Ok(step
+        .zip(decode_step_compatibility(compatibility))
+        .map(|(step, compatibility)| LedgerStep {
+            step: step.with_compatibility(compatibility),
+            finished,
+        }))
 }
 
 /// Decodes a ledger row's `step_compatibility`, which the step's runner
@@ -1230,8 +1248,8 @@ mod tests {
     use secrecy::SecretString;
     use zinder_core::Network;
     use zinder_store::schema_admission::{
-        JournalState, MigrationJournal, SchemaVersion, StepCompatibility, StepProgress,
-        StoreContents, StoreHeader, StoreIdentity, StoreObservation,
+        JournalState, MigrationJournal, RebuildState, SchemaVersion, StepCompatibility,
+        StepProgress, StoreContents, StoreHeader, StoreIdentity, StoreObservation,
     };
 
     use super::{
@@ -1532,7 +1550,22 @@ mod tests {
         ];
         let mut outcomes = Vec::new();
         for (column, fields) in cases {
-            outcomes.push((column, inspect_in_latin1(&pool, &schema, fields).await));
+            let tables = format!(
+                "CREATE TABLE {schema}.store_header (
+                     id SMALLINT, identity TEXT, network TEXT,
+                     schema_version INT4, compat_floor INT4
+                 );
+                 INSERT INTO {schema}.store_header VALUES (1, {fields}, 1, 1);"
+            );
+            let multibyte = format!(
+                "SELECT (octet_length(identity) - length(identity) \
+                         + octet_length(network) - length(network))::int4 \
+                 FROM {schema}.store_header"
+            );
+            outcomes.push((
+                column,
+                inspect_in_latin1(&pool, &schema, &tables, (&multibyte, 1)).await,
+            ));
         }
         pool.batch_execute(
             "dropping the header schema",
@@ -1556,51 +1589,166 @@ mod tests {
         Ok(())
     }
 
-    /// Writes one header row from a UTF-8 session, then inspects it from
-    /// the same connection with `client_encoding` set to `LATIN1`.
+    /// Ledger text the client cannot decode is a read error, never an
+    /// unreadable journal.
+    ///
+    /// Reporting it as unreadable would recommend journal recovery instead
+    /// of checking the connection. A malformed field in the same row, or a
+    /// malformed row read before it, must not hide it, while the same
+    /// malformed text the client decodes still makes the journal
+    /// unreadable. The session switches encoding as in
+    /// [`header_text_the_client_cannot_decode_is_a_read_error_beside_a_readable_foreign_field`].
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn ledger_text_the_client_cannot_decode_is_a_read_error_beside_malformed_fields()
+    -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_inspect_ledger_decode_{}", std::process::id());
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+        config.max_connections = NonZeroU16::MIN;
+        let pool = PostgresClientPool::new(config)?;
+        // A canonical store at schema 2, floor 1, whose ledger holds the
+        // finished step from 1 to 2 and then the unfinished step from 2 to
+        // 3. Each row is `(from, to, class, finished)`.
+        let finished = "1, 2, 'blocking', now()";
+        let cases = [
+            ("otherwise valid", [finished, "2, 3, 'cafémarker', NULL"]),
+            (
+                "malformed sibling",
+                [finished, "NULL, 3, 'cafémarker', NULL"],
+            ),
+            (
+                "malformed earlier row",
+                ["1, 2, 'unknown', now()", "2, 3, 'cafémarker', NULL"],
+            ),
+        ];
+        let mut outcomes = Vec::new();
+        for (case, rows) in cases {
+            let outcome = inspect_ledger_in_latin1(&pool, &schema, rows, 1).await;
+            outcomes.push((case, outcome));
+        }
+        // The same text without its multibyte character decodes, and the
+        // journal is unreadable; a known class makes the step recorded.
+        let malformed =
+            inspect_ledger_in_latin1(&pool, &schema, [finished, "2, 3, 'cafemarker', NULL"], 0)
+                .await;
+        let recorded =
+            inspect_ledger_in_latin1(&pool, &schema, [finished, "2, 3, 'blocking', NULL"], 0).await;
+        pool.batch_execute(
+            "dropping the ledger schema",
+            &format!("DROP SCHEMA {schema} CASCADE"),
+        )
+        .await?;
+        for (case, outcome) in outcomes {
+            let error = match outcome? {
+                Err(error @ PostgresStoreError::Sql { code: None, .. }) => error,
+                other => return Err(eyre::eyre!("{case}: {other:?}")),
+            };
+            assert!(!error.is_connection_failure(), "{case}");
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(shown.contains("column 6"), "{case}: {shown}");
+                assert!(
+                    !shown.contains("marker") && !shown.contains("caf"),
+                    "{case}: {shown}"
+                );
+            }
+        }
+        let store_header = header(2, 1).ok_or_else(|| eyre::eyre!("invalid header"))?;
+        let observed = |journal| {
+            StoreObservation::new(StoreContents::Header(store_header))
+                .with_journal(journal)
+                .with_rebuild(RebuildState::Absent)
+        };
+        assert_eq!(malformed??, observed(JournalState::Unreadable));
+        let step = MigrationJournal::new(
+            version(2).ok_or_else(|| eyre::eyre!("schema 0"))?,
+            version(3).ok_or_else(|| eyre::eyre!("schema 0"))?,
+            version(1).ok_or_else(|| eyre::eyre!("schema 0"))?,
+            CHECKSUM,
+        )
+        .ok_or_else(|| eyre::eyre!("invalid step"))?;
+        assert_eq!(recorded??, observed(JournalState::Recorded(step)));
+        Ok(())
+    }
+
+    /// Inspects a canonical Regtest store at schema 2, floor 1, in `LATIN1`.
+    ///
+    /// Its ledger holds `rows`, each `(from, to, class, finished)` with
+    /// floor 1 and a valid checksum. The rows' classes hold `multibyte`
+    /// two-byte characters.
+    async fn inspect_ledger_in_latin1(
+        pool: &PostgresClientPool,
+        schema: &str,
+        [first, second]: [&str; 2],
+        multibyte: i32,
+    ) -> eyre::Result<Result<StoreObservation, PostgresStoreError>> {
+        let network = zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest);
+        let tables = format!(
+            "CREATE TABLE {schema}.store_header (
+                 id SMALLINT, identity TEXT, network TEXT,
+                 schema_version INT4, compat_floor INT4
+             );
+             CREATE TABLE {schema}.schema_migrations (
+                 from_schema INT4, to_schema INT4, step_compatibility TEXT,
+                 finished_at TIMESTAMPTZ, compat_floor INT4 DEFAULT 1,
+                 step_checksum BYTEA DEFAULT decode(repeat('07', 32), 'hex'),
+                 completed_units INT8, total_units INT8
+             );
+             INSERT INTO {schema}.store_header VALUES (1, 'canonical', '{network}', 2, 1);
+             INSERT INTO {schema}.schema_migrations
+                 (from_schema, to_schema, step_compatibility, finished_at)
+                 VALUES ({first}), ({second});"
+        );
+        let check = format!(
+            "SELECT coalesce(sum(octet_length(step_compatibility) \
+                                 - length(step_compatibility)), 0)::int4 \
+             FROM {schema}.schema_migrations"
+        );
+        inspect_in_latin1(pool, schema, &tables, (&check, multibyte)).await
+    }
+
+    /// Creates `tables` in a fresh `schema` in UTF-8, then inspects them
+    /// in `LATIN1` on the same connection.
+    ///
+    /// Before inspecting, it checks that the `multibyte` query counts the
+    /// expected number of two-byte characters.
     ///
     /// The server converts a whole simple query from the encoding in effect
     /// when it arrives, so the switch back to UTF-8 is its own statement.
     async fn inspect_in_latin1(
         pool: &PostgresClientPool,
         schema: &str,
-        fields: &str,
+        tables: &str,
+        (multibyte, expected): (&str, i32),
     ) -> eyre::Result<Result<StoreObservation, PostgresStoreError>> {
         pool.batch_execute("writing in UTF-8", "SET client_encoding TO UTF8")
             .await?;
         pool.batch_execute(
-            "writing a UTF-8 header row",
+            "writing UTF-8 rows",
             &format!(
                 "DROP SCHEMA IF EXISTS {schema} CASCADE;
                  CREATE SCHEMA {schema};
-                 CREATE TABLE {schema}.store_header (
-                     id SMALLINT, identity TEXT, network TEXT,
-                     schema_version INT4, compat_floor INT4
-                 );
-                 INSERT INTO {schema}.store_header VALUES (1, {fields}, 1, 1);"
+                 {tables}"
             ),
         )
         .await?;
         pool.batch_execute("reading in LATIN1", "SET client_encoding TO LATIN1")
             .await?;
-        // The row holds exactly one two-byte character, the valid `é`.
-        let rows = pool
+        let encoding = pool
             .query_typed(
-                "checking the header row",
-                &format!(
-                    "SELECT current_setting('client_encoding'), \
-                            (octet_length(identity) - length(identity) \
-                             + octet_length(network) - length(network))::int4 \
-                     FROM {schema}.store_header"
-                ),
+                "checking the session encoding",
+                "SELECT current_setting('client_encoding')",
                 &[],
             )
             .await?;
-        let [row] = rows.as_slice() else {
-            return Err(eyre::eyre!("expected one session row"));
+        let counted = pool
+            .query_typed("counting two-byte characters", multibyte, &[])
+            .await?;
+        let ([encoding], [counted]) = (encoding.as_slice(), counted.as_slice()) else {
+            return Err(eyre::eyre!("expected one row from each session check"));
         };
-        assert_eq!(row.try_get::<_, &str>(0)?, "LATIN1");
-        assert_eq!(row.try_get::<_, i32>(1)?, 1);
+        assert_eq!(encoding.try_get::<_, &str>(0)?, "LATIN1");
+        assert_eq!(counted.try_get::<_, i32>(0)?, expected);
         Ok(inspect_canonical_store_with_pool(pool).await)
     }
 }
