@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{STATE_BUNDLE_MANIFEST_FILE_NAME, StateBundleError, resolve_existing_directory};
+use super::{STATE_BUNDLE_MANIFEST_FILE_NAME, StateBundleError};
 
 const MANIFEST_PURPOSE: &str = "state-bundle manifest";
 #[cfg(unix)]
-const DIRECTORY_REFUSAL: &str = "path must be a real directory, not a symlink or another file type";
+pub(crate) const DIRECTORY_REFUSAL: &str =
+    "path must be a real directory, not a symlink or another file type";
 #[cfg(unix)]
 const FILE_REFUSAL: &str = "path must be a regular file, not a symlink or another file type";
 
@@ -18,6 +19,10 @@ const FILE_REFUSAL: &str = "path must be a regular file, not a symlink or anothe
 /// them or mix two directories into one admission or report. `path` only
 /// names entries in errors there. Outside Unix every check resolves `path`
 /// again.
+///
+/// The root's ancestors are trusted and may be symlinks, such as a symlinked
+/// temporary directory; the root itself must be a real directory. On Unix,
+/// `open_directory_leaf_nofollow` in this module sets where that boundary lies.
 #[derive(Debug)]
 pub(crate) struct BundleRoot {
     path: PathBuf,
@@ -26,20 +31,34 @@ pub(crate) struct BundleRoot {
 }
 
 impl BundleRoot {
-    /// Resolves `path` to an existing real directory and, on Unix, opens the
-    /// resolved directory without following a final symlink.
+    /// Checks that `path` names an existing real directory and, on Unix,
+    /// opens its final component relative to its parent without following it.
     pub(crate) fn open(path: &Path, purpose: &'static str) -> Result<Self, StateBundleError> {
-        let resolved = resolve_existing_directory(path, purpose)?;
         #[cfg(unix)]
         {
-            use rustix::fs::{CWD, OFlags};
-
-            let directory =
-                open_at_nofollow(CWD, &resolved, &resolved, purpose, OFlags::DIRECTORY)?;
-            Ok(Self::from_opened(resolved, directory))
+            Self::open_observed(path, purpose, || ())
         }
         #[cfg(not(unix))]
-        Ok(Self::from_resolved(resolved))
+        Ok(Self::from_resolved(super::resolve_existing_directory(
+            path, purpose,
+        )?))
+    }
+
+    /// [`BundleRoot::open`], calling `after_parent_open` once the parent is
+    /// open and before the final component is, so tests can replace it there.
+    #[cfg(unix)]
+    pub(crate) fn open_observed(
+        path: &Path,
+        purpose: &'static str,
+        after_parent_open: impl FnOnce(),
+    ) -> Result<Self, StateBundleError> {
+        // Only the lexical checks run first: any metadata read of `path`
+        // itself would follow a symlinked root named with a trailing `/` or
+        // `/.`. The open below decides what the root is.
+        super::validate_absolute_lexical_path(path, purpose)?;
+        let (opened, directory) = open_directory_leaf_nofollow(path, after_parent_open)
+            .map_err(|error| error.into_state_bundle(purpose))?;
+        Ok(Self::from_opened(opened, directory))
     }
 
     /// Wraps a root another boundary already resolved to `path` and opened as
@@ -181,6 +200,110 @@ impl BundleRoot {
     pub(crate) fn require_only_entries(&self, allowed: &[&str]) -> Result<(), StateBundleError> {
         super::validate_root_entries(&self.path, allowed)
     }
+}
+
+/// Why [`open_directory_leaf_nofollow`] did not open a directory.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum DirectoryLeafError {
+    /// The final component is a symlink or not a directory.
+    NotRealDirectory {
+        /// Resolved parent joined with the final component.
+        path: PathBuf,
+    },
+    /// Resolving or opening a component failed for another reason.
+    Io {
+        /// Path whose resolution or open failed.
+        path: PathBuf,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+}
+
+#[cfg(unix)]
+impl DirectoryLeafError {
+    fn into_state_bundle(self, purpose: &'static str) -> StateBundleError {
+        match self {
+            Self::NotRealDirectory { path } => unsafe_path(&path, purpose, DIRECTORY_REFUSAL),
+            Self::Io { path, source } => StateBundleError::io(&path, source),
+        }
+    }
+}
+
+/// Opens the directory `path` names without following its final component,
+/// returning the resolved path and the open handle.
+///
+/// The final component is the last normal component of `path`, so trailing
+/// separators and trailing `.` components never ask for it to be followed.
+/// Its parent is resolved with [`std::fs::canonicalize`] and opened as a
+/// directory, following any symlink among the ancestors; `after_parent_open`
+/// runs next. The final component is then opened relative to that parent
+/// handle with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, so a symlink or
+/// non-directory there is refused as [`DirectoryLeafError::NotRealDirectory`]
+/// whenever it was swapped in. A refused open is classified by the entry's own
+/// metadata, read relative to the parent without following it, so the
+/// refusal does not depend on which `errno` a platform reports; a missing
+/// final component stays [`DirectoryLeafError::Io`]. The ancestors are trusted: replacing one
+/// between its resolution and the parent open can move which parent is
+/// opened. A path with no final component, the filesystem root, is resolved
+/// and opened directly. A trailing `..` names no final component and is
+/// refused.
+#[cfg(unix)]
+pub(crate) fn open_directory_leaf_nofollow(
+    path: &Path,
+    after_parent_open: impl FnOnce(),
+) -> Result<(PathBuf, rustix::fd::OwnedFd), DirectoryLeafError> {
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
+
+    let io = |path: &Path, source: std::io::Error| DirectoryLeafError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let canonicalize = |path: &Path| std::fs::canonicalize(path).map_err(|source| io(path, source));
+    let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let open_resolved = |resolved: &Path| {
+        openat(CWD, resolved, directory_flags, Mode::empty())
+            .map_err(|errno| io(resolved, errno.into()))
+    };
+    let Some(leaf) = path.file_name() else {
+        return if path.parent().is_none() {
+            let resolved = canonicalize(path)?;
+            let directory = open_resolved(&resolved)?;
+            Ok((resolved, directory))
+        } else {
+            Err(DirectoryLeafError::NotRealDirectory {
+                path: path.to_path_buf(),
+            })
+        };
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = canonicalize(parent)?;
+    let parent_directory = open_resolved(&parent)?;
+    after_parent_open();
+    let opened = parent.join(leaf);
+    let directory = openat(
+        &parent_directory,
+        leaf,
+        directory_flags | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|errno| {
+        let not_a_directory = errno == rustix::io::Errno::LOOP
+            || errno == rustix::io::Errno::NOTDIR
+            || statat(&parent_directory, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|entry| FileType::from_raw_mode(entry.st_mode) != FileType::Directory);
+        if not_a_directory {
+            DirectoryLeafError::NotRealDirectory {
+                path: opened.clone(),
+            }
+        } else {
+            io(&opened, errno.into())
+        }
+    })?;
+    Ok((opened, directory))
 }
 
 /// Opens `name` relative to `parent` with `O_NOFOLLOW` and `extra` flags,

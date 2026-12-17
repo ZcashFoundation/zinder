@@ -60,6 +60,8 @@ pub const STATE_BUNDLE_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 pub(crate) use inspect::{JsonObject, ManifestBytes, inspect_manifest_bytes};
 pub use inspect::{StateBundleAttestation, StateBundleFacts, StateBundleInspection};
 pub(crate) use root::BundleRoot;
+#[cfg(unix)]
+pub(crate) use root::{DIRECTORY_REFUSAL, DirectoryLeafError, open_directory_leaf_nofollow};
 
 const MANIFEST_TEMPORARY_FILE_NAME: &str = ".state-bundle.json.incomplete";
 

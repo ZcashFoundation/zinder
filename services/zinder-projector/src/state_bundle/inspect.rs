@@ -450,7 +450,11 @@ pub(crate) mod tests {
     }
 
     fn bundle_with(temporary: &TempDir, manifest: &Value) -> TestResult<PathBuf> {
-        let root = temporary.path().join("bundle-a");
+        bundle_at(&temporary.path().join("bundle-a"), manifest)
+    }
+
+    fn bundle_at(root: &Path, manifest: &Value) -> TestResult<PathBuf> {
+        let root = root.to_path_buf();
         fs::create_dir(&root)?;
         fs::create_dir(root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
         fs::create_dir(root.join(WALLET_CHECKPOINT_DIRECTORY_NAME))?;
@@ -882,6 +886,202 @@ pub(crate) mod tests {
             return Err("a current manifest was not decoded".into());
         };
         assert!(facts.refusal().is_none(), "{facts:?}");
+        Ok(())
+    }
+
+    /// `path` with `suffix` appended to its bytes, such as a trailing `/`.
+    #[cfg(unix)]
+    pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+        let mut named = path.as_os_str().to_os_string();
+        named.push(suffix);
+        PathBuf::from(named)
+    }
+
+    /// Every suffix a root path can carry without naming another entry.
+    #[cfg(unix)]
+    pub(crate) const ROOT_SUFFIXES: [&str; 5] = ["", "/", "//", "/.", "/./"];
+
+    /// Places a root at `path` that is not a real directory: a dangling
+    /// symlink, a looping symlink, a symlink to a regular file, or a regular
+    /// file.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum NonDirectoryRoot {
+        DanglingSymlink,
+        LoopingSymlink,
+        FileSymlink,
+        RegularFile,
+    }
+
+    #[cfg(unix)]
+    impl NonDirectoryRoot {
+        pub(crate) const ALL: [Self; 4] = [
+            Self::DanglingSymlink,
+            Self::LoopingSymlink,
+            Self::FileSymlink,
+            Self::RegularFile,
+        ];
+
+        pub(crate) fn place(self, path: &Path) -> TestResult {
+            use std::os::unix::fs::symlink;
+
+            match self {
+                Self::DanglingSymlink => symlink(path.with_extension("absent"), path)?,
+                Self::LoopingSymlink => symlink(path, path)?,
+                Self::FileSymlink => {
+                    let file = path.with_extension("file");
+                    fs::write(&file, b"not a directory")?;
+                    symlink(&file, path)?;
+                }
+                Self::RegularFile => fs::write(path, b"not a directory")?,
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_refused_as_symlink(error: Option<&StateBundleError>, case: &str) {
+        assert!(
+            matches!(
+                error,
+                Some(StateBundleError::UnsafePath { reason, .. }) if reason.contains("real directory")
+            ),
+            "{case}: {error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_refuse_a_symlinked_root_whatever_separators_follow_it() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let temporary = TempDir::new()?;
+        let target = bundle_with(&temporary, &manifest)?;
+        let link = temporary.path().join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        for suffix in ["", "/", "//", "/.", "/./"] {
+            let named = with_suffix(&link, suffix);
+            assert_refused_as_symlink(
+                StateBundleManifest::read(&named, Network::ZcashRegtest)
+                    .err()
+                    .as_ref(),
+                &format!("read {}", named.display()),
+            );
+            assert_refused_as_symlink(
+                StateBundleManifest::inspect(&named, Network::ZcashRegtest)
+                    .err()
+                    .as_ref(),
+                &format!("inspect {}", named.display()),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_refuse_a_root_that_is_not_a_directory_whatever_separators_follow_it() -> TestResult
+    {
+        for kind in NonDirectoryRoot::ALL {
+            let temporary = TempDir::new()?;
+            let root = temporary.path().join("bundle-a");
+            kind.place(&root)?;
+            for suffix in ROOT_SUFFIXES {
+                let named = with_suffix(&root, suffix);
+                assert_refused_as_symlink(
+                    StateBundleManifest::read(&named, Network::ZcashRegtest)
+                        .err()
+                        .as_ref(),
+                    &format!("{kind:?}: read {}", named.display()),
+                );
+                assert_refused_as_symlink(
+                    StateBundleManifest::inspect(&named, Network::ZcashRegtest)
+                        .err()
+                        .as_ref(),
+                    &format!("{kind:?}: inspect {}", named.display()),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_report_a_missing_root_as_an_io_error() -> TestResult {
+        let temporary = TempDir::new()?;
+        let root = temporary.path().join("bundle-a");
+        for suffix in ROOT_SUFFIXES {
+            let named = with_suffix(&root, suffix);
+            for error in [
+                StateBundleManifest::read(&named, Network::ZcashRegtest).err(),
+                StateBundleManifest::inspect(&named, Network::ZcashRegtest).err(),
+            ] {
+                assert!(
+                    matches!(error, Some(StateBundleError::Io { .. })),
+                    "{}: {error:?}",
+                    named.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_follow_a_symlinked_ancestor_and_keep_the_opened_root() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let temporary = TempDir::new()?;
+        let real = temporary.path().join("real");
+        fs::create_dir(&real)?;
+        let target = bundle_at(&real.join("bundle-a"), &manifest)?;
+        let alias = temporary.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias)?;
+        let expected = fs::read(target.join(STATE_BUNDLE_MANIFEST_FILE_NAME))?;
+
+        for suffix in ["", "/", "/."] {
+            let named = with_suffix(&alias.join("bundle-a"), suffix);
+            let inspected = StateBundleManifest::inspect(&named, Network::ZcashRegtest)?;
+            let StateBundleInspection::Decoded(facts) = &inspected else {
+                return Err(format!("{}: manifest was not decoded", named.display()).into());
+            };
+            assert!(facts.refusal().is_none(), "{}: {facts:?}", named.display());
+            StateBundleManifest::read(&named, Network::ZcashRegtest)?;
+        }
+
+        // The opened root keeps naming and reading the directory it opened
+        // after its path is replaced.
+        let opened = BundleRoot::open(&alias.join("bundle-a"), "state-bundle root")?;
+        assert_eq!(opened.path(), fs::canonicalize(&target)?);
+        replace_bundle(&target, &real, true)?;
+        let (_, encoded) = opened.read_manifest()?;
+        assert_eq!(encoded, expected);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_root_open_never_follows_a_root_swapped_in_after_its_parent_opened() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        for symlink in [true, false] {
+            for suffix in ["", "/", "//", "/."] {
+                let temporary = TempDir::new()?;
+                let root = bundle_with(&temporary, &manifest)?;
+                let named = with_suffix(&root, suffix);
+                let case = format!("symlink {symlink}, {}", named.display());
+                let mut replaced = None;
+                let opened = BundleRoot::open_observed(&named, "state-bundle root", || {
+                    replaced = Some(replace_bundle(&root, temporary.path(), symlink));
+                });
+                replaced.ok_or("the root was opened without opening its parent")??;
+                if symlink {
+                    assert_refused_as_symlink(opened.err().as_ref(), &case);
+                } else {
+                    // A real directory in place when the root is opened is the root.
+                    let opened = opened?;
+                    assert_eq!(opened.path(), fs::canonicalize(&root)?, "{case}");
+                    let (_, encoded) = opened.read_manifest()?;
+                    assert_eq!(encoded, b"forged", "{case}");
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -1081,14 +1081,21 @@ same bytes. When the outer manifest is refused and the inner one cannot be
 read, authenticated, or decoded, inspection reports the outer refusal and no
 inner facts. When no earlier check refuses the backup, inspection reads the
 canonical construction-manifest sidecar once, under the same file rules and
-the sidecar's 64 MiB limit. On Unix, inspection resolves the archive path
-once and holds the archive directory open, without following a symlink,
-until it returns. Both manifests are checked and opened relative to that
-handle, the checkpoint directories and top-level entries are checked through
-it, and the checkpoint directory holding the sidecar is opened relative to
-it, so renaming or replacing the archive path during inspection cannot
-redirect a read or mix two directories into one report. Inspection checks the sidecar's domain-separated
-SHA-256 against the digest the inner manifest commits before decoding those
+the sidecar's 64 MiB limit. On Unix, a backup inspection and a bare
+bundle read or inspection each open their root once and hold it open until
+they return. The root's parent is resolved and opened first, following any
+symlink among the ancestors, such as a symlinked temporary directory, so
+the ancestors are trusted. Only the path's spelling is checked before that
+open, and the root's own name is then opened relative to that parent without
+following it. A root that is a symlink, dangling or not, or any other
+non-directory is therefore refused as an unsafe path whatever separators end
+its name, as is a symlink that replaced the root after its parent was opened.
+A missing root is an I/O error. Both backup manifests are checked and opened
+relative to the archive handle, the checkpoint directories and top-level
+entries are checked through it, and the checkpoint directory holding the
+sidecar is opened relative to it, so renaming or replacing the archive path
+during inspection cannot redirect a read or mix two directories into one
+report. Inspection checks the sidecar's domain-separated SHA-256 against the digest the inner manifest commits before decoding those
 bytes, so a sidecar other than the committed one is refused on its digest
 whatever it holds. Verification decodes the sidecar before comparing digests,
 so it can refuse the same sidecar as undecodable. Decoding refuses sidecar

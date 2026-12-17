@@ -18,8 +18,7 @@ use super::{
     RECOVERY_ARCHIVE_MANIFEST_FILE_NAME, RecoveryArchiveError, RecoveryArchiveManifest,
     STATE_BUNDLE_MANIFEST_FILE_NAME, bind_checkpoint_database_identities, bind_inner_manifest,
     require_construction_manifest_binding, require_construction_manifest_sha256,
-    require_inner_manifest_digest, require_trusted_manifest_digest, resolve_existing_directory,
-    validate_decoded_manifest,
+    require_inner_manifest_digest, require_trusted_manifest_digest, validate_decoded_manifest,
 };
 
 const ARCHIVE_ROOT_PURPOSE: &str = "private backup";
@@ -134,16 +133,20 @@ struct ManifestFormatProbe {
 /// before decoding those bytes. Inspection reads only the two manifests and
 /// that sidecar, and never walks, copies, or opens the payload.
 ///
-/// On Unix, inspection resolves the archive path once and holds the resolved
-/// directory open until it returns. Both manifests are read relative to that
-/// handle, the checkpoint directories and top-level entries are checked
-/// through it, and the checkpoint directory that holds the sidecar is opened
-/// relative to it. Renaming or replacing the archive path during inspection
+/// On Unix, inspection opens the archive directory once and holds it open
+/// until it returns. The archive's parent is resolved and opened first,
+/// following any symlinked ancestor, and the archive's own name is then
+/// opened relative to that parent without following it, so an archive that
+/// is a symlink or not a directory is refused whatever separators follow its
+/// name. Both manifests are read relative to that handle, the checkpoint
+/// directories and top-level entries are checked through it, and the
+/// checkpoint directory that holds the sidecar is opened relative to it. Renaming or replacing the archive path during inspection
 /// therefore cannot redirect a read or mix two directories into one report.
 ///
 /// # Errors
 ///
-/// Returns an error when the outer manifest is a symlink, a hard link, or
+/// Returns an error when the archive path contains a `..` component or does
+/// not name a real directory, when the outer manifest is a symlink, a hard link, or
 /// another file type, or cannot be read within its byte limit, when its bytes
 /// differ from `expected_sha256`, or when it is not this release's exact
 /// encoding of its declared identity. When the outer manifest is not refused,
@@ -158,22 +161,55 @@ pub fn inspect_private_backup(
     inspect_opened_archive(&archive, network, expected_sha256)
 }
 
-/// Resolves the archive path once and, on Unix, opens the resolved directory
-/// without following a final symlink.
+/// Checks the archive path once and, on Unix, opens the archive directory
+/// relative to its parent without following it.
 ///
-/// Symlinks in the path's ancestors, such as a symlinked temporary directory,
-/// are resolved before the open; the archive directory itself must not be one.
+/// A relative path is made absolute first. Symlinks in the path's ancestors,
+/// such as a symlinked temporary directory, are followed; the archive
+/// directory itself must not be one, whatever separators follow its name.
 fn open_archive_root(archive: &Path) -> Result<BundleRoot, RecoveryArchiveError> {
-    let absolute =
-        std::path::absolute(archive).map_err(|source| RecoveryArchiveError::io(archive, source))?;
-    let resolved = resolve_existing_directory(&absolute, ARCHIVE_ROOT_PURPOSE)?;
     #[cfg(unix)]
     {
-        let directory = super::open_directory_nofollow(&resolved, ARCHIVE_ROOT_PURPOSE)?;
-        Ok(BundleRoot::from_opened(resolved, directory))
+        open_archive_root_observed(archive, || ())
     }
     #[cfg(not(unix))]
-    Ok(BundleRoot::from_resolved(resolved))
+    {
+        let absolute = std::path::absolute(archive)
+            .map_err(|source| RecoveryArchiveError::io(archive, source))?;
+        Ok(BundleRoot::from_resolved(
+            super::resolve_existing_directory(&absolute, ARCHIVE_ROOT_PURPOSE)?,
+        ))
+    }
+}
+
+/// [`open_archive_root`], calling `after_parent_open` once the parent is open
+/// and before the archive directory is, so tests can replace it there.
+#[cfg(unix)]
+fn open_archive_root_observed(
+    archive: &Path,
+    after_parent_open: impl FnOnce(),
+) -> Result<BundleRoot, RecoveryArchiveError> {
+    use crate::state_bundle::{
+        DIRECTORY_REFUSAL, DirectoryLeafError, open_directory_leaf_nofollow,
+    };
+
+    let absolute =
+        std::path::absolute(archive).map_err(|source| RecoveryArchiveError::io(archive, source))?;
+    // Only the lexical checks run first: any metadata read of the archive
+    // path itself would follow a symlinked archive named with a trailing `/`
+    // or `/.`. The open below decides what the archive root is.
+    super::validate_absolute_lexical_path(&absolute, ARCHIVE_ROOT_PURPOSE)?;
+    let (opened, directory) = open_directory_leaf_nofollow(&absolute, after_parent_open).map_err(
+        |error| match error {
+            DirectoryLeafError::NotRealDirectory { path } => RecoveryArchiveError::UnsafePath {
+                path,
+                purpose: ARCHIVE_ROOT_PURPOSE,
+                reason: DIRECTORY_REFUSAL,
+            },
+            DirectoryLeafError::Io { path, source } => RecoveryArchiveError::io(&path, source),
+        },
+    )?;
+    Ok(BundleRoot::from_opened(opened, directory))
 }
 
 /// Inspects an archive whose root is already open, reading nothing through
@@ -408,7 +444,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::state_bundle::inspect::tests::tree_contents;
+    use crate::state_bundle::inspect::tests::{
+        NonDirectoryRoot, ROOT_SUFFIXES, tree_contents, with_suffix,
+    };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -742,6 +780,132 @@ mod tests {
                 .to_string()
                 .contains("changed while admission opened it")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_refuses_a_symlinked_archive_whatever_separators_follow_it() -> TestResult {
+        let scratch = TempDir::new()?;
+        let (archive, expected) = committed_backup(scratch.path())?;
+        let link = scratch.path().join("link");
+        std::os::unix::fs::symlink(&archive, &link)?;
+        for suffix in ["/", "//", "/.", "/./"] {
+            let named = with_suffix(&link, suffix);
+            let error = inspect_private_backup(&named, Network::ZcashRegtest, &expected)
+                .err()
+                .ok_or_else(|| format!("{}: a symlinked archive was inspected", named.display()))?;
+            assert_unsafe_path(&error, "real directory");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_refuses_an_archive_that_is_not_a_directory_whatever_separators_follow_it()
+    -> TestResult {
+        for kind in NonDirectoryRoot::ALL {
+            let scratch = TempDir::new()?;
+            let archive = scratch.path().join("backup");
+            kind.place(&archive)?;
+            for suffix in ROOT_SUFFIXES {
+                let named = with_suffix(&archive, suffix);
+                let error = inspect_private_backup(&named, Network::ZcashRegtest, &[0; 32])
+                    .err()
+                    .ok_or_else(|| format!("{kind:?}: {} was inspected", named.display()))?;
+                assert!(
+                    matches!(
+                        &error,
+                        RecoveryArchiveError::UnsafePath { reason, .. } if reason.contains("real directory")
+                    ),
+                    "{kind:?}, {}: {error:?}",
+                    named.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_reports_a_missing_archive_as_an_io_error() -> TestResult {
+        let scratch = TempDir::new()?;
+        let archive = scratch.path().join("backup");
+        for suffix in ROOT_SUFFIXES {
+            let named = with_suffix(&archive, suffix);
+            let error = inspect_private_backup(&named, Network::ZcashRegtest, &[0; 32]).err();
+            assert!(
+                matches!(error, Some(RecoveryArchiveError::Io { .. })),
+                "{}: {error:?}",
+                named.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_follows_a_symlinked_ancestor_and_keeps_the_opened_root() -> TestResult {
+        let scratch = TempDir::new()?;
+        let real = scratch.path().join("real");
+        fs::create_dir(&real)?;
+        let (archive, expected) = committed_backup(&real)?;
+        let alias = scratch.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias)?;
+        let baseline = inspect_private_backup(&archive, Network::ZcashRegtest, &expected)?;
+
+        for suffix in ["", "/", "/."] {
+            let named = with_suffix(&alias.join("backup"), suffix);
+            let inspected = inspect_private_backup(&named, Network::ZcashRegtest, &expected)?;
+            assert_eq!(
+                format!("{inspected:?}"),
+                format!("{baseline:?}"),
+                "{}",
+                named.display()
+            );
+        }
+
+        // The opened root keeps naming and reading the archive it opened
+        // after its path is replaced.
+        let root = open_archive_root(&alias.join("backup"))?;
+        assert_eq!(root.path(), fs::canonicalize(&archive)?);
+        replace_archive(&archive, &real, Replacement::Symlink)?;
+        let inspected = inspect_opened_archive(&root, Network::ZcashRegtest, &expected)?;
+        assert_eq!(format!("{inspected:?}"), format!("{baseline:?}"));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_root_open_never_follows_a_root_swapped_in_after_its_parent_opened() -> TestResult {
+        for replacement in [Replacement::Symlink, Replacement::Directory] {
+            for suffix in ["", "/", "//", "/."] {
+                let scratch = TempDir::new()?;
+                let (archive, _) = committed_backup(scratch.path())?;
+                let named = with_suffix(&archive, suffix);
+                let case = format!("{replacement:?}, {}", named.display());
+                let mut replaced = None;
+                let opened = open_archive_root_observed(&named, || {
+                    replaced = Some(replace_archive(&archive, scratch.path(), replacement));
+                });
+                replaced.ok_or("the archive was opened without opening its parent")??;
+                match replacement {
+                    Replacement::Symlink => {
+                        let error = opened
+                            .err()
+                            .ok_or_else(|| format!("{case}: a swapped-in symlink was opened"))?;
+                        assert_unsafe_path(&error, "real directory");
+                    }
+                    Replacement::Directory => {
+                        // A real directory in place when the root is opened is the root.
+                        let opened = opened?;
+                        assert_eq!(opened.path(), fs::canonicalize(&archive)?, "{case}");
+                        let (_, outer) = read_archive_entry(
+                            &opened,
+                            RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+                            OUTER_MANIFEST_PURPOSE,
+                            MAX_RECOVERY_ARCHIVE_MANIFEST_BYTES,
+                        )?;
+                        assert_eq!(outer, b"forged outer", "{case}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
