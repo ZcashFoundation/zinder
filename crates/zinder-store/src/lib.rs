@@ -24,6 +24,7 @@ mod positional_source;
 mod proto_codec;
 mod raw_blob_retention;
 mod rocksdb_resource_budget;
+pub mod schema_admission;
 mod segment_verity;
 mod settled_raw_block_segment;
 mod settled_segment_metrics;
