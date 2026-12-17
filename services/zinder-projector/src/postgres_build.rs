@@ -20,8 +20,9 @@
 //! 3. **Bounded replay**: Walks retained canonical heights from
 //!    `first_available_height()` through `settled_tip` (advancing `settled_tip`
 //!    with each batch) and then through `visible_tip` (retaining `reorg_undo` rows
-//!    for the live suffix), fetching at most `chunk_blocks` canonical blocks at a
-//!    time through [`zinder_postgres::PostgresCanonicalSnapshot::block_replay_facts_batch`] and
+//!    for the live suffix), loading `chunk_blocks` canonical blocks at a time
+//!    in 64-block sections through
+//!    [`zinder_postgres::PostgresCanonicalSnapshot::block_replay_facts_batch`] and
 //!    planning each batch inside a `REPEATABLE READ READ ONLY` wallet
 //!    transaction through `WalletTransitionPlanner`. Dense chunks that hit
 //!    `LogicalByteLimitExceeded` split adaptively without mutating the store.
@@ -47,10 +48,11 @@ use std::{
 use thiserror::Error;
 use tokio::sync::watch;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpoch,
-    TransparentUtxoSetCommitment, ValidatedCanonicalBlockReplay,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts,
+    CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
+    CanonicalBlockReplayFormatVersion, ChainEpoch, TransparentUtxoSetCommitment,
+    ValidatedCanonicalBlockReplay,
 };
 use zinder_postgres::{
     PostgresCanonicalReader, PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresReaderConfig,
@@ -68,7 +70,8 @@ use zinder_wallet_projection::{
 };
 
 use self::chunk_prefetch::{
-    CanonicalChunkSink, CanonicalChunkSource, ChunkRanges, replay_chunks_one_ahead,
+    CanonicalChunkSink, CanonicalChunkSource, ChunkRanges, LOAD_SECTION_BLOCKS, LoadCancellation,
+    load_in_sections, replay_chunks_one_ahead,
 };
 
 mod chunk_prefetch;
@@ -741,10 +744,11 @@ impl CanonicalChunkSource for SnapshotChunkSource {
     fn load(
         &self,
         range: BlockHeightRange,
+        cancel: LoadCancellation,
     ) -> impl Future<Output = Result<LoadedCanonicalChunk, PostgresWalletBuildError>> + Send + 'static
     {
         let canonical = Arc::clone(&self.canonical);
-        async move { load_canonical_chunk(&canonical, range).await }
+        async move { load_canonical_chunk(&canonical, range, &cancel).await }
     }
 }
 
@@ -795,29 +799,39 @@ fn ensure_fence_alive(heartbeat: &LeaseHeartbeatGuard) -> Result<(), PostgresWal
     })
 }
 
-/// Fetches `range` and computes each block's replay digest. Runs ahead of the
-/// wallet writer, so it reads no build progress and checks no linkage.
+/// Fetches `range` and computes each block's replay digest, section by section.
+///
+/// Digests run on a blocking worker, and the load stops at a section boundary
+/// once `cancel` is requested. It runs ahead of the wallet writer, so it reads
+/// no build progress and checks no linkage.
 async fn load_canonical_chunk(
     canonical: &PostgresCanonicalSnapshot,
     range: BlockHeightRange,
+    cancel: &LoadCancellation,
 ) -> Result<LoadedCanonicalChunk, PostgresWalletBuildError> {
-    let heights: Vec<BlockHeight> = range.into_iter().collect();
-    let batch = canonical
-        .block_replay_facts_batch(&heights)
-        .await
-        .map_err(|source| PostgresWalletBuildError::CanonicalStore { source })?;
-    Ok(batch
-        .into_iter()
-        .map(|maybe_facts| {
-            maybe_facts.map(|facts| {
-                ValidatedCanonicalBlockReplay::from_authenticated_facts(
-                    facts,
-                    CanonicalBlockReplayFormatVersion::CURRENT,
-                    CanonicalBlockFactsDigestVersion::CURRENT,
-                )
-            })
-        })
-        .collect())
+    load_in_sections(
+        range,
+        LOAD_SECTION_BLOCKS,
+        cancel,
+        move |section| async move {
+            let heights: Vec<BlockHeight> = section.into_iter().collect();
+            canonical
+                .block_replay_facts_batch(&heights)
+                .await
+                .map_err(|source| PostgresWalletBuildError::CanonicalStore { source })
+        },
+        replay_from_authenticated_facts,
+    )
+    .await
+}
+
+/// Encodes and hashes one block's authenticated facts into its replay.
+fn replay_from_authenticated_facts(facts: CanonicalBlockFacts) -> ValidatedCanonicalBlockReplay {
+    ValidatedCanonicalBlockReplay::from_authenticated_facts(
+        facts,
+        CanonicalBlockReplayFormatVersion::CURRENT,
+        CanonicalBlockFactsDigestVersion::CURRENT,
+    )
 }
 
 /// Checks that `loaded` holds exactly the blocks of `range`, each linked to its

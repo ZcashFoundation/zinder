@@ -11,29 +11,77 @@
 //! order-dependent check (heights, parent-hash continuity) itself. A failed load
 //! surfaces only when the sink would have consumed that chunk, after every
 //! earlier chunk has committed. No load starts once the build has observed
-//! cancellation or a sink that can no longer commit, and returning early for
-//! any reason (cancellation, a failed apply, a failed load) waits up to
-//! [`PREFETCH_DRAIN_GRACE`] for the in-flight load before aborting it.
+//! cancellation or a sink that can no longer commit. Returning early for any
+//! reason (cancellation, a failed apply, a failed load) asks the in-flight
+//! load to stop at its next section boundary, waits up to
+//! [`PREFETCH_DRAIN_GRACE`] for it, and aborts it after that.
+//!
+//! A load reads and digests its chunk in sections of [`LOAD_SECTION_BLOCKS`]
+//! through [`load_in_sections`]. Each section's CPU work (settled-segment
+//! decode, replay digests) runs on a blocking worker, so a prefetch never
+//! occupies a runtime worker while the sink's planning transaction is open.
 
-use std::{future::Future, num::NonZeroU32, time::Duration};
+use std::{
+    future::Future,
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
+use tokio::task::JoinError;
 use tokio_util::task::AbortOnDropHandle;
 use zinder_core::{BlockHeight, BlockHeightRange};
 
 use super::{PostgresWalletBuildError, check_cancelled};
 
-/// How long a build that returns early waits for its in-flight prefetch
-/// before aborting the load's task.
+/// How long a build that returns early waits for its in-flight prefetch to
+/// stop before aborting the load's task.
 ///
-/// A load that is already inside its settled-segment decode is finite CPU
-/// work over one chunk, and waiting for it keeps that blocking worker from
-/// reading the store after the build releases its writer fence. A load still
-/// waiting on PostgreSQL or the blob store can take much longer: one HTTP range
-/// request may make four 30-second attempts. Five seconds lets a decode in
-/// progress finish while keeping the early return well inside the 30-second
-/// stop grace the deployment manifests give the process, which still has to
-/// release the writer fence and shut down its other tasks.
+/// The build first asks the load to stop, and a load stops at its next section
+/// boundary, so the wait normally covers at most one section's decode and
+/// digests. Waiting for that blocking work keeps it from reading the store
+/// after the build releases its writer fence. A load still waiting on
+/// PostgreSQL or the blob store can take much longer: one HTTP range request
+/// may make four 30-second attempts. Five seconds lets a section in progress
+/// finish while keeping the early return well inside the 30-second stop grace
+/// the deployment manifests give the process, which still has to release the
+/// writer fence and shut down its other tasks.
 pub(super) const PREFETCH_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// Blocks a load reads and digests between two cancellation checks.
+///
+/// Four of the canonical reader's 16-block settled sections: one canonical
+/// planning read covers 64 blocks, and a load asked to stop finishes at most
+/// one 64-block section first.
+pub(super) const LOAD_SECTION_BLOCKS: NonZeroU32 = match NonZeroU32::new(64) {
+    Some(blocks) => blocks,
+    None => unreachable!(),
+};
+
+/// Asks an in-flight load to stop at its next section boundary.
+///
+/// The build holds one clone and the load another. Setting it never
+/// interrupts a section already being read, decoded, or digested.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LoadCancellation(Arc<AtomicBool>);
+
+impl LoadCancellation {
+    /// Asks the load to stop before its next section.
+    fn request(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Fails with [`PostgresWalletBuildError::Cancelled`] once a stop was requested.
+    fn check(&self) -> Result<(), PostgresWalletBuildError> {
+        if self.0.load(Ordering::Acquire) {
+            return Err(PostgresWalletBuildError::Cancelled);
+        }
+        Ok(())
+    }
+}
 
 /// Loads one canonical chunk independently of wallet state.
 pub(super) trait CanonicalChunkSource {
@@ -41,11 +89,68 @@ pub(super) trait CanonicalChunkSource {
     type Chunk: Send + 'static;
 
     /// Starts loading `range`. The returned future owns everything it needs so
-    /// it can run on its own task while the sink applies the previous chunk.
+    /// it can run on its own task while the sink applies the previous chunk,
+    /// and it stops with [`PostgresWalletBuildError::Cancelled`] at its next
+    /// section boundary once `cancel` is requested.
     fn load(
         &self,
         range: BlockHeightRange,
+        cancel: LoadCancellation,
     ) -> impl Future<Output = Result<Self::Chunk, PostgresWalletBuildError>> + Send + 'static;
+}
+
+/// Loads `range` in sections of `section_blocks`, checking `cancel` before each
+/// section's read and before its digests.
+///
+/// `fetch` reads one section's facts in height order. `digest` turns one
+/// block's facts into its loaded form; it runs on a blocking worker, one
+/// section at a time, so the hashing never holds a runtime worker. A stop
+/// requested while a section is being read or digested takes effect when that
+/// section ends: neither a blocking decode inside `fetch` nor a running digest
+/// can be interrupted.
+pub(super) async fn load_in_sections<Facts, Loaded, Fetch, FetchFuture, Digest>(
+    range: BlockHeightRange,
+    section_blocks: NonZeroU32,
+    cancel: &LoadCancellation,
+    mut fetch: Fetch,
+    digest: Digest,
+) -> Result<Vec<Option<Loaded>>, PostgresWalletBuildError>
+where
+    Facts: Send + 'static,
+    Loaded: Send + 'static,
+    Fetch: FnMut(BlockHeightRange) -> FetchFuture,
+    FetchFuture: Future<Output = Result<Vec<Option<Facts>>, PostgresWalletBuildError>>,
+    Digest: Fn(Facts) -> Loaded + Clone + Send + 'static,
+{
+    let mut loaded = Vec::with_capacity(range.into_iter().size_hint().0);
+    for section in ChunkRanges::new(range, section_blocks) {
+        cancel.check()?;
+        let facts = fetch(section).await?;
+        cancel.check()?;
+        let digest = digest.clone();
+        let digested = tokio::task::spawn_blocking(move || {
+            facts
+                .into_iter()
+                .map(|maybe_facts| maybe_facts.map(&digest))
+                .collect::<Vec<_>>()
+        })
+        .await;
+        loaded.extend(joined(digested)?);
+    }
+    Ok(loaded)
+}
+
+/// Unwraps a joined task's outcome. A panic resumes on the caller, as it would
+/// have had the work run inline; only runtime shutdown cancels a task whose
+/// handle is still held.
+fn joined<T>(outcome: Result<T, JoinError>) -> Result<T, PostgresWalletBuildError> {
+    match outcome {
+        Ok(output) => Ok(output),
+        Err(join_error) if join_error.is_panic() => {
+            std::panic::resume_unwind(join_error.into_panic())
+        }
+        Err(_) => Err(PostgresWalletBuildError::Cancelled),
+    }
 }
 
 /// Validates and applies loaded chunks in ascending height order.
@@ -105,13 +210,14 @@ impl Iterator for ChunkRanges {
 /// before it starts each load, including right after waiting for a chunk, so
 /// a stop observed at any point starts no further canonical I/O.
 ///
-/// Every return path, including cancellation and a failed apply or load,
-/// waits up to [`PREFETCH_DRAIN_GRACE`] for the in-flight prefetch and
-/// discards its result. A load whose settled-segment decode finishes within
-/// that grace has ended before the build returns and releases its writer
-/// fence. Past the grace the build aborts the load's task, which stops its
-/// PostgreSQL reads and blob-store retries at their next await. A decode
-/// already running on a blocking worker cannot be cancelled: it runs to
+/// Every return path, including cancellation and a failed apply or load, asks
+/// the in-flight prefetch to stop at its next section boundary, waits up to
+/// [`PREFETCH_DRAIN_GRACE`] for it, and discards its result. A load whose
+/// current section ends within that grace has ended before the build returns
+/// and releases its writer fence. Past the grace the build aborts the load's
+/// task, which stops its PostgreSQL reads and blob-store retries at their next
+/// await and starts no further section. A section decode or digest already
+/// running on a blocking worker cannot be cancelled: that one section runs to
 /// completion after the build has returned, reading only the canonical store
 /// and writing nothing, unless the process is terminated first at shutdown.
 /// Dropping the returned future instead aborts the load's task without waiting.
@@ -193,6 +299,7 @@ fn ensure_may_continue<Sink: CanonicalChunkSink>(
 /// [`InFlightChunk::drain`]; dropping it aborts the task as a last resort.
 struct InFlightChunk<Chunk> {
     range: BlockHeightRange,
+    cancel: LoadCancellation,
     task: AbortOnDropHandle<Result<Chunk, PostgresWalletBuildError>>,
 }
 
@@ -201,9 +308,11 @@ impl<Chunk: Send + 'static> InFlightChunk<Chunk> {
     where
         Source: CanonicalChunkSource<Chunk = Chunk>,
     {
+        let cancel = LoadCancellation::default();
         Self {
             range,
-            task: AbortOnDropHandle::new(tokio::spawn(source.load(range))),
+            task: AbortOnDropHandle::new(tokio::spawn(source.load(range, cancel.clone()))),
+            cancel,
         }
     }
 
@@ -219,22 +328,15 @@ impl<Chunk: Send + 'static> InFlightChunk<Chunk> {
                 ),
             });
         }
-        match self.task.await {
-            Ok(loaded) => loaded,
-            // A panicking load panics the build, as it did when loads ran inline.
-            Err(join_error) if join_error.is_panic() => {
-                std::panic::resume_unwind(join_error.into_panic())
-            }
-            // Only runtime shutdown cancels a task whose handle is still held.
-            Err(_) => Err(PostgresWalletBuildError::Cancelled),
-        }
+        joined(self.task.await)?
     }
 
-    /// Waits up to `grace` for the load to finish, including any blocking
-    /// decode it is awaiting, then aborts its task. The outcome is discarded:
-    /// the build is already returning another one, so a load error or panic
-    /// here adds nothing to it.
+    /// Asks the load to stop at its next section boundary and waits up to
+    /// `grace` for it, including any blocking section work it is awaiting,
+    /// then aborts its task. The outcome is discarded: the build is already
+    /// returning another one, so a load error or panic here adds nothing to it.
     async fn drain(mut self, grace: Duration) {
+        self.cancel.request();
         if tokio::time::timeout(grace, &mut self.task).await.is_err() {
             self.task.abort();
             tracing::warn!(
@@ -274,7 +376,12 @@ mod tests {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Event {
         LoadStarted(u32),
+        /// A sectioned load started reading the section at a height.
+        SectionFetched(u32),
         DecodeStarted(u32),
+        /// A sectioned load finished digesting the section at a height.
+        DigestFinished(u32),
+        /// A load's future completed, whatever its outcome.
         LoadFinished(u32),
         /// A load's task was dropped before the load finished.
         LoadAborted(u32),
@@ -363,6 +470,9 @@ mod tests {
         SlowDecodeAt(u32),
         /// Never finishes, like a read stuck in blob-store retries.
         NeverFinishAt(u32),
+        /// Loads through [`load_in_sections`] one block per section, each
+        /// section digesting on a blocking worker for [`DECODE_TIME`].
+        SectionedAt(u32),
     }
 
     /// Makes the load at `height` cancel the build while the driver awaits it.
@@ -405,12 +515,13 @@ mod tests {
         fn load(
             &self,
             range: BlockHeightRange,
+            cancel: LoadCancellation,
         ) -> impl Future<Output = Result<BlockHeightRange, PostgresWalletBuildError>> + Send + 'static
         {
             let recorder = Arc::clone(&self.recorder);
             let behavior = self.behavior;
             let start = range.start.value();
-            let cancel = self
+            let cancel_build = self
                 .cancel_while_awaited
                 .as_ref()
                 .filter(|cancel| cancel.height == start)
@@ -426,36 +537,41 @@ mod tests {
                     finished: false,
                 };
                 recorder.push(Event::LoadStarted(start));
-                if let Some((after, flag)) = cancel {
+                if let Some((after, flag)) = cancel_build {
                     recorder
                         .wait_until("a cancellation poll", |events| polled_after(events, after))
                         .await?;
                     flag.store(true, Ordering::SeqCst);
                 }
-                match behavior {
+                let outcome = match behavior {
                     LoadBehavior::SlowDecodeAt(height) if height == start => {
                         let worker = Arc::clone(&recorder);
-                        tokio::task::spawn_blocking(move || {
-                            worker.push(Event::DecodeStarted(start));
-                            std::thread::sleep(DECODE_TIME);
-                        })
-                        .await
-                        .map_err(|_| {
-                            PostgresWalletBuildError::CanonicalFenceMismatch {
-                                reason: "decode worker failed".to_owned(),
-                            }
-                        })?;
+                        joined(
+                            tokio::task::spawn_blocking(move || {
+                                worker.push(Event::DecodeStarted(start));
+                                std::thread::sleep(DECODE_TIME);
+                            })
+                            .await,
+                        )
                     }
                     LoadBehavior::NeverFinishAt(height) if height == start => {
                         std::future::pending::<()>().await;
+                        Ok(())
+                    }
+                    LoadBehavior::SectionedAt(height) if height == start => {
+                        load_slowly_in_sections(&recorder, range, &cancel)
+                            .await
+                            .map(drop)
                     }
                     LoadBehavior::Succeed
                     | LoadBehavior::FailAt(_)
                     | LoadBehavior::SlowDecodeAt(_)
-                    | LoadBehavior::NeverFinishAt(_) => {}
-                }
+                    | LoadBehavior::NeverFinishAt(_)
+                    | LoadBehavior::SectionedAt(_) => Ok(()),
+                };
                 tokio::task::yield_now().await;
                 guard.finish();
+                outcome?;
                 match behavior {
                     LoadBehavior::FailAt(height) if height == start => {
                         Err(PostgresWalletBuildError::CanonicalFenceMismatch {
@@ -465,10 +581,38 @@ mod tests {
                     LoadBehavior::Succeed
                     | LoadBehavior::FailAt(_)
                     | LoadBehavior::SlowDecodeAt(_)
-                    | LoadBehavior::NeverFinishAt(_) => Ok(range),
+                    | LoadBehavior::NeverFinishAt(_)
+                    | LoadBehavior::SectionedAt(_) => Ok(range),
                 }
             }
         }
+    }
+
+    /// Loads `range` one block per section, recording each section read and
+    /// spending [`DECODE_TIME`] on each section's digest.
+    async fn load_slowly_in_sections(
+        recorder: &Arc<Recorder>,
+        range: BlockHeightRange,
+        cancel: &LoadCancellation,
+    ) -> Result<Vec<Option<u32>>, PostgresWalletBuildError> {
+        let digester = Arc::clone(recorder);
+        load_in_sections(
+            range,
+            NonZeroU32::MIN,
+            cancel,
+            |section| {
+                let start = section.start.value();
+                recorder.push(Event::SectionFetched(start));
+                std::future::ready(Ok(vec![Some(start)]))
+            },
+            move |height: u32| {
+                digester.push(Event::DecodeStarted(height));
+                std::thread::sleep(DECODE_TIME);
+                digester.push(Event::DigestFinished(height));
+                height
+            },
+        )
+        .await
     }
 
     /// Records applied chunks.
@@ -704,6 +848,118 @@ mod tests {
         ));
         assert_eq!(sink.applied, Vec::<BlockHeightRange>::new());
         assert_drained_single_prefetch(&recorder);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_drained_load_stops_at_the_next_section_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Arc::new(Recorder::default());
+        let source = FakeSource::new(&recorder, LoadBehavior::SectionedAt(5));
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Cancellation arrives while chunk 5's first section is digesting.
+        let mut sink = FakeSink::new(&recorder, Some(Event::DecodeStarted(5)));
+        sink.cancel_after_first = Some(Arc::clone(&cancel));
+
+        let outcome = replay_chunks_one_ahead(
+            &source,
+            ChunkRanges::new(phase(1, 12), step(4)?),
+            &mut sink,
+            &polled_flag(&recorder, &cancel),
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(PostgresWalletBuildError::Cancelled)));
+        assert_eq!(sink.applied, vec![phase(1, 4)]);
+        // The section in progress finished before the build returned ...
+        assert!(recorder.position(Event::DigestFinished(5)).is_some());
+        assert!(recorder.position(Event::LoadFinished(5)).is_some());
+        assert_eq!(recorder.position(Event::LoadAborted(5)), None);
+        // ... and the load stopped there instead of reading the rest of the chunk.
+        assert_eq!(recorder.position(Event::SectionFetched(6)), None);
+        assert_eq!(recorder.position(Event::LoadStarted(9)), None);
+        assert_eq!(recorder.loads_in_flight.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_requested_during_a_section_read_skips_its_digest_and_later_sections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = LoadCancellation::default();
+        let fetched = Mutex::new(Vec::new());
+        let digested = Arc::new(Mutex::new(Vec::new()));
+        let digest_log = Arc::clone(&digested);
+
+        let outcome = load_in_sections(
+            phase(1, 8),
+            step(2)?,
+            &cancel,
+            |section| {
+                fetched.lock().push(section);
+                if section.start.value() == 3 {
+                    cancel.request();
+                }
+                std::future::ready(Ok(section
+                    .into_iter()
+                    .map(|height| Some(height.value()))
+                    .collect()))
+            },
+            move |height: u32| {
+                digest_log.lock().push(height);
+                height
+            },
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(PostgresWalletBuildError::Cancelled)));
+        assert_eq!(*fetched.lock(), vec![phase(1, 2), phase(3, 4)]);
+        assert_eq!(*digested.lock(), vec![1, 2]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn section_digests_run_off_the_runtime_thread() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let runtime_thread = std::thread::current().id();
+        let fetched = Mutex::new(Vec::new());
+        let digest_threads = Arc::new(Mutex::new(Vec::new()));
+        let digest_log = Arc::clone(&digest_threads);
+
+        let loaded = load_in_sections(
+            phase(1, 10),
+            step(4)?,
+            &LoadCancellation::default(),
+            |section| {
+                fetched.lock().push(section);
+                std::future::ready(Ok(section
+                    .into_iter()
+                    .map(|height| Some(height.value()))
+                    .collect()))
+            },
+            move |height: u32| {
+                digest_log.lock().push(std::thread::current().id());
+                height * 2
+            },
+        )
+        .await?;
+
+        assert_eq!(
+            loaded,
+            (1..=10).map(|height| Some(height * 2)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            *fetched.lock(),
+            vec![phase(1, 4), phase(5, 8), phase(9, 10)]
+        );
+        let digest_threads = std::mem::take(&mut *digest_threads.lock());
+        assert_eq!(digest_threads.len(), 10);
+        // The single-threaded runtime polls this test on its only worker, so
+        // no digest may run on this thread.
+        assert!(
+            digest_threads
+                .iter()
+                .all(|thread| *thread != runtime_thread)
+        );
         Ok(())
     }
 
