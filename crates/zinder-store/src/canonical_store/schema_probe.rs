@@ -96,9 +96,14 @@ impl RocksDbCanonicalStore {
     /// open by a name in the directory, each `<n>.log`, `<n>.sst`, `<n>.ldb`,
     /// and `<n>.blob`, and `IDENTITY`, is a regular file or a link to one.
     /// Any other such entry is a permanent error. One that disappears during
-    /// the check, or a link to a missing file, is left to the open, which
-    /// reports a log or table it needs and cannot find as a transient read
-    /// error.
+    /// the check, or a link to a missing file, is left to the open. When the
+    /// open needs a log or table it cannot find, the failure depends on how
+    /// the engine reports it and on the manifest. A missing-file I/O error is
+    /// a transient read error. Recovery that reports the file as corruption
+    /// while the manifest reads the same before and after the open is a
+    /// permanent error, because the store has lost a file its manifest still
+    /// names. A manifest that changed around the open makes either failure
+    /// [`CanonicalStoreError::ChangedDuringOpen`], which a caller retries.
     ///
     /// The engine reads the manifest before it lists the logs to replay, so a
     /// live writer that flushes in between could delete a log the open still
@@ -468,11 +473,14 @@ impl ManifestIdentity {
 /// a table no manifest references. Entries stream one at a time and are
 /// judged by name first, so every other entry costs no metadata call, and
 /// a regular file needs none beyond its directory entry. An entry that
-/// vanishes during the scan, or a link whose target is missing, is skipped:
-/// a live writer deletes a log once a flush covers it and a table once a
-/// compaction replaces it, and the open reports a log or table it still
-/// needs but cannot find as a transient read error. A file replaced by a
-/// special file after this scan is not detected.
+/// vanishes during the scan, or a link whose target is missing, is skipped,
+/// because a live writer deletes a log once a flush covers it and a table
+/// once a compaction replaces it. The open then decides whether a missing
+/// file matters. If it still needs one, a missing-file I/O error is a
+/// transient read error, recovery corruption with an unchanged manifest is a
+/// permanent error, and a manifest that changed around the open is
+/// [`CanonicalStoreError::ChangedDuringOpen`], which a caller retries. A file
+/// replaced by a special file after this scan is not detected.
 fn check_engine_read_files(path: &Path) -> Result<(), CanonicalStoreError> {
     for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
         let entry = entry.map_err(unavailable(path))?;

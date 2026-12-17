@@ -2353,23 +2353,20 @@ impl HeldIdentity {
 
     /// Stops the server, waking it first if no reader ever came.
     fn stop(mut self) -> TestResult {
-        use rustix::fs::{FileType, Mode, OFlags, open};
+        use std::os::unix::fs::FileTypeExt;
+
+        use rustix::fs::{Mode, OFlags, open};
 
         drop(self.release.take());
         let fifo = self.path.join("IDENTITY");
         // A nonblocking reader opens at once and wakes a server still
         // waiting for one.
         let wake = match std::fs::symlink_metadata(&fifo) {
-            Ok(metadata)
-                if FileType::from_raw_mode(std::os::unix::fs::MetadataExt::mode(&metadata))
-                    == FileType::Fifo =>
-            {
-                Some(open(
-                    &fifo,
-                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )?)
-            }
+            Ok(metadata) if metadata.file_type().is_fifo() => Some(open(
+                &fifo,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?),
             _ => None,
         };
         let outcome = self
