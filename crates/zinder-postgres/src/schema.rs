@@ -1,10 +1,13 @@
-//! PostgreSQL canonical schema definition and least-privilege setup.
+//! PostgreSQL canonical schema definition and provisioning.
 
 use tokio_postgres::types::Type;
 use tokio_postgres::{Row, Transaction};
+use zinder_core::Network;
+use zinder_store::schema_admission::{SchemaVersion, StoreIdentity};
 
 use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
+use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE};
 
 /// Durable PostgreSQL physical schema version identifier.
 pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 13;
@@ -90,84 +93,36 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all required canonical tables exist or creates them when absent.
+/// Creates the canonical tables and their header in an empty schema.
 ///
-/// Pre-provisioned least-privilege schemas owned by a separate role (where the
-/// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
-pub(crate) async fn ensure_schema_initialized(
+/// One transaction creates all of them, so the schema either holds a store
+/// with its header or stays empty. A relation that already exists fails it.
+pub(crate) async fn provision_schema(
     pool: &PostgresClientPool,
+    network: Network,
 ) -> Result<(), PostgresStoreError> {
+    const OPERATION: &str = "creating postgres canonical schema";
     let schema = validate_schema_name(pool.schema_name())?;
-    let probe_name = format!("{schema}.store_metadata");
-    let exists: Option<String> = pool
+    let namespace_exists: bool = pool
         .query_typed_opt(
-            "checking postgres canonical schema existence",
-            "SELECT to_regclass($1)::text",
-            &[(&probe_name, Type::TEXT)],
-        )
-        .await?
-        .and_then(|row| row.get(0));
-
-    if exists.is_some() {
-        let version = pool
-            .query_typed_opt(
-                "checking existing canonical schema version",
-                &format!("SELECT schema_version FROM {schema}.store_metadata WHERE id = 1"),
-                &[],
-            )
-            .await?
-            .map(|row| row.get::<_, i32>(0));
-        if let Some(version) = version
-            && version != CANONICAL_SCHEMA_FORMAT_VERSION
-        {
-            return Err(PostgresStoreError::admission(format!(
-                "unsupported schema_version {version}"
-            )));
-        }
-        // Only a matching layout may receive an additive upgrade. A missing
-        // metadata row can also mean a populated store lost its identity.
-        if version.is_some() {
-            add_writer_freshness_table(pool, schema).await?;
-        }
-        verify_required_tables_present(pool, schema).await?;
-        if version.is_none() {
-            initialize_empty_schema(pool, schema, None).await?;
-        }
-        return add_missing_mempool_columns(pool, schema).await;
-    }
-
-    let schema_exists: bool = pool
-        .query_typed_opt(
-            "checking postgres schema namespace existence",
-            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            OPERATION,
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
             &[(&schema, Type::TEXT)],
         )
         .await?
         .is_some_and(|row| row.get(0));
-
-    let ddl = if schema_exists {
-        render_tables_ddl(schema)
+    // CREATE SCHEMA IF NOT EXISTS needs CREATE on the database even when the
+    // schema exists, which a role that owns only the schema lacks.
+    let ddl = if namespace_exists {
+        render_tables_ddl(schema, network)
     } else {
-        render_schema_ddl(schema)
+        render_schema_ddl(schema, network)
     };
-    initialize_empty_schema(pool, schema, Some(ddl)).await
-}
-
-async fn initialize_empty_schema(
-    pool: &PostgresClientPool,
-    schema: &str,
-    ddl: Option<String>,
-) -> Result<(), PostgresStoreError> {
-    let schema = schema.to_owned();
-    pool.with_write_transaction("initializing postgres canonical schema", move |txn| {
+    pool.with_write_transaction(OPERATION, move |txn| {
         Box::pin(async move {
-            // IF NOT EXISTS can also recreate a lost metadata table in a populated schema.
-            if let Some(ddl) = ddl {
-                txn.batch_execute(&ddl).await.map_err(|err| {
-                    PostgresStoreError::sql("initializing postgres canonical schema DDL", &err)
-                })?;
-            }
-            require_empty_store(&txn, &schema).await?;
+            txn.batch_execute(&ddl)
+                .await
+                .map_err(|err| PostgresStoreError::sql(OPERATION, &err))?;
             Ok((txn, ()))
         })
     })
@@ -219,24 +174,9 @@ const REQUIRED_TABLES_OPERATION: &str = "verifying pre-created postgres canonica
 const REQUIRED_TABLES_SQL: &str =
     "SELECT req, to_regclass(req)::text FROM unnest($1::text[]) AS req";
 
-pub(crate) async fn verify_required_tables_present(
-    pool: &PostgresClientPool,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let qualified = required_table_names(schema);
-    let rows = pool
-        .query_typed(
-            REQUIRED_TABLES_OPERATION,
-            REQUIRED_TABLES_SQL,
-            &[(&qualified, Type::TEXT_ARRAY)],
-        )
-        .await?;
-    require_listed_tables(rows, schema)
-}
-
-/// [`verify_required_tables_present`] inside a transaction the caller
-/// holds, such as the snapshot that just admitted the store, so the
-/// inventory is checked after the admission and before any versioned read.
+/// Requires every canonical table, in a transaction the caller holds, such
+/// as the snapshot that just admitted the store, so the inventory is checked
+/// after the admission and before any versioned read.
 ///
 /// `to_regclass` resolves each name against the current catalog, not the
 /// transaction's snapshot, so the inventory reports the tables as they
@@ -275,127 +215,25 @@ fn require_listed_tables(rows: Vec<Row>, schema: &str) -> Result<(), PostgresSto
     Ok(())
 }
 
-/// Mempool columns a store created before them lacks, as table, column, and
-/// definition.
+/// Renders the DDL that creates the canonical store of `network` in an empty
+/// or missing `schema`, with its header.
 ///
-/// All stay nullable, so an earlier writer redeployed against the store can
-/// still write its rows. Readers count a snapshot's age from
-/// `snapshot_certified_at` only while `snapshot_certified_term` names the
-/// current lease, because an earlier writer that takes the lease leaves both
-/// untouched. A `mempool_tx` row without `snapshot_wire_bytes` fills a
-/// snapshot page alone.
-const ADDED_MEMPOOL_COLUMNS: [(&str, &str, &str); 3] = [
-    (
-        "mempool_writer_state",
-        "snapshot_certified_at",
-        "TIMESTAMPTZ",
-    ),
-    ("mempool_writer_state", "snapshot_certified_term", "INT8"),
-    (
-        "mempool_tx",
-        "snapshot_wire_bytes",
-        "INT8 CHECK (snapshot_wire_bytes > 0)",
-    ),
-];
-
-/// Adds the [`ADDED_MEMPOOL_COLUMNS`] a store created before them lacks, or
-/// names the statement the schema owner must run.
-async fn add_missing_mempool_columns(
-    pool: &PostgresClientPool,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let mut statements = Vec::new();
-    let mut owned = true;
-    for (table, column, column_type) in ADDED_MEMPOOL_COLUMNS {
-        // ALTER takes an ACCESS EXCLUSIVE lock even when the column exists, so
-        // it runs only for a store that lacks the column, with a bounded lock
-        // wait.
-        let (missing, table_owned) = pool
-            .query_typed_opt(
-                "checking postgres mempool columns",
-                "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute \
-                         WHERE attrelid = to_regclass($1 || '.' || $2) \
-                           AND attname = $3 AND NOT attisdropped), \
-                        EXISTS (SELECT 1 FROM pg_tables \
-                         WHERE schemaname = $1 AND tablename = $2 \
-                           AND tableowner = current_user)",
-                &[
-                    (&schema, Type::TEXT),
-                    (&table, Type::TEXT),
-                    (&column, Type::TEXT),
-                ],
-            )
-            .await?
-            .map_or((false, false), |row| (row.get(0), row.get(1)));
-        if missing {
-            owned &= table_owned;
-            statements.push(format!(
-                "ALTER TABLE {schema}.{table} ADD COLUMN IF NOT EXISTS {column} {column_type};"
-            ));
-        }
-    }
-    if statements.is_empty() {
-        return Ok(());
-    }
-    let ddl = statements.join(" ");
-    if !owned {
-        return Err(PostgresStoreError::admission(format!(
-            "the mempool tables lack columns this release reads; the schema owner must run: {ddl}"
-        )));
-    }
-    let ddl = format!("SET LOCAL lock_timeout = '5s'; {ddl}");
-    pool.with_write_transaction("adding postgres mempool columns", |txn| {
-        Box::pin(async move {
-            txn.batch_execute(&ddl)
-                .await
-                .map_err(|err| PostgresStoreError::sql("adding postgres mempool columns", &err))?;
-            Ok((txn, ()))
-        })
-    })
-    .await
-}
-
-/// Creates `writer_freshness` in a store created before it, or names the
-/// statement the schema owner must run.
-async fn add_writer_freshness_table(
-    pool: &PostgresClientPool,
-    schema: &str,
-) -> Result<(), PostgresStoreError> {
-    let (missing, can_create) = pool
-        .query_typed_opt(
-            "checking postgres writer freshness table",
-            "SELECT to_regclass($1 || '.writer_freshness') IS NULL, \
-                    has_schema_privilege(current_user, $1, 'CREATE')",
-            &[(&schema, Type::TEXT)],
-        )
-        .await?
-        .map_or((false, false), |row| (row.get(0), row.get(1)));
-    if !missing {
-        return Ok(());
-    }
-    let ddl = render_writer_freshness_ddl(schema);
-    if !can_create {
-        return Err(PostgresStoreError::admission(format!(
-            "the store lacks writer_freshness; the schema owner must run: {ddl} \
-             and grant the writer SELECT, INSERT, and UPDATE and the reader SELECT on it"
-        )));
-    }
-    pool.batch_execute("creating postgres writer freshness table", &ddl)
-        .await
-}
-
-/// Renders the idempotent PostgreSQL DDL for `schema`.
+/// A schema owner that keeps `CREATE` from the writer role runs it in one
+/// transaction before the first build, and grants the writer and reader roles
+/// `SELECT` on `store_header` and `schema_migrations`. It fails on a schema
+/// that already holds any canonical table, so it never gives an older store a
+/// header.
 #[must_use]
-pub fn render_schema_ddl(schema: &str) -> String {
+pub fn render_schema_ddl(schema: &str, network: Network) -> String {
     format!(
         "\nCREATE SCHEMA IF NOT EXISTS {schema};\n{}",
-        render_tables_ddl(schema),
+        render_tables_ddl(schema, network),
     )
 }
 
-fn render_tables_ddl(schema: &str) -> String {
+fn render_tables_ddl(schema: &str, network: Network) -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
@@ -405,6 +243,43 @@ fn render_tables_ddl(schema: &str) -> String {
         render_tree_state_verification_ddl(schema),
         render_spent_output_ddl(schema),
         render_writer_freshness_ddl(schema),
+        render_header_ddl(schema, network),
+    )
+}
+
+/// The store's header and its migration ledger, which schema inspection reads.
+///
+/// The header records the schema this binary builds. Only the schema owner
+/// changes either table afterwards, so no runtime role writes them. The
+/// ledger of a store created at its schema is empty.
+fn render_header_ddl(schema: &str, network: Network) -> String {
+    let identity = StoreIdentity::Canonical.as_str();
+    let baseline = SchemaVersion::BASELINE.get();
+    let network = zinder_core::wire::encode_zinder_native_chain_name(network);
+    format!(
+        "CREATE TABLE {schema}.{HEADER_TABLE} (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            identity TEXT NOT NULL,
+            network TEXT NOT NULL,
+            schema_version INT4 NOT NULL CHECK (schema_version >= 1),
+            compat_floor INT4 NOT NULL CHECK (compat_floor BETWEEN 1 AND schema_version)
+        );
+
+        CREATE TABLE {schema}.{LEDGER_TABLE} (
+            from_schema INT4 NOT NULL,
+            to_schema INT4 PRIMARY KEY CHECK (to_schema > from_schema),
+            compat_floor INT4 NOT NULL,
+            step_checksum BYTEA NOT NULL CHECK (octet_length(step_checksum) = 32),
+            step_compatibility TEXT NOT NULL CHECK (step_compatibility IN ('blocking', 'online')),
+            completed_units INT8 NULL,
+            total_units INT8 NULL,
+            started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            finished_at TIMESTAMPTZ NULL,
+            CHECK ((completed_units IS NULL) = (total_units IS NULL))
+        );
+
+        INSERT INTO {schema}.{HEADER_TABLE} (id, identity, network, schema_version, compat_floor)
+            VALUES (1, '{identity}', '{network}', {baseline}, {baseline});"
     )
 }
 
@@ -415,12 +290,12 @@ fn render_tables_ddl(schema: &str) -> String {
 /// without its script, so a values-only read never reads a script chunk.
 fn render_spent_output_ddl(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.block_spent_output (
+        "CREATE TABLE {schema}.block_spent_output (
             height INT8 PRIMARY KEY,
             row_bytes BYTEA NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS {schema}.block_spent_output_script (
+        CREATE TABLE {schema}.block_spent_output_script (
             height INT8 NOT NULL,
             chunk_index INT4 NOT NULL CHECK (chunk_index >= 0),
             chunk_bytes BYTEA NOT NULL,
@@ -438,7 +313,7 @@ fn render_spent_output_ddl(schema: &str) -> String {
 /// otherwise records it again.
 fn render_writer_park_ddl(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_park (
+        "CREATE TABLE {schema}.canonical_writer_park (
             id SMALLINT PRIMARY KEY CHECK (id = 1),
             undecodable_height INT8 NOT NULL CHECK (undecodable_height BETWEEN 0 AND 4294967295),
             consensus_branch_id INT8 NOT NULL CHECK (consensus_branch_id BETWEEN 0 AND 4294967295),
@@ -459,7 +334,7 @@ fn render_writer_park_ddl(schema: &str) -> String {
 /// of the row from a clear.
 fn render_writer_reorg_halt_ddl(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_reorg_halt (
+        "CREATE TABLE {schema}.canonical_writer_reorg_halt (
             id SMALLINT PRIMARY KEY CHECK (id = 1),
             required_depth INT8 NULL CHECK (required_depth BETWEEN 0 AND 4294967295),
             configured_window_blocks INT8 NULL
@@ -482,7 +357,7 @@ fn render_writer_reorg_halt_ddl(schema: &str) -> String {
 /// intact again clears its damage.
 fn render_tree_state_verification_ddl(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.tree_state_verification (
+        "CREATE TABLE {schema}.tree_state_verification (
             id SMALLINT PRIMARY KEY CHECK (id = 1),
             next_height INT8 NOT NULL CHECK (next_height BETWEEN 0 AND 4294967295),
             damage_site TEXT NULL CHECK (damage_site IN ('row', 'at_or_above', 'unknown')),
@@ -505,7 +380,7 @@ fn render_tree_state_verification_ddl(schema: &str) -> String {
 /// stopped ages until readers report it as unknown.
 fn render_writer_freshness_ddl(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.writer_freshness (
+        "CREATE TABLE {schema}.writer_freshness (
             id SMALLINT PRIMARY KEY CHECK (id = 1),
             state INT2 NOT NULL,
             confirmed_height INT8 NULL CHECK (confirmed_height BETWEEN 0 AND 4294967295),
@@ -523,7 +398,7 @@ fn render_writer_freshness_ddl(schema: &str) -> String {
 
 fn render_standard_fee_ddl(schema: &str) -> String {
     format!(
-        "CREATE TABLE IF NOT EXISTS {schema}.canonical_standard_fee (
+        "CREATE TABLE {schema}.canonical_standard_fee (
             id SMALLINT PRIMARY KEY CHECK (id = 1),
             standard_fee_zatoshis INT8 NOT NULL CHECK (standard_fee_zatoshis > 0),
             estimator_version INT8 NOT NULL CHECK (estimator_version BETWEEN 0 AND 4294967295),
@@ -539,10 +414,9 @@ fn render_standard_fee_ddl(schema: &str) -> String {
 fn render_metadata_and_header_ddl(schema: &str) -> String {
     format!(
         r"
-CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
+CREATE TABLE {schema}.store_metadata (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     canonical_identity TEXT NOT NULL,
-    schema_version INT4 NOT NULL,
     network TEXT NOT NULL,
     raw_blob_retention TEXT NOT NULL,
     light_client_proofs BOOLEAN NOT NULL,
@@ -582,7 +456,7 @@ CREATE TABLE IF NOT EXISTS {schema}.store_metadata (
         CHECK (NOT light_client_proofs OR history_predecessor_height = 0)
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_fence (
+CREATE TABLE {schema}.canonical_writer_fence (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     owner_id TEXT NOT NULL,
     instance_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
@@ -591,7 +465,7 @@ CREATE TABLE IF NOT EXISTS {schema}.canonical_writer_fence (
     fenced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.chain_epoch (
+CREATE TABLE {schema}.chain_epoch (
     epoch_id INT8 PRIMARY KEY,
     visible_tip_height INT8 NOT NULL,
     visible_tip_hash BYTEA NOT NULL,
@@ -614,7 +488,7 @@ CREATE TABLE IF NOT EXISTS {schema}.chain_epoch (
 fn render_segment_and_live_ddl(schema: &str) -> String {
     format!(
         r"
-CREATE TABLE IF NOT EXISTS {schema}.settled_segment_catalog (
+CREATE TABLE {schema}.settled_segment_catalog (
     start_height INT8 PRIMARY KEY,
     end_height INT8 NOT NULL UNIQUE,
     end_hash BYTEA NOT NULL,
@@ -637,7 +511,7 @@ CREATE TABLE IF NOT EXISTS {schema}.settled_segment_catalog (
     end_sequence_digest BYTEA NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.block_header (
+CREATE TABLE {schema}.block_header (
     height INT8 PRIMARY KEY,
     block_hash BYTEA NOT NULL UNIQUE,
     previous_block_hash BYTEA NOT NULL,
@@ -645,12 +519,12 @@ CREATE TABLE IF NOT EXISTS {schema}.block_header (
     header_bytes BYTEA NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.light_client_proof (
+CREATE TABLE {schema}.light_client_proof (
     height INT8 PRIMARY KEY,
     proof_row BYTEA NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.live_tail_block (
+CREATE TABLE {schema}.live_tail_block (
     height INT8 PRIMARY KEY,
     block_hash BYTEA NOT NULL,
     previous_block_hash BYTEA NOT NULL,
@@ -663,7 +537,7 @@ CREATE TABLE IF NOT EXISTS {schema}.live_tail_block (
 
 ALTER TABLE {schema}.live_tail_block ALTER COLUMN raw_block_bytes SET STORAGE EXTERNAL;
 
-CREATE TABLE IF NOT EXISTS {schema}.transaction_location (
+CREATE TABLE {schema}.transaction_location (
     transaction_id BYTEA PRIMARY KEY,
     block_height INT8 NOT NULL,
     block_hash BYTEA NOT NULL,
@@ -674,7 +548,7 @@ CREATE TABLE IF NOT EXISTS {schema}.transaction_location (
     serialized_digest BYTEA NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_transaction_location_height
+CREATE INDEX idx_transaction_location_height
     ON {schema}.transaction_location (block_height);
 "
     )
@@ -683,7 +557,7 @@ CREATE INDEX IF NOT EXISTS idx_transaction_location_height
 fn render_archive_and_mempool_ddl(schema: &str) -> String {
     format!(
         r"
-CREATE TABLE IF NOT EXISTS {schema}.subtree_root (
+CREATE TABLE {schema}.subtree_root (
     protocol INT2 NOT NULL,
     subtree_index INT4 NOT NULL,
     root_hash BYTEA NOT NULL,
@@ -691,21 +565,21 @@ CREATE TABLE IF NOT EXISTS {schema}.subtree_root (
     PRIMARY KEY (protocol, subtree_index)
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.tree_state_checkpoint (
+CREATE TABLE {schema}.tree_state_checkpoint (
     height INT8 PRIMARY KEY,
     block_hash BYTEA NOT NULL,
     block_time INT8 NOT NULL,
     frontiers_bytes BYTEA NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.chain_event (
+CREATE TABLE {schema}.chain_event (
     event_sequence INT8 PRIMARY KEY,
     event_kind INT2 NOT NULL,
     epoch_id INT8 NOT NULL,
     payload_bytes BYTEA NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.displaced_block (
+CREATE TABLE {schema}.displaced_block (
     displacement_event_sequence INT8 NOT NULL,
     block_height INT8 NOT NULL,
     block_hash BYTEA NOT NULL,
@@ -714,10 +588,10 @@ CREATE TABLE IF NOT EXISTS {schema}.displaced_block (
     PRIMARY KEY (displacement_event_sequence, block_height, block_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_displaced_block_hash
+CREATE INDEX idx_displaced_block_hash
     ON {schema}.displaced_block (block_hash, displacement_event_sequence DESC);
 
-CREATE TABLE IF NOT EXISTS {schema}.displaced_root (
+CREATE TABLE {schema}.displaced_root (
     final_root_bytes BYTEA NOT NULL,
     protocol INT2 NOT NULL,
     displacement_event_sequence INT8 NOT NULL,
@@ -726,7 +600,7 @@ CREATE TABLE IF NOT EXISTS {schema}.displaced_root (
     PRIMARY KEY (final_root_bytes, protocol, displacement_event_sequence, block_height, block_hash)
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
+CREATE TABLE {schema}.mempool_writer_state (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
     writer_term INT8 NOT NULL,
     writer_identity TEXT NOT NULL,
@@ -744,14 +618,14 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.mempool_tx (
+CREATE TABLE {schema}.mempool_tx (
     transaction_id BYTEA PRIMARY KEY,
     added_sequence INT8 NOT NULL,
     entry_bytes BYTEA NOT NULL,
     snapshot_wire_bytes INT8 CHECK (snapshot_wire_bytes > 0)
 );
 
-CREATE TABLE IF NOT EXISTS {schema}.mempool_event (
+CREATE TABLE {schema}.mempool_event (
     event_sequence INT8 PRIMARY KEY,
     envelope_bytes BYTEA NOT NULL
 );
@@ -767,9 +641,9 @@ mod tests {
     fn canonical_index_names_stay_within_postgres_identifier_limit_for_max_schema() {
         let max_schema = "s".repeat(63);
         assert!(validate_schema_name(&max_schema).is_ok());
-        let ddl = render_schema_ddl(&max_schema);
-        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_transaction_location_height"));
-        assert!(ddl.contains("CREATE INDEX IF NOT EXISTS idx_displaced_block_hash"));
+        let ddl = render_schema_ddl(&max_schema, Network::ZcashMainnet);
+        assert!(ddl.contains("CREATE INDEX idx_transaction_location_height"));
+        assert!(ddl.contains("CREATE INDEX idx_displaced_block_hash"));
         assert!(!ddl.contains(&format!("idx_{max_schema}_")));
     }
 }

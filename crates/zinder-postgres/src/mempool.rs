@@ -12,6 +12,7 @@ use zinder_store::{
 };
 
 use crate::PostgresStoreError;
+use crate::canonical_admission::{ReaderAdmission, admit_reader_in_txn};
 use crate::connection::PostgresClientPool;
 use crate::encoding::{i64_to_u64, slice_to_array32, u64_to_i64};
 use crate::reader::ready_store_generation;
@@ -101,11 +102,13 @@ impl PostgresMempoolReader {
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(config.expected_network);
 
+        let network = config.expected_network;
         let (key, store_generation) = pool
             .with_read_transaction("admitting postgres mempool reader metadata", move |txn| {
                 Box::pin(async move {
+                    admit_reader_in_txn(&txn, &schema, network, ReaderAdmission::Open).await?;
                     let sql = format!(
-                        "SELECT network, cursor_auth_key, schema_version, canonical_identity
+                        "SELECT network, cursor_auth_key, canonical_identity
                          FROM {schema}.store_metadata WHERE id = 1 AND ready"
                     );
                     let row = txn
@@ -120,12 +123,6 @@ impl PostgresMempoolReader {
                         .ok_or_else(|| PostgresStoreError::StoreNotReady {
                             schema: schema.clone(),
                         })?;
-                    let schema_version: i32 = row.get(2);
-                    if schema_version != crate::CANONICAL_SCHEMA_FORMAT_VERSION {
-                        return Err(PostgresStoreError::admission(format!(
-                            "unsupported schema_version {schema_version}"
-                        )));
-                    }
                     let stored_net: String = row.get(0);
                     if stored_net != expected_net {
                         return Err(PostgresStoreError::admission(format!(

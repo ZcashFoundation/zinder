@@ -2180,10 +2180,11 @@ async fn a_store_without_the_upgrade_park_table_is_refused() -> Result<()> {
             env.schema_name
         ))
         .await?;
-    assert!(matches!(
-        reader.refresh_snapshot().await,
-        Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "42P01"
-    ));
+    let refresh = reader.refresh_snapshot().await.map(drop);
+    assert!(
+        matches!(&refresh, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("canonical_writer_park")),
+        "{refresh:?}"
+    );
     assert!(
         PostgresCanonicalReader::open(env.reader_config(activations.network(), false))
             .await
@@ -2375,10 +2376,11 @@ async fn a_store_without_the_reorg_halt_table_is_refused() -> Result<()> {
             env.schema_name
         ))
         .await?;
-    assert!(matches!(
-        reader.refresh_snapshot().await,
-        Err(PostgresStoreError::Sql { code: Some(code), .. }) if code == "42P01"
-    ));
+    let refresh = reader.refresh_snapshot().await.map(drop);
+    assert!(
+        matches!(&refresh, Err(PostgresStoreError::AdmissionRefused { reason }) if reason.contains("canonical_writer_reorg_halt")),
+        "{refresh:?}"
+    );
     assert!(
         PostgresCanonicalReader::open(env.reader_config(activations.network(), false))
             .await
@@ -2440,7 +2442,6 @@ async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
     let env = PostgresTestEnv::setup("missing_metadata").await?;
     let writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
     writer.record_reorg_halt(REORG_HALT).await?;
-    let term = i64::try_from(writer.lease_term())?;
     writer.release_lease().await?;
     env.execute_sql("DELETE FROM {schema}.store_metadata WHERE id = 1")
         .await?;
@@ -2458,11 +2459,6 @@ async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
             .await?,
         4
     );
-    assert_eq!(
-        env.count_query("SELECT lease_term FROM {schema}.canonical_writer_fence WHERE id = 1")
-            .await?,
-        term
-    );
     assert!(matches!(
         rebuild
             .err()
@@ -2476,8 +2472,11 @@ async fn missing_metadata_cannot_reset_a_populated_store() -> Result<()> {
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn an_unversioned_store_keeps_its_halt_without_adding_a_freshness_table() -> Result<()> {
     let env = PostgresTestEnv::setup("halt_without_version").await?;
-    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
-        .await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(
+        &env.schema_name,
+        Network::ZcashRegtest,
+    ))
+    .await?;
     env.execute_sql(
         "INSERT INTO {schema}.canonical_writer_reorg_halt
          (id, required_depth, configured_window_blocks, covered_depth_blocks,
@@ -2505,11 +2504,6 @@ async fn an_unversioned_store_keeps_its_halt_without_adding_a_freshness_table() 
             1
         );
         assert_eq!(
-            env.count_query("SELECT COUNT(*) FROM {schema}.canonical_writer_fence")
-                .await?,
-            0
-        );
-        assert_eq!(
             env.count_query("SELECT COUNT(to_regclass('{schema}.writer_freshness'))")
                 .await?,
             i64::from(!missing_freshness)
@@ -2522,8 +2516,11 @@ async fn an_unversioned_store_keeps_its_halt_without_adding_a_freshness_table() 
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn missing_metadata_table_is_not_recreated_over_existing_rows() -> Result<()> {
     let env = PostgresTestEnv::setup("missing_table").await?;
-    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
-        .await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(
+        &env.schema_name,
+        Network::ZcashRegtest,
+    ))
+    .await?;
     env.execute_sql(
         "DROP TABLE {schema}.store_metadata;
          INSERT INTO {schema}.block_spent_output_script VALUES (42, 0, '')",
@@ -2553,8 +2550,11 @@ async fn missing_metadata_table_is_not_recreated_over_existing_rows() -> Result<
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn first_construction_retries_after_only_the_writer_fence_committed() -> Result<()> {
     let env = PostgresTestEnv::setup("fence_only").await?;
-    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
-        .await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(
+        &env.schema_name,
+        Network::ZcashRegtest,
+    ))
+    .await?;
     env.execute_sql(
         "INSERT INTO {schema}.canonical_writer_fence
          (id, owner_id, lease_term, lease_expires_at) VALUES (1, 'interrupted', 1, '-infinity')",
@@ -2570,8 +2570,11 @@ async fn first_construction_retries_after_only_the_writer_fence_committed() -> R
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn construction_rechecks_for_rows_after_acquiring_the_fence() -> Result<()> {
     let env = PostgresTestEnv::setup("reset_recheck").await?;
-    env.execute_sql(&zinder_postgres::render_schema_ddl(&env.schema_name))
-        .await?;
+    env.execute_sql(&zinder_postgres::render_schema_ddl(
+        &env.schema_name,
+        Network::ZcashRegtest,
+    ))
+    .await?;
     env.execute_sql(
         "CREATE FUNCTION {schema}.populate() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -2749,7 +2752,7 @@ async fn failed_publication_and_ready_admission_release_the_writer_lease() -> Re
     .await;
     assert!(matches!(
         rejected,
-        Err(PostgresStoreError::AdmissionRefused { .. })
+        Err(PostgresStoreError::SchemaAdmissionRefused { .. })
     ));
     PostgresCanonicalWriter::open_ready(
         env.writer_config("after-rejection", 2, Duration::from_secs(60)),
@@ -2945,83 +2948,6 @@ async fn construction_refuses_a_writer_missing_truncate_privilege() -> Result<()
         env.count_query("SELECT COUNT(*) FROM {schema}.block_header")
             .await?,
         2
-    );
-    client
-        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
-        .await?;
-    driver.abort();
-    env.cleanup().await
-}
-
-/// A writer that owns an older store's tables adds its missing mempool columns.
-///
-/// The store predates `snapshot_certified_at`, `snapshot_certified_term`,
-/// and `snapshot_wire_bytes`. A writer that does not own its tables refuses,
-/// naming the statements its owner must run.
-#[tokio::test]
-#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn writer_adds_the_missing_mempool_columns_to_an_existing_store() -> Result<()> {
-    let env = PostgresTestEnv::setup("certification_time").await?;
-    build_fee_test_writer(&env).await?.release_lease().await?;
-    let (client, connection) =
-        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
-    let driver = tokio::spawn(connection);
-    let namespace = &env.schema_name;
-    let role = format!("{namespace}_writer");
-    client
-        .batch_execute(&format!(
-            "ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_at;
-         ALTER TABLE {namespace}.mempool_writer_state DROP COLUMN snapshot_certified_term;
-         ALTER TABLE {namespace}.mempool_tx DROP COLUMN snapshot_wire_bytes;
-         CREATE ROLE {role};
-         GRANT USAGE ON SCHEMA {namespace} TO {role};
-         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {namespace} TO {role};"
-        ))
-        .await?;
-    let activations = sample_regtest_upgrade_activations();
-    let reorg_policy = CanonicalReorgPolicy::new(10)?;
-    let open = |config| {
-        PostgresCanonicalWriter::open_ready(
-            config,
-            activations.network(),
-            RawBlobRetention::None,
-            reorg_policy,
-            &activations,
-        )
-    };
-
-    let mut restricted = env.writer_config(&role, 3, Duration::from_secs(60));
-    let mut url = url::Url::parse(env.write_url.expose_secret())?;
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-crole={role}"));
-    restricted.pool.database_url = SecretString::from(url.to_string());
-    let rejection = open(restricted)
-        .await
-        .err()
-        .ok_or_else(|| eyre!("a writer that does not own the tables cannot add the column"))?;
-    assert!(
-        matches!(&rejection, PostgresStoreError::AdmissionRefused { reason }
-            if reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_at")
-                && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_certified_term")
-                && reason.contains("ADD COLUMN IF NOT EXISTS snapshot_wire_bytes")),
-        "{rejection}"
-    );
-
-    open(env.writer_config("owner", 4, Duration::from_secs(60)))
-        .await?
-        .release_lease()
-        .await?;
-    assert_eq!(
-        env.count_query(
-            "SELECT COUNT(*) FROM pg_attribute \
-             WHERE (attrelid = '{schema}.mempool_writer_state'::regclass \
-                    AND attname IN ('snapshot_certified_at', 'snapshot_certified_term') \
-                    OR attrelid = '{schema}.mempool_tx'::regclass \
-                    AND attname = 'snapshot_wire_bytes') \
-               AND NOT attisdropped"
-        )
-        .await?,
-        3
     );
     client
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
@@ -5282,76 +5208,6 @@ fn standby_database_url() -> Result<Option<String>> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error @ std::env::VarError::NotUnicode(_)) => Err(error.into()),
     }
-}
-
-#[tokio::test]
-#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn incompatible_canonical_schemas_are_refused_before_ddl_or_lease_acquisition() -> Result<()>
-{
-    let env = PostgresTestEnv::setup("schema_version").await?;
-    let activations = sample_regtest_upgrade_activations();
-    let network = activations.network();
-    let _writer = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await?;
-    // A version mismatch must win over missing tables, including the ones
-    // the writer could otherwise create before it takes the lease.
-    env.execute_sql("DROP TABLE {schema}.canonical_writer_reorg_halt, {schema}.writer_freshness")
-        .await?;
-    let current = zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION;
-    for version in (4..=current + 1).rev().filter(|v| *v != current) {
-        env.execute_sql(&format!(
-            "UPDATE {{schema}}.store_metadata SET schema_version = {version}"
-        ))
-        .await?;
-        if version == 5 {
-            env.execute_sql("ALTER TABLE {schema}.canonical_writer_fence DROP COLUMN instance_id")
-                .await?;
-        }
-        let mismatch = format!("unsupported schema_version {version}");
-        assert!(matches!(
-            probe_ready_store(&env.read_pool_config(), network).await,
-            Err(PostgresStoreError::AdmissionRefused { reason })
-                if reason.contains(&format!("schema_version {version} != "))
-        ));
-        assert!(matches!(
-            PostgresCanonicalReader::open(env.reader_config(network, false)).await,
-            Err(PostgresStoreError::AdmissionRefused { reason })
-                if reason == format!("{mismatch} != {current}")
-        ));
-        assert!(matches!(
-            PostgresCanonicalWriter::open_ready(
-                env.writer_config("version-check", 2, Duration::from_secs(30)),
-                network,
-                RawBlobRetention::None,
-                CanonicalReorgPolicy::new(1)?,
-                &activations,
-            )
-            .await,
-            Err(PostgresStoreError::AdmissionRefused { reason }) if reason == mismatch
-        ));
-        let build = rebuild_catalog_fixture(&env, 4, 21, 2, CURSOR_AUTH_KEY).await;
-        assert!(matches!(
-            build.err().and_then(|error| error.downcast::<PostgresStoreError>().ok()),
-            Some(PostgresStoreError::AdmissionRefused { reason }) if reason == mismatch
-        ));
-        assert_eq!(
-            env.count_query(
-                "SELECT COUNT(*) FROM {schema}.canonical_writer_fence
-                 WHERE owner_id = 'catalog-rebuild' AND lease_term = 1",
-            )
-            .await?,
-            1,
-        );
-    }
-    assert_eq!(
-        env.count_query(
-            "SELECT COUNT(*) FROM information_schema.tables
-             WHERE table_schema = '{schema}'
-             AND table_name IN ('writer_freshness', 'canonical_writer_reorg_halt')",
-        )
-        .await?,
-        0,
-    );
-    env.cleanup().await
 }
 
 #[tokio::test]

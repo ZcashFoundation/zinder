@@ -1,9 +1,8 @@
-//! Candidate 1.x header admission in the real canonical writer and reader
-//! opens.
+//! Header admission in the real canonical writer and reader opens.
 //!
-//! Each fixture builds a READY store with the real builder and then adds the
-//! owner's header table and ledger with its own SQL, as 1.x owner
-//! provisioning would. Refused and waiting opens must leave every catalog
+//! Each fixture builds a READY store with the real builder and then replaces
+//! its header table and ledger with its own SQL, as a schema owner's steps
+//! would change them. Refused and waiting opens must leave every catalog
 //! fact and row unchanged, including the writer fence.
 
 use std::time::Duration;
@@ -14,6 +13,7 @@ use tokio_postgres::NoTls;
 use zinder_core::Network;
 use zinder_postgres::{
     PostgresCanonicalReader, PostgresCanonicalWriter, PostgresStoreError, PostgresWriterConfig,
+    probe_ready_store,
 };
 use zinder_store::schema_admission::ReasonCode;
 use zinder_store::{CanonicalReorgPolicy, RawBlobRetention};
@@ -24,8 +24,11 @@ use super::{PostgresTestEnv, build_test_writer, wait_for_lock_waiter};
 pub(super) const NETWORK: Network = Network::ZcashRegtest;
 const STEP_CHECKSUM_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
-/// The owner's header table and ledger beside the runtime tables.
-const OWNER_TABLES: &str = "CREATE TABLE {schema}.store_header (
+/// Replaces the store's header table and ledger with ones without
+/// constraints, so a fixture can also record what a correct owner never
+/// writes.
+const OWNER_TABLES: &str = "DROP TABLE IF EXISTS {schema}.store_header, {schema}.schema_migrations;
+    CREATE TABLE {schema}.store_header (
         id SMALLINT,
         identity TEXT,
         network TEXT,
@@ -44,7 +47,7 @@ const OWNER_TABLES: &str = "CREATE TABLE {schema}.store_header (
         finished_at TIMESTAMPTZ
     );";
 
-/// What a candidate open must do on a fixture.
+/// What an open must do on a fixture.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Expected {
     Refused(ReasonCode),
@@ -63,7 +66,7 @@ impl PostgresTestEnv {
         Ok(())
     }
 
-    /// Adds the owner's tables and, unless `header` is `None`, its header row.
+    /// Replaces the owner's tables and, unless `header` is `None`, its header row.
     pub(super) async fn provision_owner(
         &self,
         header: Option<(&str, &str, i32, i32)>,
@@ -96,30 +99,27 @@ impl PostgresTestEnv {
         .await
     }
 
-    pub(super) fn candidate_writer_config(&self, owner: &str) -> PostgresWriterConfig {
+    pub(super) fn admitted_writer_config(&self, owner: &str) -> PostgresWriterConfig {
         self.writer_config(owner, 2, Duration::from_secs(60))
     }
 
-    async fn try_open_candidate_writer(
+    async fn try_open_writer(
         &self,
         owner: &str,
         reorg_policy: CanonicalReorgPolicy,
     ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
-        open_candidate_writer_with(self.candidate_writer_config(owner), reorg_policy).await
+        open_writer_with(self.admitted_writer_config(owner), reorg_policy).await
     }
 
-    async fn open_candidate_writer(&self, owner: &str) -> Result<PostgresCanonicalWriter> {
+    async fn open_writer(&self, owner: &str) -> Result<PostgresCanonicalWriter> {
         Ok(self
-            .try_open_candidate_writer(owner, CanonicalReorgPolicy::new(10)?)
+            .try_open_writer(owner, CanonicalReorgPolicy::new(10)?)
             .await?)
     }
 
-    async fn open_candidate_reader(&self) -> Result<PostgresCanonicalReader> {
-        let (reader, _, _) = PostgresCanonicalReader::open_with_candidate_header_admission(
-            self.reader_config(NETWORK, false),
-            None,
-        )
-        .await?;
+    async fn open_reader(&self) -> Result<PostgresCanonicalReader> {
+        let (reader, _, _) =
+            PostgresCanonicalReader::open(self.reader_config(NETWORK, false)).await?;
         Ok(reader)
     }
 
@@ -147,13 +147,13 @@ impl PostgresTestEnv {
     }
 }
 
-/// Opens a candidate writer with `config`, whose writer instance clones share.
-pub(super) async fn open_candidate_writer_with(
+/// Opens a writer with `config`, whose writer instance clones share.
+pub(super) async fn open_writer_with(
     config: PostgresWriterConfig,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
     let activations = sample_regtest_upgrade_activations();
-    PostgresCanonicalWriter::open_ready_with_candidate_header_admission(
+    PostgresCanonicalWriter::open_ready(
         config,
         NETWORK,
         RawBlobRetention::None,
@@ -183,7 +183,7 @@ fn assert_admission_error(
     Ok(())
 }
 
-/// Opens a candidate writer and reader on the fixture, requires both to fail
+/// Opens a writer and reader on the fixture, requires both to fail
 /// with `expected`, and proves neither changed anything.
 pub(super) async fn assert_opens_fail_unchanged(
     env: &PostgresTestEnv,
@@ -192,16 +192,13 @@ pub(super) async fn assert_opens_fail_unchanged(
 ) -> Result<()> {
     let before = env.fingerprint().await?;
     let writer = env
-        .try_open_candidate_writer("candidate", CanonicalReorgPolicy::new(10)?)
+        .try_open_writer("admitted", CanonicalReorgPolicy::new(10)?)
         .await
         .map(drop);
     assert_admission_error(writer, expected, &format!("{case} writer"))?;
-    let reader = PostgresCanonicalReader::open_with_candidate_header_admission(
-        env.reader_config(NETWORK, false),
-        None,
-    )
-    .await
-    .map(drop);
+    let reader = PostgresCanonicalReader::open(env.reader_config(NETWORK, false))
+        .await
+        .map(drop);
     assert_admission_error(reader, expected, &format!("{case} reader"))?;
     assert_eq!(
         env.fingerprint().await?,
@@ -213,14 +210,14 @@ pub(super) async fn assert_opens_fail_unchanged(
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_candidate_store_opens_its_writer_and_reader() -> Result<()> {
+async fn a_compatible_store_opens_its_writer_and_reader() -> Result<()> {
     let env = PostgresTestEnv::setup("rt_admit_open").await?;
     env.build_released().await?;
     env.provision_owner(Some(("canonical", "zcash-regtest", 1, 1)))
         .await?;
 
-    let writer = env.open_candidate_writer("candidate").await?;
-    let reader = env.open_candidate_reader().await?;
+    let writer = env.open_writer("admitted").await?;
+    let reader = env.open_reader().await?;
     reader.refresh_snapshot().await?;
     writer.release_lease().await?;
 
@@ -229,9 +226,9 @@ async fn a_candidate_store_opens_its_writer_and_reader() -> Result<()> {
     env.execute_sql("UPDATE {schema}.store_header SET schema_version = 2")
         .await?;
     env.record_ledger_step((1, 2, 1), "blocking", true).await?;
-    let writer = env.open_candidate_writer("candidate").await?;
+    let writer = env.open_writer("admitted").await?;
     reader.refresh_snapshot().await?;
-    env.open_candidate_reader().await?;
+    env.open_reader().await?;
     writer.release_lease().await?;
     assert_eq!(
         env.count_query(
@@ -244,36 +241,58 @@ async fn a_candidate_store_opens_its_writer_and_reader() -> Result<()> {
     env.cleanup().await
 }
 
+/// The builder records the header with the tables, and construction, the
+/// writer, and the reader all refuse a store that has none.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn the_shipped_opens_ignore_candidate_admission() -> Result<()> {
-    let env = PostgresTestEnv::setup("rt_admit_shipped").await?;
+async fn a_built_store_has_its_header_and_one_without_it_is_refused() -> Result<()> {
+    let env = PostgresTestEnv::setup("rt_admit_built").await?;
+    assert!(!probe_ready_store(&env.read_pool_config(), NETWORK).await?);
     env.build_released().await?;
-    // A 0.x store has no header; the shipped opens still admit it.
-    let activations = sample_regtest_upgrade_activations();
-    let writer = PostgresCanonicalWriter::open_ready(
-        env.writer_config("shipped", 2, Duration::from_secs(60)),
-        NETWORK,
-        RawBlobRetention::None,
+    assert_eq!(
+        env.count_query(
+            "SELECT count(*) FROM {schema}.store_header \
+             WHERE identity = 'canonical' AND network = 'zcash-regtest' \
+               AND schema_version = 1 AND compat_floor = 1 \
+               AND NOT EXISTS (SELECT 1 FROM {schema}.schema_migrations)"
+        )
+        .await?,
+        1
+    );
+    assert!(probe_ready_store(&env.read_pool_config(), NETWORK).await?);
+    env.open_writer("writer").await?.release_lease().await?;
+    env.open_reader().await?;
+
+    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .await?;
+    let refused = Expected::Refused(ReasonCode::RebuildRequired);
+    assert_opens_fail_unchanged(&env, refused, "no header").await?;
+    let before = env.fingerprint().await?;
+    let probed = probe_ready_store(&env.read_pool_config(), NETWORK).await;
+    assert_admission_error(probed.map(drop), refused, "probe")?;
+    let built = build_test_writer(
+        env.writer_config("builder", 2, Duration::from_secs(60)),
         CanonicalReorgPolicy::new(10)?,
-        &activations,
     )
-    .await?;
-    PostgresCanonicalReader::open(env.reader_config(NETWORK, false)).await?;
-    writer.release_lease().await?;
-    // The candidate opens refuse the same store: it has no 1.x header.
-    assert_opens_fail_unchanged(
-        &env,
-        Expected::Refused(ReasonCode::RebuildRequired),
-        "pre-header",
-    )
-    .await?;
+    .await
+    .map(drop);
+    let error = built
+        .err()
+        .ok_or_else(|| eyre!("construction accepted a store without a header"))?
+        .downcast::<PostgresStoreError>()?;
+    assert_admission_error(Err(error), refused, "construction")?;
+    assert_eq!(env.fingerprint().await?, before);
+
+    // The owner's DDL never gives such a store a header either.
+    let ddl = zinder_postgres::render_schema_ddl(&env.schema_name, NETWORK);
+    assert!(env.execute_sql(&ddl).await.is_err());
+    assert_eq!(env.fingerprint().await?, before);
     env.cleanup().await
 }
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn candidate_opens_refuse_or_wait_without_mutation() -> Result<()> {
+async fn opens_refuse_or_wait_without_mutation() -> Result<()> {
     type Fixture = (
         &'static str,
         Option<(&'static str, &'static str, i32, i32)>,
@@ -341,7 +360,7 @@ async fn a_serving_reader_waits_on_a_blocking_step_and_is_readmitted() -> Result
     env.build_released().await?;
     env.provision_owner(Some(("canonical", "zcash-regtest", 1, 1)))
         .await?;
-    let reader = env.open_candidate_reader().await?;
+    let reader = env.open_reader().await?;
 
     // A blocking step on the reader's header holds it unready.
     env.record_ledger_step((1, 2, 1), "blocking", false).await?;
@@ -357,12 +376,9 @@ async fn a_serving_reader_waits_on_a_blocking_step_and_is_readmitted() -> Result
     env.execute_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'online'")
         .await?;
     reader.refresh_snapshot().await?;
-    let new_reader = PostgresCanonicalReader::open_with_candidate_header_admission(
-        env.reader_config(NETWORK, false),
-        None,
-    )
-    .await
-    .map(drop);
+    let new_reader = PostgresCanonicalReader::open(env.reader_config(NETWORK, false))
+        .await
+        .map(drop);
     assert_admission_error(
         new_reader,
         Expected::Waits(ReasonCode::MigrationInProgress),
@@ -431,9 +447,9 @@ async fn a_step_recorded_under_the_fence_after_preflight_rolls_back_the_claim() 
             env.schema_name
         ))
         .await?;
-    let config = env.candidate_writer_config("candidate");
+    let config = env.admitted_writer_config("admitted");
     let opening = tokio::spawn(async move {
-        open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
+        open_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
             .map(drop)
             .map_err(eyre::Report::from)
@@ -535,7 +551,7 @@ pub(super) fn schema_sql(env: &PostgresTestEnv, sql: &str) -> String {
     sql.replace("{schema}", &env.schema_name)
 }
 
-/// Requires a candidate writer open to have rolled back its claim with a
+/// Requires a writer open to have rolled back its claim with a
 /// retryable serialization failure, never a lost fence.
 pub(super) fn assert_claim_rolled_back(opened: Result<()>) -> Result<()> {
     let Err(error) = opened else {
@@ -569,9 +585,9 @@ async fn an_owner_ending_the_lease_term_during_preflight_leaves_the_claim_retrya
 
     // The term ends with no step recorded: the claim takes the new term.
     let (txn, pid) = owner.begin(END_LEASE_TERM).await?;
-    let config = env.candidate_writer_config("first");
+    let config = env.admitted_writer_config("first");
     let opening = tokio::spawn(async move {
-        open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
+        open_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
             .map_err(eyre::Report::from)
     });
@@ -581,11 +597,11 @@ async fn an_owner_ending_the_lease_term_during_preflight_leaves_the_claim_retrya
     writer.release_lease().await?;
 
     // The term ends and a blocking step is recorded: the claim rolls back.
-    let config = env.candidate_writer_config("second");
+    let config = env.admitted_writer_config("second");
     let (txn, pid) = owner.begin(END_LEASE_TERM).await?;
     let retrying = config.clone();
     let opening = tokio::spawn(async move {
-        open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
+        open_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
             .map(drop)
             .map_err(eyre::Report::from)
@@ -620,7 +636,7 @@ async fn an_owner_ending_the_lease_term_during_preflight_leaves_the_claim_retrya
         ))
         .await?;
     txn.commit().await?;
-    let writer = open_candidate_writer_with(retrying, CanonicalReorgPolicy::new(10)?).await?;
+    let writer = open_writer_with(retrying, CanonicalReorgPolicy::new(10)?).await?;
     writer.release_lease().await?;
     owner.close();
     env.cleanup().await
@@ -638,9 +654,9 @@ async fn a_ledger_replaced_under_the_fence_rolls_back_the_claim() -> Result<()> 
         .await?;
     let mut owner = OwnerSession::connect(&env).await?;
     let (txn, pid) = owner.begin(END_LEASE_TERM).await?;
-    let config = env.candidate_writer_config("candidate");
+    let config = env.admitted_writer_config("admitted");
     let opening = tokio::spawn(async move {
-        open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
+        open_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
             .map(drop)
             .map_err(eyre::Report::from)
@@ -679,7 +695,7 @@ async fn a_serving_reader_never_returns_to_an_older_header() -> Result<()> {
     env.build_released().await?;
     env.provision_owner(Some(("canonical", "zcash-regtest", 1, 1)))
         .await?;
-    let reader = env.open_candidate_reader().await?;
+    let reader = env.open_reader().await?;
     env.record_ledger_step((1, 2, 1), "blocking", true).await?;
     env.execute_sql("UPDATE {schema}.store_header SET schema_version = 2")
         .await?;
@@ -721,7 +737,7 @@ async fn concurrent_refreshes_keep_the_newest_admission() -> Result<()> {
     env.build_released().await?;
     env.provision_owner(Some(("canonical", "zcash-regtest", 1, 1)))
         .await?;
-    let reader = std::sync::Arc::new(env.open_candidate_reader().await?);
+    let reader = std::sync::Arc::new(env.open_reader().await?);
     let mut owner = OwnerSession::connect(&env).await?;
     let (txn, pid) = owner
         .begin(&format!(

@@ -35,10 +35,7 @@ use crate::encoding::{
 };
 use crate::reader::PostgresWriterUpgradePark;
 use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
-use crate::schema::{
-    CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, require_empty_store,
-    validate_schema_name,
-};
+use crate::schema::{require_empty_store, validate_schema_name};
 use crate::segment_sealer::{
     DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
     seal_settled_segments, upload_sealed_bundles,
@@ -143,34 +140,40 @@ impl PostgresWriterConfig {
         self
     }
 
-    /// Opens the pool and claims the writer fence.
+    /// Opens the pool, admits the store for the writer, and claims the
+    /// writer fence.
     ///
-    /// With `header_admission_network`, candidate header admission must open
-    /// the store for the writer first. The schema is then never initialized,
-    /// and the claim commits only while the same assessment, repeated under
-    /// the fence, still opens the writer on that admission and every required
+    /// The claim commits only while the same assessment, repeated under the
+    /// fence, still opens the writer on that admission and every required
     /// table exists.
     async fn acquire(
         &self,
-        header_admission_network: Option<Network>,
+        network: Network,
+        purpose: WriterPurpose,
     ) -> Result<(PostgresClientPool, u64), PostgresStoreError> {
         let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
-        let admitted = if let Some(network) = header_admission_network {
-            let admitted = canonical_admission::admit_writer(&pool, network).await?;
-            Some((network, admitted))
-        } else {
-            ensure_schema_initialized(&pool).await?;
-            None
+        let admitted = match purpose {
+            WriterPurpose::Construct => canonical_admission::admit_builder(&pool, network).await?,
+            WriterPurpose::Follow => canonical_admission::admit_writer(&pool, network).await?,
         };
         let term = acquire_writer_fence(
             &pool,
             &self.owner_id,
             self.lease_ttl,
-            (Arc::clone(&self.instance), admitted),
+            (Arc::clone(&self.instance), network, admitted),
         )
         .await?;
         Ok((pool, term))
     }
+}
+
+/// What a writer opens the store for.
+#[derive(Clone, Copy, Debug)]
+enum WriterPurpose {
+    /// Builds the baseline, and creates the schema when it is empty.
+    Construct,
+    /// Follows a READY store.
+    Follow,
 }
 
 struct LeaseHeartbeatGuard {
@@ -383,7 +386,9 @@ impl PostgresCanonicalBuilder {
     ) -> Result<Self, PostgresStoreError> {
         let light_client_history =
             construction_history(config.light_client_proofs.clone(), &build_plan)?;
-        let (pool, lease_term) = config.acquire(None).await?;
+        let (pool, lease_term) = config
+            .acquire(build_plan.network(), WriterPurpose::Construct)
+            .await?;
         let reset = reset_for_fresh_construction(
             &pool,
             &FreshConstructionInit {
@@ -1226,51 +1231,7 @@ impl PostgresCanonicalWriter {
         expected_reorg_policy: CanonicalReorgPolicy,
         observed_activations: &NetworkUpgradeActivations,
     ) -> Result<Self, PostgresStoreError> {
-        Self::open_ready_admitting(
-            config,
-            network,
-            (expected_raw_retention, expected_reorg_policy),
-            observed_activations,
-            false,
-        )
-        .await
-    }
-
-    /// Opens like [`Self::open_ready`], but only when candidate 1.x header
-    /// admission opens the store for the writer, and never initializes or
-    /// alters the schema.
-    ///
-    /// The opt-in belongs to this open alone, never to the
-    /// [`PostgresWriterConfig`], so construction with the same configuration
-    /// keeps its 0.x path. Not a supported deployment setting: no 0.x release
-    /// provisions the header table or ledger it reads. See the storage
-    /// architecture's candidate runtime admission.
-    #[doc(hidden)]
-    pub async fn open_ready_with_candidate_header_admission(
-        config: PostgresWriterConfig,
-        network: Network,
-        expected_raw_retention: RawBlobRetention,
-        expected_reorg_policy: CanonicalReorgPolicy,
-        observed_activations: &NetworkUpgradeActivations,
-    ) -> Result<Self, PostgresStoreError> {
-        Self::open_ready_admitting(
-            config,
-            network,
-            (expected_raw_retention, expected_reorg_policy),
-            observed_activations,
-            true,
-        )
-        .await
-    }
-
-    async fn open_ready_admitting(
-        config: PostgresWriterConfig,
-        network: Network,
-        (expected_raw_retention, expected_reorg_policy): (RawBlobRetention, CanonicalReorgPolicy),
-        observed_activations: &NetworkUpgradeActivations,
-        header_admission: bool,
-    ) -> Result<Self, PostgresStoreError> {
-        let (pool, lease_term) = config.acquire(header_admission.then_some(network)).await?;
+        let (pool, lease_term) = config.acquire(network, WriterPurpose::Follow).await?;
         let outcome = async {
             let loaded = load_ready_writer(ReadyWriterOpenParams {
                 pool: pool.clone(),
@@ -2853,17 +2814,16 @@ fn new_instance_id() -> Result<String, PostgresStoreError> {
 impl WriterInstance {
     /// Claims the fence in `txn`.
     ///
-    /// With `lock_observation`, the first observation locks the fence row
-    /// `FOR UPDATE`, so it waits for a transaction that holds the row, such
-    /// as a schema owner ending the lease term, and observes the term that
-    /// transaction committed. Without it, an observation taken before such
-    /// a commit makes the claim fail as if another writer held the fence.
+    /// The first observation locks the fence row `FOR UPDATE`, so it waits
+    /// for a transaction that holds the row, such as a schema owner ending
+    /// the lease term, and observes the term that transaction committed. An
+    /// observation taken before such a commit would make the claim fail as
+    /// if another writer held the fence.
     async fn claim_fence(
         &mut self,
         txn: &Transaction<'_>,
         schema: &str,
         (owner, ttl_secs): (&str, f64),
-        lock_observation: bool,
     ) -> Result<u64, PostgresStoreError> {
         let id: &String = match &mut self.id {
             Some(id) => id,
@@ -2871,10 +2831,9 @@ impl WriterInstance {
         };
         // Save the comparison before sending any write. Even RETURNING can be lost.
         if matches!(self.claim, FenceClaim::Initial) {
-            let lock = if lock_observation { " FOR UPDATE" } else { "" };
             let row = txn
                 .query_typed_opt(
-                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1{lock}"),
+                    &format!("SELECT lease_term, instance_id::text FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE"),
                     &[],
                 )
                 .await
@@ -2941,9 +2900,10 @@ async fn acquire_writer_fence(
     pool: &PostgresClientPool,
     owner_id: &str,
     lease_ttl: Duration,
-    (instance, admitted): (
+    (instance, network, admitted): (
         Arc<tokio::sync::Mutex<WriterInstance>>,
-        Option<(Network, AdmittedSchema)>,
+        Network,
+        AdmittedSchema,
     ),
 ) -> Result<u64, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
@@ -2954,12 +2914,6 @@ async fn acquire_writer_fence(
         .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
             Box::pin(async move {
                 let mut instance = instance;
-                let Some((network, admitted)) = admitted else {
-                    let term = instance
-                        .claim_fence(&txn, &schema, (&owner, ttl_secs), false)
-                        .await?;
-                    return Ok((txn, (term, instance)));
-                };
                 // Stage the claim until the transaction is ready to commit.
                 // A recheck that refuses, or a caller that drops the open
                 // while a statement runs, ends a transaction that never
@@ -2967,9 +2921,17 @@ async fn acquire_writer_fence(
                 // instance. Saving it would bind the next open to a term the
                 // owner may end since.
                 let mut staged = (*instance).clone();
-                let term = staged
-                    .claim_fence(&txn, &schema, (&owner, ttl_secs), true)
-                    .await?;
+                let claimed = staged.claim_fence(&txn, &schema, (&owner, ttl_secs)).await;
+                // A lost connection is when a replacement of this writer
+                // starts, so the retry keeps the observation and cannot
+                // displace a writer that claimed the fence after it.
+                if claimed
+                    .as_ref()
+                    .is_err_and(PostgresStoreError::is_connection_failure)
+                {
+                    *instance = staged.clone();
+                }
+                let term = claimed?;
                 // The claim holds the fence row, so every statement here
                 // sees each owner step that took the fence before it.
                 canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
@@ -3473,16 +3435,20 @@ async fn check_construction_reset(
     schema: &str,
     expected_network: &str,
 ) -> Result<(), PostgresStoreError> {
-    let identity = txn.query_typed_opt(
-        &format!("SELECT ready, network, schema_version FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
-        &[],
-    ).await.map_err(|err| PostgresStoreError::sql("locking canonical store identity for construction", &err))?;
+    let identity = txn
+        .query_typed_opt(
+            &format!("SELECT ready, network FROM {schema}.store_metadata WHERE id = 1 FOR UPDATE"),
+            &[],
+        )
+        .await
+        .map_err(|err| {
+            PostgresStoreError::sql("locking canonical store identity for construction", &err)
+        })?;
     if let Some(row) = identity {
         let network: &str = row.get(1);
-        let schema_version: i32 = row.get(2);
-        if network != expected_network || schema_version != CANONICAL_SCHEMA_FORMAT_VERSION {
+        if network != expected_network {
             return Err(PostgresStoreError::admission(format!(
-                "schema '{schema}' has network '{network}' and version {schema_version}, expected '{expected_network}' and version {CANONICAL_SCHEMA_FORMAT_VERSION}"
+                "schema '{schema}' has network '{network}', expected '{expected_network}'"
             )));
         }
         if row.get(0) {
@@ -3551,7 +3517,7 @@ async fn upsert_initial_metadata_txn(
     let seq_bytes = init_seq.as_bytes();
     let meta_sql = format!(
         "INSERT INTO {schema}.store_metadata ( \
-             id, canonical_identity, schema_version, network, raw_blob_retention, reorg_window_blocks, \
+             id, canonical_identity, network, raw_blob_retention, reorg_window_blocks, \
              history_first_height, history_predecessor_height, history_predecessor_hash, \
              history_predecessor_timestamp, history_predecessor_seed, history_predecessor_digest, \
              construction_manifest_version, construction_manifest_sha256, cursor_auth_key, \
@@ -3562,10 +3528,10 @@ async fn upsert_initial_metadata_txn(
              visible_sequence_digest_version, visible_sequence_block_count, visible_sequence_digest, \
              oldest_retained_event_sequence, epoch_created_at_ms, light_client_proofs \
          ) VALUES ( \
-             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11,$12,NULL,$13,FALSE,0,0,$14,0,$15,$9,0,0,$14,$16,0,$17,$16,0,$17,1,0,$18 \
+             1,'canonical:' || pg_catalog.gen_random_uuid()::TEXT,$1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,NULL,$12,FALSE,0,0,$13,0,$14,$8,0,0,$13,$15,0,$16,$15,0,$16,1,0,$17 \
          ) ON CONFLICT (id) DO UPDATE SET \
              canonical_identity = EXCLUDED.canonical_identity, \
-             schema_version = EXCLUDED.schema_version, network = EXCLUDED.network, \
+             network = EXCLUDED.network, \
              raw_blob_retention = EXCLUDED.raw_blob_retention, \
              light_client_proofs = EXCLUDED.light_client_proofs, \
              reorg_window_blocks = EXCLUDED.reorg_window_blocks, \
@@ -3582,7 +3548,6 @@ async fn upsert_initial_metadata_txn(
     txn.execute_typed(
         &meta_sql,
         &[
-            (&CANONICAL_SCHEMA_FORMAT_VERSION, Type::INT4),
             (&row.net_name, Type::TEXT),
             (&row.ret_str, Type::TEXT),
             (&row.reorg_i32, Type::INT4),
@@ -3760,7 +3725,7 @@ async fn load_ready_writer(
         .query_typed_opt(
             "reading READY store_metadata for writer reopen",
             &format!(
-                "SELECT schema_version, network, raw_blob_retention, reorg_window_blocks, \
+                "SELECT canonical_identity, network, raw_blob_retention, reorg_window_blocks, \
                         history_predecessor_height, history_predecessor_hash, cursor_auth_key, \
                         activation_schedule_json, ready, visible_epoch_id, visible_tip_height, \
                         visible_tip_hash, visible_tip_commitment_sizes, visible_tip_frontiers, \
@@ -3873,12 +3838,6 @@ fn admit_ready_metadata_policy(
         return Err(PostgresStoreError::StoreNotReady {
             schema: schema.to_owned(),
         });
-    }
-    let schema_ver: i32 = row.get(0);
-    if schema_ver != CANONICAL_SCHEMA_FORMAT_VERSION {
-        return Err(PostgresStoreError::admission(format!(
-            "unsupported schema_version {schema_ver}"
-        )));
     }
     let stored_network = zinder_core::wire::decode_zinder_native_chain_name(row.get::<_, &str>(1))
         .map_err(|err| PostgresStoreError::admission(err.to_string()))?;
@@ -4385,12 +4344,13 @@ mod tests {
             let pool = PostgresClientPool::new(config)?;
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
             let driver = tokio::spawn(connection);
-            ensure_schema_initialized(&pool).await?;
+            let network = Network::ZcashRegtest;
+            let admitted = canonical_admission::admit_builder(&pool, network).await?;
             let term = acquire_writer_fence(
                 &pool,
                 "pruner",
                 Duration::from_secs(30),
-                (Arc::default(), None),
+                (Arc::default(), network, admitted),
             )
             .await?;
             client

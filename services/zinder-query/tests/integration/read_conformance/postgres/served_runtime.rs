@@ -307,7 +307,7 @@ async fn a_postgres_query_refuses_a_store_it_cannot_serve() -> eyre::Result<()> 
         refuses(&harness, Network::ZcashTestnet).await?,
         "a query for another network must be refused"
     );
-    harness.execute("UPDATE {schema}.store_metadata SET schema_version = schema_version + 1")?;
+    harness.execute("UPDATE {schema}.store_header SET schema_version = 2, compat_floor = 2")?;
     ensure!(
         refuses(&harness, Network::ZcashRegtest).await?,
         "a query for another schema version must be refused"
@@ -389,7 +389,7 @@ async fn refuses(harness: &PostgresReaderHarness, network: Network) -> eyre::Res
     .await?;
     Ok(matches!(
         opened,
-        Err(PostgresStoreError::AdmissionRefused { .. })
+        Err(PostgresStoreError::SchemaAdmissionRefused { .. })
     ))
 }
 

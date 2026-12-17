@@ -323,7 +323,8 @@ pub struct PostgresWalletRefresh {
 /// Opens both `PostgreSQL` stores and converges the initial serving pair at
 /// the wallet projection's `READY` epoch `E_w`.
 ///
-/// Waits while either store is still constructing (`StoreNotReady`) or
+/// Waits while either store is still constructing or under its schema owner's
+/// work ([`PostgresStoreError::is_awaiting_store`]), or
 /// experiencing transient read/connection errors, publishing `syncing`
 /// storage admission. Fatal network, schema, reorg-window, or history-coverage
 /// refusals fail closed immediately. So does a canonical replay-contract or
@@ -778,10 +779,10 @@ fn is_fatal_store_error(error: &PostgresStoreError) -> bool {
 fn is_transient_store_error(error: &PostgresStoreError) -> bool {
     !is_fatal_store_error(error)
         && (error.is_connection_failure()
+            || error.is_awaiting_store()
             || matches!(
                 error,
-                PostgresStoreError::StoreNotReady { .. }
-                    | PostgresStoreError::SnapshotInvalidated { .. }
+                PostgresStoreError::SnapshotInvalidated { .. }
                     | PostgresStoreError::WalletSnapshotInvalidated { .. }
                     | PostgresStoreError::ReadDeadlineElapsed { .. }
                     | PostgresStoreError::SerializationFailure { .. }

@@ -37,7 +37,7 @@ async fn a_live_page_scans_the_same_rows_for_a_longer_offer() -> Result<()> {
          SELECT height, '', '', decode(repeat('00', {PAYLOAD_BYTES}), 'hex'), 'wire', ''
          FROM generate_series(1, {TIP}) height;
          ANALYZE live_tail_block",
-        render_schema_ddl(&schema),
+        render_schema_ddl(&schema, zinder_core::Network::ZcashRegtest),
     ))
     .await?;
     assert_page_cost(&txn, &schema).await?;

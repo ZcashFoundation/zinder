@@ -1,13 +1,11 @@
-//! Candidate 1.x header admission in a retained snapshot's reads.
+//! Header admission in a retained snapshot's reads.
 //!
 //! The tests cover every SQL read path of a retained
 //! [`PostgresCanonicalSnapshot`], the owner synchronization it relies on,
 //! the inventory in the admitted snapshot, and refusals on a standby behind
 //! the reader's opening position.
 //!
-//! Each fixture builds a READY store with the real builder and adds the
-//! owner's header table and ledger with its own SQL, as 1.x owner
-//! provisioning would. An owner transaction that records a blocking step
+//! Each fixture builds a READY store with the real builder. An owner transaction that records a blocking step
 //! takes the writer fence row and the mempool writer row, ending both
 //! writer terms, and then the header table `ACCESS EXCLUSIVE`, in the order
 //! the storage architecture requires.
@@ -57,15 +55,7 @@ const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations \
      (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
      VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'), 'blocking')";
 
-/// Builds a READY store, releases its writer lease, and provisions the
-/// owner's header and ledger.
-async fn candidate_store(slug: &str) -> Result<PostgresTestEnv> {
-    let env = build_released(slug).await?;
-    env.execute_sql(OWNER_PROVISIONING).await?;
-    Ok(env)
-}
-
-/// Builds a READY 0.x store and releases its writer lease.
+/// Builds a READY store and releases its writer lease.
 async fn build_released(slug: &str) -> Result<PostgresTestEnv> {
     let env = PostgresTestEnv::setup(slug).await?;
     let writer = build_test_writer(
@@ -77,11 +67,10 @@ async fn build_released(slug: &str) -> Result<PostgresTestEnv> {
     Ok(env)
 }
 
-async fn open_candidate(
+async fn open_reader(
     config: PostgresReaderConfig,
 ) -> Result<(PostgresCanonicalReader, PostgresCanonicalSnapshot)> {
-    let (reader, snapshot, _) =
-        PostgresCanonicalReader::open_with_candidate_header_admission(config, None).await?;
+    let (reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
     Ok((reader, snapshot))
 }
 
@@ -177,8 +166,8 @@ impl Owner {
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_retained_snapshot_waits_on_a_blocking_step_recorded_after_it_was_issued() -> Result<()> {
-    let env = candidate_store("rs_admit_retained").await?;
-    let (reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_retained").await?;
+    let (reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     assert_reads_serve(&snapshot, "before the step").await?;
 
     env.execute_sql(&format!("{}; {RECORD_BLOCKING_STEP}", lock_header()))
@@ -219,8 +208,8 @@ async fn a_retained_snapshot_waits_on_a_blocking_step_recorded_after_it_was_issu
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Result<()> {
-    let env = candidate_store("rs_admit_queued").await?;
-    let (reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_queued").await?;
+    let (reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     let reader = Arc::new(reader);
     let mut owner = Owner::connect(&env).await?;
     for path in READ_PATHS {
@@ -265,8 +254,8 @@ async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Res
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn an_owner_waits_for_an_admitted_read_still_in_flight() -> Result<()> {
-    let env = candidate_store("rs_admit_inflight").await?;
-    let (_reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_inflight").await?;
+    let (_reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     let mut blocker = Owner::connect(&env).await?;
     let mut owner = Owner::connect(&env).await?;
 
@@ -318,12 +307,12 @@ async fn an_owner_waits_for_an_admitted_read_still_in_flight() -> Result<()> {
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_required_table_missing_from_the_admitted_snapshot_is_refused_by_the_inventory()
 -> Result<()> {
-    let env = candidate_store("rs_admit_inventory").await?;
-    let (reader, _snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_inventory").await?;
+    let (reader, _snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     let mut owner = Owner::connect(&env).await?;
     let (txn, pid) = owner.begin(&lock_header()).await?;
     let config = env.reader_config(NETWORK, false);
-    let opening = tokio::spawn(async move { open_candidate(config).await.map(drop) });
+    let opening = tokio::spawn(async move { open_reader(config).await.map(drop) });
     wait_for_lock_waiter(&txn, pid).await?;
     txn.batch_execute(&format!(
         "ALTER TABLE {0}.canonical_writer_fence RENAME TO canonical_writer_fence_hidden",
@@ -371,6 +360,8 @@ async fn a_standby_behind_the_opening_position_never_latches_a_refusal() -> Resu
         return Ok(());
     };
     let env = build_released("rs_admit_standby").await?;
+    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .await?;
     let (primary, primary_task) = connect(env.write_url.expose_secret()).await?;
     let (standby, standby_task) = connect(&standby_url).await?;
     eyre::ensure!(
@@ -401,7 +392,7 @@ async fn check_standby_lag(
     env.execute_sql(OWNER_PROVISIONING).await?;
     let proxy = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
-        let (reader, snapshot) = open_candidate(proxy.config.clone()).await?;
+        let (reader, snapshot) = open_reader(proxy.config.clone()).await?;
         assert_reads_serve(&snapshot, "primary").await?;
 
         proxy.backend.send_replace(proxy.standby_addr);

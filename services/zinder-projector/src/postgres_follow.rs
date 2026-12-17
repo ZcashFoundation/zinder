@@ -76,11 +76,16 @@ const MAX_REFRESH_RETRY: Duration = Duration::from_secs(5);
 
 /// Returns whether a canonical refresh failure can recover on retry.
 ///
-/// Connection loss and serialization failures retry. Fence loss, corruption,
+/// Connection loss, serialization failures, and an unfinished schema step on
+/// the canonical store retry. Fence loss, corruption,
 /// configuration and admission failures stay fatal.
 fn is_recoverable_refresh_failure(error: &PostgresStoreError) -> bool {
     (error.is_connection_failure()
-        || matches!(error, PostgresStoreError::SerializationFailure { .. }))
+        || matches!(
+            error,
+            PostgresStoreError::SerializationFailure { .. }
+                | PostgresStoreError::SchemaAdmissionWait { .. }
+        ))
         && !error.is_fatal_for_writer()
 }
 
