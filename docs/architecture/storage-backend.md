@@ -1591,6 +1591,10 @@ canonical opens apply it as follows:
 3. Run the same control, column-family, manifest, and READY checks as a 0.x
    open.
 
+Step 3 refuses a column family or a `default` key that the binary does not
+know, even when a newer header admits the binary. A canonical step that adds
+either must therefore raise the floor to its own schema.
+
 A fresh canonical build requires an empty location and creates the store
 directory itself, so it refuses a path that exists, even an empty directory. It
 records the header before RocksDB creates a file, and reads it again when it
