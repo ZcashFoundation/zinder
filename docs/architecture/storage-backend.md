@@ -2330,23 +2330,83 @@ alone does not fail a waiting claim; another live writer holding the fence
 still does. An `online` step needs no fence: a writer admitted before it
 keeps writing, and new opens wait until the step finishes.
 
-A candidate reader inspects as the first statements of the repeatable-read
-transaction that captures its versioned state, so the admission and the
-state it serves come from one snapshot. It reads no canonical relation
-before inspection, and checks that `store_metadata` exists only after
-inspection admits the store. An open assesses as `AdmissionRole::Reader`.
-Every `refresh_snapshot` and `snapshot_at_epoch` assesses with
-`serving_reader_disposition` on the admission the reader holds, inside its
-own state snapshot. Refreshes are serialized, and the held admission is
-replaced only after the refresh's snapshot passes every check. A serving
-reader keeps serving through an `online` step on its header and adopts the
-header of a finished step that still admits it. A snapshot that admits an
-older header, lower in schema or floor than the held one, comes from a
-replica that has not replayed the held header or from a replaced store. It
-returns the retryable `StoreNotReady` and keeps the held admission. A
-reader returns `SchemaAdmissionWait` while a blocking step is unfinished,
-and latches a refusal such as a raised floor, so every later call returns
-`AdmissionRefused`.
+A candidate reader decides admission as the first statements of every
+repeatable-read transaction that reads versioned state. This covers the
+open, every refresh, and every read of a retained
+`PostgresCanonicalSnapshot`, whether it is a pinned single statement, a
+multi-statement read, or the standard fee read. The steps run in this
+order:
+
+1. The transaction locks `store_header` `ACCESS SHARE` with `LOCK TABLE`,
+   which takes no snapshot. The lock is held until the transaction ends.
+2. Inspection takes the snapshot and the decision assesses it. Nothing
+   reads a canonical relation before this point.
+3. An open or a refresh then checks that `store_metadata` and the rest of
+   the canonical inventory exist, in the same snapshot.
+4. Only then does the transaction read control records or payload rows.
+
+A schema or header table that does not exist cannot be locked. Inspection
+still runs and reports what the snapshot holds. If a header appeared after
+the lock was refused, the transaction returns the retryable `StoreNotReady`
+instead of admitting a header it does not hold.
+
+An open assesses as `AdmissionRole::Reader`. A refresh, and every read of a
+retained snapshot, assesses with `serving_reader_disposition` on the
+admission it holds. Refreshes are serialized, and the held admission is
+replaced only after the refresh's snapshot passes every check. A retained
+snapshot keeps the admission it was issued on. A serving reader keeps
+serving through an `online` step on its header and adopts the header of a
+finished step that still admits it. A snapshot that admits an older header,
+lower in schema or floor than the held one, comes from a replica that has
+not replayed the held header or from a replaced store. It returns
+`StoreNotReady` and keeps the held admission. While a blocking step is
+unfinished, a refresh and every retained snapshot read return
+`SchemaAdmissionWait`. This holds for a snapshot issued before the step was
+recorded, and after a refresh has already waited.
+
+The lock binds a reader's transaction to the owner only when the owner
+keeps this rule. A transaction that records a blocking step first takes
+`store_header` `ACCESS EXCLUSIVE`, in the same transaction that ends the
+writer's lease term. That lock conflicts with every reader's
+`ACCESS SHARE`, which gives two guarantees:
+
+- The owner waits for every reader transaction already admitted. Those
+  readers finish on the state they admitted before the step commits.
+- A reader that asks for the lock while the owner holds it waits until the
+  owner commits. Its snapshot is taken after that commit, so it sees the
+  step and waits instead of reading the state before it.
+
+The owner may start blocking work only after that transaction commits. An
+`online` step needs no header lock, because readers keep serving through
+it.
+
+On a hot standby, the primary's `ACCESS EXCLUSIVE` lock is replayed. A
+reader that asks for the lock during replay waits until the owner's commit
+is replayed, and then sees the step. Replay does not wait indefinitely for
+a reader that already holds the lock. After `max_standby_streaming_delay`,
+the standby cancels that reader's transaction. The reader returns a
+retryable error and has served nothing from a partly replayed state.
+
+A refusal, such as a raised floor, is latched, so every later call returns
+`AdmissionRefused`. A reader confirms a refusal before it latches it. A
+standby that has not replayed through the reader's opening position can
+show an older store that the decision refuses, such as one without its
+header. The opening position is the WAL position the reader recorded at
+admission, the same one a replacement on a standby is compared with. When a
+refresh or a retained snapshot read is refused, the reader runs the read
+again on a backend that has replayed through that position. The backend
+samples its replay position in a committed transaction of its own before
+the confirming transaction takes its snapshot:
+
+- A standby still behind returns `StoreNotReady`, and nothing is latched.
+- A primary, or a standby that has caught up, assesses again from the
+  header lock. Only a refusal this confirming read returns is latched. A
+  replacement that a standby shows is confirmed the same way, from the
+  header admission first.
+
+The sample and the confirming transaction must reach the same server. A
+pool behind a pooler that balances across several servers does not give
+that guarantee.
 
 ### PostgreSQL spent outputs
 
