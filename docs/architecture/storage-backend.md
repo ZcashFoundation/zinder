@@ -1137,10 +1137,16 @@ status document and `disposition(AdmissionRole)`:
 | Decision | Actor's role | Other writer, reader, or owner | Inspector |
 | --- | --- | --- | --- |
 | Open | Opens. | Opens. | Reports. |
-| Pending work | Performs it. | Waits and assesses again. | Reports. |
-| Blocked: this process lacks the actor's space or inputs, or the schema of an unfinished rebuild | Refuses with the first unmet requirement. | Waits and assesses again. | Reports. |
+| Pending work | Performs it. | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
+| Blocked: this process lacks the actor's space or inputs, or the schema of an unfinished rebuild | Refuses with the first unmet requirement. | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
 | Awaiting a recorded step this binary cannot run | Refuses. | Waits and assesses again. A reader already serving the step's unchanged source keeps serving when the step is online. | Reports. |
 | Refused | Refuses. | Refuses. | Reports. |
+
+Only an open decision yields `Open`, and its `AdmittedSchema` is the
+admission the decision granted. While a PostgreSQL derived writer's
+rebuild is pending or blocked, the schema owner, with or without an owner
+job, gets `NoOwnerWork`: it finishes without opening the store, and the
+generation being built admits no role.
 
 A reader that is already serving calls
 `serving_reader_disposition(admitted)` when it assesses the store again,
@@ -1301,9 +1307,9 @@ resumed as unfinished, because a writer would build over state it cannot
 interpret.
 
 An owner whose binary an unfinished generation admits never provisions it
-again over the work in progress, and treats the store as open, because its
-own work is done. Only a binary built for exactly the unfinished
-generation's S builds it. An older binary that F still admits cannot write
+again over the work in progress. It gets `NoOwnerWork`, because its own
+work is done, and holds no admission to the generation. Only a binary built
+for exactly the unfinished generation's S builds it. An older binary that F still admits cannot write
 the target layout. As the actor it refuses with `REBUILD_REQUIRED` and
 `run_rebuild_schema`, the status document reports the work as blocked and
 names no command, and its readers wait. It still opens any READY store it

@@ -724,7 +724,7 @@ const fn in_progress(
 }
 
 /// A store the binary may use, bound to the engine whose assessment
-/// admitted it.
+/// admitted it. Only an [`AdmissionDecision::Open`] creates one.
 ///
 /// The caller then validates the inventory of [`Self::binary_schema`]
 /// strictly before decoding rows. When [`Self::store`] records a newer
@@ -1279,13 +1279,18 @@ pub enum AdmissionRole {
 /// What one process does with an assessment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Disposition {
-    /// Validate the admitted inventory and use the store. A PostgreSQL
-    /// schema owner has nothing to do, including while a derived store's
-    /// writer rebuilds the data of a schema the owner prepared, or while
-    /// that rebuild waits for a writer built for its schema.
+    /// Validate the admitted inventory and use the store. Only an
+    /// [`AdmissionDecision::Open`] admits a store, and this carries its
+    /// admission unchanged.
     Open(AdmittedSchema),
     /// Perform the work as its actor.
     Perform(SchemaWork),
+    /// The PostgreSQL schema owner has no work: a derived store's writer
+    /// owns the pending or blocked rebuild of a generation the owner already
+    /// provisioned. The owner job finishes without opening the store, and
+    /// `zinder migrate apply` has nothing to apply. Readers wait on that
+    /// writer.
+    NoOwnerWork,
     /// Stay unready, report the code, and assess again later.
     Wait(ReasonCode),
     /// Stop with the reason; retrying in this process cannot succeed.
@@ -1331,7 +1336,10 @@ impl SchemaAssessment {
 
     /// Returns what a process in `role` does. Only the actor performs work
     /// or refuses on its own shortfall, other roles wait only while the work
-    /// will admit them, and inspection never acts or waits.
+    /// will admit them, and inspection never acts or waits. Only an open
+    /// decision yields [`Disposition::Open`]; a PostgreSQL schema owner
+    /// beside a derived writer's pending or blocked rebuild gets
+    /// [`Disposition::NoOwnerWork`] instead.
     #[must_use]
     pub fn disposition(&self, role: AdmissionRole) -> Disposition {
         if role == AdmissionRole::Inspector {
@@ -1344,17 +1352,12 @@ impl SchemaAssessment {
             }
             AdmissionDecision::Pending {
                 actor: Actor::DerivedWriter,
-                work: SchemaWork::RebuildDerived(store),
+                ..
             }
             | AdmissionDecision::Blocked {
                 actor: Actor::DerivedWriter,
-                work: SchemaWork::RebuildDerived(store),
                 ..
-            } if role == AdmissionRole::SchemaOwner => Disposition::Open(AdmittedSchema {
-                engine: self.engine,
-                store: *store,
-                binary_schema: self.binary_schema,
-            }),
+            } if role == AdmissionRole::SchemaOwner => Disposition::NoOwnerWork,
             AdmissionDecision::Blocked { actor, work, .. } if actor.performed_by(role) => self
                 .decision
                 .actor_refusal()

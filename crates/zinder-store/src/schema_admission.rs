@@ -10,7 +10,8 @@
 //! same for every caller: a writer starting normally, a reader, the schema
 //! owner, a readiness probe, or `zinder migrate status`. It serializes as the
 //! status document, and [`SchemaAssessment::disposition`] says what one
-//! process in its [`AdmissionRole`] does. Deciding never changes the store.
+//! process in its [`AdmissionRole`] does. Only an open decision yields
+//! [`Disposition::Open`]. Deciding never changes the store.
 //!
 //! ```
 //! use zinder_core::Network;
@@ -80,6 +81,12 @@
 //! assert_eq!(
 //!     assessment.disposition(AdmissionRole::Reader),
 //!     Disposition::Wait(ReasonCode::RebuildRequired)
+//! );
+//! // The owner already provisioned the staged generation, so it has no
+//! // work and is admitted to nothing.
+//! assert_eq!(
+//!     assessment.disposition(AdmissionRole::SchemaOwner),
+//!     Disposition::NoOwnerWork
 //! );
 //! ```
 

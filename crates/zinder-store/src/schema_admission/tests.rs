@@ -103,6 +103,7 @@ fn refusal(disposition: &Disposition) -> Option<&RefusalReason> {
         Disposition::Refuse(reason) => Some(reason),
         Disposition::Open(_)
         | Disposition::Perform(_)
+        | Disposition::NoOwnerWork
         | Disposition::Wait(_)
         | Disposition::Report => None,
     }
@@ -636,10 +637,11 @@ fn assert_postgres_derived_rebuild(
         Disposition::Wait(ReasonCode::RebuildRequired),
         "no reader is admitted before the data is whole"
     );
-    let Disposition::Open(admitted) = prepared.disposition(AdmissionRole::SchemaOwner) else {
-        return Err("the owner has nothing left to do".to_owned());
-    };
-    assert_eq!(admitted.store(), target);
+    assert_eq!(
+        prepared.disposition(AdmissionRole::SchemaOwner),
+        Disposition::NoOwnerWork,
+        "the owner has nothing left to do and is admitted to nothing"
+    );
     assert!(json(&prepared)?.contains(concat!(
         r#""rebuild":{"state":"unfinished"}},"outcome":"pending","#,
         r#""code":"REBUILD_REQUIRED","actor":"derived_writer","command":null,"#,
@@ -740,10 +742,7 @@ fn assert_older_binary_waits_for_the_rebuild(
     );
     match (engine, assessment.disposition(AdmissionRole::SchemaOwner)) {
         (StoreEngine::RocksDb, Disposition::Refuse(refused)) => assert_eq!(refused, reason),
-        (StoreEngine::Postgres, Disposition::Open(admitted)) => {
-            assert_eq!(admitted.store(), target, "the owner has no work");
-            assert_eq!(admitted.binary_schema(), schema(1));
-        }
+        (StoreEngine::Postgres, Disposition::NoOwnerWork) => {}
         (_, other) => return Err(format!("{engine:?} schema owner: {other:?}")),
     }
     assert_eq!(
@@ -1995,9 +1994,7 @@ fn assert_superseded_writer_never_finishes(
         );
         match (engine, superseded.disposition(AdmissionRole::SchemaOwner)) {
             (StoreEngine::RocksDb, Disposition::Refuse(refused)) => assert_eq!(refused, reason),
-            (StoreEngine::Postgres, Disposition::Open(admitted)) => {
-                assert_eq!(admitted.store(), staged, "the owner's work is done");
-            }
+            (StoreEngine::Postgres, Disposition::NoOwnerWork) => {}
             (_, other) => return Err(format!("{engine:?} schema owner: {other:?}")),
         }
     }
@@ -2350,7 +2347,7 @@ fn rebuild_requirements_block_only_the_data_actor() -> TestResult {
                     match engine {
                         StoreEngine::RocksDb =>
                             owner == Disposition::Refuse(rebuild_shortfalls()[0].clone()),
-                        StoreEngine::Postgres => matches!(owner, Disposition::Open(_)),
+                        StoreEngine::Postgres => owner == Disposition::NoOwnerWork,
                     },
                     "{engine:?} owner: {owner:?}"
                 );
@@ -3512,6 +3509,261 @@ fn a_blocked_promotion_is_reported_and_refused_by_every_actor() -> TestResult {
             )),
             "{document}"
         );
+    }
+    Ok(())
+}
+
+/// Every observation of a derived store this module distinguishes: an empty
+/// location, and each active generation, READY or unfinished, alone or
+/// beside each staged generation.
+fn derived_observations(identity: StoreIdentity) -> TestResult<Vec<StoreObservation>> {
+    let headers = [
+        header(identity, 1, 1)?,
+        header(identity, 2, 1)?,
+        header(identity, 2, 2)?,
+        header(identity, 3, 2)?,
+    ];
+    let mut observations = vec![StoreObservation::new(StoreContents::Empty)];
+    for active in headers {
+        for active_generation in [ready(active), unfinished(active)] {
+            let alone = StoreObservation::from(active_generation);
+            observations.push(alone);
+            for staged in headers {
+                for staged_generation in [ready(staged), unfinished(staged)] {
+                    observations.push(alone.with_staged_generation(staged_generation));
+                }
+            }
+        }
+    }
+    Ok(observations)
+}
+
+/// Every context that assesses a derived store: each binary schema and
+/// floor, one that lacks the rebuild's inputs and space, and on PostgreSQL
+/// each of those with a configured owner job.
+fn derived_contexts(
+    engine: StoreEngine,
+    identity: StoreIdentity,
+) -> TestResult<Vec<AdmissionContext>> {
+    let mut contexts = Vec::new();
+    for binary in 1..=3 {
+        for floor in 1..=binary {
+            contexts.push(derived_context(engine, identity, binary, floor)?);
+        }
+        contexts.push(short_rebuild_context(engine, identity, binary)?);
+    }
+    if engine == StoreEngine::Postgres {
+        let with_job = contexts
+            .iter()
+            .cloned()
+            .map(AdmissionContext::with_owner_job)
+            .collect::<Vec<_>>();
+        contexts.extend(with_job);
+    }
+    Ok(contexts)
+}
+
+/// `Disposition::Open` is only ever an admission the decision granted.
+///
+/// No role, the PostgreSQL schema owner included, receives an
+/// `AdmittedSchema` for a store the decision did not open, so a caller that
+/// holds one may validate and use exactly that header.
+#[test]
+fn no_role_is_admitted_unless_the_decision_opens_the_store() -> TestResult {
+    let mut opened = 0_usize;
+    for engine in ENGINES {
+        for identity in DERIVED {
+            let observations = derived_observations(identity)?;
+            for context in derived_contexts(engine, identity)? {
+                for observation in &observations {
+                    let assessment = context.assess(*observation);
+                    for role in SERVING_ROLES {
+                        let Disposition::Open(admitted) = assessment.disposition(role) else {
+                            continue;
+                        };
+                        opened += 1;
+                        if assessment.decision() != &AdmissionDecision::Open(admitted) {
+                            return Err(format!(
+                                "{engine:?} {identity:?} {role:?} opened {admitted:?} under {:?} \
+                                 for {observation:?}",
+                                assessment.decision()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(opened > 0, "the observations include stores that open");
+    Ok(())
+}
+
+/// A derived store's rebuild that the data writer owns, as one role matrix
+/// case: what the writer does, and whether the rebuild is pending.
+struct DataWriterCase {
+    label: &'static str,
+    context: AdmissionContext,
+    observation: StoreObservation,
+    writer: Disposition,
+    work: SchemaWork,
+    pending: bool,
+}
+
+/// The data writer's pending and blocked rebuilds, of an unfinished active
+/// generation and of a staged one.
+fn data_writer_cases(
+    engine: StoreEngine,
+    identity: StoreIdentity,
+) -> TestResult<Vec<DataWriterCase>> {
+    let older = header(identity, 1, 1)?;
+    let target = header(identity, 2, 1)?;
+    let first = StoreObservation::from(unfinished(target));
+    let staged = staged_beside(older, target);
+    let superseded =
+        StoreObservation::from(unfinished(older)).with_staged_generation(unfinished(target));
+    let rebuild = SchemaWork::RebuildDerived(target);
+    let unfinished_rebuild = Disposition::Refuse(RefusalReason::RebuildUnfinished {
+        rebuild_schema: schema(2),
+    });
+    let shortfall = Disposition::Refuse(rebuild_shortfalls()[0].clone());
+    let case = |label, context, observation, writer: &Disposition, pending| DataWriterCase {
+        label,
+        context,
+        observation,
+        writer: writer.clone(),
+        work: rebuild.clone(),
+        pending,
+    };
+    let perform = Disposition::Perform(rebuild.clone());
+    Ok(vec![
+        case(
+            "pending first population",
+            derived_context(engine, identity, 2, 1)?,
+            first,
+            &perform,
+            true,
+        ),
+        case(
+            "pending staged rebuild",
+            derived_context(engine, identity, 2, 1)?,
+            staged,
+            &perform,
+            true,
+        ),
+        case(
+            "pending staged rebuild beside an unfinished active",
+            derived_context(engine, identity, 2, 1)?,
+            superseded,
+            &perform,
+            true,
+        ),
+        case(
+            "first population an older binary cannot write",
+            derived_context(engine, identity, 1, 1)?,
+            first,
+            &unfinished_rebuild,
+            false,
+        ),
+        case(
+            "staged rebuild an older binary cannot finish",
+            derived_context(engine, identity, 1, 1)?,
+            superseded,
+            &unfinished_rebuild,
+            false,
+        ),
+        case(
+            "first population short of inputs and space",
+            short_rebuild_context(engine, identity, 2)?,
+            first,
+            &shortfall,
+            false,
+        ),
+        case(
+            "staged rebuild short of inputs and space",
+            short_rebuild_context(engine, identity, 2)?,
+            staged,
+            &shortfall,
+            false,
+        ),
+    ])
+}
+
+/// While the data writer's rebuild is pending or blocked, every role keeps
+/// its part and no role is admitted to the store.
+///
+/// The writer performs or refuses, readers wait, inspection reports, and
+/// the status document names the writer and no command. On PostgreSQL the
+/// schema owner, with or without an owner job, has no work and holds no
+/// admission. On `RocksDB` the schema owner holds the writer's exclusive
+/// ownership, so it does exactly what the writer does.
+#[test]
+fn the_schema_owner_has_no_work_while_the_data_writer_rebuilds() -> TestResult {
+    for engine in ENGINES {
+        let (actor, actor_name) = data_writer(engine);
+        for identity in DERIVED {
+            for case in data_writer_cases(engine, identity)? {
+                let label = format!("{engine:?} {identity:?} {}", case.label);
+                let mut contexts = vec![case.context.clone()];
+                if engine == StoreEngine::Postgres {
+                    contexts.push(case.context.with_owner_job());
+                }
+                for context in contexts {
+                    let assessment = context.assess(case.observation);
+                    let rebuild_owner = match assessment.decision() {
+                        AdmissionDecision::Pending { actor, work } => Some((*actor, work, true)),
+                        AdmissionDecision::Blocked { actor, work, .. } => {
+                            Some((*actor, work, false))
+                        }
+                        AdmissionDecision::Open(_)
+                        | AdmissionDecision::AwaitingRecordedStep { .. }
+                        | AdmissionDecision::Refused(_) => None,
+                    };
+                    assert_eq!(
+                        rebuild_owner,
+                        Some((actor, &case.work, case.pending)),
+                        "{label}: {:?}",
+                        assessment.decision()
+                    );
+                    assert_eq!(
+                        assessment.code(),
+                        Some(ReasonCode::RebuildRequired),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        assessment.disposition(AdmissionRole::Writer),
+                        case.writer,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        assessment.disposition(AdmissionRole::Reader),
+                        Disposition::Wait(ReasonCode::RebuildRequired),
+                        "{label}"
+                    );
+                    let owner = match engine {
+                        StoreEngine::RocksDb => case.writer.clone(),
+                        StoreEngine::Postgres => Disposition::NoOwnerWork,
+                    };
+                    assert_eq!(
+                        assessment.disposition(AdmissionRole::SchemaOwner),
+                        owner,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        assessment.disposition(AdmissionRole::Inspector),
+                        Disposition::Report,
+                        "{label}"
+                    );
+                    let document = json(&assessment)?;
+                    let outcome = if case.pending { "pending" } else { "blocked" };
+                    assert!(
+                        document.contains(&format!(
+                            r#""outcome":"{outcome}","code":"REBUILD_REQUIRED","actor":"{actor_name}","command":null,"work":"rebuild_derived""#
+                        )),
+                        "{label}: {document}"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
