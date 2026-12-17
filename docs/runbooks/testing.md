@@ -323,7 +323,12 @@ them, so they must not depend on build-machine paths:
   them through the constants in `zinder_testkit::block_fixtures`. When a
   fixture drives a service's production code, gate it behind a testkit
   feature, such as `construction-fixture` or `nu8-serving-store`, and enable
-  that feature on the consumer's `zinder-testkit` dev-dependency.
+  that feature on the consumer's `zinder-testkit` dev-dependency. A plain data
+  fixture that `zinder-core` also reads lives outside every crate, in
+  `test-vectors/`, because a `zinder-testkit` dev-dependency would make
+  `zinder-core`'s own tests build the testkit's storage and node stack.
+  `zinder-core` includes it by path, and other crates read it through the
+  `zinder-testkit` constant, such as `PQ_UA_LOOKUP_VECTORS`.
 - Never include or read another crate's file by path, whether through
   `#[path]`, `include_str!`, or a path joined to `CARGO_MANIFEST_DIR`.
   In the `lint` job, `scripts/check-crate-file-boundary.py` repeats
@@ -391,7 +396,7 @@ and their `ci gate` result alone.
 | [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
 | `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra 8.0.0 |
-| `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Three Regtest scenarios share the outputs. |
+| `parity-compat` | The same PRs and changelog pushes, nightly, and manual runs | Builds Zinder and the benchmark tool, the nextest client archive, and the pinned CBB client in parallel. Four Regtest scenarios share the outputs, including the [differential parity suite](#differential-parity-suite) on the NU8 chain fixture. |
 | `darkside-macos` | Changes to the Darkside CLI, gRPC-Web fixtures, protocol crate, lockfile, or build tools, and manual runs | Exercises the CLI with native gRPC and gRPC-Web on Apple Silicon |
 | `binary-archives` | Selected ready PRs, nightly, manual runs, and build inputs on `main` | Checks four archives and the two native Linux images. The nightly run skips a commit already covered by a successful nightly run. Main pushes only warm missing caches. |
 | `build-images` | Docker and deployment inputs on ready PRs, build-base inputs on `main`, and manual runs | Exercises direct Dockerfile builds on PRs and manual runs. Main pushes only refresh the base layer. |
@@ -1228,7 +1233,7 @@ The Mainnet-only tests are
 ### Parity against a reference lightwalletd
 
 These tests compare `zinder-compat-lightwalletd` with the pinned
-`electriccoinco/lightwalletd` v0.6.3, both reading the same Regtest node. CI
+`electriccoinco/lightwalletd` v0.7.0, both reading the same Regtest node. CI
 mines the [Regtest through NU7](#regtest-through-nu7) chain to height 150, so
 the compared range crosses NU7. The tests compare only the fields that the
 [lightwalletd compatibility reference](../reference/lightwalletd-compatibility.md)
@@ -1243,7 +1248,7 @@ refuse `Ping`.
 ```bash
 scripts/mine-live-regtest.sh http://127.0.0.1:39232 150
 docker run -d --name lightwalletd-reference --network host \
-  docker.io/electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e \
+  docker.io/electriccoinco/lightwalletd:v0.7.0@sha256:7b85f1503cccbe3f20715f13252b540fe7e411f359c590f84ee93e7047edbbfe \
   --grpc-bind-addr 0.0.0.0:9088 \
   --rpchost 127.0.0.1 --rpcport 39232 --rpcuser zebra --rpcpassword zebra \
   --no-tls-very-insecure --data-dir /tmp/lwd --log-file /dev/stdout
@@ -1317,6 +1322,105 @@ runs one client per listener. Each client requests the last three blocks and
 the tree state one block below the fixed tip. The smoke requires both calls
 to succeed, every client to connect, and the range probe to succeed. CI dumps
 the JSON reports on failure. Timing is recorded without a latency threshold.
+
+### Differential parity suite
+
+`live::lightwalletd_differential` has one test per method: `GetBlock`,
+`GetBlockRange`, `GetMempoolTx`, `GetTaddressTxids`,
+`GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
+`GetAddressUtxos`, `GetAddressUtxosStream`, and the `GetLightdInfo` network
+label and post-quantum capability flags. Each test sends the same requests to
+both servers and compares everything a wallet observes: every decoded field,
+message order, how a stream ends, and status codes. It logs a `PASS`, `FAIL`,
+or `KNOWN` line per case. A failing case names the first unexpected differing
+field, such as `Stream.messages[3].vtx[0].pq_vout[1]`. A call that does not
+finish within 30 seconds fails its case, keeping the stream messages that
+arrived. Each test has a 120-second comparison budget, after which its
+remaining calls time out at once so it can report every case. The `ci-live`
+profile gives these tests 180 seconds and no retries.
+
+The requests come from the chain the node serves: the blocks around every
+upgrade activation, the tip by height and by hash, a future height, ranges
+under every pool selection including unknown and invalid pool values, and
+post-quantum lookup strings with and without metadata, and malformed addresses
+from `test-vectors/pq_ua_lookup_vectors.json`. On the NU8
+chain fixture, the suite also selects blocks by transaction shape: mixed
+legacy and post-quantum transactions, post-quantum-only inputs, ZIP 233 NSM
+bundles, and lockbox deposits, and queries every fixture address.
+
+`GetMempoolTx` compares a mempool that holds transactions both servers list.
+Through NU7 the test signs a spend of a mature output of the parity
+transparent address and sends it through Zinder. On the NU8 chain fixture the
+mempool holds the version 7 transactions of the fixture's last block, which
+the loader leaves pending: a post-quantum-only transaction, a legacy spend
+with a post-quantum output, and a ZIP 233 NSM bundle. Exclusion requests are
+made from the pending txids.
+
+`KNOWN_DIVERGENCES` in the test source lists each current difference, either
+as deliberate, with the section of the
+[compatibility reference](../reference/lightwalletd-compatibility.md) that
+states it, or as a gap, with the issue that fixes it. Each entry also lists
+the fields its cases may differ in, with how each side's value starts. A case
+the entry covers logs `KNOWN` when it differs only in those fields, and
+`FAIL` on any other difference. The suite fails when every case of an entry
+matches the reference, so a fix removes its entry in the same change, and when
+an entry covers no case.
+
+With the servers from the steps above, run:
+
+```bash
+ZINDER_TEST_LIVE=1 \
+  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
+  ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
+  ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+    --success-output final -E 'test(/^live::lightwalletd_differential::/)'
+```
+
+For the NU8 leg, start Zebra 8.0.0 with empty state as in step 1 of
+[NU8 Regtest verification](#nu8-regtest-verification), but serve JSON-RPC on
+port 39232 so the reference command above reaches it. Load the fixture with
+the last block pending instead of mining, which stops at height 132 with that
+block's transactions in the mempool. Start the reference as above, then start
+Zinder at that tip with the release binaries and the `ZINDER_NODE__*`
+settings exported above, and run the mempool test:
+
+```bash
+docker run -d --name zebra-nu8-regtest \
+  -p 127.0.0.1:39232:39232 \
+  -v "$PWD/deploy/zebra/regtest-nu8.toml:/etc/zebrad/zebrad.toml:ro" \
+  -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+  -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
+  -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
+  -e ZEBRA_MINING__MINER_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  docker.io/zfnd/zebra:8.0.0@sha256:f067b780eb416e7cfd0b0e36f9c84a690e396e6c6a9959431a2f479ef4564571
+NU8_FIXTURE_PENDING_LAST_BLOCK=1 scripts/load-nu8-regtest-chain.sh http://127.0.0.1:39232
+REGTEST_NODE_RPC_URL=http://127.0.0.1:39232 scripts/start-parity-zinder.sh
+ZINDER_TEST_LIVE=1 \
+  ZINDER_NETWORK=zcash-regtest \
+  ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
+  ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
+  ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
+  cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+    --success-output final -E 'test(get_mempool_tx_matches_reference)'
+```
+
+Then stop Zinder, delete its stores, mine the pending block, and start Zinder
+again at height 133:
+
+```bash
+kill $(grep -oE '[0-9]+' .tmp/parity.pids)
+rm -rf .tmp/parity-store .tmp/parity-wallet-store \
+  .tmp/parity-secondary-compat-canonical .tmp/parity-secondary-compat-wallet
+curl -fsS -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"generate","params":[1]}' http://127.0.0.1:39232
+REGTEST_NODE_RPC_URL=http://127.0.0.1:39232 scripts/start-parity-zinder.sh
+```
+
+When the reference logs `Waiting for block: 134`, run the other tests with
+the command above and the filter
+`'test(/^live::lightwalletd_differential::/) and not test(get_mempool_tx_matches_reference)'`.
 
 ## Specialized procedures
 

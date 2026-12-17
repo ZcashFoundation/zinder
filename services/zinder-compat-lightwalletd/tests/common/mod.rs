@@ -5,6 +5,7 @@ pub(crate) mod canonical_control;
 pub(crate) use canonical_control::{MutableCanonicalControl, writer_status_for_fence};
 
 pub(crate) mod wallet_handshake;
+pub(crate) mod wire_diff;
 
 /// The production mempool surface over the Regtest ingest control at
 /// `endpoint`, admitted as the compatibility runtime admits it.

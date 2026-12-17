@@ -100,8 +100,9 @@ See [Publish the documentation](publishing-the-docs-site.md) for a local preview
 | --- | --- |
 | [capture-zakura-shielded-fixtures.sh](capture-zakura-shielded-fixtures.sh) | Captures deterministic shielded Regtest fixtures from a live Zakura node |
 | [generate-live-indexer-tls.sh](generate-live-indexer-tls.sh) | Generates ephemeral local TLS certificates for live node/indexer testing |
-| [load-nu8-regtest-chain.sh](load-nu8-regtest-chain.sh) | Loads the NU8 Regtest chain fixture into a fresh node on its schedule, replaying the transactions from NU8 onward at their original heights |
+| [load-nu8-regtest-chain.sh](load-nu8-regtest-chain.sh) | Loads the NU8 Regtest chain fixture into a fresh node on its schedule, replaying the transactions from NU8 onward at their original heights, optionally leaving the last block's transactions pending |
 | [mine-live-regtest.sh](mine-live-regtest.sh) | Advances blocks on a live Regtest Zebra or Zakura stack |
+| [start-parity-zinder.sh](start-parity-zinder.sh) | Builds fixed-fence Zinder stores at a Regtest node's tip and starts ingest and the compat server for the `parity-compat` workflow |
 | [observability-smoke.sh](observability-smoke.sh) | Smoke-tests Prometheus scrape targets, Grafana dashboards, and alert rules |
 | [prepare-wallet-tls-smoke.py](prepare-wallet-tls-smoke.py) | Prepares local NGINX TLS config and smoke checks for wallet endpoints |
 | [report-publication-delay.py](report-publication-delay.py) | Measures block-tip to served-epoch publication delay across streams and readers |

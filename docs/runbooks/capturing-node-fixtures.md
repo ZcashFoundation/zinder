@@ -133,7 +133,7 @@ lists the version group and refusal rules.
    transaction header and bundle layout.
 4. If the receiver encoding changes, update
    `crates/zinder-core/src/wire/post_quantum_lookup.rs`,
-   `crates/zinder-core/tests/fixtures/pq_ua_lookup_vectors.json`, and
+   `test-vectors/pq_ua_lookup_vectors.json`, and
    `crates/zinder-core/tests/integration/post_quantum_lookup.rs`.
 5. Run the fixture consumers.
 
