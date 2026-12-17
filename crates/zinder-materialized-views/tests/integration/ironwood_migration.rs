@@ -1,6 +1,7 @@
 //! Ironwood-migration consumer: cumulative pool totals and per-migration rows.
 
 use std::path::Path;
+use zinder_core::Network;
 
 use eyre::{Result, eyre};
 use rust_rocksdb::WriteBatch;
@@ -23,6 +24,7 @@ fn open_store(path: &Path) -> Result<MaterializedViewStore> {
     Ok(MaterializedViewStore::open(
         path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: TEST_CONSUMERS,
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

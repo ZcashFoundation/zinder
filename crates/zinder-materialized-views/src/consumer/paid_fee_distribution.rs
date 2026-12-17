@@ -585,6 +585,7 @@ mod tests {
         error::Error,
         sync::Arc,
     };
+    use zinder_core::Network;
 
     use rust_rocksdb::WriteBatch;
     use tempfile::tempdir;
@@ -759,6 +760,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[PAID_FEE_DISTRIBUTION_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,

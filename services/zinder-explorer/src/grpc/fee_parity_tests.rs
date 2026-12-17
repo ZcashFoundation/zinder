@@ -331,6 +331,7 @@ fn assert_view_fees(
     let store = MaterializedViewStore::open(
         tempdir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: &[TRANSACTION_FEES_SCHEMA, PAID_FEE_DISTRIBUTION_SCHEMA],
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

@@ -245,6 +245,7 @@ async fn admit_stores(
     let reorg_policy = canonical.reorg_policy();
     let materialized_view_store = open_primary_materialized_view_store(
         &config.storage_path,
+        config.network,
         config.materialized_view_rocksdb_budget,
         reorg_policy,
     )

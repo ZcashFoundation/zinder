@@ -1534,6 +1534,7 @@ fn replay_write_hook(
         let primary = MaterializedViewStore::open(
             &primary_path,
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -1562,6 +1563,7 @@ fn backfill_write_hook(
         let primary = MaterializedViewStore::open(
             &primary_path,
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -2009,6 +2011,7 @@ fn replay_stop_hook(
         let primary = MaterializedViewStore::open(
             &primary_path,
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -2304,6 +2307,7 @@ async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Res
         let primary = MaterializedViewStore::open(
             tempdir.path().join("mv-primary"),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -2411,6 +2415,7 @@ fn views_with_history_at_epoch(
         let primary = MaterializedViewStore::open(
             tempdir.path().join("mv-primary"),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -2656,6 +2661,7 @@ fn open_seeded_materialized_view_store(
     let primary = MaterializedViewStore::open(
         &primary_path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -2691,6 +2697,7 @@ fn open_seeded_materialized_view_store(
         &primary_path,
         &secondary_path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),

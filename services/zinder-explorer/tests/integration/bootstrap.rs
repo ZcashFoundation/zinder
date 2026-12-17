@@ -747,6 +747,7 @@ fn seeded_reorg_history_materialized_view_store(
     let primary_materialized_view_store =
         zinder_materializer::open_primary_materialized_view_store(
             canonical_path,
+            Network::ZcashRegtest,
             zinder_store::RocksDbResourceBudget::for_local_tests(),
             zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
         )?;
@@ -761,6 +762,7 @@ fn seeded_reorg_history_materialized_view_store(
         MaterializedViewStore::path_for_canonical(canonical_path),
         materialized_view_secondary_tempdir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -945,6 +947,7 @@ fn seeded_block_summary_materialized_view_store_with_transaction_ids(
     let primary_store = MaterializedViewStore::open(
         &primary_path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -957,6 +960,7 @@ fn seeded_block_summary_materialized_view_store_with_transaction_ids(
         &primary_path,
         &secondary_path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -1042,6 +1046,7 @@ fn reopen_seeded_primary(seeded: &SeededMaterializedViewStore) -> Result<Materia
     Ok(MaterializedViewStore::open(
         seeded.tempdir.path().join("materialized-view-primary"),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -1200,7 +1205,7 @@ async fn empty_count_windows_report_local_absence_when_the_wallet_is_unreachable
         directory.path(),
         MaterializedViewStoreOptions {
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         },
     )?;
     // Reserve a port without listening on it so every wallet dial is refused.
@@ -1488,6 +1493,7 @@ fn seeded_deltas_materialized_view_store(
     let primary_store = MaterializedViewStore::open(
         &primary_path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
@@ -1500,6 +1506,7 @@ fn seeded_deltas_materialized_view_store(
         &primary_path,
         &secondary_path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),

@@ -520,6 +520,7 @@ pub enum ConventionalFeeDistributionConsumerError {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use zinder_core::Network;
 
     use rust_rocksdb::WriteBatch;
     use tempfile::tempdir;
@@ -622,6 +623,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,

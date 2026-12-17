@@ -377,7 +377,7 @@ async fn the_explorer_serves_its_canonical_methods_with_a_view_store_it_refuses(
         MaterializedViewStore::path_for_canonical(canonical.canonical_primary_path()),
         MaterializedViewStoreOptions {
             consumers: &[BLOCK_SUMMARY_SCHEMA],
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         },
     )?);
     let ops_addr = allocate_free_port()?;
@@ -552,7 +552,7 @@ async fn the_explorer_stays_ready_without_views_attaches_them_late_and_survives_
         // without a restart.
         let writer = MaterializedViewStore::open_explorer_views(
             &view_path,
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
         poll_until(&mut child, "the late view attachment", || async {
             explorer_server_info(explorer_addr)

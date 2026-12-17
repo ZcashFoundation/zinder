@@ -1,4 +1,5 @@
 use std::error::Error;
+use zinder_core::Network;
 
 use rust_rocksdb::WriteBatch;
 use tempfile::tempdir;
@@ -49,6 +50,7 @@ fn open_store() -> TestResult<(tempfile::TempDir, MaterializedViewStore)> {
     let store = MaterializedViewStore::open(
         tempdir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: &[VALUE_POOL_BALANCE_HISTORY_SCHEMA],
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -275,6 +277,7 @@ fn historical_and_live_tail_coverage_are_independent_atomic_and_restartable() ->
     let reopened = MaterializedViewStore::open(
         tempdir.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: &[VALUE_POOL_BALANCE_HISTORY_SCHEMA],
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use thiserror::Error;
 use zinder_core::{
-    BlockHeight, TransparentSpendFact,
+    BlockHeight, Network, TransparentSpendFact,
     wire::{encode_height_key_ascending, encode_outpoint_key},
 };
 use zinder_materialized_views::{
@@ -21,7 +21,7 @@ pub enum MaterializedViewFixtureError {
     Store(#[from] zinder_materialized_views::MaterializedViewStoreError),
 }
 
-/// Opens the materialized-view primary paired with `canonical_path` for tests.
+/// Opens the Regtest materialized-view primary paired with `canonical_path` for tests.
 ///
 /// Production processes use `zinder-ingest` as the materialized-view writer. Tests that
 /// construct canonical rows directly use this helper to keep the paired materialized-view
@@ -36,6 +36,7 @@ pub fn open_test_materialized_view_store_for_canonical(
     Ok(MaterializedViewStore::open(
         MaterializedViewStore::path_for_canonical(canonical_path),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
-use zinder_store::MempoolDecodeError;
+use zinder_store::{MempoolDecodeError, header_admission::HeaderAdmissionError};
 
 use crate::consumer::MaterializedViewConsumerError;
 
@@ -151,15 +151,14 @@ pub enum MaterializedViewStoreError {
         /// Staged materialized-view tip height.
         tip_height: u32,
     },
-    /// Persisted store-format version is incompatible with the running binary.
-    #[error(
-        "materialized-view store format version mismatch: persisted={persisted}, running={running}"
-    )]
-    SchemaMismatch {
-        /// Store-format version persisted on disk.
-        persisted: u16,
-        /// Store-format version the running binary expects.
-        running: u16,
+    /// The store's header does not admit this binary, network, or role.
+    #[error(transparent)]
+    SchemaAdmission(#[from] HeaderAdmissionError),
+    /// No finished store exists at the path yet.
+    #[error("no materialized-view store is ready at {path:?}")]
+    StoreNotReady {
+        /// Configured store path.
+        path: PathBuf,
     },
     /// The store's durable consumer identities differ from this release's
     /// bundled Explorer view manifest.
@@ -318,20 +317,22 @@ impl MaterializedViewStoreError {
     /// Returns whether the failure can heal on retry: storage I/O, an open, or
     /// a canonical secondary read, rather than a refusal of the data itself.
     #[must_use]
-    pub const fn may_heal_on_retry(&self) -> bool {
+    pub fn may_heal_on_retry(&self) -> bool {
         match self {
             Self::Open { .. }
             | Self::Operation { .. }
             | Self::ConsumerOperation { .. }
             | Self::Checkpoint { .. }
             | Self::CanonicalSecondary { .. }
+            | Self::StoreNotReady { .. }
             | Self::CatchUpStalled => true,
+            Self::SchemaAdmission(HeaderAdmissionError::Location(error)) => error.is_transient(),
             Self::InvalidOptions { .. }
             | Self::ConsumerColumnFamilyConflict { .. }
             | Self::UndeclaredHeightUndoIndex { .. }
             | Self::Decode { .. }
             | Self::InvalidMaterializedViewCoverage { .. }
-            | Self::SchemaMismatch { .. }
+            | Self::SchemaAdmission(_)
             | Self::ExplorerViewManifestRequiresFreshStore
             | Self::ConsumerNotSelected { .. }
             | Self::ConsumerSchemaMismatch { .. }
