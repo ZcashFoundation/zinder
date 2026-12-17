@@ -776,6 +776,11 @@ fn a_live_tail_reopen_keeps_the_admitted_header_or_refuses() -> TestResult {
         .db
         .put(STORE_HEADER_KEY, canonical_header(2, 1)?)?;
     writer.bounded_open.db.flush()?;
+    // The flush can schedule a background compaction that appends to the
+    // manifest after `flush` returns, and an open that overlaps it reports
+    // the store changed instead of assessing the header. Closing the writer
+    // waits for that work, so the reopen reads one settled store.
+    drop(writer);
     let reopened = reader.reopen_after_missing_live_tail(height);
     assert!(
         matches!(&reopened, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
