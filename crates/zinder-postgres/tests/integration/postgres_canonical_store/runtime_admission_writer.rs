@@ -4,7 +4,8 @@
 //! Each fixture provisions a candidate store as
 //! [`super::runtime_admission`] does. The owner is the test's own SQL under
 //! the owner contract: one transaction takes the writer fence row, ends the
-//! canonical and mempool terms, and then records its step or work.
+//! canonical and mempool terms, takes the header table before a blocking
+//! step, and then records its step or work.
 
 use std::time::Duration;
 
@@ -25,8 +26,10 @@ use super::runtime_admission::{
 };
 use super::{PostgresTestEnv, make_mempool_entry, wait_for_lock_waiter};
 
-/// An unfinished blocking step from the fixture's schema 1 to 2.
-const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations \
+/// An unfinished blocking step from the fixture's schema 1 to 2, recorded
+/// under the header table after the owner ended both writer terms.
+const RECORD_BLOCKING_STEP: &str = "LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE; \
+     INSERT INTO {schema}.schema_migrations \
      (from_schema, to_schema, compat_floor, step_checksum) \
      VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'))";
 
@@ -157,18 +160,23 @@ async fn fence_term(env: &PostgresTestEnv) -> Result<i64> {
         .await
 }
 
-/// Requires the fence to still show the builder's lease, ended at `term`,
-/// so no claim committed since the owner's.
-async fn assert_owner_holds_ended_term(env: &PostgresTestEnv, term: i64, case: &str) -> Result<()> {
+/// Requires the fence to show `owner_id`'s lease, ended at `term`, so no
+/// claim committed since the owner's.
+async fn assert_fence_ended(
+    env: &PostgresTestEnv,
+    owner_id: &str,
+    term: i64,
+    case: &str,
+) -> Result<()> {
     assert_eq!(
         env.count_query(&format!(
             "SELECT count(*) FROM {{schema}}.canonical_writer_fence \
-             WHERE owner_id = 'builder' AND lease_term = {term} \
+             WHERE owner_id = '{owner_id}' AND lease_term = {term} \
                AND lease_expires_at < clock_timestamp()"
         ))
         .await?,
         1,
-        "{case}: a claim committed"
+        "{case}: the fence does not show {owner_id}'s lease ended at term {term}"
     );
     Ok(())
 }
@@ -195,7 +203,7 @@ async fn a_dropped_candidate_claim_leaves_the_same_configuration_retryable() -> 
         let mut owner = OwnerSession::connect(&env).await?;
         let (txn, _) = owner.begin(END_LEASE_TERM).await?;
         txn.commit().await?;
-        assert_owner_holds_ended_term(&env, term + 1, &format!("{stall:?}")).await?;
+        assert_fence_ended(&env, "builder", term + 1, &format!("{stall:?}")).await?;
 
         let writer = open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
@@ -241,7 +249,7 @@ async fn a_required_table_moved_after_preflight_rolls_back_the_claim() -> Result
         ),
         Ok(_) => return Err(eyre!("a claim without a required table opened the writer")),
     }
-    assert_owner_holds_ended_term(&env, term + 1, "after the moved table").await?;
+    assert_fence_ended(&env, "builder", term + 1, "after the moved table").await?;
 
     // With a step recorded beside the move, the recheck rolls back first.
     let (txn, _) = owner
@@ -258,7 +266,7 @@ async fn a_required_table_moved_after_preflight_rolls_back_the_claim() -> Result
     .await?;
     txn.commit().await?;
     assert_claim_rolled_back(tokio::time::timeout(WAIT, opening).await??.map(drop))?;
-    assert_owner_holds_ended_term(&env, term + 3, "after the recorded step").await?;
+    assert_fence_ended(&env, "builder", term + 3, "after the recorded step").await?;
     assert_opens_fail_unchanged(
         &env,
         Expected::Waits(ReasonCode::MigrationInProgress),
@@ -427,6 +435,95 @@ async fn mempool_work_racing_the_owner_fails_after_it_commits() -> Result<()> {
     );
     assert_eq!(mempool_writer_term(&env).await?, term_before + 1);
     drop(writer);
+    owner.close();
+    env.cleanup().await
+}
+
+/// The owner's lock order cannot deadlock with a claim in its recheck.
+///
+/// A claim holds the fence row while its recheck waits for the header
+/// table. An owner that takes the fence row first waits for the claim and
+/// then ends its term. An owner that took the header table first would wait
+/// for the fence row the claim holds while the claim waits for it, and
+/// PostgreSQL aborts one of them.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_owner_lock_order_never_deadlocks_with_a_claim_in_its_recheck() -> Result<()> {
+    const LOCK_HEADER: &str = "LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE";
+    const HOLD_FENCE: &str =
+        "SELECT 1 FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE";
+    let env = candidate_store("rt_writer_lock_order").await?;
+    let config = env.candidate_writer_config("candidate");
+    let term = fence_term(&env).await?;
+    let mut gate = OwnerSession::connect(&env).await?;
+    let mut blocker = OwnerSession::connect(&env).await?;
+    let mut owner = OwnerSession::connect(&env).await?;
+
+    // The gate holds the claim after its preflight while the blocker takes
+    // the header table, so the claim then holds the fence row and waits in
+    // its recheck.
+    let (gate_txn, gate_pid) = gate.begin(HOLD_FENCE).await?;
+    let opening = spawn_open(config.clone());
+    wait_for_lock_waiter(&gate_txn, gate_pid).await?;
+    let (blocker_txn, blocker_pid) = blocker.begin(LOCK_HEADER).await?;
+    gate_txn.rollback().await?;
+    wait_for_lock_waiter(&blocker_txn, blocker_pid).await?;
+
+    // The owner in the contract's order waits behind the claim, which
+    // commits once the blocker ends; the owner then ends its term.
+    let (owner_txn, _) = owner.begin("SET LOCAL lock_timeout = '30s'").await?;
+    let owner_sql = schema_sql(&env, &format!("{END_LEASE_TERM}; {RECORD_BLOCKING_STEP}"));
+    let (in_order, released) = tokio::join!(
+        async {
+            owner_txn.batch_execute(&owner_sql).await?;
+            owner_txn.commit().await
+        },
+        async {
+            wait_for_lock_waiters(&blocker_txn, blocker_pid, 2).await?;
+            blocker_txn.rollback().await.map_err(eyre::Report::from)
+        }
+    );
+    released?;
+    in_order.map_err(|error| eyre!("the owner in the contract's order failed: {error}"))?;
+    let writer = tokio::time::timeout(WAIT, opening)
+        .await??
+        .map_err(|error| eyre!("the claim ahead of the owner did not open: {error:?}"))?;
+    assert_fence_ended(&env, "candidate", term + 2, "the claim ahead of the owner").await?;
+    drop(writer);
+    assert_opens_fail_unchanged(
+        &env,
+        Expected::Waits(ReasonCode::MigrationInProgress),
+        "after the owner's step",
+    )
+    .await?;
+
+    // Finish the step, then show the reverse order deadlocks.
+    env.execute_sql(
+        "UPDATE {schema}.schema_migrations SET finished_at = now(); \
+         UPDATE {schema}.store_header SET schema_version = 2",
+    )
+    .await?;
+    let (gate_txn, gate_pid) = gate.begin(HOLD_FENCE).await?;
+    let opening = spawn_open(config);
+    wait_for_lock_waiter(&gate_txn, gate_pid).await?;
+    let (owner_txn, owner_pid) = owner.begin(LOCK_HEADER).await?;
+    gate_txn.rollback().await?;
+    wait_for_lock_waiter(&owner_txn, owner_pid).await?;
+    let reversed = owner_txn
+        .batch_execute(&schema_sql(&env, END_LEASE_TERM))
+        .await;
+    let owner_deadlocked = reversed.as_ref().is_err_and(|error| {
+        error.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
+    });
+    drop(owner_txn);
+    let opened = tokio::time::timeout(WAIT, opening).await??.map(drop);
+    assert!(
+        owner_deadlocked || opened.is_err(),
+        "an owner holding the header table before the fence row did not conflict \
+         with the claim: owner {reversed:?}, claim {opened:?}"
+    );
+    gate.close();
+    blocker.close();
     owner.close();
     env.cleanup().await
 }

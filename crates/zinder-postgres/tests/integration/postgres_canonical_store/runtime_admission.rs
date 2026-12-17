@@ -475,6 +475,9 @@ async fn a_step_recorded_under_the_fence_after_preflight_rolls_back_the_claim() 
 /// What a schema owner's transaction runs first, under the contract: it
 /// takes the writer fence row and ends the writer's lease term, then ends
 /// the mempool writer's term and withdraws its certification.
+///
+/// An owner that records a blocking step takes the header table only after
+/// both rows.
 pub(super) const END_LEASE_TERM: &str = "UPDATE {schema}.canonical_writer_fence \
      SET lease_term = lease_term + 1, \
          lease_expires_at = clock_timestamp() - interval '1 millisecond' \
@@ -721,7 +724,9 @@ async fn concurrent_refreshes_keep_the_newest_admission() -> Result<()> {
     let reader = std::sync::Arc::new(env.open_candidate_reader().await?);
     let mut owner = OwnerSession::connect(&env).await?;
     let (txn, pid) = owner
-        .begin("LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE")
+        .begin(&format!(
+            "{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header IN ACCESS EXCLUSIVE MODE"
+        ))
         .await?;
     let refresh = |reader: std::sync::Arc<PostgresCanonicalReader>| {
         tokio::spawn(async move { reader.refresh_snapshot().await.map(drop) })

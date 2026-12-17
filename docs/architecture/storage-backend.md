@@ -2324,15 +2324,23 @@ retry with the same configuration observes the fence again. Then
 `open_ready` validates the 0.x inventory as the admitted format.
 
 This binds the admission to the fence only when the owner keeps one rule. A
-transaction that records a blocking step or changes the header first takes
-the fence row and ends both writer terms in that transaction. It advances
-`lease_term` and expires the canonical lease, then advances the mempool
-`writer_term`, expires its heartbeat, and withdraws its tip certification.
+transaction that records a blocking step or changes the header ends both
+writer terms in that transaction, and takes its locks in this order:
+
+1. The fence row. The owner advances `lease_term` and expires the canonical
+   lease.
+2. The mempool writer row. The owner advances the mempool `writer_term`,
+   expires its heartbeat, and withdraws its tip certification.
+3. When it records a blocking step, `store_header` `ACCESS EXCLUSIVE`, as
+   the candidate reader below requires. Only then does it record the step.
+
 Mempool writes and heartbeats check only the mempool term, so ending the
 canonical term alone leaves the active mempool writer writing and certified.
-The owner takes the two rows in the order a mempool lease acquisition does,
-the fence row first; a mempool write or heartbeat takes only the mempool
-row.
+The order matches every writer's: a mempool lease acquisition takes the
+fence row before the mempool row, a mempool write or heartbeat takes only
+the mempool row, and a candidate claim holds the fence row while its recheck
+locks `store_header` `ACCESS SHARE`. An owner that took the header before
+the fence row would deadlock with such a claim.
 
 The owner's transaction thereby orders every writer against its blocking
 work. Writer work that committed before the owner took a row is visible to
@@ -2386,10 +2394,11 @@ unfinished, a refresh and every retained snapshot read return
 recorded, and after a refresh has already waited.
 
 The lock binds a reader's transaction to the owner only when the owner
-keeps this rule. A transaction that records a blocking step first takes
-`store_header` `ACCESS EXCLUSIVE`, in the same transaction that ends the
-writer's lease term. That lock conflicts with every reader's
-`ACCESS SHARE`, which gives two guarantees:
+keeps the rule above. A transaction that records a blocking step takes
+`store_header` `ACCESS EXCLUSIVE` after the fence and mempool writer rows,
+in the transaction that ends both writer terms, and before it records the
+step. That lock conflicts with every reader's `ACCESS SHARE`, which gives
+two guarantees:
 
 - The owner waits for every reader transaction already admitted. Those
   readers finish on the state they admitted before the step commits.

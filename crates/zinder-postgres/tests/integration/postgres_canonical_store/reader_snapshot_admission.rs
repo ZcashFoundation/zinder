@@ -8,8 +8,9 @@
 //! Each fixture builds a READY store with the real builder and adds the
 //! owner's header table and ledger with its own SQL, as 1.x owner
 //! provisioning would. An owner transaction that records a blocking step
-//! takes the header table `ACCESS EXCLUSIVE` first, as the storage
-//! architecture requires.
+//! takes the writer fence row and the mempool writer row, ending both
+//! writer terms, and then the header table `ACCESS EXCLUSIVE`, in the order
+//! the storage architecture requires.
 
 use zinder_postgres::PostgresCanonicalSnapshot;
 use zinder_store::schema_admission::ReasonCode;
@@ -17,6 +18,7 @@ use zinder_store::schema_admission::ReasonCode;
 use super::replica_admission::{
     ProxiedReader, connect, refresh_after_switch, wait_for_pause, wait_for_replay,
 };
+use super::runtime_admission::END_LEASE_TERM;
 use super::*;
 
 const NETWORK: Network = Network::ZcashRegtest;
@@ -43,9 +45,12 @@ const OWNER_PROVISIONING: &str = "CREATE TABLE {schema}.store_header (
     );
     INSERT INTO {schema}.store_header VALUES (1, 'canonical', 'zcash-regtest', 1, 1);";
 
-/// Takes the header table the way an owner must before it records a
-/// blocking step.
-const LOCK_HEADER: &str = "LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE";
+/// What an owner runs before it records a blocking step: it ends both
+/// writer terms under the fence and mempool writer rows, and then takes
+/// the header table, in that order.
+fn lock_header() -> String {
+    format!("{END_LEASE_TERM}; LOCK TABLE {{schema}}.store_header IN ACCESS EXCLUSIVE MODE")
+}
 
 /// Records an unfinished blocking step from schema 1 to 2.
 const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations \
@@ -176,7 +181,7 @@ async fn a_retained_snapshot_waits_on_a_blocking_step_recorded_after_it_was_issu
     let (reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
     assert_reads_serve(&snapshot, "before the step").await?;
 
-    env.execute_sql(&format!("{LOCK_HEADER}; {RECORD_BLOCKING_STEP}"))
+    env.execute_sql(&format!("{}; {RECORD_BLOCKING_STEP}", lock_header()))
         .await?;
     assert_reads_wait(&snapshot, "blocking step").await?;
     let refreshed = reader.refresh_snapshot().await.map(drop);
@@ -219,7 +224,7 @@ async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Res
     let reader = Arc::new(reader);
     let mut owner = Owner::connect(&env).await?;
     for path in READ_PATHS {
-        let (txn, pid) = owner.begin(LOCK_HEADER).await?;
+        let (txn, pid) = owner.begin(&lock_header()).await?;
         let queued = snapshot.clone();
         let read = tokio::spawn(async move { path.read(&queued).await });
         wait_for_lock_waiter(&txn, pid).await?;
@@ -237,7 +242,7 @@ async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Res
     }
 
     // A refresh queued the same way waits on the step too.
-    let (txn, pid) = owner.begin(LOCK_HEADER).await?;
+    let (txn, pid) = owner.begin(&lock_header()).await?;
     let refreshing = Arc::clone(&reader);
     let refresh = tokio::spawn(async move { refreshing.refresh_snapshot().await.map(drop) });
     wait_for_lock_waiter(&txn, pid).await?;
@@ -276,7 +281,7 @@ async fn an_owner_waits_for_an_admitted_read_still_in_flight() -> Result<()> {
 
     let (txn, _) = owner.begin("SET LOCAL lock_timeout = '300ms'").await?;
     let taken = txn
-        .batch_execute(&LOCK_HEADER.replace("{schema}", &env.schema_name))
+        .batch_execute(&lock_header().replace("{schema}", &env.schema_name))
         .await;
     let Err(error) = taken else {
         return Err(eyre!(
@@ -296,7 +301,7 @@ async fn an_owner_waits_for_an_admitted_read_still_in_flight() -> Result<()> {
 
     let (txn, _) = owner.begin("SET LOCAL lock_timeout = '5s'").await?;
     txn.batch_execute(
-        &format!("{LOCK_HEADER}; {RECORD_BLOCKING_STEP}").replace("{schema}", &env.schema_name),
+        &format!("{}; {RECORD_BLOCKING_STEP}", lock_header()).replace("{schema}", &env.schema_name),
     )
     .await?;
     txn.commit().await?;
@@ -316,7 +321,7 @@ async fn a_required_table_missing_from_the_admitted_snapshot_is_refused_by_the_i
     let env = candidate_store("rs_admit_inventory").await?;
     let (reader, _snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
     let mut owner = Owner::connect(&env).await?;
-    let (txn, pid) = owner.begin(LOCK_HEADER).await?;
+    let (txn, pid) = owner.begin(&lock_header()).await?;
     let config = env.reader_config(NETWORK, false);
     let opening = tokio::spawn(async move { open_candidate(config).await.map(drop) });
     wait_for_lock_waiter(&txn, pid).await?;
@@ -425,15 +430,16 @@ async fn check_standby_lag(
         assert_reads_serve(&snapshot, "opening snapshot on the caught-up standby").await?;
 
         // A blocking step the standby replays holds the retained snapshot.
-        env.execute_sql(&format!("{LOCK_HEADER}; {RECORD_BLOCKING_STEP}"))
+        env.execute_sql(&format!("{}; {RECORD_BLOCKING_STEP}", lock_header()))
             .await?;
         wait_for_replay(primary, standby).await?;
         assert_reads_wait(&snapshot, "replayed blocking step").await?;
 
         // A refusal the caught-up standby confirms is latched.
         env.execute_sql(&format!(
-            "{LOCK_HEADER}; DELETE FROM {{schema}}.schema_migrations; \
-             UPDATE {{schema}}.store_header SET network = 'zcash-mainnet'"
+            "{}; DELETE FROM {{schema}}.schema_migrations; \
+             UPDATE {{schema}}.store_header SET network = 'zcash-mainnet'",
+            lock_header()
         ))
         .await?;
         wait_for_replay(primary, standby).await?;
