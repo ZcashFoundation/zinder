@@ -302,6 +302,33 @@ fn only_a_regular_temporary_file_is_an_interrupted_record() -> Result<(), Box<dy
     Ok(())
 }
 
+/// The caller learns why the leftover could not be removed, not that its name
+/// is taken.
+#[test]
+fn a_leftover_that_cannot_be_removed_fails_with_the_reason() -> Result<(), Box<dyn Error>> {
+    let store = tempfile::tempdir()?;
+    fs::create_dir(store.path().join(TEMPORARY_FILE_NAME))?;
+    let error = replace(store.path(), header(1)?, Rebuild::Finished, None)
+        .err()
+        .ok_or("replaced over a directory")?;
+    assert_ne!(error.source.kind(), ErrorKind::AlreadyExists);
+    Ok(())
+}
+
+/// A component that cannot be searched says nothing about what is below it.
+#[cfg(unix)]
+#[test]
+fn a_path_that_cannot_be_searched_is_not_absent() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("file");
+    fs::write(&file, b"")?;
+    let error = is_absent(&file.join("store"))
+        .err()
+        .ok_or("searched a regular file")?;
+    assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    Ok(())
+}
+
 #[test]
 fn a_reader_beside_a_writer_sees_only_whole_records() -> Result<(), Box<dyn Error>> {
     let store = tempfile::tempdir()?;
