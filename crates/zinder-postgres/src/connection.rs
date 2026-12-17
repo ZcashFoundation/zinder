@@ -172,6 +172,35 @@ impl PostgresProbePool {
     }
 }
 
+/// Pool settings checked in memory, before the blocking TLS setup.
+struct ValidatedPoolConfig {
+    config: PostgresPoolConfig,
+    schema_name: String,
+    prepared: PreparedPostgresEndpoint,
+}
+
+impl ValidatedPoolConfig {
+    /// Checks the schema name and timeouts, then parses the database URL and
+    /// reconciles its `sslmode`. None of this reads files or the network.
+    fn new(config: PostgresPoolConfig) -> Result<Self, PostgresStoreError> {
+        let schema_name = crate::schema::validate_schema_name(&config.schema_name)?.to_owned();
+        if config.connect_timeout.is_zero()
+            || config.acquire_timeout.is_zero()
+            || config.statement_timeout.is_zero()
+        {
+            return Err(PostgresStoreError::config(
+                "postgres pool timeouts must be greater than zero",
+            ));
+        }
+        let prepared = prepare_postgres_endpoint(&config.database_url, config.ssl_mode)?;
+        Ok(Self {
+            config,
+            schema_name,
+            prepared,
+        })
+    }
+}
+
 struct PoolInner {
     schema_name: String,
     prepared: PreparedPostgresEndpoint,
@@ -257,13 +286,18 @@ pub(crate) fn check_read_cancellation(
 
 impl PostgresClientPool {
     /// Validates URL, TLS certificates, and schema settings without blocking on a dial.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "takes owned PostgresPoolConfig consistently with public open_* constructors"
-    )]
     pub(crate) fn new(config: PostgresPoolConfig) -> Result<Self, PostgresStoreError> {
-        let schema_name = Self::validate_settings(&config)?;
-        let prepared = prepare_postgres_endpoint(&config.database_url, config.ssl_mode)?;
+        Self::from_validated(ValidatedPoolConfig::new(config)?)
+    }
+
+    /// Builds the TLS connector, which may read system trust roots, and
+    /// assembles the pool from settings already validated in memory.
+    fn from_validated(validated: ValidatedPoolConfig) -> Result<Self, PostgresStoreError> {
+        let ValidatedPoolConfig {
+            config,
+            schema_name,
+            prepared,
+        } = validated;
         let tls = MakeRustlsConnect::new(prepared.effective_ssl_mode, config.ca_cert_pem.as_ref())?;
         Ok(Self {
             inner: Arc::new(PoolInner {
@@ -300,21 +334,6 @@ impl PostgresClientPool {
         }
     }
 
-    /// Checks the schema name and timeouts, which need no blocking work.
-    /// Returns the validated schema name.
-    fn validate_settings(config: &PostgresPoolConfig) -> Result<String, PostgresStoreError> {
-        let schema_name = crate::schema::validate_schema_name(&config.schema_name)?.to_owned();
-        if config.connect_timeout.is_zero()
-            || config.acquire_timeout.is_zero()
-            || config.statement_timeout.is_zero()
-        {
-            return Err(PostgresStoreError::config(
-                "postgres pool timeouts must be greater than zero",
-            ));
-        }
-        Ok(schema_name)
-    }
-
     /// Asynchronous wrapper initializing TLS root certificates off async worker threads.
     pub(crate) async fn new_async(config: PostgresPoolConfig) -> Result<Self, PostgresStoreError> {
         tokio::task::spawn_blocking(move || Self::new(config))
@@ -324,15 +343,17 @@ impl PostgresClientPool {
 
     /// Like [`Self::new_async`], for a read whose `deadline` has already
     /// started: initialization spends from the read's budget, and when the
-    /// budget runs out first the read's deadline elapses. The settings that
-    /// need no blocking work are checked first, so an invalid configuration
-    /// is reported as such even when the budget is spent.
+    /// budget runs out first the read's deadline elapses. Every setting that
+    /// needs no blocking work, the database URL and its `sslmode` included,
+    /// is checked first on the calling task, so an invalid configuration is
+    /// reported as such even when the budget is spent. Only the TLS setup
+    /// waits for the blocking pool.
     pub(crate) async fn new_async_within(
         config: PostgresPoolConfig,
         deadline: ReadDeadline,
     ) -> Result<Self, PostgresStoreError> {
-        Self::validate_settings(&config)?;
-        run_blocking_within(deadline, move || Self::new(config)).await?
+        let validated = ValidatedPoolConfig::new(config)?;
+        run_blocking_within(deadline, move || Self::from_validated(validated)).await?
     }
 
     /// Statement timeout configured on this pool.
@@ -888,8 +909,7 @@ impl PostgresClientPool {
     }
 }
 
-/// Drops the single row a guarded read pads an empty result with, which
-/// has a NULL `zinder_read_row` marker before the guard column.
+/// Reports a pool initialization task that panicked or was cancelled.
 fn initialization_failed(error: &tokio::task::JoinError) -> PostgresStoreError {
     PostgresStoreError::Config {
         reason: format!("postgres pool initialization task failed: {error}"),
@@ -925,6 +945,8 @@ impl<Output> Drop for CancelOnDrop<Output> {
     }
 }
 
+/// Drops the single row a guarded read pads an empty result with, which
+/// has a NULL `zinder_read_row` marker before the guard column.
 fn without_empty_read_padding(rows: Vec<Row>) -> Vec<Row> {
     let padded = rows.first().is_some_and(|row| {
         row.len()
@@ -1007,8 +1029,18 @@ where
 mod tests {
     use super::*;
 
-    #[test]
-    fn queued_blocking_work_is_cancelled_when_its_budget_runs_out() -> eyre::Result<()> {
+    /// What a caller saw of queued work: its outcome, or the caller's own timeout.
+    type CallerOutcome = Result<Result<(), PostgresStoreError>, tokio::time::error::Elapsed>;
+
+    /// Queues work behind the only blocking thread, held busy.
+    ///
+    /// The work has `budget`, and the caller itself waits at most
+    /// `caller_wait`. Returns what the caller saw and whether the queued work
+    /// ever ran.
+    fn queue_behind_busy_blocking_pool(
+        budget: Duration,
+        caller_wait: Duration,
+    ) -> eyre::Result<(CallerOutcome, bool)> {
         let bound = Duration::from_secs(10);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1024,9 +1056,9 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let queued = Arc::clone(&ran);
         let outcome = runtime.block_on(async {
-            let deadline = ReadDeadline::start("test queued work", Duration::from_millis(50));
+            let deadline = ReadDeadline::start("test queued work", budget);
             tokio::time::timeout(
-                Duration::from_secs(3),
+                caller_wait,
                 run_blocking_within(deadline, move || queued.store(true, Ordering::SeqCst)),
             )
             .await
@@ -1035,7 +1067,13 @@ mod tests {
         // before the runtime finishes shutting down.
         drop(release);
         runtime.shutdown_timeout(bound);
+        Ok((outcome, ran.load(Ordering::SeqCst)))
+    }
 
+    #[test]
+    fn queued_blocking_work_is_cancelled_when_its_budget_runs_out() -> eyre::Result<()> {
+        let (outcome, ran) =
+            queue_behind_busy_blocking_pool(Duration::from_millis(50), Duration::from_secs(3))?;
         assert!(
             matches!(
                 outcome,
@@ -1043,9 +1081,41 @@ mod tests {
             ),
             "expected the read deadline, got {outcome:?}",
         );
+        assert!(!ran, "queued work ran after its budget ran out");
+        Ok(())
+    }
+
+    #[test]
+    fn queued_blocking_work_is_cancelled_when_the_caller_stops_waiting() -> eyre::Result<()> {
+        let (outcome, ran) =
+            queue_behind_busy_blocking_pool(Duration::from_secs(5), Duration::from_millis(50))?;
+        assert!(
+            outcome.is_err(),
+            "expected the caller to stop waiting, got {outcome:?}"
+        );
+        assert!(!ran, "queued work ran after the caller stopped waiting");
+        Ok(())
+    }
+
+    #[test]
+    fn blocking_work_does_not_start_once_the_budget_is_spent() -> eyre::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let ran = Arc::new(AtomicBool::new(false));
+        let queued = Arc::clone(&ran);
+        let outcome = runtime.block_on(async {
+            let deadline = ReadDeadline::start("test spent budget", Duration::ZERO);
+            run_blocking_within(deadline, move || queued.store(true, Ordering::SeqCst)).await
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        assert!(
+            matches!(outcome, Err(PostgresStoreError::ReadDeadlineElapsed { .. })),
+            "expected the read deadline, got {outcome:?}",
+        );
         assert!(
             !ran.load(Ordering::SeqCst),
-            "queued work ran after its budget ran out",
+            "work started with no budget left"
         );
         Ok(())
     }
