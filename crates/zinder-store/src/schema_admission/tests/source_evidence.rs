@@ -293,3 +293,121 @@ fn evidence_without_a_stage_changes_nothing() -> TestResult {
     }
     Ok(())
 }
+
+/// Adding or replacing a stage discards evidence validated for an earlier
+/// one, even when the new stage has an identical header.
+///
+/// Evidence attached before any stage, or for a stage that was then
+/// replaced, never promotes the stage observed now; the writer validates
+/// it first. Evidence attached again for the new stage applies.
+#[test]
+fn a_new_stage_never_inherits_earlier_evidence() -> TestResult {
+    for identity in DERIVED {
+        let active = header(identity, 1, 1)?;
+        let staged = header(identity, 2, 2)?;
+        let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
+        let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
+        let beside = StoreObservation::new(StoreContents::Header(active));
+        let unvalidated = beside.with_staged_generation(ready(staged));
+        let validated = unvalidated.with_staged_source_evidence(current);
+        let promote = Disposition::Perform(SchemaWork::PromoteDerived(staged));
+        let check = Disposition::Perform(SchemaWork::CheckStagedSource(staged));
+        assert_eq!(
+            context.assess(validated).disposition(AdmissionRole::Writer),
+            promote,
+            "{identity:?}"
+        );
+        let cases = [
+            (
+                "replaced by an identical header",
+                validated.with_staged_generation(ready(staged)),
+            ),
+            (
+                "replaced by an unfinished stage that then finished",
+                validated
+                    .with_staged_generation(unfinished(staged))
+                    .with_staged_generation(ready(staged)),
+            ),
+            (
+                "attached before any stage",
+                beside
+                    .with_staged_source_evidence(current)
+                    .with_staged_generation(ready(staged)),
+            ),
+        ];
+        for (label, observation) in cases {
+            let assessment = context.assess(observation);
+            assert_eq!(
+                assessment.disposition(AdmissionRole::Writer),
+                check,
+                "{identity:?} {label}"
+            );
+            assert_eq!(
+                json(&assessment)?,
+                json(&context.assess(unvalidated))?,
+                "{identity:?} {label}"
+            );
+            assert_eq!(
+                context
+                    .assess(observation.with_staged_source_evidence(current))
+                    .disposition(AdmissionRole::Writer),
+                promote,
+                "{identity:?} {label}: evidence for the observed stage applies"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Changing the active generation's readiness discards the stage's
+/// evidence, whose lag was validated against the active generation as it
+/// was observed.
+///
+/// Evidence validated while the active generation was READY and ahead
+/// never promotes once the active generation is reported unfinished, and
+/// evidence validated beside an unfinished active generation never
+/// promotes once it is reported READY. Evidence attached after the edit
+/// applies.
+#[test]
+fn an_active_readiness_edit_discards_lag_evidence() -> TestResult {
+    for identity in DERIVED {
+        let active = header(identity, 1, 1)?;
+        let staged = header(identity, 2, 2)?;
+        let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
+        let behind = evidence(SourceBinding::Matches, 8, 1, Some(9))?;
+        let unserved = evidence(SourceBinding::Matches, 8, 1, Some(7))?;
+        let cases = [
+            (RebuildState::Absent, behind, RebuildState::Unfinished),
+            (RebuildState::Unfinished, unserved, RebuildState::Absent),
+        ];
+        for (validated_beside, found, edited) in cases {
+            let label = format!("{identity:?} {validated_beside:?} -> {edited:?}");
+            let stale = StoreObservation::new(StoreContents::Header(active))
+                .with_rebuild(validated_beside)
+                .with_staged_generation(ready(staged))
+                .with_staged_source_evidence(found)
+                .with_rebuild(edited);
+            let unvalidated = StoreObservation::new(StoreContents::Header(active))
+                .with_rebuild(edited)
+                .with_staged_generation(ready(staged));
+            let assessment = context.assess(stale);
+            assert_eq!(
+                assessment.disposition(AdmissionRole::Writer),
+                Disposition::Perform(SchemaWork::CheckStagedSource(staged)),
+                "{label}"
+            );
+            assert_eq!(
+                json(&assessment)?,
+                json(&context.assess(unvalidated))?,
+                "{label}"
+            );
+            let revalidated = context.assess(stale.with_staged_source_evidence(found));
+            assert_ne!(
+                revalidated.disposition(AdmissionRole::Writer),
+                Disposition::Perform(SchemaWork::CheckStagedSource(staged)),
+                "{label}: evidence attached after the edit applies"
+            );
+        }
+    }
+    Ok(())
+}

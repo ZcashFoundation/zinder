@@ -252,6 +252,13 @@ impl From<GenerationObservation> for StoreObservation {
 /// damaged staged generation wherever the decision depends on it, and name
 /// who acts next. A canonical store has no staged generation and no
 /// [`RebuildTrigger`].
+///
+/// Build it in snapshot order: the active generation, then any staged
+/// generation, then the staged generation's [`SourceEvidence`]. Evidence
+/// describes the pair it was validated against, so adding or replacing the
+/// staged generation, or changing the active generation's readiness,
+/// discards evidence attached earlier, and evidence attached without a
+/// staged generation is dropped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreObservation {
     active: GenerationObservation,
@@ -274,10 +281,7 @@ impl StoreObservation {
     }
 
     pub(super) const fn staged_source(&self) -> Option<SourceEvidence> {
-        match self.staged {
-            Some(_) => self.staged_source,
-            None => None,
-        }
+        self.staged_source
     }
 
     /// The standing of the staged generation's source evidence, or `None`
@@ -307,12 +311,18 @@ impl StoreObservation {
     /// generation in the same snapshot as that generation. It decides
     /// whether a stage at the binary's schema is promoted, caught up,
     /// validated first, or replaced; without it the evidence is unknown and
-    /// nothing switches. It describes only the staged generation, so
-    /// without one it describes nothing, and the decision and the report
-    /// ignore it.
+    /// nothing switches.
+    ///
+    /// Call it after [`Self::with_staged_generation`] and
+    /// [`Self::with_rebuild`]. It attaches only to the staged generation
+    /// already observed: without one it describes nothing and is dropped,
+    /// so a stage added later never inherits it. It replaces evidence
+    /// attached earlier for the same stage.
     #[must_use]
     pub const fn with_staged_source_evidence(mut self, evidence: SourceEvidence) -> Self {
-        self.staged_source = Some(evidence);
+        if self.staged.is_some() {
+            self.staged_source = Some(evidence);
+        }
         self
     }
 
@@ -333,9 +343,15 @@ impl StoreObservation {
     /// Adds the staged generation that the derived store's
     /// active-generation pointer names beside the active one, with its own
     /// journal and rebuild state, read in the same snapshot.
+    ///
+    /// It discards any source evidence attached earlier, even when the new
+    /// stage's header equals the previous one's, because that evidence was
+    /// validated for another observation. Attach the stage's own evidence
+    /// afterwards with [`Self::with_staged_source_evidence`].
     #[must_use]
     pub const fn with_staged_generation(mut self, staged: GenerationObservation) -> Self {
         self.staged = Some(staged);
+        self.staged_source = None;
         self
     }
 
@@ -348,9 +364,14 @@ impl StoreObservation {
 
     /// Adds the rebuild state the engine projected from the active
     /// generation's readiness record.
+    ///
+    /// It discards any staged source evidence attached earlier, whose
+    /// position against the active generation was validated beside the
+    /// active generation as it was observed then.
     #[must_use]
     pub const fn with_rebuild(mut self, rebuild: RebuildState) -> Self {
         self.active = self.active.with_rebuild(rebuild);
+        self.staged_source = None;
         self
     }
 }
