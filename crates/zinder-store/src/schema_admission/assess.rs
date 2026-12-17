@@ -241,7 +241,10 @@ pub struct AdmissionContext {
 
 impl AdmissionContext {
     /// Describes a process that expects `network` and supports `support`.
-    /// Free space and inputs start unmeasured, so neither can block.
+    /// Free space starts unmeasured and never blocks. Inputs start
+    /// unobserved, which is not evidence that any input exists: the actor of
+    /// work that reads inputs gets [`Disposition::CheckInputs`] until
+    /// [`Self::with_available_inputs`] records what this process has.
     #[must_use]
     pub const fn new(support: SchemaSupport, network: Network) -> Self {
         Self {
@@ -270,8 +273,11 @@ impl AdmissionContext {
         self
     }
 
-    /// Records every input this process has. A plan that reads any other
-    /// input blocks this process as the actor; other roles wait.
+    /// Records every input this process observed that it has, which is the
+    /// evidence the actor needs before it performs work that reads inputs.
+    /// Work that reads any other input blocks this process as the actor;
+    /// other roles wait. An empty list is an observation that the process
+    /// has no inputs, not an omitted one.
     #[must_use]
     pub fn with_available_inputs(
         mut self,
@@ -284,6 +290,13 @@ impl AdmissionContext {
     /// Decides admission. The decision only reads its inputs.
     #[must_use]
     pub fn assess(&self, observation: StoreObservation) -> SchemaAssessment {
+        let decision = self.decide(observation);
+        let unobserved_inputs = match (&self.available_inputs, &decision) {
+            (None, AdmissionDecision::Pending { actor, work }) => self
+                .actor_requirements(*actor, work)
+                .map_or_default(|(inputs, _)| inputs),
+            _ => Vec::new(),
+        };
         SchemaAssessment {
             engine: self.support.engine(),
             identity: self.support.identity(),
@@ -291,7 +304,8 @@ impl AdmissionContext {
             binary_schema: self.support.schema(),
             rebuild_requirements: self.support.rebuild_requirements().cloned(),
             observation,
-            decision: self.decide(observation),
+            decision,
+            unobserved_inputs,
         }
     }
 
@@ -312,19 +326,49 @@ impl AdmissionContext {
         }
     }
 
-    /// Pending work, rechecked against this process's measured inputs and
-    /// space when it builds derived data. Only the data actor builds it, so
-    /// PostgreSQL owner work (initializing or preparing a generation) is
-    /// never blocked here; its requirements are still reported.
+    /// The inputs `actor` reads and the space it reserves to perform
+    /// `work`, or `None` for work that reads no input and reserves no space.
+    ///
+    /// An upgrade or resumed plan needs its steps' inputs and space. Derived
+    /// data is built only by the data actor, which needs the rebuild's
+    /// requirements for a first population, a resumed rebuild, and a
+    /// replacement, including the `RocksDB` writer's initialization of an
+    /// empty derived store. Canonical initialization, PostgreSQL owner work
+    /// (initializing or preparing a generation, which reads no canonical
+    /// data), and the promotion of finished data need neither.
+    fn actor_requirements(
+        &self,
+        actor: Actor,
+        work: &SchemaWork,
+    ) -> Option<(Vec<RequiredInput>, u128)> {
+        match work {
+            SchemaWork::Upgrade(plan) => {
+                Some((plan.required_inputs(), plan.reserved_space_bytes()))
+            }
+            SchemaWork::Initialize(_) | SchemaWork::RebuildDerived(_)
+                if actor == self.data_actor() =>
+            {
+                self.support.rebuild_requirements().map(|requirements| {
+                    (
+                        requirements.required_inputs(),
+                        requirements.reserved_space_bytes(),
+                    )
+                })
+            }
+            SchemaWork::Initialize(_)
+            | SchemaWork::RebuildDerived(_)
+            | SchemaWork::PrepareRebuild(_)
+            | SchemaWork::PromoteDerived(_) => None,
+        }
+    }
+
+    /// Pending work, checked against this process's observed inputs and
+    /// measured space when the actor needs them. The requirements of owner
+    /// work that prepares derived data are still reported.
     fn pending(&self, actor: Actor, work: SchemaWork) -> AdmissionDecision {
-        match self.support.rebuild_requirements() {
-            Some(requirements) if actor == self.data_actor() => self.checked(
-                actor,
-                work,
-                &requirements.required_inputs(),
-                requirements.reserved_space_bytes(),
-            ),
-            Some(_) | None => AdmissionDecision::Pending { actor, work },
+        match self.actor_requirements(actor, &work) {
+            Some((inputs, reserved_bytes)) => self.checked(actor, work, &inputs, reserved_bytes),
+            None => AdmissionDecision::Pending { actor, work },
         }
     }
 
@@ -605,7 +649,7 @@ impl AdmissionContext {
                     to: binary,
                 })
             },
-            |plan| self.checked_upgrade(plan),
+            |plan| self.pending(self.schema_actor(), SchemaWork::Upgrade(plan)),
         )
     }
 
@@ -631,7 +675,7 @@ impl AdmissionContext {
                 .and_then(|plan| plan.resuming(journal))
                 .map_or_else(
                     || in_progress(JournalConflict::StepMismatch, Some(journal)),
-                    |remaining| self.checked_upgrade(remaining),
+                    |remaining| self.pending(self.schema_actor(), SchemaWork::Upgrade(remaining)),
                 );
         }
         let binary = self.support.schema();
@@ -649,26 +693,16 @@ impl AdmissionContext {
         }
     }
 
-    /// Rechecks the whole remaining plan against this process's measured
-    /// inputs and space.
-    fn checked_upgrade(&self, plan: UpgradePlan) -> AdmissionDecision {
-        let inputs = plan.required_inputs();
-        let reserved_bytes = plan.reserved_space_bytes();
-        self.checked(
-            self.schema_actor(),
-            SchemaWork::Upgrade(plan),
-            &inputs,
-            reserved_bytes,
-        )
-    }
-
     /// The shared check of an upgrade plan or a derived rebuild against
-    /// this process's measured inputs and free space. The space checked is
-    /// a conservative reservation, the sum of the measured upper bounds, so
-    /// work whose total is unknown still blocks when its measured part alone
-    /// exceeds the free space, and work that would in fact fit may block; an
-    /// unmeasured part never blocks. A shortfall blocks only the actor: the
-    /// work, its target, and the shortfall stay in the decision.
+    /// this process's observed inputs and measured free space. The space
+    /// checked is a conservative reservation, the sum of the measured upper
+    /// bounds, so work whose total is unknown still blocks when its measured
+    /// part alone exceeds the free space, and work that would in fact fit
+    /// may block; an unmeasured part never blocks. A shortfall blocks only
+    /// the actor: the work, its target, and the shortfall stay in the
+    /// decision. Inputs that were never observed block nothing here, and
+    /// the work stays pending for every role; the assessment withholds it
+    /// from the actor with [`Disposition::CheckInputs`] instead.
     fn checked(
         &self,
         actor: Actor,
@@ -916,8 +950,12 @@ impl SchemaWork {
 pub enum AdmissionDecision {
     /// The binary may use the store.
     Open(AdmittedSchema),
-    /// Work is pending. The actor performs it; other roles stay unready and
-    /// assess again.
+    /// Work is pending. The actor performs it once this process has
+    /// observed every input it reads, and otherwise checks them first
+    /// ([`Disposition::CheckInputs`]). Other roles stay unready and assess
+    /// again, except a PostgreSQL schema owner beside a derived writer's
+    /// rebuild, which has no work and no admission
+    /// ([`Disposition::NoOwnerWork`]).
     Pending {
         /// Who performs the work.
         actor: Actor,
@@ -929,8 +967,9 @@ pub enum AdmissionDecision {
     /// rebuild or an interrupted `RocksDB` promotion.
     /// If this process is the actor, it refuses with the first unmet
     /// requirement; other roles wait, because what they lack does not
-    /// matter. A PostgreSQL schema owner opens a blocked derived rebuild,
-    /// because it has no work in it.
+    /// matter. A PostgreSQL schema owner beside a derived writer's blocked
+    /// rebuild has no work in it and gets [`Disposition::NoOwnerWork`],
+    /// which admits it to nothing.
     Blocked {
         /// Who performs the work.
         actor: Actor,
@@ -1283,8 +1322,19 @@ pub enum Disposition {
     /// [`AdmissionDecision::Open`] admits a store, and this carries its
     /// admission unchanged.
     Open(AdmittedSchema),
-    /// Perform the work as its actor.
+    /// Perform the work as its actor. The actor of work that reads inputs
+    /// gets this only after this process recorded the inputs it observed
+    /// with [`AdmissionContext::with_available_inputs`], and all of them
+    /// were there.
     Perform(SchemaWork),
+    /// The actor's pending work reads these inputs, and this process
+    /// assessed without observing which inputs it has. It performs nothing
+    /// on this assessment: it checks the inputs, records the ones it has
+    /// with [`AdmissionContext::with_available_inputs`], and assesses again,
+    /// which then performs the work or refuses with
+    /// [`RefusalReason::UpgradeInputMissing`]. Only the actor gets this;
+    /// other roles wait or report as usual.
+    CheckInputs(Vec<RequiredInput>),
     /// The PostgreSQL schema owner has no work: a derived store's writer
     /// owns the pending or blocked rebuild of a generation the owner already
     /// provisioned. The owner job finishes without opening the store, and
@@ -1310,6 +1360,9 @@ pub struct SchemaAssessment {
     rebuild_requirements: Option<RebuildRequirements>,
     observation: StoreObservation,
     decision: AdmissionDecision,
+    /// The inputs the actor's pending work reads, when this process never
+    /// observed its inputs; empty otherwise.
+    unobserved_inputs: Vec<RequiredInput>,
 }
 
 impl SchemaAssessment {
@@ -1335,11 +1388,14 @@ impl SchemaAssessment {
     }
 
     /// Returns what a process in `role` does. Only the actor performs work
-    /// or refuses on its own shortfall, other roles wait only while the work
-    /// will admit them, and inspection never acts or waits. Only an open
-    /// decision yields [`Disposition::Open`]; a PostgreSQL schema owner
-    /// beside a derived writer's pending or blocked rebuild gets
-    /// [`Disposition::NoOwnerWork`] instead.
+    /// or refuses on its own shortfall, and it performs work that reads
+    /// inputs only with positive evidence of them, getting
+    /// [`Disposition::CheckInputs`] when its inputs were never observed.
+    /// Other roles wait only while the work will admit them, and inspection
+    /// never acts or waits. Only an open decision yields
+    /// [`Disposition::Open`]; a PostgreSQL schema owner beside a derived
+    /// writer's pending or blocked rebuild gets [`Disposition::NoOwnerWork`]
+    /// instead.
     #[must_use]
     pub fn disposition(&self, role: AdmissionRole) -> Disposition {
         if role == AdmissionRole::Inspector {
@@ -1348,7 +1404,11 @@ impl SchemaAssessment {
         match &self.decision {
             AdmissionDecision::Open(admitted) => Disposition::Open(*admitted),
             AdmissionDecision::Pending { actor, work } if actor.performed_by(role) => {
-                Disposition::Perform(work.clone())
+                if self.unobserved_inputs.is_empty() {
+                    Disposition::Perform(work.clone())
+                } else {
+                    Disposition::CheckInputs(self.unobserved_inputs.clone())
+                }
             }
             AdmissionDecision::Pending {
                 actor: Actor::DerivedWriter,

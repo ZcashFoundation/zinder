@@ -11,7 +11,10 @@
 //! owner, a readiness probe, or `zinder migrate status`. It serializes as the
 //! status document, and [`SchemaAssessment::disposition`] says what one
 //! process in its [`AdmissionRole`] does. Only an open decision yields
-//! [`Disposition::Open`]. Deciding never changes the store.
+//! [`Disposition::Open`], and the actor performs work that reads inputs
+//! only after its process observed them
+//! ([`AdmissionContext::with_available_inputs`]). Deciding never changes the
+//! store.
 //!
 //! ```
 //! use zinder_core::Network;
@@ -43,8 +46,8 @@
 //! use zinder_core::Network;
 //! use zinder_store::schema_admission::{
 //!     AdmissionContext, AdmissionRole, Disposition, GenerationObservation, ReasonCode,
-//!     RebuildState, SchemaSupport, SchemaVersion, SchemaWork, StoreContents, StoreEngine,
-//!     StoreHeader, StoreIdentity, StoreObservation,
+//!     RebuildState, RequiredInput, SchemaSupport, SchemaVersion, SchemaWork, StoreContents,
+//!     StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
 //! };
 //!
 //! let header = |schema| {
@@ -71,9 +74,18 @@
 //! ) else {
 //!     return;
 //! };
-//! let assessment = AdmissionContext::new(support, Network::ZcashRegtest).assess(observation);
-//! // The schema-2 projector resumes the staged generation; its readers wait
-//! // on it, never on owner work that is already done.
+//! let context = AdmissionContext::new(support, Network::ZcashRegtest);
+//! // The rebuild reads the canonical store. Until the projector observes
+//! // that it has it, it checks instead of building.
+//! assert_eq!(
+//!     context.assess(observation).disposition(AdmissionRole::Writer),
+//!     Disposition::CheckInputs(vec![RequiredInput::CanonicalStore])
+//! );
+//! let assessment = context
+//!     .with_available_inputs([RequiredInput::CanonicalStore])
+//!     .assess(observation);
+//! // The schema-2 projector then resumes the staged generation; its readers
+//! // wait on it, never on owner work that is already done.
 //! assert_eq!(
 //!     assessment.disposition(AdmissionRole::Writer),
 //!     Disposition::Perform(SchemaWork::RebuildDerived(staged))

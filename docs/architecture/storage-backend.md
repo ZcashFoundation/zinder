@@ -1137,7 +1137,7 @@ status document and `disposition(AdmissionRole)`:
 | Decision | Actor's role | Other writer, reader, or owner | Inspector |
 | --- | --- | --- | --- |
 | Open | Opens. | Opens. | Reports. |
-| Pending work | Performs it. | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
+| Pending work | Performs it once this process observed every input the work reads; otherwise checks them first (`CheckInputs`). | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
 | Blocked: this process lacks the actor's space or inputs, or the schema of an unfinished rebuild | Refuses with the first unmet requirement. | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
 | Awaiting a recorded step this binary cannot run | Refuses. | Waits and assesses again. A reader already serving the step's unchanged source keeps serving when the step is online. | Reports. |
 | Refused | Refuses. | Refuses. | Reports. |
@@ -1381,7 +1381,18 @@ Free space and inputs are measured by the
 assessing process and bind only the actor. When the acting process lacks
 space or an input, it refuses with `INSUFFICIENT_SPACE` or
 `UPGRADE_INPUT_MISSING`, while other roles keep waiting with the store's
-code. The status document keeps the plan or rebuild requirements, target,
+code. Unmeasured space never blocks, but an unobserved input is not
+evidence that the input exists. An actor whose process assessed without
+recording its inputs gets `CheckInputs` with every input its pending work
+reads, performs nothing, and assesses again after recording the inputs it
+has, which then performs the work or refuses. Recording an empty list is an
+observation that nothing is available, so it refuses. This covers upgrades,
+resumed plans, and every derived first population, resumed rebuild, and
+replacement, including the RocksDB writer's initialization of an empty
+derived store. Work that reads no input performs without the check:
+canonical initialization, PostgreSQL owner work, and finishing an
+interrupted promotion. The decision, the status document, and every other
+role are the same whether or not inputs were recorded. The status document keeps the plan or rebuild requirements, target,
 actor, and work, and lists every unmet requirement. Nothing is fetched, pruned, or
 rebuilt in its place.
 

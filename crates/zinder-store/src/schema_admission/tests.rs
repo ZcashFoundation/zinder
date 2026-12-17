@@ -11,6 +11,8 @@ use crate::schema_admission::{
     StoreIdentity, StoreObservation, UpgradePlan,
 };
 
+mod actor_inputs;
+
 type TestResult<T = ()> = Result<T, String>;
 
 const NETWORK: Network = Network::ZcashRegtest;
@@ -90,6 +92,15 @@ fn journaled(contents: StoreContents, recorded: MigrationJournal) -> StoreObserv
     StoreObservation::new(contents).with_journal(JournalState::Recorded(recorded))
 }
 
+/// Every input any step or rebuild in these tests reads.
+const EVERY_INPUT: [RequiredInput; 2] = [RequiredInput::Node, RequiredInput::CanonicalStore];
+
+/// A context whose process observed that it has every input, so its actor
+/// performs work that reads inputs instead of checking them first.
+fn with_every_input(context: AdmissionContext) -> AdmissionContext {
+    context.with_available_inputs(EVERY_INPUT)
+}
+
 fn assess(context: &AdmissionContext, contents: StoreContents) -> SchemaAssessment {
     context.assess(StoreObservation::new(contents))
 }
@@ -103,6 +114,7 @@ fn refusal(disposition: &Disposition) -> Option<&RefusalReason> {
         Disposition::Refuse(reason) => Some(reason),
         Disposition::Open(_)
         | Disposition::Perform(_)
+        | Disposition::CheckInputs(_)
         | Disposition::NoOwnerWork
         | Disposition::Wait(_)
         | Disposition::Report => None,
@@ -393,8 +405,9 @@ fn rocksdb_ingest_upgrades_on_restart_and_readers_wait() -> TestResult {
     ];
     for steps in [canonical_steps()?, slow] {
         let binary = support(StoreEngine::RocksDb, StoreIdentity::Canonical, 3, 3, steps)?;
-        // The writer measured nothing it could refuse on.
-        let context = AdmissionContext::new(binary, NETWORK);
+        // The writer has every input and measured no space it could refuse
+        // on.
+        let context = with_every_input(AdmissionContext::new(binary, NETWORK));
         let assessment = assess(&context, canonical(1, 1)?);
         assert_eq!(assessment.code(), Some(ReasonCode::MigrationRequired));
         assert!(matches!(
@@ -517,7 +530,7 @@ const DERIVED: [StoreIdentity; 2] = [StoreIdentity::Wallet, StoreIdentity::Mater
 fn obsolete_rocksdb_derived_stores_rebuild_automatically_in_their_writer() -> TestResult {
     for identity in DERIVED {
         let binary = support(StoreEngine::RocksDb, identity, 2, 2, Vec::new())?;
-        let context = AdmissionContext::new(binary, NETWORK);
+        let context = with_every_input(AdmissionContext::new(binary, NETWORK));
         let target = header(identity, 2, 2)?;
         let obsolete = assess(&context, StoreContents::Header(header(identity, 1, 1)?));
         assert_eq!(obsolete.code(), Some(ReasonCode::RebuildRequired));
@@ -565,12 +578,12 @@ fn postgres_derived_rebuild_splits_owner_schema_from_writer_data() -> TestResult
     for identity in DERIVED {
         let binary = support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?;
         assert_postgres_derived_rebuild(
-            &AdmissionContext::new(binary.clone(), NETWORK),
+            &with_every_input(AdmissionContext::new(binary.clone(), NETWORK)),
             identity,
             Actor::OwnerCommand,
         )?;
         assert_postgres_derived_rebuild(
-            &AdmissionContext::new(binary, NETWORK).with_owner_job(),
+            &with_every_input(AdmissionContext::new(binary, NETWORK).with_owner_job()),
             identity,
             Actor::OwnerJob,
         )?;
@@ -680,7 +693,8 @@ fn only_a_binary_built_for_the_target_finishes_an_unfinished_rebuild() -> TestRe
             let target = header(identity, 2, 1)?;
             let unfinished = StoreObservation::new(StoreContents::Header(target))
                 .with_rebuild(RebuildState::Unfinished);
-            let finishing = AdmissionContext::new(matching, NETWORK).assess(unfinished);
+            let finishing =
+                with_every_input(AdmissionContext::new(matching, NETWORK)).assess(unfinished);
             assert_eq!(
                 finishing.disposition(AdmissionRole::Writer),
                 Disposition::Perform(SchemaWork::RebuildDerived(target)),
@@ -936,7 +950,7 @@ fn a_newer_binary_replaces_a_stale_unfinished_generation() -> TestResult {
             let target = header(identity, 2, 2)?;
             let stale = StoreObservation::new(StoreContents::Header(header(identity, 1, 1)?))
                 .with_rebuild(RebuildState::Unfinished);
-            let assessment = AdmissionContext::new(binary, NETWORK).assess(stale);
+            let assessment = with_every_input(AdmissionContext::new(binary, NETWORK)).assess(stale);
             let (actor, work) = match engine {
                 StoreEngine::RocksDb => (Actor::StoreWriter, SchemaWork::RebuildDerived(target)),
                 StoreEngine::Postgres => (Actor::OwnerCommand, SchemaWork::PrepareRebuild(target)),
@@ -1099,19 +1113,44 @@ fn assert_shortfalls_block_only_the_actor(
         Disposition::Wait(code)
     );
 
-    for ready in [
-        base.clone()
-            .with_available_inputs([RequiredInput::Node])
-            .with_free_bytes(1_000),
-        base.clone(),
-    ] {
-        let assessment = ready.assess(observation);
-        for role in acting_roles(engine) {
-            let plan = performed_plan(assessment.disposition(*role))?;
-            assert_eq!(plan.space_bytes(), Estimate::AtMost(1_000));
-            assert_eq!(plan.required_inputs(), vec![RequiredInput::Node]);
-        }
+    let ready = base
+        .clone()
+        .with_available_inputs([RequiredInput::Node])
+        .with_free_bytes(1_000)
+        .assess(observation);
+    for role in acting_roles(engine) {
+        let plan = performed_plan(ready.disposition(*role))?;
+        assert_eq!(plan.space_bytes(), Estimate::AtMost(1_000));
+        assert_eq!(plan.required_inputs(), vec![RequiredInput::Node]);
     }
+
+    assert_unobserved_inputs_are_checked(engine, base, observation, code)
+}
+
+/// Unobserved inputs and unmeasured space: the plan stays pending and
+/// reported, and the actor checks the node before it performs anything.
+fn assert_unobserved_inputs_are_checked(
+    engine: StoreEngine,
+    base: &AdmissionContext,
+    observation: StoreObservation,
+    code: ReasonCode,
+) -> TestResult {
+    let unobserved = base.assess(observation);
+    for role in acting_roles(engine) {
+        assert_eq!(
+            unobserved.disposition(*role),
+            Disposition::CheckInputs(vec![RequiredInput::Node])
+        );
+    }
+    assert_eq!(
+        unobserved.disposition(AdmissionRole::Reader),
+        Disposition::Wait(code)
+    );
+    let document = json(&unobserved)?;
+    assert!(
+        document.contains(r#""outcome":"pending""#) && document.contains(r#""unmet":null"#),
+        "{document}"
+    );
     Ok(())
 }
 
@@ -1454,10 +1493,16 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
 }
 
 /// The PostgreSQL contexts carry an owner job or not; `RocksDB` has none.
+/// Each observed that it has every input.
 fn engine_contexts(binary: &SchemaSupport, engine: StoreEngine) -> Vec<AdmissionContext> {
-    let mut contexts = vec![AdmissionContext::new(binary.clone(), NETWORK)];
+    let mut contexts = vec![with_every_input(AdmissionContext::new(
+        binary.clone(),
+        NETWORK,
+    ))];
     if engine == StoreEngine::Postgres {
-        contexts.push(AdmissionContext::new(binary.clone(), NETWORK).with_owner_job());
+        contexts.push(with_every_input(
+            AdmissionContext::new(binary.clone(), NETWORK).with_owner_job(),
+        ));
     }
     contexts
 }
@@ -1660,16 +1705,18 @@ const fn data_writer(engine: StoreEngine) -> (Actor, &'static str) {
     }
 }
 
+/// A derived store's context whose process observed that it has every
+/// input.
 fn derived_context(
     engine: StoreEngine,
     identity: StoreIdentity,
     binary: u16,
     floor: u16,
 ) -> TestResult<AdmissionContext> {
-    Ok(AdmissionContext::new(
+    Ok(with_every_input(AdmissionContext::new(
         support(engine, identity, binary, floor, Vec::new())?,
         NETWORK,
-    ))
+    )))
 }
 
 const DEFAULT_REQUIREMENTS: &str =
