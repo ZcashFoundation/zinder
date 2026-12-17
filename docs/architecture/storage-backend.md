@@ -1277,14 +1277,31 @@ nothing:
   guard fails, the transaction rolls back both changes.
 - The first population of an initialized derived store marks it READY only
   while the pointer still names it as active with no staged generation
-  beside it and the writer's fence holds.
+  beside it, records no replacement request, and the writer's fence holds.
+  No release records a request there, and the decision refuses one before
+  the population starts
+  ([Writer requests to the schema owner](#writer-requests-to-the-schema-owner)),
+  so a request that appears afterwards fails the guard instead of retiring
+  the generation the moment it is published.
 - The owner's `PrepareRebuild` updates the pointer only while it still
-  names the active and staged generations the owner assessed, and records
+  names the active and staged generations the owner assessed, records
   exactly the replacement request the owner observed, or none when it
-  observed none. Naming a new staged generation invalidates every writer
-  fence taken on the one it replaces, so a writer still building a stale
-  staged generation, or still populating a superseded first generation,
-  can never promote it. The same update clears the observed request.
+  observed none, and the active generation's readiness is still the one
+  the owner observed. Naming a new staged generation invalidates every
+  writer fence taken on the one it replaces, so a writer still building a
+  stale staged generation, or still populating a superseded first
+  generation, can never promote it. The same update clears the observed
+  request.
+- The first population's READY mark and the owner's staging are
+  serialized: each commits only under a guard the other also takes, such
+  as a lock on the pointer row, so exactly one of them commits on a given
+  pair. The readiness guard matters because the owner's target depends on
+  it. For example, a schema-3 owner whose own F is 1 finds an unfinished
+  S2/F2 first generation and plans S3/F1. If it stages first, the schema-2
+  population never marks READY, and the schema-3 writer builds S3/F1. If
+  the population marks S2/F2 READY first, the staging fails its readiness
+  guard, and the owner's next assessment stages S3/F2, because F2 is now
+  published.
 - The writer's `RequestReplacement` is one atomic `UPDATE` of the pointer.
   It commits only while the writer's fence is the current one, the pointer
   still names the active and staged generations the writer assessed, and
@@ -1327,19 +1344,28 @@ and revalidates all of these:
 - for a materialized-view generation, that its replay-stop marker is
   absent, read in the same snapshot or transaction as the staged
   generation. A marker the writer cannot read stops the switch;
+- for a materialized-view generation that replaces a READY active one,
+  that its `consumer_history` still proves the history as described
+  under [Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence), read
+  in the same snapshot or transaction as both generations. A proof the
+  writer cannot read, or one the active generation has outdated, stops the
+  switch;
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
 The derived writer's own guards do not protect the source checks. The
-canonical writer can reorganize its branch, prune retained events, change
-its replay contract, or replace its history after the checks and before
-the switch commits. The switch therefore holds a canonical source fence
-from its source checks through its commit:
+canonical writer can commit after the checks and before the switch
+commits. An ordinary append moves the source's tip, so a stage the checks
+placed at the tip of an abandoned active fence is `behind_source` once the
+next block commits. A reorganization moves the branch, pruning raises the
+oldest retained event, and the replay contract or the history itself can
+change. The switch therefore holds a canonical source fence from its
+source checks through its commit:
 
-- The fence is a guard that every canonical commit of those kinds also
-  takes, so none of them can commit while the switch holds it. An
-  equivalent is a validation that commits atomically with the switch and
-  fails when such a canonical commit landed after the source checks.
+- The fence is a guard that every canonical commit also takes, ordinary
+  appends included, so none of them can commit while the switch holds it.
+  An equivalent is a validation that commits atomically with the switch
+  and fails when any canonical commit landed after the source checks.
 - On PostgreSQL, the switching transaction takes the fence.
 - On RocksDB, another process writes the canonical store, so the
   canonical writer grants the fence.
@@ -1457,9 +1483,13 @@ sources but reserves no rebuild space, so its requirements report
 only the canonical store and reserves no rebuild space, so
 `rebuild_requirements` is `null` for that work.
 
-The status document names the owner command only when owner work is pending
-and no owner job is configured. It never names a command for blocked work or
-for a recorded step this binary cannot run.
+The status document names the owner command only when no owner job is
+configured and the schema owner's disposition on the same assessment is to
+perform pending work. It names none while the owner first has to check
+inputs its process never observed (`CheckInputs`), because running the
+command would then check them instead of performing the work. It never
+names a command for blocked work or for a recorded step this binary cannot
+run.
 
 A journal is resumed only when its source is the header's schema and its
 target, floor, step checksum, and compatibility class match this binary's
@@ -1520,8 +1550,10 @@ replacement, including the RocksDB writer's initialization of an empty
 derived store, and every step on a READY RocksDB staged store, which
 reads the canonical store. Work that reads no input performs without the
 check: canonical initialization, PostgreSQL owner work, and the derived
-writer's replacement request, which records what it already observed. The decision, the status document, and every other
-role are the same whether or not inputs were recorded. The status document keeps the plan or rebuild requirements, target,
+writer's replacement request, which records what it already observed. The decision and every other
+role are the same whether or not inputs were recorded, and so is the
+status document, except for `command`, which appears only where the
+schema owner's disposition is to perform the work, as described above. The status document keeps the plan or rebuild requirements, target,
 actor, and work, and lists every unmet requirement. Nothing is fetched, pruned, or
 rebuilt in its place.
 
@@ -1642,7 +1674,11 @@ as that generation. It records these facts:
   as the cursor, and `unfinished` when a record shows that the generation
   published rows of the event after its cursor. A wallet generation applies
   each event in one commit, so its engine reports no progress. The status
-  document omits the field when the engine reported none.
+  document omits the field when the engine reported none;
+- for a materialized-view stage beside a READY active generation,
+  optionally, its consumer-history proof (`consumer_history`), described
+  below. The status document omits the field when the engine reported
+  none.
 
 Event numbers compare only inside one history. The decision compares the
 stage's applied event with the retained floor only when the stage's
@@ -1709,13 +1745,52 @@ as the stage's cursor:
 A wallet generation has no replay-stop marker, so its engine never reports
 `replay_stopped`.
 
+Some view consumers follow their own event cursor instead of the shared
+replay cursor, and keep rows after the canonical store prunes the events
+they came from. The reorg-incident log keeps every incident it recorded
+past chain-event retention
+([Materialized-view plane](materialized-view-plane.md#bundled-consumers)).
+A replacement view generation replays only the events the source still
+retains, so it can lack incidents the READY active generation serves, which
+no replay can rebuild, and its shared cursor says nothing about them. The
+engine therefore compares the rows the active generation retains for each
+such consumer, and that consumer's cursor, with the stage's, in the same
+snapshot as both generations, and reports one of these:
+
+- `covered`: the stage's own replay covers that history. Every row the
+  active generation retains is in the stage, and each such cursor in the
+  stage is at or past the active generation's.
+- `transferred`: the stage holds a verified copy of every retained row its
+  replay could not rebuild, and each such cursor is at or past the active
+  generation's.
+- `behind`: such a cursor in the stage is behind the active generation's,
+  and every row the stage lacks comes from an event the source still
+  retains, so the stage's replay can still reach it.
+- `stale`: the proof describes an earlier state of the active generation,
+  which has since recorded rows or advanced such a cursor.
+- `incomplete`: the stage lacks retained rows whose events the source no
+  longer retains, so no replay rebuilds them.
+
+Such a cursor need not be level with the stage's shared replay cursor: the
+reorg-incident log can lead block replay. The proof compares what each
+consumer holds, never the two cursors with each other. Replay rebuilds
+only the history that numbered the active cursor, so beside an active
+cursor from another history, such as a generation retired by
+`source_history_replaced`, only `transferred` proves anything; `covered`
+and `behind` count as no proof. Nothing transfers the history implicitly.
+The engine omits the proof when it could not make the comparison. Only a
+view stage beside a READY active generation needs it. A wallet engine
+reports none, and the decision ignores one there.
+
 The engine omits evidence it could not validate. A role that cannot read
 the canonical store, such as a PostgreSQL schema owner, omits all of it.
 Evidence describes only the pair it was validated against. The engine
 reports it after both generations, and observing a staged generation,
 even one with an identical header, or the active generation's readiness
 discards evidence reported before it. Evidence reported without a staged
-generation is dropped.
+generation is dropped. A replacement request is a recorded fact instead,
+and the decision keeps it even beside no staged generation
+([Writer requests to the schema owner](#writer-requests-to-the-schema-owner)).
 The decision classifies the evidence in this order:
 
 | Standing | Condition |
@@ -1730,7 +1805,9 @@ The decision classifies the evidence in this order:
 | `behind_active` | The fence order is `behind`, the applied event is below the verified active cursor's, or a materialized-view active generation at the stage's verified event reports `unfinished` without an `at_or_ahead` or `active_off_branch` fence order. |
 | `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. For a materialized-view stage, also a stage at the active generation's verified event without an `at_or_ahead` or `active_off_branch` fence order and without the active generation's `finished` progress; a stage past it without that progress and without either fence order; and any stage that would otherwise be `current` but does not report `finished` itself. |
 | `behind_source` | The fence order is `active_off_branch`, it decides the stage's position, and the applied event is below the source tip's. |
-| `current` | Every other case. A materialized-view stage is `current` only when it reports `finished`. |
+| `consumer_history_behind` | A materialized-view stage beside a READY active generation whose cursor is `verified`, that reports `finished` and would otherwise be `current`, whose `consumer_history` is `behind`. |
+| `consumer_history_unproven` | A materialized-view stage beside a READY active generation that reports `finished` and would otherwise be `current`, whose `consumer_history` is missing, `stale`, or `incomplete`, or, when the active cursor is not `verified`, anything but `transferred`. |
+| `current` | Every other case. A materialized-view stage is `current` only when it reports `finished`, and beside a READY active generation only with `consumer_history` `transferred`, or `covered` when the active cursor is `verified`. |
 
 At exactly B, a stage whose standing is `replay_stopped`, `lineage_differs`,
 `cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
@@ -1770,13 +1847,20 @@ source as it builds and again at the switch. That includes a
 generation's writer does. A READY RocksDB stage at B
 switches only on evidence:
 
-- `unknown`: the writer performs `check_staged_source`, which records
-  evidence and switches nothing.
-- `behind_active`, `behind_source`, `fence_reorganized`, or
-  `transition_unfinished`: the writer performs `catch_up_derived`, because
-  switching would move readers backwards, serve a position the source has
-  already passed, serve a branch the source abandoned, or serve a view
-  transition partway through. A reorganized stage is unwound to the fork
+- `unknown` or `consumer_history_unproven`: the writer performs
+  `check_staged_source`, which records evidence and switches nothing. A
+  view stage whose history is `incomplete`, or that replaces a generation
+  from another history without a `transferred` proof, therefore stays
+  unpromoted while the READY active generation keeps serving, and is
+  never replaced for that alone, because a fresh generation would replay
+  the same retained events. No work transfers that history yet, so such
+  a stage is promoted only once its engine reports a verified transfer.
+- `behind_active`, `behind_source`, `fence_reorganized`,
+  `transition_unfinished`, or `consumer_history_behind`: the writer
+  performs `catch_up_derived`, because switching would move readers
+  backwards, serve a position the source has already passed, serve a
+  branch the source abandoned, serve a view transition partway through,
+  or drop consumer history the stage can still replay. A reorganized stage is unwound to the fork
   point first, and it catches up even when its applied event is level with
   or past the active generation's, or no active generation is READY,
   because until it follows the reorg it has no position on the current
@@ -1837,26 +1921,60 @@ A `rebuild_trigger` request retires the READY active generation it was
 recorded beside, as the trigger does for the writer. A `staged_source`
 request names only the stage, so it retires the active generation only when
 the stage has the active schema, which exists only to replace it. Beside a
-newer stage, such as a newer binary's upgrade, the active generation keeps
-opening for the writer, owner, and readers of every binary it admits, and
-only an owner built for the stage's schema acts on the request. A binary
-newer than a same-schema stage replaces it through the ordinary path
-without a request, so no writer requests across versions. Observing the
-active generation's readiness discards a request reported before it, as it
-discards evidence.
+newer stage with a valid header, such as a newer binary's upgrade, the
+active generation keeps opening for the writer, owner, and readers of every
+binary it admits, and only an owner built for the stage's schema acts on
+the request. No newer binary can claim any other `staged_source` request,
+so the binaries the READY active generation admits settle it. Beside no
+stage at all the request is an orphan, and they refuse it as described
+below. Their readers keep serving, and no owner stages on such a request.
+
+Whenever a trigger or a request retires the READY active generation beside
+a stage, the decision validates the stage before it weighs the request,
+because retiring the stage also ends every request bound to it. A stage
+with no valid header, an unexpected journal, an unreadable readiness
+record, a schema below the active S, or, at the active S, an F that
+differs from the active F, is refused with `retire_staged_generation` for
+that stage. The remedy is the same whether a trigger, a request, or both
+retire the active generation, and whether or not the request fits. For
+example, beside a READY S2/F2 active generation and an S2/F1 stage, a
+`staged_source` request for S2/F1 leaves the schema-2 writer and owner
+refusing with `replacement_floor_differs`, as a trigger alone would, and a
+`rebuild_trigger` request beside a stage with no header, or below the
+active S, refuses on the stage rather than as `trigger_beside_stage`.
+Beside a valid stage the request is then checked against it, as described
+below.
+
+A request beside an unfinished active generation and no staged generation
+is never recorded by any release. The decision refuses it before the
+first population starts, as `staged_source_without_stage`,
+`trigger_beside_unfinished`, or `foreign_target`, so the writer never
+populates a generation that the request would retire the moment it is
+marked READY. Readers, who have nothing to serve yet, refuse with the same
+reason. A binary newer than that generation still supersedes it through the
+ordinary path, and a newer staged generation beside it still decides as
+usual.
+A binary newer than a same-schema stage replaces it through the ordinary
+path without a request, so no writer requests across versions. Observing
+the active generation's readiness discards a request reported before it,
+as it discards evidence. The decision never drops any other request the
+engine reports, an orphan included.
 
 Before anything honors a request, the decision checks its target against
 the pair it is bound to. The target must name the store's identity and
-network. A `rebuild_trigger` request must be recorded beside no staged
-generation and target exactly the READY active header, F included. A
-`staged_source` request beside a stage at the active S must target exactly
-the active header, and beside a newer stage it must target that stage's
-S, at any F that is not below a READY active F. No release records a
-request that fails these checks, so nothing honors one. The writer and
-owner that would act on it refuse with `REBUILD_REQUIRED` and
-`clear_replacement_request`, and the refusal names the defect:
-`foreign_target`, `trigger_beside_stage`, `schema_differs`,
-`floor_differs`, or `floor_below_active`. Readers of a READY active generation that admits them keep
+network. A `rebuild_trigger` request must be recorded beside a READY
+active generation and no staged generation, and target exactly the active
+header, F included. A
+`staged_source` request must be recorded beside a staged generation. Beside
+a stage at the active S it must target exactly the active header, and
+beside a newer stage it must target that stage's S, at any F that is not
+below a READY active F. No release records a request that fails these
+checks, so nothing honors one. The writer and owner that would act on it
+refuse with `REBUILD_REQUIRED` and `clear_replacement_request`, also when
+the writer observes a trigger, and the refusal names the defect:
+`foreign_target`, `trigger_beside_stage`, `trigger_beside_unfinished`,
+`staged_source_without_stage`, `schema_differs`, `floor_differs`, or
+`floor_below_active`. Readers of a READY active generation that admits them keep
 serving it. A request on a newer stage never concerns the binaries the
 active generation serves, so they keep opening it whether or not the
 request fits. A binary newer than both generations replaces them through

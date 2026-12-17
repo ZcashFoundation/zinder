@@ -167,6 +167,64 @@ pub enum TransitionProgress {
     Unfinished,
 }
 
+/// Whether a materialized-view stage holds the history the READY active
+/// generation's independently replayed consumers retain, as the engine
+/// verified it in the same snapshot as both generations.
+///
+/// Some view consumers follow their own event cursor instead of the shared
+/// replay cursor and keep their rows after the canonical store prunes the
+/// events they came from. The reorg-incident log is one: it keeps every
+/// incident it recorded, past chain-event retention. A replacement
+/// generation replays only the events the source still retains, so its
+/// rows and cursor for such a consumer can lack history the active
+/// generation serves, which no replay can rebuild. The stage's own
+/// [`SourceEvidence`] cursor says nothing about it.
+///
+/// The engine compares the rows the active generation retains for each
+/// such consumer, and that consumer's cursor, with the stage's. It reports
+/// [`Self::Covered`], [`Self::Transferred`], or [`Self::Behind`] only on
+/// that comparison, and omits the proof when it could not make it. Only a
+/// materialized-view stage beside a READY active generation needs the
+/// proof: a wallet engine reports none, and the decision ignores one there.
+///
+/// Such a consumer's cursor need not equal the shared replay cursor: the
+/// reorg-incident log can lead block replay. The proof compares what each
+/// consumer holds, never the two cursors with each other.
+///
+/// Replay covers history only within the history that numbered it. Beside
+/// a READY active generation whose cursor belongs to another history, such
+/// as the replacement of a generation whose canonical store was replaced,
+/// the stage's replay cannot rebuild rows the active generation recorded
+/// from the old history, so only [`Self::Transferred`] proves the history
+/// held, and [`Self::Covered`] or [`Self::Behind`] proves nothing. Nothing
+/// transfers it implicitly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ConsumerHistory {
+    /// The stage's own replay covers it: every row the active generation
+    /// retains for each such consumer is in the stage, and that consumer's
+    /// cursor in the stage is at or past the active generation's, whether
+    /// or not it is level with the stage's applied event.
+    Covered,
+    /// The stage holds a verified copy of every row the active generation
+    /// retains for each such consumer that its own replay could not
+    /// rebuild, and each such cursor is at or past the active generation's.
+    Transferred,
+    /// Such a consumer's cursor in the stage is behind the active
+    /// generation's, and every row the stage lacks comes from an event the
+    /// source still retains, so the stage's own replay can still reach it.
+    /// Nothing is lost; the writer catches the consumer up.
+    Behind,
+    /// The proof describes an earlier state of the active generation, which
+    /// has since recorded rows for such a consumer or advanced its cursor.
+    Stale,
+    /// The stage lacks rows the active generation retains for such a
+    /// consumer whose events the source no longer retains, so no replay
+    /// rebuilds them.
+    Incomplete,
+}
+
 /// The READY active generation's source cursor, read in the same snapshot
 /// as the staged generation it is compared with.
 ///
@@ -401,7 +459,8 @@ pub enum SourceBinding {
 /// oldest event the source still retains, optionally the event that
 /// committed the source's tip, the READY active generation's
 /// [`ActiveCursor`], and for a materialized-view generation its
-/// [`TransitionProgress`]. The cursor history is required, so no
+/// [`TransitionProgress`] and its [`ConsumerHistory`] against the READY
+/// active generation. The cursor history is required, so no
 /// evidence exists without an explicit verdict on it. Evidence the engine
 /// could not validate is omitted, never guessed, and an omitted fact is
 /// unknown. A role that cannot read the source, such as a PostgreSQL schema
@@ -416,6 +475,8 @@ pub struct SourceEvidence {
     active_cursor: Option<ActiveCursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transition: Option<TransitionProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consumer_history: Option<ConsumerHistory>,
 }
 
 impl SourceEvidence {
@@ -438,6 +499,7 @@ impl SourceEvidence {
             source_tip_event: None,
             active_cursor: None,
             transition: None,
+            consumer_history: None,
         }
     }
 
@@ -484,6 +546,27 @@ impl SourceEvidence {
         self
     }
 
+    /// Adds whether this materialized-view stage holds the history the READY
+    /// active generation's independently replayed consumers retain, read in
+    /// the same snapshot as both generations.
+    ///
+    /// Beside a READY active generation, a materialized-view stage that
+    /// would otherwise be current is current only on
+    /// [`ConsumerHistory::Transferred`], or on [`ConsumerHistory::Covered`]
+    /// when the active cursor is [`CursorHistory::Verified`]. On
+    /// [`ConsumerHistory::Behind`] beside such a cursor it is
+    /// [`SourceStanding::ConsumerHistoryBehind`]. Otherwise, without the
+    /// proof, or on [`ConsumerHistory::Stale`] or
+    /// [`ConsumerHistory::Incomplete`], it is
+    /// [`SourceStanding::ConsumerHistoryUnproven`]. It changes nothing for a
+    /// wallet stage, for a stage beside no READY active generation, or for
+    /// any other standing.
+    #[must_use]
+    pub const fn with_consumer_history(mut self, consumer_history: ConsumerHistory) -> Self {
+        self.consumer_history = Some(consumer_history);
+        self
+    }
+
     /// Classifies the evidence for a generation of `identity`.
     /// `active_ready` says whether the active generation beside it is READY
     /// and therefore serving a position the staged generation must not fall
@@ -501,7 +584,11 @@ impl SourceEvidence {
     /// wallet stage, and a materialized-view stage needs more
     /// ([`ActiveCursor`]). Last, a materialized-view stage placed current
     /// is current only when it reports [`TransitionProgress::Finished`],
-    /// and is otherwise unknown.
+    /// and is otherwise unknown; beside a READY active generation it is
+    /// then current only on a proven [`ConsumerHistory`], behind on a
+    /// replayable lag, and otherwise
+    /// [`SourceStanding::ConsumerHistoryUnproven`]. No earlier verdict
+    /// depends on that proof.
     #[must_use]
     pub const fn standing(self, identity: StoreIdentity, active_ready: bool) -> SourceStanding {
         if matches!(self.binding, SourceBinding::ReplayStopped) {
@@ -543,14 +630,40 @@ impl SourceEvidence {
                 active.standing_of(identity, self.applied_event, self.source_tip_event)
             }
         };
+        if !matches!(position, SourceStanding::Current) {
+            return position;
+        }
+        let views = matches!(identity, StoreIdentity::MaterializedViews);
         // A materialized-view stage's rows match its cursor only when its
         // engine read no transition record, so it switches only on that.
-        let unproven_view = matches!(identity, StoreIdentity::MaterializedViews)
-            && !matches!(self.transition, Some(TransitionProgress::Finished));
-        if unproven_view && matches!(position, SourceStanding::Current) {
-            SourceStanding::Unknown
-        } else {
-            position
+        if views && !matches!(self.transition, Some(TransitionProgress::Finished)) {
+            return SourceStanding::Unknown;
+        }
+        if !(views && active_ready) {
+            return SourceStanding::Current;
+        }
+        // Replacing a serving view generation must not drop the history its
+        // independently replayed consumers retain past source retention.
+        // Replay reaches only the history that numbered the active cursor,
+        // so across histories only a verified transfer proves it.
+        let same_history = matches!(
+            self.active_cursor,
+            Some(ActiveCursor {
+                history: CursorHistory::Verified,
+                ..
+            })
+        );
+        match self.consumer_history {
+            Some(ConsumerHistory::Transferred) => SourceStanding::Current,
+            Some(ConsumerHistory::Covered) if same_history => SourceStanding::Current,
+            Some(ConsumerHistory::Behind) if same_history => SourceStanding::ConsumerHistoryBehind,
+            None
+            | Some(
+                ConsumerHistory::Covered
+                | ConsumerHistory::Behind
+                | ConsumerHistory::Stale
+                | ConsumerHistory::Incomplete,
+            ) => SourceStanding::ConsumerHistoryUnproven,
         }
     }
 }
@@ -581,7 +694,8 @@ pub enum SourceStanding {
     /// serving source's tip when the active fence left the source's branch:
     /// the writer may switch, after revalidating under exclusivity. A
     /// materialized-view stage is current only when it also reports
-    /// [`TransitionProgress::Finished`].
+    /// [`TransitionProgress::Finished`], and beside a READY active
+    /// generation a proven [`ConsumerHistory`].
     Current,
     /// Verified in the serving history, bound to the source, and its next
     /// event retained, but behind the READY active generation: switching
@@ -625,6 +739,26 @@ pub enum SourceStanding {
     /// mid-transition, so the writer finishes the transition first. It is
     /// never replaced for that alone.
     TransitionUnfinished,
+    /// A materialized-view stage that would otherwise be current beside a
+    /// READY active generation whose verified cursor shares its history,
+    /// but whose independently replayed consumer is
+    /// [`ConsumerHistory::Behind`]: every row it lacks is still retained
+    /// by the source, so the writer catches it up first. It is never
+    /// replaced for that alone.
+    ConsumerHistoryBehind,
+    /// A materialized-view stage that would otherwise be current beside a
+    /// READY active generation, but whose [`ConsumerHistory`] is omitted,
+    /// [`ConsumerHistory::Stale`], or [`ConsumerHistory::Incomplete`], or,
+    /// beside an active cursor from another history, anything but
+    /// [`ConsumerHistory::Transferred`]. Promoting it could drop history
+    /// the active generation's independently replayed consumers serve, such
+    /// as reorg incidents whose events the source pruned, so it never
+    /// switches, and the writer validates it again. It is never replaced
+    /// for that alone, because a fresh generation replays the same retained
+    /// events. A stage whose history is lost stays unpromoted until a
+    /// verified transfer is reported, while the READY active generation
+    /// keeps serving.
+    ConsumerHistoryUnproven,
     /// The materialized-view generation's terminal replay-stop marker is
     /// present ([`SourceBinding::ReplayStopped`]). Its views can never be
     /// served again, whatever its cursor and binding say, so a fresh
@@ -663,7 +797,9 @@ impl SourceStanding {
             | Self::BehindActive
             | Self::BehindSource
             | Self::FenceReorganized
-            | Self::TransitionUnfinished => false,
+            | Self::TransitionUnfinished
+            | Self::ConsumerHistoryBehind
+            | Self::ConsumerHistoryUnproven => false,
         }
     }
 }
@@ -708,11 +844,16 @@ impl SourceStanding {
 /// generation it was recorded beside, as the trigger does for the writer. A
 /// [`ReplacementReason::StagedSource`] request names only the stage, so it
 /// retires the active generation only when the stage has the active schema,
-/// which exists only to replace it. Beside a newer stage, such as a newer
-/// binary's upgrade, the active generation keeps opening for every binary
-/// it admits, and only an owner built for the stage's schema acts on the
-/// request. The engine also stops reporting a request once it observes the
-/// active generation's readiness again.
+/// which exists only to replace it. Beside a newer stage with a valid
+/// header, such as a newer binary's upgrade, the active generation keeps
+/// opening for every binary it admits, and only an owner built for the
+/// stage's schema acts on the request. Beside no stage, a stage without a
+/// valid header, or one below the active schema, the request names nothing
+/// any release stages: the writer and owner of every binary the READY
+/// active generation admits refuse, on the orphan request
+/// ([`RequestDefect::StagedSourceWithoutStage`]) or on the unusable stage,
+/// while its readers keep serving it. The engine also stops reporting a
+/// request once it observes the active generation's readiness again.
 ///
 /// A request is not evidence. It never changes the staged generation's
 /// [`SourceStanding`], never admits or promotes a generation, and grants
@@ -768,12 +909,6 @@ impl ReplacementRequest {
     pub const fn reason(self) -> ReplacementReason {
         self.reason
     }
-
-    /// Whether the request describes the staged generation, which it can
-    /// only do beside one.
-    pub(super) const fn names_staged_generation(self) -> bool {
-        matches!(self.reason, ReplacementReason::StagedSource(_))
-    }
 }
 
 /// Why a PostgreSQL derived writer asked for a fresh generation.
@@ -817,4 +952,15 @@ pub enum RequestDefect {
     /// below the READY active generation's floor. Promoting it would admit
     /// binaries the published generation refuses.
     FloorBelowActive,
+    /// A [`ReplacementReason::StagedSource`] request beside no staged
+    /// generation. A writer records one only against the stage it
+    /// validated, and the request is bound to that pair, so an orphan
+    /// describes a stage the store does not hold and nothing stages on it.
+    StagedSourceWithoutStage,
+    /// A [`ReplacementReason::RebuildTrigger`] request beside an active
+    /// generation that is not READY and no staged generation. A trigger
+    /// retires only a READY active generation, so no writer records one
+    /// there; left in place, it would retire the first generation as soon
+    /// as its population marked it READY.
+    TriggerBesideUnfinished,
 }
