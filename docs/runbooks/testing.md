@@ -264,6 +264,17 @@ progress. Other tests drop their schemas on the same primary, and the standby
 cancels sessions that block replay of that cleanup for longer than
 `max_standby_streaming_delay`.
 
+To check that header text a client cannot decode fails schema inspection,
+point `ZINDER_TEST_POSTGRES_DATABASE_URL` at a database created with
+`ENCODING 'SQL_ASCII'`, the only encoding that stores text that is not
+UTF-8. On any other database the test returns without checking anything:
+
+```bash
+ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55434/zinder_bench' \
+  cargo nextest run -p zinder-postgres --profile=ci-postgres --run-ignored=all \
+    -E 'test(undecodable_header_text_is_a_read_error_beside_a_readable_foreign_field)'
+```
+
 ### Heavy probes
 
 Coverage and mutation testing are slow. Scheduled CI runs them weekly. Edit the

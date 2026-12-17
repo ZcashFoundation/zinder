@@ -1195,8 +1195,11 @@ impl Census {
     }
 }
 
-/// Reads a catalog column, whose type PostgreSQL fixes, as an error rather
-/// than a panic if it ever differs.
+/// Reads a catalog or metadata column, whose type the statement fixes, as
+/// an error rather than a panic if it ever differs or cannot be decoded.
+///
+/// The error is not retried, and it names the column and the decoding
+/// failure, never the value.
 fn catalog_field<'row, T: FromSql<'row>>(
     row: &'row Row,
     index: usize,
@@ -1237,9 +1240,10 @@ async fn read_header(
         [row] => row,
         _ => return Ok(StoreContents::Unrecognized),
     };
-    let Some((identity, network, schema_version, compat_floor)) = header_fields(row) else {
-        return Ok(StoreContents::Unrecognized);
-    };
+    // A value the client cannot decode is a read error, not an unrecognized
+    // header: reporting it as unrecognized would hide a foreign identity or
+    // network that reads on its own and recommend a rebuild.
+    let (identity, network, schema_version, compat_floor) = header_fields(row)?;
     // A null reads as an empty name or as schema 0, so it is a defect, and
     // a defective row keeps the identity and network it names on their own:
     // the decision refuses a foreign one as foreign before the defect.
@@ -1253,12 +1257,14 @@ async fn read_header(
 
 type HeaderFields = (Option<String>, Option<String>, Option<i32>, Option<i32>);
 
-fn header_fields(row: &Row) -> Option<HeaderFields> {
-    Some((
-        row.try_get(0).ok()?,
-        row.try_get(1).ok()?,
-        row.try_get(2).ok()?,
-        row.try_get(3).ok()?,
+/// Decodes the header row. A null is `None`, which the caller reads as a
+/// defect; only a value the client cannot decode is an error.
+fn header_fields(row: &Row) -> Result<HeaderFields, PostgresStoreError> {
+    Ok((
+        catalog_field(row, 0)?,
+        catalog_field(row, 1)?,
+        catalog_field(row, 2)?,
+        catalog_field(row, 3)?,
     ))
 }
 

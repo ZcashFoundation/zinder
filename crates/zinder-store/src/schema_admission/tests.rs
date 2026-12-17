@@ -20,6 +20,7 @@ mod defective_headers;
 mod off_branch_fence;
 mod owner_handoff;
 mod rebuild_triggers;
+mod replay_health;
 mod request_target;
 mod source_evidence;
 mod source_history;
@@ -601,6 +602,46 @@ fn missing_steps_are_never_fabricated() -> TestResult {
             ReasonCode::MigrationRequired,
             Remedy::ObtainMigrationPath,
         );
+        // An online first step that would change the floor is no path
+        // either.
+        let online_raise = support(
+            engine,
+            StoreIdentity::Canonical,
+            3,
+            2,
+            vec![
+                step(1, 2, 2)?,
+                step(2, 3, 2)?.with_compatibility(StepCompatibility::Online),
+            ],
+        )?;
+        let changed = assess(
+            &AdmissionContext::new(online_raise, NETWORK),
+            canonical(2, 1)?,
+        );
+        assert_refused_everywhere(
+            &changed,
+            ReasonCode::MigrationRequired,
+            Remedy::ObtainMigrationPath,
+        );
+        // Every case names a missing admissible path, never only missing
+        // steps, and keeps its stable code.
+        for (assessment, from) in [(&assessment, 1), (&refused, 2), (&changed, 2)] {
+            let disposition = assessment.disposition(AdmissionRole::Writer);
+            let reason = refusal(&disposition).ok_or("the writer refuses")?;
+            assert_eq!(
+                reason.to_string(),
+                format!(
+                    "MIGRATION_REQUIRED: no admissible upgrade path from schema {from} to 3: \
+                     a step is missing, or the first step would lower the store's floor or \
+                     change it while online"
+                )
+            );
+            assert!(
+                reason
+                    .to_string()
+                    .starts_with(ReasonCode::MigrationRequired.as_str())
+            );
+        }
     }
     Ok(())
 }

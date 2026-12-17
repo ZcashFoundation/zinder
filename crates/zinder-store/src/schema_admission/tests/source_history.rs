@@ -310,7 +310,8 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
                 | SourceStanding::ReplayContractDiffers
                 | SourceStanding::LineageDiffers
                 | SourceStanding::CursorEventDiffers
-                | SourceStanding::CursorUnrecorded => SchemaWork::CheckStagedSource(staged),
+                | SourceStanding::CursorUnrecorded
+                | SourceStanding::ReplayStopped => SchemaWork::CheckStagedSource(staged),
             };
             let observation = StoreObservation::new(StoreContents::Header(active))
                 .with_staged_generation(ready(staged))

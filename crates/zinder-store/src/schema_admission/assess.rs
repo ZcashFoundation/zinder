@@ -357,7 +357,9 @@ impl StoreObservation {
     /// Adds the replacement request a PostgreSQL derived writer recorded
     /// against the pair this snapshot observed. The engine reports one only
     /// while the active-generation pointer still names that pair; the
-    /// owner's [`SchemaWork::PrepareRebuild`] clears it.
+    /// owner's [`SchemaWork::PrepareRebuild`] clears exactly that request.
+    /// The writer records one only where the pointer records none, so an
+    /// observed request is never overwritten.
     ///
     /// Call it after [`Self::with_staged_generation`]: a later stage
     /// discards it, and a [`ReplacementReason::StagedSource`] request
@@ -1276,9 +1278,10 @@ enum StagedGeneration {
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
 /// the READY active generation, behind the source's tip when the active
 /// fence left the source's branch, or on a branch a recoverable reorg
-/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage that can never become current
-/// is replaced ([`SchemaWork::ReplaceDerived`]); and only current evidence
-/// promotes it.
+/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage
+/// that can never become current, such as a materialized-view stage whose
+/// replay stopped, is replaced ([`SchemaWork::ReplaceDerived`]); and only
+/// current evidence promotes it.
 const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> SchemaWork {
     match standing {
         SourceStanding::Current => SchemaWork::PromoteDerived(target),
@@ -1292,7 +1295,8 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
         | SourceStanding::ReplayContractDiffers
         | SourceStanding::LineageDiffers
         | SourceStanding::CursorEventDiffers
-        | SourceStanding::CursorUnrecorded => SchemaWork::ReplaceDerived(target),
+        | SourceStanding::CursorUnrecorded
+        | SourceStanding::ReplayStopped => SchemaWork::ReplaceDerived(target),
     }
 }
 
@@ -1461,11 +1465,20 @@ pub enum SchemaWork {
     /// The writer performs it when its own observation, a
     /// [`RebuildTrigger`] or a staged generation's [`SourceEvidence`],
     /// requires a fresh generation that only the source-blind owner can
-    /// stage. It is DML only: the `UPDATE` records why, and commits only
-    /// while the pointer still names the active and staged generations this
-    /// assessment observed, so the request is bound to that pair. It
-    /// changes no generation, header, or readiness record, admits nothing,
-    /// and promotes nothing. The owner then performs [`Self::PrepareRebuild`]
+    /// stage. It is DML only: one atomic `UPDATE` records why, and commits
+    /// only while all of these still hold:
+    ///
+    /// - the writer's fence is the current one, so a writer another writer
+    ///   superseded records nothing;
+    /// - the pointer names the active and staged generations this
+    ///   assessment observed, so the request is bound to that pair;
+    /// - the pointer records no request, as this assessment observed, so no
+    ///   writer overwrites a request or records a second one.
+    ///
+    /// Generation names are never reused, so a pair that matches was not
+    /// staged again in between. If any guard fails, the `UPDATE` changes
+    /// nothing and the writer assesses again. It changes no generation,
+    /// header, or readiness record, admits nothing, and promotes nothing. The owner then performs [`Self::PrepareRebuild`]
     /// on it, which clears it, and the writer waits.
     ///
     /// The writer records exactly this request, target included: a
@@ -1484,14 +1497,17 @@ pub enum SchemaWork {
     /// owner-provisioned active-generation pointer.
     ///
     /// The pointer update is conditional on the pointer still naming the
-    /// active and staged generations this assessment observed, so two
-    /// owners never both stage. Naming a new staged generation also
+    /// active and staged generations this assessment observed, and on it
+    /// recording exactly the [`ReplacementRequest`] this assessment
+    /// observed, or none when it observed none, so two owners never both
+    /// stage and no owner stages on a request it did not read. When a guard
+    /// fails, it changes nothing and the owner assesses again. Naming a new staged generation also
     /// invalidates every writer fence taken on the one it replaces, so a
     /// writer still building a stale staged generation, or populating an
     /// unfinished first generation, can never promote it afterwards. The
     /// active generation is never touched and keeps serving the readers it
-    /// admits. The same pointer update clears any [`ReplacementRequest`]
-    /// recorded against the replaced pair. The writer then rebuilds the
+    /// admits. The same pointer update clears the observed
+    /// [`ReplacementRequest`], the only one its guard allows. The writer then rebuilds the
     /// data.
     ///
     /// On a recorded request the header is exactly the request's validated
@@ -1542,10 +1558,32 @@ pub enum SchemaWork {
     ///   current branch when that history differs, or, when the active
     ///   fence left the source's branch, at the event that committed the
     ///   source's tip;
+    /// - for a materialized-view generation, that its replay-stop marker
+    ///   is absent, read in the same snapshot or transaction as the
+    ///   generation it switches to; a marker it cannot read stops the
+    ///   switch;
     /// - the pointer and fence guards above.
     ///
     /// The same [`SourceEvidence`] rules decide each check, so any check
     /// whose standing is not current switches nothing.
+    ///
+    /// The derived writer's own guards do not protect the source checks:
+    /// the canonical writer can reorganize its branch, prune retained
+    /// events, change its replay contract, or replace its history between
+    /// those checks and the switch's commit. The switch therefore holds a
+    /// canonical source fence from its source checks through its commit.
+    /// It is a guard that every canonical commit of those kinds must also
+    /// take, so none of them commits in between. An equivalent is a
+    /// validation that commits atomically with the switch and fails when
+    /// such a canonical commit landed after the source checks. On
+    /// PostgreSQL the switching transaction takes the fence. On `RocksDB`,
+    /// whose canonical store another process writes, the canonical writer
+    /// grants it. A writer that cannot hold the fence, or finds that it
+    /// moved, switches nothing and assesses again, and the active
+    /// generation keeps serving. A canonical change after the commit
+    /// reaches the promoted generation as it reaches any active one: its
+    /// writer follows an ordinary reorg, and a [`RebuildTrigger`] retires
+    /// it otherwise.
     RebuildDerived(StoreHeader),
     /// `RocksDB` only: discard any staged store and build a fresh generation
     /// at this header beside the active store. It replaces the READY active
@@ -1595,18 +1633,23 @@ pub enum SchemaWork {
     /// source's fence and replay contract, the source still retains its
     /// next event, and it is not behind the READY active generation, or is
     /// at the source's tip when the active fence left the source's branch.
+    /// A materialized-view stage whose replay-stop marker is present is
+    /// never promoted: its standing is [`SourceStanding::ReplayStopped`],
+    /// and a fresh store replaces it.
     ///
     /// The decision is not the switch. The writer built for exactly this
     /// header's schema takes the store's exclusive writer ownership, then
     /// revalidates the staged store's header, READY record, identity,
-    /// network, schema, and floor, and every source check listed under
-    /// [`Self::RebuildDerived`], including the cursor's lineage and the
-    /// event that committed its tip and its position, and
-    /// switches the pointer only while it still names the same active and
-    /// staged generations this assessment observed and the writer's fence is
-    /// still the current one; otherwise it changes nothing and assesses
-    /// again. It never rebuilds the finished data and reserves no space, but
-    /// it reads the canonical store to revalidate. Readers keep serving the
+    /// network, schema, and floor, and every check listed under
+    /// [`Self::RebuildDerived`]: the cursor's lineage and the event that
+    /// committed its tip, its position, and for materialized views the
+    /// absence of a replay-stop marker. It holds the canonical source fence
+    /// described there from those checks through the switch, and switches
+    /// the pointer only while it still names the same active and staged
+    /// generations this assessment observed and the writer's fence is still
+    /// the current one; otherwise it changes nothing and assesses again. It
+    /// never rebuilds the finished data and reserves no space, but it reads
+    /// the canonical store to revalidate. Readers keep serving the
     /// active generation it admits until the switch, and wait otherwise. A
     /// PostgreSQL staged generation is never READY, so this work never
     /// appears there.
@@ -1906,9 +1949,13 @@ pub enum RefusalReason {
         /// The smallest binary schema the store admits.
         minimum_schema: SchemaVersion,
     },
-    /// The store is older than the binary and this binary has no steps from
-    /// its schema.
-    #[error("MIGRATION_REQUIRED: no steps from schema {from} to {to}")]
+    /// The store is older than the binary and this binary has no admissible
+    /// upgrade path from it: no declared steps lead from the store's schema,
+    /// or the first of them would lower the store's floor or change it
+    /// while online.
+    #[error(
+        "MIGRATION_REQUIRED: no admissible upgrade path from schema {from} to {to}: a step is missing, or the first step would lower the store's floor or change it while online"
+    )]
     MigrationRequired {
         /// The store's schema.
         from: SchemaVersion,

@@ -76,6 +76,11 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
             Some(evidence_with_history(CursorHistory::Unrecorded)?),
             SourceStanding::CursorUnrecorded,
         ),
+        // A stopped replay is replaced even at a fully matching position.
+        (
+            Some(evidence(SourceBinding::ReplayStopped, 9, 1, Some(9))?),
+            SourceStanding::ReplayStopped,
+        ),
     ])
 }
 
@@ -130,7 +135,8 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
                 | SourceStanding::ReplayContractDiffers
                 | SourceStanding::LineageDiffers
                 | SourceStanding::CursorEventDiffers
-                | SourceStanding::CursorUnrecorded => SchemaWork::ReplaceDerived(staged),
+                | SourceStanding::CursorUnrecorded
+                | SourceStanding::ReplayStopped => SchemaWork::ReplaceDerived(staged),
             };
             let label = format!("{identity:?} {standing:?}");
             assert_eq!(
@@ -271,7 +277,8 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
                 | SourceStanding::ReplayContractDiffers
                 | SourceStanding::LineageDiffers
                 | SourceStanding::CursorEventDiffers
-                | SourceStanding::CursorUnrecorded => SchemaWork::ReplaceDerived(newer),
+                | SourceStanding::CursorUnrecorded
+                | SourceStanding::ReplayStopped => SchemaWork::ReplaceDerived(newer),
             };
             assert_eq!(
                 assessment.decision(),
