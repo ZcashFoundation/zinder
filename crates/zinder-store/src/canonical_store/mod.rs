@@ -85,7 +85,9 @@ use zinder_core::{
     ShieldedProtocol,
 };
 
-use crate::RawBlobRetention;
+use crate::{
+    RawBlobRetention, header_admission::HeaderAdmissionError, store_header_file::StoreLocationError,
+};
 
 #[cfg(test)]
 use zinder_testkit::process_crash::crash_point;
@@ -907,7 +909,7 @@ pub enum CanonicalStoreError {
     /// catch-up. [`Self::awaits_schema_admission`] says whether to try again.
     #[error(
         "canonical store schema admission did not open {path:?}: {}",
-        describe_disposition(disposition)
+        crate::header_admission::describe_disposition(disposition)
     )]
     SchemaNotAdmitted {
         /// The store whose header was assessed.
@@ -1461,16 +1463,29 @@ impl CanonicalStoreError {
     }
 }
 
-/// Describes a schema disposition that did not open the store.
-fn describe_disposition(disposition: &crate::schema_admission::Disposition) -> String {
-    use crate::schema_admission::Disposition;
-    match disposition {
-        Disposition::Wait(code) => format!("{code}: waiting for another actor to finish"),
-        Disposition::Refuse(reason) => format!("{reason} (remedy: {:?})", reason.remedy()),
-        Disposition::Perform(work) => format!("{}: this open does not perform it", work.code()),
-        Disposition::CheckInputs(inputs) => format!("this open does not check {inputs:?}"),
-        Disposition::Open(_) | Disposition::NoOwnerWork | Disposition::Report => {
-            format!("{disposition:?}")
+impl From<HeaderAdmissionError> for CanonicalStoreError {
+    fn from(error: HeaderAdmissionError) -> Self {
+        match error {
+            HeaderAdmissionError::Location(StoreLocationError { path, source }) => {
+                Self::PathUnavailable { path, source }
+            }
+            HeaderAdmissionError::NotAdmitted { path, disposition } => {
+                Self::SchemaNotAdmitted { path, disposition }
+            }
+            HeaderAdmissionError::HeaderChanged {
+                ref path,
+                admitted,
+                found,
+            } => Self::admission(
+                path,
+                format!(
+                    "store header changed from schema {} floor {} to schema {} floor {} after admission",
+                    admitted.schema(),
+                    admitted.compat_floor(),
+                    found.schema(),
+                    found.compat_floor()
+                ),
+            ),
         }
     }
 }

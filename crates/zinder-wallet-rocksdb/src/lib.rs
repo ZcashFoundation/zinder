@@ -45,6 +45,7 @@ mod build_lock;
 mod build_progress;
 mod error;
 mod projection_load;
+mod schema_open;
 mod schema_probe;
 mod secondary;
 #[cfg(test)]

@@ -28,7 +28,10 @@ use zinder_core::{
 use zinder_store::{
     BoundedRocksDbOpen, CanonicalEventFence, CanonicalRetainedEvent, CanonicalStoreError,
     RocksDbIoMode, RocksDbOpenRole, RocksDbResourceBudget, build_block_based_table_factory,
+    header_admission::OpenedSchemaCheck,
     keep_blocks_of_dropped_table_files, open_bounded_rocksdb,
+    schema_admission::{AdmissionRole, AdmittedSchema},
+    store_header_file::{Rebuild, STORE_HEADER_FILE_NAME},
 };
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_PROJECTION_SCHEMA_VERSION,
@@ -49,6 +52,7 @@ use crate::{
         BuildProgress, check_build_cancelled, record_progress, record_progress_every_interval,
     },
     projection_load::PreparedWalletProjectionLoad,
+    schema_open,
 };
 
 #[cfg(test)]
@@ -363,6 +367,8 @@ pub struct RocksDbWalletStore {
     /// has not synced yet. At most one does: the next transition syncs it
     /// before it plans.
     pub(crate) transition_sync_pending: bool,
+    /// Header this handle was admitted with.
+    pub(crate) admitted_schema: AdmittedSchema,
 }
 
 /// A cold-admitted READY wallet held only for canonical following.
@@ -379,7 +385,7 @@ impl RocksDbWalletBuildStore {
     /// Creates a fresh, non-queryable BUILDING store.
     ///
     /// The store is initialized in a sibling directory and renamed into place
-    /// after its BUILDING control record is durable.
+    /// after its unfinished header and BUILDING control record are durable.
     pub fn create_fresh(
         path: impl AsRef<Path>,
         network: Network,
@@ -394,9 +400,11 @@ impl RocksDbWalletBuildStore {
                 path: path.to_path_buf(),
             });
         }
+        let header = schema_open::fresh_header(path, network)?;
         let initialization_path = crate::build::store_initialization_path(path);
         create_fresh_directory(&initialization_path)?;
         crash_point("wallet_projection.build_store.after_initialization_directory");
+        schema_open::record_header(&initialization_path, header, Rebuild::Unfinished)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Primary {
                 path: &initialization_path,
@@ -432,7 +440,9 @@ impl RocksDbWalletBuildStore {
         })
     }
 
-    /// Reopens an existing BUILDING store after exact schema and network admission.
+    /// Reopens an existing unfinished build, as its header file records it.
+    ///
+    /// Returns [`RocksDbWalletError::SchemaAdmission`] for a finished wallet.
     pub fn open(
         path: impl AsRef<Path>,
         expected_network: Network,
@@ -445,16 +455,7 @@ impl RocksDbWalletBuildStore {
                 path: path.to_path_buf(),
                 source,
             })?;
-        require_exact_column_families(&store_path)?;
-        let bounded_open = open_bounded_rocksdb(
-            RocksDbOpenRole::ReadOnlyProbe { path: &store_path },
-            resource_budget,
-            wallet_column_family_descriptors,
-        )
-        .map_err(|source| RocksDbWalletError::rocksdb("build-store reopen", source))?;
-        let control = decode_only_control(&bounded_open)?;
-        require_building_control(&control, &store_path, expected_network)?;
-        drop(bounded_open);
+        schema_open::unfinished_header(&store_path, expected_network)?;
         Ok(Self {
             store_path,
             resource_budget,
@@ -462,15 +463,14 @@ impl RocksDbWalletBuildStore {
         })
     }
 
-    /// Removes an unpublished BUILDING store and its owned staging files.
+    /// Removes an unfinished build and its owned staging files.
     ///
     /// The build lock excludes a builder that is still active on this path.
+    /// The header file is removed last, so an interrupted removal still names
+    /// an unfinished build that the next start can discard.
     pub fn discard_unpublished(self) -> Result<(), RocksDbWalletError> {
         let _build_lock = WalletBuildLock::acquire(&self.store_path)?;
-        let (bounded_open, _) = self.open_building_control(RocksDbOpenRole::ReadOnlyProbe {
-            path: &self.store_path,
-        })?;
-        drop(bounded_open);
+        schema_open::unfinished_header(&self.store_path, self.network)?;
 
         let staging_path = crate::build::projection_staging_path(&self.store_path);
         if staging_path.exists() {
@@ -481,9 +481,11 @@ impl RocksDbWalletBuildStore {
                 }
             })?;
         }
-        fs::remove_dir_all(&self.store_path).map_err(|source| RocksDbWalletError::PathUnavailable {
-            path: self.store_path,
-            source,
+        remove_store_directory(&self.store_path).map_err(|source| {
+            RocksDbWalletError::PathUnavailable {
+                path: self.store_path,
+                source,
+            }
         })
     }
 
@@ -491,6 +493,7 @@ impl RocksDbWalletBuildStore {
         &self,
         role: RocksDbOpenRole<'_>,
     ) -> Result<(BoundedRocksDbOpen, WalletStoreControlRecord), RocksDbWalletError> {
+        schema_open::unfinished_header(&self.store_path, self.network)?;
         require_exact_column_families(&self.store_path)?;
         let bounded_open =
             open_bounded_rocksdb(role, self.resource_budget, wallet_column_family_descriptors)
@@ -698,7 +701,7 @@ impl ValidatedRocksDbWalletBuild {
             return Err(RocksDbWalletError::ProjectionBuildCancelled);
         }
         publication.write()?;
-        Ok((self.into_store(next_control, ready), undo_bytes))
+        Ok((self.into_store(next_control, ready)?, undo_bytes))
     }
 
     #[cfg(test)]
@@ -713,7 +716,7 @@ impl ValidatedRocksDbWalletBuild {
                 .saturating_add(crate::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES - 1),
         )?
         .write()?;
-        Ok(self.into_store(next_control, ready))
+        self.into_store(next_control, ready)
     }
 
     fn ready_control(&self, evidence: WalletProjectionReadyEvidence) -> WalletStoreControlRecord {
@@ -725,13 +728,20 @@ impl ValidatedRocksDbWalletBuild {
         }
     }
 
+    /// Records the durable READY publication as finished in the header file,
+    /// which is what lets any later open admit the wallet.
     fn into_store(
         self,
         control: WalletStoreControlRecord,
         ready_evidence: WalletProjectionReadyEvidence,
-    ) -> RocksDbWalletStore {
+    ) -> Result<RocksDbWalletStore, RocksDbWalletError> {
+        let path = self.bounded_open.db.path();
+        let header = schema_open::unfinished_header(path, control.network)?;
+        schema_open::record_header(path, header, Rebuild::Finished)?;
+        crash_point("wallet_projection.build_publication.after_finished_header");
+        let admitted_schema = schema_open::admit(path, control.network, AdmissionRole::Writer)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&self.bounded_open);
-        RocksDbWalletStore {
+        Ok(RocksDbWalletStore {
             bounded_open: self.bounded_open,
             control,
             ready_evidence,
@@ -739,7 +749,8 @@ impl ValidatedRocksDbWalletBuild {
             verified_undo_suffix_generation: None,
             transition_sync_pending: false,
             last_transition_footprint: None,
-        }
+            admitted_schema,
+        })
     }
 }
 
@@ -782,15 +793,21 @@ impl RocksDbWalletStore {
                 path: path.to_path_buf(),
                 source,
             })?;
-        if !crate::RocksDbWalletSecondary::primary_is_ready(&store_path, expected_network)? {
-            return Err(RocksDbWalletError::StoreNotReady { path: store_path });
-        }
+        let admitted_schema =
+            schema_open::admit(&store_path, expected_network, AdmissionRole::Writer)?;
+        require_exact_column_families(&store_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: &store_path },
             resource_budget,
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
+        schema_open::recheck(
+            &store_path,
+            expected_network,
+            admitted_schema,
+            OpenedSchemaCheck::Writer,
+        )?;
         require_exact_open_column_families(&bounded_open.db)?;
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence = ready_evidence_from_control(&control, &store_path, expected_network)?;
@@ -804,6 +821,7 @@ impl RocksDbWalletStore {
                 verified_undo_suffix_generation: None,
                 transition_sync_pending: false,
                 last_transition_footprint: None,
+                admitted_schema,
             },
         })
     }
@@ -1326,6 +1344,7 @@ impl RocksDbWalletFollowingStore {
     ) -> Result<WalletOwnerCheckpointEvidence, RocksDbWalletError> {
         validate_resource_budget(config.resource_budget)?;
         let target = target.as_ref();
+        schema_open::admit(target, expected_network, AdmissionRole::Reader)?;
         require_exact_column_families(target)?;
         let opened = open_bounded_rocksdb(
             RocksDbOpenRole::ReadOnlyProbe { path: target },
@@ -1434,6 +1453,12 @@ impl RocksDbWalletFollowingStore {
                 source,
             }
         })?;
+        // Last, so an interrupted checkpoint is never admitted.
+        schema_open::record_header(
+            target,
+            self.store.admitted_schema.store(),
+            Rebuild::Finished,
+        )?;
         Ok(WalletOwnerCheckpointAdmission {
             network: self.network(),
             database_identity,
@@ -1936,6 +1961,24 @@ pub(crate) fn validate_resource_budget(
     resource_budget
         .validate()
         .map_err(|reason| RocksDbWalletError::InvalidResourceBudget { reason })
+}
+
+/// Removes the store directory `path`, and its header file after every other
+/// entry.
+fn remove_store_directory(path: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_name() == STORE_HEADER_FILE_NAME {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::File::open(path)?.sync_all()?;
+    fs::remove_dir_all(path)
 }
 
 fn create_fresh_directory(path: &Path) -> Result<(), RocksDbWalletError> {
