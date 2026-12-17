@@ -1223,6 +1223,7 @@ impl ChainIndex for ScriptedWalletQuery {
             Vec::new()
         };
         Ok(Response::new(chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations,
         }))
     }

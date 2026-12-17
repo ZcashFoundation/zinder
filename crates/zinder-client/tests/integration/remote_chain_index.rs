@@ -34,11 +34,11 @@ use tonic::{
 };
 use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, Capability, CapabilityDescriptor, ChainEvent,
-    ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
+    ChainFreshnessState, ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network, NetworkUpgradeActivation, OwnedChainSnapshot,
-    RemoteChainIndex, RemoteOpenOptions, RetryPolicy, TransactionId, TransparentAddressTxIdsQuery,
-    TransparentInputKind, TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus,
-    TransparentUnspentOutput,
+    RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId,
+    TransparentAddressTxIdsQuery, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TransparentUnspentOutput,
 };
 use zinder_core::TransparentSpendFact;
 use zinder_proto::v1::{chain, wallet};
@@ -229,10 +229,17 @@ async fn remote_chain_index_returns_typed_network_upgrade_activations() -> eyre:
         network: Network::ZcashRegtest,
     })?;
 
+    let schedule = chain_index.network_upgrade_schedule().await?;
     let activations = chain_index.network_upgrade_activations().await?;
     let erased: &dyn ChainIndex = &chain_index;
     let erased_activations = erased.network_upgrade_activations().await?;
 
+    assert_eq!(schedule.activations, expected);
+    assert_eq!(
+        schedule.chain_epoch,
+        chain_index.current_epoch().await?,
+        "one call returns the table with the epoch it was read from"
+    );
     assert_eq!(activations, expected);
     assert_eq!(erased_activations, expected);
     let first = activations
@@ -1392,17 +1399,47 @@ async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()>
 #[derive(Clone)]
 struct CountingServerInfo {
     calls: Arc<std::sync::atomic::AtomicU64>,
+    contract_revision: u32,
+    advertise_schedule: Arc<std::sync::atomic::AtomicBool>,
+    serves_chain_view: Arc<std::sync::atomic::AtomicBool>,
     advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
     fail_next_standard_fee_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    fail_next_activations_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    /// `NetworkUpgradeActivations` requests that asked for the chain view.
+    view_requests: Arc<std::sync::atomic::AtomicU64>,
+    /// `NetworkUpgradeActivations` requests for the table alone.
+    table_only_requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CountingServerInfo {
     fn new() -> Self {
+        Self::reporting(zinder_proto::CONTRACT_REVISION)
+    }
+
+    /// A server that reports `contract_revision` and advertises and answers
+    /// the schedule the way that revision does.
+    fn reporting(contract_revision: u32) -> Self {
+        let serves_schedule = contract_revision >= 23;
         Self {
             calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            contract_revision,
+            advertise_schedule: Arc::new(std::sync::atomic::AtomicBool::new(serves_schedule)),
+            serves_chain_view: Arc::new(std::sync::atomic::AtomicBool::new(serves_schedule)),
             advertise_standard_fee: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_next_standard_fee_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_next_activations_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            view_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            table_only_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Switches the server between answering the schedule the way revision
+    /// 23 does and the way revision 22 does.
+    fn serve_schedule(&self, serves: bool) {
+        self.advertise_schedule
+            .store(serves, std::sync::atomic::Ordering::SeqCst);
+        self.serves_chain_view
+            .store(serves, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1416,8 +1453,17 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
 
     fn call(&mut self, _: tonic::Request<chain::ServerInfoRequest>) -> Self::Future {
         let call_number = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let contract_revision = self.contract_revision;
         let mut capabilities =
             vec![zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1.to_owned()];
+        if self
+            .advertise_schedule
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            capabilities.push(
+                zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1.to_owned(),
+            );
+        }
         if self
             .advertise_standard_fee
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1432,7 +1478,7 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
                             Network::ZcashRegtest,
                         )
                         .to_owned(),
-                        contract_revision: zinder_proto::CONTRACT_REVISION,
+                        contract_revision,
                         capabilities,
                         ..Default::default()
                     }),
@@ -1447,16 +1493,64 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
     }
 }
 
-#[derive(Clone, Copy)]
-struct StubActivationsRpc;
+/// Answers the schedule with its chain view from contract revision 23, when
+/// the request asks for it, and without it otherwise.
+#[derive(Clone)]
+struct StubActivationsRpc {
+    with_chain_view: bool,
+    fail_unavailable: bool,
+    view_requests: Arc<std::sync::atomic::AtomicU64>,
+    table_only_requests: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRpc {
     type Response = chain::NetworkUpgradeActivationsResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<chain::NetworkUpgradeActivationsRequest>) -> Self::Future {
+    fn call(
+        &mut self,
+        request: tonic::Request<chain::NetworkUpgradeActivationsRequest>,
+    ) -> Self::Future {
+        let include_chain_view = request.into_inner().include_chain_view;
+        let counter = if include_chain_view {
+            &self.view_requests
+        } else {
+            &self.table_only_requests
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let with_chain_view = self.with_chain_view && include_chain_view;
+        let fail_unavailable = self.fail_unavailable;
         Box::pin(async move {
+            if fail_unavailable {
+                return Err(Status::unavailable("simulated backend restart"));
+            }
+            let tip = || chain::BlockTip {
+                height: 1,
+                hash: "11".repeat(32),
+            };
             Ok(Response::new(chain::NetworkUpgradeActivationsResponse {
+                chain_view: with_chain_view.then(|| chain::ChainView {
+                    chain_epoch: Some(chain::ChainEpoch {
+                        chain_epoch_id: 1,
+                        network_name: zinder_core::wire::encode_zinder_native_chain_name(
+                            Network::ZcashRegtest,
+                        )
+                        .to_owned(),
+                        artifact_schema_version: 1,
+                        created_at_millis: 1_774_670_400_000,
+                        visible_tip: Some(tip()),
+                        settled_tip: Some(tip()),
+                        ..Default::default()
+                    }),
+                    // The tip a server holds while its writer is parked.
+                    freshness: Some(chain::ChainFreshness {
+                        state: chain::ChainFreshnessState::Parked as i32,
+                        observed_at_unix_millis: Some(1_774_670_400_000),
+                        age_millis: Some(1_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 activations: vec![chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
                     name: "Overwinter".to_owned(),
@@ -1511,11 +1605,23 @@ where
                     .unary(handler, request)
                     .await)
             }),
-            "/zinder.v1.chain.ChainIndex/NetworkUpgradeActivations" => Box::pin(async move {
-                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                    .unary(StubActivationsRpc, request)
-                    .await)
-            }),
+            "/zinder.v1.chain.ChainIndex/NetworkUpgradeActivations" => {
+                let activations = StubActivationsRpc {
+                    with_chain_view: self
+                        .serves_chain_view
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    fail_unavailable: self
+                        .fail_next_activations_unavailable
+                        .swap(false, std::sync::atomic::Ordering::SeqCst),
+                    view_requests: Arc::clone(&self.view_requests),
+                    table_only_requests: Arc::clone(&self.table_only_requests),
+                };
+                Box::pin(async move {
+                    Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(activations, request)
+                        .await)
+                })
+            }
             "/zinder.v1.chain.ChainIndex/StandardFee" => {
                 let fail_unavailable = self
                     .fail_next_standard_fee_unavailable
@@ -1540,6 +1646,219 @@ where
             }),
         }
     }
+}
+
+/// A revision-22 server serves the activations but not the schedule.
+///
+/// It sends no chain view and does not advertise the schedule, so the client
+/// refuses the schedule as a precondition rather than a malformed answer.
+#[tokio::test]
+async fn a_revision_22_server_serves_activations_but_not_the_schedule() -> eyre::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(CountingServerInfo::reporting(22))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    let activations = index.network_upgrade_activations().await?;
+    let schedule = index.network_upgrade_schedule().await;
+
+    assert_eq!(activations.activations().len(), 1);
+    assert!(
+        matches!(
+            &schedule,
+            Err(IndexerError::FailedPrecondition { reason })
+                if reason.contains(zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1)
+        ),
+        "{schedule:?}"
+    );
+    Ok(())
+}
+
+/// A handle whose cached descriptor predates the schedule capability probes
+/// the server again when it upgrades, instead of refusing the schedule for
+/// the rest of its life.
+#[tokio::test]
+async fn a_cached_revision_22_descriptor_refreshes_when_the_server_upgrades() -> eyre::Result<()> {
+    let service = CountingServerInfo::reporting(22);
+    let calls = Arc::clone(&service.calls);
+    let upgrade = service.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    // The activations read caches a descriptor without the schedule.
+    let _ = index.network_upgrade_activations().await?;
+    let cached_calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    upgrade.serve_schedule(true);
+    let schedule = index.network_upgrade_schedule().await?;
+
+    assert_eq!(schedule.activations.activations().len(), 1);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        cached_calls + 1
+    );
+    Ok(())
+}
+
+/// The table read asks for the table alone, so the server keeps no serving
+/// pair for it; only the schedule asks for the chain view.
+#[tokio::test]
+async fn only_the_schedule_asks_for_the_chain_view() -> eyre::Result<()> {
+    let service = CountingServerInfo::new();
+    let view_requests = Arc::clone(&service.view_requests);
+    let table_only_requests = Arc::clone(&service.table_only_requests);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    let _ = index.network_upgrade_activations().await?;
+    assert_eq!(
+        (
+            table_only_requests.load(std::sync::atomic::Ordering::SeqCst),
+            view_requests.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        (1, 0)
+    );
+    let _ = index.network_upgrade_schedule().await?;
+    assert_eq!(
+        (
+            table_only_requests.load(std::sync::atomic::Ordering::SeqCst),
+            view_requests.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        (1, 1)
+    );
+    Ok(())
+}
+
+/// The typed schedule keeps the freshness its chain view carried, so a caller
+/// can tell a held tip from a current one.
+#[tokio::test]
+async fn a_held_schedule_keeps_its_freshness() -> eyre::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(CountingServerInfo::new())
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    let schedule = index.network_upgrade_schedule().await?;
+
+    assert_eq!(schedule.freshness.state, ChainFreshnessState::Parked);
+    assert_eq!(schedule.freshness.age, Some(Duration::from_secs(1)));
+    assert_eq!(schedule.chain_epoch.visible_tip_height, BlockHeight::new(1));
+    Ok(())
+}
+
+/// A retried schedule read that reconnects to a server without the schedule
+/// fails as a precondition, not as a malformed answer.
+#[tokio::test]
+async fn a_schedule_retry_onto_a_revision_22_server_is_a_precondition_failure() -> eyre::Result<()>
+{
+    let service = CountingServerInfo::reporting(23);
+    let downgrade = service.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect_with_options(
+        RemoteOpenOptions {
+            endpoint: format!("http://{addr}"),
+            network: Network::ZcashRegtest,
+        },
+        RemoteClientOptions::default().with_read_retries(),
+    )?;
+    let _ = index.network_upgrade_schedule().await?;
+
+    // The admitted channel fails, and the replacement reaches revision 22.
+    downgrade
+        .fail_next_activations_unavailable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    downgrade.serve_schedule(false);
+    let schedule = index.network_upgrade_schedule().await;
+
+    assert!(
+        matches!(
+            &schedule,
+            Err(IndexerError::FailedPrecondition { reason })
+                if reason.contains(zinder_proto::capabilities::CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1)
+        ),
+        "{schedule:?}"
+    );
+    Ok(())
+}
+
+/// A server that advertises the schedule but omits the chain view sends a
+/// malformed answer.
+#[tokio::test]
+async fn a_schedule_without_its_chain_view_from_a_revision_23_server_is_malformed()
+-> eyre::Result<()> {
+    let service = CountingServerInfo::reporting(23);
+    service
+        .serves_chain_view
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    let schedule = index.network_upgrade_schedule().await;
+
+    assert!(
+        matches!(
+            &schedule,
+            Err(IndexerError::MalformedResponse {
+                field: "chain_view",
+                ..
+            })
+        ),
+        "{schedule:?}"
+    );
+    Ok(())
 }
 
 #[tokio::test]

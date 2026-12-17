@@ -27,11 +27,12 @@ use zinder_testkit::{
 };
 
 use super::{
-    ReaderHarness, ReplacedFence, WalletReaderHarness,
+    ReaderHarness, ReplacedFence, ScheduleRevisionHarness, WalletReaderHarness,
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
-    follow_blocks_conformance, shared_reader_conformance, spent_output_conformance,
+    follow_blocks_conformance, schedule_revision_conformance, shared_reader_conformance,
+    spent_output_conformance,
     spent_outputs::SpentOutputHarness,
     stateless_serving_conformance, store_lineage_conformance, wallet_reader_conformance,
 };
@@ -249,6 +250,12 @@ impl WriterAttestation for IngestControlAttestation {
             .set_freshness(Some(chain_freshness_message(freshness)));
         std::future::ready(Ok(()))
     }
+
+    fn report_schedule(&self, schedule: Option<zinder_query::NetworkUpgradeScheduleIdentity>) {
+        self.ingest.set_network_upgrade_schedule(
+            schedule.map(|schedule| (schedule.revision, schedule.activations_fingerprint)),
+        );
+    }
 }
 
 impl FollowHarness for RocksDbReaderHarness {
@@ -306,6 +313,19 @@ shared_reader_conformance!(RocksDbReaderHarness);
 
 // The store lineage, spent-output, and `FollowBlocks` cases need a persistent
 // store, which the in-memory reference lacks.
+impl ScheduleRevisionHarness for RocksDbReaderHarness {
+    fn admit_upgrade_schedule(
+        &mut self,
+        activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        self.writer.admit_network_upgrade_schedule(activations)
+    }
+}
+
+mod schedule_revision_cases {
+    super::schedule_revision_conformance!(super::RocksDbReaderHarness);
+}
+
 mod store_lineage_cases {
     super::store_lineage_conformance!(super::RocksDbReaderHarness);
 }

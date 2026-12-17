@@ -57,6 +57,7 @@ fn ingest_writer_phase_is_always_on() {
 )]
 fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::network_upgrade_activations;
+    let _ = T::network_upgrade_schedule;
     let _ = T::visible_tip_block;
     let _ = T::settled_tip_block;
     let _ = T::block_id_by_selector;
@@ -335,6 +336,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
         (
             CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
             "ChainIndex::network_upgrade_activations",
+        ),
+        (
+            CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
+            "ChainIndex::network_upgrade_schedule",
         ),
         (
             CHAIN_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,

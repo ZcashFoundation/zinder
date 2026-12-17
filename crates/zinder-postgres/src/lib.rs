@@ -76,7 +76,7 @@ pub use writer::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
     PostgresStandardFeePublisher, PostgresWriterConfig,
 };
-pub use writer_freshness::PostgresWriterFreshnessPublisher;
+pub use writer_freshness::{PostgresWriterAttestation, PostgresWriterFreshnessPublisher};
 pub use writer_mempool::{
     PostgresMempoolDelta, PostgresMempoolHeartbeat, PostgresMempoolRemoval, PostgresMempoolWriter,
 };
