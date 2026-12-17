@@ -224,6 +224,11 @@ pub enum ConsumerHistory {
     /// The engine copies no event number from the old history and compares
     /// none with the stage's. In either case a consumer's cursor may still
     /// lead the stage's shared replay cursor.
+    ///
+    /// Across histories the rows' durable keys must also name the history.
+    /// A key that is only an event number, as the reorg-incident log's is,
+    /// would be overwritten once the serving history reaches that number,
+    /// so the engine reports [`Self::Incomplete`] for such a consumer.
     Transferred,
     /// Such a consumer's cursor in the stage is behind the active
     /// generation's, and every row the stage lacks comes from an event the
@@ -235,7 +240,8 @@ pub enum ConsumerHistory {
     Stale,
     /// The stage lacks rows the active generation retains for such a
     /// consumer whose events the source no longer retains, so no replay
-    /// rebuilds them.
+    /// rebuilds them, or holds rows from another history under keys that the
+    /// serving history can overwrite.
     Incomplete,
 }
 
