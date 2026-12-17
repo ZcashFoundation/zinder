@@ -1731,10 +1731,17 @@ pub enum SchemaWork {
     /// append included, must also take, so none of them commits in between.
     /// An equivalent is a validation that commits atomically with the
     /// switch and fails when any canonical commit landed after the source
-    /// checks. On
-    /// PostgreSQL the switching transaction takes the fence. On `RocksDB`,
-    /// whose canonical store another process writes, the canonical writer
-    /// grants it. A writer that cannot hold the fence, or finds that it
+    /// checks.
+    ///
+    /// On PostgreSQL the switching transaction takes the fence. Taking a
+    /// lock does not refresh a snapshot taken before it, so the transaction
+    /// runs at `READ COMMITTED` and reads everything a fence protects in
+    /// statements that start after it holds that fence. At a higher
+    /// isolation level a commit that landed while it waited stays invisible
+    /// and the checks pass on stale rows.
+    ///
+    /// On `RocksDB`, whose canonical store another process writes, the
+    /// canonical writer grants the fence. A writer that cannot hold the fence, or finds that it
     /// moved, switches nothing and assesses again, and the active
     /// generation keeps serving. A canonical change after the commit
     /// reaches the promoted generation as it reaches any active one: its
