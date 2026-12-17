@@ -1549,8 +1549,10 @@ replacement, including the RocksDB writer's initialization of an empty
 derived store, and every step on a READY RocksDB staged store, which
 reads the canonical store. Work that reads no input performs without the
 check: canonical initialization, PostgreSQL owner work, and the derived
-writer's replacement request, which records what it already observed. The decision, the status document, and every other
-role are the same whether or not inputs were recorded. The status document keeps the plan or rebuild requirements, target,
+writer's replacement request, which records what it already observed. The decision and every other
+role are the same whether or not inputs were recorded, and so is the
+status document, except for `command`, which appears only where the
+schema owner's disposition is to perform the work, as described above. The status document keeps the plan or rebuild requirements, target,
 actor, and work, and lists every unmet requirement. Nothing is fetched, pruned, or
 rebuilt in its place.
 
