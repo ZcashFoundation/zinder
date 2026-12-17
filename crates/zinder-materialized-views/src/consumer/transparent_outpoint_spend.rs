@@ -467,6 +467,7 @@ mod tests {
         Ok(MaterializedViewStore::open(
             path,
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,

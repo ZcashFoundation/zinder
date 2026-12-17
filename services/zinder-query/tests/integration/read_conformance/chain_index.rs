@@ -19,7 +19,8 @@ use tonic::{
 };
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHeight, BlockId, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex,
+    BlockHeight, BlockId, NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootHash,
+    SubtreeRootIndex,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex},
 };
 use zinder_proto::{
@@ -41,7 +42,7 @@ use zinder_testkit::{
 };
 
 use super::{
-    ReaderHarness, ReplacedFence,
+    ReaderHarness, ReplacedFence, ScheduleRevisionHarness,
     canonical::{
         MANY_EVENTS, MINED_HEIGHT, TIP, block_id, chain, chain_completing_subtrees,
         chain_with_mined_transaction, committed_range, fixture_block, with_coinbases,
@@ -843,10 +844,31 @@ pub(crate) async fn every_stored_chain_read_answers_from_the_served_chain<H: Rea
 
     assert_block_reads(clients, &chain).await?;
     assert_tree_state_reads(clients, &chain).await?;
-    let served_activations = clients
-        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
+    let schedule = clients
+        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {
+            include_chain_view: true,
+        })
         .await?
-        .into_inner()
+        .into_inner();
+    let visible_tip = clients
+        .visible_tip_block(chain::VisibleTipBlockRequest::default())
+        .await?
+        .into_inner();
+    let schedule_view = schedule
+        .chain_view
+        .ok_or_else(|| eyre::eyre!("the upgrade schedule must carry its chain view"))?;
+    assert_eq!(
+        schedule_view.chain_epoch,
+        visible_tip
+            .chain_view
+            .and_then(|chain_view| chain_view.chain_epoch),
+        "the schedule states the epoch of the pair it was read from"
+    );
+    assert!(
+        schedule_view.freshness.is_some(),
+        "the schedule's chain view carries the writer's attestation"
+    );
+    let served_activations = schedule
         .activations
         .into_iter()
         .map(|activation| (activation.name, activation.activation_height))
@@ -863,6 +885,115 @@ pub(crate) async fn every_stored_chain_read_answers_from_the_served_chain<H: Rea
             .collect::<Vec<_>>()
     );
     endpoint.shut_down().await
+}
+
+/// One `NetworkUpgradeActivations` answer pairs the table with the epoch of
+/// the serving pair it was read from, across a writer-admitted schedule
+/// revision that also advances the epoch.
+pub(crate) async fn the_upgrade_schedule_is_served_with_the_epoch_that_admitted_it<
+    H: ScheduleRevisionHarness,
+>() -> eyre::Result<()> {
+    let chain = chain(RawBlobRetention::None);
+    let original = sample_regtest_upgrade_activations();
+    let mut harness = H::publish(
+        &CanonicalBaseline::new(&chain)
+            .through(BlockHeight::new(TIP - 1))
+            .with_settled_tip(BlockHeight::new(SETTLED)),
+        &original,
+    )?;
+    let mut endpoint = ChainIndexEndpoint::serve(&mut harness).await?;
+    let (before_activations, before_view) = served_schedule(&mut endpoint.clients).await?;
+    let before_epoch = chain_epoch_of(Some(before_view))?;
+
+    let revised = schedule_with_a_later_upgrade(&original)?;
+    harness.admit_upgrade_schedule(&revised)?;
+    harness.append_live_block(&chain, block_id(&chain, SETTLED)?)?;
+    endpoint.publish(&mut harness)?;
+    let (after_activations, after_view) = served_schedule(&mut endpoint.clients).await?;
+    ensure!(
+        after_view.freshness.is_some(),
+        "the schedule's chain view carries the writer's attestation"
+    );
+    let after_epoch = chain_epoch_of(Some(after_view))?;
+
+    assert_eq!(before_activations, schedule_rows(&original));
+    assert_eq!(visible_tip_height(&before_epoch), Some(TIP - 1));
+    assert_eq!(after_activations, schedule_rows(&revised));
+    assert_eq!(visible_tip_height(&after_epoch), Some(TIP));
+    assert_ne!(
+        before_epoch.chain_epoch_id, after_epoch.chain_epoch_id,
+        "the revision is served with the epoch that followed it"
+    );
+    endpoint.shut_down().await
+}
+
+/// Reads `NetworkUpgradeActivations` as (name, height) rows and its view.
+async fn served_schedule(
+    clients: &mut NativeIndexClients,
+) -> eyre::Result<(Vec<(String, u32)>, chain::ChainView)> {
+    let response = clients
+        .chain
+        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {
+            include_chain_view: true,
+        })
+        .await?
+        .into_inner();
+    let chain_view = response
+        .chain_view
+        .ok_or_else(|| eyre!("the upgrade schedule must carry its chain view"))?;
+    let rows = response
+        .activations
+        .into_iter()
+        .map(|activation| (activation.name, activation.activation_height))
+        .collect();
+    Ok((rows, chain_view))
+}
+
+fn schedule_rows(activations: &NetworkUpgradeActivations) -> Vec<(String, u32)> {
+    activations
+        .activations()
+        .iter()
+        .map(|activation| {
+            (
+                activation.name.clone(),
+                activation.activation_height.value(),
+            )
+        })
+        .collect()
+}
+
+fn visible_tip_height(chain_epoch: &chain::ChainEpoch) -> Option<u32> {
+    chain_epoch.visible_tip.as_ref().map(|tip| tip.height)
+}
+
+/// `activations` with its last upgrade, which activates above the served
+/// tip, moved one block later.
+fn schedule_with_a_later_upgrade(
+    activations: &NetworkUpgradeActivations,
+) -> eyre::Result<NetworkUpgradeActivations> {
+    schedule_with_a_later_upgrade_above(activations, BlockHeight::new(TIP))
+}
+
+/// The schedule `activations` admits with its last upgrade, which activates
+/// above `tip`, one block later: a revision a writer admits without moving
+/// its tip.
+pub(crate) fn schedule_with_a_later_upgrade_above(
+    activations: &NetworkUpgradeActivations,
+    tip: BlockHeight,
+) -> eyre::Result<NetworkUpgradeActivations> {
+    let mut entries = activations.activations().to_vec();
+    let last = entries
+        .last_mut()
+        .filter(|upgrade| upgrade.activation_height > tip)
+        .ok_or_else(|| eyre!("the schedule's last upgrade activates above the tip"))?;
+    last.activation_height = last
+        .activation_height
+        .next()
+        .ok_or_else(|| eyre!("the activation height cannot advance"))?;
+    Ok(NetworkUpgradeActivations::new(
+        activations.network(),
+        entries,
+    )?)
 }
 
 /// Every `ChainIndex` answer at the served epoch states the coverage of the

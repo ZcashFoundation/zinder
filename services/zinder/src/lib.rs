@@ -5,6 +5,8 @@ pub mod config;
 mod darkside;
 pub mod healthcheck;
 mod http_origin;
+#[cfg(feature = "migrate")]
+mod migrate;
 pub mod ops;
 mod pir;
 pub mod roles;
@@ -26,6 +28,8 @@ pub async fn main_from_env() -> ExitCode {
 async fn dispatch_cli(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Healthcheck(args) => healthcheck::run_healthcheck(&args),
+        #[cfg(feature = "migrate")]
+        Command::Migrate(command) => migrate::run(command).await,
         Command::Pir(cli::PirCommand::Check(args)) => pir::check(&args).await,
         Command::Config(args) => run_config_command(args),
         Command::Run(args) => run_single_role(args).await,
@@ -152,7 +156,7 @@ fn emit_toml(rendered: &str) {
     clippy::print_stderr,
     reason = "CLI startup and configuration errors print on stderr before exiting non-zero"
 )]
-fn emit_cli_error(command: &str, message: &str) -> ExitCode {
+pub(crate) fn emit_cli_error(command: &str, message: &str) -> ExitCode {
     eprintln!("zinder {command}: {message}");
     ExitCode::FAILURE
 }

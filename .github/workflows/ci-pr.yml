@@ -441,7 +441,7 @@ jobs:
         shell: bash
         env:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
-        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client)'
+        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres) | package(=zinder-compat-lightwalletd) | package(=zinder-ingest) | package(=zinder-explorer) | package(=zinder-query) | package(=zinder-client) | (package(=zinder) & test(/^integration::postgres::migrate::/))'
 
       - name: Test (PostgreSQL 18 query cache pin)
         env:
@@ -460,6 +460,17 @@ jobs:
           psql --host 127.0.0.1 --port 5432 --username zinder_bench --dbname zinder_bench \
             --command 'CREATE DATABASE zinder_bench_pooled'
           archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres)'
+
+      # Only a SQL_ASCII database stores header text that is not UTF-8, and the
+      # test checks nothing on any other.
+      - name: Test (PostgreSQL 18 undecodable header text)
+        env:
+          PGPASSWORD: zinder_bench_ci_only
+          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench_ascii
+        run: |
+          psql --host 127.0.0.1 --port 5432 --username zinder_bench --dbname zinder_bench \
+            --command "CREATE DATABASE zinder_bench_ascii TEMPLATE template0 ENCODING 'SQL_ASCII' LOCALE 'C'"
+          archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-postgres) & test(=integration::postgres_canonical_store::schema_inspection::header_text_the_server_refuses_to_send_is_a_read_error_beside_a_readable_foreign_field)'
 
       - name: Test (PostgreSQL 17 driver)
         env:

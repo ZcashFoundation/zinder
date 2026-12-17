@@ -1236,6 +1236,7 @@ async fn read_intrinsic_value_balances_at_heights(
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
+    use zinder_core::Network;
     use zinder_core::{BlockHash, ChainEpochId};
     use zinder_materialized_views::{
         MaterializedViewCoverage, MaterializedViewStoreOptions, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
@@ -1247,7 +1248,7 @@ mod tests {
     fn test_options() -> MaterializedViewStoreOptions {
         MaterializedViewStoreOptions {
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         }
     }
 

@@ -820,7 +820,7 @@ mod tests {
             path,
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?)
     }

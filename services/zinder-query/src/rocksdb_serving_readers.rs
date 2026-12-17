@@ -1476,6 +1476,13 @@ pub fn map_canonical_store_error(error: CanonicalStoreError) -> StorageReadError
         CanonicalStoreError::AdmissionRefused { reason, .. } => {
             StorageReadError::AdmissionRefused { reason }
         }
+        error @ CanonicalStoreError::SchemaNotAdmitted { .. }
+            if !error.awaits_schema_admission() =>
+        {
+            StorageReadError::AdmissionRefused {
+                reason: error.to_string(),
+            }
+        }
         CanonicalStoreError::ReplayCancelled => StorageReadError::Cancelled,
         other => StorageReadError::Unavailable {
             source: Box::new(other),

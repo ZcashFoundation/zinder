@@ -96,6 +96,10 @@ pub enum HeaderDefect {
         /// Bytes found.
         found: usize,
     },
+    /// The bytes do not match the checksum stored with them, so no field can
+    /// be trusted. Only an engine that stores one reports this.
+    #[error("store header does not match its checksum")]
+    ChecksumMismatch,
     /// The identity is empty.
     #[error("store header has no identity")]
     MissingIdentity,

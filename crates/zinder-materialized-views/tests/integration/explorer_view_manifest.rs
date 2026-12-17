@@ -2,6 +2,7 @@
 
 use eyre::Result;
 use tempfile::TempDir;
+use zinder_core::Network;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
     MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError,
@@ -10,6 +11,7 @@ use zinder_materialized_views::{
 };
 use zinder_store::RocksDbResourceBudget;
 
+const NETWORK: Network = Network::ZcashRegtest;
 const FOREIGN_CONSUMER_NAME: MaterializedViewConsumerName =
     MaterializedViewConsumerName::from_static("foreign_materialized_view");
 const FOREIGN_COLUMN_FAMILY: &str = "foreign_consumer_rows";
@@ -29,7 +31,7 @@ const RETIRED_ADDRESS_HISTORY_SCHEMA: MaterializedViewConsumerSchema =
 fn options() -> MaterializedViewStoreOptions {
     MaterializedViewStoreOptions {
         rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-        ..MaterializedViewStoreOptions::default()
+        ..MaterializedViewStoreOptions::new(NETWORK)
     }
 }
 
@@ -65,8 +67,14 @@ fn store_detection_distinguishes_initialized_and_missing_paths() -> Result<()> {
     let missing = TempDir::new()?;
     MaterializedViewStore::open_explorer_views(explorer.path(), options())?;
 
-    assert!(MaterializedViewStore::exists_at_path(explorer.path())?);
-    assert!(!MaterializedViewStore::exists_at_path(missing.path())?);
+    assert!(MaterializedViewStore::exists_at_path(
+        explorer.path(),
+        NETWORK
+    )?);
+    assert!(!MaterializedViewStore::exists_at_path(
+        missing.path(),
+        NETWORK
+    )?);
     Ok(())
 }
 
@@ -126,13 +134,6 @@ fn a_store_with_the_retired_address_history_view_requires_a_rebuild() -> Result<
         rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), primary.path())?;
 
     assert!(matches!(
-        MaterializedViewStore::exists_at_path(primary.path()),
-        Err(MaterializedViewStoreError::ConsumerNotDeclared {
-            consumer,
-            persisted_schema_version: 1,
-        }) if consumer == RETIRED_ADDRESS_HISTORY_NAME.as_str()
-    ));
-    assert!(matches!(
         MaterializedViewStore::open_explorer_views(primary.path(), options()),
         Err(MaterializedViewStoreError::ConsumerNotDeclared { consumer, .. })
             if consumer == RETIRED_ADDRESS_HISTORY_NAME.as_str()
@@ -154,7 +155,7 @@ fn a_store_with_the_retired_address_history_view_requires_a_rebuild() -> Result<
 }
 
 #[test]
-fn store_detection_rejects_a_foreign_consumer_without_mutation() -> Result<()> {
+fn an_explorer_open_rejects_a_foreign_consumer_without_mutation() -> Result<()> {
     let primary = TempDir::new()?;
     {
         let store = MaterializedViewStore::open(
@@ -170,7 +171,7 @@ fn store_detection_rejects_a_foreign_consumer_without_mutation() -> Result<()> {
     let column_families_before =
         rust_rocksdb::DB::list_cf(&rust_rocksdb::Options::default(), primary.path())?;
 
-    let outcome = MaterializedViewStore::exists_at_path(primary.path());
+    let outcome = MaterializedViewStore::open_explorer_views(primary.path(), options());
     assert!(matches!(
         outcome,
         Err(MaterializedViewStoreError::ConsumerNotDeclared {

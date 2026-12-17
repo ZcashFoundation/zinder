@@ -7,7 +7,7 @@ use zinder_core::{
     CanonicalBlockFactsSequenceLengthOverflow, Network, UtxoSetCommitmentSchemeMismatch,
 };
 use zinder_rocksdb_bulk_load::BulkLoadError;
-use zinder_store::CanonicalStoreError;
+use zinder_store::{CanonicalStoreError, header_admission::HeaderAdmissionError};
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionContractError};
 
 /// Failure to create, publish, admit, or query a wallet store.
@@ -124,7 +124,11 @@ pub enum RocksDbWalletError {
     /// The singleton wallet control record is absent.
     #[error("wallet RocksDB store_control record is missing")]
     StoreControlMissing,
-    /// A query open encountered an unpublished BUILDING store.
+    /// The wallet's header file did not admit this open or build.
+    #[error("wallet {0}")]
+    SchemaAdmission(#[from] HeaderAdmissionError),
+    /// An open found no finished wallet: its build is still running or was
+    /// interrupted, or nothing is stored there yet.
     #[error("wallet RocksDB store is not READY: {path}")]
     StoreNotReady {
         /// Rejected store path.

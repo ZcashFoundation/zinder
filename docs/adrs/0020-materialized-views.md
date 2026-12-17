@@ -97,9 +97,10 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    key shape adds a shared helper there instead of encoding bytes inline.
 5. **Each view has its own schema within a versioned container.** The
    1.x container follows [ADR-0004](0004-storage-and-deployment-topologies.md)
-   decision 9. A primary decides that a path is fresh only while it holds
-   the RocksDB lock. A store it cannot list is unopenable. Opening never
-   clears rows, resets cursors, or creates missing views.
+   decision 9. A primary creates a store only at an empty location, or over
+   its own interrupted creation, while it holds a lock on the store
+   directory. A store it cannot list is unopenable. Opening a finished store
+   never clears rows, resets cursors, or creates missing views.
 
    A change to a view's keys or payloads, including an added field, raises
    its schema version. The materializer automatically rebuilds that view.

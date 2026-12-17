@@ -1340,6 +1340,7 @@ fn open_e2e_secondaries(
         MaterializedViewStore::path_for_canonical(canonical_path),
         secondary_dir.join("materialized-views"),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

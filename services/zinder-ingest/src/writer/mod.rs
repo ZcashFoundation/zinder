@@ -21,6 +21,7 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreBuildPlanError,
     CanonicalStoreError, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbCanonicalStore,
     RocksDbResourceBudget, TreeStateCheckpointSelection,
+    store_header_file::{self, StoreLocationError},
 };
 
 use crate::{
@@ -317,17 +318,14 @@ pub fn read_ready_store_summary(
     Ok(RocksDbCanonicalStore::read_ready_summary(&staging_path)?)
 }
 
+/// Reports whether construction stopped before it created a database.
 fn staging_is_empty(staging_path: &std::path::Path) -> Result<bool, CanonicalWriterError> {
-    let unavailable = |source| CanonicalWriterError::PathUnavailable {
-        path: staging_path.to_path_buf(),
-        source,
-    };
-    Ok(std::fs::read_dir(staging_path)
-        .map_err(unavailable)?
-        .next()
-        .transpose()
-        .map_err(unavailable)?
-        .is_none())
+    store_header_file::holds_no_database(staging_path).map_err(
+        |StoreLocationError { path, source }| CanonicalWriterError::PathUnavailable {
+            path,
+            source,
+        },
+    )
 }
 
 /// Follows the node from an admitted READY store until `cancel` fires,
@@ -442,27 +440,15 @@ fn open_writer_store(
 fn remove_empty_construction_staging(
     staging_path: &std::path::Path,
 ) -> Result<bool, CanonicalWriterError> {
-    let mut entries = std::fs::read_dir(staging_path).map_err(|source| {
+    if !staging_is_empty(staging_path)? {
+        return Ok(false);
+    }
+    discard_unpublished_block_load_staging(staging_path)?;
+    std::fs::remove_dir_all(staging_path).map_err(|source| {
         CanonicalWriterError::PathUnavailable {
             path: staging_path.to_path_buf(),
             source,
         }
-    })?;
-    if entries
-        .next()
-        .transpose()
-        .map_err(|source| CanonicalWriterError::PathUnavailable {
-            path: staging_path.to_path_buf(),
-            source,
-        })?
-        .is_some()
-    {
-        return Ok(false);
-    }
-    discard_unpublished_block_load_staging(staging_path)?;
-    std::fs::remove_dir(staging_path).map_err(|source| CanonicalWriterError::PathUnavailable {
-        path: staging_path.to_path_buf(),
-        source,
     })?;
     tracing::warn!(
         target: "zinder::ingest",
@@ -865,7 +851,8 @@ mod tests {
 
     use super::{
         CanonicalWriterConfig, CanonicalWriterError, admitted_network_upgrade_activations,
-        construction_build_tip_height, discard_unpublished_block_load_staging, open_existing_store,
+        construction_build_tip_height, construction_staging_path,
+        discard_unpublished_block_load_staging, open_existing_store, read_ready_store_summary,
         remove_empty_construction_staging, remove_unpublished_staging, resolve_build_plan,
         resolve_construction_range, validate_first_available_height,
     };
@@ -2072,6 +2059,24 @@ mod tests {
 
         assert!(remove_empty_construction_staging(&staging_path)?);
         assert!(!staging_path.exists());
+        Ok(())
+    }
+
+    /// A build records its header before its database, so a crash between the
+    /// two must not block the next start.
+    #[test]
+    fn construction_staging_with_only_a_header_is_removed() -> Result<(), Box<dyn Error>> {
+        let tempdir = tempdir()?;
+        let storage_path = tempdir.path().join("store");
+        let staging_path = construction_staging_path(&storage_path);
+        for name in ["store-header.bin", "store-header.bin.tmp"] {
+            std::fs::create_dir(&staging_path)?;
+            std::fs::write(staging_path.join(name), b"header")?;
+
+            assert!(read_ready_store_summary(&storage_path)?.is_none());
+            assert!(remove_empty_construction_staging(&staging_path)?);
+            assert!(!staging_path.exists());
+        }
         Ok(())
     }
 
