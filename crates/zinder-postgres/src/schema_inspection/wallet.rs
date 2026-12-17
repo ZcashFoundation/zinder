@@ -88,9 +88,13 @@ const REQUEST_TRIGGERS: [RebuildTrigger; 4] = [
     RebuildTrigger::FenceDiverged,
 ];
 
-/// Every staged standing. Only those that require a fresh generation yield
-/// a request ([`ReplacementRequest::for_staged_source`]).
-const REQUEST_STANDINGS: [SourceStanding; 12] = [
+/// Every staged standing of the shared model, in its order.
+///
+/// Only those that require a fresh generation yield a request
+/// ([`ReplacementRequest::for_staged_source`]), so a recorded
+/// `replay_stopped` request decodes like every other, although a wallet
+/// generation's own evidence never reports [`SourceStanding::ReplayStopped`].
+const REQUEST_STANDINGS: [SourceStanding; 13] = [
     SourceStanding::Unknown,
     SourceStanding::Current,
     SourceStanding::BehindActive,
@@ -99,6 +103,7 @@ const REQUEST_STANDINGS: [SourceStanding; 12] = [
     SourceStanding::CursorExhausted,
     SourceStanding::FenceDiverged,
     SourceStanding::FenceReorganized,
+    SourceStanding::ReplayStopped,
     SourceStanding::ReplayContractDiffers,
     SourceStanding::LineageDiffers,
     SourceStanding::CursorEventDiffers,
@@ -857,6 +862,33 @@ mod tests {
                 decoded_request(request_fields(reason, detail)),
                 Ok(Some(request)),
                 "{reason} {detail}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_stopped_staged_source_request_decodes_for_any_valid_target() -> Result<(), String> {
+        for (identity, network) in [
+            (StoreIdentity::Wallet, Network::ZcashRegtest),
+            (StoreIdentity::MaterializedViews, Network::ZcashRegtest),
+            (StoreIdentity::Wallet, Network::ZcashTestnet),
+        ] {
+            let fields = RequestFields {
+                identity: Some(identity.as_str().to_owned()),
+                network: Some(
+                    zinder_core::wire::encode_zinder_native_chain_name(network).to_owned(),
+                ),
+                ..request_fields("staged_source", "replay_stopped")
+            };
+            let target = target(identity, network).ok_or("a valid target")?;
+            let request =
+                ReplacementRequest::for_staged_source(target, SourceStanding::ReplayStopped)
+                    .ok_or("a replay_stopped stage requires a fresh generation")?;
+            assert_eq!(
+                decoded_request(fields),
+                Ok(Some(request)),
+                "{identity:?} {network:?}"
             );
         }
         Ok(())
