@@ -18,11 +18,11 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
             SourceStanding::Unknown,
         ),
         (
-            Some(evidence(SourceBinding::Matches, 9, 10, Some(9))?),
+            Some(finished_evidence(SourceBinding::Matches, 9, 10)?),
             SourceStanding::Current,
         ),
         (
-            Some(evidence(SourceBinding::Matches, 12, 1, Some(9))?),
+            Some(finished_evidence(SourceBinding::Matches, 12, 1)?),
             SourceStanding::Current,
         ),
         (
@@ -89,20 +89,34 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
 #[test]
 fn evidence_classifies_binding_then_retention_then_lag() -> TestResult {
     for (evidence, expected) in standings()? {
-        let standing = evidence.map_or(SourceStanding::Unknown, |found| found.standing(true));
+        let standing = evidence.map_or(SourceStanding::Unknown, |found| {
+            found.standing(StoreIdentity::Wallet, true)
+        });
         assert_eq!(standing, expected, "{evidence:?}");
     }
     // The next event retained exactly at the floor is still retained.
     let at_floor = evidence(SourceBinding::Matches, 4, 5, Some(4))?;
-    assert_eq!(at_floor.standing(true), SourceStanding::Current);
+    assert_eq!(
+        at_floor.standing(StoreIdentity::Wallet, true),
+        SourceStanding::Current
+    );
     // Beside an active generation that is not READY there is no served
     // position to fall behind, but a gap and a divergence still rule.
     let unserved = evidence(SourceBinding::Matches, 1, 1, None)?;
-    assert_eq!(unserved.standing(false), SourceStanding::Current);
+    assert_eq!(
+        unserved.standing(StoreIdentity::Wallet, false),
+        SourceStanding::Current
+    );
     let gapped = evidence(SourceBinding::Matches, 1, 3, None)?;
-    assert_eq!(gapped.standing(false), SourceStanding::CursorExpired);
+    assert_eq!(
+        gapped.standing(StoreIdentity::Wallet, false),
+        SourceStanding::CursorExpired
+    );
     let diverged = evidence(SourceBinding::FenceDiverged, 1, 1, None)?;
-    assert_eq!(diverged.standing(false), SourceStanding::FenceDiverged);
+    assert_eq!(
+        diverged.standing(StoreIdentity::Wallet, false),
+        SourceStanding::FenceDiverged
+    );
     Ok(())
 }
 
@@ -128,7 +142,8 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
-                | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(staged),
+                | SourceStanding::FenceReorganized
+                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -179,7 +194,7 @@ fn a_finished_stage_never_switches_without_reading_its_source() -> TestResult {
         let active = header(identity, 1, 1)?;
         let staged = header(identity, 2, 2)?;
         let binary = support(StoreEngine::RocksDb, identity, 2, 2, Vec::new())?;
-        let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
+        let current = finished_evidence(SourceBinding::Matches, 9, 1)?;
         for found in [None, Some(current)] {
             let beside = StoreObservation::new(StoreContents::Header(active));
             let observation = staged_with(&beside, ready(staged), found);
@@ -270,7 +285,8 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
                 SourceStanding::Current => SchemaWork::PromoteDerived(newer),
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
-                | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(newer),
+                | SourceStanding::FenceReorganized
+                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(newer),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -364,7 +380,7 @@ fn a_new_stage_never_inherits_earlier_evidence() -> TestResult {
         let active = header(identity, 1, 1)?;
         let staged = header(identity, 2, 2)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
-        let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
+        let current = finished_evidence(SourceBinding::Matches, 9, 1)?;
         let beside = StoreObservation::new(StoreContents::Header(active));
         let unvalidated = beside.with_staged_generation(ready(staged));
         let validated = unvalidated.with_staged_source_evidence(current);
@@ -432,8 +448,18 @@ fn an_active_readiness_edit_discards_lag_evidence() -> TestResult {
         let active = header(identity, 1, 1)?;
         let staged = header(identity, 2, 2)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
-        let behind = evidence(SourceBinding::Matches, 8, 1, Some(9))?;
-        let unserved = evidence(SourceBinding::Matches, 8, 1, Some(7))?;
+        let behind = reported_by(identity, evidence(SourceBinding::Matches, 8, 1, Some(9))?);
+        // Past an active generation whose last transition finished, so a
+        // materialized-view stage is placed as a wallet stage is.
+        let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+        let unserved = reported_by(
+            identity,
+            SourceEvidence::new(CursorHistory::Verified, SourceBinding::Matches, 8, floor)
+                .with_active_cursor(
+                    ActiveCursor::new(CursorHistory::Verified, 7)
+                        .with_transition_progress(TransitionProgress::Finished),
+                ),
+        );
         let cases = [
             (RebuildState::Absent, behind, RebuildState::Unfinished),
             (RebuildState::Unfinished, unserved, RebuildState::Absent),
@@ -488,10 +514,13 @@ fn a_recoverable_stage_reorg_catches_up_before_anything_switches() -> TestResult
     // Level with or past the active generation, and with no READY active
     // generation at all, the reorg still rules.
     for found in [reorganized(9, 1, Some(9))?, reorganized(12, 1, Some(9))?] {
-        assert_eq!(found.standing(true), SourceStanding::FenceReorganized);
+        assert_eq!(
+            found.standing(StoreIdentity::Wallet, true),
+            SourceStanding::FenceReorganized
+        );
     }
     assert_eq!(
-        reorganized(12, 1, None)?.standing(false),
+        reorganized(12, 1, None)?.standing(StoreIdentity::Wallet, false),
         SourceStanding::FenceReorganized
     );
     let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
@@ -525,7 +554,11 @@ fn a_recoverable_stage_reorg_catches_up_before_anything_switches() -> TestResult
         ),
     ];
     for (found, standing) in replaced {
-        assert_eq!(found.standing(true), standing, "{found:?}");
+        assert_eq!(
+            found.standing(StoreIdentity::Wallet, true),
+            standing,
+            "{found:?}"
+        );
         assert!(standing.requires_fresh_generation(), "{standing:?}");
     }
     // An abandoned active fence keeps placing a stage against the source's
@@ -542,7 +575,11 @@ fn a_recoverable_stage_reorg_catches_up_before_anything_switches() -> TestResult
         let at_tip = SourceEvidence::new(CursorHistory::Verified, binding, 20, floor)
             .with_active_cursor(off_branch)
             .with_source_tip_event(20);
-        assert_eq!(at_tip.standing(true), standing, "{binding:?}");
+        assert_eq!(
+            at_tip.standing(StoreIdentity::Wallet, true),
+            standing,
+            "{binding:?}"
+        );
     }
     for identity in DERIVED {
         assert_reorganized_stage_catches_up(identity)?;

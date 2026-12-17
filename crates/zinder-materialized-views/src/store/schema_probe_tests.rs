@@ -25,7 +25,7 @@ use zinder_store::{
         JournalState, ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RefusalReason,
         RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion,
         SchemaWork, SourceBinding, SourceEvidence, StoreContents, StoreEngine, StoreHeader,
-        StoreIdentity, StoreObservation,
+        StoreIdentity, StoreObservation, TransitionProgress,
     },
 };
 
@@ -836,9 +836,55 @@ fn evidence_beside_verified(
 ///
 /// The stage applied source events through `applied`, beside a source whose
 /// oldest retained event is `oldest` and a READY active store verified there
-/// that applied through event 9.
+/// that applied through event 9. Neither generation reports its transition
+/// progress, so at or past event 9 nothing proves the stage's published
+/// position, and it is never promoted.
 fn staged_evidence(applied: u64, oldest: u64) -> TestResult<SourceEvidence> {
     evidence_beside_verified(CursorHistory::Verified, applied, oldest)
+}
+
+/// Source evidence for a verified stage that applied events through
+/// `applied` beside a verified READY active store through event 9, and a
+/// source that retains every event.
+///
+/// The stage reports `staged` transition progress and the active store
+/// `active`, each only where the engine read it, and the engine's comparison
+/// of published positions is `order` when it made one.
+fn verified_view_evidence(
+    applied: u64,
+    staged: Option<TransitionProgress>,
+    active: Option<TransitionProgress>,
+    order: Option<FenceOrder>,
+) -> TestResult<SourceEvidence> {
+    let mut cursor = ActiveCursor::new(CursorHistory::Verified, 9);
+    if let Some(progress) = active {
+        cursor = cursor.with_transition_progress(progress);
+    }
+    if let Some(order) = order {
+        cursor = cursor.with_fence_order(order);
+    }
+    let found = stage_evidence(CursorHistory::Verified, applied, 1)?.with_active_cursor(cursor);
+    Ok(staged.map_or(found, |progress| found.with_transition_progress(progress)))
+}
+
+/// [`verified_view_evidence`] for a stage level with the active store at
+/// event 9.
+fn level_evidence(
+    staged: Option<TransitionProgress>,
+    active: Option<TransitionProgress>,
+    order: Option<FenceOrder>,
+) -> TestResult<SourceEvidence> {
+    verified_view_evidence(9, staged, active, order)
+}
+
+/// Source evidence that proves a level stage current: both generations
+/// finished their transitions, so each one's rows stop at event 9.
+fn finished_level_evidence() -> TestResult<SourceEvidence> {
+    level_evidence(
+        Some(TransitionProgress::Finished),
+        Some(TransitionProgress::Finished),
+        None,
+    )
 }
 
 /// Source evidence for a stage level with a verified READY active store
@@ -1018,7 +1064,12 @@ fn ready_stage_steps(
         (None, SchemaWork::CheckStagedSource(staged_header), false),
         (
             Some(staged_evidence(9, 1)?),
-            SchemaWork::PromoteDerived(staged_header),
+            SchemaWork::CheckStagedSource(staged_header),
+            false,
+        ),
+        (
+            Some(staged_evidence(10, 1)?),
+            SchemaWork::CheckStagedSource(staged_header),
             false,
         ),
         (
@@ -1062,6 +1113,14 @@ fn ready_stage_steps(
         ),
         (
             Some(off_branch_evidence(SOURCE_TIP, Some(SOURCE_TIP))?),
+            SchemaWork::CheckStagedSource(staged_header),
+            false,
+        ),
+        (
+            Some(
+                off_branch_evidence(SOURCE_TIP, Some(SOURCE_TIP))?
+                    .with_transition_progress(TransitionProgress::Finished),
+            ),
             SchemaWork::PromoteDerived(staged_header),
             false,
         ),
@@ -1078,13 +1137,118 @@ fn ready_stage_steps(
     ])
 }
 
+/// Source evidence for a level stage partway through a transition beside an
+/// active store that finished its own: the stage's rows lead its cursor into
+/// event 10, which it has not finished.
+fn partial_level_evidence() -> TestResult<SourceEvidence> {
+    level_evidence(
+        Some(TransitionProgress::Unfinished),
+        Some(TransitionProgress::Finished),
+        None,
+    )
+}
+
+/// The work each proof of a level stage's published position asks of the
+/// writer for a READY stage at `staged_header`. None reserves space.
+///
+/// Both cursors are verified at event 9. The stage is promoted only when it
+/// reports its own finished transition and the active store either reports
+/// a finished one too or the engine compares published positions at or
+/// ahead. Without the stage's own finished transition even `AtOrAhead`
+/// leaves its position unknown, as does progress read on one side only, so
+/// the writer checks the stage. An active store partway
+/// through a transition already serves rows past the stage, and a stage
+/// partway through its own (partial) is finished first, so both catch up. An
+/// explicit `Behind` catches up whatever else is proven, even for a stage
+/// whose cursor is ahead.
+fn level_stage_steps(staged_header: StoreHeader) -> TestResult<Vec<(SourceEvidence, SchemaWork)>> {
+    let finished = Some(TransitionProgress::Finished);
+    let unfinished = Some(TransitionProgress::Unfinished);
+    let check = SchemaWork::CheckStagedSource(staged_header);
+    let promote = SchemaWork::PromoteDerived(staged_header);
+    let catch_up = SchemaWork::CatchUpDerived(staged_header);
+    let ahead_but_behind = stage_evidence(CursorHistory::Verified, 10, 1)?.with_active_cursor(
+        ActiveCursor::new(CursorHistory::Verified, 9).with_fence_order(FenceOrder::Behind),
+    );
+    Ok(vec![
+        (finished_level_evidence()?, promote.clone()),
+        (level_evidence(finished, None, None)?, check.clone()),
+        (level_evidence(None, finished, None)?, check.clone()),
+        (
+            level_evidence(None, None, Some(FenceOrder::AtOrAhead))?,
+            check.clone(),
+        ),
+        (
+            level_evidence(None, finished, Some(FenceOrder::AtOrAhead))?,
+            check,
+        ),
+        (
+            level_evidence(finished, None, Some(FenceOrder::AtOrAhead))?,
+            promote,
+        ),
+        (
+            level_evidence(finished, unfinished, None)?,
+            catch_up.clone(),
+        ),
+        (
+            level_evidence(unfinished, finished, None)?,
+            catch_up.clone(),
+        ),
+        (level_evidence(unfinished, None, None)?, catch_up.clone()),
+        (
+            level_evidence(unfinished, finished, Some(FenceOrder::AtOrAhead))?,
+            catch_up.clone(),
+        ),
+        (
+            level_evidence(finished, finished, Some(FenceOrder::Behind))?,
+            catch_up.clone(),
+        ),
+        (ahead_but_behind, catch_up),
+    ])
+}
+
+/// The work each proof of a later stage's published position asks of the
+/// writer for a READY stage at `staged_header`. None reserves space.
+///
+/// The stage's cursor is verified at event 10 and the active store's at
+/// event 9. One synthetic view transition can span several events, so the
+/// later event proves nothing alone: the stage is promoted only when it
+/// reports its own finished transition and the active store reports a
+/// finished one, or the engine compares published positions at or ahead.
+/// Beside an active store partway through a transition, or one whose
+/// progress the engine did not read, the stage's position stays unknown
+/// without that comparison, and a stage without its own finished
+/// transition stays unknown whatever else is proven.
+fn later_stage_steps(staged_header: StoreHeader) -> TestResult<Vec<(SourceEvidence, SchemaWork)>> {
+    let finished = Some(TransitionProgress::Finished);
+    let unfinished = Some(TransitionProgress::Unfinished);
+    let at_or_ahead = Some(FenceOrder::AtOrAhead);
+    let later = |staged, active, order| verified_view_evidence(10, staged, active, order);
+    let check = SchemaWork::CheckStagedSource(staged_header);
+    let promote = SchemaWork::PromoteDerived(staged_header);
+    Ok(vec![
+        (later(finished, finished, None)?, promote.clone()),
+        (later(finished, None, None)?, check.clone()),
+        (later(finished, unfinished, None)?, check.clone()),
+        (later(finished, None, at_or_ahead)?, promote.clone()),
+        (later(finished, unfinished, at_or_ahead)?, promote),
+        (later(None, finished, None)?, check.clone()),
+        (later(None, finished, at_or_ahead)?, check.clone()),
+        (later(None, None, at_or_ahead)?, check),
+    ])
+}
+
 /// The staged schema's writer switches to a READY stage only on current
 /// source evidence, and rebuilds an unfinished stage only with the rebuild's
 /// prerequisites.
 ///
 /// Beside `ready_pair`, a READY stage and its header alone switch nothing:
 /// the probe reports no source evidence, so without the engine's evidence
-/// the writer checks the stage's source ([`ready_stage_steps`]). Current evidence promotes it, a
+/// the writer checks the stage's source ([`ready_stage_steps`]). A verified
+/// cursor level with the active store's, or past it, proves nothing alone,
+/// because a view generation's rows can lead its cursor: only the stage's
+/// own finished transition, with proof of the active store's published
+/// position, promotes it ([`level_stage_steps`], [`later_stage_steps`]). A
 /// stage behind the READY active store catches up, and one whose next event
 /// the source no longer retains is replaced by a fresh store. A stage whose
 /// cursor carries another lineage, or whose event did not commit its tip,
@@ -1094,8 +1258,9 @@ fn ready_stage_steps(
 /// longer move back is replaced. A stage whose replay stopped is replaced
 /// even when its cursor matches the source and the active store. Beside an active store of a replaced
 /// history whose fence left the source's branch, only the source's tip
-/// places the stage: at the tip it is promoted, below it it catches up, and
-/// without the tip its position stays unknown. The unfinished stage beside
+/// places the stage: at the tip it is promoted once it reports its own
+/// finished transition, below it it catches up, and without the tip or
+/// that transition its position stays unknown. The unfinished stage beside
 /// `building_pair` is rebuilt.
 fn assert_writer_work(
     writer: &AdmissionContext,
@@ -1108,6 +1273,13 @@ fn assert_writer_work(
             ready_pair.with_staged_source_evidence(found)
         });
         assert_finished_stage_step(writer, &observed, work, reserves_space)?;
+    }
+    for (found, work) in level_stage_steps(staged_header)?
+        .into_iter()
+        .chain(later_stage_steps(staged_header)?)
+    {
+        let observed = ready_pair.with_staged_source_evidence(found);
+        assert_finished_stage_step(writer, &observed, work, false)?;
     }
 
     let rebuild = SchemaWork::RebuildDerived(staged_header);
@@ -1277,8 +1449,10 @@ fn observed_view_generations_compose_into_promotion_and_rebuild() -> TestResult 
     }
 
     let serving = AdmissionContext::new(MaterializedViewStore::schema_support(), NETWORK);
-    let current = staged_evidence(9, 1)?;
-    let at_source_tip = off_branch_evidence(SOURCE_TIP, Some(SOURCE_TIP))?;
+    let current = finished_level_evidence()?;
+    let at_source_tip = off_branch_evidence(SOURCE_TIP, Some(SOURCE_TIP))?
+        .with_transition_progress(TransitionProgress::Finished);
+    let partial = partial_level_evidence()?;
     for observed in [staged_ready, staged_building]
         .into_iter()
         .chain(unreadable)
@@ -1287,6 +1461,7 @@ fn observed_view_generations_compose_into_promotion_and_rebuild() -> TestResult 
                 beside(staged),
                 beside(staged).with_staged_source_evidence(current),
                 beside(staged).with_staged_source_evidence(at_source_tip),
+                beside(staged).with_staged_source_evidence(partial),
             ]
         })
     {
@@ -1304,6 +1479,100 @@ fn observed_view_generations_compose_into_promotion_and_rebuild() -> TestResult 
                 "{role:?} {observed:?}"
             );
         }
+    }
+    Ok(())
+}
+
+/// A READY view stage below the READY active container's floor is never
+/// promoted, caught up, or checked, but evidence that requires a fresh
+/// generation still replaces it.
+///
+/// Beside an active container at schema 2 and floor 2, a schema-3 stage at
+/// floor 1 would re-admit schema-1 binaries the published container refuses
+/// once promoted: the schema-3 writer refuses it without evidence and on
+/// finished, later, or partial evidence. A stopped replay requires a fresh
+/// generation, which takes precedence: the writer, whose own fresh floor is
+/// 1, replaces the stage with a schema-3 store that keeps floor 2. The same
+/// stage at floor 2 follows its evidence: it is promoted on finished
+/// evidence, caught up while it is partway through a transition, and
+/// checked when its position is unknown.
+#[test]
+fn a_view_stage_below_the_published_floor_is_only_replaced() -> TestResult {
+    let temporary = TempDir::new()?;
+    let observe = |name: &str, s: u16, f: u16| -> TestResult<_> {
+        let path = temporary.path().join(name);
+        let found = header(StoreIdentity::MaterializedViews, NETWORK, s, f)?;
+        write_closed(
+            &path,
+            &[],
+            &[
+                (STORE_HEADER_KEY, found.encode()),
+                readiness(DerivedStoreReadiness::Ready),
+            ],
+            &[],
+            &[],
+        )?;
+        Ok((
+            found,
+            observed_generation(
+                &path,
+                GenerationObservation::new(StoreContents::Header(found)),
+            )?,
+        ))
+    };
+    let (_, active) = observe("active", 2, 2)?;
+    let (_, below_floor) = observe("staged-below-floor", 3, 1)?;
+    let (kept_header, at_floor) = observe("staged-at-floor", 3, 2)?;
+    let beside = |staged| StoreObservation::from(active).with_staged_generation(staged);
+    let support = SchemaSupport::new(
+        StoreEngine::RocksDb,
+        StoreIdentity::MaterializedViews,
+        schema(3)?,
+        schema(1)?,
+        Vec::new(),
+    )
+    .ok_or("invalid support")?;
+    let writer = AdmissionContext::new(support, NETWORK)
+        .with_available_inputs([RequiredInput::CanonicalStore]);
+    let partial = partial_level_evidence()?;
+    let refused = AdmissionDecision::Refused(RefusalReason::StagedGenerationUnusable {
+        cause: RebuildCause::StagedFloorBelowActive,
+    });
+    for observed in [
+        beside(below_floor),
+        beside(below_floor).with_staged_source_evidence(finished_level_evidence()?),
+        beside(below_floor).with_staged_source_evidence(staged_evidence(10, 1)?),
+        beside(below_floor).with_staged_source_evidence(partial),
+    ] {
+        assert_eq!(writer.assess(observed).decision(), &refused, "{observed:?}");
+    }
+    let stopped = beside(below_floor)
+        .with_staged_source_evidence(fence_evidence(SourceBinding::ReplayStopped)?);
+    assert_eq!(
+        writer.assess(stopped).decision(),
+        &AdmissionDecision::Pending {
+            actor: Actor::StoreWriter,
+            work: SchemaWork::ReplaceDerived(kept_header),
+        },
+    );
+
+    for (found, work) in [
+        (
+            finished_level_evidence()?,
+            SchemaWork::PromoteDerived(kept_header),
+        ),
+        (partial, SchemaWork::CatchUpDerived(kept_header)),
+        (
+            staged_evidence(9, 1)?,
+            SchemaWork::CheckStagedSource(kept_header),
+        ),
+    ] {
+        let assessment = writer.assess(beside(at_floor).with_staged_source_evidence(found));
+        assert_eq!(
+            assessment.disposition(AdmissionRole::Writer),
+            Disposition::Perform(work),
+            "{found:?}"
+        );
     }
     Ok(())
 }

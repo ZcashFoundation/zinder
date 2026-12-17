@@ -141,7 +141,7 @@ impl<'a> Report<'a> {
             rebuild_trigger: observation.trigger(),
             staged: observation.staged(),
             staged_source: observation.staged_source(),
-            staged_standing: observation.staged_standing(),
+            staged_standing: observation.staged_standing(assessment.identity()),
             replacement_request: observation.request(),
             proposed_replacement_request: None,
             outcome: Outcome::Open,

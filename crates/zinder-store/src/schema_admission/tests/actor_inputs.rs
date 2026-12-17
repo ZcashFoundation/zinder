@@ -315,7 +315,7 @@ fn every_rebuild_input_is_checked_and_a_finished_stage_reads_the_canonical_store
             (
                 (
                     ready(target),
-                    Some(evidence(SourceBinding::Matches, 9, 1, Some(9))?),
+                    Some(finished_evidence(SourceBinding::Matches, 9, 1)?),
                 ),
                 SchemaWork::PromoteDerived(target),
                 CANONICAL.as_slice(),

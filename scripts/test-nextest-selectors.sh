@@ -62,6 +62,7 @@ check_selectors .config/nextest.toml --ignore-default-filter
 check_selectors .github/workflows/live-tests.yml --profile=ci-live
 check_selectors .github/workflows/parity-compat.yml --profile=ci-live
 check_selectors scripts/test-light-wallet-qualification.sh --profile=ci-live
+check_selectors scripts/run-postgres-standby-replay.sh --profile=ci-postgres
 
 # Every engine must register the shared read conformance cases, and each case
 # must reach the job that runs its engine. Each lane is listed with the

@@ -242,5 +242,5 @@ pub use plan::{
 };
 pub use source::{
     ActiveCursor, CursorHistory, FenceOrder, RebuildTrigger, ReplacementReason, ReplacementRequest,
-    RequestDefect, SourceBinding, SourceEvidence, SourceStanding,
+    RequestDefect, SourceBinding, SourceEvidence, SourceStanding, TransitionProgress,
 };

@@ -338,17 +338,32 @@ impl StoreObservation {
         self.request
     }
 
+    /// The floor of the READY active generation, or `None` when the active
+    /// generation is not READY. A READY generation has published its
+    /// floor: it admits exactly the binaries at or above it, so nothing
+    /// that replaces it may admit an older one. An unfinished generation
+    /// never served, so its floor binds nothing.
+    pub(super) const fn published_floor(&self) -> Option<SchemaVersion> {
+        if let (StoreContents::Header(header), RebuildState::Absent) =
+            (self.active.contents, self.active.rebuild)
+        {
+            Some(header.compat_floor())
+        } else {
+            None
+        }
+    }
+
     /// The standing of the staged generation's source evidence, or `None`
     /// without a staged generation. Only an active generation with a valid
     /// header and no unfinished or unreadable readiness record is READY and
     /// serving a position the stage must not fall behind.
-    pub(super) fn staged_standing(&self) -> Option<SourceStanding> {
+    pub(super) fn staged_standing(&self, identity: StoreIdentity) -> Option<SourceStanding> {
         let active_ready = self.active.rebuild == RebuildState::Absent
             && matches!(self.active.contents, StoreContents::Header(_));
         self.staged.map(|_| {
             self.staged_source
                 .map_or(SourceStanding::Unknown, |evidence| {
-                    evidence.standing(active_ready)
+                    evidence.standing(identity, active_ready)
                 })
         })
     }
@@ -859,7 +874,7 @@ impl AdmissionContext {
             })
             .into();
         }
-        self.replacement().into()
+        self.replacement(observation).into()
     }
 
     /// The PostgreSQL derived writer's [`ReplacementRequest`] recorded for
@@ -875,7 +890,7 @@ impl AdmissionContext {
             return Ok(None);
         }
         observation.request.map_or(Ok(None), |request| {
-            self.request_defect(request, active, observation.staged)
+            self.request_defect(request, active, observation)
                 .map_or(Ok(Some(request)), Err)
         })
     }
@@ -887,25 +902,38 @@ impl AdmissionContext {
     /// no stage and replaces the READY active generation at its own header,
     /// floor included. A staged-source request beside a newer stage targets
     /// the stage's schema at whatever floor the writer built for it
-    /// declares, and beside a stage at the active schema the active header.
+    /// declares, never below a READY active generation's floor, and beside
+    /// a stage at the active schema the active header.
     fn request_defect(
         &self,
         request: ReplacementRequest,
         active: StoreHeader,
-        staged: Option<GenerationObservation>,
+        observation: &StoreObservation,
     ) -> Option<RequestDefect> {
         let target = request.target();
         if target.identity() != self.support.identity() || target.network() != self.network {
             return Some(RequestDefect::ForeignTarget);
         }
-        let replaced = match (request.reason(), staged.map(|stage| stage.contents)) {
+        let replaced = match (
+            request.reason(),
+            observation.staged.map(|stage| stage.contents),
+        ) {
             (ReplacementReason::RebuildTrigger(_), Some(_)) => {
                 return Some(RequestDefect::TriggerBesideStage);
             }
             (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
                 if stage.schema() != active.schema() =>
             {
-                return (target.schema() != stage.schema()).then_some(RequestDefect::SchemaDiffers);
+                return if target.schema() != stage.schema() {
+                    Some(RequestDefect::SchemaDiffers)
+                } else if observation
+                    .published_floor()
+                    .is_some_and(|floor| target.compat_floor() < floor)
+                {
+                    Some(RequestDefect::FloorBelowActive)
+                } else {
+                    None
+                };
             }
             // A stage at the active schema replaces the active generation. A
             // damaged stage is refused before any request is honored.
@@ -956,7 +984,7 @@ impl AdmissionContext {
             }),
         };
         retires.then(|| {
-            self.request_defect(request, active, observation.staged)
+            self.request_defect(request, active, observation)
                 .map_or_else(|| Ok(request.reason()), Err)
         })
     }
@@ -1059,7 +1087,7 @@ impl AdmissionContext {
                 // never resumed, whatever its source: a fresh one at this
                 // binary's header replaces it through the ordinary upgrade
                 // path, so no role needs the writer's trigger or request.
-                self.replacement()
+                self.replacement(observation)
             } else {
                 AdmissionDecision::Refused(RefusalReason::StoreNewerThanBinary {
                     minimum_schema: target.compat_floor(),
@@ -1071,7 +1099,7 @@ impl AdmissionContext {
             Err(defect) => return invalid_request(defect),
         };
         let standing = observation
-            .staged_standing()
+            .staged_standing(self.support.identity())
             .unwrap_or(SourceStanding::Unknown);
         let at_binary = target.schema() == binary;
         // The stage's own standing says why it is replaced; a request
@@ -1084,18 +1112,39 @@ impl AdmissionContext {
         let (actor, work) = match (fresh_reason, ready) {
             (Some(reason), _) => {
                 // A newer stage at this binary's schema is replaced at this
-                // binary's own header. A stage at the active schema replaces
+                // binary's own header, its floor raised to a READY active
+                // generation's floor above it. A stage at the active schema replaces
                 // the active generation and keeps its header, which the stage
                 // was validated to equal. Above this binary, only the stage's
                 // own writer could build it, at its own fresh header, so the
                 // blocked work reports the observed stage header instead,
-                // unless a recorded request already names the exact target.
+                // its floor raised to a READY active generation's floor
+                // above it: that writer never builds below the published
+                // floor. The reported target is provisional, and that
+                // writer's floor can be below the stage's; only the
+                // published floor bounds it. A recorded request already
+                // names the exact target and replaces both.
                 let fresh = if at_binary && target.schema() != active.schema() {
-                    self.support.fresh_header(self.network)
+                    self.support
+                        .fresh_header_keeping(self.network, observation.published_floor())
                 } else {
-                    target
+                    target.with_floor_at_least(observation.published_floor())
                 };
                 self.fresh_work(recorded, fresh, reason)
+            }
+            // A newer stage whose floor is below the READY active
+            // generation's would, once promoted, admit binaries the
+            // published generation refuses. It is never resumed or
+            // promoted; a same-schema stage was already held to the active
+            // floor exactly.
+            (None, _)
+                if observation
+                    .published_floor()
+                    .is_some_and(|floor| target.compat_floor() < floor) =>
+            {
+                return AdmissionDecision::Refused(RefusalReason::StagedGenerationUnusable {
+                    cause: RebuildCause::StagedFloorBelowActive,
+                });
             }
             (None, true) => (Actor::StoreWriter, promotion_work(target, standing)),
             (None, false) => (self.data_actor(), SchemaWork::RebuildDerived(target)),
@@ -1135,8 +1184,15 @@ impl AdmissionContext {
     /// `RocksDB` writer rebuilds beside the active store. The active
     /// generation stays untouched. The schema comparison alone justifies
     /// it, so no PostgreSQL writer request precedes it.
-    fn replacement(&self) -> AdmissionDecision {
-        let target = self.support.fresh_header(self.network);
+    ///
+    /// The fresh header keeps a READY active generation's floor when it is
+    /// above this binary's own, so the upgrade never admits a binary the
+    /// published generation refuses. A stale stage it supersedes was never
+    /// published, so its floor binds nothing.
+    fn replacement(&self, observation: &StoreObservation) -> AdmissionDecision {
+        let target = self
+            .support
+            .fresh_header_keeping(self.network, observation.published_floor());
         let (actor, work) = match self.support.engine() {
             StoreEngine::RocksDb => (Actor::StoreWriter, SchemaWork::RebuildDerived(target)),
             StoreEngine::Postgres => (self.schema_actor(), SchemaWork::PrepareRebuild(target)),
@@ -1153,10 +1209,14 @@ impl AdmissionContext {
     ///
     /// `target` is the header the acting binary gives the fresh generation:
     /// the active header for a replacement at the active schema, and a
-    /// binary built for a newer stage's schema's own fresh header, whose
+    /// binary built for a newer stage's schema's own fresh header, with its
+    /// floor raised to a READY active generation's floor above it, so its
     /// floor can differ from the stage's. Work an older binary is blocked on
-    /// passes the observed stage header instead, which need not equal the
-    /// header the stage's own writer will build. A recorded request
+    /// passes the observed stage header instead, its floor raised to a
+    /// READY active generation's floor above it, so it never proposes a
+    /// target the published generation's floor rules out. That target is
+    /// provisional: the stage's own writer can build a lower floor than the
+    /// stage's, and only the published floor bounds it. A recorded request
     /// overrides `target`: its exact target is reported, blocked or not.
     ///
     /// The reason is a [`RebuildTrigger`] or [`SourceEvidence`], which the
@@ -1321,8 +1381,9 @@ enum StagedGeneration {
 /// to it: the switch needs current source evidence. With none, the writer
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
 /// the READY active generation, behind the source's tip when the active
-/// fence left the source's branch, or on a branch a recoverable reorg
-/// abandoned, it catches up first ([`SchemaWork::CatchUpDerived`]); a stage
+/// fence left the source's branch, on a branch a recoverable reorg
+/// abandoned, or partway through a materialized-view transition, it
+/// catches up first ([`SchemaWork::CatchUpDerived`]); a stage
 /// that can never become current, such as a materialized-view stage whose
 /// replay stopped, is replaced ([`SchemaWork::ReplaceDerived`]); and only
 /// current evidence promotes it.
@@ -1331,7 +1392,8 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
         SourceStanding::Current => SchemaWork::PromoteDerived(target),
         SourceStanding::BehindActive
         | SourceStanding::BehindSource
-        | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(target),
+        | SourceStanding::FenceReorganized
+        | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(target),
         SourceStanding::Unknown => SchemaWork::CheckStagedSource(target),
         SourceStanding::CursorExpired
         | SourceStanding::CursorExhausted
@@ -1556,7 +1618,10 @@ pub enum SchemaWork {
     ///
     /// On a recorded request the header is exactly the request's validated
     /// target. Otherwise it is this binary's own fresh header, for an
-    /// obsolete or stale generation the schema comparison alone replaces.
+    /// obsolete or stale generation the schema comparison alone replaces,
+    /// with its floor raised to a READY active generation's floor above
+    /// it, so the upgrade never admits a binary the published generation
+    /// refuses.
     PrepareRebuild(StoreHeader),
     /// Build a derived store's data from its sources and admit it at this
     /// header: the first population of an unfinished first generation, a
@@ -1640,10 +1705,13 @@ pub enum SchemaWork {
     /// need exist at exactly that header. A replacement at the active
     /// schema keeps the active header, floor included. A newer stage at
     /// the performing binary's schema is replaced at that binary's own
-    /// fresh header, whose floor can differ from the stage's. An older
+    /// fresh header, its floor raised to a READY active generation's floor
+    /// above it, so its floor can differ from the stage's. An older
     /// binary blocked on the replacement of a newer stage reports the
-    /// observed stage header, so its floor need not equal the fresh header
-    /// the stage's own writer will build.
+    /// observed stage header, its floor raised to a READY active
+    /// generation's floor above it. That header is provisional: the fresh
+    /// header the stage's own writer builds can have a lower floor, bounded
+    /// only by the published floor.
     ///
     /// Only a binary built for exactly this header's schema performs it,
     /// after its [`RebuildRequirements`] pass; an older binary that this
@@ -1666,6 +1734,8 @@ pub enum SchemaWork {
     /// assess again. A stage whose own fence a recoverable reorg left
     /// behind ([`SourceStanding::FenceReorganized`]) is first unwound to the
     /// fork point with its undo data and then follows the current branch.
+    /// A materialized-view stage partway through a multi-batch transition
+    /// ([`SourceStanding::TransitionUnfinished`]) finishes it first.
     /// It reads the rebuild's sources but reserves no rebuild space, and it
     /// never switches the pointer.
     CatchUpDerived(StoreHeader),
@@ -1935,6 +2005,13 @@ pub enum RebuildCause {
     /// change which binaries the store admits. A binary newer than both
     /// replaces it as stale instead.
     ReplacementFloorDiffers,
+    /// A staged generation newer than the READY active one, whose floor is
+    /// below the active floor. Promoting it would admit binaries the
+    /// published generation refuses, so it is never resumed or promoted.
+    /// A binary newer than the stage replaces it as stale instead, and a
+    /// stage that can never become current is replaced; either fresh
+    /// generation keeps the active floor.
+    StagedFloorBelowActive,
 }
 
 /// Why a recorded journal prevents work or admission.
