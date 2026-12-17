@@ -7,12 +7,12 @@ use zinder_core::Network;
 use crate::schema_admission::{
     ActiveCursor, Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema,
     CursorHistory, Disposition, Estimate, FenceOrder, GenerationObservation, HeaderDefect,
-    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
-    RebuildRequirements, RebuildState, RebuildTrigger, RefusalReason, Remedy, ReplacementReason,
-    ReplacementRequest, RequestDefect, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment,
-    SchemaSupport, SchemaVersion, SchemaWork, SourceBinding, SourceEvidence, SourceStanding,
-    StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
-    StoreObservation, TransitionProgress, UpgradePlan,
+    JournalConflict, JournalState, MigrationJournal, MigrationStep, POSTGRES_OWNER_COMMAND,
+    ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RebuildTrigger, RefusalReason,
+    Remedy, ReplacementReason, ReplacementRequest, RequestDefect, RequiredInput,
+    STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork, SourceBinding,
+    SourceEvidence, SourceStanding, StepCompatibility, StepProgress, StoreContents, StoreEngine,
+    StoreHeader, StoreIdentity, StoreObservation, TransitionProgress, UpgradePlan,
 };
 
 mod actor_inputs;

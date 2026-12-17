@@ -1471,9 +1471,13 @@ sources but reserves no rebuild space, so its requirements report
 only the canonical store and reserves no rebuild space, so
 `rebuild_requirements` is `null` for that work.
 
-The status document names the owner command only when owner work is pending
-and no owner job is configured. It never names a command for blocked work or
-for a recorded step this binary cannot run.
+The status document names the owner command only when no owner job is
+configured and the schema owner's disposition on the same assessment is to
+perform pending work. It names none while the owner first has to check
+inputs its process never observed (`CheckInputs`), because running the
+command would then check them instead of performing the work. It never
+names a command for blocked work or for a recorded step this binary cannot
+run.
 
 A journal is resumed only when its source is the header's schema and its
 target, floor, step checksum, and compatibility class match this binary's

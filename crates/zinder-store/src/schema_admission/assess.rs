@@ -1504,8 +1504,9 @@ pub enum Actor {
 }
 
 impl Actor {
-    /// Returns the command an operator runs while this actor's work is
-    /// pending, only when one is required.
+    /// Returns the command an operator runs to perform this actor's
+    /// work, only when one is required. The status document names it only
+    /// while the schema owner's disposition is [`Disposition::Perform`].
     #[must_use]
     pub const fn command(self) -> Option<&'static str> {
         match self {
