@@ -4,16 +4,30 @@
 //! `RocksDB` replays the write-ahead log into memory and loads each record a
 //! read returns, and the pinned engine offers no setting that caps either.
 //! The parent therefore never opens the store itself: it starts this same
-//! binary with [`WORKER_ARGUMENT`], a cleared environment, and no shell. The
-//! worker lowers its own limits before it opens anything, so an oversized
-//! record or log ends the worker, never the parent:
+//! binary with [`WORKER_ARGUMENT`], a cleared environment, and no shell.
+//! Before it opens anything, the worker:
 //!
-//! - its address space is capped at the size measured when it starts plus
+//! - refuses when a cgroup v2 out-of-memory kill of the worker would also
+//!   kill its parent, because its cgroup or a visible ancestor sets
+//!   `memory.oom.group`, or when it cannot tell; see `oom_group`;
+//! - requires its parent to be the process named on its command line, and
+//!   asks to be killed when the thread that started it exits;
+//! - sets its `oom_score_adj` to 1000;
+//! - caps its address space at the size measured when it starts plus
 //!   [`ADDRESS_SPACE_HEADROOM_BYTES`], or at the inherited limit when that is
-//!   lower, and the cap is also its hard limit, so it can never be raised;
-//! - it writes no core dump, even through a piped `core_pattern`;
-//! - it volunteers as the first victim of an out-of-memory kill;
-//! - it is killed when the parent that started it exits.
+//!   lower, and makes the cap its hard limit too, so it can never be raised;
+//! - writes no core dump, through both soft and hard core limits of 0 and
+//!   the non-dumpable flag, which a piped `core_pattern` also honours.
+//!
+//! The cap stops an oversized record or log when an allocation would cross
+//! it, which aborts only the worker. It does not isolate the parent. The
+//! worker shares the parent's cgroup, so the memory it does commit is
+//! charged there and can push the parent and every other process in the
+//! cgroup into reclaim, `memory.high` throttling, or an out-of-memory kill.
+//! The `oom_score_adj` only biases the killer's choice: it can still choose
+//! the parent, for example when another process carries the same score, when
+//! the kernel kills the allocating task (`vm.oom_kill_allocating_task`), or
+//! when an ancestor the worker cannot see kills as a group.
 //!
 //! The pinned `RocksDB` drops a compressed log record it cannot decompress
 //! without reporting corruption, so near the ceiling a compressed log could
@@ -43,6 +57,7 @@ use zinder_core::wire::decode_zinder_native_chain_name;
 use zinder_store::{RocksDbCanonicalStore, schema_admission::AdmissionContext};
 
 mod compressed_log;
+mod oom_group;
 
 /// The first argument that selects the worker. It is not a `clap` command,
 /// so help never lists it.
@@ -67,8 +82,8 @@ enum ConfinementError {
     Dumpable(rustix::io::Errno),
     #[error("cannot follow the parent's exit: {0}")]
     ParentDeath(rustix::io::Errno),
-    #[error("the parent exited before the worker started")]
-    Orphaned,
+    #[error("its parent is not process {0}, which started it, and may have exited")]
+    WrongParent(i32),
     #[error("cannot read or set {0}: {1}")]
     Procfs(&'static str, io::Error),
     #[error("cannot measure the starting address space")]
@@ -102,8 +117,8 @@ fn run(arguments: &[OsString]) -> ExitCode {
     else {
         return report(1, "the inspection worker received an invalid parent");
     };
-    if let Err(error) = confine(parent) {
-        return report(1, &format!("cannot confine the inspection worker: {error}"));
+    if let Err(message) = prepare(parent, &oom_group::CgroupView::live()) {
+        return report(1, &message);
     }
     let Some(network) = network
         .to_str()
@@ -168,12 +183,22 @@ fn report(status: u8, message: &str) -> ExitCode {
     ExitCode::from(status)
 }
 
+/// Refuses a group-killing cgroup, then confines the worker. Both happen
+/// before anything reads the store, and the refusal changes nothing.
+fn prepare(parent: Pid, cgroups: &oom_group::CgroupView) -> Result<(), String> {
+    oom_group::refuse_group_kill(cgroups).map_err(|refusal| refusal.to_string())?;
+    confine(parent).map_err(|error| format!("cannot confine the inspection worker: {error}"))
+}
+
 /// Applies every limit before the store is opened.
 fn confine(parent: Pid) -> Result<(), ConfinementError> {
+    // The signal follows the thread that started the worker, which in the
+    // command is a runtime thread that lives as long as the command.
     set_parent_process_death_signal(Some(Signal::KILL)).map_err(ConfinementError::ParentDeath)?;
-    // The kernel cannot signal a worker whose parent exited before it asked.
+    // The kernel cannot signal a worker whose parent exited before it asked,
+    // and a worker started by anyone else is not the command's.
     if getppid() != Some(parent) {
-        return Err(ConfinementError::Orphaned);
+        return Err(ConfinementError::WrongParent(parent.as_raw_pid()));
     }
     // Procfs files of a non-dumpable process belong to root, so both are
     // used before core dumps are disabled.
@@ -232,9 +257,14 @@ fn address_space_ceiling(starting: u64, inherited: Rlimit) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use rustix::process::Rlimit;
+    use std::fs;
 
-    use super::{ADDRESS_SPACE_HEADROOM_BYTES, address_space_ceiling, virtual_size, with_causes};
+    use rustix::process::{Pid, Resource, Rlimit, getrlimit};
+
+    use super::{
+        ADDRESS_SPACE_HEADROOM_BYTES, address_space_ceiling, oom_group::CgroupView, prepare,
+        virtual_size, with_causes,
+    };
 
     const MIB: u64 = 1 << 20;
 
@@ -296,5 +326,56 @@ mod tests {
         assert_eq!(virtual_size(status), Some(123_456 * 1024));
         assert_eq!(virtual_size("Name:\tzinder\n"), None);
         assert_eq!(virtual_size("VmSize:\t12 MB\n"), None);
+    }
+
+    /// A group-killing cgroup is refused before the worker confines itself,
+    /// so the refusal leaves this test process's limits as they were.
+    #[test]
+    fn group_kill_is_refused_before_any_limit_changes() -> Result<(), Box<dyn std::error::Error>> {
+        let hierarchy = tempfile::tempdir()?;
+        let mount = hierarchy.path().join("cgroup");
+        let service = mount.join("zinder.service");
+        fs::create_dir_all(&service)?;
+        fs::write(mount.join("cgroup.controllers"), "memory\n")?;
+        fs::write(service.join("cgroup.controllers"), "memory\n")?;
+        fs::write(service.join("memory.oom.group"), "1\n")?;
+        let process = rustix::process::getpid()
+            .as_raw_nonzero()
+            .get()
+            .unsigned_abs();
+        fs::write(service.join("cgroup.procs"), format!("{process}\n"))?;
+        let membership = hierarchy.path().join("membership");
+        fs::write(&membership, "0::/zinder.service\n")?;
+        let view = CgroupView {
+            membership,
+            mounts: vec![mount],
+            process,
+        };
+        let limits = |resource| {
+            let limit = getrlimit(resource);
+            (limit.current, limit.maximum)
+        };
+        let before = (
+            limits(Resource::As),
+            limits(Resource::Core),
+            fs::read_to_string("/proc/self/oom_score_adj")?,
+        );
+        // Not this process's parent, so a confinement that ran by mistake
+        // would stop at its parent check, and its message would differ.
+        let parent = Pid::from_raw(i32::MAX).ok_or("no such process id")?;
+        let refusal = prepare(parent, &view)
+            .err()
+            .ok_or("the group kill was accepted")?;
+        assert!(
+            refusal.contains("cgroup /zinder.service sets memory.oom.group to 1"),
+            "{refusal}"
+        );
+        let after = (
+            limits(Resource::As),
+            limits(Resource::Core),
+            fs::read_to_string("/proc/self/oom_score_adj")?,
+        );
+        assert_eq!(before, after);
+        Ok(())
     }
 }

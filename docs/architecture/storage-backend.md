@@ -2527,29 +2527,59 @@ store path and network as arguments. It does so after it validates the
 configuration and path. Before the worker opens anything, and before any
 Tokio thread exists, the worker:
 
+- refuses when an out-of-memory kill of the worker would also kill the
+  command, as described below;
+- requires its parent to be the process that started it, and asks to be
+  killed when the thread that started it exits;
+- sets its `oom_score_adj` to 1000;
 - caps its address space (`RLIMIT_AS`, soft and hard) at its size when it
   started plus a fixed 1 GiB, or at the inherited limit when that is lower,
   so it never raises a limit and cannot raise its own;
-- sets its `oom_score_adj` to 1000, so the kernel's out-of-memory killer
-  chooses it first;
-- disables core dumps, through both `RLIMIT_CORE` and the dumpable flag
-  that a piped `core_pattern` honors;
-- asks to be killed when the command exits.
+- disables core dumps, through soft and hard `RLIMIT_CORE` of 0 and the
+  dumpable flag that a piped `core_pattern` honors.
 
 The worker assesses the store and prints the status document. The command
 keeps at most 64 KiB of its stdout and 4 KiB of its stderr, stops and reaps
 a worker that runs longer than 60 seconds, and accepts only a document for
 the RocksDB engine and the configured network. Otherwise it exits 1 with
 nothing on stdout and names the failure, including any signal and the
-worker's own message, on stderr. A store that needs more memory than the
-worker may map, such as an oversized record or a long log, ends the worker
-with a read error and changes nothing. A transient read failure starts a
-fresh worker for each retry.
+worker's own message, on stderr. A transient read failure starts a fresh
+worker for each retry.
 
-The cap counts address space, not resident memory or a cgroup's charge. In
-a container whose limit is below the cap, the out-of-memory killer can end
-the worker first, and the command reports the signal without assuming its
-cause. An allocation failure aborts the worker.
+The cap counts address space, not resident memory or a cgroup's charge. A
+store that needs more address space than the cap, such as an oversized
+record or a long log, makes an allocation fail, which aborts the worker
+alone; the command reports a read error and the store is unchanged. Memory
+below the cap is not isolated from the command. The worker shares the
+command's cgroup, so what it allocates is charged there, and the command
+and every other process in that cgroup share the resulting reclaim,
+`memory.high` throttling, and out-of-memory risk. When a limit runs out
+before the cap, the out-of-memory killer ends a process, and the command
+reports a killed worker's signal without assuming its cause.
+
+An `oom_score_adj` of 1000 makes the worker the killer's preferred victim
+but does not guarantee it. The killer can still choose the command when
+another process in the same domain also scores 1000, such as a
+materializer in the same container, and a kernel that kills the allocating
+task (`vm.oom_kill_allocating_task`) ignores the score in a system-wide
+shortage. Linux cgroup v2 can also kill a whole cgroup at once: when the
+victim's cgroup, or an ancestor up to the cgroup whose limit ran out, sets
+`memory.oom.group` to 1, every process in it dies together, whichever
+level sets the limit. The worker therefore reads `memory.oom.group` in its
+own cgroup and every ancestor visible through the cgroup v2 mount, before
+it opens the store, and refuses when any of them is 1. It refuses too when
+it cannot tell: its cgroup is not visible with the worker in it, the path
+leaves the visible hierarchy, or a cgroup with the memory controller lacks
+a readable 0 or 1. It creates and changes no cgroup. A memory controller
+on cgroup v1, or no cgroup v2 hierarchy, has no group kill and passes.
+systemd sets `memory.oom.group` for a unit with `OOMPolicy=kill`, and
+Kubernetes sets it on each container under cgroup v2 unless the kubelet's
+`singleProcessOOMKill` is enabled, so the command refuses there.
+
+The check sees only what the mount shows. Ancestors above a cgroup
+namespace's root, such as a container's parent slice, are hidden, so a
+group kill configured there is not refused. A setting written after the
+check takes effect without one.
 
 The worker refuses a store whose write-ahead log is compressed. The pinned
 `RocksDB` drops a compressed log record that it cannot decompress, and it

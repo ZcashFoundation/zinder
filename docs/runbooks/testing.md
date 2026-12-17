@@ -1395,7 +1395,11 @@ worker must end by an abort rather than a refusal, and each store must read
 under the fixed headroom alone. The uncompressed log takes a few hundred
 MiB in the temporary directory. A zstd-compressed log must be refused at
 every limit from 168 MiB to 320 MiB, around that limit, and with only the
-fixed headroom.
+fixed headroom. The worker-process tests start the worker from a shell with
+a nonzero core limit and block it on a full stdout pipe. They read its core
+limits, dumpability, and out-of-memory score from `/proc`, kill the shell
+to show the worker dies with it, and give it a parent that did not start
+it. The group-kill check runs on synthetic cgroup hierarchies only.
 
 ```bash
 cargo nextest run --profile=ci -p zinder --features migrate -E 'test(/migrate/)'

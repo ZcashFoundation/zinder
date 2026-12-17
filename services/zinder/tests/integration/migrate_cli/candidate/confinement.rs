@@ -34,6 +34,8 @@ use zinder_core::Network;
 
 use super::{REGTEST, field, fingerprint, header_bytes, journal_bytes, migrate, rocksdb_store};
 
+mod worker_process;
+
 const MIB: u64 = 1 << 20;
 /// Step of the limit search.
 const LIMIT_STEP: u64 = 32 * MIB;
