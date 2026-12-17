@@ -37,6 +37,7 @@ mod publication;
 mod reader;
 mod replay_tail;
 mod rocksdb;
+mod schema_probe;
 mod secondary;
 #[cfg(test)]
 mod secondary_tests;

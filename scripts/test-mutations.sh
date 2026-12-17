@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 exec cargo mutants --workspace --all-features --cap-lints true "$@" \
   --file crates/zinder-store/src/canonical_store/live_commit.rs \
+  --file crates/zinder-store/src/store_header_file.rs \
   --file crates/zinder-store/src/canonical_store/live_replacement.rs \
   --file crates/zinder-store/src/canonical_store/event_lifecycle.rs \
   --file crates/zinder-store/src/format/stream_cursor.rs \
@@ -62,6 +63,7 @@ exec cargo mutants --workspace --all-features --cap-lints true "$@" \
   --file crates/zinder-wallet-rocksdb/src/transition.rs \
   --file crates/zinder-store/src/canonical_store/spent_outputs.rs \
   --re 'snapshot\.rs:.*\bEntryReaders::kernel_verified\b|verification_record\.rs:.*\b(payload_scan_failed|payload_scan|same_files)\b' \
+  --re 'store_header_file\.rs:.*\b(observe|observe_with|(in|replace) replace|read_header_file|encode|decode|decode_journal|checksum|existing_metadata|is_absent|is_transient)\b' \
   --re 'zinder-postgres/src/range_continuity\.rs:.*\bRangeContinuity::(push|expected|require_complete)\b' \
   --re 'zinder-postgres/src/reorg_halt\.rs:.*\b(ObservedReorgHalt::(newer|reported_with)|PostgresWriterReorgHalt::readiness_detail)\b' \
   --re 'light_client_proofs(/plan)?\.rs:.*\b(encode_proof_row|check_epoch|decode_prefix|assemble_from_prefixes)\b' \

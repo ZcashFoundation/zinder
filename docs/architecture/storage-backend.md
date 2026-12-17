@@ -1099,8 +1099,8 @@ owner each refuse the store with `REBUILD_REQUIRED` and
 refusal without acting on it.
 
 An engine classifies the record with `StoreContents::from_encoded_header`
-or `StoreContents::from_postgres_header_row`. A record whose magic or length
-is wrong names nothing and is `InvalidHeader` with that defect. A record
+or `StoreContents::from_postgres_header_row`. A record whose magic, length,
+or checksum is wrong names nothing and is `InvalidHeader` with that defect. A record
 whose frame is intact, and every PostgreSQL header row, is read field by
 field. When a field is defective, the record is `DefectiveHeader` with the
 first defect in identity, network, schema, floor order. It keeps each
@@ -1592,6 +1592,58 @@ status document, except for `command`, which appears only where the
 schema owner's disposition is to perform the work, as described above. The status document keeps the plan or rebuild requirements, target,
 actor, and work, and lists every unmet requirement. Nothing is fetched, pruned, or
 rebuilt in its place.
+
+#### RocksDB header file
+
+A 1.x RocksDB store keeps its header in `store-header.bin`, a file beside
+the database files. Admission decides whether a process may open a store, so
+it reads this file and never opens the database to decide.
+`RocksDbCanonicalStore::observe_schema` reads at most 370 bytes, takes no
+lock, changes nothing, and runs beside a live writer. Damage to the
+database, a large write-ahead log, or a writer that is flushing cannot
+affect it.
+
+| Part | Bytes |
+| --- | --- |
+| Header | The encoded `StoreHeader`, `ZNDRSTHD` first. |
+| Rebuild | One byte: `1` while a wallet or view store's data is still being built, otherwise `0`. A canonical store always records `0`. |
+| Journal, only while a step is unfinished | The magic `ZNDRMJNL`; the step's source, target, and floor as big-endian u16s; its 32-byte checksum; its class, `0` for `blocking` or `1` for `online`; and a progress tag, `0` for unknown progress or `1` followed by the completed and total units as big-endian u64s. |
+| Checksum | SHA-256 of `zinder.store-header.file.v1\0` followed by the parts above. |
+
+Only the store's exclusive writer replaces the file, always whole: it syncs
+a temporary file, renames it, then syncs the directory. RocksDB's own lock
+does not exist until RocksDB opens the store, so a fresh build needs a lock
+outside the store directory for its first header. A reader therefore
+sees the old record or the new one, and its parts always belong
+together. The writer follows four rules, so a crash never leaves changed
+data beside a record that does not mention the change:
+
+1. Record the header before RocksDB creates its first file.
+2. Record a step's journal before the step changes anything.
+3. Remove the journal, and record the new schema, only after the step's
+   writes are durable.
+4. Clear the rebuild byte of a wallet or view store only after the built data
+   is durable.
+
+An owner checkpoint must copy the file, as it copies the construction
+manifest.
+
+A location without the file is classified by what is there:
+
+- A missing path or an empty directory is empty. So is a directory that
+  holds only the regular temporary file of an interrupted first header.
+- Anything else is unrecognized, including any 0.x store and a 1.x store that
+  lost its header file.
+
+Unrecognized stores are refused with `REBUILD_REQUIRED` and
+never changed. A symbolic link whose target is missing is a read error, never
+an empty location, because the volume may only be unmounted. `CanonicalStoreError::is_transient_read_failure` says
+whether a bounded retry can help.
+
+An observation describes the header, not the database beside it. A 1.x
+open reads the file again once it holds its own handle, refuses the store if
+the record changed, and then validates the column families and control record
+as [Schema admission](#schema-admission) describes.
 
 #### Rebuild triggers and source evidence
 
