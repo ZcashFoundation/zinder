@@ -14,7 +14,10 @@ use zinder_core::{
     ShieldedProtocol, UnixTimestampMillis,
 };
 
-use crate::{BoundedRocksDbOpen, RocksDbOpenRole, open_bounded_rocksdb};
+use crate::{
+    BoundedRocksDbOpen, RocksDbOpenRole, open_bounded_rocksdb,
+    schema_admission::{AdmissionRole, AdmittedSchema},
+};
 
 use super::{
     CanonicalActivationSchedule, CanonicalEventFence, CanonicalSequenceCheckpoint,
@@ -43,8 +46,11 @@ use super::{
         CHAIN_EVENT_COLUMN_FAMILY, CanonicalStoreAdmissionExpectation,
         LIGHT_CLIENT_PROOF_COLUMN_FAMILY, LIVE_TAIL_BLOCK_COLUMN_FAMILY,
         LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY, TRANSACTION_LOCATION_COLUMN_FAMILY,
-        TREE_STATE_CHECKPOINT_COLUMN_FAMILY, admit_existing_store,
+        TREE_STATE_CHECKPOINT_COLUMN_FAMILY, admit_candidate_store, admit_existing_store,
         canonical_column_family_descriptors, validate_open_store_control,
+    },
+    schema_open::{
+        CandidateAdmission, CanonicalSchemaAdmission, OpenedSchemaCheck, recheck_opened_schema,
     },
     settled_segments::{
         cache::SettledSegmentReaderCache,
@@ -103,6 +109,7 @@ pub struct ValidatedRocksDbCanonicalBuild {
     tip_metadata: ChainTipMetadata,
     sealed_segments: Vec<SettledSegmentIndexEntry>,
     segment_cache: Arc<SettledSegmentReaderCache>,
+    admitted_schema: Option<AdmittedSchema>,
 }
 
 /// Baseline input checked against one specific cold-validated canonical build.
@@ -118,6 +125,9 @@ struct EncodedBaselinePublication {
     epoch: [u8; EPOCH_VALUE_LENGTH],
     event: [u8; EVENT_VALUE_LENGTH],
     control: Vec<u8>,
+    /// The header a candidate build initialized, which the READY write must
+    /// leave as the build admitted it, or `None` for a 0.x build.
+    admitted_schema: Option<AdmittedSchema>,
 }
 
 struct PublicationContext {
@@ -134,6 +144,7 @@ struct PublicationContext {
     subtree_root_evidence: super::CanonicalSubtreeRootLoadEvidence,
     trusted_fresh_subtree_family_evidence: CanonicalConstructionFamilyEvidence,
     source_tip_checkpoint: zinder_core::CommitmentTreeCheckpoint,
+    admitted_schema: Option<AdmittedSchema>,
 }
 
 impl RocksDbCanonicalBuilder {
@@ -239,6 +250,7 @@ impl PublicationContext {
             subtree_root_evidence,
             trusted_fresh_subtree_family_evidence,
             source_tip_checkpoint,
+            admitted_schema: builder.admitted_schema,
         })
     }
 
@@ -315,6 +327,7 @@ impl PublicationContext {
             tip_metadata: self.block_evidence.tip_metadata,
             sealed_segments,
             segment_cache,
+            admitted_schema: self.admitted_schema,
         })
     }
 
@@ -396,6 +409,7 @@ impl PublicationContext {
             tip_metadata: self.block_evidence.tip_metadata,
             sealed_segments,
             segment_cache,
+            admitted_schema: self.admitted_schema,
         })
     }
 
@@ -415,12 +429,31 @@ impl PublicationContext {
         built_database_identity: &[u8],
     ) -> Result<BoundedRocksDbOpen, CanonicalStoreError> {
         let expected_control = self.expected_building_control();
+        let schema = CanonicalSchemaAdmission::of(self.admitted_schema);
         let expectation = CanonicalStoreAdmissionExpectation::from_build_plan(
             &self.build_plan,
             self.build_plan.reorg_policy(),
-        );
-        let (admitted_database_identity, admitted_control, _) =
-            admit_existing_store(&self.store_path, &expectation, self.resource_budget)?;
+        )
+        .admitting_schema(schema);
+        // A candidate build reopens under the writer's own rule: the header
+        // it initialized, and exactly the families this binary compiles in,
+        // assessed again through the read-only admission probe before
+        // `store_control` is decoded.
+        let candidate = schema.admit_path(&self.store_path, self.network, AdmissionRole::Writer)?;
+        if candidate.as_ref().map(CandidateAdmission::schema) != self.admitted_schema {
+            return Err(CanonicalStoreError::publication(
+                "the build's store header changed before publication reopen",
+            ));
+        }
+        let (admitted_database_identity, admitted_control, _) = match &candidate {
+            None => admit_existing_store(&self.store_path, &expectation, self.resource_budget)?,
+            Some(candidate) => admit_candidate_store(
+                &self.store_path,
+                &expectation,
+                self.resource_budget,
+                candidate,
+            )?,
+        };
         if admitted_database_identity.as_slice() != built_database_identity
             || admitted_control != expected_control
         {
@@ -439,11 +472,21 @@ impl PublicationContext {
             operation: "publication reopen",
             source,
         })?;
+        if let Some(admitted) = self.admitted_schema {
+            recheck_opened_schema(
+                &bounded_open.db,
+                &self.store_path,
+                self.network,
+                admitted,
+                OpenedSchemaCheck::Writer,
+            )?;
+        }
         validate_reopened_identity_and_control(
             &bounded_open.db,
             &self.store_path,
             built_database_identity,
             &expected_control,
+            schema,
         )?;
         Ok(bounded_open)
     }
@@ -717,6 +760,7 @@ impl ValidatedRocksDbCanonicalBuild {
                 },
             )
             .map_err(|source| CanonicalStoreError::publication(source.to_string()))?,
+            admitted_schema: self.admitted_schema,
         };
         let epoch_family = column_family(&self.bounded_open.db, CHAIN_EPOCH_COLUMN_FAMILY)?;
         let event_family = column_family(&self.bounded_open.db, CHAIN_EVENT_COLUMN_FAMILY)?;
@@ -771,6 +815,7 @@ impl ValidatedRocksDbCanonicalBuild {
             replay_tail,
             self.sealed_segments,
             self.segment_cache,
+            self.admitted_schema,
         ))
     }
 }
@@ -785,6 +830,7 @@ pub(super) fn validate_ready_publication(
     build_plan: &super::CanonicalStoreBuildPlan,
     reorg_policy: super::CanonicalReorgPolicy,
     ready_evidence: &CanonicalStoreReadyEvidence,
+    schema: CanonicalSchemaAdmission,
 ) -> Result<AuthenticatedReplayTail, CanonicalStoreError> {
     let db = ctx.db;
     validate_first_retained_block(db, ready_evidence.first_retained_block)?;
@@ -828,7 +874,7 @@ pub(super) fn validate_ready_publication(
         reorg_policy.reorg_window_blocks(),
         ready_evidence.visible_event_sequence,
     )?;
-    super::event_lifecycle::validate_projection_lifecycle_records(db, ready_evidence)?;
+    super::event_lifecycle::validate_projection_lifecycle_records(db, ready_evidence, schema)?;
     Ok(replay_tail)
 }
 
@@ -1645,6 +1691,7 @@ fn validate_reopened_identity_and_control(
     store_path: &std::path::Path,
     expected_database_identity: &[u8],
     expected_control: &DecodedStoreControl,
+    schema: CanonicalSchemaAdmission,
 ) -> Result<(), CanonicalStoreError> {
     let database_identity =
         db.get_db_identity()
@@ -1655,7 +1702,8 @@ fn validate_reopened_identity_and_control(
     let expectation = CanonicalStoreAdmissionExpectation::from_build_plan(
         &expected_control.build_plan,
         expected_control.effective_reorg_policy(),
-    );
+    )
+    .admitting_schema(schema);
     let control = validate_open_store_control(db, store_path, &expectation)?;
     if database_identity.as_slice() != expected_database_identity || &control != expected_control {
         return Err(CanonicalStoreError::publication(
@@ -1928,6 +1976,17 @@ fn validate_exact_publication_readback(
     schedule: &CanonicalActivationSchedule,
 ) -> Result<AuthenticatedReplayTail, CanonicalStoreError> {
     let db = ctx.db;
+    // A candidate build's READY write must leave the header it initialized
+    // exactly as the build admitted it.
+    if let Some(admitted) = expected.admitted_schema {
+        recheck_opened_schema(
+            db,
+            db.path(),
+            build_plan.network(),
+            admitted,
+            OpenedSchemaCheck::Writer,
+        )?;
+    }
     let epoch_family = column_family(db, CHAIN_EPOCH_COLUMN_FAMILY)?;
     let event_family = column_family(db, CHAIN_EVENT_COLUMN_FAMILY)?;
     let epoch = db
@@ -1975,7 +2034,13 @@ fn validate_exact_publication_readback(
             "baseline activation schedule readback differs from its write",
         ));
     }
-    validate_ready_publication(ctx, build_plan, build_plan.reorg_policy(), ready_evidence)
+    validate_ready_publication(
+        ctx,
+        build_plan,
+        build_plan.reorg_policy(),
+        ready_evidence,
+        CanonicalSchemaAdmission::of(expected.admitted_schema),
+    )
 }
 
 fn decode_chain_epoch(encoded: &[u8]) -> Result<DecodedChainEpoch, CanonicalStoreError> {

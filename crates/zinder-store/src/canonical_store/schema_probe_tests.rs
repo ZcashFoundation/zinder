@@ -1289,7 +1289,7 @@ fn inventory_refuses_admissions_it_does_not_own() -> TestResult {
 /// another engine is refused before the location is read, so a missing path
 /// is refused the same way and nothing is created or changed. Both a
 /// matching baseline and a compatible schema-2 store whose unknown family a
-/// `RocksDB` admission would preserve are covered.
+/// `RocksDB` inventory lists as a preservation obligation are covered.
 #[test]
 fn inventory_refuses_another_engine_s_admission_before_reading_the_path() -> TestResult {
     let temporary = TempDir::new()?;
@@ -1364,8 +1364,12 @@ fn inventory_refuses_another_engine_s_admission_before_reading_the_path() -> Tes
     Ok(())
 }
 
+/// The inventory of a compatible newer schema lists the family it added as
+/// an obligation to keep. It opens nothing; the canonical opens refuse such a
+/// store, which `schema_open_tests` covers.
 #[test]
-fn an_older_binary_preserves_a_compatible_newer_schema() -> TestResult {
+fn inventory_lists_a_compatible_newer_schema_s_families_as_preservation_obligations() -> TestResult
+{
     let temporary = TempDir::new()?;
     let path = temporary.path().join("canonical");
     let mut families = CANONICAL_DATA_COLUMN_FAMILIES.to_vec();

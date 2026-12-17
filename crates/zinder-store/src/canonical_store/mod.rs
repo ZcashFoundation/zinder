@@ -40,6 +40,11 @@ mod rocksdb;
 mod schema_probe;
 // The probe observes a `RocksDB` directory only where Unix file identity
 // exists, so its behavior suite runs there, and the refusal elsewhere.
+#[cfg(all(test, unix))]
+mod schema_init_tests;
+mod schema_open;
+#[cfg(all(test, unix))]
+mod schema_open_tests;
 #[cfg(all(test, not(unix)))]
 #[expect(
     clippy::disallowed_methods,
@@ -863,7 +868,8 @@ pub enum CanonicalStoreError {
         reason: &'static str,
     },
 
-    /// A builder was pointed at a path that already exists.
+    /// A builder was pointed at a path that already exists, or a candidate
+    /// build's directory gained an entry before its engine was created.
     #[error("canonical store builder requires a fresh path: {path:?}")]
     PathNotFresh {
         /// Existing path refused by the builder.
@@ -921,6 +927,27 @@ pub enum CanonicalStoreError {
     ChangedDuringOpen {
         /// Store directory whose `CURRENT` or live manifest changed.
         path: PathBuf,
+    },
+
+    /// Schema admission of the store's frozen header, migration journal,
+    /// network, and compatibility floor did not open it for this open's role.
+    ///
+    /// It is reported before any column family is listed or `store_control`
+    /// decoded. [`Self::awaits_schema_admission`] tells a reader that another
+    /// actor's pending work will admit it, so it stays unready and opens
+    /// again. Every other disposition stops this open: a refusal names its
+    /// remedy, and pending work this open does not perform, such as
+    /// initializing an empty location, needs another actor or another
+    /// release. Only the internal 1.x candidate admission returns it.
+    #[error(
+        "canonical store schema admission did not open {path:?}: {}",
+        describe_disposition(disposition)
+    )]
+    SchemaNotAdmitted {
+        /// The store whose header was assessed.
+        path: PathBuf,
+        /// What the shared decision told this open's role to do.
+        disposition: Box<crate::schema_admission::Disposition>,
     },
 
     /// An existing path does not exactly match the clean canonical contract.
@@ -1443,6 +1470,20 @@ impl CanonicalStoreError {
         )
     }
 
+    /// Reports whether schema admission told this open to wait: another
+    /// actor's pending work, such as an unfinished migration step the
+    /// writer owns, will admit it once done. The caller stays unready and
+    /// opens again. A refusal, or work this open would have to perform, is
+    /// `false`.
+    #[must_use]
+    pub fn awaits_schema_admission(&self) -> bool {
+        matches!(
+            self,
+            Self::SchemaNotAdmitted { disposition, .. }
+                if matches!(**disposition, crate::schema_admission::Disposition::Wait(_))
+        )
+    }
+
     fn admission(path: &std::path::Path, reason: impl Into<String>) -> Self {
         Self::AdmissionRefused {
             path: path.to_path_buf(),
@@ -1489,6 +1530,26 @@ impl CanonicalStoreError {
     fn displaced_archive(reason: impl Into<String>) -> Self {
         Self::DisplacedArchiveInvalid {
             reason: reason.into(),
+        }
+    }
+}
+
+/// Describes a schema disposition that did not open the store.
+fn describe_disposition(disposition: &crate::schema_admission::Disposition) -> String {
+    use crate::schema_admission::Disposition;
+    match disposition {
+        Disposition::Wait(code) => {
+            format!("{code}: another actor's pending work admits this open once it finishes")
+        }
+        Disposition::Refuse(reason) => format!("{reason} (remedy: {:?})", reason.remedy()),
+        Disposition::Perform(work) => {
+            format!("{}: this open does not perform {work:?}", work.code())
+        }
+        Disposition::CheckInputs(inputs) => {
+            format!("this open does not check the inputs {inputs:?} pending work reads")
+        }
+        Disposition::Open(_) | Disposition::NoOwnerWork | Disposition::Report => {
+            format!("{disposition:?}")
         }
     }
 }

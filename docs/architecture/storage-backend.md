@@ -1117,7 +1117,9 @@ in that order, reading the identity and network of a defective header as
 well as a valid one, and only then lets the engine validate the admitted inventory
 strictly. A binary built for schema B opens the store when `F <= B <= S` and
 nothing unfinished is recorded. When S is above B, the writer keeps the newer
-fields and leaves the header unchanged. Each engine numbers its schemas
+fields and leaves the header unchanged. A RocksDB column family that a newer
+schema added is not such a field: the canonical opens refuse a store that
+holds one, as the RocksDB probe section below describes. Each engine numbers its schemas
 independently. A binary declares its schema, its floor for fresh stores, and
 one contiguous chain of adjacent `MigrationStep`s ending at B in a
 `SchemaSupport`. Each step goes from one schema to the next and never skips
@@ -1993,16 +1995,19 @@ without one the path is refused. The same rules govern
 built on it. A listing never opens the store or replays a log, but RocksDB
 allocates each manifest record it reads and the name of every family the
 manifest creates and has not dropped before any count or length is checked,
-so its memory follows the manifest's size. The only direct production call
-to a raw probe is the [`zinder migrate` worker](#confined-rocksdb-inspection)'s
-call to `RocksDbCanonicalStore::observe_schema`, made after the worker caps
-its own address space and core dumps, and no production code calls a
-listing. The workspace `clippy.toml` lists each under `disallowed-methods`,
-so any new call fails the lint gate until it carries an `expect` whose
-reason names the condition it meets. Such `expect`s mark that worker call,
-the probes' own behavior tests, and the public wrappers that forward to a
-raw probe or a listing, each of which is disallowed in turn so the
-obligation reaches its callers.
+so its memory follows the manifest's size. No 0.x release calls a raw
+probe or a listing. The
+[`zinder migrate` worker](#confined-rocksdb-inspection), built only with the
+`migrate` feature that 0.x releases omit, calls
+`RocksDbCanonicalStore::observe_schema` after it caps its own address space
+and core dumps, and calls no listing. The internal candidate canonical
+rule, which no runtime selects, observes, lists, and probes only the
+configured store it is opening or creating, as part of that open. The workspace `clippy.toml` lists each under
+`disallowed-methods`, so any new call fails the lint gate until it carries
+an `expect` whose reason names the condition it meets. Such `expect`s mark
+that worker call, the candidate canonical opens, the probes' own behavior
+tests, and the public wrappers that forward to a raw probe or a listing,
+each of which is disallowed in turn so the obligation reaches its callers.
 
 Only a missing path and an empty directory are empty. A path is missing only when its last
 component is absent from a directory, or from a parent that is missing the
@@ -2130,10 +2135,115 @@ RocksDB I/O error. The canonical probe reports a rebuild only as an
 `RocksDbCanonicalStore::schema_support` declares the baseline schema with no
 steps. Once a decision opens the store, `RocksDbCanonicalStore::admitted_inventory`
 requires every column family of the binary's schema and refuses any other
-family unless the store's schema is newer, in which case it returns the
-extra families for the writer to open and keep. It also refuses a store that
-lists more families than the probe's bound. The 0.x runtime still admits
-stores by `store_control` alone and does not read these keys yet.
+family unless the store's schema is newer. In that case it lists the extra
+families as preservation obligations: any writer of the store would have to
+keep them unread and unchanged. Listing them opens nothing, and the canonical
+opens refuse such a store, because they open exactly the families the binary
+compiles in. It also refuses a store that lists more families than the
+probe's bound.
+
+The shipping canonical opens still admit a store by `store_control` alone and
+refuse a `store_header` record as an unexpected key. An internal candidate
+rule, which no runtime or configuration selects, applies the 1.x admission to
+the canonical builder's fresh initialization and to the writer and secondary
+opens of an existing READY store:
+
+- Before it lists a column family or decodes `store_control`, the open
+  observes the path with `observe_schema` and applies the shared decision for
+  its role, the writer as `Writer` and a secondary as `Reader`. Identity and
+  network refuse first, then an unfinished journal, which the baseline writer
+  refuses with `MIGRATION_IN_PROGRESS` and a reader waits on, then the floor.
+  A 0.x store without a header is refused with `REBUILD_REQUIRED`. On an empty
+  location a reader waits and the writer stops, because initializing a store
+  is not part of opening one. A path where nothing exists, at the leaf or at
+  a missing parent, is such a location, and the open creates nothing there.
+  A symbolic link whose target is missing stays a retryable path error. An
+  existing path is resolved through its links first, and every later check
+  and open uses the resolved path.
+- An admitted store then needs the strict inventory. A newer admitted schema
+  that added column families is refused, because the open creates only the
+  descriptors this binary compiles in and cannot keep the others. Each open
+  uses that inventory, and a secondary's open does not list the families
+  again.
+- The writer opens its read-only admission probe on the verified inventory,
+  through the same guards and pinned manifest as the observation, and
+  assesses the header through that probe before it decodes `store_control`
+  or opens the store writable. That probe uses the writer's own budget and
+  recovery mode, not a schema inspection's, so its bounded open still lists
+  the families once inside those guards; the probe opens the inventory, not
+  that listing. Only then do the existing control, schedule, retention,
+  reorg-window, manifest, and READY checks run, which accept `store_header`
+  beside the 0.x `default` keys.
+- The writer assesses the header again through its primary handle once the
+  open holds the store's lock, before it reads `store_control` through that
+  handle. A secondary does so after its first catch-up and after every later
+  one, and checks its handle's exact families after that. A different header
+  refuses the open or the catch-up, and a live-tail reopen whose fresh handle
+  admits a different header, even one that still admits the binary, leaves
+  the secondary unreplaced. A journal that appears makes a serving
+  secondary wait, because a RocksDB journal never records an online step. A
+  failed catch-up keeps the secondary's admitted fence, drops its cached
+  unsettled view, and is reported to readiness like any other failed
+  catch-up. These rechecks bound what each handle acts on; they do not make
+  the open immune to a path replaced between checks.
+- `CanonicalStoreError::SchemaNotAdmitted` carries the role's disposition,
+  and `awaits_schema_admission` is true only for a wait. Read and open
+  failures keep their existing errors and retry classification. The writer
+  never rewrites the header, so a writer whose binary a newer header admits
+  keeps that header.
+
+Under the candidate rule, `RocksDbCanonicalBuilder` initializes a fresh store
+as follows:
+
+- It observes the build path and asks the shared decision what the writer
+  does. Only an empty location yields `Initialize` with the binary's fresh
+  header, and only that disposition lets the build continue. A store the
+  decision opens is not fresh, and every other disposition refuses the build
+  without writing: a 0.x store and a non-empty directory that is not a Zinder
+  store, a stray file included, need `REBUILD_REQUIRED`, and a foreign
+  identity or network, a newer floor, or an unfinished journal refuse with
+  their own reasons.
+- The build then creates the directory itself, which fails on any existing
+  directory, an empty one included, so no other build creates the same path.
+- It opens one primary handle on the directory's canonical path. That open
+  creates every canonical column family with its own options, takes the
+  store's lock, and keeps it until publication closes the handle, so no
+  other open reaches the store between its identity and its data families.
+  The open refuses a directory that gained any entry, a stray file included,
+  before the engine is created there, and it sets `error_if_exists` on the
+  direct and the buffered attempt, so a store that appears after that check
+  is refused too. It never opens another store, even one with an empty
+  `default` family or this build's own header, and it removes nothing. A
+  refused engine attempt leaves that store's data files unchanged, but
+  RocksDB still rotates its info `LOG`.
+- RocksDB tests direct I/O only after it creates a store's first files, so
+  on Linux the open makes that test first, while the directory is still
+  empty. It creates its own file there exclusively, opens it for reading
+  and for writing with `O_DIRECT`, and removes it, but only while it is
+  still the file it created. When the filesystem refuses either open, the
+  open logs `rocksdb_direct_io_unsupported` and creates the store with
+  buffered I/O under the same budget, as
+  [ADR-0005 decision 2](../adrs/0005-bounded-process-memory.md#decision)
+  requires. A direct attempt that still fails after creating files, which
+  other platforms leave to the engine's own test, is reported without a
+  buffered retry, and nothing is removed.
+- Through that handle it requires the `default` family to be empty, writes
+  the header in the same synced batch as the BUILDING `store_control`
+  record, and admits that header before it loads any data.
+- Publication repeats the writer's path admission, inventory, and admission
+  probe assessment at its reopen, which requires exactly the column families
+  this binary compiles in, checks the header through the reopened handle,
+  and checks it again in the readback of the READY write. A header that
+  changed or vanished during the build refuses publication.
+
+A build that stops before READY keeps what it wrote and is never served or
+reused. Once its header and BUILDING control exist, the writer and
+secondary opens refuse it as `StoreNotReady`. A build that stops after its
+engine created the families but before that batch leaves a store without a
+header, which every role refuses with `REBUILD_REQUIRED`. A new build
+refuses the path either way.
+
+Checkpoints, restore, and readiness probes apply only the 0.x rule.
 
 A decoded header that names a wallet or view-container layout's own
 identity has its `store_readiness` record read, whatever its schema or
@@ -2210,7 +2320,8 @@ family names, and no trailing bytes, and every family it names must exist.
 No family may belong to two views, or to a view and the container or
 `default`. In both stores a family that nothing explains is refused unless
 the store's schema is newer than the binary's, in which case the inventory
-returns it for the writer to open and keep. The view inventory then compares
+lists it as a preservation obligation for any writer. No runtime opens such a
+family yet. The view inventory then compares
 each recorded view with the bundled registry and reports it as `current`,
 `schema_differs` (another schema or other column families), `not_recorded`,
 or `not_bundled`. A `not_bundled` view, one an earlier release retired or a

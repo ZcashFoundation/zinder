@@ -1251,6 +1251,7 @@ fn validate_projection_build_anchor_from_db(
 pub(super) fn validate_projection_lifecycle_records(
     db: &rust_rocksdb::DB,
     ready_evidence: &CanonicalStoreReadyEvidence,
+    schema: super::schema_open::CanonicalSchemaAdmission,
 ) -> Result<(), CanonicalStoreError> {
     let retention_floor =
         canonical_event_retention_floor_from_db(db, ready_evidence.visible_event_sequence)?;
@@ -1278,6 +1279,7 @@ pub(super) fn validate_projection_lifecycle_records(
             | MEMPOOL_EVENT_SEQUENCE_KEY
             | MEMPOOL_EVENT_RETENTION_FLOOR_KEY => {}
             key if key.starts_with(super::activation_schedule::ACTIVATION_SCHEDULE_KEY_PREFIX) => {}
+            crate::rocksdb_schema_probe::STORE_HEADER_KEY if schema.keeps_header_record() => {}
             lease_key if is_projection_build_lease_key(lease_key) => {
                 let lease_id = projection_build_lease_id_from_key(&key)?;
                 let lease = decode_projection_build_lease(lease_id, &encoded)?;

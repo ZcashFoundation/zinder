@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use rust_rocksdb::DEFAULT_COLUMN_FAMILY_NAME;
+use rust_rocksdb::{DB, DEFAULT_COLUMN_FAMILY_NAME};
 
 use super::{
     CANONICAL_STORE_IDENTITY, CanonicalStoreError, RocksDbCanonicalStore,
@@ -25,12 +25,15 @@ pub(super) use crate::rocksdb_schema_probe::{
     encode_journal,
 };
 use crate::{
+    BoundedRocksDbOpen, RocksDbOpenResources,
     rocksdb_schema_probe::{
         ProbeRecord, RocksDbSchemaLayout, RocksDbSchemaProbe, RocksDbSchemaProbeError,
-        observe_rocksdb_schema, rocksdb_column_families,
+        classify_schema_records, observe_rocksdb_schema, open_inventoried_rocksdb_store,
+        rocksdb_column_families,
     },
     schema_admission::{
-        AdmittedSchema, SchemaSupport, SchemaVersion, StoreEngine, StoreIdentity, StoreObservation,
+        AdmittedSchema, SchemaSupport, SchemaVersion, StoreContents, StoreEngine, StoreIdentity,
+        StoreObservation,
     },
 };
 
@@ -47,12 +50,14 @@ const CANONICAL_LAYOUT: RocksDbSchemaLayout = RocksDbSchemaLayout {
 /// little-endian u16 schema every 0.x layout starts with.
 const PRE_BASELINE_CONTROL_PREFIX_LENGTH: usize = CANONICAL_STORE_IDENTITY.len() + 2;
 
-/// The column families a binary opens on a store its schema admits.
+/// The column families of a store whose schema the binary admits.
 ///
-/// [`Self::column_families`] lists every family the store holds, because a
-/// `RocksDB` writer must open each existing family and a compatible older
-/// writer must keep the newer schema's families. [`Self::preserved`] names the
-/// families this binary does not use.
+/// [`Self::column_families`] lists every family the store holds.
+/// [`Self::preserved`] names the families a newer admitted schema added that
+/// this binary does not compile in. They are preservation obligations: any
+/// writer of the store would have to open and keep them. The canonical
+/// writer and secondary opens open exactly the families this binary compiles
+/// in, so they refuse a store whose inventory lists any.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CanonicalSchemaInventory {
     column_families: Vec<String>,
@@ -66,8 +71,12 @@ impl CanonicalSchemaInventory {
         &self.column_families
     }
 
-    /// Returns the families a newer admitted schema added, sorted. A writer
-    /// opens and keeps them without reading or changing them.
+    /// Returns the families a newer admitted schema added, sorted.
+    ///
+    /// Each one is a preservation obligation, not a family this binary
+    /// opens: a writer may change the store only if it keeps every one
+    /// unread and unchanged. The canonical opens cannot, so they refuse a
+    /// store for which this list is not empty.
     #[must_use]
     pub fn preserved(&self) -> &[String] {
         &self.preserved
@@ -116,9 +125,12 @@ impl RocksDbCanonicalStore {
     /// follows the store's unflushed writes and record sizes, and its caller
     /// rules apply unchanged: call it only on a trusted configured store
     /// while opening it, or inside a process whose resource limits cover the
-    /// open and every read. The only direct production caller is the
-    /// `zinder migrate` inspection worker, which caps its own address space
-    /// and core dumps before it calls this. The workspace `clippy.toml`
+    /// open and every read. No 0.x release calls it. The `zinder migrate`
+    /// inspection worker, built only with the `zinder` crate's `migrate`
+    /// feature that 0.x releases omit, caps its own address space and core
+    /// dumps before it calls this, and the internal candidate 1.x canonical
+    /// opens, which no runtime selects, call it on the store they open or
+    /// create. The workspace `clippy.toml`
     /// disallows every direct call, so a caller states in an `expect` reason
     /// which condition it meets.
     ///
@@ -147,8 +159,11 @@ impl RocksDbCanonicalStore {
     ///
     /// Every family of the binary's schema must exist. A family the binary
     /// does not know is refused unless the store's schema is newer than the
-    /// binary's, in which case the admitted floor promises it is safe to
-    /// keep, and it is preserved.
+    /// binary's. In that case the inventory lists it in
+    /// [`CanonicalSchemaInventory::preserved`] as an obligation for any
+    /// writer to keep it. Listing it opens nothing, and the canonical opens
+    /// refuse such a store because they open only the families this binary
+    /// compiles in.
     ///
     /// `admitted` binds the engine, the header, and the binary schema, not a
     /// location: the caller passes the path of the same store whose
@@ -282,24 +297,79 @@ impl RocksDbCanonicalStore {
 }
 
 fn canonical_pre_baseline(probe: &RocksDbSchemaProbe) -> Result<bool, RocksDbSchemaProbeError> {
-    // A 0.x control record starts with the identity and a little-endian u16
-    // schema. Every nonzero 0.x schema, including 1, predates the frozen
-    // header; no Zinder release wrote schema zero. The rest of the record
-    // changed across 0.x schemas, so only this prefix is read, whatever the
-    // record's length.
     let recognized = probe.read(
         DEFAULT_COLUMN_FAMILY_NAME,
         STORE_CONTROL_KEY,
         usize::MAX,
-        |control| {
-            control
-                .get(..PRE_BASELINE_CONTROL_PREFIX_LENGTH)
-                .and_then(|prefix| prefix.strip_prefix(CANONICAL_STORE_IDENTITY.as_bytes()))
-                .and_then(|rest| rest.first_chunk::<2>())
-                .is_some_and(|schema| u16::from_le_bytes(*schema) != 0)
-        },
+        is_pre_baseline_control,
     )?;
     Ok(matches!(recognized, ProbeRecord::Inspected(true)))
+}
+
+/// Whether `control` is a 0.x canonical control record.
+///
+/// A 0.x control record starts with the identity and a little-endian u16
+/// schema. Every nonzero 0.x schema, including 1, predates the frozen
+/// header; no Zinder release wrote schema zero. The rest of the record
+/// changed across 0.x schemas, so only this prefix is read, whatever the
+/// record's length.
+fn is_pre_baseline_control(control: &[u8]) -> bool {
+    control
+        .get(..PRE_BASELINE_CONTROL_PREFIX_LENGTH)
+        .and_then(|prefix| prefix.strip_prefix(CANONICAL_STORE_IDENTITY.as_bytes()))
+        .and_then(|rest| rest.first_chunk::<2>())
+        .is_some_and(|schema| u16::from_le_bytes(*schema) != 0)
+}
+
+/// Observes the canonical store through a handle a runtime already opened,
+/// classifying its records as [`RocksDbCanonicalStore::observe_schema`]
+/// classifies them at the path.
+///
+/// A writer calls it under the exclusive ownership its open took, and a
+/// secondary after it caught up, so the admission they act on is the one the
+/// handle they read through holds, not only what a separate read-only open of
+/// the path saw before. It reads only the header, the journal, the readiness
+/// key, and, when none exists, the prefix of `store_control`.
+pub(super) fn observe_opened_schema(
+    path: &Path,
+    db: &DB,
+) -> Result<StoreObservation, CanonicalStoreError> {
+    if let Some(observation) =
+        classify_schema_records(db, &CANONICAL_LAYOUT).map_err(|error| probe_error(path, error))?
+    {
+        return Ok(observation);
+    }
+    let control = db.get_pinned(STORE_CONTROL_KEY).map_err(|source| {
+        CanonicalStoreError::RocksDbOperation {
+            operation: "opened schema control read",
+            source,
+        }
+    })?;
+    let contents = if control.is_some_and(|control| is_pre_baseline_control(&control)) {
+        StoreContents::PreBaseline
+    } else {
+        StoreContents::Unrecognized
+    };
+    Ok(StoreObservation::new(contents))
+}
+
+/// Opens the read-only admission probe of the store at `path` with exactly
+/// the families `inventory` verified there, through the shared probe's
+/// guards.
+///
+/// The bounded open still lists the store once inside those guards, as
+/// `open_inventoried_rocksdb_store` describes, but opens the inventory.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opens the configured canonical store this process is opening, at the location its verified inventory came from"
+)]
+pub(super) fn open_admitted_probe(
+    path: &Path,
+    inventory: &CanonicalSchemaInventory,
+    resources: impl Into<RocksDbOpenResources>,
+) -> Result<BoundedRocksDbOpen, CanonicalStoreError> {
+    open_inventoried_rocksdb_store(path, inventory.column_families(), resources)
+        .map_err(|error| probe_error(path, error))
 }
 
 /// Reads `CURRENT` the way the probe does, with the canonical store's error.

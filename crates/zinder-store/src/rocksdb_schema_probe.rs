@@ -647,9 +647,12 @@ impl RocksDbSchemaProbe {
 /// workspace `clippy.toml` disallows every direct call, so a caller states
 /// in an `expect` reason which condition it meets, and a public wrapper that
 /// forwards to one is disallowed in turn so the obligation reaches its own
-/// callers. The only direct production caller of such an entry is the
-/// `zinder migrate` inspection worker, which caps its own address space and
-/// core dumps before it calls `RocksDbCanonicalStore::observe_schema`.
+/// callers. No 0.x release calls such an entry. The `zinder migrate`
+/// inspection worker, built only with the `zinder` crate's `migrate`
+/// feature that 0.x releases omit, caps its own address space and core
+/// dumps before it calls `RocksDbCanonicalStore::observe_schema`. The
+/// canonical builder, writer, and secondary opens also call one, under an
+/// internal candidate 1.x admission that no runtime selects.
 ///
 /// [`rocksdb_column_families`] and the canonical and wallet inventories
 /// built on it never open the store or replay a write-ahead log, but they
@@ -690,7 +693,32 @@ pub(crate) fn observe_rocksdb_store(
     layout: &RocksDbSchemaLayout,
 ) -> Result<StoreObservation, RocksDbSchemaProbeError> {
     let default_only = pinned.open(&[DEFAULT_COLUMN_FAMILY_NAME])?;
-    let db = &default_only.db;
+    if let Some(observation) = classify_schema_records(&default_only.db, layout)? {
+        return Ok(observation);
+    }
+    let contents = if recognize_pre_baseline(pinned, default_only, layout)? {
+        StoreContents::PreBaseline
+    } else {
+        StoreContents::Unrecognized
+    };
+    Ok(StoreObservation::new(contents))
+}
+
+/// Classifies the schema records of an open `db` as
+/// [`observe_rocksdb_schema`] does.
+///
+/// It returns `None` when the store holds no header, journal, or readiness
+/// record, so only the layout's 0.x recognition can classify it.
+///
+/// `db` may be any open handle of the store: the probe's own read-only open,
+/// or a writer or secondary handle a runtime opened after admitting the
+/// store, which rechecks the records it is about to use through the handle
+/// it uses them with. The records are read in place through pinned buffers,
+/// one at a time, without filling the block cache.
+pub(crate) fn classify_schema_records(
+    db: &DB,
+    layout: &RocksDbSchemaLayout,
+) -> Result<Option<StoreObservation>, RocksDbSchemaProbeError> {
     // Each record is inspected in place and released before the next read,
     // so the probe never holds more than one pinned value.
     let header = read_pinned(
@@ -721,27 +749,22 @@ pub(crate) fn observe_rocksdb_store(
                 "schema probe readiness read",
                 |_| RebuildState::Unreadable,
             )?;
-            if journal.is_some() || readiness.is_some() {
-                (
-                    StoreContents::InvalidHeader {
-                        defect: HeaderDefect::MissingHeader,
-                    },
-                    readiness.unwrap_or(RebuildState::Absent),
-                )
-            } else {
-                let recognized = recognize_pre_baseline(pinned, default_only, layout)?;
-                let contents = if recognized {
-                    StoreContents::PreBaseline
-                } else {
-                    StoreContents::Unrecognized
-                };
-                (contents, RebuildState::Absent)
+            if journal.is_none() && readiness.is_none() {
+                return Ok(None);
             }
+            (
+                StoreContents::InvalidHeader {
+                    defect: HeaderDefect::MissingHeader,
+                },
+                readiness.unwrap_or(RebuildState::Absent),
+            )
         }
     };
-    Ok(StoreObservation::new(contents)
-        .with_journal(journal.unwrap_or(JournalState::Absent))
-        .with_rebuild(rebuild))
+    Ok(Some(
+        StoreObservation::new(contents)
+            .with_journal(journal.unwrap_or(JournalState::Absent))
+            .with_rebuild(rebuild),
+    ))
 }
 
 /// Projects the readiness record beside a decoded `header` into the rebuild
@@ -882,6 +905,59 @@ fn recognize_pre_baseline(
 pub fn rocksdb_column_families(path: &Path) -> Result<Vec<String>, RocksDbSchemaProbeError> {
     guard_engine_access(path, EngineAccess::List)?;
     list_column_families(path)
+}
+
+/// Opens the store at `path` read-only through the bounded admission probe
+/// with exactly `column_families`, the inventory an admission verified at
+/// the same location.
+///
+/// The location passes the guards [`RocksDbSchemaProbe::open`] applies first:
+/// `CURRENT` is read without blocking, and it, the manifest it names, and
+/// every file the open reads by name must be regular files. The open must
+/// find the `CURRENT` and manifest those guards read, or it is
+/// [`RocksDbSchemaProbeError::ChangedDuringOpen`]. Unlike a schema
+/// inspection, the open uses `resources`, the caller's own budget and
+/// recovery mode, because the caller goes on to read the store's own records
+/// through it.
+///
+/// Those resources are not a schema inspection's, so the bounded open still
+/// makes its own family listing before it opens, as every read-only probe
+/// outside a schema inspection does. That listing runs after the guards
+/// and inside the pinned-manifest check, so it reads the `CURRENT` and
+/// manifest the guards read or the open is refused as changed, and it
+/// decides nothing: the open uses `column_families`, not that listing.
+/// Neither the listing nor the open's own manifest read is bounded by
+/// [`MAXIMUM_PROBED_COLUMN_FAMILIES`]; their memory follows the manifest's
+/// size, which the admission's own bounded listing already checked.
+///
+/// # Callers
+///
+/// The open replays the logged writes of every family it opens, so
+/// [`observe_rocksdb_schema`]'s caller rules apply: open only the trusted
+/// store the process is configured to open, as part of opening it, at the
+/// location the verified inventory came from. The workspace `clippy.toml`
+/// disallows every direct call.
+///
+/// # Errors
+///
+/// Returns [`RocksDbSchemaProbeError::PathUnavailable`] when the location
+/// cannot be read or fails a guard, [`RocksDbSchemaProbeError::RocksDb`] when
+/// `RocksDB` cannot open the store, and
+/// [`RocksDbSchemaProbeError::ChangedDuringOpen`] when `CURRENT` or the
+/// manifest changed while it was opened.
+pub(crate) fn open_inventoried_rocksdb_store(
+    path: &Path,
+    column_families: &[String],
+    resources: impl Into<RocksDbOpenResources>,
+) -> Result<BoundedRocksDbOpen, RocksDbSchemaProbeError> {
+    let pinned = PinnedManifest {
+        path,
+        before: guard_engine_access(path, EngineAccess::Open)?,
+    };
+    pinned.confirm(
+        open_bounded_rocksdb_read_only_probe(path, column_families, resources)
+            .map_err(|source| rocksdb_error("admitted inventory read-only open", source)),
+    )
 }
 
 /// Lists and bounds the column families of a location whose guards already
@@ -1650,13 +1726,13 @@ mod tests {
         DerivedStoreReadiness, MIGRATION_JOURNAL_KEY, ProbeRecord, RocksDbSchemaLayout,
         RocksDbSchemaProbe, RocksDbSchemaProbeError, STORE_HEADER_KEY, STORE_READINESS_KEY,
         STORE_READINESS_MAGIC, decode_journal, decode_readiness, encode_journal,
-        observe_rocksdb_schema, rocksdb_column_families,
+        observe_rocksdb_schema, open_inventoried_rocksdb_store, rocksdb_column_families,
     };
-    use crate::kv::column_family_listings;
     use crate::schema_admission::{
         HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaVersion,
         StepCompatibility, StoreContents, StoreHeader, StoreIdentity, StoreObservation,
     };
+    use crate::{RocksDbResourceBudget, kv::column_family_listings};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1794,6 +1870,26 @@ mod tests {
             probe.read("missing", ROW_KEY, 8, |_| ())?,
             ProbeRecord::Absent
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_inventoried_open_lists_once_inside_its_guards_and_opens_the_inventory() -> TestResult {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("store");
+        seed(&path, &[ROWS], &[marker()])?;
+        let inventory = vec!["default".to_owned()];
+        // The caller's resources are not a schema inspection's, so the
+        // bounded open lists the store once before it opens. The listing,
+        // which also holds `rows`, decides nothing: only the inventory opens.
+        let before = column_family_listings();
+        let opened = open_inventoried_rocksdb_store(
+            &path,
+            &inventory,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(column_family_listings() - before, 1);
+        assert_eq!(opened.db.cf_names(), inventory);
         Ok(())
     }
 

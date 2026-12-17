@@ -589,13 +589,261 @@ pub fn open_bounded_rocksdb(
     resources: impl Into<RocksDbOpenResources>,
     build_column_families: impl Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
 ) -> Result<BoundedRocksDbOpen, rust_rocksdb::Error> {
+    open_bounded_rocksdb_with(
+        role,
+        resources.into(),
+        &build_column_families,
+        false,
+        open_with_preferred_io_mode,
+    )
+}
+
+/// Failure of [`open_bounded_rocksdb_fresh_primary`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FreshRocksDbOpenError {
+    /// The directory held an entry before the engine was created in it.
+    #[error("fresh RocksDB directory {path:?} holds entries before its engine is created")]
+    NotEmpty {
+        /// Directory that was not empty.
+        path: std::path::PathBuf,
+    },
+    /// The directory could not be listed.
+    #[error("fresh RocksDB directory {path:?} cannot be listed")]
+    Unlisted {
+        /// Directory being listed.
+        path: std::path::PathBuf,
+        /// Underlying filesystem failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The direct I/O check could not create or remove its own file in the
+    /// directory. A probe file another actor replaced is left in place.
+    #[error("direct I/O check file {path:?} cannot be created or removed")]
+    DirectIoProbe {
+        /// The check's own file.
+        path: std::path::PathBuf,
+        /// Underlying filesystem failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A failed direct-I/O attempt left entries in the directory, so the
+    /// buffered attempt is not made: it could not tell those entries from a
+    /// store that raced in, and it would refuse them as existing anyway.
+    #[error(
+        "direct I/O open of fresh RocksDB directory {path:?} failed and left entries there; no buffered attempt was made"
+    )]
+    DirectAttemptLeftEntries {
+        /// Directory the direct attempt left entries in.
+        path: std::path::PathBuf,
+        /// Error of the direct attempt.
+        #[source]
+        source: rust_rocksdb::Error,
+    },
+    /// The engine refused the open, as it does for a store that already
+    /// exists at the path.
+    #[error(transparent)]
+    Open(#[from] rust_rocksdb::Error),
+}
+
+/// Opens a new bounded primary `RocksDB` instance in `path`, an empty
+/// directory the caller created, with the column families
+/// `build_column_families` describes.
+///
+/// It never opens a store that already exists. The directory must be empty
+/// before the engine is created, and every attempt, direct or buffered,
+/// sets `error_if_exists`, so a store that appears after that check is
+/// refused by `RocksDB` instead of opened. Such a refused attempt leaves the
+/// store's data files alone, but `RocksDB` still rotates its info `LOG` to
+/// `LOG.old.<micros>` and opens its `LOCK` file before it finds `CURRENT`.
+///
+/// With a direct preference it first checks, before the engine creates
+/// anything, that the directory's filesystem accepts direct I/O (see
+/// [`fresh_directory_io_mode`]), and opens with buffered I/O, under the same
+/// budget, when it does not. A direct attempt that still fails after
+/// creating any entry is reported as
+/// [`FreshRocksDbOpenError::DirectAttemptLeftEntries`] without a buffered
+/// retry, and nothing it created is removed.
+pub(crate) fn open_bounded_rocksdb_fresh_primary(
+    path: &Path,
+    resources: impl Into<RocksDbOpenResources>,
+    build_column_families: impl Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
+) -> Result<BoundedRocksDbOpen, FreshRocksDbOpenError> {
+    require_empty_directory(path)?;
+    let resources = resources.into();
+    let preferred_io_mode = fresh_directory_io_mode(path, resources.budget.preferred_io_mode)?;
+    require_empty_directory(path)?;
+    open_bounded_rocksdb_with(
+        RocksDbOpenRole::Primary { path },
+        resources,
+        &build_column_families,
+        true,
+        |open_attempt| {
+            open_fresh_with_preferred_io_mode(path, preferred_io_mode, |io_mode| {
+                open_bounded_rocksdb_once(open_attempt, io_mode)
+            })
+            .map(|((db, statistics), io_mode)| (db, statistics, io_mode))
+        },
+    )
+}
+
+/// Name of the file [`fresh_directory_io_mode`] creates, and removes, in a
+/// fresh store directory. `RocksDB` never names a file this way.
+const DIRECT_IO_PROBE_FILE_NAME: &str = ".zinder-direct-io-probe";
+
+/// The I/O mode a new store in `path`, an empty directory, opens with first.
+///
+/// `RocksDB` checks direct I/O only after it has created a new store: it
+/// opens `CURRENT` for direct reads, and fails the open when only a
+/// buffered open succeeds, so an unsupported filesystem leaves the store's
+/// first files behind and a fresh-only open cannot retry. On Linux this
+/// makes the same check before the engine runs. It creates its own file in
+/// `path` exclusively, opens it read-only and write-only with `O_DIRECT`,
+/// which covers direct reads and direct flush and compaction writes, and
+/// removes it again, but only while it is still the file it created. A
+/// `preferred` direct mode whose check fails is logged and becomes
+/// buffered. A buffered preference skips the check, and other platforms
+/// keep `preferred` and leave the check to the engine.
+fn fresh_directory_io_mode(
+    path: &Path,
+    preferred: RocksDbIoMode,
+) -> Result<RocksDbIoMode, FreshRocksDbOpenError> {
+    if preferred != RocksDbIoMode::Direct {
+        return Ok(preferred);
+    }
+    // Elsewhere the engine makes the check itself.
+    #[cfg(target_os = "linux")]
+    let support = probe_direct_io(path)?;
+    #[cfg(not(target_os = "linux"))]
+    let support: std::io::Result<()> = Ok(());
+    match support {
+        Ok(()) => Ok(RocksDbIoMode::Direct),
+        Err(refusal) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "rocksdb_direct_io_unsupported",
+                store_path = %path.display(),
+                role = "fresh_primary",
+                error = %refusal,
+                "filesystem refused a direct I/O open before the RocksDB store was created; creating it with buffered I/O"
+            );
+            Ok(RocksDbIoMode::Buffered)
+        }
+    }
+}
+
+/// Checks that `directory`'s filesystem accepts direct I/O through a file
+/// this creates and removes. The outer error is a failure to manage that
+/// file; the inner one is the refused direct open.
+#[cfg(target_os = "linux")]
+fn probe_direct_io(directory: &Path) -> Result<std::io::Result<()>, FreshRocksDbOpenError> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let probe_path = directory.join(DIRECT_IO_PROBE_FILE_NAME);
+    let probe_error = |source: std::io::Error| FreshRocksDbOpenError::DirectIoProbe {
+        path: probe_path.clone(),
+        source,
+    };
+    let created = match open(
+        &probe_path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    ) {
+        Ok(created) => fs::File::from(created),
+        Err(rustix::io::Errno::EXIST) => {
+            return Err(FreshRocksDbOpenError::NotEmpty {
+                path: directory.to_path_buf(),
+            });
+        }
+        Err(errno) => return Err(probe_error(errno.into())),
+    };
+    let created = created.metadata().map_err(&probe_error)?;
+    let support = [OFlags::RDONLY, OFlags::WRONLY]
+        .into_iter()
+        .try_for_each(|access| open_direct(&probe_path, access).map(drop));
+    remove_own_probe_file(&probe_path, &created).map_err(&probe_error)?;
+    Ok(support)
+}
+
+#[cfg(target_os = "linux")]
+fn open_direct(path: &Path, access: rustix::fs::OFlags) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    #[cfg(test)]
+    if direct_io_refusal::is_refused() {
+        return Err(rustix::io::Errno::INVAL.into());
+    }
+    Ok(open(
+        path,
+        access | OFlags::DIRECT | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// Removes the probe file at `probe_path` only while it is still the file
+/// whose metadata `created` holds.
+#[cfg(target_os = "linux")]
+fn remove_own_probe_file(probe_path: &Path, created: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let current = fs::symlink_metadata(probe_path)?;
+    if (current.dev(), current.ino()) != (created.dev(), created.ino()) {
+        return Err(std::io::Error::other(
+            "the direct I/O check file was replaced, so it is left in place",
+        ));
+    }
+    fs::remove_file(probe_path)
+}
+
+/// A test seam that makes this thread's direct I/O check fail its direct
+/// opens with `EINVAL`, as a filesystem without `O_DIRECT` does.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod direct_io_refusal {
+    use std::cell::Cell;
+
+    thread_local! {
+        static REFUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Refuses this thread's direct I/O check until the guard drops.
+    pub(crate) fn refuse() -> Refusal {
+        REFUSED.with(|refused| refused.set(true));
+        Refusal(())
+    }
+
+    pub(super) fn is_refused() -> bool {
+        REFUSED.with(Cell::get)
+    }
+
+    /// Ends the refusal [`refuse`] started when dropped.
+    pub(crate) struct Refusal(());
+
+    impl Drop for Refusal {
+        fn drop(&mut self) {
+            REFUSED.with(|refused| refused.set(false));
+        }
+    }
+}
+
+fn open_bounded_rocksdb_with<BuildColumnFamilies, OpenError>(
+    role: RocksDbOpenRole<'_>,
+    resources: RocksDbOpenResources,
+    build_column_families: &BuildColumnFamilies,
+    fresh_only: bool,
+    open: impl FnOnce(
+        &BoundedRocksDbOpenAttempt<'_, '_, BuildColumnFamilies>,
+    ) -> Result<(DB, Options, RocksDbIoMode), OpenError>,
+) -> Result<BoundedRocksDbOpen, OpenError>
+where
+    BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
+    OpenError: From<rust_rocksdb::Error>,
+{
     let RocksDbOpenResources {
         budget: rocksdb_resource_budget,
         block_cache,
         secondary_options,
         settled_segment_readers: _,
         schema_inspection,
-    } = resources.into();
+    } = resources;
     // `rust-rocksdb` creates the store directory before every open except a
     // read-only one, which the vendored copy leaves alone (vendor/README.md).
     // Listing the families first fails on a path that holds no store, so an
@@ -630,11 +878,12 @@ pub fn open_bounded_rocksdb(
         rocksdb_resource_budget,
         block_cache: &block_cache,
         write_buffer_manager: &write_buffer_manager,
-        build_column_families: &build_column_families,
+        build_column_families,
         secondary_options: secondary_options.as_deref(),
         schema_inspection,
+        fresh_only,
     };
-    let (db, statistics, io_mode) = open_with_preferred_io_mode(&open_attempt)?;
+    let (db, statistics, io_mode) = open(&open_attempt)?;
     record_rocksdb_io_mode(role, io_mode);
     Ok(BoundedRocksDbOpen {
         db,
@@ -717,6 +966,59 @@ where
     Ok((db, statistics, RocksDbIoMode::Buffered))
 }
 
+/// Runs `attempt` in `preferred` mode, falling back to buffered I/O only
+/// while `path` is still empty after a failed direct attempt.
+fn open_fresh_with_preferred_io_mode<Opened>(
+    path: &Path,
+    preferred: RocksDbIoMode,
+    mut attempt: impl FnMut(RocksDbIoMode) -> Result<Opened, rust_rocksdb::Error>,
+) -> Result<(Opened, RocksDbIoMode), FreshRocksDbOpenError> {
+    if preferred == RocksDbIoMode::Direct {
+        match attempt(RocksDbIoMode::Direct) {
+            Ok(opened) => return Ok((opened, RocksDbIoMode::Direct)),
+            Err(direct_error) => {
+                tracing::warn!(
+                    target: "zinder::store",
+                    event = "rocksdb_direct_io_open_failed",
+                    store_path = %path.display(),
+                    role = "fresh_primary",
+                    error = %direct_error,
+                    "RocksDB direct I/O open failed; retrying with buffered I/O only if the directory is still empty"
+                );
+                match require_empty_directory(path) {
+                    Ok(()) => {}
+                    Err(FreshRocksDbOpenError::NotEmpty { path }) => {
+                        return Err(FreshRocksDbOpenError::DirectAttemptLeftEntries {
+                            path,
+                            source: direct_error,
+                        });
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+    }
+    let opened = attempt(RocksDbIoMode::Buffered)?;
+    Ok((opened, RocksDbIoMode::Buffered))
+}
+
+fn require_empty_directory(path: &Path) -> Result<(), FreshRocksDbOpenError> {
+    let mut entries = fs::read_dir(path).map_err(|source| FreshRocksDbOpenError::Unlisted {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match entries.next() {
+        None => Ok(()),
+        Some(Ok(_)) => Err(FreshRocksDbOpenError::NotEmpty {
+            path: path.to_path_buf(),
+        }),
+        Some(Err(source)) => Err(FreshRocksDbOpenError::Unlisted {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 struct BoundedRocksDbOpenAttempt<'attempt, 'path, BuildColumnFamilies>
 where
     BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
@@ -728,25 +1030,33 @@ where
     write_buffer_manager: &'attempt WriteBufferManager,
     build_column_families: &'attempt BuildColumnFamilies,
     schema_inspection: bool,
+    /// Sets `error_if_exists` on the attempt, so it only ever creates a
+    /// store. Only a [`RocksDbOpenRole::Primary`] open sets it.
+    fresh_only: bool,
 }
 
-fn open_bounded_rocksdb_once<BuildColumnFamilies>(
+/// The role's base options for one attempt, before its I/O mode and
+/// shared resource settings are applied.
+fn role_db_options<BuildColumnFamilies>(
     open_attempt: &BoundedRocksDbOpenAttempt<'_, '_, BuildColumnFamilies>,
-    io_mode: RocksDbIoMode,
-) -> Result<(DB, Options), rust_rocksdb::Error>
+) -> Options
 where
     BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
 {
-    let mut db_options = match open_attempt.role {
+    match open_attempt.role {
         RocksDbOpenRole::Primary { .. } => build_primary_db_options(
             open_attempt.rocksdb_resource_budget,
             open_attempt.block_cache,
-            true,
+            if open_attempt.fresh_only {
+                PrimaryCreation::FreshOnly
+            } else {
+                PrimaryCreation::CreateMissing
+            },
         ),
         RocksDbOpenRole::ExistingPrimary { .. } => build_primary_db_options(
             open_attempt.rocksdb_resource_budget,
             open_attempt.block_cache,
-            false,
+            PrimaryCreation::ExistingOnly,
         ),
         RocksDbOpenRole::Secondary { .. } => build_secondary_db_options(
             open_attempt.secondary_options,
@@ -758,7 +1068,17 @@ where
             open_attempt.block_cache,
             open_attempt.schema_inspection,
         ),
-    };
+    }
+}
+
+fn open_bounded_rocksdb_once<BuildColumnFamilies>(
+    open_attempt: &BoundedRocksDbOpenAttempt<'_, '_, BuildColumnFamilies>,
+    io_mode: RocksDbIoMode,
+) -> Result<(DB, Options), rust_rocksdb::Error>
+where
+    BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
+{
+    let mut db_options = role_db_options(open_attempt);
     if let Some(max_background_jobs) = open_attempt
         .role
         .open_posture()
@@ -1163,6 +1483,18 @@ fn statistics_options(level: RocksDbStatisticsLevel) -> Options {
     db_options
 }
 
+/// What a primary open may create.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PrimaryCreation {
+    /// Opens or creates the store and any missing column family.
+    CreateMissing,
+    /// Opens only an existing store with its existing column families.
+    ExistingOnly,
+    /// Creates a new store and its column families, and refuses one that
+    /// already exists (`error_if_exists`).
+    FreshOnly,
+}
+
 /// Builds `RocksDB` options for any writer-posture instance in the workspace.
 ///
 /// The canonical chain store and the materialized-view store both route through this
@@ -1178,11 +1510,13 @@ fn statistics_options(level: RocksDbStatisticsLevel) -> Options {
 fn build_primary_db_options(
     rocksdb_resource_budget: RocksDbResourceBudget,
     cache: &Cache,
-    create_missing: bool,
+    creation: PrimaryCreation,
 ) -> Options {
     let mut db_options = statistics_options(rocksdb_resource_budget.statistics_level);
+    let create_missing = creation != PrimaryCreation::ExistingOnly;
     db_options.create_if_missing(create_missing);
     db_options.create_missing_column_families(create_missing);
+    db_options.set_error_if_exists(creation == PrimaryCreation::FreshOnly);
     db_options.set_max_total_wal_size(rocksdb_resource_budget.max_wal_bytes);
     db_options.set_max_open_files(rocksdb_resource_budget.max_open_files);
     db_options.set_atomic_flush(true);
@@ -1551,6 +1885,7 @@ fn usize_to_u64(bytes: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod fresh_open;
     mod read_only_open;
 
     use rust_rocksdb::statistics::Histogram;
