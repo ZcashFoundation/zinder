@@ -1,6 +1,6 @@
 //! The `zinder migrate status --json` document. Every key is always present
 //! and appears once; `null` means not applicable or, for an estimate,
-//! unmeasured.
+//! unmeasured or a sum beyond `u64::MAX`.
 
 use std::borrow::Cow;
 
@@ -108,8 +108,10 @@ pub(super) struct Report<'a> {
     proposed_replacement_request: Option<ReplacementRequest>,
     outcome: Outcome,
     code: Option<ReasonCode>,
-    /// The READY active generation readers keep serving while the work
-    /// below replaces it.
+    /// The READY active generation readers keep serving while a trigger or
+    /// request retires it: the work below replaces it, or the refusal below
+    /// says why nothing does yet, such as a request that does not fit the
+    /// pair.
     serving: Option<Target>,
     actor: Option<Actor>,
     command: Option<&'static str>,
@@ -212,16 +214,16 @@ impl<'a> Report<'a> {
             }),
             SchemaWork::Initialize(_)
             | SchemaWork::PrepareRebuild(_)
-            | SchemaWork::RequestReplacement { .. }
+            | SchemaWork::RequestReplacement(_)
             | SchemaWork::RebuildDerived(_)
             | SchemaWork::ReplaceDerived(_) => requirements.map(Cow::Borrowed),
         };
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
-            SchemaWork::RequestReplacement { target, request } => {
+            SchemaWork::RequestReplacement(request) => {
                 self.proposed_replacement_request = Some(*request);
-                (Work::RequestReplacement, Target::from(*target))
+                (Work::RequestReplacement, Target::from(request.target()))
             }
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
             SchemaWork::ReplaceDerived(header) => (Work::ReplaceDerived, Target::from(*header)),

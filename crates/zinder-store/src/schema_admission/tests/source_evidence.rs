@@ -45,6 +45,16 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
             Some(evidence(SourceBinding::FenceDiverged, 9, 1, Some(9))?),
             SourceStanding::FenceDiverged,
         ),
+        // A recoverable reorg catches up even level with or past the active
+        // generation.
+        (
+            Some(evidence(SourceBinding::FenceReorganized, 9, 1, Some(9))?),
+            SourceStanding::FenceReorganized,
+        ),
+        (
+            Some(evidence(SourceBinding::FenceReorganized, 12, 1, Some(9))?),
+            SourceStanding::FenceReorganized,
+        ),
         (
             Some(evidence(
                 SourceBinding::ReplayContractDiffers,
@@ -106,14 +116,14 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         for (found, standing) in standings()? {
             let beside = StoreObservation::new(StoreContents::Header(active));
-            let observation = staged_with(beside, ready(staged), found);
+            let observation = staged_with(&beside, ready(staged), found);
             let assessment = context.assess(observation);
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(staged),
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
-                SourceStanding::BehindActive | SourceStanding::BehindSource => {
-                    SchemaWork::CatchUpDerived(staged)
-                }
+                SourceStanding::BehindActive
+                | SourceStanding::BehindSource
+                | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(staged),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -166,7 +176,7 @@ fn a_finished_stage_never_switches_without_reading_its_source() -> TestResult {
         let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
         for found in [None, Some(current)] {
             let beside = StoreObservation::new(StoreContents::Header(active));
-            let observation = staged_with(beside, ready(staged), found);
+            let observation = staged_with(&beside, ready(staged), found);
             let unobserved = AdmissionContext::new(binary.clone(), NETWORK).assess(observation);
             assert_eq!(
                 unobserved.disposition(AdmissionRole::Writer),
@@ -206,7 +216,7 @@ fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
             for context in engine_contexts(&binary, engine) {
                 for (found, standing) in standings()? {
                     let beside = StoreObservation::new(StoreContents::Header(active));
-                    let observation = staged_with(beside, unfinished(staged), found);
+                    let observation = staged_with(&beside, unfinished(staged), found);
                     let assessment = context.assess(observation);
                     let label = format!("{engine:?} {identity:?} {standing:?}");
                     let AdmissionDecision::Pending { actor, work } = assessment.decision() else {
@@ -215,11 +225,10 @@ fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
                     if standing.requires_fresh_generation() {
                         let expected = match engine {
                             StoreEngine::RocksDb => SchemaWork::ReplaceDerived(staged),
-                            StoreEngine::Postgres => SchemaWork::RequestReplacement {
-                                target: staged,
-                                request: ReplacementRequest::for_staged_source(standing)
+                            StoreEngine::Postgres => SchemaWork::RequestReplacement(
+                                ReplacementRequest::for_staged_source(staged, standing)
                                     .ok_or("a fresh standing yields a request")?,
-                            },
+                            ),
                         };
                         assert_eq!(work, &expected, "{label}");
                     } else {
@@ -247,15 +256,15 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         for (found, standing) in standings()? {
             let beside = StoreObservation::new(StoreContents::Header(active));
-            let assessment = context.assess(staged_with(beside, ready(newer), found));
+            let assessment = context.assess(staged_with(&beside, ready(newer), found));
             // The blocked work is what the stage's own writer would do with
             // this evidence, never a promotion the evidence does not allow.
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(newer),
                 SourceStanding::Current => SchemaWork::PromoteDerived(newer),
-                SourceStanding::BehindActive | SourceStanding::BehindSource => {
-                    SchemaWork::CatchUpDerived(newer)
-                }
+                SourceStanding::BehindActive
+                | SourceStanding::BehindSource
+                | SourceStanding::FenceReorganized => SchemaWork::CatchUpDerived(newer),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -449,6 +458,158 @@ fn an_active_readiness_edit_discards_lag_evidence() -> TestResult {
                 Disposition::Perform(SchemaWork::CheckStagedSource(staged)),
                 "{label}: evidence attached after the edit applies"
             );
+        }
+    }
+    Ok(())
+}
+
+/// A stage whose fence an ordinary reorg left behind is caught up, never
+/// replaced and never promoted before its writer follows the reorg.
+///
+/// The source still retains the transitions from the stage's fence to the
+/// current branch and the stage keeps the undo data to unwind to the fork
+/// point. Its writer unwinds and catches up even when the stage is level
+/// with or past the READY active generation, or beside an active
+/// generation that serves nothing. An invalid history, another replay
+/// contract, or an expired or exhausted cursor still replaces it, and so
+/// does a fence no retained transition leads back from.
+#[test]
+fn a_recoverable_stage_reorg_catches_up_before_anything_switches() -> TestResult {
+    let reorganized = |applied, oldest, active| {
+        evidence(SourceBinding::FenceReorganized, applied, oldest, active)
+    };
+    // Level with or past the active generation, and with no READY active
+    // generation at all, the reorg still rules.
+    for found in [reorganized(9, 1, Some(9))?, reorganized(12, 1, Some(9))?] {
+        assert_eq!(found.standing(true), SourceStanding::FenceReorganized);
+    }
+    assert_eq!(
+        reorganized(12, 1, None)?.standing(false),
+        SourceStanding::FenceReorganized
+    );
+    let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+    let replaced = [
+        (reorganized(8, 10, Some(9))?, SourceStanding::CursorExpired),
+        (
+            reorganized(u64::MAX, 1, Some(9))?,
+            SourceStanding::CursorExhausted,
+        ),
+        (
+            SourceEvidence::new(
+                CursorHistory::LineageDiffers,
+                SourceBinding::FenceReorganized,
+                9,
+                floor,
+            ),
+            SourceStanding::LineageDiffers,
+        ),
+        (
+            SourceEvidence::new(
+                CursorHistory::Unrecorded,
+                SourceBinding::FenceReorganized,
+                9,
+                floor,
+            ),
+            SourceStanding::CursorUnrecorded,
+        ),
+        (
+            evidence(SourceBinding::FenceDiverged, 12, 1, Some(9))?,
+            SourceStanding::FenceDiverged,
+        ),
+    ];
+    for (found, standing) in replaced {
+        assert_eq!(found.standing(true), standing, "{found:?}");
+        assert!(standing.requires_fresh_generation(), "{standing:?}");
+    }
+    // An abandoned active fence keeps placing a stage against the source's
+    // tip, but a stage that must itself follow a reorg catches up first.
+    let off_branch = ActiveCursor::new(CursorHistory::EventDiffers, 9)
+        .with_fence_order(FenceOrder::ActiveOffBranch);
+    for (binding, standing) in [
+        (SourceBinding::Matches, SourceStanding::Current),
+        (
+            SourceBinding::FenceReorganized,
+            SourceStanding::FenceReorganized,
+        ),
+    ] {
+        let at_tip = SourceEvidence::new(CursorHistory::Verified, binding, 20, floor)
+            .with_active_cursor(off_branch)
+            .with_source_tip_event(20);
+        assert_eq!(at_tip.standing(true), standing, "{binding:?}");
+    }
+    for identity in DERIVED {
+        assert_reorganized_stage_catches_up(identity)?;
+    }
+    Ok(())
+}
+
+fn assert_reorganized_stage_catches_up(identity: StoreIdentity) -> TestResult {
+    let active = header(identity, 1, 1)?;
+    let staged = header(identity, 2, 2)?;
+    let ahead = evidence(SourceBinding::FenceReorganized, 12, 1, Some(9))?;
+    let unserved = evidence(SourceBinding::FenceReorganized, 12, 1, None)?;
+    let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
+    let beside = StoreObservation::new(StoreContents::Header(active));
+    let cases = [
+        ("ahead of a READY active generation", beside, ahead),
+        (
+            "beside an unfinished active generation",
+            beside.with_rebuild(RebuildState::Unfinished),
+            unserved,
+        ),
+    ];
+    for (label, active_view, found) in cases {
+        let assessment = context.assess(staged_with(&active_view, ready(staged), Some(found)));
+        assert_eq!(
+            assessment.disposition(AdmissionRole::Writer),
+            Disposition::Perform(SchemaWork::CatchUpDerived(staged)),
+            "{identity:?} {label}"
+        );
+        assert_eq!(
+            assessment.disposition(AdmissionRole::Reader),
+            Disposition::Wait(ReasonCode::RebuildRequired),
+            "{identity:?} {label}"
+        );
+        let document = json(&assessment)?;
+        assert!(
+            document.contains(r#""binding":"fence_reorganized","#)
+                && document.contains(r#""staged_standing":"fence_reorganized","#),
+            "{identity:?} {label}: {document}"
+        );
+    }
+    // A replacement of a retired active generation follows its own reorg
+    // the same way, while readers keep serving the active generation. On
+    // PostgreSQL the writer resumes it and asks the owner for nothing.
+    let retired = beside.with_rebuild_trigger(RebuildTrigger::ReplayContractChanged);
+    let same_schema = evidence(SourceBinding::FenceReorganized, 12, 1, Some(9))?;
+    for engine in ENGINES {
+        let binary = support(engine, identity, 1, 1, Vec::new())?;
+        for context in engine_contexts(&binary, engine) {
+            let label = format!("{identity:?} {engine:?} {context:?}");
+            let (stage, work) = match engine {
+                StoreEngine::RocksDb => (ready(active), SchemaWork::CatchUpDerived(active)),
+                StoreEngine::Postgres => (unfinished(active), SchemaWork::RebuildDerived(active)),
+            };
+            let assessment = context.assess(staged_with(&retired, stage, Some(same_schema)));
+            assert_eq!(
+                assessment.disposition(AdmissionRole::Writer),
+                Disposition::Perform(work),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    assessment.disposition(AdmissionRole::Reader),
+                    Disposition::Open(admitted) if admitted.store() == active
+                ),
+                "{label}"
+            );
+            if engine == StoreEngine::Postgres {
+                assert_eq!(
+                    assessment.disposition(AdmissionRole::SchemaOwner),
+                    Disposition::NoOwnerWork,
+                    "{label}"
+                );
+            }
         }
     }
     Ok(())
