@@ -35,10 +35,10 @@ pub use chain_index::{
     ChainEventStreamFamily, ChainIndex, ChainRangeReverted, ChainSnapshot, CompactRangeQuery,
     EventStreamStart, IndexStream, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope,
     MempoolEventStream, MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView,
-    OwnedChainSnapshot, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
-    TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
-    TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
-    TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
+    NetworkUpgradeSchedule, OwnedChainSnapshot, TransparentAddressTransactionChunk,
+    TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
+    TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
+    TransparentHistoryCursor, TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 pub use data_coverage::{CoverageError, DataCoverage, DataCoveragePolicy, MethodOmission};
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};

@@ -67,10 +67,11 @@ use crate::{
     CompactRangeQuery, DataCoverage, DataCoveragePolicy, EventStreamStart, IndexStream,
     IndexerError, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream,
     MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView, MethodOmission,
-    NodeServerInfo, RetryPolicy, ServerInfo, TransparentAddressTransactionChunk,
-    TransparentAddressTxIdsQuery, TransparentAddressTxIdsStream,
-    TransparentAddressUnspentOutputsQuery, TransparentAddressUnspentOutputsStream,
-    TransparentHistoryCursor, TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
+    NetworkUpgradeSchedule, NodeServerInfo, RetryPolicy, ServerInfo,
+    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
+    TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
+    TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 pub use explorer_index::{
     ExplorerIndex, ExplorerPages, ExplorerResponse, ExplorerServerInfo, ExplorerSnapshot,
@@ -667,6 +668,28 @@ impl RemoteChainIndex {
         )
     }
 
+    /// Reads `NetworkUpgradeActivations` on a channel, including every retry
+    /// channel, whose endpoint advertises `required`, asking for the chain
+    /// view only when `include_chain_view` is set.
+    async fn read_network_upgrade_activations(
+        &self,
+        required: &[Capability],
+        include_chain_view: bool,
+    ) -> Result<chain::NetworkUpgradeActivationsResponse, IndexerError> {
+        let admitted = self.require_capabilities_channel(required).await?;
+
+        let (_slot, response) = self
+            .read_rpc_on_admitted(
+                &admitted,
+                required,
+                chain::NetworkUpgradeActivationsRequest { include_chain_view },
+                async |mut client, request| client.chain.network_upgrade_activations(request).await,
+            )
+            .await
+            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
+        Ok(response.into_inner())
+    }
+
     pub(super) async fn require_capabilities_channel(
         &self,
         required: &[Capability],
@@ -1236,21 +1259,28 @@ impl ChainIndex for RemoteChainIndex {
         Ok((chain_epoch, coverage))
     }
 
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, IndexerError> {
+        // Requiring the field capability on the admitted channel and on every
+        // retry channel keeps a server that answers without a view from
+        // turning the read into a malformed response.
+        const REQUIRED: &[Capability] = &[
+            Capability::NetworkUpgradeActivations,
+            Capability::NetworkUpgradeSchedule,
+        ];
+        let response = self
+            .read_network_upgrade_activations(REQUIRED, true)
+            .await?;
+        network_upgrade_schedule_from_message(self.network, response)
+    }
+
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
+        // The table-only request works on any server with the table, and
+        // lets the server read it without keeping its serving pair for pins.
         const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
-        let admitted = self.require_capabilities_channel(REQUIRED).await?;
-
-        let (_slot, response) = self
-            .read_rpc_on_admitted(
-                &admitted,
-                REQUIRED,
-                chain::NetworkUpgradeActivationsRequest {},
-                async |mut client, request| client.chain.network_upgrade_activations(request).await,
-            )
-            .await
-            .map_err(|failure| self.map_slot_rpc_failure(failure))?;
-
-        network_upgrade_activations_from_message(self.network, response.into_inner())
+        let response = self
+            .read_network_upgrade_activations(REQUIRED, false)
+            .await?;
+        network_upgrade_activations_from_message(self.network, response)
     }
 
     async fn visible_tip_block(
@@ -2517,6 +2547,22 @@ fn data_classes_from_message(classes: &[i32]) -> Vec<DataClass> {
         .collect()
 }
 
+/// Decodes a schedule response, which must state the chain epoch its
+/// activations were read from.
+fn network_upgrade_schedule_from_message(
+    network: Network,
+    mut response: chain::NetworkUpgradeActivationsResponse,
+) -> Result<NetworkUpgradeSchedule, IndexerError> {
+    let freshness = confirm_current::chain_view_freshness(response.chain_view.as_ref())?;
+    let chain_epoch =
+        chain_epoch_from_chain_view_with_network(network, response.chain_view.take())?;
+    Ok(NetworkUpgradeSchedule {
+        chain_epoch,
+        freshness,
+        activations: network_upgrade_activations_from_message(network, response)?,
+    })
+}
+
 fn network_upgrade_activations_from_message(
     network: Network,
     response: chain::NetworkUpgradeActivationsResponse,
@@ -2580,6 +2626,7 @@ mod network_upgrade_activation_tests {
     #[test]
     fn duplicate_branch_ids_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![
                 chain::NetworkUpgradeActivation {
                     consensus_branch_id: 0x5ba8_1b19,
@@ -2609,8 +2656,34 @@ mod network_upgrade_activation_tests {
     }
 
     #[test]
+    fn a_schedule_without_its_chain_view_is_rejected_as_malformed() -> Result<(), &'static str> {
+        let response = chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
+            activations: vec![chain::NetworkUpgradeActivation {
+                consensus_branch_id: 0x5ba8_1b19,
+                name: "Overwinter".to_owned(),
+                activation_height: 1,
+            }],
+        };
+
+        let error = network_upgrade_schedule_from_message(Network::ZcashRegtest, response)
+            .err()
+            .ok_or("a schedule without a chain view must be rejected")?;
+
+        assert!(matches!(
+            error,
+            IndexerError::MalformedResponse {
+                field: "chain_view",
+                ..
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn whitespace_only_names_are_rejected_as_malformed_responses() -> Result<(), &'static str> {
         let response = chain::NetworkUpgradeActivationsResponse {
+            chain_view: None,
             activations: vec![chain::NetworkUpgradeActivation {
                 consensus_branch_id: 0x5ba8_1b19,
                 name: " \t".to_owned(),

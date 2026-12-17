@@ -185,7 +185,8 @@ fn unknown_garbage_classifies_as_unclassified() {
 }
 
 /// Shared post-quantum lookup vectors, as `post_quantum_lookup.rs` loads them.
-const LOOKUP_VECTORS_JSON: &str = include_str!("../fixtures/pq_ua_lookup_vectors.json");
+const LOOKUP_VECTORS_JSON: &str =
+    include_str!("../../../../test-vectors/pq_ua_lookup_vectors.json");
 
 /// The address of the named regtest vector, and its canonical lookup string
 /// when it is a lookup string.
