@@ -2,6 +2,8 @@
 //! and appears once; `null` means not applicable or, for an estimate,
 //! unmeasured.
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 use zinder_core::Network;
 
@@ -13,6 +15,7 @@ use super::header::{SchemaVersion, StoreHeader, StoreIdentity, serialize_network
 use super::plan::{
     Estimate, MigrationStep, RebuildRequirements, RequiredInput, StoreEngine, UpgradePlan,
 };
+use super::source::{RebuildTrigger, ReplacementRequest, SourceEvidence, SourceStanding};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,7 +35,11 @@ enum Work {
     Upgrade,
     Resume,
     PrepareRebuild,
+    RequestReplacement,
     RebuildDerived,
+    ReplaceDerived,
+    CheckStagedSource,
+    CatchUpDerived,
     PromoteDerived,
     FinishRecordedStep,
 }
@@ -90,15 +97,22 @@ pub(super) struct Report<'a> {
     store: StoreContents,
     journal: JournalState,
     rebuild: RebuildState,
+    rebuild_trigger: Option<RebuildTrigger>,
     staged: Option<&'a GenerationObservation>,
+    staged_source: Option<SourceEvidence>,
+    staged_standing: Option<SourceStanding>,
+    replacement_request: Option<ReplacementRequest>,
     outcome: Outcome,
     code: Option<ReasonCode>,
+    /// The READY active generation readers keep serving while the work
+    /// below replaces it.
+    serving: Option<Target>,
     actor: Option<Actor>,
     command: Option<&'static str>,
     work: Option<Work>,
     target: Option<Target>,
     plan: Option<Plan<'a>>,
-    rebuild_requirements: Option<&'a RebuildRequirements>,
+    rebuild_requirements: Option<Cow<'a, RebuildRequirements>>,
     unmet: Option<Vec<Unmet<'a>>>,
     remedy: Option<Remedy>,
     refusal: Option<RefusalReason>,
@@ -118,9 +132,16 @@ impl<'a> Report<'a> {
             store: observation.active().contents(),
             journal: observation.active().journal(),
             rebuild: observation.active().rebuild(),
+            rebuild_trigger: observation.trigger(),
             staged: observation.staged(),
+            staged_source: observation.staged_source(),
+            staged_standing: observation.staged_standing(),
+            replacement_request: observation.request(),
             outcome: Outcome::Open,
             code: assessment.code(),
+            serving: assessment
+                .serving()
+                .map(|admitted| Target::from(admitted.store())),
             actor: None,
             command: None,
             work: None,
@@ -171,17 +192,37 @@ impl<'a> Report<'a> {
     }
 
     /// Describes pending or blocked work. Derived-store work that builds
-    /// data, or provisions a generation for it, also reports what the
-    /// rebuild needs, even when another actor performs it. Finishing the
-    /// promotion of finished data needs none of it.
+    /// data, provisions or requests a generation for it, or catches it up
+    /// also reports what the rebuild needs, even when another actor performs
+    /// it. Catching up reads the rebuild's sources but reserves no rebuild
+    /// space, so its `space_bytes` is `null`. Validating a finished staged
+    /// store and switching to it build nothing.
     fn describe(&mut self, work: &'a SchemaWork, requirements: Option<&'a RebuildRequirements>) {
-        if !matches!(work, SchemaWork::Upgrade(_) | SchemaWork::PromoteDerived(_)) {
-            self.rebuild_requirements = requirements;
-        }
+        self.rebuild_requirements = match work {
+            SchemaWork::Upgrade(_)
+            | SchemaWork::CheckStagedSource(_)
+            | SchemaWork::PromoteDerived(_) => None,
+            SchemaWork::CatchUpDerived(_) => requirements.map(|requirements| {
+                Cow::Owned(requirements.clone().with_space_bytes(Estimate::Unknown))
+            }),
+            SchemaWork::Initialize(_)
+            | SchemaWork::PrepareRebuild(_)
+            | SchemaWork::RequestReplacement(_)
+            | SchemaWork::RebuildDerived(_)
+            | SchemaWork::ReplaceDerived(_) => requirements.map(Cow::Borrowed),
+        };
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
+            SchemaWork::RequestReplacement(header) => {
+                (Work::RequestReplacement, Target::from(*header))
+            }
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
+            SchemaWork::ReplaceDerived(header) => (Work::ReplaceDerived, Target::from(*header)),
+            SchemaWork::CheckStagedSource(header) => {
+                (Work::CheckStagedSource, Target::from(*header))
+            }
+            SchemaWork::CatchUpDerived(header) => (Work::CatchUpDerived, Target::from(*header)),
             SchemaWork::PromoteDerived(header) => (Work::PromoteDerived, Target::from(*header)),
             SchemaWork::Upgrade(plan) => {
                 self.plan = Some(Plan::from(plan));
