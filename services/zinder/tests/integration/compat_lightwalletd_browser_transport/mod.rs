@@ -1,5 +1,6 @@
 mod canonical_range;
 mod range_admission;
+mod scenario_clock;
 
 use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
