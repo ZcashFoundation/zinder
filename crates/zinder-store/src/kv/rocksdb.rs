@@ -1332,6 +1332,11 @@ fn is_missing_table_file_status(kind: &rust_rocksdb::ErrorKind, message: &str) -
 /// Reports whether a `RocksDB` status says a numbered `MANIFEST-*`, table, or
 /// write-ahead log file is absent from disk.
 ///
+/// A table counts by either name the engine reads it under: `<n>.sst`, and
+/// `<n>.ldb`, which it tries when the `.sst` is missing. The pinned engine
+/// reports a table missing under both names by its `.sst` path, so
+/// [`is_missing_table_file_error`] keeps that name alone.
+///
 /// A live writer deletes its previous manifest once `CURRENT` names the next
 /// one, deletes the table files its compaction replaced, and deletes a
 /// write-ahead log once a flush covers it, so a read-only open that listed
@@ -1344,6 +1349,7 @@ pub(crate) fn is_missing_rotated_file_status(
 ) -> bool {
     is_missing_file_status(kind, message, |status_part| {
         names_table_file(status_part)
+            || names_numbered_file(status_part, ".ldb")
             || names_manifest_file(status_part)
             || names_numbered_file(status_part, ".log")
     })
@@ -1519,6 +1525,49 @@ mod tests {
         assert!(missing(
             "IO error: No such file or directory: While opening a file for sequentially \
              reading: /canonical/000124.log: No such file or directory"
+        ));
+        // The `.ldb` name the engine tries when a table's `.sst` is missing.
+        assert!(missing(
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/000199.ldb: No such file or directory"
+        ));
+        assert!(missing(
+            "IO error: No such file or directory: While open a file for random read: \
+             /data/wallet.ldb/1234567.ldb: No such file or directory"
+        ));
+        for message in [
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/server.ldb: No such file or directory",
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/.ldb: No such file or directory",
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/12a.ldb: No such file or directory",
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/000199.ldb.tmp: No such file or directory",
+            // A directory named as a table does not make its other files tables.
+            "IO error: No such file or directory: While opening a file for sequentially \
+             reading: /data/000123.ldb/OPTIONS-000007: No such file or directory",
+            "IO error: Input/output error: While pread offset 0 len 64: /canonical/000199.ldb",
+            "IO error: While open a file for random read: /canonical/000199.ldb: \
+             Permission denied",
+        ] {
+            assert!(!missing(message), "{message}");
+        }
+        assert!(!is_missing_rotated_file_status(
+            &rust_rocksdb::ErrorKind::Corruption,
+            "Corruption: No such file or directory: /canonical/000199.ldb"
+        ));
+        assert!(!is_missing_rotated_file_status(
+            &rust_rocksdb::ErrorKind::Corruption,
+            "Corruption: block checksum mismatch: stored = 1, computed = 2 \
+             in /canonical/000199.ldb offset 0 size 64"
+        ));
+        // The pinned engine reports a table missing by both names with its
+        // `.sst` path, so the secondary's table check keeps that name only.
+        assert!(!is_missing_table_file_status(
+            &rust_rocksdb::ErrorKind::IOError,
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/000199.ldb: No such file or directory"
         ));
         for message in [
             "IO error: No such file or directory: While opening a file for sequentially \

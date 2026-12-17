@@ -1594,7 +1594,8 @@ incomplete, or unsupported one, is an error and never an observation;
 bounded retry can help. Only a short list is transient: an interrupted,
 timed-out, would-block, or busy filesystem call, a symbolic link whose target
 is missing, a busy, timed-out, or try-again RocksDB status, a
-`MANIFEST-*`, table, or numbered `<n>.log` file RocksDB reports missing, and a
+`MANIFEST-*`, `<n>.sst` or `<n>.ldb` table, or numbered `<n>.log` file
+RocksDB reports missing, and a
 manifest that changed during the open. A
 live writer deletes its previous manifest once `CURRENT` names the next one,
 deletes the table files its compaction replaced, and deletes a log once a

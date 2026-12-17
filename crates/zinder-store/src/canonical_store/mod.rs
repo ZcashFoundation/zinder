@@ -1417,8 +1417,8 @@ impl CanonicalStoreError {
     /// Only these are transient: an interrupted, timed-out, would-block, or
     /// busy filesystem call; a symbolic link whose target is missing, as when
     /// its volume is not mounted yet; a busy, timed-out, or try-again
-    /// `RocksDB` status; and a `MANIFEST-*`, table, or numbered write-ahead
-    /// log file that `RocksDB` reports missing; and
+    /// `RocksDB` status; and a `MANIFEST-*`, table (`<n>.sst` or `<n>.ldb`),
+    /// or numbered write-ahead log file that `RocksDB` reports missing; and
     /// [`Self::ChangedDuringOpen`], a manifest that a live writer appended to
     /// or replaced while a read-only open read the store. A live writer deletes its
     /// previous manifest once `CURRENT` names the next one, deletes the table

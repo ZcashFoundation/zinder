@@ -722,6 +722,35 @@ fn only_known_transient_rocksdb_statuses_are_retried() {
 }
 
 #[test]
+fn a_missing_leveldb_table_name_is_retried_like_its_sst() {
+    use rust_rocksdb::ErrorKind;
+
+    // The engine tries `<n>.ldb` when a table's `<n>.sst` is missing.
+    assert!(is_transient_rocksdb_status(
+        &ErrorKind::IOError,
+        "IO error: No such file or directory: While open a file for random read: \
+         /canonical/000199.ldb: No such file or directory"
+    ));
+    for (kind, message) in [
+        (
+            ErrorKind::IOError,
+            "IO error: Input/output error: While pread offset 0 len 64: /canonical/000199.ldb",
+        ),
+        (
+            ErrorKind::Corruption,
+            "Corruption: No such file or directory: /canonical/000199.ldb",
+        ),
+        (
+            ErrorKind::IOError,
+            "IO error: No such file or directory: While open a file for random read: \
+             /canonical/server.ldb: No such file or directory",
+        ),
+    ] {
+        assert!(!is_transient_rocksdb_status(&kind, message), "{message}");
+    }
+}
+
+#[test]
 fn path_loops_and_wrong_path_types_stop_the_probe() -> TestResult {
     use std::os::unix::fs::symlink;
 
