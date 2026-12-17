@@ -141,6 +141,22 @@ fn the_longest_possible_record_is_read_and_one_byte_more_is_not() {
     );
 }
 
+/// The reported length is what was read, so it shows where the read stopped.
+#[test]
+fn a_larger_header_file_is_read_only_one_byte_past_the_limit() -> Result<(), Box<dyn Error>> {
+    let store = tempfile::tempdir()?;
+    let mut oversized = header(1)?.encode();
+    oversized.resize(64 * 1024, 0);
+    fs::write(store.path().join(STORE_HEADER_FILE_NAME), oversized)?;
+    assert_eq!(
+        observed(store.path())?.active().contents(),
+        StoreContents::InvalidHeader {
+            defect: HeaderDefect::Length { found: 370 }
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn a_state_that_does_not_decode_is_unreadable_beside_its_header() -> Result<(), Box<dyn Error>> {
     let sealed = |rest: &[u8]| -> Result<Vec<u8>, Box<dyn Error>> {
