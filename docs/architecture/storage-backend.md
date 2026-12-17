@@ -2133,12 +2133,13 @@ shape that 1.x owner provisioning must create and that inspection reads now.
 Inspection runs in one repeatable-read, read-only transaction. It reads the
 system catalogs, the header table, and the ledger. It never takes the writer
 lease, runs DDL, writes a row, or reads writer control records. Before its
-first query, the transaction sets `search_path` to `pg_catalog, pg_temp` and
-`row_security` off, for itself only. No table, function, or operator in the
-role's path or the session's temporary schema can stand in for a catalog,
-and a row-level security policy cannot hide a header or ledger row. Both
-settings end with the transaction, so they hold behind a transaction-pooling
-PgBouncer and never reach the next user of the connection.
+first query, the transaction sets `search_path` to `pg_catalog, pg_temp`, and
+`row_security` and `quote_all_identifiers` off, for itself only. No table,
+function, or operator in the role's path or the session's temporary schema can
+stand in for a catalog, a row-level security policy cannot hide a header or
+ledger row, and column types compare by their unquoted names. The settings end
+with the transaction, so they hold behind a transaction-pooling PgBouncer and
+never reach the next user of the connection.
 
 DDL is not MVCC-safe. A statement resolves schema, table, and column names
 against the current catalog and reads the storage there now. A snapshot
