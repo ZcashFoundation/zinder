@@ -1090,11 +1090,14 @@ the canonical schema and `wallet_control.network_id` as `INT4` in the
 wallet schema, which admission never reads as a header. Stores written
 before the 1.0 baseline never start with the magic or carry a header row,
 so a 0.x store is `PreBaseline` even where it recorded schema 1.
-A store that holds metadata only a 1.x store writes, such as a migration
-journal, but no header is missing a required record, not pre-baseline or
-empty: the engine reports `InvalidHeader` with the `missing_header`
-defect beside the journal state it observed, and every role refuses it
-with `rebuild_on_fresh_path`.
+A canonical store whose active header is missing, although the store
+holds metadata only a 1.x store writes, such as a migration journal, is
+missing a required record. It is neither pre-baseline nor empty. The
+engine reports `InvalidHeader` with the `missing_header` defect beside
+the journal state it observed. The writer, the reader, and the schema
+owner each refuse the store with `REBUILD_REQUIRED` and
+`rebuild_on_fresh_path`, and `zinder migrate` inspection reports that
+refusal without acting on it.
 
 An engine classifies the record with `StoreContents::from_encoded_header`
 or `StoreContents::from_postgres_header_row`. A record whose magic or length

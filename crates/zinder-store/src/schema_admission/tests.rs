@@ -394,22 +394,40 @@ fn unusable_contents_are_refused_and_never_become_a_fresh_destination() -> TestR
     Ok(())
 }
 
-/// A store with 1.x metadata but no header is missing a required record.
+/// A canonical store with 1.x metadata but no active header is missing a
+/// required record.
 ///
 /// Such a store, for example one holding a journal, is never empty or
-/// pre-baseline: every role on either engine refuses it as an invalid
-/// header and keeps the journal state the engine observed.
+/// pre-baseline. On either engine the writer, the reader, and the schema
+/// owner refuse it as an invalid header, inspection reports that refusal,
+/// and the status keeps the journal state the engine observed.
 #[test]
 fn missing_required_header_is_refused_on_both_engines() -> TestResult {
     let missing = StoreContents::InvalidHeader {
         defect: HeaderDefect::MissingHeader,
     };
-    for engine in ENGINES {
+    let expected_refusal = RefusalReason::RebuildRequired {
+        cause: RebuildCause::InvalidHeader {
+            defect: HeaderDefect::MissingHeader,
+        },
+    };
+    let recorded_journal = concat!(
+        r#"{"state":"recorded","from":2,"to":3,"compat_floor":3,"#,
+        r#""checksum":"0303030303030303030303030303030303030303030303030303030303030303","#,
+        r#""compatibility":"blocking","progress":null}"#,
+    );
+    for (engine, engine_name) in [
+        (StoreEngine::RocksDb, "rocksdb"),
+        (StoreEngine::Postgres, "postgres"),
+    ] {
         let context = with_every_input(AdmissionContext::new(canonical_v3(engine)?, NETWORK));
-        for observation in [
-            StoreObservation::new(missing),
-            StoreObservation::new(missing).with_journal(JournalState::Unreadable),
-            journaled(missing, journal(2, 3, 3)?),
+        for (observation, expected_journal) in [
+            (StoreObservation::new(missing), r#"{"state":"absent"}"#),
+            (
+                StoreObservation::new(missing).with_journal(JournalState::Unreadable),
+                r#"{"state":"unreadable"}"#,
+            ),
+            (journaled(missing, journal(2, 3, 3)?), recorded_journal),
         ] {
             let assessment = context.assess(observation);
             assert_refused_everywhere(
@@ -417,35 +435,30 @@ fn missing_required_header_is_refused_on_both_engines() -> TestResult {
                 ReasonCode::RebuildRequired,
                 Remedy::RebuildOnFreshPath,
             );
-        }
+            for role in SERVING_ROLES {
+                let disposition = assessment.disposition(role);
+                assert_eq!(
+                    refusal(&disposition),
+                    Some(&expected_refusal),
+                    "{engine:?} {role:?} {expected_journal}"
+                );
+            }
 
-        let engine_name = match engine {
-            StoreEngine::RocksDb => "rocksdb",
-            StoreEngine::Postgres => "postgres",
-        };
-        for (journal_state, observation) in [
-            ("absent", StoreObservation::new(missing)),
-            (
-                "unreadable",
-                StoreObservation::new(missing).with_journal(JournalState::Unreadable),
-            ),
-        ] {
-            let status = json(&context.assess(observation))?;
             let expected = [
                 r#"{"engine":""#,
                 engine_name,
                 r#"","identity":"canonical","network":"zcash-regtest","binary_schema":3,"#,
                 r#""store":{"state":"invalid_header","defect":{"kind":"missing_header"}},"#,
-                r#""journal":{"state":""#,
-                journal_state,
-                r#""},"rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
+                r#""journal":"#,
+                expected_journal,
+                r#","rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
                 r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
                 r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
                 r#""remedy":"rebuild_on_fresh_path","#,
                 r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"missing_header"}}}}"#,
             ]
             .concat();
-            assert_eq!(status, expected, "{engine:?}");
+            assert_eq!(json(&assessment)?, expected, "{engine:?}");
         }
     }
     Ok(())
