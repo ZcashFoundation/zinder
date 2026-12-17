@@ -82,6 +82,12 @@ impl StoreIdentity {
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[non_exhaustive]
 pub enum HeaderDefect {
+    /// No header exists, but the store holds metadata that only a 1.x store
+    /// writes, such as a migration journal. The store is incomplete or
+    /// damaged rather than pre-baseline, whatever earlier layout it also
+    /// resembles.
+    #[error("store header is missing beside 1.x store metadata")]
+    MissingHeader,
     /// The record does not start with [`STORE_HEADER_MAGIC`].
     #[error("store header magic is missing")]
     MissingMagic,
@@ -167,7 +173,10 @@ impl StoreHeader {
 
     /// Validates a PostgreSQL 1.x header row: the identity and network as
     /// `TEXT`, the network in its Zinder-native chain name, and
-    /// `schema_version` and `compat_floor` as `INT4`.
+    /// `schema_version` and `compat_floor` as `INT4`. An engine observing a
+    /// store reads the row with
+    /// [`StoreContents::from_postgres_header_row`](super::StoreContents::from_postgres_header_row)
+    /// instead, which keeps the fields it recognizes beside a defect.
     ///
     /// Every 1.x PostgreSQL store, canonical or derived, keeps this row in
     /// its own single-row header table. The schema owner writes it when it
@@ -190,36 +199,9 @@ impl StoreHeader {
         schema_version: i32,
         compat_floor: i32,
     ) -> Result<Self, HeaderDefect> {
-        let network = zinder_core::wire::decode_zinder_native_chain_name(network).ok();
-        Self::from_parts(
-            identity.as_bytes(),
-            network,
-            i64::from(schema_version),
-            i64::from(compat_floor),
-        )
-    }
-
-    fn from_parts(
-        identity: &[u8],
-        network: Option<Network>,
-        schema: i64,
-        compat_floor: i64,
-    ) -> Result<Self, HeaderDefect> {
-        if identity.is_empty() {
-            return Err(HeaderDefect::MissingIdentity);
-        }
-        let identity = StoreIdentity::from_name(identity).ok_or(HeaderDefect::UnknownIdentity)?;
-        let network = network.ok_or(HeaderDefect::UnknownNetwork)?;
-        let schema_version = u16::try_from(schema)
-            .ok()
-            .and_then(SchemaVersion::new)
-            .ok_or(HeaderDefect::InvalidSchema { schema })?;
-        let floor = u16::try_from(compat_floor)
-            .ok()
-            .and_then(SchemaVersion::new)
-            .ok_or(HeaderDefect::InvalidCompatFloor { compat_floor })?;
-        Self::new(identity, network, schema_version, floor)
-            .ok_or(HeaderDefect::InvalidCompatFloor { compat_floor })
+        HeaderFields::from_postgres_row(identity, network, schema_version, compat_floor)
+            .parse()
+            .map_err(DefectiveHeader::defect)
     }
 
     /// Encodes the frozen byte shape: [`STORE_HEADER_MAGIC`], a one-byte
@@ -240,33 +222,19 @@ impl StoreHeader {
     }
 
     /// Decodes the frozen byte shape exactly; trailing bytes are a defect.
+    /// An engine observing a store decodes the record with
+    /// [`StoreContents::from_encoded_header`](super::StoreContents::from_encoded_header)
+    /// instead, which keeps the fields it recognizes beside a defect.
     ///
     /// # Errors
     ///
     /// Returns a [`HeaderDefect`] for any record that is not a complete,
-    /// valid header.
+    /// valid header: a framing defect first, then the first field defect in
+    /// identity, network, schema, floor order.
     pub fn decode(encoded: &[u8]) -> Result<Self, HeaderDefect> {
-        let length = HeaderDefect::Length {
-            found: encoded.len(),
-        };
-        let Some(rest) = encoded.strip_prefix(&STORE_HEADER_MAGIC) else {
-            return Err(HeaderDefect::MissingMagic);
-        };
-        let (&identity_length, rest) = rest.split_first().ok_or(length)?;
-        let identity_length = usize::from(identity_length);
-        if rest.len() != identity_length + 8 {
-            return Err(length);
-        }
-        let (identity, fields) = rest.split_at(identity_length);
-        let [n0, n1, n2, n3, s0, s1, f0, f1] = fields else {
-            return Err(length);
-        };
-        Self::from_parts(
-            identity,
-            Network::from_id(u32::from_be_bytes([*n0, *n1, *n2, *n3])),
-            i64::from(u16::from_be_bytes([*s0, *s1])),
-            i64::from(u16::from_be_bytes([*f0, *f1])),
-        )
+        HeaderFields::decode(encoded)?
+            .parse()
+            .map_err(DefectiveHeader::defect)
     }
 
     /// Returns the store lineage.
@@ -300,6 +268,127 @@ impl StoreHeader {
     }
 }
 
+/// A header record whose frame is intact but whose fields cannot all be
+/// admitted.
+///
+/// It keeps the identity and the network wherever either was recognized
+/// independently of the defect, so admission can still refuse a store
+/// that names another lineage or network as foreign. Only the decoders
+/// build one, and only from a complete frame: a record whose magic or
+/// length is wrong yields no field and stays
+/// [`StoreContents::InvalidHeader`](super::StoreContents::InvalidHeader).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct DefectiveHeader {
+    defect: HeaderDefect,
+    identity: Option<StoreIdentity>,
+    #[serde(serialize_with = "serialize_optional_network")]
+    network: Option<Network>,
+}
+
+impl DefectiveHeader {
+    /// Returns the first defect in identity, network, schema, floor order.
+    #[must_use]
+    pub const fn defect(self) -> HeaderDefect {
+        self.defect
+    }
+
+    /// Returns the lineage the record names, or `None` when its identity is
+    /// empty or not a known lineage.
+    #[must_use]
+    pub const fn identity(self) -> Option<StoreIdentity> {
+        self.identity
+    }
+
+    /// Returns the network the record names, or `None` when it is absent or
+    /// not a known network.
+    #[must_use]
+    pub const fn network(self) -> Option<Network> {
+        self.network
+    }
+}
+
+/// The four fields of a header record whose frame is intact, before any of
+/// them is validated.
+pub(super) struct HeaderFields<'a> {
+    identity: &'a [u8],
+    network: Option<Network>,
+    schema: i64,
+    compat_floor: i64,
+}
+
+impl<'a> HeaderFields<'a> {
+    /// Reads the fields of a PostgreSQL header row; a row has no frame.
+    pub(super) fn from_postgres_row(
+        identity: &'a str,
+        network: &str,
+        schema_version: i32,
+        compat_floor: i32,
+    ) -> Self {
+        Self {
+            identity: identity.as_bytes(),
+            network: zinder_core::wire::decode_zinder_native_chain_name(network).ok(),
+            schema: i64::from(schema_version),
+            compat_floor: i64::from(compat_floor),
+        }
+    }
+
+    /// Checks the frozen frame, the magic and the exact length, and reads
+    /// the fields inside it. A broken frame yields no field.
+    pub(super) fn decode(encoded: &'a [u8]) -> Result<Self, HeaderDefect> {
+        let length = HeaderDefect::Length {
+            found: encoded.len(),
+        };
+        let Some(rest) = encoded.strip_prefix(&STORE_HEADER_MAGIC) else {
+            return Err(HeaderDefect::MissingMagic);
+        };
+        let (&identity_length, rest) = rest.split_first().ok_or(length)?;
+        let identity_length = usize::from(identity_length);
+        if rest.len() != identity_length + 8 {
+            return Err(length);
+        }
+        let (identity, fields) = rest.split_at(identity_length);
+        let [n0, n1, n2, n3, s0, s1, f0, f1] = fields else {
+            return Err(length);
+        };
+        Ok(Self {
+            identity,
+            network: Network::from_id(u32::from_be_bytes([*n0, *n1, *n2, *n3])),
+            schema: i64::from(u16::from_be_bytes([*s0, *s1])),
+            compat_floor: i64::from(u16::from_be_bytes([*f0, *f1])),
+        })
+    }
+
+    /// Validates the fields, reporting the first defect in identity,
+    /// network, schema, floor order with every field recognized on its own.
+    pub(super) fn parse(self) -> Result<StoreHeader, DefectiveHeader> {
+        let recognized = StoreIdentity::from_name(self.identity);
+        let defective = |defect| DefectiveHeader {
+            defect,
+            identity: recognized,
+            network: self.network,
+        };
+        if self.identity.is_empty() {
+            return Err(defective(HeaderDefect::MissingIdentity));
+        }
+        let identity = recognized.ok_or_else(|| defective(HeaderDefect::UnknownIdentity))?;
+        let network = self
+            .network
+            .ok_or_else(|| defective(HeaderDefect::UnknownNetwork))?;
+        let schema = self.schema;
+        let schema_version = u16::try_from(schema)
+            .ok()
+            .and_then(SchemaVersion::new)
+            .ok_or_else(|| defective(HeaderDefect::InvalidSchema { schema }))?;
+        let compat_floor = self.compat_floor;
+        let invalid_floor = || defective(HeaderDefect::InvalidCompatFloor { compat_floor });
+        let floor = u16::try_from(compat_floor)
+            .ok()
+            .and_then(SchemaVersion::new)
+            .ok_or_else(invalid_floor)?;
+        StoreHeader::new(identity, network, schema_version, floor).ok_or_else(invalid_floor)
+    }
+}
+
 #[allow(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde passes serialized fields by reference"
@@ -309,4 +398,19 @@ pub(super) fn serialize_network<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(zinder_core::wire::encode_zinder_native_chain_name(*network))
+}
+
+#[allow(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes serialized fields by reference"
+)]
+fn serialize_optional_network<S: serde::Serializer>(
+    network: &Option<Network>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match network {
+        Some(network) => serialize_network(network, serializer),
+        None => serializer.serialize_none(),
+    }
 }

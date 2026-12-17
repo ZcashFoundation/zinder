@@ -6,11 +6,13 @@ use serde::Serialize;
 use zinder_core::Network;
 
 use super::assess::{
-    Actor, AdmissionDecision, JournalState, ReasonCode, RebuildState, RefusalReason, Remedy,
-    SchemaAssessment, SchemaWork, StoreContents,
+    Actor, AdmissionDecision, GenerationObservation, JournalState, ReasonCode, RebuildState,
+    RefusalReason, Remedy, SchemaAssessment, SchemaWork, StoreContents,
 };
 use super::header::{SchemaVersion, StoreHeader, StoreIdentity, serialize_network};
-use super::plan::{Estimate, MigrationStep, RequiredInput, StoreEngine, UpgradePlan};
+use super::plan::{
+    Estimate, MigrationStep, RebuildRequirements, RequiredInput, StoreEngine, UpgradePlan,
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +33,7 @@ enum Work {
     Resume,
     PrepareRebuild,
     RebuildDerived,
+    PromoteDerived,
     FinishRecordedStep,
 }
 
@@ -84,9 +87,10 @@ pub(super) struct Report<'a> {
     #[serde(serialize_with = "serialize_network")]
     network: Network,
     binary_schema: SchemaVersion,
-    store: &'a StoreContents,
-    journal: &'a JournalState,
-    rebuild: &'a RebuildState,
+    store: StoreContents,
+    journal: JournalState,
+    rebuild: RebuildState,
+    staged: Option<&'a GenerationObservation>,
     outcome: Outcome,
     code: Option<ReasonCode>,
     actor: Option<Actor>,
@@ -94,6 +98,7 @@ pub(super) struct Report<'a> {
     work: Option<Work>,
     target: Option<Target>,
     plan: Option<Plan<'a>>,
+    rebuild_requirements: Option<&'a RebuildRequirements>,
     unmet: Option<Vec<Unmet<'a>>>,
     remedy: Option<Remedy>,
     refusal: Option<RefusalReason>,
@@ -101,17 +106,19 @@ pub(super) struct Report<'a> {
 
 impl<'a> Report<'a> {
     pub(super) fn new(assessment: &'a SchemaAssessment) -> Self {
-        let (store, journal, rebuild) = assessment.observation();
+        let observation = assessment.observation();
         let decision = assessment.decision();
         let refusal = decision.actor_refusal();
+        let requirements = assessment.rebuild_requirements();
         let mut report = Self {
             engine: assessment.engine(),
             identity: assessment.identity(),
             network: assessment.network(),
             binary_schema: assessment.binary_schema(),
-            store,
-            journal,
-            rebuild,
+            store: observation.active().contents(),
+            journal: observation.active().journal(),
+            rebuild: observation.active().rebuild(),
+            staged: observation.staged(),
             outcome: Outcome::Open,
             code: assessment.code(),
             actor: None,
@@ -119,6 +126,7 @@ impl<'a> Report<'a> {
             work: None,
             target: None,
             plan: None,
+            rebuild_requirements: None,
             unmet: None,
             remedy: refusal.as_ref().map(RefusalReason::remedy),
             refusal,
@@ -129,13 +137,13 @@ impl<'a> Report<'a> {
                 report.outcome = Outcome::Pending;
                 report.actor = Some(*actor);
                 report.command = actor.command();
-                report.describe(work);
+                report.describe(work, requirements);
             }
             AdmissionDecision::Blocked { actor, work, unmet } => {
                 // The actor here cannot run the work, so no command is offered.
                 report.outcome = Outcome::Blocked;
                 report.actor = Some(*actor);
-                report.describe(work);
+                report.describe(work, requirements);
                 report.unmet = Some(
                     unmet
                         .iter()
@@ -162,11 +170,19 @@ impl<'a> Report<'a> {
         report
     }
 
-    fn describe(&mut self, work: &'a SchemaWork) {
+    /// Describes pending or blocked work. Derived-store work that builds
+    /// data, or provisions a generation for it, also reports what the
+    /// rebuild needs, even when another actor performs it. Finishing the
+    /// promotion of finished data needs none of it.
+    fn describe(&mut self, work: &'a SchemaWork, requirements: Option<&'a RebuildRequirements>) {
+        if !matches!(work, SchemaWork::Upgrade(_) | SchemaWork::PromoteDerived(_)) {
+            self.rebuild_requirements = requirements;
+        }
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
+            SchemaWork::PromoteDerived(header) => (Work::PromoteDerived, Target::from(*header)),
             SchemaWork::Upgrade(plan) => {
                 self.plan = Some(Plan::from(plan));
                 (
