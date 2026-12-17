@@ -96,7 +96,8 @@ pub(crate) async fn admit_builder(
 }
 
 /// Like [`admit_reader_in_txn`] for a new open, but returns `false` for a
-/// schema that is missing or holds nothing: its store is yet to be built.
+/// schema that is missing or holds nothing, and for one whose header appeared
+/// while the probe ran: its store is yet to be built.
 pub(crate) async fn probe_reader_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
@@ -104,16 +105,28 @@ pub(crate) async fn probe_reader_in_txn(
 ) -> Result<bool, PostgresStoreError> {
     let locked = lock_header_in_txn(txn, schema).await?;
     let observation = inspect_canonical_store_in_txn(txn, schema).await?;
+    probe_observation(schema, network, (locked, observation))
+}
+
+/// Decides a probe's `observation`, whose header it `locked` first.
+fn probe_observation(
+    schema: &str,
+    network: Network,
+    (locked, observation): (bool, StoreObservation),
+) -> Result<bool, PostgresStoreError> {
     if observation == EMPTY {
         return Ok(false);
     }
-    admit_observation(
+    match admit_observation(
         schema,
         network,
         ReaderAdmission::Open,
         (locked, observation),
-    )
-    .map(|_| true)
+    ) {
+        Ok(_) => Ok(true),
+        Err(PostgresStoreError::StoreNotReady { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Requires the schema to hold nothing, as the last statements of `txn`
@@ -504,4 +517,39 @@ pub(crate) async fn recheck_writer_in_txn(
             "the store no longer opens the writer on its admitted header: {disposition:?}"
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::Network;
+    use zinder_store::schema_admission::{
+        StoreContents, StoreHeader, StoreIdentity, StoreObservation,
+    };
+
+    use super::{EMPTY, probe_observation};
+    use crate::{PostgresStoreError, canonical_schema_support};
+
+    const NETWORK: Network = Network::ZcashRegtest;
+
+    fn header_on(network: Network) -> Result<StoreObservation, PostgresStoreError> {
+        let schema = canonical_schema_support().schema();
+        let header = StoreHeader::new(StoreIdentity::Canonical, network, schema, schema)
+            .ok_or_else(|| PostgresStoreError::admission("invalid header"))?;
+        Ok(StoreObservation::new(StoreContents::Header(header)))
+    }
+
+    /// A builder can commit the store between the probe's lock, which finds
+    /// no header table, and the inspection that then reads the header.
+    #[test]
+    fn a_header_that_appears_during_a_probe_is_a_store_not_ready_yet()
+    -> Result<(), PostgresStoreError> {
+        let probe =
+            |locked, observation| probe_observation("store", NETWORK, (locked, observation));
+
+        assert!(!probe(false, EMPTY)?);
+        assert!(!probe(false, header_on(NETWORK)?)?);
+        assert!(probe(true, header_on(NETWORK)?)?);
+        assert!(probe(false, header_on(Network::ZcashTestnet)?).is_err());
+        Ok(())
+    }
 }
