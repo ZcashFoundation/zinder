@@ -1,33 +1,27 @@
-//! Candidate 1.x schema admission through the real canonical writer and
-//! secondary opens, on published `RocksDB` stores.
-//!
-//! Each fixture is a READY store the 0.x builder published, to which the
-//! test adds the frozen header and, where a case needs one, a journal, a
-//! damaged control record, or a column family. The candidate opens must
-//! decide from those records before anything else, and the shipping 0.x
-//! opens must keep refusing a header they do not know.
+//! Schema admission through the real canonical writer, secondary, builder,
+//! and checkpoint paths.
 
 use std::{
-    cell::RefCell,
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
-use rust_rocksdb::{DB, Options};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockId, ConsensusBranchId, Network, NetworkUpgradeActivation,
+    NetworkUpgradeActivations,
+};
 
 use super::{
-    CanonicalReorgPolicy, CanonicalStoreError, CanonicalStoreRequirements,
+    CanonicalReorgPolicy, CanonicalStoreError, CanonicalStoreRequirements, RocksDbCanonicalBuilder,
     RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-    live_replacement_tests::published_store,
-    rocksdb::{CanonicalStoreAdmissionExpectation, STORE_CONTROL_KEY, StoredDataAdmission},
-    schema_open::{
-        CanonicalSchemaAdmission, OpenedSchemaCheck, after_preflight, recheck_opened_schema,
+    live_replacement_tests::{loaded_build, publish_loaded_build},
+    rocksdb::{
+        CanonicalStoreAdmissionExpectation, StoredDataAdmission,
+        canonical_column_family_descriptors,
     },
-    schema_probe::{MIGRATION_JOURNAL_KEY, STORE_HEADER_KEY, encode_journal},
+    schema_open::{CanonicalSchemaAdmission, after_preflight},
 };
 use crate::{
     RawBlobRetention, RocksDbResourceBudget,
@@ -35,886 +29,513 @@ use crate::{
         Disposition, JournalConflict, MigrationJournal, ReasonCode, RebuildCause, RefusalReason,
         SchemaVersion, SchemaWork, StoreHeader, StoreIdentity,
     },
+    store_header_file::{Rebuild, STORE_HEADER_FILE_NAME, replace},
 };
+use CanonicalSchemaAdmission::{CandidateV1, ZeroX};
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-pub(super) const NETWORK: Network = Network::ZcashTestnet;
-pub(super) const REORG_WINDOW: u32 = 2;
+const NETWORK: Network = Network::ZcashTestnet;
+const REORG_WINDOW: u32 = 2;
+#[cfg(unix)]
+const CRASH_CHILD: &str = "canonical_store::schema_open_tests::candidate_build_crash_child_process";
 
-pub(super) fn schema(number: u16) -> TestResult<SchemaVersion> {
+fn schema(number: u16) -> TestResult<SchemaVersion> {
     SchemaVersion::new(number).ok_or_else(|| "schema zero".into())
 }
 
-pub(super) fn header(
-    identity: StoreIdentity,
-    network: Network,
-    s: u16,
-    f: u16,
-) -> TestResult<Vec<u8>> {
-    Ok(StoreHeader::new(identity, network, schema(s)?, schema(f)?)
-        .ok_or("floor above schema")?
-        .encode())
+fn header(network: Network, written: u16, floor: u16) -> TestResult<StoreHeader> {
+    StoreHeader::new(
+        StoreIdentity::Canonical,
+        network,
+        schema(written)?,
+        schema(floor)?,
+    )
+    .ok_or_else(|| "floor above schema".into())
 }
 
-pub(super) fn canonical_header(s: u16, f: u16) -> TestResult<Vec<u8>> {
-    header(StoreIdentity::Canonical, NETWORK, s, f)
-}
-
-pub(super) fn journal(from: u16, to: u16, floor: u16) -> TestResult<MigrationJournal> {
-    MigrationJournal::new(schema(from)?, schema(to)?, schema(floor)?, [7; 32])
+fn journal() -> TestResult<MigrationJournal> {
+    MigrationJournal::new(schema(1)?, schema(2)?, schema(1)?, [7; 32])
         .ok_or_else(|| "invalid journal".into())
 }
 
-pub(super) fn activations() -> TestResult<NetworkUpgradeActivations> {
+fn activations() -> TestResult<NetworkUpgradeActivations> {
     Ok(super::test_network_upgrade_activations(NETWORK)?)
 }
 
-/// What a fixture adds to a published 0.x store.
-#[derive(Default)]
-pub(super) struct Additions<'a> {
-    pub(super) records: Vec<(&'a [u8], Vec<u8>)>,
-    pub(super) family: Option<&'a str>,
+fn load(path: &Path, rule: CanonicalSchemaAdmission) -> TestResult<RocksDbCanonicalBuilder> {
+    loaded_build(path, REORG_WINDOW, BlockHeight::new(4), rule)
 }
 
-/// Publishes a READY 0.x store at `path`, closes it, and writes `additions`
-/// through a plain `RocksDB` handle that flushes them.
-pub(super) fn fixture(path: &Path, additions: &Additions<'_>) -> TestResult<PathBuf> {
-    drop(published_store(
-        path,
-        REORG_WINDOW,
-        BlockHeight::new(4),
-        BlockHeight::new(2),
-    )?);
-    write_additions(path, additions)?;
-    Ok(path.to_path_buf())
-}
-
-/// Writes `additions` into the closed store at `path` through a plain
-/// `RocksDB` handle that flushes them, as another actor would.
-fn write_additions(path: &Path, additions: &Additions<'_>) -> TestResult {
-    let families = DB::list_cf(&Options::default(), path)?;
-    let db = DB::open_cf(&Options::default(), path, &families)?;
-    for (key, record) in &additions.records {
-        db.put(key, record)?;
-    }
-    if let Some(family) = additions.family {
-        db.create_cf(family, &Options::default())?;
-    }
-    db.flush()?;
-    drop(db);
-    Ok(())
-}
-
-/// A candidate store at the baseline header.
-fn candidate(path: &Path) -> TestResult<PathBuf> {
-    fixture(
-        path,
-        &Additions {
-            records: vec![(STORE_HEADER_KEY, canonical_header(1, 1)?)],
-            family: None,
-        },
+fn publish(builder: RocksDbCanonicalBuilder) -> TestResult<RocksDbCanonicalStore> {
+    publish_loaded_build(
+        builder,
+        BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32])),
     )
 }
 
-/// Every file under a store directory with the digest of its bytes.
-type Snapshot = BTreeMap<PathBuf, [u8; 32]>;
+/// Publishes a READY store at `path` under `rule` and closes it.
+fn closed_store(path: &Path, rule: CanonicalSchemaAdmission) -> TestResult {
+    drop(publish(load(path, rule)?)?);
+    Ok(())
+}
 
-/// Every file under `path` with the digest of its bytes.
-pub(super) fn snapshot(path: &Path) -> TestResult<Snapshot> {
+fn open_writer_with(
+    path: &Path,
+    activations: &NetworkUpgradeActivations,
+    rule: CanonicalSchemaAdmission,
+) -> TestResult<Result<RocksDbCanonicalStore, CanonicalStoreError>> {
+    let policy = CanonicalReorgPolicy::new(REORG_WINDOW)?;
+    Ok(RocksDbCanonicalStore::open_ready_as_writer(
+        path,
+        activations,
+        policy,
+        RocksDbResourceBudget::for_local_tests(),
+        &RocksDbCanonicalStore::writer_expectation(activations, RawBlobRetention::All, policy)
+            .admitting_schema(rule),
+    ))
+}
+
+fn open_writer(
+    path: &Path,
+    rule: CanonicalSchemaAdmission,
+) -> TestResult<Result<RocksDbCanonicalStore, CanonicalStoreError>> {
+    open_writer_with(path, &activations()?, rule)
+}
+
+fn open_reader(
+    path: &Path,
+    secondary: &Path,
+    rule: CanonicalSchemaAdmission,
+) -> TestResult<Result<RocksDbCanonicalSecondary, CanonicalStoreError>> {
+    let requirements = CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All);
+    Ok(RocksDbCanonicalSecondary::open_ready_with_expectation(
+        path,
+        secondary,
+        &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
+            NETWORK,
+            StoredDataAdmission::Minimum(requirements),
+            CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        )
+        .admitting_schema(rule),
+        RocksDbResourceBudget::for_local_tests().into(),
+        canonical_column_family_descriptors,
+    )
+    .map(|(secondary, _)| secondary))
+}
+
+fn disposition<T>(outcome: Result<T, CanonicalStoreError>) -> TestResult<Disposition> {
+    match outcome {
+        Err(CanonicalStoreError::SchemaNotAdmitted { disposition, .. }) => Ok(*disposition),
+        Err(other) => Err(format!("expected a schema disposition, got {other}").into()),
+        Ok(_) => Err("expected a refusal".into()),
+    }
+}
+
+fn assert_refused<T>(outcome: Result<T, CanonicalStoreError>, expected: &str) {
+    let error = outcome.err();
+    assert!(
+        matches!(&error, Some(CanonicalStoreError::AdmissionRefused { reason, .. })
+            if reason.contains(expected)),
+        "{error:?}"
+    );
+}
+
+const fn pre_baseline() -> Disposition {
+    Disposition::Refuse(RefusalReason::RebuildRequired {
+        cause: RebuildCause::PreBaseline,
+    })
+}
+
+/// Every file directly in a store directory with its bytes.
+fn files(path: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = BTreeMap::new();
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.metadata()?.is_file() {
-            files.insert(
-                entry.file_name().into(),
-                Sha256::digest(std::fs::read(entry.path())?).into(),
-            );
+    for entry in fs::read_dir(path)? {
+        let path = entry?.path();
+        if path.is_file() {
+            files.insert(path.clone(), fs::read(path)?);
         }
     }
     Ok(files)
 }
 
-fn policy() -> TestResult<CanonicalReorgPolicy> {
-    Ok(CanonicalReorgPolicy::new(REORG_WINDOW)?)
+fn header_bytes(path: &Path) -> TestResult<Vec<u8>> {
+    Ok(fs::read(path.join(STORE_HEADER_FILE_NAME))?)
 }
 
-pub(super) fn open_writer(
-    path: &Path,
-    activations: &NetworkUpgradeActivations,
-    schema: CanonicalSchemaAdmission,
-) -> TestResult<Result<RocksDbCanonicalStore, CanonicalStoreError>> {
-    Ok(RocksDbCanonicalStore::open_ready_for_writer_admitting(
-        path,
-        activations,
-        RawBlobRetention::All,
-        policy()?,
-        RocksDbResourceBudget::for_local_tests(),
-        false,
-        schema,
-    ))
-}
+#[test]
+fn a_fresh_candidate_build_opens_for_both_roles_and_keeps_its_header() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let store = publish(load(&path, CandidateV1)?)?;
+    let admitted = store.admitted_schema;
+    assert_eq!(
+        admitted.map(crate::schema_admission::AdmittedSchema::store),
+        Some(header(NETWORK, 1, 1)?)
+    );
+    drop(store);
+    let recorded = header_bytes(&path)?;
 
-pub(super) fn open_reader(
-    path: &Path,
-    secondary: &Path,
-    schema: CanonicalSchemaAdmission,
-) -> TestResult<Result<RocksDbCanonicalSecondary, CanonicalStoreError>> {
-    Ok(RocksDbCanonicalSecondary::open_ready_admitting(
-        path,
-        secondary,
-        &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
-            NETWORK,
-            StoredDataAdmission::Minimum(CanonicalStoreRequirements::for_blob_retention(
-                RawBlobRetention::All,
-            )),
-            policy()?,
-        )
-        .admitting_schema(schema),
-        RocksDbResourceBudget::for_local_tests().into(),
-    ))
-}
-
-/// Returns the disposition a schema refusal or wait carries.
-pub(super) fn disposition<T>(outcome: Result<T, CanonicalStoreError>) -> TestResult<Disposition> {
-    match outcome {
-        Err(CanonicalStoreError::SchemaNotAdmitted { disposition, .. }) => Ok(*disposition),
-        Err(other) => Err(format!("expected a schema disposition, got {other}").into()),
-        Ok(_) => Err("expected the open to be refused".into()),
-    }
-}
-
-/// The writer's activations with one more upgrade far above the fixture tip,
-/// which it admits as a future-only revision of `store_control`.
-fn with_future_activation(
-    activations: &NetworkUpgradeActivations,
-) -> TestResult<NetworkUpgradeActivations> {
+    // A schedule revision writes `store_control`, never the header.
+    let activations = activations()?;
     let mut entries = activations.activations().to_vec();
-    entries.push(zinder_core::NetworkUpgradeActivation {
-        branch_id: zinder_core::ConsensusBranchId::new(0x0fff_fff0),
+    entries.push(NetworkUpgradeActivation {
+        branch_id: ConsensusBranchId::new(0x0fff_fff0),
         activation_height: BlockHeight::new(1_000_000),
         name: "FutureUpgrade".to_owned(),
     });
-    Ok(NetworkUpgradeActivations::new(
-        activations.network(),
-        entries,
-    )?)
-}
+    let revised = NetworkUpgradeActivations::new(activations.network(), entries)?;
+    let writer = open_writer_with(&path, &revised, CandidateV1)??;
+    assert_eq!(writer.admitted_schema, admitted);
 
-pub(super) fn read_header(path: &Path) -> TestResult<Option<Vec<u8>>> {
-    let families = DB::list_cf(&Options::default(), path)?;
-    let db = DB::open_cf_for_read_only(&Options::default(), path, &families, false)?;
-    Ok(db.get(STORE_HEADER_KEY)?)
-}
-
-#[test]
-fn a_candidate_store_opens_through_the_writer_and_secondary_and_keeps_its_header() -> TestResult {
-    let temporary = TempDir::new()?;
-    let path = candidate(&temporary.path().join("canonical"))?;
-    let header_before = read_header(&path)?;
-    let activations = activations()?;
-
-    // The shipping 0.x opens keep refusing a header they do not know, and
-    // change nothing.
-    let before = snapshot(&path)?;
-    let zero_x = open_writer(&path, &activations, CanonicalSchemaAdmission::ZeroX)?;
-    assert!(
-        matches!(&zero_x, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
-            if reason.contains("unexpected default-column-family key")),
-        "{:?}",
-        zero_x.err()
-    );
-    assert_eq!(snapshot(&path)?, before);
-
-    // The candidate writer admits the header, then revises the schedule
-    // through `store_control`, a real durable write.
-    let revised = with_future_activation(&activations)?;
-    let mut writer = open_writer(&path, &revised, CanonicalSchemaAdmission::CandidateV1)??;
-    writer.accept_admission();
-    let admitted = writer.admitted_schema().ok_or("candidate admission")?;
-    assert_eq!(admitted.store().schema(), schema(1)?);
-    assert_eq!(
-        writer
-            .network_upgrade_schedule()
-            .ok_or("writer schedule")?
-            .activations(),
-        &revised
-    );
-
-    // A secondary opens the same store beside the writer and catches up.
-    let mut reader = open_reader(
-        &path,
-        &temporary.path().join("secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )??;
-    assert_eq!(reader.admitted_schema(), Some(admitted));
+    let mut reader = open_reader(&path, &temporary.path().join("secondary"), CandidateV1)??;
+    assert_eq!(reader.admitted_schema, admitted);
     reader.try_catch_up()?;
     assert_eq!(reader.event_fence(), writer.event_fence());
-    drop(reader);
-    drop(writer);
-
-    // The writer never rewrites the header, and a reopen still admits it.
-    assert_eq!(read_header(&path)?, header_before);
-    let reopened = open_writer(&path, &revised, CanonicalSchemaAdmission::CandidateV1)??;
-    assert_eq!(reopened.admitted_schema(), Some(admitted));
+    assert_eq!(header_bytes(&path)?, recorded);
     Ok(())
 }
 
 #[test]
-fn the_candidate_refuses_a_zero_x_store_the_zero_x_rule_still_opens() -> TestResult {
+fn the_shipping_rule_refuses_a_store_with_a_header_file() -> TestResult {
     let temporary = TempDir::new()?;
-    let path = fixture(&temporary.path().join("canonical"), &Additions::default())?;
-    let activations = activations()?;
-    let before = snapshot(&path)?;
-    let pre_baseline = Disposition::Refuse(RefusalReason::RebuildRequired {
-        cause: RebuildCause::PreBaseline,
-    });
-    assert_eq!(
-        disposition(open_writer(
-            &path,
-            &activations,
-            CanonicalSchemaAdmission::CandidateV1
-        )?)?,
-        pre_baseline
-    );
-    assert_eq!(
-        disposition(open_reader(
-            &path,
-            &temporary.path().join("secondary"),
-            CanonicalSchemaAdmission::CandidateV1
-        )?)?,
-        pre_baseline
-    );
-    assert_eq!(snapshot(&path)?, before);
+    let path = temporary.path().join("canonical");
+    closed_store(&path, CandidateV1)?;
+    let before = files(&path)?;
+    let policy = CanonicalReorgPolicy::new(REORG_WINDOW)?;
+    let budget = RocksDbResourceBudget::for_local_tests();
 
-    let writer = open_writer(&path, &activations, CanonicalSchemaAdmission::ZeroX)??;
-    assert_eq!(writer.admitted_schema(), None);
-    Ok(())
-}
-
-#[test]
-fn an_absent_or_empty_location_waits_for_a_writer_this_open_cannot_be() -> TestResult {
-    let temporary = TempDir::new()?;
-    let activations = activations()?;
-    let empty = temporary.path().join("empty");
-    std::fs::create_dir(&empty)?;
-    let locations = [
-        ("missing leaf", temporary.path().join("absent")),
-        (
-            "missing ancestor",
-            temporary
-                .path()
-                .join("missing")
-                .join("parent")
-                .join("canonical"),
+    assert_refused(open_writer(&path, ZeroX)?, "marks a 1.x store");
+    assert_refused(
+        open_reader(&path, &temporary.path().join("secondary"), ZeroX)?,
+        "marks a 1.x store",
+    );
+    assert_refused(
+        RocksDbCanonicalStore::probe_ready_tip(
+            &path,
+            &activations()?,
+            RawBlobRetention::All,
+            policy,
+            budget,
+            false,
         ),
-        ("empty directory", empty.clone()),
-    ];
-    for (name, path) in locations {
-        let secondary = temporary.path().join(format!("{name} secondary"));
-        // Initialization is the writer's work, which an existing-store open
-        // does not perform, so it stops instead of waiting on itself.
-        let writer = open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1)?;
-        assert!(
-            matches!(
-                disposition(writer)?,
-                Disposition::Perform(SchemaWork::Initialize(_))
-            ),
-            "{name} writer"
+        "marks a 1.x store",
+    );
+    assert_refused(
+        RocksDbCanonicalStore::cold_admit_recovery_checkpoint(
+            &path,
+            NETWORK,
+            RawBlobRetention::All,
+            policy,
+        ),
+        "marks a 1.x store",
+    );
+    assert_eq!(files(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn the_candidate_refuses_a_zero_x_store_that_the_shipping_rule_still_opens() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    closed_store(&path, ZeroX)?;
+    let before = files(&path)?;
+    assert_eq!(
+        disposition(open_writer(&path, CandidateV1)?)?,
+        pre_baseline()
+    );
+    let secondary = temporary.path().join("secondary");
+    assert_eq!(
+        disposition(open_reader(&path, &secondary, CandidateV1)?)?,
+        pre_baseline()
+    );
+    assert_eq!(files(&path)?, before);
+    assert_eq!(open_writer(&path, ZeroX)??.admitted_schema, None);
+    Ok(())
+}
+
+#[test]
+fn opening_an_empty_location_creates_nothing() -> TestResult {
+    let temporary = TempDir::new()?;
+    let empty = temporary.path().join("empty");
+    fs::create_dir(&empty)?;
+    let secondary = temporary.path().join("secondary");
+    for path in [empty.clone(), temporary.path().join("missing/canonical")] {
+        assert_eq!(
+            disposition(open_writer(&path, CandidateV1)?)?,
+            Disposition::Perform(SchemaWork::Initialize(header(NETWORK, 1, 1)?))
         );
-        let reader = open_reader(&path, &secondary, CanonicalSchemaAdmission::CandidateV1)?;
+        let waiting = open_reader(&path, &secondary, CandidateV1)?;
         assert!(
-            reader
+            waiting
                 .as_ref()
                 .err()
-                .is_some_and(CanonicalStoreError::awaits_schema_admission),
-            "{name} reader"
+                .is_some_and(CanonicalStoreError::awaits_schema_admission)
         );
-        assert_eq!(
-            disposition(reader)?,
-            Disposition::Wait(ReasonCode::StoreUninitialized),
-            "{name} reader"
-        );
-        assert!(!secondary.exists(), "{name} created the secondary");
     }
-    // Neither role created a store, a parent, or a file.
-    assert!(!temporary.path().join("absent").exists());
+    assert!(files(&empty)?.is_empty());
     assert!(!temporary.path().join("missing").exists());
-    assert_eq!(std::fs::read_dir(&empty)?.count(), 0);
+    assert!(!secondary.exists());
+    Ok(())
+}
 
-    // The 0.x rule keeps its path error for a missing store.
-    let absent = temporary.path().join("absent");
-    for outcome in [
-        open_writer(&absent, &activations, CanonicalSchemaAdmission::ZeroX)?.err(),
-        open_reader(
-            &absent,
-            &temporary.path().join("zero-x secondary"),
-            CanonicalSchemaAdmission::ZeroX,
-        )?
-        .err(),
-    ] {
-        assert!(
-            matches!(&outcome, Some(CanonicalStoreError::PathUnavailable { path, source })
-                if *path == absent && source.kind() == std::io::ErrorKind::NotFound),
-            "{outcome:?}"
-        );
+/// The directories below hold a header and no database, so a decision that
+/// needed the database would fail differently.
+#[test]
+fn the_header_file_alone_decides_before_the_database_opens() -> TestResult {
+    let temporary = TempDir::new()?;
+    let secondary = temporary.path().join("secondary");
+    let store = |name: &str, recorded, journal| -> TestResult<PathBuf> {
+        let path = temporary.path().join(name);
+        fs::create_dir(&path)?;
+        replace(&path, recorded, Rebuild::Finished, journal)?;
+        Ok(path)
+    };
+
+    let unfinished = store("unfinished", header(NETWORK, 1, 1)?, Some(journal()?))?;
+    assert_eq!(
+        disposition(open_writer(&unfinished, CandidateV1)?)?,
+        Disposition::Refuse(RefusalReason::MigrationInProgress {
+            cause: JournalConflict::UnknownStep,
+            journal: Some(journal()?),
+        })
+    );
+    assert_eq!(
+        disposition(open_reader(&unfinished, &secondary, CandidateV1)?)?,
+        Disposition::Wait(ReasonCode::MigrationInProgress)
+    );
+
+    let newer = store("newer", header(NETWORK, 2, 2)?, None)?;
+    let foreign = store("foreign", header(Network::ZcashMainnet, 1, 1)?, None)?;
+    let damaged = store("damaged", header(NETWORK, 1, 1)?, None)?;
+    fs::write(damaged.join(STORE_HEADER_FILE_NAME), b"not a header")?;
+    for path in [newer, foreign, damaged] {
+        for outcome in [
+            disposition(open_writer(&path, CandidateV1)?)?,
+            disposition(open_reader(&path, &secondary, CandidateV1)?)?,
+        ] {
+            assert!(matches!(outcome, Disposition::Refuse(_)), "{outcome:?}");
+        }
     }
-    assert!(!absent.exists());
     Ok(())
 }
 
 #[test]
-fn a_dangling_link_stays_a_retryable_path_error_under_either_rule() -> TestResult {
+fn a_newer_header_that_admits_this_binary_is_kept() -> TestResult {
     let temporary = TempDir::new()?;
-    let activations = activations()?;
-    let missing = temporary.path().join("missing-target");
-    let link = temporary.path().join("link");
-    std::os::unix::fs::symlink(&missing, &link)?;
-    for (name, path) in [
-        ("leaf link", link.clone()),
-        ("ancestor link", link.join("canonical")),
+    let path = temporary.path().join("canonical");
+    closed_store(&path, CandidateV1)?;
+    let newer = header(NETWORK, 2, 1)?;
+    replace(&path, newer, Rebuild::Finished, None)?;
+    let recorded = header_bytes(&path)?;
+    let writer = open_writer(&path, CandidateV1)??;
+    let admitted = writer.admitted_schema.ok_or("candidate admission")?;
+    assert_eq!(admitted.store(), newer);
+    let reader = open_reader(&path, &temporary.path().join("secondary"), CandidateV1)??;
+    assert_eq!(reader.admitted_schema, Some(admitted));
+    assert_eq!(header_bytes(&path)?, recorded);
+    Ok(())
+}
+
+#[test]
+fn a_change_between_the_preflight_and_the_open_is_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    closed_store(&path, CandidateV1)?;
+    let secondary = temporary.path().join("secondary");
+    let recorded = header(NETWORK, 1, 1)?;
+    let unfinished = journal()?;
+    let begin_step = move |path: &Path| {
+        let replaced = replace(path, recorded, Rebuild::Finished, Some(unfinished));
+        assert!(replaced.is_ok(), "{replaced:?}");
+    };
+
+    after_preflight::set(begin_step);
+    assert!(matches!(
+        disposition(open_writer(&path, CandidateV1)?)?,
+        Disposition::Refuse(RefusalReason::MigrationInProgress { .. })
+    ));
+    replace(&path, recorded, Rebuild::Finished, None)?;
+    after_preflight::set(begin_step);
+    assert_eq!(
+        disposition(open_reader(&path, &secondary, CandidateV1)?)?,
+        Disposition::Wait(ReasonCode::MigrationInProgress)
+    );
+
+    // Another header refuses the open even when it admits this binary.
+    let newer = header(NETWORK, 2, 1)?;
+    let upgrade = move |path: &Path| {
+        let replaced = replace(path, newer, Rebuild::Finished, None);
+        assert!(replaced.is_ok(), "{replaced:?}");
+    };
+    replace(&path, recorded, Rebuild::Finished, None)?;
+    after_preflight::set(upgrade);
+    assert_refused(open_writer(&path, CandidateV1)?, "store header changed");
+    replace(&path, recorded, Rebuild::Finished, None)?;
+    after_preflight::set(upgrade);
+    assert_refused(
+        open_reader(&path, &secondary, CandidateV1)?,
+        "store header changed",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_serving_reader_reads_the_header_again_at_every_catch_up() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let writer = publish(load(&path, CandidateV1)?)?;
+    let mut reader = open_reader(&path, &temporary.path().join("secondary"), CandidateV1)??;
+    let fence = reader.event_fence();
+    let admitted = reader.admitted_schema;
+    let recorded = header(NETWORK, 1, 1)?;
+
+    // The reader waits while a step is unfinished, then continues.
+    replace(&path, recorded, Rebuild::Finished, Some(journal()?))?;
+    for _ in 0..2 {
+        assert_eq!(
+            disposition(reader.try_catch_up())?,
+            Disposition::Wait(ReasonCode::MigrationInProgress)
+        );
+        assert_eq!(reader.event_fence(), fence);
+    }
+    replace(&path, recorded, Rebuild::Finished, None)?;
+    reader.try_catch_up()?;
+    reader.reopen_after_missing_live_tail(fence.visible_tip().height)?;
+    assert_eq!(reader.admitted_schema, admitted);
+
+    // Another header is another admission, so neither path adopts it.
+    replace(&path, header(NETWORK, 2, 1)?, Rebuild::Finished, None)?;
+    assert_refused(reader.try_catch_up(), "store header changed");
+    assert_refused(
+        reader.reopen_after_missing_live_tail(fence.visible_tip().height),
+        "store identity changed",
+    );
+    assert_eq!(reader.admitted_schema, admitted);
+    assert_eq!(reader.event_fence(), fence);
+    drop(writer);
+    Ok(())
+}
+
+#[test]
+fn a_fresh_build_initializes_only_a_path_that_does_not_exist() -> TestResult {
+    let temporary = TempDir::new()?;
+    let refusal = |path: &Path| -> TestResult<CanonicalStoreError> {
+        let before = files(path)?;
+        let error = load(path, CandidateV1)
+            .err()
+            .ok_or("the build must be refused")?;
+        assert_eq!(files(path)?, before);
+        Ok(*error.downcast::<CanonicalStoreError>()?)
+    };
+
+    let candidate = temporary.path().join("candidate");
+    closed_store(&candidate, CandidateV1)?;
+    let empty = temporary.path().join("empty");
+    fs::create_dir(&empty)?;
+    for path in [candidate, empty] {
+        let error = refusal(&path)?;
+        assert!(
+            matches!(error, CanonicalStoreError::PathNotFresh { .. }),
+            "{error}"
+        );
+    }
+
+    let zero_x = temporary.path().join("zero-x");
+    closed_store(&zero_x, ZeroX)?;
+    assert_eq!(disposition::<()>(Err(refusal(&zero_x)?))?, pre_baseline());
+    let stray = temporary.path().join("stray");
+    fs::create_dir(&stray)?;
+    fs::write(stray.join("notes.txt"), b"not a store")?;
+    assert!(matches!(
+        disposition::<()>(Err(refusal(&stray)?))?,
+        Disposition::Refuse(RefusalReason::RebuildRequired { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn publication_refuses_a_header_that_changed_during_the_build() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let builder = load(&path, CandidateV1)?;
+    replace(&path, header(NETWORK, 2, 1)?, Rebuild::Finished, None)?;
+    let error = publish(builder).err().ok_or("publication must refuse")?;
+    assert_refused::<()>(
+        Err(*error.downcast::<CanonicalStoreError>()?),
+        "store header changed",
+    );
+    Ok(())
+}
+
+#[test]
+fn an_owner_checkpoint_carries_the_header() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    let mut store = publish(load(&path, CandidateV1)?)?;
+    let target = temporary.path().join("checkpoint");
+    let admission = store.create_owner_checkpoint_physical(&target)?;
+    assert_eq!(header_bytes(&target)?, header_bytes(&path)?);
+    RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+        &target,
+        &admission,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    assert_eq!(
+        open_writer(&target, CandidateV1)??.admitted_schema,
+        store.admitted_schema
+    );
+
+    // A copy that stopped before its header is never opened.
+    fs::remove_file(target.join(STORE_HEADER_FILE_NAME))?;
+    assert_eq!(
+        disposition(open_writer(&target, CandidateV1)?)?,
+        pre_baseline()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_candidate_build_is_never_served_before_publication_across_process_abort() -> TestResult {
+    for crash_point in [
+        "canonical.builder.after_header",
+        "canonical.publication.after_flush",
+        "canonical.publication.after_builder_drop",
+        "canonical.publication.after_construction_manifest",
+        "canonical.publication.before_atomic_write",
+        "canonical.publication.after_atomic_write",
     ] {
-        for rule in [
-            CanonicalSchemaAdmission::ZeroX,
-            CanonicalSchemaAdmission::CandidateV1,
-        ] {
-            for outcome in [
-                open_writer(&path, &activations, rule)?.err(),
-                open_reader(&path, &temporary.path().join("secondary"), rule)?.err(),
-            ] {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("canonical");
+        zinder_testkit::process_crash::run_crash_child(CRASH_CHILD, &path, crash_point)?;
+        let recorded = header_bytes(&path)?;
+        let writer = open_writer(&path, CandidateV1)?;
+        let reader = open_reader(&path, &temporary.path().join("secondary"), CandidateV1)?;
+        if crash_point == "canonical.publication.after_atomic_write" {
+            writer?;
+            reader?;
+        } else {
+            for error in [writer.err(), reader.err()] {
+                let error = error.ok_or(crash_point)?;
+                // The header admits the store, so the database checks refuse it.
                 assert!(
-                    matches!(&outcome, Some(CanonicalStoreError::PathUnavailable { source, .. })
-                        if source.kind() == std::io::ErrorKind::NotFound),
-                    "{name} {rule:?}: {outcome:?}"
-                );
-                assert!(
-                    outcome
-                        .as_ref()
-                        .is_some_and(CanonicalStoreError::is_transient_read_failure),
-                    "{name} {rule:?}"
-                );
-                assert!(
-                    !outcome
-                        .as_ref()
-                        .is_some_and(CanonicalStoreError::awaits_schema_admission),
-                    "{name} {rule:?}"
+                    !matches!(error, CanonicalStoreError::SchemaNotAdmitted { .. }),
+                    "{crash_point}: {error}"
                 );
             }
         }
-    }
-    assert!(!missing.exists());
-    assert!(!temporary.path().join("secondary").exists());
-    Ok(())
-}
-
-#[test]
-fn a_linked_store_opens_through_its_resolved_path() -> TestResult {
-    let temporary = TempDir::new()?;
-    let path = candidate(&temporary.path().join("canonical"))?;
-    let link = temporary.path().join("linked");
-    std::os::unix::fs::symlink(&path, &link)?;
-    let activations = activations()?;
-    let writer = open_writer(&link, &activations, CanonicalSchemaAdmission::CandidateV1)??;
-    let reader = open_reader(
-        &link,
-        &temporary.path().join("secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )??;
-    assert!(writer.admitted_schema().is_some());
-    assert_eq!(reader.admitted_schema(), writer.admitted_schema());
-    assert_eq!(reader.event_fence(), writer.event_fence());
-    Ok(())
-}
-
-#[test]
-fn header_mismatches_refuse_before_inventory_or_control_without_mutation() -> TestResult {
-    let temporary = TempDir::new()?;
-    let activations = activations()?;
-    let mut truncated = canonical_header(1, 1)?;
-    truncated.pop();
-    let cases = [
-        (
-            "network",
-            header(StoreIdentity::Canonical, Network::ZcashRegtest, 1, 1)?,
-            RefusalReason::ChainEpochNetworkMismatch {
-                found: Network::ZcashRegtest,
-            },
-        ),
-        (
-            "identity",
-            header(StoreIdentity::Wallet, NETWORK, 1, 1)?,
-            RefusalReason::StoreIdentityMismatch {
-                found: StoreIdentity::Wallet,
-            },
-        ),
-        (
-            "floor",
-            canonical_header(3, 2)?,
-            RefusalReason::StoreNewerThanBinary {
-                minimum_schema: schema(2)?,
-            },
-        ),
-        (
-            "truncated",
-            truncated.clone(),
-            RefusalReason::RebuildRequired {
-                cause: RebuildCause::InvalidHeader {
-                    defect: crate::schema_admission::HeaderDefect::Length {
-                        found: truncated.len(),
-                    },
-                },
-            },
-        ),
-    ];
-    for (name, recorded, reason) in cases {
-        // A control record no decoder accepts and a family no layout
-        // explains: the header decides first, so neither is reached.
-        let path = fixture(
-            &temporary.path().join(name),
-            &Additions {
-                records: vec![
-                    (STORE_HEADER_KEY, recorded),
-                    (STORE_CONTROL_KEY, b"not a control record".to_vec()),
-                ],
-                family: Some("unexplained_family"),
-            },
-        )?;
-        let before = snapshot(&path)?;
-        let refused = Disposition::Refuse(reason);
-        assert_eq!(
-            disposition(open_writer(
-                &path,
-                &activations,
-                CanonicalSchemaAdmission::CandidateV1
-            )?)?,
-            refused,
-            "{name} writer"
-        );
-        let reader = open_reader(
-            &path,
-            &temporary.path().join(format!("{name}-secondary")),
-            CanonicalSchemaAdmission::CandidateV1,
-        )?;
-        assert!(
-            !reader
-                .as_ref()
-                .err()
-                .is_some_and(CanonicalStoreError::awaits_schema_admission),
-            "{name} reader must not wait on a refusal"
-        );
-        assert_eq!(disposition(reader)?, refused, "{name} reader");
-        assert_eq!(snapshot(&path)?, before, "{name} changed the store");
+        assert_eq!(header_bytes(&path)?, recorded, "{crash_point}");
     }
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
-fn an_unfinished_journal_decides_after_lineage_and_before_inventory_or_control() -> TestResult {
-    let temporary = TempDir::new()?;
-    let activations = activations()?;
-    let recorded = journal(1, 2, 1)?;
-    let damaged = |header: Vec<u8>| Additions {
-        records: vec![
-            (STORE_HEADER_KEY, header),
-            (MIGRATION_JOURNAL_KEY, encode_journal(recorded)),
-            (STORE_CONTROL_KEY, b"not a control record".to_vec()),
-        ],
-        family: Some("unexplained_family"),
+fn candidate_build_crash_child_process() -> TestResult {
+    let Some(child) = zinder_testkit::process_crash::crash_child() else {
+        return Ok(());
     };
-
-    let path = fixture(
-        &temporary.path().join("unfinished"),
-        &damaged(canonical_header(1, 1)?),
-    )?;
-    let before = snapshot(&path)?;
-    // The baseline binary cannot finish the recorded step, so its writer
-    // stops, and its readers wait for a release that can.
-    assert_eq!(
-        disposition(open_writer(
-            &path,
-            &activations,
-            CanonicalSchemaAdmission::CandidateV1
-        )?)?,
-        Disposition::Refuse(RefusalReason::MigrationInProgress {
-            cause: JournalConflict::UnknownStep,
-            journal: Some(recorded),
-        })
-    );
-    let reader = open_reader(
-        &path,
-        &temporary.path().join("secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )?;
-    assert!(
-        reader
-            .as_ref()
-            .err()
-            .is_some_and(CanonicalStoreError::awaits_schema_admission)
-    );
-    assert_eq!(
-        disposition(reader)?,
-        Disposition::Wait(ReasonCode::MigrationInProgress)
-    );
-    assert_eq!(snapshot(&path)?, before);
-
-    // Lineage and network still come first.
-    let foreign = fixture(
-        &temporary.path().join("foreign"),
-        &damaged(header(
-            StoreIdentity::Canonical,
-            Network::ZcashRegtest,
-            1,
-            1,
-        )?),
-    )?;
-    assert_eq!(
-        disposition(open_writer(
-            &foreign,
-            &activations,
-            CanonicalSchemaAdmission::CandidateV1
-        )?)?,
-        Disposition::Refuse(RefusalReason::ChainEpochNetworkMismatch {
-            found: Network::ZcashRegtest,
-        })
-    );
-    Ok(())
-}
-
-#[test]
-fn a_newer_compatible_header_opens_unchanged_but_added_families_are_refused() -> TestResult {
-    let temporary = TempDir::new()?;
-    let activations = activations()?;
-    let newer = fixture(
-        &temporary.path().join("newer"),
-        &Additions {
-            records: vec![(STORE_HEADER_KEY, canonical_header(2, 1)?)],
-            family: None,
-        },
-    )?;
-    let header_before = read_header(&newer)?;
-    let revised = with_future_activation(&activations)?;
-    let writer = open_writer(&newer, &revised, CanonicalSchemaAdmission::CandidateV1)??;
-    let admitted = writer.admitted_schema().ok_or("candidate admission")?;
-    assert!(admitted.has_newer_additions());
-    let reader = open_reader(
-        &newer,
-        &temporary.path().join("newer-secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )??;
-    assert_eq!(reader.admitted_schema(), Some(admitted));
-    drop(reader);
-    drop(writer);
-    assert_eq!(read_header(&newer)?, header_before);
-
-    // A family a newer schema added is one this binary cannot open, so both
-    // roles refuse the store before they open it.
-    let added = fixture(
-        &temporary.path().join("added"),
-        &Additions {
-            records: vec![(STORE_HEADER_KEY, canonical_header(2, 1)?)],
-            family: Some("added_by_schema_two"),
-        },
-    )?;
-    let before = snapshot(&added)?;
-    for outcome in [
-        open_writer(&added, &activations, CanonicalSchemaAdmission::CandidateV1)?.err(),
-        open_reader(
-            &added,
-            &temporary.path().join("added-secondary"),
-            CanonicalSchemaAdmission::CandidateV1,
-        )?
-        .err(),
-    ] {
-        assert!(
-            matches!(&outcome, Some(CanonicalStoreError::AdmissionRefused { reason, .. })
-                if reason.contains("added_by_schema_two")),
-            "{outcome:?}"
-        );
-    }
-    assert_eq!(snapshot(&added)?, before);
-    Ok(())
-}
-
-#[test]
-fn only_one_candidate_writer_opens_while_readers_still_do() -> TestResult {
-    let temporary = TempDir::new()?;
-    let path = candidate(&temporary.path().join("canonical"))?;
-    let activations = activations()?;
-    let first = open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1)??;
-    // The second writer's preflight admits the header beside the live
-    // writer; the primary lock then refuses it.
-    let second = open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1)?;
-    assert!(
-        matches!(
-            &second,
-            Err(CanonicalStoreError::RocksDbOperation {
-                operation: "open ready",
-                ..
-            })
-        ),
-        "{:?}",
-        second.err()
-    );
-    let reader = open_reader(
-        &path,
-        &temporary.path().join("secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )??;
-    assert_eq!(reader.event_fence(), first.event_fence());
-    Ok(())
-}
-
-#[test]
-fn opened_handles_assess_the_header_again_instead_of_trusting_the_path() -> TestResult {
-    let temporary = TempDir::new()?;
-    let path = candidate(&temporary.path().join("canonical"))?;
-    let activations = activations()?;
-    let writer = open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1)??;
-    let admitted = writer.admitted_schema().ok_or("candidate admission")?;
-    let mut reader = open_reader(
-        &path,
-        &temporary.path().join("secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )??;
-
-    // An unfinished step appears after both admitted the store.
-    let recorded = journal(1, 2, 1)?;
-    writer
-        .bounded_open
-        .db
-        .put(MIGRATION_JOURNAL_KEY, encode_journal(recorded))?;
-    assert_eq!(
-        disposition::<()>(recheck_opened_schema(
-            &writer.bounded_open.db,
-            &path,
-            NETWORK,
-            admitted,
-            OpenedSchemaCheck::Writer,
-        ))?,
-        Disposition::Refuse(RefusalReason::MigrationInProgress {
-            cause: JournalConflict::UnknownStep,
-            journal: Some(recorded),
-        })
-    );
-    // The serving reader sees it only through its own handle's catch-up,
-    // and waits; a RocksDB journal is never an online step.
-    let fence = reader.event_fence();
-    let caught_up = reader.try_catch_up();
-    assert!(
-        caught_up
-            .as_ref()
-            .err()
-            .is_some_and(CanonicalStoreError::awaits_schema_admission)
-    );
-    assert_eq!(
-        disposition(caught_up)?,
-        Disposition::Wait(ReasonCode::MigrationInProgress)
-    );
-    // The failed catch-up keeps the admitted fence, drops the cached
-    // unsettled view, and admits nothing on its strength: the next catch-up
-    // assesses the header again.
-    assert_eq!(reader.event_fence(), fence);
-    assert!(reader.live_tail_cache().is_none());
-    assert_eq!(
-        disposition(reader.try_catch_up())?,
-        Disposition::Wait(ReasonCode::MigrationInProgress)
-    );
-    assert_eq!(
-        disposition(open_reader(
-            &path,
-            &temporary.path().join("late-secondary"),
-            CanonicalSchemaAdmission::CandidateV1
-        )?)?,
-        Disposition::Wait(ReasonCode::MigrationInProgress)
-    );
-
-    // Once the step is gone, the same reader catches up again.
-    writer.bounded_open.db.delete(MIGRATION_JOURNAL_KEY)?;
-    reader.try_catch_up()?;
-
-    // A header the reader was not admitted at refuses its catch-up, even
-    // one that still admits the binary.
-    writer
-        .bounded_open
-        .db
-        .put(STORE_HEADER_KEY, canonical_header(2, 1)?)?;
-    let changed = reader.try_catch_up();
-    assert!(
-        matches!(&changed, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
-            if reason.contains("store header changed")),
-        "{:?}",
-        changed.err()
-    );
-    Ok(())
-}
-
-#[test]
-fn a_live_tail_reopen_keeps_the_admitted_header_or_refuses() -> TestResult {
-    let temporary = TempDir::new()?;
-    let path = candidate(&temporary.path().join("canonical"))?;
-    let activations = activations()?;
-    let writer = open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1)??;
-    let admitted = writer.admitted_schema().ok_or("candidate admission")?;
-    let mut reader = open_reader(
-        &path,
-        &temporary.path().join("secondary"),
-        CanonicalSchemaAdmission::CandidateV1,
-    )??;
-    let fence = reader.event_fence();
-    let height = fence.visible_tip().height;
-
-    // Under the same header, the recovery open replaces the reader.
-    reader.reopen_after_missing_live_tail(height)?;
-    assert_eq!(reader.admitted_schema(), Some(admitted));
-    assert_eq!(reader.event_fence(), fence);
-
-    // A different header, even one that still admits the binary, is a
-    // different admission: the fresh handle would admit it on its own, so
-    // the recovery must refuse to replace the reader with it.
-    writer
-        .bounded_open
-        .db
-        .put(STORE_HEADER_KEY, canonical_header(2, 1)?)?;
-    writer.bounded_open.db.flush()?;
-    // The flush can schedule a background compaction that appends to the
-    // manifest after `flush` returns, and an open that overlaps it reports
-    // the store changed instead of assessing the header. Closing the writer
-    // waits for that work, so the reopen reads one settled store.
-    drop(writer);
-    let reopened = reader.reopen_after_missing_live_tail(height);
-    assert!(
-        matches!(&reopened, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
-            if reason.contains("store header changed")),
-        "{:?}",
-        reopened.err()
-    );
-    // The refused reader keeps its admission and fence, serves no cached
-    // unsettled view, and its next catch-up assesses the header again.
-    assert_eq!(reader.admitted_schema(), Some(admitted));
-    assert_eq!(reader.event_fence(), fence);
-    assert!(reader.live_tail_cache().is_none());
-    let caught_up = reader.try_catch_up();
-    assert!(
-        matches!(&caught_up, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
-            if reason.contains("store header changed")),
-        "{:?}",
-        caught_up.err()
-    );
-    Ok(())
-}
-
-/// What another actor writes between a candidate open's path preflight and
-/// its own handle.
-///
-/// It adds a `store_control` no decoder accepts and a family no layout
-/// explains, so an open that decodes control or lists families before it
-/// assesses its handle fails differently.
-fn changed_after_preflight(
-    header: Vec<u8>,
-    journal: Option<MigrationJournal>,
-) -> Vec<(&'static [u8], Vec<u8>)> {
-    let mut records = vec![
-        (STORE_HEADER_KEY, header),
-        (STORE_CONTROL_KEY, b"not a control record".to_vec()),
-    ];
-    if let Some(journal) = journal {
-        records.push((MIGRATION_JOURNAL_KEY, encode_journal(journal)));
-    }
-    records
-}
-
-/// Opens the candidate store at `path` with `open` while the seam writes
-/// `records` after the preflight, and returns the outcome with whether the
-/// store's files then still match what the seam left.
-fn open_changed_after_preflight<T>(
-    path: &Path,
-    records: Vec<(&'static [u8], Vec<u8>)>,
-    open: impl FnOnce() -> TestResult<Result<T, CanonicalStoreError>>,
-) -> TestResult<(Result<T, CanonicalStoreError>, bool)> {
-    let left: Rc<RefCell<Option<TestResult<Snapshot>>>> = Rc::default();
-    let seam = Rc::clone(&left);
-    after_preflight::set(move |preflighted| {
-        let changed = write_additions(
-            preflighted,
-            &Additions {
-                records,
-                family: Some("unexplained_family"),
-            },
-        )
-        .and_then(|()| snapshot(preflighted));
-        *seam.borrow_mut() = Some(changed);
-    });
-    let outcome = open()?;
-    let left = left
-        .borrow_mut()
-        .take()
-        .ok_or("the open never reached the seam")??;
-    Ok((outcome, snapshot(path)? == left))
-}
-
-#[test]
-fn a_change_after_preflight_is_refused_through_the_open_handle_before_control() -> TestResult {
-    let temporary = TempDir::new()?;
-    let activations = activations()?;
-    let recorded = journal(1, 2, 1)?;
-
-    // An unfinished step: the writer refuses it and a reader waits.
-    let path = candidate(&temporary.path().join("journal-writer"))?;
-    let (writer, unchanged) = open_changed_after_preflight(
-        &path,
-        changed_after_preflight(canonical_header(1, 1)?, Some(recorded)),
-        || open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1),
-    )?;
-    assert_eq!(
-        disposition(writer)?,
-        Disposition::Refuse(RefusalReason::MigrationInProgress {
-            cause: JournalConflict::UnknownStep,
-            journal: Some(recorded),
-        })
-    );
-    assert!(unchanged, "the writer opened the store writable");
-
-    let path = candidate(&temporary.path().join("journal-reader"))?;
-    let secondary = temporary.path().join("journal-secondary");
-    let (reader, unchanged) = open_changed_after_preflight(
-        &path,
-        changed_after_preflight(canonical_header(1, 1)?, Some(recorded)),
-        || open_reader(&path, &secondary, CanonicalSchemaAdmission::CandidateV1),
-    )?;
-    assert_eq!(
-        disposition(reader)?,
-        Disposition::Wait(ReasonCode::MigrationInProgress)
-    );
-    assert!(unchanged, "the reader changed the store");
-
-    // A different header, even one that still admits the binary.
-    let path = candidate(&temporary.path().join("header-writer"))?;
-    let (writer, unchanged) = open_changed_after_preflight(
-        &path,
-        changed_after_preflight(canonical_header(2, 1)?, None),
-        || open_writer(&path, &activations, CanonicalSchemaAdmission::CandidateV1),
-    )?;
-    assert!(
-        matches!(&writer, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
-            if reason.contains("store header changed")),
-        "{:?}",
-        writer.err()
-    );
-    assert!(unchanged, "the writer opened the store writable");
-
-    let path = candidate(&temporary.path().join("header-reader"))?;
-    let secondary = temporary.path().join("header-secondary");
-    let (reader, unchanged) = open_changed_after_preflight(
-        &path,
-        changed_after_preflight(canonical_header(2, 1)?, None),
-        || open_reader(&path, &secondary, CanonicalSchemaAdmission::CandidateV1),
-    )?;
-    assert!(
-        matches!(&reader, Err(CanonicalStoreError::AdmissionRefused { reason, .. })
-            if reason.contains("store header changed")),
-        "{:?}",
-        reader.err()
-    );
-    assert!(unchanged, "the reader changed the store");
-    Ok(())
+    drop(publish(load(child.store_path(), CandidateV1)?)?);
+    Err("the crash point did not abort".into())
 }

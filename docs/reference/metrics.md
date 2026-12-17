@@ -910,7 +910,6 @@ the full set.
 | Event | Runtime | Meaning |
 | --- | --- | --- |
 | `rocksdb_direct_io_open_failed` | All store runtimes | The direct I/O open failed. The `error` field holds the RocksDB error, and the process retries with buffered I/O. |
-| `rocksdb_direct_io_unsupported` | None in 0.x: only the internal candidate canonical builder, which no runtime selects | Before creating a fresh store, the filesystem refused an `O_DIRECT` open of a check file, so the store is created with buffered I/O. The `error` field holds the refusal. |
 | `rocksdb_io_mode` | All store runtimes | A successful open resolved to `mode=direct` or `mode=buffered`. |
 | `canonical_store_admission_timed` | All runtimes that open the canonical store | A canonical store was admitted. The fields break its wall time into phases, as [Canonical store admission](#canonical-store-admission) describes. |
 | `ingest_started` | ingest | Ingest entered runtime startup before loading configuration. |

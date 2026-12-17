@@ -178,7 +178,6 @@ pub use store::{
     MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT, MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
     MATERIALIZED_VIEW_STORE_SUBDIR, MaterializedViewCoverage, MaterializedViewCursorEntry,
     MaterializedViewRead, MaterializedViewReplayStop, MaterializedViewReplayStopWatch,
-    MaterializedViewSchemaEntry, MaterializedViewSchemaInventory, MaterializedViewSchemaState,
     MaterializedViewState, MaterializedViewStore, MaterializedViewStoreOptions,
     MaterializedViewStoreReadSnapshot, MaterializedViewStoreTable, MaterializedViewTransitionPhase,
     MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,

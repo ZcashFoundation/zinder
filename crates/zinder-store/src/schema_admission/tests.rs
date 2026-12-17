@@ -12,18 +12,20 @@ use crate::schema_admission::{
     ReplacementRequest, RequestDefect, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment,
     SchemaSupport, SchemaVersion, SchemaWork, SourceBinding, SourceEvidence, SourceStanding,
     StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
-    StoreObservation, UpgradePlan,
+    StoreObservation, TransitionProgress, UpgradePlan,
 };
 
 mod actor_inputs;
 mod defective_headers;
 mod off_branch_fence;
 mod owner_handoff;
+mod published_floor;
 mod rebuild_triggers;
 mod replay_health;
 mod request_target;
 mod source_evidence;
 mod source_history;
+mod view_transition;
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -2839,6 +2841,41 @@ fn evidence(
     }))
 }
 
+/// Verified evidence for a stage that applied through `applied`, beside a
+/// READY active generation that applied through event 9, both reporting
+/// finished transitions.
+///
+/// A level verified cursor places a wallet stage alone, but a
+/// materialized-view stage only with this proof, so it is the current
+/// evidence every identity shares.
+fn finished_evidence(
+    binding: SourceBinding,
+    applied: u64,
+    oldest_retained: u64,
+) -> TestResult<SourceEvidence> {
+    let floor = NonZeroU64::new(oldest_retained).ok_or("a source retains a nonzero floor")?;
+    Ok(
+        SourceEvidence::new(CursorHistory::Verified, binding, applied, floor)
+            .with_transition_progress(TransitionProgress::Finished)
+            .with_active_cursor(
+                ActiveCursor::new(CursorHistory::Verified, 9)
+                    .with_transition_progress(TransitionProgress::Finished),
+            ),
+    )
+}
+
+/// `evidence` as an engine of `identity` reports it for a finished stage.
+///
+/// A materialized-view engine read no transition record and says so, while
+/// a wallet engine reports no progress at all.
+fn reported_by(identity: StoreIdentity, evidence: SourceEvidence) -> SourceEvidence {
+    if matches!(identity, StoreIdentity::MaterializedViews) {
+        evidence.with_transition_progress(TransitionProgress::Finished)
+    } else {
+        evidence
+    }
+}
+
 /// Source evidence whose stage cursor has `history`, and is otherwise
 /// current beside a READY active generation that applied through event 9.
 fn evidence_with_history(history: CursorHistory) -> TestResult<SourceEvidence> {
@@ -2885,7 +2922,7 @@ fn rocksdb_finishes_an_interrupted_promotion_without_rebuilding() -> TestResult 
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let staged = header(identity, 2, 2)?;
-        let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
+        let current = finished_evidence(SourceBinding::Matches, 9, 1)?;
         for active_generation in [ready(active), unfinished(active)] {
             let pair = StoreObservation::from(active_generation)
                 .with_staged_generation(ready(staged))
@@ -3836,11 +3873,10 @@ fn a_blocked_ready_stage_reports_its_standing_and_refuses_every_actor() -> TestR
         let pair = StoreObservation::new(StoreContents::Header(header(identity, 1, 1)?))
             .with_staged_generation(ready(staged));
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
-        let current = context.assess(pair.with_staged_source_evidence(evidence(
+        let current = context.assess(pair.with_staged_source_evidence(finished_evidence(
             SourceBinding::Matches,
             9,
             1,
-            Some(9),
         )?));
         assert!(
             json(&current)?.contains(r#""work":"promote_derived","#),

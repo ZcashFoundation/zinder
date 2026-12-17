@@ -12,10 +12,10 @@ use zinder_core::{
     NetworkUpgradeActivations, NetworkUpgradeActivationsFingerprint,
 };
 
-use crate::schema_admission::{AdmissionRole, AdmittedSchema};
 use crate::{
     BoundedRocksDbOpen, RawBlobRetention, RocksDbInstanceMemory, RocksDbIoMode,
     RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceBudget, StoreRole, open_bounded_rocksdb,
+    schema_admission::{AdmissionRole, AdmittedSchema},
 };
 
 use super::{
@@ -40,10 +40,10 @@ use super::{
     replay_tail::AuthenticatedReplayTail,
     rocksdb::{
         CanonicalStoreAdmissionExpectation, StoredDataAdmission,
-        canonical_column_family_descriptors, read_admitted_schedule,
+        canonical_column_family_descriptors, canonical_store_path, read_admitted_schedule,
         validate_canonical_column_families, validate_open_store_control,
     },
-    schema_open::{CandidateAdmission, OpenedSchemaCheck, recheck_opened_schema},
+    schema_open::{CanonicalSchemaAdmission, OpenedSchemaCheck},
     settled_segments::{
         SettledSegmentsError, VerifiedDir,
         cache::SettledSegmentReaderCache,
@@ -93,6 +93,8 @@ pub struct RocksDbCanonicalSecondary {
     pub(super) bounded_open: BoundedRocksDbOpen,
     open_settings: Box<SecondaryOpenSettings>,
     pub(super) expectation: CanonicalStoreAdmissionExpectation,
+    /// The header this reader was admitted with, or `None` for a 0.x store.
+    pub(super) admitted_schema: Option<AdmittedSchema>,
     pub(super) build_plan: super::CanonicalStoreBuildPlan,
     history_predecessor_digest: [u8; 32],
     pub(super) ready_evidence: CanonicalStoreReadyEvidence,
@@ -108,10 +110,6 @@ pub struct RocksDbCanonicalSecondary {
     /// Stamp of the segments manifest last checked against the index. A
     /// catch-up parses the manifest again only when its stamp changes.
     witnessed_manifest: Option<FileStamp>,
-    /// The header the candidate 1.x admission opened, which every catch-up
-    /// assesses again before it reads `store_control`, or `None` for a store
-    /// the 0.x rule admitted.
-    admitted_schema: Option<AdmittedSchema>,
 }
 
 struct SecondaryOpenSettings {
@@ -130,12 +128,6 @@ struct SecondaryReadCaches {
 impl RocksDbCanonicalSecondary {
     fn primary_path(&self) -> &Path {
         &self.open_settings.primary_path
-    }
-
-    /// Returns the header the candidate 1.x admission opened.
-    #[cfg(all(test, unix))]
-    pub(super) const fn admitted_schema(&self) -> Option<AdmittedSchema> {
-        self.admitted_schema
     }
 
     /// Returns the writer-admitted schedule revision observed at the last
@@ -171,7 +163,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        Self::open_ready_admitting(
+        let (mut secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::from_activations(
@@ -180,33 +172,6 @@ impl RocksDbCanonicalSecondary {
                 expected_reorg_policy,
             ),
             resources.into(),
-        )
-    }
-
-    /// Opens a secondary like [`Self::open_ready`] or
-    /// [`Self::open_ready_adopting_writer_schedule`], admitting the store's
-    /// schema under the rule `expectation` carries.
-    ///
-    /// [`CandidateV1`](super::schema_open::CanonicalSchemaAdmission::CandidateV1)
-    /// assesses the frozen header, journal, network, and floor at the primary
-    /// path before any family metadata is listed, and keeps the inventory it
-    /// verified instead of listing the families again. It assesses the header
-    /// again through the secondary handle after its first catch-up and after
-    /// every later catch-up, before `store_control` is read through it. A
-    /// reader that another actor's pending work will admit, including a
-    /// primary path where nothing exists yet, gets an error for which
-    /// [`CanonicalStoreError::awaits_schema_admission`] is `true`.
-    pub(super) fn open_ready_admitting(
-        primary_path: &Path,
-        secondary_path: &Path,
-        expectation: &CanonicalStoreAdmissionExpectation,
-        resources: RocksDbOpenResources,
-    ) -> Result<Self, CanonicalStoreError> {
-        let (mut secondary, admission) = Self::open_ready_with_expectation(
-            primary_path,
-            secondary_path,
-            expectation,
-            resources,
             canonical_column_family_descriptors,
         )?;
         secondary.commit_admission(StoreRole::CanonicalSecondary, &admission, true);
@@ -229,7 +194,7 @@ impl RocksDbCanonicalSecondary {
         expected_reorg_policy: super::CanonicalReorgPolicy,
         resources: impl Into<RocksDbOpenResources>,
     ) -> Result<Self, CanonicalStoreError> {
-        Self::open_ready_admitting(
+        let (mut secondary, admission) = Self::open_ready_with_expectation(
             primary_path.as_ref(),
             secondary_path.as_ref(),
             &CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
@@ -238,7 +203,10 @@ impl RocksDbCanonicalSecondary {
                 expected_reorg_policy,
             ),
             resources.into(),
-        )
+            canonical_column_family_descriptors,
+        )?;
+        secondary.commit_admission(StoreRole::CanonicalSecondary, &admission, true);
+        Ok(secondary)
     }
 
     #[allow(
@@ -256,23 +224,15 @@ impl RocksDbCanonicalSecondary {
         resources
             .validate()
             .map_err(|reason| CanonicalStoreError::InvalidResourceBudget { reason })?;
-        let rule = expectation.schema_admission();
-        let primary_path =
-            rule.resolve_store_path(primary_path, expectation.network(), AdmissionRole::Reader)?;
+        let admitted_schema = expectation.admit_schema(primary_path, AdmissionRole::Reader)?;
+        let primary_path = canonical_store_path(primary_path)?;
         if secondary_path == primary_path {
             return Err(CanonicalStoreError::admission(
                 &primary_path,
                 "secondary metadata path must differ from the canonical primary path",
             ));
         }
-        let candidate =
-            rule.admit_path(&primary_path, expectation.network(), AdmissionRole::Reader)?;
-        let admitted_schema = candidate.as_ref().map(CandidateAdmission::schema);
-        // The candidate already verified the exact inventory through the
-        // probe's guards; the handle's families are checked again below.
-        if candidate.is_none() {
-            require_exact_primary_column_family_metadata(&primary_path, &resources)?;
-        }
+        require_exact_primary_column_family_metadata(&primary_path, &resources)?;
         // Read before the handle opens, so every stride the manifest names
         // is durable in the index this handle catches up to.
         let witness = SealedStrideWitness::read(&primary_path);
@@ -296,15 +256,11 @@ impl RocksDbCanonicalSecondary {
                 source,
             })?;
         admission.mark(AdmissionPhase::Open);
-        if let Some(admitted) = admitted_schema {
-            recheck_opened_schema(
-                &bounded_open.db,
-                &primary_path,
-                expectation.network(),
-                admitted,
-                OpenedSchemaCheck::OpeningReader,
-            )?;
-        }
+        expectation.recheck_schema(
+            &primary_path,
+            admitted_schema,
+            OpenedSchemaCheck::OpeningReader,
+        )?;
         let opened_control =
             validate_open_store_control(&bounded_open.db, &primary_path, expectation)?;
         validate_exact_column_families(&primary_path, &mut bounded_open.db.cf_names())?;
@@ -357,7 +313,6 @@ impl RocksDbCanonicalSecondary {
             &opened_control.build_plan,
             reorg_policy,
             &ready_evidence,
-            expectation.schema_admission(),
         )?;
         admission.mark(AdmissionPhase::ReadyPublication);
         let activation_schedule =
@@ -381,7 +336,8 @@ impl RocksDbCanonicalSecondary {
                 &opened_control.build_plan,
                 reorg_policy,
             )
-            .admitting_schema(expectation.schema_admission()),
+            .admitting_schema(CanonicalSchemaAdmission::of(admitted_schema)),
+            admitted_schema,
             history_predecessor_digest: opened_control.build_plan.history_predecessor_digest(),
             build_plan: opened_control.build_plan,
             ready_evidence,
@@ -402,18 +358,14 @@ impl RocksDbCanonicalSecondary {
             sealed_segment_ends: segment_ends(&sealed_segments),
             sealed_segments,
             witnessed_manifest: witness.stamp(),
-            admitted_schema,
         };
         Ok((secondary, admission))
     }
 
     /// Reopens a live follower after an admitted replay height was missing.
     ///
-    /// The fresh handle must admit READY for the same store, at the same
-    /// header a candidate 1.x admission opened, and retain the previous
-    /// fence exactly, either as READY or in its event history. A refused
-    /// reopen leaves this reader at its admitted fence without its cached
-    /// unsettled view.
+    /// The fresh handle must admit READY for the same store and retain the
+    /// previous fence exactly, either as READY or in its event history.
     /// After verifying any external writer attestation, the caller can retry
     /// its original replay operation once. Any further error ends that operation.
     pub fn reopen_after_missing_live_tail(
@@ -488,21 +440,8 @@ impl RocksDbCanonicalSecondary {
         fresh: &Self,
         before: CanonicalEventFence,
     ) -> Result<(), CanonicalStoreError> {
-        // The fresh handle admits whatever header it finds, including a
-        // different one that still admits the binary. A reopen replaces this
-        // reader only at the header it was admitted at, as a catch-up does;
-        // a 0.x reader has none on either side.
-        if fresh.admitted_schema != self.admitted_schema {
-            return Err(CanonicalStoreError::admission(
-                self.primary_path(),
-                format!(
-                    "store header changed from {} to {} during secondary reopen",
-                    describe_admitted_header(self.admitted_schema),
-                    describe_admitted_header(fresh.admitted_schema),
-                ),
-            ));
-        }
-        if fresh.build_plan != self.build_plan
+        if fresh.admitted_schema != self.admitted_schema
+            || fresh.build_plan != self.build_plan
             || fresh.cursor_auth_key != self.cursor_auth_key
             || fresh.ready_evidence.construction_manifest_version
                 != self.ready_evidence.construction_manifest_version
@@ -702,21 +641,6 @@ impl RocksDbCanonicalSecondary {
         outcome.map(|(outcome, _)| outcome)
     }
 
-    /// Assesses the admitted header again through this handle after a
-    /// catch-up, before `store_control` is read through it.
-    fn recheck_serving_schema(&self) -> Result<(), CanonicalStoreError> {
-        let Some(admitted) = self.admitted_schema else {
-            return Ok(());
-        };
-        recheck_opened_schema(
-            &self.bounded_open.db,
-            self.primary_path(),
-            self.build_plan.network(),
-            admitted,
-            OpenedSchemaCheck::ServingReader,
-        )
-    }
-
     fn catch_up_inner(
         &mut self,
         role: StoreRole,
@@ -736,7 +660,11 @@ impl RocksDbCanonicalSecondary {
                 operation: "canonical secondary catch-up",
                 source,
             })?;
-        self.recheck_serving_schema()?;
+        self.expectation.recheck_schema(
+            self.primary_path(),
+            self.admitted_schema,
+            OpenedSchemaCheck::ServingReader,
+        )?;
         let opened_control = validate_open_store_control(
             &self.bounded_open.db,
             self.primary_path(),
@@ -1387,20 +1315,6 @@ fn live_tail_cache_bounds(
         settled: evidence.sequence_checkpoint.through().height,
         visible: evidence.visible_tip.height,
     }
-}
-
-/// Names the header a candidate admission opened, or the 0.x rule.
-fn describe_admitted_header(admitted: Option<AdmittedSchema>) -> String {
-    admitted.map_or_else(
-        || "the 0.x admission".to_owned(),
-        |admitted| {
-            format!(
-                "schema {} floor {}",
-                admitted.store().schema(),
-                admitted.store().compat_floor()
-            )
-        },
-    )
 }
 
 fn require_exact_primary_column_family_metadata(

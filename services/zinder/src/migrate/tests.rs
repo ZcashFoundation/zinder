@@ -463,6 +463,16 @@ fn ready_stage_without_evidence_is_validated_before_any_switch() -> TestResult {
     )
 }
 
+/// The `current` standing, which a materialized-view stage reaches only on
+/// its own finished transition and, at or past the active cursor, proof of
+/// the active generation's published position.
+const CURRENT: &str = "standing current: verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; a materialized-view stage, whose rows can lead its cursor, also finished its own transition, and level with or past a verified active cursor needs the active generation's finished transition, a published position compared at or ahead, or the source's tip when the active fence left the source's branch; the writer revalidates it under exclusivity before any switch";
+
+/// The `behind_active` standing, which an explicit `behind` fence order and
+/// a materialized-view active generation partway through a transition also
+/// reach.
+const BEHIND_ACTIVE: &str = "standing behind_active: behind the active generation by its cursor or published position, or level with a materialized-view active generation partway through a transition, so the writer catches it up before any switch";
+
 #[test]
 fn current_stage_is_promoted_without_rebuilding() -> TestResult {
     let observation = interrupted_promotion(RebuildState::Absent)?
@@ -470,7 +480,9 @@ fn current_stage_is_promoted_without_rebuilding() -> TestResult {
     let renderings = render(&finishing_binary()?, observation)?;
     require_in_both(
         &renderings,
-        "Evidence:    cursor verified in the serving history, fence and replay contract match the source, applied source event 42, source retains events from 30, source tip committed by event unknown; active generation cursor verified in the serving history, applied event 40 of the history that numbered it, fence order not observed; standing current: verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; the writer revalidates it under exclusivity before any switch",
+        &format!(
+            "Evidence:    cursor verified in the serving history, fence and replay contract match the source, applied source event 42, source retains events from 30, source tip committed by event unknown; active generation cursor verified in the serving history, applied event 40 of the history that numbered it, fence order not observed; {CURRENT}"
+        ),
     )?;
     require_in_both(
         &renderings,
@@ -499,7 +511,9 @@ fn stage_behind_the_active_generation_is_caught_up_first() -> TestResult {
     let renderings = render(&finishing_binary()?, observation)?;
     require_in_both(
         &renderings,
-        "Evidence:    cursor verified in the serving history, fence and replay contract match the source, applied source event 35, source retains events from 30, source tip committed by event unknown; active generation cursor verified in the serving history, applied event 40 of the history that numbered it, fence order not observed; standing behind_active: behind the active generation, so the writer catches it up before any switch",
+        &format!(
+            "Evidence:    cursor verified in the serving history, fence and replay contract match the source, applied source event 35, source retains events from 30, source tip committed by event unknown; active generation cursor verified in the serving history, applied event 40 of the history that numbered it, fence order not observed; {BEHIND_ACTIVE}"
+        ),
     )?;
     require_in_both(
         &renderings,
@@ -1033,14 +1047,21 @@ fn trigger_beside_an_unusable_newer_stage_requests_the_stage() -> TestResult {
     )?;
     require_in_both(
         &renderings,
-        "Proposed:    not yet recorded; the derived writer's request asks the schema owner to stage a fresh generation at schema 2 and the compatibility floor that schema's writer declares in place of the staged one; staged generation's standing fence_diverged: its recorded fence left the source's branch and it cannot follow the source back, so a fresh generation replaces it",
+        "Proposed:    not yet recorded; the derived writer's request asks the schema owner to stage a fresh generation at schema 2 in place of the staged one, at the compatibility floor that schema's writer declares, raised to the READY active generation's floor 1 when it declares a lower one; staged generation's standing fence_diverged: its recorded fence left the source's branch and it cannot follow the source back, so a fresh generation replaces it",
     )?;
-    require_in_both(&renderings, PROVISIONAL_TARGET)
+    require_in_both(&renderings, PUBLISHED_PROVISIONAL_TARGET)
 }
 
-/// The target of an older binary blocked on a newer stage's replacement:
-/// only the stage's own writer chooses the replacement's floor.
-const PROVISIONAL_TARGET: &str = "Target:      schema 2, at the compatibility floor that schema's writer declares; the observed stage records floor 1";
+/// The target of an older binary blocked on a newer stage's replacement
+/// beside an unfinished active generation.
+///
+/// Only the stage's own writer chooses the replacement's floor, because an
+/// unpublished floor binds nothing.
+const PROVISIONAL_TARGET: &str = "Target:      schema 2, at the compatibility floor that schema's writer declares; the provisional target and the observed stage record floor 1, which can differ from the floor that writer builds";
+
+/// The same target beside a READY active generation at floor 1, which the
+/// stage's writer never builds below.
+const PUBLISHED_PROVISIONAL_TARGET: &str = "Target:      schema 2, at the compatibility floor that schema's writer declares, raised to the READY active generation's floor 1 when it declares a lower one; the provisional target and the observed stage record floor 1, which can differ from the floor that writer builds";
 
 #[test]
 fn replacement_with_another_floor_is_unusable() -> TestResult {
@@ -1901,7 +1922,7 @@ fn matching_writer_blocked_on_space_names_its_exact_target() -> TestResult {
         "Work:        build a fresh generation at the target beside the active one, discarding any staged store",
     )?;
     require_in_both(&renderings, "Target:      schema 2, compatibility floor 2")?;
-    forbid_text(&renderings, "the observed stage records floor")?;
+    forbid_text(&renderings, "provisional target")?;
     forbid_text(&renderings, "that schema's writer declares")
 }
 
@@ -1917,10 +1938,11 @@ fn older_binary_after_a_recorded_request_names_the_exact_target() -> TestResult 
     };
     let older = postgres_wallet_binary(1, None)?;
 
-    // Before recording, only the stage's own writer chooses the floor.
+    // Before recording, only the stage's own writer chooses the floor, never
+    // below the READY active generation's.
     let renderings = render(&older, observation()?)?;
     require_in_both(&renderings, "Outcome:     blocked (REBUILD_REQUIRED)")?;
-    require_in_both(&renderings, PROVISIONAL_TARGET)?;
+    require_in_both(&renderings, PUBLISHED_PROVISIONAL_TARGET)?;
 
     // Once recorded, the owner stages exactly that target, at floor 2.
     let recorded = || -> TestResult<StoreObservation> {
@@ -1937,7 +1959,7 @@ fn older_binary_after_a_recorded_request_names_the_exact_target() -> TestResult 
         "Work:        provision a staged generation for a rebuild",
     )?;
     require_in_both(&renderings, "Target:      schema 2, compatibility floor 2")?;
-    forbid_text(&renderings, "the observed stage records floor")?;
+    forbid_text(&renderings, "provisional target")?;
     forbid_prefix(&renderings, "Proposed:")?;
 
     // The owner job's view of the same request names the same target.
@@ -2244,3 +2266,6 @@ fn fresh_wallet_build_names_the_wallet_location() -> TestResult {
     }
     Ok(())
 }
+
+mod published_floor;
+mod transition_evidence;

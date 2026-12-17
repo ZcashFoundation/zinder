@@ -20,10 +20,9 @@ use super::{
     },
     rocksdb::{
         CanonicalColumnFamilyOptions, canonical_column_family_descriptors, canonical_store_path,
-        create_fresh_directory, initialize_fresh_candidate_store, initialize_store_identity,
-        validate_resource_budget,
+        create_fresh_directory, initialize_store_identity, validate_resource_budget,
     },
-    schema_open::{CanonicalSchemaAdmission, admit_initialized_schema},
+    schema_open::{CanonicalSchemaAdmission, record_fresh_header},
     subtree_load::{
         CanonicalBuildSubtreeRoot, CanonicalSubtreeRootLoadEvidence,
         load_complete_subtree_root_prefix, load_subtree_roots,
@@ -50,8 +49,7 @@ pub struct RocksDbCanonicalBuilder {
         Option<super::construction_manifest::CanonicalConstructionFamilyEvidence>,
     pub(super) confirmed_source_tip_checkpoint: Option<zinder_core::CommitmentTreeCheckpoint>,
     pub(super) cursor_auth_key: [u8; 32],
-    /// The header a candidate 1.x initialization recorded, which every later
-    /// open of the build checks again, or `None` for a 0.x build.
+    /// The header this build recorded, or `None` for a 0.x build.
     pub(super) admitted_schema: Option<AdmittedSchema>,
 }
 
@@ -74,24 +72,13 @@ impl RocksDbCanonicalBuilder {
         )
     }
 
-    /// Creates a fresh build like [`Self::create_fresh`], initializing the
-    /// store's schema under `schema`.
+    /// Creates a fresh build under an explicit schema rule.
     ///
-    /// [`CanonicalSchemaAdmission::CandidateV1`] first observes `path` and
-    /// proceeds only when the shared decision tells the writer to initialize
-    /// it, which it does only for an empty location. It then creates the
-    /// directory, which an existing directory refuses, so no other build
-    /// creates the same path. It opens one primary handle on the directory's
-    /// canonical path, which creates every column family and holds the
-    /// store's lock until publication drops it, and refuses any entry that
-    /// appeared in the directory before the engine was created there and
-    /// any store that appeared after. Through that handle it writes the
-    /// frozen header in the same synced batch as the BUILDING control
-    /// record, after checking that nothing else was recorded, and admits
-    /// that header before it loads data. Publication checks the header again
-    /// at its reopen and after its READY write. The 1.x startup selects it
-    /// here once the version reset lands.
-    pub(crate) fn create_fresh_admitting(
+    /// Creating the directory fails if it exists, so this build alone owns it
+    /// before `RocksDB` has a lock. The 1.x rule records the header there
+    /// before `RocksDB` creates its first file. A crash before that leaves an
+    /// empty directory, which a later build refuses as not fresh.
+    pub(super) fn create_fresh_admitting(
         path: &std::path::Path,
         build_plan: CanonicalStoreBuildPlan,
         resource_budget: RocksDbResourceBudget,
@@ -102,38 +89,23 @@ impl RocksDbCanonicalBuilder {
         let mut cursor_auth_key = [0; 32];
         getrandom::fill(&mut cursor_auth_key)
             .map_err(|source| CanonicalStoreError::EntropyUnavailable { source })?;
-        let header = schema.admit_fresh_location(path, network)?;
+        let header = schema.admit_fresh(path, network)?;
         create_fresh_directory(path)?;
         let store_path = canonical_store_path(path)?;
-        let (bounded_open, admitted_schema) = match header {
-            None => {
-                initialize_store_identity(path, &build_plan, cursor_auth_key, resource_budget)?;
-                super::crash_point("canonical.builder.after_identity");
-                let bounded_open = open_bounded_rocksdb(
-                    RocksDbOpenRole::Primary { path },
-                    resource_budget,
-                    canonical_column_family_descriptors,
-                )
-                .map_err(|source| CanonicalStoreError::RocksDbOperation {
-                    operation: "create builder",
-                    source,
-                })?;
-                (bounded_open, None)
-            }
-            Some(header) => {
-                let bounded_open = initialize_fresh_candidate_store(
-                    &store_path,
-                    &build_plan,
-                    cursor_auth_key,
-                    resource_budget,
-                    header,
-                )?;
-                super::crash_point("canonical.builder.after_identity");
-                let admitted =
-                    admit_initialized_schema(&bounded_open.db, &store_path, network, header)?;
-                (bounded_open, Some(admitted))
-            }
-        };
+        let admitted_schema = header
+            .map(|header| record_fresh_header(&store_path, network, header))
+            .transpose()?;
+        super::crash_point("canonical.builder.after_header");
+        initialize_store_identity(path, &build_plan, cursor_auth_key, resource_budget)?;
+        let bounded_open = open_bounded_rocksdb(
+            RocksDbOpenRole::Primary { path },
+            resource_budget,
+            canonical_column_family_descriptors,
+        )
+        .map_err(|source| CanonicalStoreError::RocksDbOperation {
+            operation: "create builder",
+            source,
+        })?;
         Ok(Self {
             store_path,
             bounded_open,

@@ -242,7 +242,7 @@ fn a_ready_same_schema_stage_switches_only_on_evidence() -> TestResult {
             (
                 (
                     ready(active),
-                    Some(evidence(SourceBinding::Matches, 9, 1, Some(9))?),
+                    Some(finished_evidence(SourceBinding::Matches, 9, 1)?),
                 ),
                 SchemaWork::PromoteDerived(active),
             ),

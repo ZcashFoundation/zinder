@@ -2410,62 +2410,43 @@ fn published_chain_store(
     settled_height: BlockHeight,
     chain: PublishedChain,
 ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
-    let fork_tag = chain.fork_tag;
-    let builder = loaded_chain_build(
-        path,
-        reorg_window,
-        build_tip_height,
-        chain,
-        CanonicalSchemaAdmission::ZeroX,
-    )?;
+    let settled_hash = fork_block_hash(settled_height.value(), chain.fork_tag)?;
+    let schema = CanonicalSchemaAdmission::ZeroX;
+    publish_loaded_build(
+        loaded_chain_build(path, reorg_window, build_tip_height, chain, schema)?,
+        BlockId::new(settled_height, BlockHash::from_bytes(settled_hash)),
+    )
+}
+
+/// Publishes a loaded build whose chain is settled through `settled`.
+pub(super) fn publish_loaded_build(
+    builder: RocksDbCanonicalBuilder,
+    settled: BlockId,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
     let validated = builder.prepare_cold_certified_publication()?;
-    let publication = validated.prepare_baseline(chain_publication(settled_height, fork_tag)?)?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        settled,
+        UnixTimestampMillis::new(1_750_000_000_001),
+    ))?;
     Ok(validated.publish_baseline(publication)?)
 }
 
-/// Creates a fresh build of the [`published_store`] chain under `schema` and
-/// loads every block, subtree root, and the tip checkpoint, so only its
-/// publication remains.
+/// Loads the [`published_store`] chain into a fresh build under `schema`,
+/// so only its publication remains.
 pub(super) fn loaded_build(
     path: &Path,
     reorg_window: u32,
     build_tip_height: BlockHeight,
     schema: CanonicalSchemaAdmission,
 ) -> Result<RocksDbCanonicalBuilder, Box<dyn std::error::Error>> {
-    loaded_chain_build(
-        path,
-        reorg_window,
-        build_tip_height,
-        PublishedChain {
-            raw_blob_retention: RawBlobRetention::All,
-            fork_tag: 0,
-            note_commitments: false,
-            history_floor: None,
-            edit_block: None,
-        },
-        schema,
-    )
-}
-
-/// The baseline publication of the [`published_store`] chain settled at
-/// `settled_height`.
-pub(super) fn baseline_publication(
-    settled_height: BlockHeight,
-) -> Result<CanonicalBaselinePublication, Box<dyn std::error::Error>> {
-    chain_publication(settled_height, 0)
-}
-
-fn chain_publication(
-    settled_height: BlockHeight,
-    fork_tag: u8,
-) -> Result<CanonicalBaselinePublication, Box<dyn std::error::Error>> {
-    Ok(CanonicalBaselinePublication::new(
-        BlockId::new(
-            settled_height,
-            BlockHash::from_bytes(fork_block_hash(settled_height.value(), fork_tag)?),
-        ),
-        UnixTimestampMillis::new(1_750_000_000_001),
-    ))
+    let chain = PublishedChain {
+        raw_blob_retention: RawBlobRetention::All,
+        fork_tag: 0,
+        note_commitments: false,
+        history_floor: None,
+        edit_block: None,
+    };
+    loaded_chain_build(path, reorg_window, build_tip_height, chain, schema)
 }
 
 fn loaded_chain_build(

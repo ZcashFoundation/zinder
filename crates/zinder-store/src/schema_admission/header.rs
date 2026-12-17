@@ -68,7 +68,7 @@ impl StoreIdentity {
 
     /// Whether the store's writer rebuilds it from other stores instead of
     /// migrating it in place.
-    pub(crate) const fn is_derived(self) -> bool {
+    pub(super) const fn is_derived(self) -> bool {
         match self {
             Self::Canonical => false,
             Self::Wallet | Self::MaterializedViews => true,
@@ -97,6 +97,10 @@ pub enum HeaderDefect {
         /// Bytes found.
         found: usize,
     },
+    /// The bytes do not match the checksum stored with them, so no field can
+    /// be trusted. Only an engine that stores one reports this.
+    #[error("store header does not match its checksum")]
+    ChecksumMismatch,
     /// The identity is empty.
     #[error("store header has no identity")]
     MissingIdentity,
@@ -259,6 +263,19 @@ impl StoreHeader {
     #[must_use]
     pub const fn compat_floor(self) -> SchemaVersion {
         self.compat_floor
+    }
+
+    /// This header with its floor raised to `floor` when that is above its
+    /// own floor and at most its schema, and unchanged otherwise: identity,
+    /// network, and schema always stay.
+    pub(super) fn with_floor_at_least(self, floor: Option<SchemaVersion>) -> Self {
+        match floor {
+            Some(floor) if floor > self.compat_floor && floor <= self.schema => Self {
+                compat_floor: floor,
+                ..self
+            },
+            Some(_) | None => self,
+        }
     }
 
     /// Whether a binary built for `binary_schema` can use the store:

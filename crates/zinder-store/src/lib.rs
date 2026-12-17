@@ -24,13 +24,6 @@ mod positional_source;
 mod proto_codec;
 mod raw_blob_retention;
 mod rocksdb_resource_budget;
-pub mod rocksdb_schema_probe;
-#[cfg(all(test, unix))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe and the family listing on throwaway stores they create"
-)]
-mod rocksdb_schema_probe_guard_tests;
 pub mod schema_admission;
 mod segment_verity;
 mod settled_raw_block_segment;
@@ -38,6 +31,7 @@ mod settled_segment_metrics;
 mod settled_shielded_segment;
 mod settled_supplement_segment;
 mod store_error;
+pub mod store_header_file;
 
 pub use block_hash_index::BlockHashLookup;
 pub use canonical_store::settled_segments::layout::{
@@ -58,12 +52,12 @@ pub use canonical_store::{
     CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence,
     CanonicalReadyStoreSummary, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalReplayRangeScan, CanonicalReplayScan, CanonicalReplaySliceScan,
-    CanonicalReplaySliceSource, CanonicalRetainedEvent, CanonicalSchemaInventory,
-    CanonicalSecondaryCatchupOutcome, CanonicalSequenceCheckpoint, CanonicalStoreBuildError,
-    CanonicalStoreBuildPlan, CanonicalStoreBuildPlanError, CanonicalStoreBuildState,
-    CanonicalStoreDamage, CanonicalStoreDamageSite, CanonicalStoreError,
-    CanonicalStoreReadyEvidence, CanonicalStoreRequirements, CanonicalStoredData,
-    CanonicalStoredSet, CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
+    CanonicalReplaySliceSource, CanonicalRetainedEvent, CanonicalSecondaryCatchupOutcome,
+    CanonicalSequenceCheckpoint, CanonicalStoreBuildError, CanonicalStoreBuildPlan,
+    CanonicalStoreBuildPlanError, CanonicalStoreBuildState, CanonicalStoreDamage,
+    CanonicalStoreDamageSite, CanonicalStoreError, CanonicalStoreReadyEvidence,
+    CanonicalStoreRequirements, CanonicalStoredData, CanonicalStoredSet,
+    CanonicalSubtreeRootLoadCoverage, CanonicalSubtreeRootLoadEvidence,
     ConstructionTreeStateCheckpointPolicy, DEFAULT_CANONICAL_EVENT_RETENTION_MAX_DELETED_EVENTS,
     DEFAULT_CANONICAL_EVENT_RETENTION_MAX_INSPECTED_EVENTS, DEFAULT_REORG_WINDOW_BLOCKS,
     DEFAULT_SETTLED_SEGMENT_BLOCKS, DEFAULT_SPENT_OUTPUT_CACHE_MAX_OUTPUTS,

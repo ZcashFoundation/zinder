@@ -226,11 +226,14 @@ step. It also runs the
 `zinder-bench` and `zinder-postgres` selection through `PgBouncer` on
 PostgreSQL 18 and directly on PostgreSQL 17. A separate PostgreSQL 18
 invocation runs the `zinder-query` regression for tree-state cache reads
-after a reorg.
+after a reorg. Separate PostgreSQL 18 and 17 steps run the standby tests
+below.
 
 To exercise reader admission against a lagging replica, include
 `-p zinder-postgres` and set `ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` to
-the same database on a disposable physical standby. The test pauses and
+the same database on a disposable physical standby. Without the variable
+the standby tests return without checking anything, and an empty value
+fails them. The test pauses and
 resumes WAL replay, so the standby connection must permit both operations.
 The reader refresh test holds a metadata read open while the standby
 replays a reorg window raise. The stale snapshot must return `StoreNotReady`.
@@ -258,14 +261,38 @@ When replay needs that lock, the standby must cancel inspection before
 replay passes the rewrite. Inspection must then return a connection failure,
 or a serialization failure, or read the unfinished step on its one retry.
 It never returns an empty ledger. The test records the replay positions and
-the outcome in the standby's server log:
+the outcome in the standby's server log.
+
+`scripts/run-postgres-standby-replay.sh CONTAINER PORT` runs both tests
+against such a standby that exists only for the run. `CONTAINER` runs the
+official `postgres` image as the primary in
+`ZINDER_TEST_POSTGRES_DATABASE_URL`, and `PORT` is the standby's port inside
+it. Publish that port when you start the container, and point
+`ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL` at it. Before it touches the
+container, the script fails unless both URLs are set without whitespace and
+the `ci-postgres` profile selects exactly the two standby tests. It then
+copies the primary with `pg_basebackup` into `/tmp/zinder-standby`, refusing
+when that path already exists, serves the copy with
+`max_standby_streaming_delay = 1s`, and waits up to a minute for it to
+stream. Whatever the outcome, it stops the standby, waits until the primary
+has no replication connection from it, and removes only the directory it
+created. CI runs it against its PostgreSQL 18 and 17 services after every
+other PostgreSQL test and before the parity and performance profiles:
 
 ```bash
+docker run --detach --name zinder-standby-pg18 \
+  --env POSTGRES_DB=zinder_bench --env POSTGRES_USER=zinder_bench \
+  --env POSTGRES_PASSWORD=zinder_bench_local_only \
+  --publish 127.0.0.1:55432:5432 --publish 127.0.0.1:55433:5433 \
+  postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
 ZINDER_TEST_POSTGRES_STANDBY_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55433/zinder_bench' \
-  cargo nextest run -p zinder-postgres --profile=ci-postgres --run-ignored=all \
-    -E 'test(/schema_inspection::concurrent_change_tests::standby_replay::/)'
+  scripts/run-postgres-standby-replay.sh zinder-standby-pg18 5433 --package zinder-postgres
+docker rm --force zinder-standby-pg18
 ```
+
+The script prints the case records from the standby's server log before it
+removes the standby, and the log's last 50 lines when the run fails.
 
 The `ci-postgres` profile runs each standby test with no other test in
 progress. Other tests drop their schemas on the same primary, and the standby
@@ -438,7 +465,7 @@ and their `ci gate` result alone.
 
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
-| `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and checks of the vendored protocol schemas and the vendored `rust-rocksdb` crate. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
+| `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and vendored protocol checks. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
 | [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
 | `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra 8.0.0 |
@@ -485,7 +512,7 @@ The `ci-pr` jobs run in parallel where their inputs allow:
 | `lint` | `cargo check`, the crate file boundary check, the hermetic `zinder-proto` build, `cargo clippy`, and `cargo doc` |
 | `test build` | Builds the workspace tests once, uploads them as a `cargo nextest archive` with the wallet reader fixture, and checks the canonical storage defaults of the built runtimes |
 | `test (shard N/4)` | The `ci` profile from the archive, split into four `hash` partitions |
-| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, and the `ci-postgres`, `ci-parity`, and `ci-perf` profiles |
+| `test tiers` | From the same archive: the nextest selector and read conformance lane checks, the paired wallet reader measurement, the ext4 protected-history tests, the `ci-postgres` profile with the standby replay tests on PostgreSQL 18 and 17 standbys, and the `ci-parity` and `ci-perf` profiles |
 | Pasta and LtHash16 parity | Assembly and portable backends on x86-64 and AArch64, including the Pasta runtime guard. Ready PRs run them for changes to their inputs. |
 | `public SDK packages` | The registry packages and an extracted consumer build |
 
@@ -537,10 +564,8 @@ All workflows follow these rules:
   target cache mounts of `deploy/Dockerfile` through the Actions cache.
   The restore prefix covers the toolchain and the Dockerfile before the
   workspace copy. The exact key also covers third-party lockfile entries,
-  including the vendored `rust-rocksdb` and the `[patch]` entry that selects
-  it, dependency and feature tables, the release profile, and the Cargo build
-  stages. Source edits, vendored ones included, and workspace version bumps
-  reuse the key. After a
+  dependency and feature tables, the release profile, and the Cargo build
+  stages. Source edits and workspace version bumps reuse the key. After a
   feature change, a prefix match still seeds the build. Cached Linux CI
   builds use the Dockerfile's fixed `SOURCE_DATE_EPOCH` so a new commit
   timestamp does not force RocksDB and other native dependencies to rebuild.
@@ -1387,21 +1412,7 @@ projection requires the schema the canonical store publishes.
 cargo nextest run --profile=ci -p zinder-store -p zinder-wallet-rocksdb
 ```
 
-After changing `zinder migrate` or its
-[confined RocksDB inspection](../architecture/storage-backend.md#confined-rocksdb-inspection),
-run its tests on Linux. The confinement tests need `prlimit` from
-util-linux. They find the smallest address-space limit under which the
-command reads a valid store, add one step, and give it a record and a log
-as large as that limit. Both stores keep every log uncompressed, so the
-worker must end by an abort rather than a refusal, and each store must read
-under the fixed headroom alone. The uncompressed log takes a few hundred
-MiB in the temporary directory. A zstd-compressed log must be refused at
-every limit from 168 MiB to 320 MiB, around that limit, and with only the
-fixed headroom. The worker-process tests start the worker from a shell with
-a nonzero core limit and block it on a full stdout pipe. They read its core
-limits, dumpability, and out-of-memory score from `/proc`, kill the shell
-to show the worker dies with it, and give it a parent that did not start
-it. The group-kill check runs on synthetic cgroup hierarchies only.
+After changing `zinder migrate`, run its tests:
 
 ```bash
 cargo nextest run --profile=ci -p zinder --features migrate -E 'test(/migrate/)'

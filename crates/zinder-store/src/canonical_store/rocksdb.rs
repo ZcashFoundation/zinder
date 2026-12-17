@@ -17,10 +17,7 @@ use crate::{
     build_point_lookup_block_based_table_factory, keep_blocks_of_dropped_table_files,
     kv::{build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory},
     open_bounded_rocksdb, open_bounded_rocksdb_read_only_probe,
-};
-use crate::{
-    rocksdb_schema_probe::STORE_HEADER_KEY,
-    schema_admission::{AdmissionRole, AdmittedSchema, StoreHeader},
+    schema_admission::{AdmissionRole, AdmittedSchema},
 };
 
 use super::{
@@ -49,7 +46,7 @@ use super::{
     publication::{read_chain_epoch_tips, validate_ready_publication},
     replay_tail::AuthenticatedReplayTail,
     schema_open::{
-        CandidateAdmission, CanonicalSchemaAdmission, OpenedSchemaCheck, recheck_opened_schema,
+        CanonicalSchemaAdmission, OpenedSchemaCheck, recheck_opened_schema, record_header,
     },
     settled_segments::{
         cache::SettledSegmentReaderCache,
@@ -209,6 +206,7 @@ pub struct CanonicalOwnerCheckpointAdmission {
     database_identity: Vec<u8>,
     activation_schedule: Option<CanonicalActivationSchedule>,
     reorg_policy: super::CanonicalReorgPolicy,
+    admitted_schema: Option<AdmittedSchema>,
 }
 
 pub(super) const STORE_CONTROL_KEY: &[u8] = b"store_control";
@@ -237,8 +235,7 @@ pub(super) struct CanonicalStoreAdmissionExpectation {
     /// Exact light-client proof retention, or `None` to admit either.
     light_client_proofs: Option<bool>,
     reorg_policy: ReorgPolicyAdmission,
-    /// The rule that admits the store's schema before `store_control`.
-    schema_admission: CanonicalSchemaAdmission,
+    schema: CanonicalSchemaAdmission,
 }
 
 #[derive(Clone)]
@@ -282,7 +279,7 @@ impl CanonicalStoreAdmissionExpectation {
             stored_data,
             light_client_proofs: None,
             reorg_policy: ReorgPolicyAdmission::Exact(reorg_policy),
-            schema_admission: CanonicalSchemaAdmission::ZeroX,
+            schema: CanonicalSchemaAdmission::ZeroX,
         }
     }
 
@@ -300,7 +297,7 @@ impl CanonicalStoreAdmissionExpectation {
             stored_data,
             light_client_proofs: None,
             reorg_policy: ReorgPolicyAdmission::Exact(reorg_policy),
-            schema_admission: CanonicalSchemaAdmission::ZeroX,
+            schema: CanonicalSchemaAdmission::ZeroX,
         }
     }
 
@@ -319,7 +316,7 @@ impl CanonicalStoreAdmissionExpectation {
             stored_data: StoredDataAdmission::Exact(build_plan.raw_blob_retention()),
             light_client_proofs: Some(build_plan.light_client_proofs()),
             reorg_policy: ReorgPolicyAdmission::Exact(effective_reorg_policy),
-            schema_admission: CanonicalSchemaAdmission::ZeroX,
+            schema: CanonicalSchemaAdmission::ZeroX,
         }
     }
 
@@ -340,20 +337,30 @@ impl CanonicalStoreAdmissionExpectation {
         self
     }
 
-    /// Admits the store's schema under `rule` before `store_control`.
-    pub(super) const fn admitting_schema(mut self, rule: CanonicalSchemaAdmission) -> Self {
-        self.schema_admission = rule;
+    /// Selects the schema rule, which is the 0.x rule by default.
+    pub(super) const fn admitting_schema(mut self, schema: CanonicalSchemaAdmission) -> Self {
+        self.schema = schema;
         self
     }
 
-    /// Returns the rule that admits the store's schema.
-    pub(super) const fn schema_admission(&self) -> CanonicalSchemaAdmission {
-        self.schema_admission
+    /// Admits the store at `path` by its header file, before anything opens
+    /// its database.
+    pub(super) fn admit_schema(
+        &self,
+        path: &Path,
+        role: AdmissionRole,
+    ) -> Result<Option<AdmittedSchema>, CanonicalStoreError> {
+        self.schema.admit(path, self.network, role)
     }
 
-    /// Returns the network the store must record.
-    pub(super) const fn network(&self) -> Network {
-        self.network
+    /// Checks `admitted` again through a handle that is now open.
+    pub(super) fn recheck_schema(
+        &self,
+        path: &Path,
+        admitted: Option<AdmittedSchema>,
+        check: OpenedSchemaCheck,
+    ) -> Result<(), CanonicalStoreError> {
+        recheck_opened_schema(path, self.network, admitted, check)
     }
 
     pub(super) fn allowing_schedule_update(mut self) -> Self {
@@ -415,11 +422,10 @@ pub struct RocksDbCanonicalStore {
     /// live commit so the next append does not reread its peaks. Valid only
     /// while its block is still the visible tip.
     pub(super) light_client_history: Option<(BlockId, HistoryTree)>,
+    /// The header this handle was admitted with, or `None` for a 0.x store.
+    pub(super) admitted_schema: Option<AdmittedSchema>,
     pending_admission: Option<Box<PendingAdmission>>,
     payload_scan: Option<DeferredPayloadScanHandle>,
-    /// The header the candidate 1.x admission opened, or `None` for a store
-    /// the 0.x rule admitted. The writer never rewrites the header.
-    admitted_schema: Option<AdmittedSchema>,
 }
 
 impl Drop for RocksDbCanonicalStore {
@@ -470,12 +476,10 @@ impl RocksDbCanonicalStore {
             replay_tail,
             segment_cache,
             sealed_segments,
+            admitted_schema,
             pending_admission: None,
             payload_scan: None,
             light_client_history: None,
-            // The header a candidate 1.x build initialized and kept through
-            // publication, or `None` for a 0.x build.
-            admitted_schema,
         }
     }
 
@@ -606,52 +610,14 @@ impl RocksDbCanonicalStore {
         resource_budget: RocksDbResourceBudget,
         light_client_proofs: bool,
     ) -> Result<Self, CanonicalStoreError> {
-        Self::open_ready_for_writer_admitting(
-            path.as_ref(),
-            observed_activations,
-            expected_raw_blob_retention,
-            reorg_policy,
-            resource_budget,
-            light_client_proofs,
-            CanonicalSchemaAdmission::ZeroX,
-        )
-    }
-
-    /// Opens the writer like [`Self::open_ready_for_writer`], admitting the
-    /// store's schema under `schema`.
-    ///
-    /// [`CanonicalSchemaAdmission::CandidateV1`] assesses the frozen header,
-    /// journal, network, and floor before any family is listed or
-    /// `store_control` decoded. A path where nothing exists, at the leaf or
-    /// a parent, is an empty location the writer stops on. The read-only
-    /// admission probe then opens on the verified inventory and assesses the
-    /// header through its handle before it decodes `store_control`, and the
-    /// primary handle assesses it again once it holds the store's exclusive
-    /// lock, before it reads `store_control` through that handle or writes
-    /// anything. The 1.x startup selects it here once the version reset
-    /// lands.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the writer open names every construction-fixed policy and the schema rule it admits"
-    )]
-    pub(crate) fn open_ready_for_writer_admitting(
-        path: &Path,
-        observed_activations: &NetworkUpgradeActivations,
-        expected_raw_blob_retention: RawBlobRetention,
-        reorg_policy: super::CanonicalReorgPolicy,
-        resource_budget: RocksDbResourceBudget,
-        light_client_proofs: bool,
-        schema: CanonicalSchemaAdmission,
-    ) -> Result<Self, CanonicalStoreError> {
         let expectation = Self::writer_expectation(
             observed_activations,
             expected_raw_blob_retention,
             reorg_policy,
         )
-        .requiring_light_client_proofs(light_client_proofs)
-        .admitting_schema(schema);
+        .requiring_light_client_proofs(light_client_proofs);
         Self::open_ready_as_writer(
-            path,
+            path.as_ref(),
             observed_activations,
             reorg_policy,
             resource_budget,
@@ -659,7 +625,7 @@ impl RocksDbCanonicalStore {
         )
     }
 
-    fn writer_expectation(
+    pub(super) fn writer_expectation(
         observed_activations: &NetworkUpgradeActivations,
         expected_raw_blob_retention: RawBlobRetention,
         reorg_policy: super::CanonicalReorgPolicy,
@@ -673,7 +639,7 @@ impl RocksDbCanonicalStore {
         .allowing_reorg_policy_raise()
     }
 
-    fn open_ready_as_writer(
+    pub(super) fn open_ready_as_writer(
         path: &Path,
         observed_activations: &NetworkUpgradeActivations,
         reorg_policy: super::CanonicalReorgPolicy,
@@ -689,12 +655,6 @@ impl RocksDbCanonicalStore {
         store.admit_network_upgrade_schedule(observed_activations)?;
         store.raise_reorg_policy(reorg_policy)?;
         Ok(store)
-    }
-
-    /// Returns the header the candidate 1.x admission opened.
-    #[cfg(all(test, unix))]
-    pub(super) const fn admitted_schema(&self) -> Option<AdmittedSchema> {
-        self.admitted_schema
     }
 
     /// Accepts this handle as the canonical writer's store.
@@ -912,8 +872,7 @@ impl RocksDbCanonicalStore {
         validate_open_store_control(
             &self.bounded_open.db,
             path,
-            &CanonicalStoreAdmissionExpectation::from_build_plan(&self.build_plan, reorg_policy)
-                .admitting_schema(CanonicalSchemaAdmission::of(self.admitted_schema)),
+            &CanonicalStoreAdmissionExpectation::from_build_plan(&self.build_plan, reorg_policy),
         )
     }
 
@@ -947,18 +906,10 @@ impl RocksDbCanonicalStore {
     ) -> Result<Self, CanonicalStoreError> {
         let mut admission = AdmissionPhaseTimer::start();
         validate_resource_budget(resource_budget)?;
-        let rule = expectation.schema_admission;
-        let store_path =
-            rule.resolve_store_path(path, expectation.network, AdmissionRole::Writer)?;
-        let candidate = rule.admit_path(&store_path, expectation.network, AdmissionRole::Writer)?;
-        let admitted_schema = candidate.as_ref().map(CandidateAdmission::schema);
+        let admitted_schema = expectation.admit_schema(path, AdmissionRole::Writer)?;
+        let store_path = canonical_store_path(path)?;
         let (admitted_database_identity, admitted_control, admitted_manifest_details) =
-            match &candidate {
-                None => admit_existing_store(&store_path, expectation, resource_budget)?,
-                Some(candidate) => {
-                    admit_candidate_store(&store_path, expectation, resource_budget, candidate)?
-                }
-            };
+            admit_existing_store(&store_path, expectation, resource_budget)?;
         let (CanonicalStoreBuildState::Ready(_), Some(manifest_details)) =
             (admitted_control.build_state, admitted_manifest_details)
         else {
@@ -974,15 +925,7 @@ impl RocksDbCanonicalStore {
             source,
         })?;
         admission.mark(AdmissionPhase::Open);
-        if let Some(admitted) = admitted_schema {
-            recheck_opened_schema(
-                &bounded_open.db,
-                &store_path,
-                expectation.network,
-                admitted,
-                OpenedSchemaCheck::Writer,
-            )?;
-        }
+        expectation.recheck_schema(&store_path, admitted_schema, OpenedSchemaCheck::Writer)?;
         let opened_control = verify_opened_primary_control(
             &bounded_open.db,
             &store_path,
@@ -1026,13 +969,8 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
         };
-        let replay_tail = validate_ready_publication(
-            ctx,
-            &build_plan,
-            reorg_policy,
-            &opened_ready_evidence,
-            expectation.schema_admission,
-        )?;
+        let replay_tail =
+            validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
         admission.mark(AdmissionPhase::ReadyPublication);
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
         admission.mark(AdmissionPhase::Control);
@@ -1057,6 +995,7 @@ impl RocksDbCanonicalStore {
             segment_cache,
             sealed_segments,
             light_client_history: None,
+            admitted_schema,
             pending_admission: matches!(mode, PrimarySegmentOpenMode::HealPrimary(_)).then(|| {
                 Box::new(PendingAdmission {
                     timing: admission,
@@ -1064,7 +1003,6 @@ impl RocksDbCanonicalStore {
                 })
             }),
             payload_scan: None,
-            admitted_schema,
         })
     }
 
@@ -1113,6 +1051,11 @@ impl RocksDbCanonicalStore {
         })?;
         copy_construction_manifest(self.bounded_open.db.path(), target)?;
         snapshot_pinned_segments(self.bounded_open.db.path(), target, &self.sealed_segments)?;
+        // Without its header the copy is refused, so an interrupted copy is
+        // never opened.
+        if let Some(admitted) = self.admitted_schema {
+            record_header(target, admitted.store())?;
+        }
         Ok(admission)
     }
 
@@ -1140,6 +1083,7 @@ impl RocksDbCanonicalStore {
             database_identity,
             activation_schedule: self.activation_schedule.clone(),
             reorg_policy: self.reorg_policy(),
+            admitted_schema: self.admitted_schema,
         })
     }
 
@@ -1158,7 +1102,8 @@ impl RocksDbCanonicalStore {
         let expectation = CanonicalStoreAdmissionExpectation::from_build_plan(
             &admission.build_plan,
             admission.reorg_policy,
-        );
+        )
+        .admitting_schema(CanonicalSchemaAdmission::of(admission.admitted_schema));
         let cold_checkpoint = Self::open_ready_with_mode(
             target,
             &expectation,
@@ -1178,6 +1123,12 @@ impl RocksDbCanonicalStore {
             return Err(CanonicalStoreError::admission(
                 target,
                 "checkpoint database identity differs from the physical owner checkpoint",
+            ));
+        }
+        if cold_checkpoint.admitted_schema != admission.admitted_schema {
+            return Err(CanonicalStoreError::admission(
+                target,
+                "checkpoint store header differs from the owner-admitted header",
             ));
         }
         if cold_checkpoint.activation_schedule != admission.activation_schedule {
@@ -1206,12 +1157,13 @@ impl RocksDbCanonicalStore {
         reorg_policy: super::CanonicalReorgPolicy,
     ) -> Result<CanonicalOwnerCheckpointEvidence, CanonicalStoreError> {
         let budget = RocksDbResourceBudget::read_only_probe_defaults();
-        let opened = open_canonical_admission_probe(target, budget)?;
         let expectation = CanonicalStoreAdmissionExpectation::adopting_writer_schedule(
             network,
             StoredDataAdmission::Exact(retention),
             reorg_policy,
         );
+        expectation.admit_schema(target, AdmissionRole::Reader)?;
+        let opened = open_canonical_admission_probe(target, budget)?;
         let (database_identity, control, manifest_details) =
             admit_open_store(target, &opened.db, &expectation)?;
         let (CanonicalStoreBuildState::Ready(ready_evidence), Some(manifest_details)) =
@@ -1231,13 +1183,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&segment_cache),
             sealed_segments: Some(&sealed_segments),
         };
-        validate_ready_publication(
-            ctx,
-            &control.build_plan,
-            reorg_policy,
-            &ready_evidence,
-            CanonicalSchemaAdmission::ZeroX,
-        )?;
+        validate_ready_publication(ctx, &control.build_plan, reorg_policy, &ready_evidence)?;
         let activation_schedule = read_admitted_schedule(&opened.db, target, &control)?;
         Ok(CanonicalOwnerCheckpointEvidence {
             database_identity,
@@ -1316,6 +1262,7 @@ impl RocksDbCanonicalStore {
             policy,
         )
         .requiring_light_client_proofs(light_client_proofs);
+        expectation.admit_schema(&path, AdmissionRole::Reader)?;
         let witness = SealedStrideWitness::read(&path);
         let opened = open_canonical_admission_probe(&path, resource_budget)?;
         let (database_identity, control, manifest) =
@@ -1337,13 +1284,7 @@ impl RocksDbCanonicalStore {
             segment_cache: Some(&cache),
             sealed_segments: Some(&entries),
         };
-        validate_ready_publication(
-            ctx,
-            &control.build_plan,
-            policy,
-            &ready,
-            CanonicalSchemaAdmission::ZeroX,
-        )?;
+        validate_ready_publication(ctx, &control.build_plan, policy, &ready)?;
         Ok(ready.visible_tip)
     }
 
@@ -1802,9 +1743,6 @@ pub(super) fn create_fresh_directory(path: &Path) -> Result<(), CanonicalStoreEr
     }
 }
 
-/// Writes the BUILDING control record of a fresh 0.x build in one synced
-/// batch, through a primary open of the directory the caller created that
-/// closes again before the build opens its data families.
 pub(super) fn initialize_store_identity(
     path: &Path,
     build_plan: &super::CanonicalStoreBuildPlan,
@@ -1820,108 +1758,16 @@ pub(super) fn initialize_store_identity(
         operation: "identity open",
         source,
     })?;
-    write_building_identity(&bounded_open.db, path, build_plan, cursor_auth_key, None)
-}
-
-/// Creates a fresh candidate 1.x store in `store_path`, the canonical path
-/// of the empty directory the caller just created, and returns the one
-/// primary handle the build keeps until publication.
-///
-/// The open creates every canonical column family with its own descriptor
-/// and takes the store's lock, and the handle holds that lock from before
-/// the first record is written through loading, so no other open can reach
-/// the store between its identity and its data families. It refuses a
-/// directory that gained any entry, a stray file included, before the
-/// engine is created there, and every direct or buffered attempt refuses a
-/// store that appeared after that check (see
-/// [`crate::kv::open_bounded_rocksdb_fresh_primary`]). It never opens
-/// another store, even one with an empty `default` family or this build's
-/// header, and it never removes anything. Under the lock it requires the
-/// `default` family to be empty, then writes `header` in the same synced
-/// batch as the BUILDING control record.
-pub(super) fn initialize_fresh_candidate_store(
-    store_path: &Path,
-    build_plan: &super::CanonicalStoreBuildPlan,
-    cursor_auth_key: [u8; 32],
-    resource_budget: RocksDbResourceBudget,
-    header: StoreHeader,
-) -> Result<BoundedRocksDbOpen, CanonicalStoreError> {
-    let bounded_open = crate::kv::open_bounded_rocksdb_fresh_primary(
-        store_path,
-        resource_budget,
-        canonical_column_family_descriptors,
-    )
-    .map_err(fresh_open_error)?;
-    super::crash_point("canonical.builder.after_engine_open");
-    write_building_identity(
-        &bounded_open.db,
-        store_path,
-        build_plan,
-        cursor_auth_key,
-        Some(header),
-    )?;
-    Ok(bounded_open)
-}
-
-fn fresh_open_error(error: crate::kv::FreshRocksDbOpenError) -> CanonicalStoreError {
-    use crate::kv::FreshRocksDbOpenError;
-    match error {
-        FreshRocksDbOpenError::NotEmpty { path } => CanonicalStoreError::PathNotFresh { path },
-        FreshRocksDbOpenError::Unlisted { path, source } => {
-            CanonicalStoreError::PathUnavailable { path, source }
-        }
-        #[cfg(target_os = "linux")]
-        FreshRocksDbOpenError::DirectIoProbe { path, source } => {
-            CanonicalStoreError::PathUnavailable { path, source }
-        }
-        FreshRocksDbOpenError::DirectAttemptLeftEntries { source, .. } => {
-            CanonicalStoreError::RocksDbOperation {
-                operation: "fresh builder direct open",
-                source,
-            }
-        }
-        FreshRocksDbOpenError::Open(source) => CanonicalStoreError::RocksDbOperation {
-            operation: "fresh builder open",
-            source,
-        },
-    }
-}
-
-/// Writes the BUILDING control record, and with it the frozen `header` a
-/// candidate 1.x initialization records, in one synced batch.
-///
-/// With a header, the batch is written only while `db`, which holds the
-/// store's lock, finds the `default` family empty.
-fn write_building_identity(
-    db: &DB,
-    path: &Path,
-    build_plan: &super::CanonicalStoreBuildPlan,
-    cursor_auth_key: [u8; 32],
-    header: Option<StoreHeader>,
-) -> Result<(), CanonicalStoreError> {
     let mut batch = WriteBatch::default();
-    if let Some(header) = header {
-        if let Some(row) = db.iterator(IteratorMode::Start).next() {
-            let (key, _) = row.map_err(|source| CanonicalStoreError::RocksDbOperation {
-                operation: "fresh identity emptiness check",
-                source,
-            })?;
-            return Err(CanonicalStoreError::admission(
-                path,
-                format!(
-                    "a record {key:?} appeared in the fresh store before its header was written"
-                ),
-            ));
-        }
-        batch.put(STORE_HEADER_KEY, header.encode());
-    }
     let encoded_control = encode_building_store_control(build_plan, cursor_auth_key)
         .map_err(|source| CanonicalStoreError::admission(path, source.to_string()))?;
     batch.put(STORE_CONTROL_KEY, encoded_control);
     let mut options = WriteOptions::default();
     options.disable_wal(false);
     options.set_sync(true);
-    db.write_opt(&batch, &options)
+    bounded_open
+        .db
+        .write_opt(&batch, &options)
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
             operation: "identity initialization",
             source,
@@ -1941,39 +1787,6 @@ pub(super) fn admit_existing_store(
     CanonicalStoreError,
 > {
     let opened = open_canonical_admission_probe(path, resource_budget)?;
-    admit_open_store(path, &opened.db, expectation)
-}
-
-/// Admits the candidate-admitted store at `path` through a read-only probe
-/// opened on the inventory the candidate verified.
-///
-/// The verified inventory replaces the 0.x listing that decides which
-/// families the probe opens. The bounded open's own listing still runs,
-/// inside the probe's guards and pinned manifest. The header is assessed
-/// again through the probe before `store_control` is decoded through it, so
-/// a store that changed after the path preflight is refused before any
-/// control decoding or writable open.
-pub(super) fn admit_candidate_store(
-    path: &Path,
-    expectation: &CanonicalStoreAdmissionExpectation,
-    resource_budget: RocksDbResourceBudget,
-    candidate: &CandidateAdmission,
-) -> Result<
-    (
-        Vec<u8>,
-        DecodedStoreControl,
-        Option<ConstructionManifestDetails>,
-    ),
-    CanonicalStoreError,
-> {
-    let opened = candidate.open_probe(path, resource_budget)?;
-    recheck_opened_schema(
-        &opened.db,
-        path,
-        expectation.network,
-        candidate.schema(),
-        OpenedSchemaCheck::Writer,
-    )?;
     admit_open_store(path, &opened.db, expectation)
 }
 
@@ -2103,9 +1916,6 @@ pub(super) fn validate_open_store_control(
             row.map_err(|source| store_control_iteration_error(path, source))?;
         match key.as_ref() {
             STORE_CONTROL_KEY => control = Some(encoded_control),
-            // Only the candidate admitted the header before this scan; the
-            // 0.x rule refuses it below as an unexpected key.
-            STORE_HEADER_KEY if expectation.schema_admission.keeps_header_record() => {}
             RETENTION_FLOOR_KEY
             | PROJECTION_BUILD_LEASE_GENERATION_KEY
             | MEMPOOL_EVENT_SEQUENCE_KEY

@@ -10,7 +10,7 @@ use std::{
 use parking_lot::Mutex;
 use rust_rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DB, DBCompressionType,
-    DBRecoveryMode, DEFAULT_COLUMN_FAMILY_NAME, LruCacheOptions, Options, WriteBufferManager,
+    DEFAULT_COLUMN_FAMILY_NAME, LruCacheOptions, Options, WriteBufferManager,
     statistics::{StatsLevel, Ticker},
 };
 
@@ -246,56 +246,9 @@ pub struct RocksDbOpenResources {
     block_cache: BlockCacheSource,
     secondary_options: Option<Arc<Options>>,
     settled_segment_readers: Option<SharedSettledSegmentReaders>,
-    schema_inspection: bool,
 }
 
 impl RocksDbOpenResources {
-    /// Resources for a read-only probe that inspects a store's schema records.
-    ///
-    /// The probe fails on a damaged record in the middle of a write-ahead
-    /// log instead of replaying only the records before it, as `RocksDB`'s
-    /// default point-in-time recovery does. An incomplete record at the end
-    /// of any log file still ends that file's replay, because a live writer
-    /// may be appending it or an unclean stop may have torn it, so a record
-    /// cut short there is observed as absent. Absolute consistency would
-    /// refuse that torn tail, and a writer that recovered with it could
-    /// never reopen a store a crash left mid-append.
-    ///
-    /// The open also checks the write-ahead logs it can check. A store with
-    /// no log file is corruption, because every writer keeps its current
-    /// log, closed or not, and so does a checkpoint. A log a later log
-    /// records as its predecessor (`track_and_verify_wals`) is corruption
-    /// when it is missing, unless the manifest already marks it obsolete,
-    /// or when its size or last sequence number differs from the record. A
-    /// closed log the manifest records with a synced size
-    /// (`track_and_verify_wals_in_manifest`) is corruption when it is
-    /// missing or shorter than that size; a longer log passes. Zinder's
-    /// writers record neither, and no writer setting records the newest
-    /// log, so while another log file remains, the loss of an untracked log
-    /// is not detected. The open skips loading table-file properties for
-    /// compaction statistics, which a probe never uses.
-    ///
-    /// Other bounded opens of an existing store list its column families
-    /// with a separate call before the open. A read-only probe of a
-    /// directory with these resources skips that call, with its extra
-    /// manifest scan and its vector of every family name. The open itself
-    /// still reads the manifest, and the pinned `RocksDB` keeps the name of
-    /// every family the manifest records, including families the probe does
-    /// not open, so the probe's memory still follows the manifest's size. A
-    /// failed direct open that retries with buffered I/O can repeat that
-    /// work. The open reports a directory that holds no store or a corrupt
-    /// one itself. At a path that is not a directory, including a missing
-    /// one, the probe still lists first, so the listing fails before
-    /// `rust-rocksdb` could create a directory there. Other opens ignore this
-    /// setting.
-    #[must_use]
-    pub(crate) fn for_schema_inspection(budget: RocksDbResourceBudget) -> Self {
-        Self {
-            schema_inspection: true,
-            ..Self::from(budget)
-        }
-    }
-
     /// Resources that open an instance on `block_cache` instead of a cache of
     /// its own.
     ///
@@ -368,7 +321,6 @@ impl From<&SharedSecondaryResources> for RocksDbOpenResources {
             block_cache: BlockCacheSource::Shared(resources.block_cache.clone()),
             secondary_options: Some(Arc::clone(&resources.options)),
             settled_segment_readers: Some(resources.settled_segment_readers.clone()),
-            schema_inspection: false,
         }
     }
 }
@@ -380,7 +332,6 @@ impl From<RocksDbResourceBudget> for RocksDbOpenResources {
             block_cache: BlockCacheSource::Private,
             secondary_options: None,
             settled_segment_readers: None,
-            schema_inspection: false,
         }
     }
 }
@@ -589,283 +540,17 @@ pub fn open_bounded_rocksdb(
     resources: impl Into<RocksDbOpenResources>,
     build_column_families: impl Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
 ) -> Result<BoundedRocksDbOpen, rust_rocksdb::Error> {
-    open_bounded_rocksdb_with(
-        role,
-        resources.into(),
-        &build_column_families,
-        false,
-        open_with_preferred_io_mode,
-    )
-}
-
-/// Failure of [`open_bounded_rocksdb_fresh_primary`].
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum FreshRocksDbOpenError {
-    /// The directory held an entry before the engine was created in it.
-    #[error("fresh RocksDB directory {path:?} holds entries before its engine is created")]
-    NotEmpty {
-        /// Directory that was not empty.
-        path: std::path::PathBuf,
-    },
-    /// The directory could not be listed.
-    #[error("fresh RocksDB directory {path:?} cannot be listed")]
-    Unlisted {
-        /// Directory being listed.
-        path: std::path::PathBuf,
-        /// Underlying filesystem failure.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The direct I/O check could not create or remove its own file in the
-    /// directory. A probe file another actor replaced is left in place.
-    #[cfg(target_os = "linux")]
-    #[error("direct I/O check file {path:?} cannot be created or removed")]
-    DirectIoProbe {
-        /// The check's own file.
-        path: std::path::PathBuf,
-        /// Underlying filesystem failure.
-        #[source]
-        source: std::io::Error,
-    },
-    /// A failed direct-I/O attempt left entries in the directory, so the
-    /// buffered attempt is not made: it could not tell those entries from a
-    /// store that raced in, and it would refuse them as existing anyway.
-    #[error(
-        "direct I/O open of fresh RocksDB directory {path:?} failed and left entries there; no buffered attempt was made"
-    )]
-    DirectAttemptLeftEntries {
-        /// Directory the direct attempt left entries in.
-        path: std::path::PathBuf,
-        /// Error of the direct attempt.
-        #[source]
-        source: rust_rocksdb::Error,
-    },
-    /// The engine refused the open, as it does for a store that already
-    /// exists at the path.
-    #[error(transparent)]
-    Open(#[from] rust_rocksdb::Error),
-}
-
-/// Opens a new bounded primary `RocksDB` instance in `path`, an empty
-/// directory the caller created, with the column families
-/// `build_column_families` describes.
-///
-/// It never opens a store that already exists. The directory must be empty
-/// before the engine is created, and every attempt, direct or buffered,
-/// sets `error_if_exists`, so a store that appears after that check is
-/// refused by `RocksDB` instead of opened. Such a refused attempt leaves the
-/// store's data files alone, but `RocksDB` still rotates its info `LOG` to
-/// `LOG.old.<micros>` and opens its `LOCK` file before it finds `CURRENT`.
-///
-/// With a direct preference it first checks, before the engine creates
-/// anything, that the directory's filesystem accepts direct I/O (see
-/// [`fresh_directory_io_mode`]), and opens with buffered I/O, under the same
-/// budget, when it does not. A direct attempt that still fails after
-/// creating any entry is reported as
-/// [`FreshRocksDbOpenError::DirectAttemptLeftEntries`] without a buffered
-/// retry, and nothing it created is removed.
-pub(crate) fn open_bounded_rocksdb_fresh_primary(
-    path: &Path,
-    resources: impl Into<RocksDbOpenResources>,
-    build_column_families: impl Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
-) -> Result<BoundedRocksDbOpen, FreshRocksDbOpenError> {
-    require_empty_directory(path)?;
-    let resources = resources.into();
-    let preferred_io_mode = fresh_directory_io_mode(path, resources.budget.preferred_io_mode)?;
-    require_empty_directory(path)?;
-    open_bounded_rocksdb_with(
-        RocksDbOpenRole::Primary { path },
-        resources,
-        &build_column_families,
-        true,
-        |open_attempt| {
-            open_fresh_with_preferred_io_mode(path, preferred_io_mode, |io_mode| {
-                open_bounded_rocksdb_once(open_attempt, io_mode)
-            })
-            .map(|((db, statistics), io_mode)| (db, statistics, io_mode))
-        },
-    )
-}
-
-/// Name of the file [`fresh_directory_io_mode`] creates, and removes, in a
-/// fresh store directory. `RocksDB` never names a file this way.
-#[cfg(target_os = "linux")]
-const DIRECT_IO_PROBE_FILE_NAME: &str = ".zinder-direct-io-probe";
-
-/// The I/O mode a new store in `path`, an empty directory, opens with first.
-///
-/// `RocksDB` checks direct I/O only after it has created a new store: it
-/// opens `CURRENT` for direct reads, and fails the open when only a
-/// buffered open succeeds, so an unsupported filesystem leaves the store's
-/// first files behind and a fresh-only open cannot retry. On Linux this
-/// makes the same check before the engine runs. It creates its own file in
-/// `path` exclusively, opens it read-only and write-only with `O_DIRECT`,
-/// which covers direct reads and direct flush and compaction writes, and
-/// removes it again, but only while it is still the file it created. A
-/// `preferred` direct mode whose check fails is logged and becomes
-/// buffered. A buffered preference skips the check, and other platforms
-/// keep `preferred` and leave the check to the engine.
-fn fresh_directory_io_mode(
-    path: &Path,
-    preferred: RocksDbIoMode,
-) -> Result<RocksDbIoMode, FreshRocksDbOpenError> {
-    if preferred != RocksDbIoMode::Direct {
-        return Ok(preferred);
-    }
-    // Elsewhere the engine makes the check itself.
-    #[cfg(target_os = "linux")]
-    let support = probe_direct_io(path)?;
-    #[cfg(not(target_os = "linux"))]
-    let support: std::io::Result<()> = Ok(());
-    match support {
-        Ok(()) => Ok(RocksDbIoMode::Direct),
-        Err(refusal) => {
-            tracing::warn!(
-                target: "zinder::store",
-                event = "rocksdb_direct_io_unsupported",
-                store_path = %path.display(),
-                role = "fresh_primary",
-                error = %refusal,
-                "filesystem refused a direct I/O open before the RocksDB store was created; creating it with buffered I/O"
-            );
-            Ok(RocksDbIoMode::Buffered)
-        }
-    }
-}
-
-/// Checks that `directory`'s filesystem accepts direct I/O through a file
-/// this creates and removes. The outer error is a failure to manage that
-/// file; the inner one is the refused direct open.
-#[cfg(target_os = "linux")]
-fn probe_direct_io(directory: &Path) -> Result<std::io::Result<()>, FreshRocksDbOpenError> {
-    use rustix::fs::{Mode, OFlags, open};
-
-    let probe_path = directory.join(DIRECT_IO_PROBE_FILE_NAME);
-    let probe_error = |source: std::io::Error| FreshRocksDbOpenError::DirectIoProbe {
-        path: probe_path.clone(),
-        source,
-    };
-    let created = match open(
-        &probe_path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    ) {
-        Ok(created) => fs::File::from(created),
-        Err(rustix::io::Errno::EXIST) => {
-            return Err(FreshRocksDbOpenError::NotEmpty {
-                path: directory.to_path_buf(),
-            });
-        }
-        Err(errno) => return Err(probe_error(errno.into())),
-    };
-    let created = created.metadata().map_err(&probe_error)?;
-    let support = [OFlags::RDONLY, OFlags::WRONLY]
-        .into_iter()
-        .try_for_each(|access| open_direct(&probe_path, access).map(drop));
-    remove_own_probe_file(&probe_path, &created).map_err(&probe_error)?;
-    Ok(support)
-}
-
-#[cfg(target_os = "linux")]
-fn open_direct(path: &Path, access: rustix::fs::OFlags) -> std::io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags, open};
-
-    #[cfg(test)]
-    if direct_io_refusal::is_refused() {
-        return Err(rustix::io::Errno::INVAL.into());
-    }
-    Ok(open(
-        path,
-        access | OFlags::DIRECT | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?)
-}
-
-/// Removes the probe file at `probe_path` only while it is still the file
-/// whose metadata `created` holds.
-#[cfg(target_os = "linux")]
-fn remove_own_probe_file(probe_path: &Path, created: &fs::Metadata) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let current = fs::symlink_metadata(probe_path)?;
-    if (current.dev(), current.ino()) != (created.dev(), created.ino()) {
-        return Err(std::io::Error::other(
-            "the direct I/O check file was replaced, so it is left in place",
-        ));
-    }
-    fs::remove_file(probe_path)
-}
-
-/// A test seam that makes this thread's direct I/O check fail its direct
-/// opens with `EINVAL`, as a filesystem without `O_DIRECT` does.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) mod direct_io_refusal {
-    use std::cell::Cell;
-
-    thread_local! {
-        static REFUSED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Refuses this thread's direct I/O check until the guard drops.
-    pub(crate) fn refuse() -> Refusal {
-        REFUSED.with(|refused| refused.set(true));
-        Refusal(())
-    }
-
-    pub(super) fn is_refused() -> bool {
-        REFUSED.with(Cell::get)
-    }
-
-    /// Ends the refusal [`refuse`] started when dropped.
-    pub(crate) struct Refusal(());
-
-    impl Drop for Refusal {
-        fn drop(&mut self) {
-            REFUSED.with(|refused| refused.set(false));
-        }
-    }
-}
-
-fn open_bounded_rocksdb_with<BuildColumnFamilies, OpenError>(
-    role: RocksDbOpenRole<'_>,
-    resources: RocksDbOpenResources,
-    build_column_families: &BuildColumnFamilies,
-    fresh_only: bool,
-    open: impl FnOnce(
-        &BoundedRocksDbOpenAttempt<'_, '_, BuildColumnFamilies>,
-    ) -> Result<(DB, Options, RocksDbIoMode), OpenError>,
-) -> Result<BoundedRocksDbOpen, OpenError>
-where
-    BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
-    OpenError: From<rust_rocksdb::Error>,
-{
     let RocksDbOpenResources {
         budget: rocksdb_resource_budget,
         block_cache,
         secondary_options,
         settled_segment_readers: _,
-        schema_inspection,
-    } = resources;
-    // `rust-rocksdb` creates the store directory before every open except a
-    // read-only one, which the vendored copy leaves alone (vendor/README.md).
-    // Listing the families first fails on a path that holds no store, so an
-    // existing primary never creates a directory there, and neither open
-    // logs a direct-I/O fallback for it. A schema inspection's read-only
-    // probe lists only when the path is not a directory: its caller already
-    // found a `RocksDB` directory there, and skipping the listing saves its
-    // extra manifest scan and its vector of family names. The open still
-    // reads the manifest and reports a missing or corrupt store itself, so a
-    // directory without a usable store can log a direct-I/O fallback before
-    // the buffered attempt fails too.
-    let schema_inspection_of_a_directory = schema_inspection
-        && matches!(role, RocksDbOpenRole::ReadOnlyProbe { .. })
-        && role.store_path().is_dir();
+    } = resources.into();
     if matches!(
         role,
         RocksDbOpenRole::ExistingPrimary { .. } | RocksDbOpenRole::ReadOnlyProbe { .. }
-    ) && !schema_inspection_of_a_directory
-    {
-        list_rocksdb_column_families(role.store_path())?;
+    ) {
+        DB::list_cf(&Options::default(), role.store_path())?;
     }
     let capacity_bytes = role.effective_block_cache_bytes(rocksdb_resource_budget);
     let block_cache = match block_cache {
@@ -880,12 +565,10 @@ where
         rocksdb_resource_budget,
         block_cache: &block_cache,
         write_buffer_manager: &write_buffer_manager,
-        build_column_families,
+        build_column_families: &build_column_families,
         secondary_options: secondary_options.as_deref(),
-        schema_inspection,
-        fresh_only,
     };
-    let (db, statistics, io_mode) = open(&open_attempt)?;
+    let (db, statistics, io_mode) = open_with_preferred_io_mode(&open_attempt)?;
     record_rocksdb_io_mode(role, io_mode);
     Ok(BoundedRocksDbOpen {
         db,
@@ -911,11 +594,6 @@ where
 /// caller's full writer or reader cache. Table-file opens are serialized to
 /// one thread and capped by `max_open_files`, and direct reads fall back to
 /// buffered I/O when the filesystem rejects direct I/O.
-///
-/// Neither attempt creates a directory, so a store removed or moved away
-/// while the probe opens it, or a parent of it, stays missing and the open
-/// fails. The probe reads `path` by name: it does not hold the directory it
-/// checked, so a store swapped in at `path` during the open is the one read.
 pub fn open_bounded_rocksdb_read_only_probe<S>(
     path: &Path,
     column_family_names: &[S],
@@ -968,59 +646,6 @@ where
     Ok((db, statistics, RocksDbIoMode::Buffered))
 }
 
-/// Runs `attempt` in `preferred` mode, falling back to buffered I/O only
-/// while `path` is still empty after a failed direct attempt.
-fn open_fresh_with_preferred_io_mode<Opened>(
-    path: &Path,
-    preferred: RocksDbIoMode,
-    mut attempt: impl FnMut(RocksDbIoMode) -> Result<Opened, rust_rocksdb::Error>,
-) -> Result<(Opened, RocksDbIoMode), FreshRocksDbOpenError> {
-    if preferred == RocksDbIoMode::Direct {
-        match attempt(RocksDbIoMode::Direct) {
-            Ok(opened) => return Ok((opened, RocksDbIoMode::Direct)),
-            Err(direct_error) => {
-                tracing::warn!(
-                    target: "zinder::store",
-                    event = "rocksdb_direct_io_open_failed",
-                    store_path = %path.display(),
-                    role = "fresh_primary",
-                    error = %direct_error,
-                    "RocksDB direct I/O open failed; retrying with buffered I/O only if the directory is still empty"
-                );
-                match require_empty_directory(path) {
-                    Ok(()) => {}
-                    Err(FreshRocksDbOpenError::NotEmpty { path }) => {
-                        return Err(FreshRocksDbOpenError::DirectAttemptLeftEntries {
-                            path,
-                            source: direct_error,
-                        });
-                    }
-                    Err(other) => return Err(other),
-                }
-            }
-        }
-    }
-    let opened = attempt(RocksDbIoMode::Buffered)?;
-    Ok((opened, RocksDbIoMode::Buffered))
-}
-
-fn require_empty_directory(path: &Path) -> Result<(), FreshRocksDbOpenError> {
-    let mut entries = fs::read_dir(path).map_err(|source| FreshRocksDbOpenError::Unlisted {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    match entries.next() {
-        None => Ok(()),
-        Some(Ok(_)) => Err(FreshRocksDbOpenError::NotEmpty {
-            path: path.to_path_buf(),
-        }),
-        Some(Err(source)) => Err(FreshRocksDbOpenError::Unlisted {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
-}
-
 struct BoundedRocksDbOpenAttempt<'attempt, 'path, BuildColumnFamilies>
 where
     BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
@@ -1031,46 +656,6 @@ where
     block_cache: &'attempt Cache,
     write_buffer_manager: &'attempt WriteBufferManager,
     build_column_families: &'attempt BuildColumnFamilies,
-    schema_inspection: bool,
-    /// Sets `error_if_exists` on the attempt, so it only ever creates a
-    /// store. Only a [`RocksDbOpenRole::Primary`] open sets it.
-    fresh_only: bool,
-}
-
-/// The role's base options for one attempt, before its I/O mode and
-/// shared resource settings are applied.
-fn role_db_options<BuildColumnFamilies>(
-    open_attempt: &BoundedRocksDbOpenAttempt<'_, '_, BuildColumnFamilies>,
-) -> Options
-where
-    BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
-{
-    match open_attempt.role {
-        RocksDbOpenRole::Primary { .. } => build_primary_db_options(
-            open_attempt.rocksdb_resource_budget,
-            open_attempt.block_cache,
-            if open_attempt.fresh_only {
-                PrimaryCreation::FreshOnly
-            } else {
-                PrimaryCreation::CreateMissing
-            },
-        ),
-        RocksDbOpenRole::ExistingPrimary { .. } => build_primary_db_options(
-            open_attempt.rocksdb_resource_budget,
-            open_attempt.block_cache,
-            PrimaryCreation::ExistingOnly,
-        ),
-        RocksDbOpenRole::Secondary { .. } => build_secondary_db_options(
-            open_attempt.secondary_options,
-            open_attempt.rocksdb_resource_budget,
-            open_attempt.block_cache,
-        ),
-        RocksDbOpenRole::ReadOnlyProbe { .. } => build_read_only_probe_db_options(
-            open_attempt.rocksdb_resource_budget,
-            open_attempt.block_cache,
-            open_attempt.schema_inspection,
-        ),
-    }
 }
 
 fn open_bounded_rocksdb_once<BuildColumnFamilies>(
@@ -1080,7 +665,28 @@ fn open_bounded_rocksdb_once<BuildColumnFamilies>(
 where
     BuildColumnFamilies: Fn(&Cache, RocksDbResourceBudget) -> Vec<ColumnFamilyDescriptor>,
 {
-    let mut db_options = role_db_options(open_attempt);
+    let mut db_options = match open_attempt.role {
+        RocksDbOpenRole::Primary { .. } => build_primary_db_options(
+            open_attempt.rocksdb_resource_budget,
+            open_attempt.block_cache,
+            true,
+        ),
+        RocksDbOpenRole::ExistingPrimary { .. } => build_primary_db_options(
+            open_attempt.rocksdb_resource_budget,
+            open_attempt.block_cache,
+            false,
+        ),
+        RocksDbOpenRole::Secondary { .. } => build_secondary_db_options(
+            open_attempt.secondary_options,
+            open_attempt.rocksdb_resource_budget,
+            open_attempt.block_cache,
+        ),
+        RocksDbOpenRole::ReadOnlyProbe { .. } => build_secondary_db_options(
+            None,
+            open_attempt.rocksdb_resource_budget,
+            open_attempt.block_cache,
+        ),
+    };
     if let Some(max_background_jobs) = open_attempt
         .role
         .open_posture()
@@ -1485,18 +1091,6 @@ fn statistics_options(level: RocksDbStatisticsLevel) -> Options {
     db_options
 }
 
-/// What a primary open may create.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PrimaryCreation {
-    /// Opens or creates the store and any missing column family.
-    CreateMissing,
-    /// Opens only an existing store with its existing column families.
-    ExistingOnly,
-    /// Creates a new store and its column families, and refuses one that
-    /// already exists (`error_if_exists`).
-    FreshOnly,
-}
-
 /// Builds `RocksDB` options for any writer-posture instance in the workspace.
 ///
 /// The canonical chain store and the materialized-view store both route through this
@@ -1512,13 +1106,11 @@ enum PrimaryCreation {
 fn build_primary_db_options(
     rocksdb_resource_budget: RocksDbResourceBudget,
     cache: &Cache,
-    creation: PrimaryCreation,
+    create_missing: bool,
 ) -> Options {
     let mut db_options = statistics_options(rocksdb_resource_budget.statistics_level);
-    let create_missing = creation != PrimaryCreation::ExistingOnly;
     db_options.create_if_missing(create_missing);
     db_options.create_missing_column_families(create_missing);
-    db_options.set_error_if_exists(creation == PrimaryCreation::FreshOnly);
     db_options.set_max_total_wal_size(rocksdb_resource_budget.max_wal_bytes);
     db_options.set_max_open_files(rocksdb_resource_budget.max_open_files);
     db_options.set_atomic_flush(true);
@@ -1557,77 +1149,6 @@ fn build_secondary_db_options(
         .set_table_cache_num_shard_bits(RocksDbResourceBudget::SECONDARY_TABLE_CACHE_SHARD_BITS);
     db_options.set_block_based_table_factory(&build_block_based_table_factory(cache));
     db_options
-}
-
-/// Options for a read-only probe. A schema inspection fails on a damaged
-/// write-ahead log record; see [`RocksDbOpenResources::for_schema_inspection`].
-fn build_read_only_probe_db_options(
-    rocksdb_resource_budget: RocksDbResourceBudget,
-    cache: &Cache,
-    schema_inspection: bool,
-) -> Options {
-    let mut options = build_secondary_db_options(None, rocksdb_resource_budget, cache);
-    if schema_inspection {
-        // Point-in-time recovery would stop at a damaged record and open the
-        // store without it. This mode still treats an incomplete record at
-        // the end of each log file as that file's end, so a torn record there
-        // reads as absent.
-        options.set_wal_recovery_mode(DBRecoveryMode::TolerateCorruptedTailRecords);
-        options.set_skip_stats_update_on_db_open(true);
-        // A store with no write-ahead log fails as corruption instead of
-        // opening with only its flushed records, and a log that a successor
-        // records as its predecessor must, unless the manifest marks it
-        // obsolete, be present with the recorded size and last sequence
-        // number. Neither writes to the store or needs the writer to set it.
-        options.set_track_and_verify_wals(true);
-        // A log the manifest records with a synced size must be present and
-        // at least that long; a log recorded without one is not checked.
-        // Without it, a read-only open of a store whose writer recorded logs
-        // there crashes the process instead of failing.
-        options.set_track_and_verify_wals_in_manifest(true);
-    }
-    options
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many explicit column-family listings this thread made through
-    /// [`list_rocksdb_column_families`]. Only test builds count. Each thread
-    /// has its own counter, which a Unix test may share with another thread
-    /// through `column_family_listing_counter` to watch it.
-    static COLUMN_FAMILY_LISTINGS: Arc<std::sync::atomic::AtomicU64> =
-        Arc::new(std::sync::atomic::AtomicU64::new(0));
-}
-
-/// Lists the column families of the `RocksDB` store at `path`.
-///
-/// Every explicit listing the bounded open and the schema probe make goes
-/// through here, so test builds count each one. The count does not include
-/// the manifest reads a `RocksDB` open makes itself. `RocksDB` reads all of
-/// `CURRENT` and every record of the manifest it names to list the families.
-pub(crate) fn list_rocksdb_column_families(
-    path: &Path,
-) -> Result<Vec<String>, rust_rocksdb::Error> {
-    #[cfg(test)]
-    COLUMN_FAMILY_LISTINGS.with(|listings| {
-        listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    });
-    DB::list_cf(&Options::default(), path)
-}
-
-/// Returns how many explicit column-family listings the current thread made
-/// through [`list_rocksdb_column_families`], not counting the manifest reads
-/// of a `RocksDB` open.
-#[cfg(test)]
-pub(crate) fn column_family_listings() -> u64 {
-    COLUMN_FAMILY_LISTINGS.with(|listings| listings.load(std::sync::atomic::Ordering::SeqCst))
-}
-
-/// Returns the current thread's listing counter, so another thread can watch
-/// how many times this one listed a store's column families.
-#[cfg(all(test, unix))]
-pub(crate) fn column_family_listing_counter() -> Arc<std::sync::atomic::AtomicU64> {
-    COLUMN_FAMILY_LISTINGS.with(Arc::clone)
 }
 
 /// Allocates the bounded LRU block cache shared by every column family.
@@ -1760,74 +1281,20 @@ pub fn is_missing_table_file_error(error: &rust_rocksdb::Error) -> bool {
 }
 
 fn is_missing_table_file_status(kind: &rust_rocksdb::ErrorKind, message: &str) -> bool {
-    is_missing_file_status(kind, message, names_table_file)
-}
-
-/// Reports whether a `RocksDB` status says a numbered `MANIFEST-*`, table, or
-/// write-ahead log file is absent from disk.
-///
-/// A table counts by either name the engine reads it under: `<n>.sst`, and
-/// `<n>.ldb`, which it tries when the `.sst` is missing. The pinned engine
-/// reports a table missing under both names by its `.sst` path, so
-/// [`is_missing_table_file_error`] keeps that name alone.
-///
-/// A live writer deletes its previous manifest once `CURRENT` names the next
-/// one, deletes the table files its compaction replaced, and deletes a
-/// write-ahead log once a flush covers it, so a read-only open that listed
-/// the older file can find it gone. The same status reports a file that is
-/// lost for good; the text cannot tell the two apart. `CURRENT` and every
-/// other file return `false`, as do statuses other than an absent file.
-pub(crate) fn is_missing_rotated_file_status(
-    kind: &rust_rocksdb::ErrorKind,
-    message: &str,
-) -> bool {
-    is_missing_file_status(kind, message, |status_part| {
-        names_table_file(status_part)
-            || names_numbered_file(status_part, ".ldb")
-            || names_manifest_file(status_part)
-            || names_numbered_file(status_part, ".log")
-    })
-}
-
-/// Matches the I/O status `RocksDB` builds for an absent file whose reported
-/// path satisfies `names_file`.
-fn is_missing_file_status(
-    kind: &rust_rocksdb::ErrorKind,
-    message: &str,
-    names_file: impl Fn(&str) -> bool,
-) -> bool {
     matches!(
         kind,
         rust_rocksdb::ErrorKind::IOError | rust_rocksdb::ErrorKind::NotFound
     ) && message.contains("No such file or directory")
-        && message.split(": ").any(names_file)
-}
-
-/// Reports whether `status_part` is a path whose file name is a numbered
-/// manifest, such as `MANIFEST-000123`.
-fn names_manifest_file(status_part: &str) -> bool {
-    Path::new(status_part)
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .and_then(|file_name| file_name.strip_prefix("MANIFEST-"))
-        .is_some_and(|file_number| {
-            !file_number.is_empty() && file_number.bytes().all(|byte| byte.is_ascii_digit())
-        })
+        && message.split(": ").any(names_table_file)
 }
 
 /// Reports whether `status_part`, one `": "`-separated part of a `RocksDB`
 /// status, is a path whose file name is a table file `RocksDB` numbered.
 fn names_table_file(status_part: &str) -> bool {
-    names_numbered_file(status_part, ".sst")
-}
-
-/// Reports whether `status_part` is a path whose file name is a number
-/// followed by `suffix`, such as `000124.log`.
-fn names_numbered_file(status_part: &str, suffix: &str) -> bool {
     Path::new(status_part)
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
-        .and_then(|file_name| file_name.strip_suffix(suffix))
+        .and_then(|file_name| file_name.strip_suffix(".sst"))
         .is_some_and(|file_number| {
             !file_number.is_empty() && file_number.bytes().all(|byte| byte.is_ascii_digit())
         })
@@ -1887,9 +1354,6 @@ fn usize_to_u64(bytes: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    mod fresh_open;
-    mod read_only_open;
-
     use rust_rocksdb::statistics::Histogram;
 
     use super::*;
@@ -1944,86 +1408,6 @@ mod tests {
         assert!(!is_missing_table_file_status(
             &rust_rocksdb::ErrorKind::IOError,
             "IO error: Input/output error: While pread offset 0 len 64: /canonical/000199.sst"
-        ));
-    }
-
-    #[test]
-    fn only_an_absent_manifest_table_or_log_file_is_a_missing_rotated_file() {
-        let missing =
-            |message| is_missing_rotated_file_status(&rust_rocksdb::ErrorKind::IOError, message);
-        assert!(missing(
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/MANIFEST-000123: No such file or directory"
-        ));
-        assert!(missing(
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/000199.sst: No such file or directory"
-        ));
-        assert!(missing(
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/000124.log: No such file or directory"
-        ));
-        // The `.ldb` name the engine tries when a table's `.sst` is missing.
-        assert!(missing(
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/000199.ldb: No such file or directory"
-        ));
-        assert!(missing(
-            "IO error: No such file or directory: While open a file for random read: \
-             /data/wallet.ldb/1234567.ldb: No such file or directory"
-        ));
-        for message in [
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/server.ldb: No such file or directory",
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/.ldb: No such file or directory",
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/12a.ldb: No such file or directory",
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/000199.ldb.tmp: No such file or directory",
-            // A directory named as a table does not make its other files tables.
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /data/000123.ldb/OPTIONS-000007: No such file or directory",
-            "IO error: Input/output error: While pread offset 0 len 64: /canonical/000199.ldb",
-            "IO error: While open a file for random read: /canonical/000199.ldb: \
-             Permission denied",
-        ] {
-            assert!(!missing(message), "{message}");
-        }
-        assert!(!is_missing_rotated_file_status(
-            &rust_rocksdb::ErrorKind::Corruption,
-            "Corruption: No such file or directory: /canonical/000199.ldb"
-        ));
-        assert!(!is_missing_rotated_file_status(
-            &rust_rocksdb::ErrorKind::Corruption,
-            "Corruption: block checksum mismatch: stored = 1, computed = 2 \
-             in /canonical/000199.ldb offset 0 size 64"
-        ));
-        // The pinned engine reports a table missing by both names with its
-        // `.sst` path, so the secondary's table check keeps that name only.
-        assert!(!is_missing_table_file_status(
-            &rust_rocksdb::ErrorKind::IOError,
-            "IO error: No such file or directory: While open a file for random read: \
-             /canonical/000199.ldb: No such file or directory"
-        ));
-        for message in [
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/CURRENT: No such file or directory",
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/server.log: No such file or directory",
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/.log: No such file or directory",
-            "IO error: No such file or directory: While opening a file for sequentially \
-             reading: /canonical/MANIFEST-: No such file or directory",
-            "IO error: No such file or directory: /data/MANIFEST-000123/OPTIONS-000007",
-            "IO error: While opening a file for sequentially reading: \
-             /canonical/MANIFEST-000123: Permission denied",
-        ] {
-            assert!(!missing(message), "{message}");
-        }
-        assert!(!is_missing_rotated_file_status(
-            &rust_rocksdb::ErrorKind::Corruption,
-            "Corruption: No such file or directory: /canonical/MANIFEST-000123"
         ));
     }
 
@@ -2766,120 +2150,6 @@ mod tests {
         );
         assert!(outcome.is_err());
         assert!(!path.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn only_a_schema_inspection_of_a_directory_skips_the_listing_before_a_probe_open()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = tempfile::tempdir()?;
-        let store = temporary.path().join("store");
-        drop(open_rows_primary(&store)?);
-        let budget = RocksDbResourceBudget::read_only_probe_defaults;
-
-        let before = column_family_listings();
-        drop(open_bounded_rocksdb_read_only_probe(
-            &store,
-            &[DEFAULT_COLUMN_FAMILY_NAME],
-            budget(),
-        )?);
-        assert_eq!(column_family_listings() - before, 1);
-        let before = column_family_listings();
-        drop(open_bounded_rocksdb_read_only_probe(
-            &store,
-            &[DEFAULT_COLUMN_FAMILY_NAME],
-            RocksDbOpenResources::for_schema_inspection(budget()),
-        )?);
-        assert_eq!(column_family_listings() - before, 0);
-
-        // An existing primary open lists even with these resources.
-        let before = column_family_listings();
-        drop(open_bounded_rocksdb(
-            RocksDbOpenRole::ExistingPrimary { path: &store },
-            RocksDbOpenResources::for_schema_inspection(RocksDbResourceBudget::for_local_tests()),
-            rows_family,
-        )?);
-        assert_eq!(column_family_listings() - before, 1);
-
-        // Neither probe creates anything at a missing path, a dangling link,
-        // or a path below a dangling link, such as `volume/store` and
-        // `volume/nested/store` while `volume` is unmounted: the inspection
-        // lists there too, and the listing fails.
-        let missing = temporary.path().join("missing");
-        let dangling = temporary.path().join("dangling");
-        let unmounted = temporary.path().join("unmounted");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&unmounted, &dangling)?;
-        let below_dangling = dangling.join("store");
-        let nested_below_dangling = dangling.join("nested").join("store");
-        for path in [&missing, &dangling, &below_dangling, &nested_below_dangling] {
-            for resources in [
-                RocksDbOpenResources::from(budget()),
-                RocksDbOpenResources::for_schema_inspection(budget()),
-            ] {
-                let before = column_family_listings();
-                assert!(
-                    open_bounded_rocksdb_read_only_probe(
-                        path,
-                        &[DEFAULT_COLUMN_FAMILY_NAME],
-                        resources
-                    )
-                    .is_err()
-                );
-                assert_eq!(column_family_listings() - before, 1);
-                assert!(!missing.exists());
-                assert!(!unmounted.exists());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_schema_inspection_of_a_directory_without_a_store_fails_unchanged()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = tempfile::tempdir()?;
-        let empty = temporary.path().join("empty");
-        fs::create_dir(&empty)?;
-        let without_current = temporary.path().join("without-current");
-        drop(open_rows_primary(&without_current)?);
-        fs::remove_file(without_current.join("CURRENT"))?;
-        let garbled_current = temporary.path().join("garbled-current");
-        drop(open_rows_primary(&garbled_current)?);
-        fs::write(garbled_current.join("CURRENT"), b"not a manifest name\n")?;
-        for path in [&empty, &without_current, &garbled_current] {
-            let entries = |path: &Path| -> std::io::Result<Vec<(std::ffi::OsString, u64)>> {
-                let mut entries = fs::read_dir(path)?
-                    .map(|entry| {
-                        let entry = entry?;
-                        Ok((entry.file_name(), entry.metadata()?.len()))
-                    })
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                entries.sort_unstable();
-                Ok(entries)
-            };
-            let before = entries(path)?;
-            let listings = column_family_listings();
-            let outcome = open_bounded_rocksdb_read_only_probe(
-                path,
-                &[DEFAULT_COLUMN_FAMILY_NAME],
-                RocksDbOpenResources::for_schema_inspection(
-                    RocksDbResourceBudget::read_only_probe_defaults(),
-                ),
-            );
-            let error = outcome
-                .err()
-                .ok_or_else(|| format!("{} must not open", path.display()))?;
-            assert_eq!(column_family_listings() - listings, 0);
-            assert!(
-                matches!(
-                    error.kind(),
-                    rust_rocksdb::ErrorKind::IOError | rust_rocksdb::ErrorKind::Corruption
-                ),
-                "{}: {error}",
-                path.display()
-            );
-            assert_eq!(entries(path)?, before, "{} changed", path.display());
-        }
         Ok(())
     }
 

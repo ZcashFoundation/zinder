@@ -37,26 +37,10 @@ mod publication;
 mod reader;
 mod replay_tail;
 mod rocksdb;
-mod schema_probe;
-// The probe observes a `RocksDB` directory only where Unix file identity
-// exists, so its behavior suite runs there, and the refusal elsewhere.
-#[cfg(all(test, unix))]
-mod schema_init_tests;
 mod schema_open;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod schema_open_tests;
-#[cfg(all(test, not(unix)))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe and inventory on throwaway stores they create"
-)]
-mod schema_probe_non_unix_tests;
-#[cfg(all(test, unix))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe and inventory on throwaway stores they create"
-)]
-mod schema_probe_tests;
+mod schema_probe;
 mod secondary;
 #[cfg(test)]
 mod secondary_tests;
@@ -102,7 +86,6 @@ use zinder_core::{
 };
 
 use crate::RawBlobRetention;
-use crate::rocksdb_schema_probe::{is_transient_path_failure, is_transient_rocksdb_status};
 
 #[cfg(test)]
 use zinder_testkit::process_crash::crash_point;
@@ -155,7 +138,6 @@ pub use rocksdb::RocksDbCanonicalStore;
 pub use rocksdb::{
     CanonicalOwnerCheckpointAdmission, CanonicalOwnerCheckpointEvidence, CanonicalReadyStoreSummary,
 };
-pub use schema_probe::CanonicalSchemaInventory;
 pub use secondary::{CanonicalSecondaryCatchupOutcome, RocksDbCanonicalSecondary};
 pub use served_tree_state::ServedTreeState;
 pub use settled_segments::DEFAULT_SETTLED_SEGMENT_BLOCKS;
@@ -868,8 +850,7 @@ pub enum CanonicalStoreError {
         reason: &'static str,
     },
 
-    /// A builder was pointed at a path that already exists, or a candidate
-    /// build's directory gained an entry before its engine was created.
+    /// A builder was pointed at a path that already exists.
     #[error("canonical store builder requires a fresh path: {path:?}")]
     PathNotFresh {
         /// Existing path refused by the builder.
@@ -920,25 +901,11 @@ pub enum CanonicalStoreError {
         source: getrandom::Error,
     },
 
-    /// The live manifest of a `RocksDB` store changed while a read-only open
-    /// read it, so the open may have joined one manifest state with logs
-    /// listed after another and is not an observation.
-    #[error("canonical store {path:?} changed its manifest during a read-only open")]
-    ChangedDuringOpen {
-        /// Store directory whose `CURRENT` or live manifest changed.
-        path: PathBuf,
-    },
-
-    /// Schema admission of the store's frozen header, migration journal,
-    /// network, and compatibility floor did not open it for this open's role.
+    /// The store's header file did not open it for this role.
     ///
-    /// It is reported before any column family is listed or `store_control`
-    /// decoded. [`Self::awaits_schema_admission`] tells a reader that another
-    /// actor's pending work will admit it, so it stays unready and opens
-    /// again. Every other disposition stops this open: a refusal names its
-    /// remedy, and pending work this open does not perform, such as
-    /// initializing an empty location, needs another actor or another
-    /// release. Only the internal 1.x candidate admission returns it.
+    /// It is reported before the database is opened, or after a secondary's
+    /// catch-up. [`Self::awaits_schema_admission`] says whether to try again.
+    /// Only the internal 1.x candidate rule returns it.
     #[error(
         "canonical store schema admission did not open {path:?}: {}",
         describe_disposition(disposition)
@@ -946,7 +913,7 @@ pub enum CanonicalStoreError {
     SchemaNotAdmitted {
         /// The store whose header was assessed.
         path: PathBuf,
-        /// What the shared decision told this open's role to do.
+        /// What the shared decision told this role to do.
         disposition: Box<crate::schema_admission::Disposition>,
     },
 
@@ -1414,43 +1381,6 @@ impl CanonicalStoreError {
         )
     }
 
-    /// Reports whether this failure to read a store location is one of the
-    /// few that a bounded retry can clear.
-    ///
-    /// Only these are transient: an interrupted, timed-out, would-block, or
-    /// busy filesystem call; a symbolic link whose target is missing, as when
-    /// its volume is not mounted yet; a busy, timed-out, or try-again
-    /// `RocksDB` status; and a `MANIFEST-*`, table (`<n>.sst` or `<n>.ldb`),
-    /// or numbered write-ahead log file that `RocksDB` reports missing; and
-    /// [`Self::ChangedDuringOpen`], a manifest that a live writer appended to
-    /// or replaced while a read-only open read the store. A live writer deletes its
-    /// previous manifest once `CURRENT` names the next one, deletes the table
-    /// files its compaction replaced, and deletes a log once a flush covers
-    /// it, so a read-only open beside it can lose that race and succeed on
-    /// the next attempt. The same failures also report a link target,
-    /// manifest, table, or log file that is gone for good, and one failure
-    /// cannot tell the two apart. A caller therefore retries a small, fixed
-    /// number of times and then reports the failure as permanent.
-    ///
-    /// Every other failure returns `false`, and the caller stops: corruption,
-    /// an invalid or unsupported format, a denied permission on the path or
-    /// on a store file such as `CURRENT` or the manifest, a filesystem loop, a
-    /// path component of the wrong type, an uncategorized I/O failure, an
-    /// unknown `RocksDB` status, any other `RocksDB` I/O error, and any
-    /// failure that is not a path or `RocksDB` read.
-    #[must_use]
-    pub fn is_transient_read_failure(&self) -> bool {
-        if let Self::PathUnavailable { source, .. } = self {
-            return is_transient_path_failure(source.kind());
-        }
-        matches!(self, Self::ChangedDuringOpen { .. })
-            || matches!(
-                self,
-                Self::RocksDbOperation { source, .. }
-                    if is_transient_rocksdb_status(&source.kind(), source.as_ref())
-            )
-    }
-
     /// Reports whether this failure is a reader that requires a larger
     /// reorg window than the store records yet.
     ///
@@ -1470,11 +1400,9 @@ impl CanonicalStoreError {
         )
     }
 
-    /// Reports whether schema admission told this open to wait: another
-    /// actor's pending work, such as an unfinished migration step the
-    /// writer owns, will admit it once done. The caller stays unready and
-    /// opens again. A refusal, or work this open would have to perform, is
-    /// `false`.
+    /// Reports whether schema admission told this open to wait, because
+    /// another actor's pending work will admit it. The caller stays unready
+    /// and opens again.
     #[must_use]
     pub fn awaits_schema_admission(&self) -> bool {
         matches!(
@@ -1538,16 +1466,10 @@ impl CanonicalStoreError {
 fn describe_disposition(disposition: &crate::schema_admission::Disposition) -> String {
     use crate::schema_admission::Disposition;
     match disposition {
-        Disposition::Wait(code) => {
-            format!("{code}: another actor's pending work admits this open once it finishes")
-        }
+        Disposition::Wait(code) => format!("{code}: waiting for another actor to finish"),
         Disposition::Refuse(reason) => format!("{reason} (remedy: {:?})", reason.remedy()),
-        Disposition::Perform(work) => {
-            format!("{}: this open does not perform {work:?}", work.code())
-        }
-        Disposition::CheckInputs(inputs) => {
-            format!("this open does not check the inputs {inputs:?} pending work reads")
-        }
+        Disposition::Perform(work) => format!("{}: this open does not perform it", work.code()),
+        Disposition::CheckInputs(inputs) => format!("this open does not check {inputs:?}"),
         Disposition::Open(_) | Disposition::NoOwnerWork | Disposition::Report => {
             format!("{disposition:?}")
         }
