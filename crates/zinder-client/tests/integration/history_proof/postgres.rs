@@ -121,27 +121,7 @@ impl HistoryStore for PostgresHistoryStore {
         chain: &HistoryBranches,
         through: BlockHeight,
     ) -> eyre::Result<()> {
-        let mut next = self.visible_tip().height;
-        while next < through {
-            next = next.next().ok_or_eyre("the visible tip cannot advance")?;
-            self.writer
-                .commit_live_append(
-                    LiveAppendCommit {
-                        block: chain.build_block(
-                            Branch::Main,
-                            next,
-                            self.policy,
-                            self.writer.light_client_proofs(),
-                        )?,
-                        subtree_roots: Vec::new(),
-                        settled_tip: settled_below(chain, Branch::Main, next)?,
-                        created_at: chain.created_at(Branch::Main, next)?,
-                    },
-                    &self.activations,
-                )
-                .await?;
-        }
-        Ok(())
+        self.append_through(chain, Branch::Main, through).await
     }
 
     async fn reorg(&mut self, chain: &HistoryBranches) -> eyre::Result<()> {
@@ -150,7 +130,13 @@ impl HistoryStore for PostgresHistoryStore {
             .next()
             .ok_or_eyre("the fork height cannot advance")?;
         let tip = chain.tip(Branch::Replacement)?;
-        let replacement = (first_replaced.value()..=tip.height.value())
+        // Like the follower, replace up to one window above the settled tip and
+        // append the rest.
+        let settled = settled_below(chain, Branch::Main, self.visible_tip().height)?;
+        let replaced_through = tip.height.min(BlockHeight::new(
+            settled.height.value() + REORG_WINDOW_BLOCKS,
+        ));
+        let replacement = (first_replaced.value()..=replaced_through.value())
             .map(|height| {
                 let block = chain.build_block(
                     Branch::Replacement,
@@ -166,10 +152,11 @@ impl HistoryStore for PostgresHistoryStore {
                 first_replaced,
                 replacement,
                 &self.activations,
-                chain.created_at(Branch::Replacement, tip.height)?,
+                chain.created_at(Branch::Replacement, replaced_through)?,
             )
             .await?;
-        Ok(())
+        self.append_through(chain, Branch::Replacement, tip.height)
+            .await
     }
 
     async fn canonical_reader(&mut self) -> eyre::Result<Arc<dyn CanonicalReader>> {
@@ -184,6 +171,35 @@ impl HistoryStore for PostgresHistoryStore {
 }
 
 impl PostgresHistoryStore {
+    async fn append_through(
+        &mut self,
+        chain: &HistoryBranches,
+        branch: Branch,
+        through: BlockHeight,
+    ) -> eyre::Result<()> {
+        let mut next = self.visible_tip().height;
+        while next < through {
+            next = next.next().ok_or_eyre("the visible tip cannot advance")?;
+            self.writer
+                .commit_live_append(
+                    LiveAppendCommit {
+                        block: chain.build_block(
+                            branch,
+                            next,
+                            self.policy,
+                            self.writer.light_client_proofs(),
+                        )?,
+                        subtree_roots: Vec::new(),
+                        settled_tip: settled_below(chain, branch, next)?,
+                        created_at: chain.created_at(branch, next)?,
+                    },
+                    &self.activations,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     fn visible_tip(&self) -> BlockId {
         self.writer.event_fence().visible_tip()
     }
