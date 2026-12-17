@@ -17,7 +17,7 @@ use super::{
     light_client_proof_tests::published_proof_store,
     rocksdb::STORE_CONTROL_KEY,
     schema_probe::{
-        MIGRATION_JOURNAL_KEY, ManifestIdentity, STORE_HEADER_KEY, decode_header, decode_journal,
+        MIGRATION_JOURNAL_KEY, ManifestIdentity, STORE_HEADER_KEY, classify_header, decode_journal,
         encode_journal, observe_rocksdb_store, read_current,
     },
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
@@ -25,8 +25,8 @@ use super::{
 use crate::schema_admission::{
     Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, HeaderDefect,
     JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
-    RebuildState, RefusalReason, SchemaSupport, SchemaVersion, SchemaWork, StepProgress,
-    StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    RebuildState, RefusalReason, STORE_HEADER_MAGIC, SchemaSupport, SchemaVersion, SchemaWork,
+    StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1436,13 +1436,228 @@ fn the_header_bound_keeps_the_decoder_s_defects() -> TestResult {
         for prefix in [valid.as_slice(), b"ZNDRSTHD", b"canonical"] {
             let record = padded(prefix, length);
             assert_eq!(
-                decode_header(&record),
-                StoreHeader::decode(&record),
+                classify_header(&record),
+                StoreContents::from_encoded_header(&record),
                 "{length} bytes after {prefix:?}"
             );
         }
     }
-    assert_eq!(decode_header(&valid), StoreHeader::decode(&valid));
+    assert_eq!(
+        classify_header(&valid),
+        StoreContents::Header(header(StoreIdentity::Canonical, NETWORK, 1, 1)?)
+    );
+    Ok(())
+}
+
+/// Encodes the frozen frame around arbitrary field values.
+fn framed(identity: &str, network_id: u32, store: u16, floor: u16) -> Vec<u8> {
+    let mut encoded = STORE_HEADER_MAGIC.to_vec();
+    encoded.push(u8::try_from(identity.len()).unwrap_or(u8::MAX));
+    encoded.extend_from_slice(identity.as_bytes());
+    encoded.extend_from_slice(&network_id.to_be_bytes());
+    encoded.extend_from_slice(&store.to_be_bytes());
+    encoded.extend_from_slice(&floor.to_be_bytes());
+    encoded
+}
+
+/// A defective header's name, record, recognized identity and network,
+/// and the refusal they earn in a canonical binary on [`NETWORK`].
+type DefectiveCase = (
+    &'static str,
+    Vec<u8>,
+    (Option<StoreIdentity>, Option<Network>),
+    RefusalReason,
+);
+
+fn defective_header_cases() -> [DefectiveCase; 7] {
+    let canonical = StoreIdentity::Canonical.as_str();
+    let wallet = StoreIdentity::Wallet.as_str();
+    let own = NETWORK.id();
+    let testnet = Network::ZcashTestnet.id();
+    let invalid = |defect| RefusalReason::RebuildRequired {
+        cause: RebuildCause::InvalidHeader { defect },
+    };
+    [
+        (
+            "foreign-identity-schema-zero",
+            framed(wallet, own, 0, 1),
+            (Some(StoreIdentity::Wallet), Some(NETWORK)),
+            RefusalReason::StoreIdentityMismatch {
+                found: StoreIdentity::Wallet,
+            },
+        ),
+        (
+            "foreign-identity-unknown-network",
+            framed(wallet, u32::MAX, 1, 1),
+            (Some(StoreIdentity::Wallet), None),
+            RefusalReason::StoreIdentityMismatch {
+                found: StoreIdentity::Wallet,
+            },
+        ),
+        (
+            "foreign-network-floor-above-schema",
+            framed(canonical, testnet, 1, 2),
+            (Some(StoreIdentity::Canonical), Some(Network::ZcashTestnet)),
+            RefusalReason::ChainEpochNetworkMismatch {
+                found: Network::ZcashTestnet,
+            },
+        ),
+        (
+            "foreign-network-unknown-identity",
+            framed("zinder-v0", testnet, 1, 1),
+            (None, Some(Network::ZcashTestnet)),
+            RefusalReason::ChainEpochNetworkMismatch {
+                found: Network::ZcashTestnet,
+            },
+        ),
+        (
+            "own-lineage-schema-zero",
+            framed(canonical, own, 0, 1),
+            (Some(StoreIdentity::Canonical), Some(NETWORK)),
+            invalid(HeaderDefect::InvalidSchema { schema: 0 }),
+        ),
+        (
+            "own-lineage-unknown-network",
+            framed(canonical, u32::MAX, 1, 1),
+            (Some(StoreIdentity::Canonical), None),
+            invalid(HeaderDefect::UnknownNetwork),
+        ),
+        (
+            "own-network-missing-identity",
+            framed("", own, 1, 1),
+            (None, Some(NETWORK)),
+            invalid(HeaderDefect::MissingIdentity),
+        ),
+    ]
+}
+
+#[test]
+fn a_defective_header_keeps_its_lineage_and_network_and_a_foreign_one_is_refused_first()
+-> TestResult {
+    let temporary = TempDir::new()?;
+    let recorded = journal(1, 2, 1)?;
+    let cases = defective_header_cases();
+    for (name, record, (identity, network), refusal) in cases {
+        let path = temporary.path().join(name);
+        // No canonical families: the refusal comes from the header, never
+        // from the inventory.
+        seed_closed(
+            &path,
+            &[],
+            &[
+                (STORE_HEADER_KEY, record.clone()),
+                (MIGRATION_JOURNAL_KEY, encode_journal(recorded)),
+            ],
+        )?;
+        let contents = StoreContents::from_encoded_header(&record);
+        let StoreContents::DefectiveHeader(defective) = contents else {
+            return Err(format!("{name}: classified {contents:?}").into());
+        };
+        let observation = observe_unchanged(&path)?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(contents).with_journal(JournalState::Recorded(recorded)),
+            "{name}"
+        );
+        assert_eq!(
+            (defective.identity(), defective.network()),
+            (identity, network),
+            "{name}"
+        );
+        assert_eq!(
+            Some(defective.defect()),
+            StoreHeader::decode(&record).err(),
+            "{name}"
+        );
+        for context in [baseline_context(), upgrading_context()?] {
+            let assessment = context.assess(observation);
+            assert_eq!(
+                assessment.decision(),
+                &AdmissionDecision::Refused(refusal.clone()),
+                "{name}"
+            );
+            assert_eq!(
+                assessment.disposition(AdmissionRole::Inspector),
+                Disposition::Report,
+                "{name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_frame_names_nothing_even_around_foreign_fields() -> TestResult {
+    let temporary = TempDir::new()?;
+    let mut truncated = framed(
+        StoreIdentity::Wallet.as_str(),
+        Network::ZcashTestnet.id(),
+        1,
+        1,
+    );
+    truncated.pop();
+    let mut trailing = framed(
+        StoreIdentity::Wallet.as_str(),
+        Network::ZcashTestnet.id(),
+        1,
+        1,
+    );
+    trailing.push(0);
+    let mut unmarked = framed(
+        StoreIdentity::Wallet.as_str(),
+        Network::ZcashTestnet.id(),
+        1,
+        1,
+    );
+    unmarked[0] ^= 0xFF;
+    let oversized = padded(
+        &framed(
+            StoreIdentity::Wallet.as_str(),
+            Network::ZcashTestnet.id(),
+            1,
+            1,
+        ),
+        OVERSIZED,
+    );
+    let cases = [
+        (
+            "truncated",
+            HeaderDefect::Length {
+                found: truncated.len(),
+            },
+            truncated,
+        ),
+        (
+            "trailing",
+            HeaderDefect::Length {
+                found: trailing.len(),
+            },
+            trailing,
+        ),
+        ("unmarked", HeaderDefect::MissingMagic, unmarked),
+        (
+            "oversized",
+            HeaderDefect::Length { found: OVERSIZED },
+            oversized,
+        ),
+    ];
+    for (name, defect, record) in cases {
+        let path = temporary.path().join(name);
+        seed_closed(&path, &[], &[(STORE_HEADER_KEY, record)])?;
+        let observation = observe_unchanged(&path)?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::InvalidHeader { defect }),
+            "{name}"
+        );
+        for context in [baseline_context(), upgrading_context()?] {
+            assert_eq!(
+                context.assess(observation).decision(),
+                &rebuild_required(RebuildCause::InvalidHeader { defect }),
+                "{name}"
+            );
+        }
+    }
     Ok(())
 }
 

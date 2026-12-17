@@ -25,12 +25,12 @@ use crate::{
     RocksDbOpenResources, RocksDbResourceBudget, open_bounded_rocksdb_read_only_probe,
     schema_admission::{
         AdmittedSchema, HeaderDefect, JournalState, MigrationJournal, STORE_HEADER_MAGIC,
-        SchemaSupport, SchemaVersion, StepProgress, StoreContents, StoreEngine, StoreHeader,
-        StoreIdentity, StoreObservation,
+        SchemaSupport, SchemaVersion, StepProgress, StoreContents, StoreEngine, StoreIdentity,
+        StoreObservation,
     },
 };
 
-/// Default-family key of the frozen [`StoreHeader`] record.
+/// Default-family key of the frozen [`StoreHeader`](crate::schema_admission::StoreHeader) record.
 pub(super) const STORE_HEADER_KEY: &[u8] = b"store_header";
 /// Default-family key of an unfinished blocking step's journal record.
 pub(super) const MIGRATION_JOURNAL_KEY: &[u8] = b"migration_journal";
@@ -121,7 +121,12 @@ impl RocksDbCanonicalStore {
     /// path, an empty directory, and a location that holds no `RocksDB` file
     /// are observed the same way on every target.
     ///
-    /// In a `RocksDB` store, a header decides the contents. Without one, a
+    /// In a `RocksDB` store, a header decides the contents, classified by
+    /// [`StoreContents::from_encoded_header`]: a record whose frame is intact
+    /// but whose fields are defective is [`StoreContents::DefectiveHeader`]
+    /// and keeps the identity and network it names, so admission refuses a
+    /// foreign one as foreign, and a broken frame is
+    /// [`StoreContents::InvalidHeader`]. Without a header, a
     /// migration journal, readable or not, is 1.x metadata, so the store is
     /// [`StoreContents::InvalidHeader`] with [`HeaderDefect::MissingHeader`]
     /// and keeps its journal state, whatever control record it also holds.
@@ -308,7 +313,7 @@ pub(super) fn observe_rocksdb_store(
         db,
         STORE_HEADER_KEY,
         "schema probe header read",
-        decode_header,
+        classify_header,
     )?;
     let journal = read_pinned(
         db,
@@ -317,10 +322,7 @@ pub(super) fn observe_rocksdb_store(
         decode_bounded_journal,
     )?;
     let contents = match (header, journal) {
-        (Some(decoded), _) => decoded.map_or_else(
-            |defect| StoreContents::InvalidHeader { defect },
-            StoreContents::Header,
-        ),
+        (Some(contents), _) => contents,
         (None, Some(_)) => StoreContents::InvalidHeader {
             defect: HeaderDefect::MissingHeader,
         },
@@ -759,21 +761,25 @@ fn read_pinned<T>(
     Ok(pinned.map(|encoded| inspect(&encoded)))
 }
 
-/// Decodes a header record within [`STORE_HEADER_MAXIMUM_LENGTH`].
+/// Classifies a header record within [`STORE_HEADER_MAXIMUM_LENGTH`] with
+/// [`StoreContents::from_encoded_header`].
 ///
-/// A longer record is refused before decoding, with the defect
-/// [`StoreHeader::decode`] reports for it: [`HeaderDefect::MissingMagic`]
+/// A longer record cannot hold an intact frame, so it is
+/// [`StoreContents::InvalidHeader`] before decoding, with the defect
+/// [`StoreHeader::decode`](crate::schema_admission::StoreHeader::decode) reports for it: [`HeaderDefect::MissingMagic`]
 /// first, then [`HeaderDefect::Length`].
-pub(super) fn decode_header(encoded: &[u8]) -> Result<StoreHeader, HeaderDefect> {
+pub(super) fn classify_header(encoded: &[u8]) -> StoreContents {
     if encoded.len() <= STORE_HEADER_MAXIMUM_LENGTH {
-        StoreHeader::decode(encoded)
-    } else if encoded.starts_with(&STORE_HEADER_MAGIC) {
-        Err(HeaderDefect::Length {
-            found: encoded.len(),
-        })
-    } else {
-        Err(HeaderDefect::MissingMagic)
+        return StoreContents::from_encoded_header(encoded);
     }
+    let defect = if encoded.starts_with(&STORE_HEADER_MAGIC) {
+        HeaderDefect::Length {
+            found: encoded.len(),
+        }
+    } else {
+        HeaderDefect::MissingMagic
+    };
+    StoreContents::InvalidHeader { defect }
 }
 
 /// Decodes a journal record, refusing one longer than

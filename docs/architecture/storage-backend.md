@@ -1492,9 +1492,13 @@ upgrade runner must durably sync the log and flush the `default` family's
 journal to a table file before it mutates data, then observe again while it
 holds writer exclusivity; no runtime provides that guarantee yet. It reads
 each key through a pinned RocksDB buffer, one key at a time, without filling
-the block cache, and copies none of them. A header longer than the 272 bytes its frozen
-shape allows takes the defect the decoder reports for it, the missing magic
-first and then the length, without being decoded. A journal longer than its
+the block cache, and copies none of them. It classifies a header record with
+`StoreContents::from_encoded_header`, so a record whose frame is intact but
+whose fields are defective keeps the identity and network it names and is
+refused as foreign when either names another lineage or network. A header
+longer than the 272 bytes its frozen shape allows cannot hold an intact frame:
+it is `InvalidHeader` with the defect the decoder reports for it, the missing
+magic first and then the length, without being decoded. A journal longer than its
 63-byte maximum is `unreadable`, and only the identity and schema at the start
 of a `store_control` record are read. These bounds limit the probe's own
 work, not its memory. The probe's 4 MiB budget limits the block cache only.
