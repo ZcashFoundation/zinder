@@ -53,9 +53,11 @@ impl PostgresSslMode {
             "require" => Ok(Self::Require),
             "verify-ca" | "verify_ca" => Ok(Self::VerifyCa),
             "verify-full" | "verify_full" => Ok(Self::VerifyFull),
-            other => Err(PostgresStoreError::config(format!(
-                "unsupported postgres ssl_mode '{other}' (expected disable|prefer|require|verify-ca|verify-full)"
-            ))),
+            // The supplied value is not echoed: a malformed DSN can carry the
+            // rest of the connection string, password included, into it.
+            _ => Err(PostgresStoreError::config(
+                "unsupported postgres ssl_mode (expected disable|prefer|require|verify-ca|verify-full)",
+            )),
         }
     }
 
@@ -673,6 +675,59 @@ mod tests {
             .is_err(),
             "verify-ca must reject untrusted CA chains with matching SAN"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsupported_ssl_mode_names_the_supported_values_without_echoing_input() -> eyre::Result<()>
+    {
+        const SENTINEL: &str = "zinder-sslmode-sentinel";
+        let outcome = PostgresSslMode::parse(SENTINEL);
+        let Err(error @ PostgresStoreError::Config { .. }) = outcome else {
+            return Err(eyre::eyre!(
+                "expected a configuration error, got {outcome:?}"
+            ));
+        };
+        let display = error.to_string();
+        assert!(
+            display.contains("disable|prefer|require|verify-ca|verify-full"),
+            "the error must list the supported values: {display}",
+        );
+        assert!(!display.contains(SENTINEL));
+        assert!(!format!("{error:?}").contains(SENTINEL));
+        Ok(())
+    }
+
+    #[test]
+    fn a_malformed_ssl_mode_in_the_database_url_is_not_reflected() -> eyre::Result<()> {
+        const SENTINEL: &str = "zinder-dsn-sentinel";
+        let cases = [
+            // An unterminated quote carries the rest of the DSN into the value.
+            format!("host=127.0.0.1 sslmode='verify-full password={SENTINEL}"),
+            format!("host=127.0.0.1 password=p sslmode='{SENTINEL}'"),
+            format!("postgres://u:p@127.0.0.1:1/zinder?sslmode={SENTINEL}"),
+            format!("postgres://u:p@127.0.0.1:1/zinder?sslmode=require%26password%3D{SENTINEL}"),
+        ];
+        for database_url in cases {
+            let config = crate::connection::PostgresPoolConfig::new(
+                SecretString::from(database_url),
+                "public",
+            );
+            let outcome = crate::connection::PostgresProbePool::new(config);
+            let Err(error @ PostgresStoreError::Config { .. }) = outcome else {
+                return Err(eyre::eyre!(
+                    "expected a configuration error, got {:?}",
+                    outcome.map(|_| "a pool")
+                ));
+            };
+            let display = error.to_string();
+            assert!(display.contains("disable|prefer|require|verify-ca|verify-full"));
+            assert!(
+                !display.contains(SENTINEL),
+                "Display reflected input: {display}"
+            );
+            assert!(!format!("{error:?}").contains(SENTINEL));
+        }
         Ok(())
     }
 
