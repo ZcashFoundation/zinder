@@ -122,7 +122,9 @@ pub fn observe(
         let entry = entry.map_err(unavailable(path))?;
         // The header precedes every other file, so a lone temporary file means
         // a crash stopped the first one before any store existed.
-        if entry.file_name() == TEMPORARY_FILE_NAME {
+        if entry.file_name() == TEMPORARY_FILE_NAME
+            && entry.file_type().map_err(unavailable(path))?.is_file()
+        {
             continue;
         }
         is_empty = false;
@@ -176,7 +178,15 @@ pub fn replace(
 ) -> Result<(), StoreLocationError> {
     let target = directory.join(STORE_HEADER_FILE_NAME);
     let temporary = directory.join(TEMPORARY_FILE_NAME);
-    let mut file = File::create(&temporary).map_err(unavailable(&temporary))?;
+    // A leftover entry can be a link to the published record or another file,
+    // so it is removed rather than truncated.
+    match std::fs::remove_file(&temporary) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(unavailable(&temporary)(error));
+        }
+        _ => {}
+    }
+    let mut file = File::create_new(&temporary).map_err(unavailable(&temporary))?;
     file.write_all(&encode(header, rebuild, journal))
         .and_then(|()| file.sync_all())
         .map_err(unavailable(&temporary))?;
@@ -263,11 +273,16 @@ fn encode(header: StoreHeader, rebuild: Rebuild, journal: Option<MigrationJourna
 
 /// Decodes a header file.
 ///
-/// A record that fails its magic, length, or checksum names nothing. Behind a
+/// A record that fails its magic, length, or checksum names nothing, so its
+/// journal and rebuild state are unreadable, never absent. Behind a
 /// valid checksum, a rebuild byte or journal that does not decode is reported
 /// as unreadable, so the store is never opened as finished.
 fn decode(encoded: &[u8]) -> StoreObservation {
-    let broken = |defect| StoreObservation::new(StoreContents::InvalidHeader { defect });
+    let broken = |defect| {
+        StoreObservation::new(StoreContents::InvalidHeader { defect })
+            .with_journal(JournalState::Unreadable)
+            .with_rebuild(RebuildState::Unreadable)
+    };
     let Some(rest) = encoded.strip_prefix(&STORE_HEADER_MAGIC) else {
         return broken(HeaderDefect::MissingMagic);
     };

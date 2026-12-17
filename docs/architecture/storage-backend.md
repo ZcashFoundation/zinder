@@ -1564,7 +1564,7 @@ manifest.
 A location without the file is classified by what is there:
 
 - A missing path or an empty directory is empty. So is a directory that
-  holds only the temporary file of an interrupted first header.
+  holds only the regular temporary file of an interrupted first header.
 - A directory with a `canonical-construction-manifest.v<n>.json` file is
   pre-baseline. Published canonical stores have had one since v0.5.0.
 - Anything else is unrecognized, including an older canonical store and any
