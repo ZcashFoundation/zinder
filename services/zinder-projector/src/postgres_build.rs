@@ -293,6 +293,7 @@ pub async fn build_postgres_wallet_from_canonical_with_cancellation(
         &canonical_snapshot,
         &plan,
         fence.clone(),
+        &heartbeat,
         &cancelled,
     )
     .await;
@@ -610,11 +611,16 @@ fn validate_canonical_admission(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold build threads the canonical plan, lease, and cancellation through explicitly"
+)]
 async fn execute_fenced_cold_build(
     options: &PostgresWalletBuildOptions,
     canonical: &PostgresCanonicalSnapshot,
     plan: &AdmittedCanonicalBuildPlan,
     fence: PostgresWalletWriterFence,
+    heartbeat: &LeaseHeartbeatGuard,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(PostgresWalletStore, BuildProgressState), PostgresWalletBuildError> {
     let session = PostgresWalletStore::begin_cold_build(
@@ -641,6 +647,7 @@ async fn execute_fenced_cold_build(
             &ctx,
             BlockHeightRange::inclusive(plan.first_height, plan.settled_tip.height),
             &mut progress,
+            heartbeat,
             cancelled,
         )
         .await?
@@ -665,6 +672,7 @@ async fn execute_fenced_cold_build(
             &ctx,
             BlockHeightRange::inclusive(live_start, plan.epoch.visible_tip_height),
             &mut progress,
+            heartbeat,
             cancelled,
         )
         .await?
@@ -685,11 +693,16 @@ struct PhaseExecutionContext<'a> {
     is_settled_phase: bool,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the phase loop tracks explicit session, context, bounds, progress, lease, and cancellation"
+)]
 async fn replay_phase_in_chunks(
     session_slot: &mut Option<PostgresWalletBuildSession>,
     ctx: &PhaseExecutionContext<'_>,
     phase_range: BlockHeightRange,
     progress: &mut BuildProgressState,
+    heartbeat: &LeaseHeartbeatGuard,
     cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Option<PostgresWalletStore>, PostgresWalletBuildError> {
     let source = SnapshotChunkSource {
@@ -699,6 +712,7 @@ async fn replay_phase_in_chunks(
         session_slot,
         ctx,
         progress,
+        heartbeat,
         cancelled,
         finished_store: None,
     };
@@ -740,6 +754,7 @@ struct ChunkApplier<'a, 'ctx> {
     session_slot: &'a mut Option<PostgresWalletBuildSession>,
     ctx: &'a PhaseExecutionContext<'ctx>,
     progress: &'a mut BuildProgressState,
+    heartbeat: &'a LeaseHeartbeatGuard,
     cancelled: &'a (dyn Fn() -> bool + Send + Sync),
     finished_store: Option<PostgresWalletStore>,
 }
@@ -752,6 +767,11 @@ impl CanonicalChunkSink for ChunkApplier<'_, '_> {
         range: BlockHeightRange,
         loaded: LoadedCanonicalChunk,
     ) -> Result<(), PostgresWalletBuildError> {
+        // A builder that lost its lease must not plan against the tables a new
+        // owner may have truncated.
+        if let Some(lost) = self.heartbeat.lost_fence() {
+            return Err(PostgresWalletBuildError::WalletStore { source: lost });
+        }
         let chunk = validate_loaded_chunk(range, loaded, self.progress)?;
         let is_final_chunk_of_build = range.end == self.ctx.plan.epoch.visible_tip_height;
         self.finished_store = apply_chunk_with_adaptive_split(
