@@ -3536,3 +3536,30 @@ fn observation_lists_no_family_and_the_inventory_lists_once() -> TestResult {
     assert_eq!(column_family_listings() - before, 0);
     Ok(())
 }
+
+/// A store moved away after its manifest is read is retried, never
+/// observed, and nothing is created where it was.
+#[test]
+fn a_store_moved_after_its_manifest_is_read_is_retried_and_never_recreated() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = seeded_store(&temporary.path().join("canonical"))?;
+    let moved = temporary.path().join("moved");
+    let before = ManifestIdentity::read(&path)?;
+    let files = snapshot(&path)?;
+    std::fs::rename(&path, &moved)?;
+    let error = observe_rocksdb_store(&path, Some(&before))
+        .err()
+        .ok_or("a moved store must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::ChangedDuringOpen { path: changed } if changed == &path),
+        "{error:?}"
+    );
+    assert!(error.is_transient_read_failure(), "{error:?}");
+    assert!(!path.exists(), "the probe recreated the moved store");
+    assert_eq!(
+        snapshot(&moved)?,
+        files,
+        "the probe changed the moved store"
+    );
+    Ok(())
+}

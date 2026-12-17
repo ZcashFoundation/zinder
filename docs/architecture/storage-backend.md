@@ -1777,8 +1777,28 @@ families the probe does not open, so the probe's memory still follows the
 manifest's size and has no hard bound. A failed direct-I/O open that retries
 with buffered I/O can repeat that work. The open also reports a directory
 without a store or with a corrupt one. At a path that is not a directory, the
-probe still lists first, so the listing fails there before `rust-rocksdb`
-could create the directory. A damaged record in the middle of a log fails the open as
+probe still lists first, so the listing fails there without a direct-I/O
+fallback.
+
+The probe never creates a directory. The `rust-rocksdb` release creates the
+path it opens before every open, a read-only one included, so Zinder builds a
+[vendored copy](../../vendor/README.md) whose read-only opens skip that step,
+and the engine's read-only open with `create_if_missing` off only reads. A
+store, or a parent of it, removed or renamed after the probe checks the path
+and before either open attempt therefore stays missing, and the open fails
+with the engine's missing-`CURRENT` error for that path, which an observation
+reports as `ChangedDuringOpen`. The probe reads the store by name and holds
+no handle on the directory it checked, so a path swap has limits. A store
+renamed into the path during the open is the one the engine reads, and the
+engine reads `CURRENT`, the manifest, the logs, and the tables by separate
+names, so swaps between those reads can mix two stores' files. The manifest
+identity check below refuses either case when `CURRENT` or the manifest at
+the path differs after the open, but not when the original store is back in
+place by then. Read-write and secondary opens still create the path they
+open, so an existing primary lists its families first, and a secondary opens
+only the directory of a writer's existing store.
+
+A damaged record in the middle of a log fails the open as
 corruption instead of ending the replay, as RocksDB's default point-in-time
 recovery would. A record cut short at the end of a log file, any log file and
 not only the newest, still ends that file's replay, because the writer may be

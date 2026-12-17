@@ -1,0 +1,25 @@
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -12,6 +12,8 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ //
++// Modified by the Zinder project: a read-only open does not create the
++// database directory. See vendor/README.md in the Zinder repository.
+
+ use std::cell::RefCell;
+ use std::collections::{BTreeMap, HashMap};
+@@ -1077,7 +1079,12 @@
+
+         let cpath = to_cpath(&path)?;
+
+-        if let Err(e) = fs::create_dir_all(&path) {
++        // A read-only open never needs the directory: RocksDB reports a
++        // missing database itself, and creates the directory when
++        // `create_if_missing` is set.
++        if !matches!(access_type, AccessType::ReadOnly { .. })
++            && let Err(e) = fs::create_dir_all(&path)
++        {
+             return Err(Error::new(format!(
+                 "Failed to create RocksDB directory: `{e:?}`."
+             )));

@@ -596,9 +596,10 @@ pub fn open_bounded_rocksdb(
         settled_segment_readers: _,
         schema_inspection,
     } = resources.into();
-    // `rust-rocksdb` creates the store directory before every open, even a
-    // read-only one. Listing the families first fails on a path that holds
-    // no store, so such an open never creates a directory there and never
+    // `rust-rocksdb` creates the store directory before every open except a
+    // read-only one, which the vendored copy leaves alone (vendor/README.md).
+    // Listing the families first fails on a path that holds no store, so an
+    // existing primary never creates a directory there, and neither open
     // logs a direct-I/O fallback for it. A schema inspection's read-only
     // probe lists only when the path is not a directory: its caller already
     // found a `RocksDB` directory there, and skipping the listing saves its
@@ -659,6 +660,11 @@ pub fn open_bounded_rocksdb(
 /// caller's full writer or reader cache. Table-file opens are serialized to
 /// one thread and capped by `max_open_files`, and direct reads fall back to
 /// buffered I/O when the filesystem rejects direct I/O.
+///
+/// Neither attempt creates a directory, so a store removed or moved away
+/// while the probe opens it, or a parent of it, stays missing and the open
+/// fails. The probe reads `path` by name: it does not hold the directory it
+/// checked, so a store swapped in at `path` during the open is the one read.
 pub fn open_bounded_rocksdb_read_only_probe<S>(
     path: &Path,
     column_family_names: &[S],
@@ -1534,6 +1540,8 @@ fn usize_to_u64(bytes: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    mod read_only_open;
+
     use rust_rocksdb::statistics::Histogram;
 
     use super::*;

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks that vendor/rust-rocksdb is the crates.io rust-rocksdb release that
-# vendor/README.md records. The archive must have the recorded SHA-256, and
-# its Cargo.toml, LICENSE, and src/ must match the copy exactly.
+# vendor/README.md records, with only vendor/rust-rocksdb.patch applied. The
+# archive must have the recorded SHA-256, and its Cargo.toml, LICENSE, and
+# src/ with that patch applied must match the copy exactly.
 #
 # Usage: scripts/check-vendored-rust-rocksdb.sh [--crate PATH]
 #
@@ -38,6 +39,8 @@ mkdir "${work}/archive" "${work}/expected"
 tar -xzf "${archive}" -C "${work}/archive"
 extracted="${work}/archive/rust-rocksdb-${version}"
 cp -R "${extracted}/Cargo.toml" "${extracted}/LICENSE" "${extracted}/src" "${work}/expected/"
+patch --batch --forward --quiet -p1 -d "${work}/expected" < "${root}/vendor/rust-rocksdb.patch" \
+  || fail "vendor/rust-rocksdb.patch does not apply to the archive"
 diff -r "${work}/expected" "${root}/vendor/rust-rocksdb" \
-  || fail "vendor/rust-rocksdb differs from the archive"
+  || fail "vendor/rust-rocksdb differs from the patched archive"
 printf 'check-vendored-rust-rocksdb: ok\n'
