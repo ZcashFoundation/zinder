@@ -2547,10 +2547,12 @@ fn network_upgrade_schedule_from_message(
     network: Network,
     mut response: chain::NetworkUpgradeActivationsResponse,
 ) -> Result<NetworkUpgradeSchedule, IndexerError> {
+    let freshness = confirm_current::chain_view_freshness(response.chain_view.as_ref())?;
     let chain_epoch =
         chain_epoch_from_chain_view_with_network(network, response.chain_view.take())?;
     Ok(NetworkUpgradeSchedule {
         chain_epoch,
+        freshness,
         activations: network_upgrade_activations_from_message(network, response)?,
     })
 }

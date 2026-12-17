@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight, BlockHeightRange, BlockId,
-    BlockSelector, ChainEpoch, ChainEpochPin, ChainValuePoolsAtTip, CompactBlock,
+    BlockSelector, ChainEpoch, ChainEpochPin, ChainFreshness, ChainValuePoolsAtTip, CompactBlock,
     CompactBlockNullifiers, CompactPool, MempoolEntry, MempoolEvictionReason,
     NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootArtifact,
     SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
@@ -378,14 +378,20 @@ pub struct TransparentOutpointSpendStatuses {
 /// The network-upgrade activation table an index serves, with the chain
 /// epoch it was read from.
 ///
-/// Both come from one server answer, so a caller decides whether each
+/// All three come from one server answer, so a caller decides whether each
 /// upgrade is active by comparing its activation height with
 /// `chain_epoch.visible_tip_height`, without a second request that could see
-/// another epoch.
+/// another epoch. `freshness` says whether that tip is current or one the
+/// server holds, for example while its writer is parked on a block it cannot
+/// decode, so a caller can tell a held tip from a current one before it
+/// treats a difference from its own schedule as a divergence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkUpgradeSchedule {
     /// Chain epoch of the serving data the table was read from.
     pub chain_epoch: ChainEpoch,
+    /// Writer-attested freshness of `chain_epoch`'s tip, as the server
+    /// relayed it. [`ChainFreshness::unknown`] when the server sent none.
+    pub freshness: ChainFreshness,
     /// Activation table the index's canonical writer admitted from its node.
     pub activations: NetworkUpgradeActivations,
 }
@@ -990,9 +996,12 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # use zinder_client::{ChainFreshnessState, ChainIndex, IndexerError};
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let schedule = client.network_upgrade_schedule().await?;
+    /// if schedule.freshness.state != ChainFreshnessState::Current {
+    ///     // The tip may be held: judge activations again once it is current.
+    /// }
     /// let tip = schedule.chain_epoch.visible_tip_height;
     /// let active = schedule
     ///     .activations

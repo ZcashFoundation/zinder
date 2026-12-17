@@ -34,7 +34,7 @@ use tonic::{
 };
 use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, Capability, CapabilityDescriptor, ChainEvent,
-    ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
+    ChainFreshnessState, ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network, NetworkUpgradeActivation, OwnedChainSnapshot,
     RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransactionId,
     TransparentAddressTxIdsQuery, TransparentInputKind, TransparentLockHash, TransparentOutPoint,
@@ -1524,6 +1524,13 @@ impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRp
                         settled_tip: Some(tip()),
                         ..Default::default()
                     }),
+                    // The tip a server holds while its writer is parked.
+                    freshness: Some(chain::ChainFreshness {
+                        state: chain::ChainFreshnessState::Parked as i32,
+                        observed_at_unix_millis: Some(1_774_670_400_000),
+                        age_millis: Some(1_000),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 activations: vec![chain::NetworkUpgradeActivation {
@@ -1688,6 +1695,31 @@ async fn a_cached_revision_22_descriptor_refreshes_when_the_server_upgrades() ->
         calls.load(std::sync::atomic::Ordering::SeqCst),
         cached_calls + 1
     );
+    Ok(())
+}
+
+/// The typed schedule keeps the freshness its chain view carried, so a caller
+/// can tell a held tip from a current one.
+#[tokio::test]
+async fn a_held_schedule_keeps_its_freshness() -> eyre::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(CountingServerInfo::new())
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    let schedule = index.network_upgrade_schedule().await?;
+
+    assert_eq!(schedule.freshness.state, ChainFreshnessState::Parked);
+    assert_eq!(schedule.freshness.age, Some(Duration::from_secs(1)));
+    assert_eq!(schedule.chain_epoch.visible_tip_height, BlockHeight::new(1));
     Ok(())
 }
 

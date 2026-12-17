@@ -101,6 +101,12 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         self.inner.network_upgrade_schedule().await
     }
 
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<zinder_core::NetworkUpgradeActivations, QueryError> {
+        self.inner.network_upgrade_activations().await
+    }
+
     async fn visible_tip_block(
         &self,
         at_epoch_id: Option<ChainEpochId>,

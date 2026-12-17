@@ -265,11 +265,13 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError>;
 
     /// Returns the network-upgrade activation table the canonical writer
-    /// admitted with the current serving pair. The default reads
-    /// [`Self::network_upgrade_schedule`].
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
-        Ok(self.network_upgrade_schedule().await?.activations)
-    }
+    /// admitted with the current serving pair, without its epoch.
+    ///
+    /// The table names no epoch, so an implementation reads it without
+    /// keeping the pair readable for pins, unlike
+    /// [`Self::network_upgrade_schedule`]. There is no default: a wrapper
+    /// delegates both methods, so it keeps the wrapped query's retention.
+    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(

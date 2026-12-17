@@ -87,6 +87,12 @@ macro_rules! delegate_wallet_query_api {
                 self.$field.network_upgrade_schedule().await
             }
 
+            async fn network_upgrade_activations(
+                &self,
+            ) -> Result<zinder_core::NetworkUpgradeActivations, zinder_query::QueryError> {
+                self.$field.network_upgrade_activations().await
+            }
+
             async fn visible_tip_block(
                 &self,
                 at_epoch_id: Option<zinder_core::ChainEpochId>,
