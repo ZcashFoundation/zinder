@@ -1,3 +1,4 @@
+mod compiled_upgrade_schedule;
 mod decoder_containment;
 mod node_set;
 mod nu7_activation_boundary;

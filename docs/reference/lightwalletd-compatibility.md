@@ -19,7 +19,7 @@ Name one of these levels in release notes and operator docs, and claim the highe
 | `client-compatible` | A named lightwalletd client completes bootstrap, restore, transparent discovery, shielded-note discovery, send, and pending-transaction observation. |
 | `public-operator-compatible` | The deployed endpoint has TLS, access control, readiness, rate limits, and log redaction in place. Zinder never records a client address, and records request parameters only at `debug` ([Client addresses and request parameters](../architecture/service-operations.md#client-addresses-and-request-parameters)); the operator keeps its edge proxy logs to the same rule. |
 
-A named wallet is supported once it passes end-to-end certification against a release on the claimed network. Method coverage by itself is not a support claim. When you call the adapter a drop-in replacement, name the protocol pin, the claimed methods, and the level.
+A named wallet is supported once it passes end-to-end certification against a release on the claimed network, following [Certify a consumer](../runbooks/testing.md#certify-a-consumer). Method coverage by itself is not a support claim. When you call the adapter a drop-in replacement, name the protocol pin, the claimed methods, and the level.
 
 ### Wallet kits that cannot follow NU7
 
@@ -169,8 +169,8 @@ Both methods describe the serving process and its current tip. Whole messages re
 
 | `GetLightdInfo` fields | Rule |
 | --- | --- |
-| `chainName`, `saplingActivationHeight`, `consensusBranchId`, `upgradeName`, `upgradeHeight` | Comparable with lightwalletd at the same `blockHeight`. `chainName` is `main` or `test`; Regtest reports `test`. `consensusBranchId` is the lowercase hex branch active at the tip. `upgradeName` and `upgradeHeight` name the next pending upgrade and are empty and 0 when none is pending. See the [wallet handshake gate at NU7](../runbooks/testing.md#wallet-handshake-gate-at-nu7). |
-| `lightwalletProtocolVersion` | The vendored `lightwallet-protocol` release tag, `v0.7.0`. Wallets parse it as a version; zingolib (`846ae80`) refuses to sync below 0.5.0. Because no Go `lightwalletd` release image serves `v0.7.0` yet, parity checks assert Zinder's exact `v0.7.0` tag against the pinned `v0.6.3` (`v0.6.x`) reference server until upstream ships a `v0.7.0` image. |
+| `chainName`, `saplingActivationHeight`, `consensusBranchId`, `upgradeName`, `upgradeHeight` | Comparable with lightwalletd at the same `blockHeight`. `chainName` is `main` or `test`; Regtest reports `test`, where lightwalletd v0.7.0 reports `regtest` in `chainName` and `TreeState.network`. `consensusBranchId` is the lowercase hex branch active at the tip. `upgradeName` and `upgradeHeight` name the next pending upgrade and are empty and 0 when none is pending. See the [wallet handshake gate at NU7](../runbooks/testing.md#wallet-handshake-gate-at-nu7). |
+| `lightwalletProtocolVersion` | The vendored `lightwallet-protocol` release tag, `v0.7.0`. Wallets parse it as a version; zingolib (`846ae80`) refuses to sync below 0.5.0. The pinned lightwalletd v0.7.0 reference reports the same tag. |
 | `blockHeight` | The served visible tip. Compare with a tolerance of one block. |
 | `vendor`, `version`, `gitCommit` | `Zinder`, the crate version, and the build commit. Never compare. |
 | `zcashdBuild`, `zcashdSubversion` | The build and user agent from the selected node's latest background `getinfo` read. A missing field or one over 256 bytes is empty. Both are empty when there is no verified node or its metadata is unavailable. |
@@ -407,7 +407,7 @@ Every `ZSHRNG02` segment read validates frame lengths and authenticates each pay
 
 ### `GetTreeState` and `GetLatestTreeState`
 
-`GetTreeState` answers retained heights at or after Sapling activation from Zinder's store. For a retained block before activation, it returns `INVALID_ARGUMENT` with `GetTreeState: z_gettreestate did not return treestate` for either selector. The parity suite compares Zinder with Go lightwalletd v0.6.3 for both selectors at Sapling activation minus one on the same Zebra Regtest chain. [Reference handler](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L486-L489)
+`GetTreeState` answers retained heights at or after Sapling activation from Zinder's store. For a retained block before activation, it returns `INVALID_ARGUMENT` with `GetTreeState: z_gettreestate did not return treestate` for either selector. The parity suite compares Zinder with the pinned Go lightwalletd for both selectors at Sapling activation minus one on the same Zebra Regtest chain. [Reference handler](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L486-L489)
 
 Native `ChainIndex` tree-state reads return pre-activation states with inactive pools absent.
 
@@ -552,10 +552,18 @@ In wallet serving, a request reads the first output of up to 16 of its
 addresses at once before it sends a row, so it waits for about one storage
 read per 16 addresses it lists rather than one per address.
 
+Height-complete paging and its `FAILED_PRECONDITION` error are provisional.
+They follow the open
+[lightwallet-protocol PR #36](https://github.com/zcash/lightwallet-protocol/pull/36),
+which no `lightwallet-protocol` release includes yet. The reported
+`lightwalletProtocolVersion` (`v0.7.0`) does not signal this behavior, so a
+client cannot detect it from `GetLightdInfo`. When PR #36 is released, Zinder
+moves its vendored schema, reported version, status code, and `ErrorInfo`
+metadata to the released text together.
+
 A positive `maxEntries` caps the output count. If the next height would exceed
 the limit, the page ends before that height. An exact fit includes the whole
 height. A page can contain fewer outputs than requested while more remain.
-See the [upstream paging proposal](https://github.com/zcash/lightwallet-protocol/pull/36).
 
 If the first matching height alone exceeds `maxEntries` and fits the hard
 response limits, both methods fail with `FAILED_PRECONDITION` before sending
@@ -842,12 +850,12 @@ For `GetMempoolTx`, both servers return `INVALID_ARGUMENT` for 20,001 through 40
 The vendored protocol and the images the parity suite runs are:
 
 - `lightwallet-protocol` `v0.7.0` (`release/v0.7.0`, `f32801f231d57228546f4b237b5fdb10cbb7854b`);
-- `lightwalletd` `v0.6.3` (`becbf995922d54a778ca360bfc3c743677679ab1`) as the source reference, which parses the version-6 transactions that NU6.3 introduced;
-- `electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e`;
+- `lightwalletd` `v0.7.0` (`b29ac5601d822012cbabff05ad0bb7e337187a6d`), which serves `lightwallet-protocol` `v0.7.0` and parses the version-6 and version-7 transactions of NU6.3 and NU8;
+- `electriccoinco/lightwalletd:v0.7.0@sha256:7b85f1503cccbe3f20715f13252b540fe7e411f359c590f84ee93e7047edbbfe`;
 - `docker.io/zfnd/zebra:7.3.0@sha256:c1c46dc115a080ac9c760da3d279038e5f108b58929c5c97c70c4a3a3ffc4d9e`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
 - `docker.io/zakuracore/zakura:1.9.1@sha256:99e7b901dd61b0dc27fb2d418697a496f72a8a139d780540a738c3f4ce8553c6`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
-A release needs the parity suite to pass with both node images. The test setup is in [Testing](../runbooks/testing.md).
+A release needs the parity suite to pass with both node images. The [differential parity suite](../runbooks/testing.md#differential-parity-suite) also runs on the NU8 chain fixture. Its `KNOWN_DIVERGENCES` list separates deliberate differences, each stated in a section of this page, from gaps that an issue fixes. The deliberate differences are the Regtest `chainName`, `GetBlock` by hash, and refusing a range above the tip before sending any block. The test setup is in [Testing](../runbooks/testing.md).
 
 ### Consumer protocol pins
 
