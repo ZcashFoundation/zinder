@@ -110,6 +110,14 @@ struct Change {
     sql: &'static str,
 }
 
+/// What one hooked inspection returned, the changes that ran, and how many
+/// attempts it made.
+struct Hooked {
+    observation: Result<StoreObservation, PostgresStoreError>,
+    ran: Vec<String>,
+    attempts: usize,
+}
+
 /// Inspects `schema` as the role in `url`, committing each change as the
 /// superuser at its checkpoint, and reports the observation and the changes
 /// that ran.
@@ -118,6 +126,18 @@ async fn inspect_with(
     schema: &str,
     changes: &'static [Change],
 ) -> eyre::Result<(Result<StoreObservation, PostgresStoreError>, Vec<String>)> {
+    let hooked = inspect_counting(pool_config(url, schema), schema, changes).await?;
+    Ok((hooked.observation, hooked.ran))
+}
+
+/// Inspects with `config`, committing each change on the primary in
+/// `ZINDER_TEST_POSTGRES_DATABASE_URL` at its checkpoint, and counts the
+/// attempts inspection began.
+async fn inspect_counting(
+    config: PostgresPoolConfig,
+    schema: &str,
+    changes: &'static [Change],
+) -> eyre::Result<Hooked> {
     let admin = database_url()?;
     let reached: Arc<Mutex<HashMap<&'static str, usize>>> = Arc::default();
     let ran: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -147,9 +167,14 @@ async fn inspect_with(
             })
         })
     };
-    let observation = inspect_hooked(pool_config(url, schema), hook).await?;
+    let observation = inspect_hooked(config, hook).await?;
     let ran = ran.lock().clone();
-    Ok((observation, ran))
+    let attempts = reached.lock().get("attempt").copied().unwrap_or_default();
+    Ok(Hooked {
+        observation,
+        ran,
+        attempts,
+    })
 }
 
 fn pool_config(url: &str, schema: &str) -> PostgresPoolConfig {
@@ -262,6 +287,50 @@ async fn a_column_swapped_after_the_snapshot_is_never_read_in_its_place() -> eyr
         let (observation, ran) = outcome?;
         assert_eq!(observation?, expected, "{case}");
         assert_eq!(ran, labels(changes), "{case}");
+    }
+    Ok(())
+}
+
+/// An index created after the snapshot fails the attempt, and the retry
+/// reads the same unfinished step.
+///
+/// `CREATE INDEX` takes a `SHARE` lock, which does not conflict with the
+/// `ACCESS SHARE` lock inspection takes, and keeps the table's storage and
+/// columns. Planning a read of the table locks the new index, which the
+/// snapshot's catalogs do not list, so the lock proof fails and the retry
+/// takes a snapshot that lists it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_index_created_after_the_snapshot_is_read_again() -> eyre::Result<()> {
+    static HEADER_INDEX: [Change; 1] = [Change {
+        checkpoint: "snapshot",
+        occurrence: 1,
+        sql: "CREATE INDEX store_header_late ON @schema@.store_header (id);",
+    }];
+    static LEDGER_INDEX: [Change; 1] = [Change {
+        checkpoint: "snapshot",
+        occurrence: 1,
+        sql: "CREATE INDEX schema_migrations_late ON @schema@.schema_migrations (to_schema);",
+    }];
+    let cases: [(&str, &'static [Change]); 2] = [
+        ("header index", &HEADER_INDEX),
+        ("ledger index", &LEDGER_INDEX),
+    ];
+    let admin = database_url()?;
+    let schema = format!("zpg_inspect_index_{}", std::process::id());
+    for (case, changes) in cases {
+        reset(&admin, &schema).await?;
+        execute(
+            &admin,
+            &render(&format!("{OWNER_TABLES} {FENCED_STORE}"), &schema),
+        )
+        .await?;
+        let outcome = inspect_counting(pool_config(&admin, &schema), &schema, changes).await;
+        reset(&admin, &schema).await?;
+        let hooked = outcome?;
+        assert_eq!(hooked.ran, labels(changes), "{case}");
+        assert_eq!(hooked.attempts, 2, "{case}");
+        assert_eq!(hooked.observation?, fenced()?, "{case}");
     }
     Ok(())
 }
