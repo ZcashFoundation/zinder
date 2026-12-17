@@ -51,9 +51,6 @@ pub enum Command {
     /// Probe the operational `/healthz` or `/readyz` HTTP endpoint.
     Healthcheck(HealthcheckArgs),
     /// Inspect or upgrade the canonical store's schema.
-    ///
-    /// Built only with the `migrate` feature: 0.x releases do not ship it.
-    #[cfg(feature = "migrate")]
     #[command(subcommand)]
     Migrate(MigrateCommand),
     /// Inspect a private information retrieval (PIR) service alongside Zinder.
@@ -70,7 +67,6 @@ pub enum Command {
 /// neither the store's exclusive lock nor a writer lease. On PostgreSQL they
 /// hold a transaction-scoped `ACCESS SHARE` lock on each metadata table they
 /// read.
-#[cfg(feature = "migrate")]
 #[derive(Debug, Subcommand)]
 pub enum MigrateCommand {
     /// Report the canonical store's schema admission for this binary.
@@ -91,7 +87,6 @@ pub enum MigrateCommand {
 /// The store, engine, and network come from the same configuration
 /// `zinder index` and the readers load. `status` and `plan` read PostgreSQL
 /// through `storage.postgres.read_url*` only.
-#[cfg(feature = "migrate")]
 #[derive(Clone, Debug, Args)]
 pub struct MigrateScopeArgs {
     /// Base data directory from which the canonical store path derives.
@@ -103,7 +98,6 @@ pub struct MigrateScopeArgs {
 }
 
 /// Options for `zinder migrate status`.
-#[cfg(feature = "migrate")]
 #[derive(Clone, Debug, Args)]
 pub struct MigrateStatusArgs {
     /// Store selection.

@@ -59,12 +59,6 @@ zinder-wallet-rocksdb.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
-[features]
-# Candidate 1.x `zinder migrate status` and `plan` inspection. Release builds
-# leave it off, because 0.x releases ship neither `zinder migrate` nor the
-# upgrade runner (ADR-0004, decision 9).
-migrate = []
-
 [[bin]]
 name = "zinder"
 path = "src/main.rs"
