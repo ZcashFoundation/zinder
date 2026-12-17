@@ -36,8 +36,10 @@ fn pending_work(assessment: &SchemaAssessment) -> TestResult<(Actor, SchemaWork)
 /// Checks work that reads `inputs` with and without observed inputs.
 ///
 /// Unobserved, the actor checks them; confirmed, it performs; observed
-/// missing, entirely or in part, it refuses. The decision, the status document, and every other role are the same
-/// whether or not the inputs were observed.
+/// missing, entirely or in part, it refuses. The decision and every other
+/// role are the same whether or not the inputs were observed, and so is the
+/// status document, except that it names the owner command only once the
+/// owner would perform the work.
 fn assert_needs_inputs(
     label: &str,
     base: &AdmissionContext,
@@ -53,7 +55,7 @@ fn assert_needs_inputs(
     let (actor, work) = pending_work(&unobserved)?;
     assert_eq!(&work, expected, "{label}");
     assert_eq!(unobserved.decision(), confirmed.decision(), "{label}");
-    assert_eq!(json(&unobserved)?, json(&confirmed)?, "{label}");
+    assert_only_the_command_differs(label, actor, &unobserved, &confirmed)?;
     let code = work.code();
 
     for role in SERVING_ROLES {
@@ -117,6 +119,25 @@ fn assert_needs_inputs(
         }
         assert!(json(&short)?.contains(r#""outcome":"blocked""#), "{label}");
     }
+    Ok(())
+}
+
+/// The status document is the same whether or not the inputs were
+/// observed, except that it names `actor`'s command only once the owner
+/// would perform the work.
+fn assert_only_the_command_differs(
+    label: &str,
+    actor: Actor,
+    unobserved: &SchemaAssessment,
+    confirmed: &SchemaAssessment,
+) -> TestResult {
+    let unnamed = json(unobserved)?;
+    assert!(unnamed.contains(r#""command":null"#), "{label}: {unnamed}");
+    let expected = actor.command().map_or_else(
+        || unnamed.clone(),
+        |command| unnamed.replace(r#""command":null"#, &format!(r#""command":"{command}""#)),
+    );
+    assert_eq!(expected, json(confirmed)?, "{label}");
     Ok(())
 }
 
@@ -374,6 +395,92 @@ fn a_space_shortfall_refuses_whether_or_not_inputs_were_observed() -> TestResult
             assessment.disposition(AdmissionRole::Reader),
             Disposition::Wait(ReasonCode::RebuildRequired),
             "{engine:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The status document names the owner command only when running it would
+/// perform the work.
+///
+/// A PostgreSQL schema owner without an owner job runs the command for its
+/// upgrade once its process observed the node the plan reads; until then
+/// it checks inputs, and the document names no command, although the work
+/// is pending. Owner work that reads no input, such as staging a derived
+/// generation, names the command at once. An owner job, observed missing
+/// inputs that block the owner, and a derived writer's work never name it.
+#[test]
+fn the_owner_command_is_named_only_when_the_owner_performs() -> TestResult {
+    let reading = vec![
+        step(1, 2, 1)?.requiring(RequiredInput::Node),
+        step(2, 3, 3)?,
+    ];
+    let reads = support(
+        StoreEngine::Postgres,
+        StoreIdentity::Canonical,
+        3,
+        3,
+        reading,
+    )?;
+    let upgrade = StoreObservation::new(canonical(1, 1)?);
+    let manual = AdmissionContext::new(reads.clone(), NETWORK);
+    let named = format!(r#""command":"{POSTGRES_OWNER_COMMAND}""#);
+    let cases = [
+        ("unobserved inputs", manual.clone(), false),
+        (
+            "observed inputs",
+            manual.clone().with_available_inputs([RequiredInput::Node]),
+            true,
+        ),
+        (
+            "an owner job",
+            AdmissionContext::new(reads, NETWORK)
+                .with_owner_job()
+                .with_available_inputs([RequiredInput::Node]),
+            false,
+        ),
+        ("missing inputs", manual.with_available_inputs([]), false),
+    ];
+    for (label, context, names) in cases {
+        let assessment = context.assess(upgrade);
+        let document = json(&assessment)?;
+        assert_eq!(
+            document.contains(&named),
+            names,
+            "{label}: {:?} {document}",
+            assessment.disposition(AdmissionRole::SchemaOwner)
+        );
+        assert_eq!(
+            document.contains(r#""command":null"#),
+            !names,
+            "{label}: {document}"
+        );
+    }
+
+    for identity in DERIVED {
+        let obsolete = StoreObservation::new(StoreContents::Header(header(identity, 1, 1)?));
+        let owner = AdmissionContext::new(
+            support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?,
+            NETWORK,
+        );
+        let staging = owner.assess(obsolete);
+        assert!(
+            matches!(
+                staging.disposition(AdmissionRole::SchemaOwner),
+                Disposition::Perform(SchemaWork::PrepareRebuild(_))
+            ),
+            "{identity:?}"
+        );
+        assert!(json(&staging)?.contains(&named), "{identity:?}");
+        let populating = owner.assess(StoreObservation::from(unfinished(header(identity, 2, 2)?)));
+        assert_eq!(
+            populating.disposition(AdmissionRole::SchemaOwner),
+            Disposition::NoOwnerWork,
+            "{identity:?}"
+        );
+        assert!(
+            json(&populating)?.contains(r#""command":null"#),
+            "{identity:?}"
         );
     }
     Ok(())
