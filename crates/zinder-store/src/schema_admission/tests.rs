@@ -1,18 +1,23 @@
 //! Admission as its callers use it, through the public re-exports only.
 
+use std::num::NonZeroU64;
+
 use zinder_core::Network;
 
 use crate::schema_admission::{
     Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
     Estimate, GenerationObservation, HeaderDefect, JournalConflict, JournalState, MigrationJournal,
-    MigrationStep, ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RefusalReason,
-    Remedy, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion,
-    SchemaWork, StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader,
-    StoreIdentity, StoreObservation, UpgradePlan,
+    MigrationStep, ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RebuildTrigger,
+    RefusalReason, Remedy, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport,
+    SchemaVersion, SchemaWork, SourceBinding, SourceEvidence, SourceStanding, StepCompatibility,
+    StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    UpgradePlan,
 };
 
 mod actor_inputs;
 mod defective_headers;
+mod rebuild_triggers;
+mod source_evidence;
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -451,8 +456,8 @@ fn missing_required_header_is_refused_on_both_engines() -> TestResult {
                 r#""store":{"state":"invalid_header","defect":{"kind":"missing_header"}},"#,
                 r#""journal":"#,
                 expected_journal,
-                r#","rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
-                r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
+                r#","rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"outcome":"refused","#,
+                r#""code":"REBUILD_REQUIRED","serving":null,"actor":null,"command":null,"work":null,"target":null,"#,
                 r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
                 r#""remedy":"rebuild_on_fresh_path","#,
                 r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"missing_header"}}}}"#,
@@ -727,8 +732,8 @@ fn assert_postgres_derived_rebuild(
         "the owner has nothing left to do and is admitted to nothing"
     );
     assert!(json(&prepared)?.contains(concat!(
-        r#""rebuild":{"state":"unfinished"}},"outcome":"pending","#,
-        r#""code":"REBUILD_REQUIRED","actor":"derived_writer","command":null,"#,
+        r#""rebuild":{"state":"unfinished"}},"staged_source":null,"staged_standing":"unknown","outcome":"pending","#,
+        r#""code":"REBUILD_REQUIRED","serving":null,"actor":"derived_writer","command":null,"#,
         r#""work":"rebuild_derived""#
     )));
 
@@ -838,7 +843,7 @@ fn assert_older_binary_waits_for_the_rebuild(
     assert!(
         document.contains(&format!(
             concat!(
-                r#""outcome":"blocked","code":"REBUILD_REQUIRED","actor":"{}","#,
+                r#""outcome":"blocked","code":"REBUILD_REQUIRED","serving":null,"actor":"{}","#,
                 r#""command":null,"work":"rebuild_derived","#,
                 r#""target":{{"schema":2,"compat_floor":1}},"plan":null,"#,
                 r#""rebuild_requirements":{{"space_bytes":null,"required_inputs":["canonical_store"]}},"#,
@@ -978,7 +983,7 @@ fn unreadable_readiness_is_refused_at_every_schema() -> TestResult {
                     let document = json(&assessment)?;
                     assert!(
                         document.contains(
-                            r#""rebuild":{"state":"unreadable"},"staged":null,"outcome":"refused""#
+                            r#""rebuild":{"state":"unreadable"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"outcome":"refused""#
                         ),
                         "{document}"
                     );
@@ -1362,7 +1367,7 @@ fn an_older_binary_never_passes_an_unfinished_step() -> TestResult {
         };
         let expected = format!(
             concat!(
-                r#""outcome":"blocked","code":"MIGRATION_IN_PROGRESS","actor":"{}","#,
+                r#""outcome":"blocked","code":"MIGRATION_IN_PROGRESS","serving":null,"actor":"{}","#,
                 r#""command":null,"work":"finish_recorded_step","#,
                 r#""target":{{"schema":4,"compat_floor":2}},"plan":null,"rebuild_requirements":null,"unmet":null,"#,
                 r#""remedy":"resolve_recorded_step","refusal":{{"cause":"unknown_step","#,
@@ -1473,7 +1478,7 @@ fn reason_codes_serialize_as_their_stable_strings() -> TestResult {
 const FROZEN_V1_STORE: &str = concat!(
     r#""store":{"state":"header","identity":"canonical","network":"zcash-regtest","#,
     r#""schema":1,"compat_floor":1},"journal":{"state":"absent"},"#,
-    r#""rebuild":{"state":"absent"},"staged":null,"#
+    r#""rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"#
 );
 
 #[test]
@@ -1496,7 +1501,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
     let expected = [
         rocksdb_prefix,
         FROZEN_V1_STORE,
-        r#""outcome":"pending","code":"MIGRATION_REQUIRED","actor":"store_writer","#,
+        r#""outcome":"pending","code":"MIGRATION_REQUIRED","serving":null,"actor":"store_writer","#,
         r#""command":null,"work":"upgrade","target":{"schema":2,"compat_floor":1},"#,
         r#""plan":{"steps":[{"from":1,"to":2,"compat_floor":1,"checksum":""#,
         "0202020202020202020202020202020202020202020202020202020202020202",
@@ -1514,9 +1519,9 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
     let expected = concat!(
         r#"{"engine":"postgres","identity":"canonical","network":"zcash-regtest","#,
         r#""binary_schema":3,"store":{"state":"empty"},"journal":{"state":"absent"},"#,
-        r#""rebuild":{"state":"absent"},"staged":null,"outcome":"pending","#,
+        r#""rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"outcome":"pending","#,
         r#""code":"STORE_UNINITIALIZED","#,
-        r#""actor":"owner_command","command":"zinder migrate apply","work":"initialize","#,
+        r#""serving":null,"actor":"owner_command","command":"zinder migrate apply","work":"initialize","#,
         r#""target":{"schema":3,"compat_floor":3},"plan":null,"rebuild_requirements":null,"unmet":null,"remedy":null,"#,
         r#""refusal":null}"#
     );
@@ -1529,7 +1534,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
     let expected = [
         rocksdb_prefix,
         FROZEN_V1_STORE,
-        r#""outcome":"blocked","code":"MIGRATION_REQUIRED","actor":"store_writer","#,
+        r#""outcome":"blocked","code":"MIGRATION_REQUIRED","serving":null,"actor":"store_writer","#,
         r#""command":null,"work":"upgrade","target":{"schema":2,"compat_floor":1},"#,
         r#""plan":{"steps":[{"from":1,"to":2,"compat_floor":1,"checksum":""#,
         "0202020202020202020202020202020202020202020202020202020202020202",
@@ -1551,9 +1556,9 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
     let expected = [
         rocksdb_prefix,
         r#""store":{"state":"invalid_header","defect":{"kind":"length","found":3}},"#,
-        r#""journal":{"state":"absent"},"rebuild":{"state":"absent"},"staged":null,"#,
+        r#""journal":{"state":"absent"},"rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"#,
         r#""outcome":"refused","#,
-        r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
+        r#""code":"REBUILD_REQUIRED","serving":null,"actor":null,"command":null,"work":null,"target":null,"#,
         r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
         r#""remedy":"rebuild_on_fresh_path","#,
         r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"length","found":3}}}}"#,
@@ -1830,10 +1835,10 @@ fn readers_beside_a_staged_generation_wait_on_its_writer() -> TestResult {
                 let document = json(&assessment)?;
                 let expected = format!(
                     concat!(
-                        r#""rebuild":{{"state":"absent"}},"staged":{{"store":{{"state":"header","#,
+                        r#""rebuild":{{"state":"absent"}},"rebuild_trigger":null,"staged":{{"store":{{"state":"header","#,
                         r#""identity":"{}","network":"zcash-regtest","schema":2,"compat_floor":2}},"#,
-                        r#""journal":{{"state":"absent"}},"rebuild":{{"state":"unfinished"}}}},"#,
-                        r#""outcome":"pending","code":"REBUILD_REQUIRED","actor":"{}","#,
+                        r#""journal":{{"state":"absent"}},"rebuild":{{"state":"unfinished"}}}},"staged_source":null,"staged_standing":"unknown","#,
+                        r#""outcome":"pending","code":"REBUILD_REQUIRED","serving":null,"actor":"{}","#,
                         r#""command":null,"work":"rebuild_derived","#,
                         r#""target":{{"schema":2,"compat_floor":2}},"plan":null,{}"#,
                         r#""unmet":null,"remedy":null,"refusal":null}}"#
@@ -2249,7 +2254,7 @@ fn damaged_staged_generations_refuse_only_the_roles_that_depend_on_them() -> Tes
     )?;
     assert!(
         document.contains(concat!(
-            r#""journal":{"state":"unreadable"},"rebuild":{"state":"unfinished"}},"#,
+            r#""journal":{"state":"unreadable"},"rebuild":{"state":"unfinished"}},"staged_source":null,"staged_standing":"unknown","#,
             r#""outcome":"refused","code":"REBUILD_REQUIRED","#
         )),
         "{document}"
@@ -2484,7 +2489,7 @@ fn assert_rebuild_shortfall_document(
     let document = json(blocked)?;
     assert!(
         document.contains(&format!(
-            r#""outcome":"blocked","code":"{}","actor":"{}","command":null,"#,
+            r#""outcome":"blocked","code":"{}","serving":null,"actor":"{}","command":null,"#,
             work.code(),
             writer_name
         )),
@@ -2624,8 +2629,8 @@ fn an_unreadable_journal_refuses_before_any_open_or_plan() -> TestResult {
                 assert!(
                     document.contains(concat!(
                         r#""journal":{"state":"unreadable"},"rebuild":{"state":"absent"},"#,
-                        r#""staged":null,"outcome":"refused","code":"MIGRATION_IN_PROGRESS","#,
-                        r#""actor":null,"command":null,"work":null,"target":null,"plan":null,"#
+                        r#""rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"outcome":"refused","code":"MIGRATION_IN_PROGRESS","#,
+                        r#""serving":null,"actor":null,"command":null,"work":null,"target":null,"plan":null,"#
                     )),
                     "{document}"
                 );
@@ -2659,26 +2664,61 @@ fn ready(header: StoreHeader) -> GenerationObservation {
     GenerationObservation::new(StoreContents::Header(header))
 }
 
+/// `observation` with `stage` beside it and, when given, the stage's source
+/// evidence.
+fn staged_with(
+    observation: StoreObservation,
+    stage: GenerationObservation,
+    found: Option<SourceEvidence>,
+) -> StoreObservation {
+    let staged = observation.with_staged_generation(stage);
+    found.map_or(staged, |evidence| {
+        staged.with_staged_source_evidence(evidence)
+    })
+}
+
+/// Source evidence for a staged generation.
+///
+/// The stage applied events through `applied`, beside a source retaining
+/// events from `oldest_retained`, and, when given, a READY active
+/// generation that applied through `active`.
+fn evidence(
+    binding: SourceBinding,
+    applied: u64,
+    oldest_retained: u64,
+    active: Option<u64>,
+) -> TestResult<SourceEvidence> {
+    let floor = NonZeroU64::new(oldest_retained).ok_or("a source retains a nonzero floor")?;
+    let evidence = SourceEvidence::new(binding, applied, floor);
+    Ok(active.map_or(evidence, |active| {
+        evidence.with_active_applied_event(active)
+    }))
+}
+
 /// A `RocksDB` writer finishes a promotion a crash interrupted.
 ///
 /// The writer marks the staged store READY durably before it switches the
 /// active-set pointer, so a READY staged store at exactly the writer's
-/// schema is promoted, not rebuilt: its rebuild inputs and space are not
-/// required, even in a process that lacks them. Readers keep serving a
-/// READY active generation that admits them and otherwise wait, an older
-/// binary the staged floor admits is blocked, a floor that excludes the
-/// binary refuses, and a stage older than the binary is replaced.
+/// schema whose source evidence is current is promoted, not rebuilt: its
+/// rebuild space is not required, even in a process that lacks it, and the
+/// switch reads only the canonical store it revalidates. Readers keep
+/// serving a READY active generation that admits them and otherwise wait,
+/// an older binary the staged floor admits is blocked, a floor that
+/// excludes the binary refuses, and a stage older than the binary is
+/// replaced.
 #[test]
 fn rocksdb_finishes_an_interrupted_promotion_without_rebuilding() -> TestResult {
     for identity in DERIVED {
         let active = header(identity, 1, 1)?;
         let staged = header(identity, 2, 2)?;
+        let current = evidence(SourceBinding::Matches, 9, 1, Some(9))?;
         for active_generation in [ready(active), unfinished(active)] {
-            let pair =
-                StoreObservation::from(active_generation).with_staged_generation(ready(staged));
+            let pair = StoreObservation::from(active_generation)
+                .with_staged_generation(ready(staged))
+                .with_staged_source_evidence(current);
             for context in [
                 derived_context(StoreEngine::RocksDb, identity, 2, 2)?,
-                short_rebuild_context(StoreEngine::RocksDb, identity, 2)?,
+                with_every_input(short_rebuild_context(StoreEngine::RocksDb, identity, 2)?),
             ] {
                 let assessment = context.assess(pair);
                 let work = SchemaWork::PromoteDerived(staged);
@@ -2707,7 +2747,7 @@ fn rocksdb_finishes_an_interrupted_promotion_without_rebuilding() -> TestResult 
                 let document = json(&assessment)?;
                 assert!(
                     document.contains(concat!(
-                        r#""outcome":"pending","code":"REBUILD_REQUIRED","actor":"store_writer","#,
+                        r#""outcome":"pending","code":"REBUILD_REQUIRED","serving":null,"actor":"store_writer","#,
                         r#""command":null,"work":"promote_derived","#,
                         r#""target":{"schema":2,"compat_floor":2},"plan":null,"#,
                         r#""rebuild_requirements":null,"unmet":null,"remedy":null,"refusal":null}"#
@@ -3618,7 +3658,7 @@ fn a_blocked_promotion_is_reported_and_refused_by_every_actor() -> TestResult {
         let document = json(&assessment)?;
         assert!(
             document.contains(concat!(
-                r#""outcome":"blocked","code":"REBUILD_REQUIRED","actor":"store_writer","#,
+                r#""outcome":"blocked","code":"REBUILD_REQUIRED","serving":null,"actor":"store_writer","#,
                 r#""command":null,"work":"promote_derived","#,
                 r#""target":{"schema":3,"compat_floor":2},"plan":null,"#,
                 r#""rebuild_requirements":null,"#,
@@ -3875,7 +3915,7 @@ fn the_schema_owner_has_no_work_while_the_data_writer_rebuilds() -> TestResult {
                     let outcome = if case.pending { "pending" } else { "blocked" };
                     assert!(
                         document.contains(&format!(
-                            r#""outcome":"{outcome}","code":"REBUILD_REQUIRED","actor":"{actor_name}","command":null,"work":"rebuild_derived""#
+                            r#""outcome":"{outcome}","code":"REBUILD_REQUIRED","serving":null,"actor":"{actor_name}","command":null,"work":"rebuild_derived""#
                         )),
                         "{label}: {document}"
                     );

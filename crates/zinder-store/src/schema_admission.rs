@@ -10,9 +10,10 @@
 //! same for every caller: a writer starting normally, a reader, the schema
 //! owner, a readiness probe, or `zinder migrate status`. It serializes as the
 //! status document, and [`SchemaAssessment::disposition`] says what one
-//! process in its [`AdmissionRole`] does. Only an open decision yields
-//! [`Disposition::Open`], and the actor performs work that reads inputs
-//! only after its process observed them
+//! process in its [`AdmissionRole`] does. Only an open decision, or for
+//! readers the READY active generation an observed [`RebuildTrigger`]
+//! retires, yields [`Disposition::Open`], and the actor performs work that
+//! reads inputs only after its process observed them
 //! ([`AdmissionContext::with_available_inputs`]). Deciding never changes the
 //! store.
 //!
@@ -101,11 +102,73 @@
 //!     Disposition::NoOwnerWork
 //! );
 //! ```
+//!
+//! A READY derived generation whose header still admits the binary is
+//! replaced only when the engine observes a [`RebuildTrigger`], such as a
+//! changed canonical replay contract. Readers keep serving it meanwhile, and
+//! a finished replacement switches only on current [`SourceEvidence`]:
+//!
+//! ```
+//! use std::num::NonZeroU64;
+//!
+//! use zinder_core::Network;
+//! use zinder_store::schema_admission::{
+//!     AdmissionContext, AdmissionRole, Disposition, GenerationObservation, RebuildTrigger,
+//!     RequiredInput, SchemaSupport, SchemaVersion, SchemaWork, SourceBinding, SourceEvidence,
+//!     StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+//! };
+//!
+//! let baseline = SchemaVersion::BASELINE;
+//! let Some(active) =
+//!     StoreHeader::new(StoreIdentity::Wallet, Network::ZcashRegtest, baseline, baseline)
+//! else {
+//!     return;
+//! };
+//! let support = SchemaSupport::baseline(StoreEngine::RocksDb, StoreIdentity::Wallet);
+//! let context = AdmissionContext::new(support, Network::ZcashRegtest)
+//!     .with_available_inputs([RequiredInput::CanonicalStore]);
+//! let retired = StoreObservation::new(StoreContents::Header(active))
+//!     .with_rebuild_trigger(RebuildTrigger::ReplayContractChanged);
+//! let assessment = context.assess(retired);
+//! // Readers keep serving the active generation at its unchanged schema...
+//! assert!(matches!(
+//!     assessment.disposition(AdmissionRole::Reader),
+//!     Disposition::Open(admitted) if admitted.store() == active
+//! ));
+//! // ...while the writer builds a fresh one beside it at the same header.
+//! assert_eq!(
+//!     assessment.disposition(AdmissionRole::Writer),
+//!     Disposition::Perform(SchemaWork::ReplaceDerived(active))
+//! );
+//! // A READY replacement and its header alone switch nothing: the writer
+//! // validates its source first.
+//! let finished =
+//!     retired.with_staged_generation(GenerationObservation::new(StoreContents::Header(active)));
+//! assert_eq!(
+//!     context.assess(finished).disposition(AdmissionRole::Writer),
+//!     Disposition::Perform(SchemaWork::CheckStagedSource(active))
+//! );
+//! // Bound to the source, its next event retained, and not behind the
+//! // active generation, it may be promoted; the writer revalidates all of
+//! // this under exclusivity before it switches.
+//! let Some(oldest_retained) = NonZeroU64::new(30) else {
+//!     return;
+//! };
+//! let current = SourceEvidence::new(SourceBinding::Matches, 42, oldest_retained)
+//!     .with_active_applied_event(40);
+//! assert_eq!(
+//!     context
+//!         .assess(finished.with_staged_source_evidence(current))
+//!         .disposition(AdmissionRole::Writer),
+//!     Disposition::Perform(SchemaWork::PromoteDerived(active))
+//! );
+//! ```
 
 mod assess;
 mod header;
 mod plan;
 mod report;
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -122,3 +185,4 @@ pub use plan::{
     Estimate, MigrationJournal, MigrationStep, RebuildRequirements, RequiredInput, SchemaSupport,
     StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
 };
+pub use source::{RebuildTrigger, SourceBinding, SourceEvidence, SourceStanding};

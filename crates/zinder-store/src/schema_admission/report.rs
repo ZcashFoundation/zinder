@@ -13,6 +13,7 @@ use super::header::{SchemaVersion, StoreHeader, StoreIdentity, serialize_network
 use super::plan::{
     Estimate, MigrationStep, RebuildRequirements, RequiredInput, StoreEngine, UpgradePlan,
 };
+use super::source::{RebuildTrigger, SourceEvidence, SourceStanding};
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +34,9 @@ enum Work {
     Resume,
     PrepareRebuild,
     RebuildDerived,
+    ReplaceDerived,
+    CheckStagedSource,
+    CatchUpDerived,
     PromoteDerived,
     FinishRecordedStep,
 }
@@ -90,9 +94,15 @@ pub(super) struct Report<'a> {
     store: StoreContents,
     journal: JournalState,
     rebuild: RebuildState,
+    rebuild_trigger: Option<RebuildTrigger>,
     staged: Option<&'a GenerationObservation>,
+    staged_source: Option<SourceEvidence>,
+    staged_standing: Option<SourceStanding>,
     outcome: Outcome,
     code: Option<ReasonCode>,
+    /// The READY active generation readers keep serving while the work
+    /// below replaces it.
+    serving: Option<Target>,
     actor: Option<Actor>,
     command: Option<&'static str>,
     work: Option<Work>,
@@ -118,9 +128,15 @@ impl<'a> Report<'a> {
             store: observation.active().contents(),
             journal: observation.active().journal(),
             rebuild: observation.active().rebuild(),
+            rebuild_trigger: observation.trigger(),
             staged: observation.staged(),
+            staged_source: observation.staged_source(),
+            staged_standing: observation.staged_standing(),
             outcome: Outcome::Open,
             code: assessment.code(),
+            serving: assessment
+                .serving()
+                .map(|admitted| Target::from(admitted.store())),
             actor: None,
             command: None,
             work: None,
@@ -172,16 +188,26 @@ impl<'a> Report<'a> {
 
     /// Describes pending or blocked work. Derived-store work that builds
     /// data, or provisions a generation for it, also reports what the
-    /// rebuild needs, even when another actor performs it. Finishing the
-    /// promotion of finished data needs none of it.
+    /// rebuild needs, even when another actor performs it. Validating a
+    /// finished staged store and switching to it build nothing.
     fn describe(&mut self, work: &'a SchemaWork, requirements: Option<&'a RebuildRequirements>) {
-        if !matches!(work, SchemaWork::Upgrade(_) | SchemaWork::PromoteDerived(_)) {
+        if !matches!(
+            work,
+            SchemaWork::Upgrade(_)
+                | SchemaWork::CheckStagedSource(_)
+                | SchemaWork::PromoteDerived(_)
+        ) {
             self.rebuild_requirements = requirements;
         }
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
+            SchemaWork::ReplaceDerived(header) => (Work::ReplaceDerived, Target::from(*header)),
+            SchemaWork::CheckStagedSource(header) => {
+                (Work::CheckStagedSource, Target::from(*header))
+            }
+            SchemaWork::CatchUpDerived(header) => (Work::CatchUpDerived, Target::from(*header)),
             SchemaWork::PromoteDerived(header) => (Work::PromoteDerived, Target::from(*header)),
             SchemaWork::Upgrade(plan) => {
                 self.plan = Some(Plan::from(plan));

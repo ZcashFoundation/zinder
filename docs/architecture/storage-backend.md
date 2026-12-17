@@ -1167,13 +1167,18 @@ status document and `disposition(AdmissionRole)`:
 | Decision | Actor's role | Other writer, reader, or owner | Inspector |
 | --- | --- | --- | --- |
 | Open | Opens. | Opens. | Reports. |
+| A trigger retires a READY active generation that admits B | Performs, checks inputs, or refuses as for the replacement's own decision. | Readers open the active generation. The writer and owner follow the replacement's decision. | Reports. |
 | Pending work | Performs it once this process observed every input the work reads; otherwise checks them first (`CheckInputs`). | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
 | Blocked: this process lacks the actor's space or inputs, or the schema of an unfinished rebuild | Refuses with the first unmet requirement. | Waits and assesses again. A PostgreSQL owner beside a derived writer's rebuild has no work. | Reports. |
 | Awaiting a recorded step this binary cannot run | Refuses. | Waits and assesses again. A reader already serving the step's unchanged source keeps serving when the step is online. | Reports. |
 | Refused | Refuses. | Refuses. | Reports. |
 
-Only an open decision yields `Open`, and its `AdmittedSchema` is the
-admission the decision granted. While a PostgreSQL derived writer's
+An open decision yields `Open` for every role. The only other `Open` is a
+reader's admission to a READY active derived generation that an observed
+rebuild trigger retires, described under
+[Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence).
+In both cases the `AdmittedSchema` is the header the active generation
+records. While a PostgreSQL derived writer's
 rebuild is pending or blocked, the schema owner, with or without an owner
 job, gets `NoOwnerWork`: it finishes without opening the store, and the
 generation being built admits no role.
@@ -1199,16 +1204,20 @@ stores keeps each admission with its own store. The actor still resumes or refus
 and inspection only reports.
 
 Pending work is initializing an empty location, upgrading or resuming a
-plan, building a fresh or obsolete derived store, or finishing an
-interrupted RocksDB promotion. The engine and the kind of work pick the
-actor:
+plan, building a fresh or obsolete derived store, replacing a derived
+generation at its unchanged header, or validating, catching up, or
+promoting a finished RocksDB staged store. The engine and the kind of work
+pick the actor:
 
 | Work | RocksDB | PostgreSQL |
 | --- | --- | --- |
 | Initialize, upgrade, or resume | The store's writer on its normal start, or `zinder migrate apply` holding the writer's exclusive ownership. | The schema owner: the configured owner job, or else an operator running `zinder migrate apply`. |
 | Prepare an obsolete derived store | Not separate: the writer rebuilds. | The schema owner (`prepare_rebuild`), as a new staged generation schema. |
 | Rebuild derived data | The store's writer, beside the active store, switching at READY. | The projector or materializer (`derived_writer`), under its own role, in the staged generation, switching the active-generation pointer at READY. |
-| Finish an interrupted promotion (`promote_derived`) | The store's writer built for exactly the staged schema. | Never: promotion is one transaction, so a READY staged generation is refused. |
+| Replace a generation at its own header (`replace_derived`) | The store's writer built for exactly that schema, building a fresh store beside the active one and discarding any staged store. | Not separate: the schema owner stages a fresh generation (`prepare_rebuild`). |
+| Validate a READY staged store's source (`check_staged_source`) | The store's writer built for exactly the staged schema. It records source evidence and switches nothing. | Never: a READY staged generation is refused. |
+| Catch up a READY staged store (`catch_up_derived`) | The store's writer built for exactly the staged schema. | Never. |
+| Finish an interrupted promotion (`promote_derived`) | The store's writer built for exactly the staged schema, on current source evidence only. | Never: promotion is one transaction, so a READY staged generation is refused. |
 
 On PostgreSQL every schema change, including provisioning, DDL, grants, S
 and F, and the `schema_migrations` ledger, belongs to the schema owner. The
@@ -1272,15 +1281,30 @@ nothing:
 
 - RocksDB marks a staged store READY durably and then switches the
   separate active-set pointer. A crash between the two leaves a READY
-  staged store that is newer than the active one. The writer built for
-  exactly its schema performs `PromoteDerived`. It holds the store's
-  exclusive writer ownership and revalidates the staged store's header and
-  READY record. It then switches the pointer only while the pointer still
-  names the active and staged generations it assessed and its fence is
-  still current. It never rebuilds the finished data, and the rebuild's
-  inputs and space are not required.
+  staged store. Its READY record and header alone never switch readers to
+  it. The writer built for exactly its schema performs `PromoteDerived`
+  only on current source evidence, as described under
+  [Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence).
+  It never rebuilds the finished data and reserves no rebuild space.
 
+Building or validating a generation is separate from switching to it.
+Whatever the writer validated earlier, at the switch it holds the store's
+exclusive writer ownership, or on PostgreSQL the switching transaction,
+and revalidates all of these:
+
+- the staged generation's header, READY record, identity, network, schema,
+  and floor;
+- the canonical source's fence and replay contract against the ones the
+  staged generation binds;
+- that the source still retains the event after the staged generation's
+  cursor;
+- that the staged generation is not behind the READY active generation;
+- that the pointer still names the active and staged generations it
+  assessed, and that its fence is still current.
+
+When any check fails, the writer switches nothing and assesses again.
 These are the engine's guards; the decision itself only names the work.
+No 0.x engine implements them.
 
 The pair decides the work. After both generations' identity and network
 and the active generation's journal and readiness record are checked, a
@@ -1294,8 +1318,9 @@ Otherwise:
 - With a staged generation, it decides. At exactly B its writer
   (`derived_writer`, `store_writer` on RocksDB) acts and the readers wait on
   it, and the status document names no owner command, because the owner's
-  work is done. On RocksDB that work is `PromoteDerived` when the staged
-  store is already READY, and `RebuildDerived` otherwise. Above B with a
+  work is done. On RocksDB a READY staged store is validated, caught up,
+  or promoted by its source evidence, and an unfinished one is
+  `RebuildDerived`. Above B with a
   floor that admits B, it blocks like any unfinished rebuild above B,
   READY or not. One whose floor excludes B is refused with
   `STORE_NEWER_THAN_BINARY`. One below B is stale: a newer binary never
@@ -1323,7 +1348,8 @@ invalid. An unrecognized field names nothing and never makes a header
 foreign. A staged generation is refused with
 `REBUILD_REQUIRED` and `retire_staged_generation` when it has no usable
 header, an unreadable readiness record, any journal, or a schema not above
-the active one. On PostgreSQL a READY record is also refused. That refusal reaches every role whose admission depends on the
+the active one. A trigger also admits a staged generation at the active
+schema. On PostgreSQL a READY record is also refused. That refusal reaches every role whose admission depends on the
 staged generation, readers included, while roles the READY active
 generation admits keep serving. A staged generation beside an empty
 location or a canonical store is refused as `REBUILD_REQUIRED` with
@@ -1362,9 +1388,10 @@ initialization of an empty derived store. A shortfall blocks only that
 actor, which refuses with `UPGRADE_INPUT_MISSING` or `INSUFFICIENT_SPACE`.
 Readers keep waiting, and a PostgreSQL owner still initializes or prepares
 the generation, because its own work reads no canonical data. The status
-document reports rebuild requirements when preparing or building a
-generation. Promoting a READY generation requires neither rebuild inputs nor
-extra rebuild space, so `rebuild_requirements` is `null`.
+document reports rebuild requirements when preparing, building, replacing,
+or catching up a generation. Validating or promoting a READY staged store
+reads only the canonical store and reserves no rebuild space, so
+`rebuild_requirements` is `null` for that work.
 
 The status document names the owner command only when owner work is pending
 and no owner job is configured. It never names a command for blocked work or
@@ -1424,9 +1451,9 @@ has, which then performs the work or refuses. Recording an empty list is an
 observation that nothing is available, so it refuses. This covers upgrades,
 resumed plans, and every derived first population, resumed rebuild, and
 replacement, including the RocksDB writer's initialization of an empty
-derived store. Work that reads no input performs without the check:
-canonical initialization, PostgreSQL owner work, and finishing an
-interrupted promotion. The decision, the status document, and every other
+derived store, and every step on a READY RocksDB staged store, which
+reads the canonical store. Work that reads no input performs without the
+check: canonical initialization and PostgreSQL owner work. The decision, the status document, and every other
 role are the same whether or not inputs were recorded. The status document keeps the plan or rebuild requirements, target,
 actor, and work, and lists every unmet requirement. Nothing is fetched, pruned, or
 rebuilt in its place.
@@ -1440,8 +1467,8 @@ rebuilt in its place.
 | `MIGRATION_IN_PROGRESS` | Blocked | Another release must finish a recorded step that admits B. | `resolve_recorded_step` |
 | `MIGRATION_IN_PROGRESS` | Refused | The journal is unreadable, contradicts the header (including an online step that changes F), or skips a schema. | `recover_journal` |
 | `MIGRATION_IN_PROGRESS` | Refused | The journal records a step that differs from this binary's, or that it does not know. | `resolve_recorded_step` |
-| `REBUILD_REQUIRED` | Pending or blocked | An obsolete derived store, an unfinished or staged generation at exactly B, or a READY RocksDB staged store at exactly B whose promotion is unfinished. | None, or the unmet requirement's remedy. |
-| `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its interrupted promotion, whose S is above B, which F admits. | `run_rebuild_schema`: the writer built for that S finishes the rebuild or only the promotion. |
+| `REBUILD_REQUIRED` | Pending or blocked | An obsolete derived store, an unfinished or staged generation at exactly B, a READY RocksDB staged store at exactly B awaiting validation, catch-up, or promotion, or a READY active generation that a trigger retires. Readers of a retired active generation keep serving it. | None, or the unmet requirement's remedy. |
+| `REBUILD_REQUIRED` | Blocked | An unfinished derived generation, or a staged one awaiting its rebuild or, on RocksDB, its interrupted promotion, whose S is above B, which F admits. Also a READY active generation that a trigger retires, whose S is above B. | `run_rebuild_schema`: the writer, or the PostgreSQL owner, built for that S finishes the rebuild, only the promotion, or the replacement. |
 | `REBUILD_REQUIRED` | Refused | A pre-baseline, unrecognized, or invalid header, an unreadable readiness record, or a journal, unfinished rebuild, or staged generation where none can exist. | `rebuild_on_fresh_path` |
 | `REBUILD_REQUIRED` | Refused | A staged generation this binary depends on is damaged or contradicts the active one. | `retire_staged_generation` |
 | `STORE_IDENTITY_MISMATCH` | Refused | Either generation's header, valid or defective, names another lineage. | `check_store_path` |
@@ -1455,17 +1482,123 @@ unknown non-empty location is never treated as a fresh destination.
 
 The status document has the same keys in every outcome, each once:
 `engine`, `identity`, `network`, `binary_schema`, `store`, `journal`,
-`rebuild`, `staged`, `outcome`, `code`, `actor`, `command`, `work`,
-`target`, `plan`, `rebuild_requirements`, `unmet`, `remedy`, and
-`refusal`. `store`, `journal`, and `rebuild` describe the active
-generation. `staged` holds the staged generation's own `store`, `journal`,
-and `rebuild`, and is `null` when there is none. `rebuild_requirements`
-lists the sources and measured space of derived work, and is `null` for an
-upgrade, `promote_derived`, or no work. Each step in `plan`, and a recorded
+`rebuild`, `rebuild_trigger`, `staged`, `staged_source`, `staged_standing`,
+`outcome`, `code`, `serving`, `actor`, `command`, `work`, `target`, `plan`,
+`rebuild_requirements`, `unmet`, `remedy`, and `refusal`. `store`,
+`journal`, and `rebuild` describe the active generation, and
+`rebuild_trigger` is its observed trigger. `staged` holds the staged
+generation's own `store`, `journal`, and `rebuild`, and is `null` when
+there is none. `staged_source` is the staged generation's source evidence
+as observed, and `staged_standing` is its standing. Without a staged
+generation both are `null`. Inspection reports the standing it can
+observe, so a process that cannot read the canonical store reports
+`unknown`. `serving` is the schema and floor of the READY active generation
+readers keep serving while a trigger's replacement is decided. In that
+case `outcome`, `code`, `actor`, and `work` describe the replacement.
+`rebuild_requirements` lists the sources and measured space of derived
+work, and is `null` for an upgrade, `check_staged_source`,
+`promote_derived`, or no work. Each step in `plan`, and a recorded
 `journal`, carries its `compatibility`: `blocking` or `online`. `outcome` is `open`, `pending`, `blocked`, or `refused`. For blocked work, `code` stays the store's code, `unmet` lists
 each requirement with its code and remedy, and `remedy` and `refusal` give
 the acting role's refusal. A key that does not apply is `null`, and an
 unmeasured estimate is `null`.
+
+#### Rebuild triggers and source evidence
+
+A READY active derived generation whose header admits B opens, even beside
+a staged generation at its own schema. The decision never infers from S or
+F that such a generation must be rebuilt. Only an observed rebuild trigger
+(`RebuildTrigger`) retires it. A trigger is evidence the engine reads
+beside the headers in the same snapshot, never a header field:
+
+- `replay_contract_changed`: the canonical replay contract differs from the
+  one the active generation binds.
+- `source_cursor_expired`: the canonical store no longer retains the event
+  after the active generation's cursor.
+
+The engine keeps reporting a trigger until a replacement is promoted. A
+trigger beside a canonical store or an empty location is refused with
+`REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Beside a derived generation
+that is not READY, or that B does not admit, it changes nothing, because
+that generation is already being built or replaced.
+
+With a trigger, readers keep serving the READY active generation, and the
+writer replaces it side by side. Identity, network, the active journal,
+and the active floor are checked first, as without a trigger. The trigger
+grants readers only the header admission they already had, and every
+serving check after it, such as the wallet's source binding, still runs.
+The replacement then follows the rules above, with one difference: a
+staged generation may have the active generation's schema.
+
+- Without a staged generation, a binary built for exactly the active S
+  replaces it at its own header. On RocksDB the writer builds a fresh store
+  beside the active one (`replace_derived`). On PostgreSQL the owner stages
+  a fresh generation (`prepare_rebuild`), and the writer waits for it.
+- An unfinished staged generation at B is filled by its writer
+  (`rebuild_derived`), and a PostgreSQL owner has no work.
+- A READY staged generation at B is validated, caught up, or promoted on
+  RocksDB as described below. On PostgreSQL it is refused with
+  `retire_staged_generation`.
+- A damaged staged generation, or one below the active schema, refuses the
+  writer and owner with `retire_staged_generation`.
+- An older binary that the active floor admits never replaces newer data
+  at its own lower schema. Its actor refuses with `run_rebuild_schema`
+  for the active S.
+
+In every case, readers keep serving the active generation. Like the rest
+of header admission, this is planned 1.x behavior: no 0.x engine reports a
+trigger or source evidence, and no 0.x runtime performs the work.
+
+A staged generation's source evidence (`SourceEvidence`) is what the
+derived writer validated against the canonical store in the same snapshot
+as that generation. It records these facts:
+
+- the binding of the generation's recorded fence and replay contract:
+  `matches`, `fence_diverged`, or `replay_contract_differs`;
+- the last source event the generation applied;
+- the oldest event the source retains, which is never zero;
+- the last event the READY active generation applied.
+
+The engine omits evidence it could not validate. A role that cannot read
+the canonical store, such as a PostgreSQL schema owner, omits all of it.
+The decision classifies the evidence in this order:
+
+| Standing | Condition |
+| --- | --- |
+| `fence_diverged` or `replay_contract_differs` | The binding does not match. |
+| `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
+| `cursor_expired` | The oldest retained event is above the applied event plus one. |
+| `unknown` | No evidence, or evidence beside a READY active generation that omits its position. |
+| `behind_active` | The applied event is below the READY active generation's. |
+| `current` | Every other case. |
+
+At exactly B, a stage whose standing is `fence_diverged`,
+`replay_contract_differs`, `cursor_exhausted`, or `cursor_expired` can
+never become current. It is replaced by a fresh generation at B's header,
+whether it is finished or not: on RocksDB by `replace_derived`, with its
+rebuild requirements checked, and on PostgreSQL by the owner's
+`prepare_rebuild`, which fences off the stale stage's writer. The active
+generation stays in place until the replacement's switch.
+
+A PostgreSQL owner cannot read that evidence. The writer that found it
+therefore must record its finding where the owner reads it in the same
+snapshot, outside the header, as a record the writer's role may write.
+Until the owner observes it, the owner gets `NoOwnerWork`.
+
+Otherwise an unfinished stage resumes, because its writer validates the
+source as it builds and again at the switch. A READY RocksDB stage at B
+switches only on evidence:
+
+- `unknown`: the writer performs `check_staged_source`, which records
+  evidence and switches nothing.
+- `behind_active`: the writer performs `catch_up_derived`, because
+  switching would move readers backwards.
+- `current`: the writer performs `promote_derived`, and revalidates under
+  exclusivity before it switches.
+
+All three read the canonical store. An actor that has not observed it gets
+`CheckInputs`, and one that lacks it refuses with `UPGRADE_INPUT_MISSING`.
+None reserves rebuild space.
 
 ## Checkpoints
 
