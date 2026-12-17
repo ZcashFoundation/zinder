@@ -3123,3 +3123,273 @@ fn a_churning_writer_never_hides_a_journal() -> TestResult {
     assert_eq!(observe_unchanged(&path)?, with_journal);
     Ok(())
 }
+
+/// How a test writer records its write-ahead logs.
+#[derive(Clone, Copy, Debug)]
+enum LogTracking {
+    /// The `RocksDB` default, which every Zinder writer uses.
+    Untracked,
+    /// Each new log records its predecessor (`track_and_verify_wals`).
+    Predecessor,
+    /// The manifest records each synced, closed log
+    /// (`track_and_verify_wals_in_manifest`).
+    Manifest,
+}
+
+/// Opens a canonical writer at `path` that records its logs as `tracking`
+/// says.
+fn tracking_writer(path: &Path, tracking: LogTracking) -> TestResult<DB> {
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.create_missing_column_families(true);
+    options.set_track_and_verify_wals(matches!(tracking, LogTracking::Predecessor));
+    options.set_track_and_verify_wals_in_manifest(matches!(tracking, LogTracking::Manifest));
+    Ok(DB::open_cf(&options, path, CANONICAL_DATA_COLUMN_FAMILIES)?)
+}
+
+fn synced_write() -> rust_rocksdb::WriteOptions {
+    let mut write_options = rust_rocksdb::WriteOptions::default();
+    write_options.set_sync(true);
+    write_options
+}
+
+/// Flushes a record into one data family, which switches the writer to a new
+/// write-ahead log while the `default` family's unflushed records keep the
+/// previous one.
+fn switch_log(writer: &DB) -> TestResult {
+    let family = writer
+        .cf_handle(CANONICAL_DATA_COLUMN_FAMILIES[0])
+        .ok_or("data family")?;
+    writer.put_cf(&family, b"switch", [1])?;
+    writer.flush_cf(&family)?;
+    Ok(())
+}
+
+/// The numbered write-ahead logs directly under `path`, oldest first.
+fn write_ahead_logs(path: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut logs = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let log = entry?.path();
+        let numbered = log
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|name| name.strip_suffix(".log"))
+            .is_some_and(|number| number.bytes().all(|byte| byte.is_ascii_digit()));
+        if numbered {
+            logs.push(log);
+        }
+    }
+    logs.sort();
+    Ok(logs)
+}
+
+/// Requires that the journal's only copy is in one write-ahead log, never in
+/// a table file, and that the intact store is observed with it.
+fn assert_journal_only_logged(path: &Path) -> TestResult {
+    log_holding(path, b"ZNDRMJNL")?;
+    for entry in std::fs::read_dir(path)? {
+        let file = entry?.path();
+        if file.extension().is_some_and(|extension| extension == "sst") {
+            let contents = std::fs::read(&file)?;
+            assert!(
+                !contents.windows(8).any(|window| window == b"ZNDRMJNL"),
+                "{} holds the journal",
+                file.display()
+            );
+        }
+    }
+    assert_eq!(
+        observe_unchanged(path)?,
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?))
+    );
+    Ok(())
+}
+
+/// Seeds a closed store whose header is flushed and whose journal, written
+/// with a synced write, is only in its write-ahead log.
+fn seed_synced_logged_journal(path: &Path, tracking: LogTracking) -> TestResult {
+    let writer = tracking_writer(path, tracking)?;
+    writer.put(STORE_HEADER_KEY, canonical_header(1, 1)?)?;
+    writer.flush()?;
+    writer.put_opt(
+        MIGRATION_JOURNAL_KEY,
+        encode_journal(journal(1, 2, 1)?),
+        &synced_write(),
+    )?;
+    drop(writer);
+    assert_journal_only_logged(path)
+}
+
+/// Requires that observing `path` fails as permanent `RocksDB` corruption
+/// whose status contains `reason`.
+fn assert_lost_log_refused(case: &str, path: &Path, reason: &str) -> TestResult {
+    let error = observe_failure(path)?;
+    assert!(
+        matches!(&error, CanonicalStoreError::RocksDbOperation { source, .. }
+            if source.kind() == rust_rocksdb::ErrorKind::Corruption
+                && source.as_ref().contains(reason)),
+        "{case}: {error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{case}: {error:?}");
+    Ok(())
+}
+
+#[test]
+fn losing_every_write_ahead_log_fails_closed() -> TestResult {
+    let temporary = TempDir::new()?;
+    for tracking in [
+        LogTracking::Untracked,
+        LogTracking::Predecessor,
+        LogTracking::Manifest,
+    ] {
+        let path = temporary.path().join(format!("{tracking:?}"));
+        seed_synced_logged_journal(&path, tracking)?;
+        for log in write_ahead_logs(&path)? {
+            std::fs::remove_file(log)?;
+        }
+        // Without the check, the open replays nothing and reports the
+        // flushed header with no journal, which admission would open.
+        assert_lost_log_refused(
+            &format!("{tracking:?}"),
+            &path,
+            "Opening an existing DB with no WAL files",
+        )?;
+    }
+    Ok(())
+}
+
+/// Seeds a closed store whose journal is in an older write-ahead log that a
+/// newer log succeeds, and returns the journal's log.
+fn seed_journal_log_with_successor(path: &Path, tracking: LogTracking) -> TestResult<PathBuf> {
+    let writer = tracking_writer(path, tracking)?;
+    writer.put(STORE_HEADER_KEY, canonical_header(1, 1)?)?;
+    writer.flush()?;
+    writer.put_opt(
+        MIGRATION_JOURNAL_KEY,
+        encode_journal(journal(1, 2, 1)?),
+        &synced_write(),
+    )?;
+    switch_log(&writer)?;
+    writer.put_opt(b"after-journal", [5_u8; 32], &synced_write())?;
+    drop(writer);
+    assert_journal_only_logged(path)?;
+    let logs = write_ahead_logs(path)?;
+    let (journal_log, ..) = log_holding(path, b"ZNDRMJNL")?;
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    assert_eq!(logs.first(), Some(&journal_log), "{logs:?}");
+    Ok(journal_log)
+}
+
+#[test]
+fn a_lost_log_a_writer_recorded_fails_closed() -> TestResult {
+    let temporary = TempDir::new()?;
+    for (tracking, reason) in [
+        (LogTracking::Predecessor, "Missing WAL of log number"),
+        (LogTracking::Manifest, "Missing WAL with log number"),
+    ] {
+        let path = temporary.path().join(format!("{tracking:?}"));
+        let journal_log = seed_journal_log_with_successor(&path, tracking)?;
+        std::fs::remove_file(journal_log)?;
+        assert_lost_log_refused(&format!("{tracking:?}"), &path, reason)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lost_log_no_writer_recorded_is_not_detected() -> TestResult {
+    let temporary = TempDir::new()?;
+    let without_journal = baseline_header_observation()?;
+
+    // An untracked writer records nothing a successor log or the manifest
+    // could check, so the remaining log reads as a complete store.
+    let path = temporary.path().join("untracked-with-successor");
+    let journal_log = seed_journal_log_with_successor(&path, LogTracking::Untracked)?;
+    std::fs::remove_file(journal_log)?;
+    assert_eq!(observe_unchanged(&path)?, without_journal);
+
+    // Nothing records the newest log but the log itself, whatever the
+    // writer tracks, so losing it while an older log remains is not seen.
+    for tracking in [
+        LogTracking::Untracked,
+        LogTracking::Predecessor,
+        LogTracking::Manifest,
+    ] {
+        let path = temporary.path().join(format!("newest-{tracking:?}"));
+        let writer = tracking_writer(&path, tracking)?;
+        writer.put(STORE_HEADER_KEY, canonical_header(1, 1)?)?;
+        writer.flush()?;
+        writer.put_opt(b"before-journal", [4_u8; 32], &synced_write())?;
+        switch_log(&writer)?;
+        writer.put_opt(
+            MIGRATION_JOURNAL_KEY,
+            encode_journal(journal(1, 2, 1)?),
+            &synced_write(),
+        )?;
+        drop(writer);
+        assert_journal_only_logged(&path)?;
+        let (journal_log, ..) = log_holding(&path, b"ZNDRMJNL")?;
+        assert_eq!(write_ahead_logs(&path)?.last(), Some(&journal_log));
+        std::fs::remove_file(journal_log)?;
+        assert_eq!(observe_unchanged(&path)?, without_journal, "{tracking:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn closed_tracked_and_checkpointed_stores_keep_a_log_and_are_observed() -> TestResult {
+    let temporary = TempDir::new()?;
+    let with_journal =
+        baseline_header_observation()?.with_journal(JournalState::Recorded(journal(1, 2, 1)?));
+
+    // A writer that never wrote, and one reopened and fully flushed, still
+    // leave their current log.
+    let path = temporary.path().join("unwritten");
+    drop(tracking_writer(&path, LogTracking::Untracked)?);
+    assert_eq!(
+        observe_unchanged(&path)?,
+        StoreObservation::new(StoreContents::Unrecognized)
+    );
+    let path = seeded_store(&temporary.path().join("reopened"))?;
+    for _ in 0..2 {
+        let writer = tracking_writer(&path, LogTracking::Untracked)?;
+        for family in CANONICAL_DATA_COLUMN_FAMILIES {
+            writer.flush_cf(&writer.cf_handle(family).ok_or("family")?)?;
+        }
+    }
+    assert_ne!(write_ahead_logs(&path)?, Vec::<PathBuf>::new());
+    assert_eq!(observe_unchanged(&path)?, baseline_header_observation()?);
+
+    // A tracking writer's intact store is observed, including one whose
+    // manifest records its logs, which a read-only open without that check
+    // cannot recover.
+    for tracking in [LogTracking::Predecessor, LogTracking::Manifest] {
+        let path = temporary.path().join(format!("intact-{tracking:?}"));
+        seed_journal_log_with_successor(&path, tracking)?;
+    }
+
+    // A checkpoint of a live writer, flushed or not, keeps a log.
+    let source = temporary.path().join("source");
+    let writer = tracking_writer(&source, LogTracking::Untracked)?;
+    writer.put(STORE_HEADER_KEY, canonical_header(1, 1)?)?;
+    writer.flush()?;
+    writer.put_opt(
+        MIGRATION_JOURNAL_KEY,
+        encode_journal(journal(1, 2, 1)?),
+        &synced_write(),
+    )?;
+    let checkpoint = rust_rocksdb::checkpoint::Checkpoint::new(&writer)?;
+    let flushed = temporary.path().join("flushed-checkpoint");
+    checkpoint.create_checkpoint(&flushed)?;
+    let unflushed = temporary.path().join("unflushed-checkpoint");
+    checkpoint.create_checkpoint_with_log_size(&unflushed, u64::MAX)?;
+    for path in [&flushed, &unflushed] {
+        assert_ne!(
+            write_ahead_logs(path)?,
+            Vec::<PathBuf>::new(),
+            "{}",
+            path.display()
+        );
+        assert_eq!(observe_unchanged(path)?, with_journal, "{}", path.display());
+    }
+    Ok(())
+}

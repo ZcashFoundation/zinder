@@ -259,9 +259,18 @@ impl RocksDbOpenResources {
     /// may be appending it or an unclean stop may have torn it, so a record
     /// cut short there is observed as absent. Absolute consistency would
     /// refuse that torn tail, and a writer that recovered with it could
-    /// never reopen a store a crash left mid-append. The open also skips
-    /// loading table-file properties for compaction statistics, which a probe
-    /// never uses. Other opens ignore this setting.
+    /// never reopen a store a crash left mid-append.
+    ///
+    /// The open also checks the write-ahead logs it can check. A store with
+    /// no log file is corruption, because every writer keeps its current
+    /// log, closed or not, and so does a checkpoint. A missing log is
+    /// corruption when the writer recorded it, as the predecessor of a
+    /// later log (`track_and_verify_wals`) or as a synced, closed log in the
+    /// manifest (`track_and_verify_wals_in_manifest`). Zinder's writers
+    /// record neither, so the loss of one log while another remains is not
+    /// detected, and no writer setting records the newest log. The open
+    /// skips loading table-file properties for compaction statistics, which
+    /// a probe never uses. Other opens ignore this setting.
     #[must_use]
     pub(crate) fn for_schema_inspection(budget: RocksDbResourceBudget) -> Self {
         Self {
@@ -1192,6 +1201,15 @@ fn build_read_only_probe_db_options(
         // reads as absent.
         options.set_wal_recovery_mode(DBRecoveryMode::TolerateCorruptedTailRecords);
         options.set_skip_stats_update_on_db_open(true);
+        // A store with no write-ahead log fails as corruption instead of
+        // opening with only its flushed records, and a log that a successor
+        // records as its predecessor must be present. Neither writes to the
+        // store or needs the writer to set it.
+        options.set_track_and_verify_wals(true);
+        // A log the manifest records must be present at its synced size.
+        // Without it, a read-only open of a store whose writer recorded logs
+        // there crashes the process instead of failing.
+        options.set_track_and_verify_wals_in_manifest(true);
     }
     options
 }

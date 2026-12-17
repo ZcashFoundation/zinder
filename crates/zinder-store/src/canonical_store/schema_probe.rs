@@ -144,7 +144,12 @@ impl RocksDbCanonicalStore {
     /// An incomplete record at the end of a log file, any log file and not
     /// only the newest, still ends that file's replay, as when the writer is
     /// appending it, so a journal whose logged record was cut short there is
-    /// observed as absent. An observation therefore cannot by itself
+    /// observed as absent. A store with no log file is a permanent
+    /// corruption error, never an observation, and so is a missing log its
+    /// writer recorded as a later log's predecessor or in the manifest.
+    /// Zinder's writers record neither, so the loss of one log while another
+    /// remains, and of the newest log under any writer, reads as a store
+    /// without that log's records. An observation therefore cannot by itself
     /// authorize destructive work. A runner that mutates data on its
     /// strength must first durably sync the log and flush the `default`
     /// family's journal to a table file, then observe again while it holds
