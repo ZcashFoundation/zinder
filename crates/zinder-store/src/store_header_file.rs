@@ -86,18 +86,21 @@ impl StoreLocationError {
 ///
 /// Without a header file, a missing path is [`StoreContents::Empty`], and so
 /// is a directory that is empty or holds only what an interrupted first
-/// [`replace`] left. `is_earlier_layout` recognizes the name of a file that only a 0.x store of
-/// the caller's lineage has, which makes the location
-/// [`StoreContents::PreBaseline`]. Anything else is
-/// [`StoreContents::Unrecognized`].
+/// [`replace`] left. Anything else is [`StoreContents::Unrecognized`].
 ///
 /// # Errors
 ///
 /// Returns [`StoreLocationError`] when the location cannot be read, including
 /// a symbolic link whose target is missing. That is never an empty location.
-pub(crate) fn observe(
+pub(crate) fn observe(path: &Path) -> Result<StoreObservation, StoreLocationError> {
+    observe_with(path, || {})
+}
+
+/// [`observe`], running `after_scan` between its scan of the directory and
+/// its second read of the header file.
+fn observe_with(
     path: &Path,
-    is_earlier_layout: impl Fn(&str) -> bool,
+    after_scan: impl FnOnce(),
 ) -> Result<StoreObservation, StoreLocationError> {
     let Some(metadata) = existing_metadata(path).map_err(unavailable(path))? else {
         return Ok(StoreObservation::new(StoreContents::Empty));
@@ -109,7 +112,6 @@ pub(crate) fn observe(
         return Ok(recorded);
     }
     let mut is_empty = true;
-    let mut headerless = StoreContents::Unrecognized;
     for entry in std::fs::read_dir(path).map_err(unavailable(path))? {
         let entry = entry.map_err(unavailable(path))?;
         // The header precedes every other file, so a lone temporary file means
@@ -120,17 +122,16 @@ pub(crate) fn observe(
             continue;
         }
         is_empty = false;
-        if entry.file_name().to_str().is_some_and(&is_earlier_layout) {
-            headerless = StoreContents::PreBaseline;
-            break;
-        }
+        break;
     }
     if is_empty {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
+    after_scan();
     // A finished store can be renamed into place after the first read. A
     // store that the scan saw has had its header since before it appeared.
-    Ok(read_header_file(path)?.unwrap_or_else(|| StoreObservation::new(headerless)))
+    Ok(read_header_file(path)?
+        .unwrap_or_else(|| StoreObservation::new(StoreContents::Unrecognized)))
 }
 
 /// Whether the store's data is complete, as its writer records it.
