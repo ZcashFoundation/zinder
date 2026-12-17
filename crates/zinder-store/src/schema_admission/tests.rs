@@ -394,6 +394,63 @@ fn unusable_contents_are_refused_and_never_become_a_fresh_destination() -> TestR
     Ok(())
 }
 
+/// A store with 1.x metadata but no header is missing a required record.
+///
+/// Such a store, for example one holding a journal, is never empty or
+/// pre-baseline: every role on either engine refuses it as an invalid
+/// header and keeps the journal state the engine observed.
+#[test]
+fn missing_required_header_is_refused_on_both_engines() -> TestResult {
+    let missing = StoreContents::InvalidHeader {
+        defect: HeaderDefect::MissingHeader,
+    };
+    for engine in ENGINES {
+        let context = with_every_input(AdmissionContext::new(canonical_v3(engine)?, NETWORK));
+        for observation in [
+            StoreObservation::new(missing),
+            StoreObservation::new(missing).with_journal(JournalState::Unreadable),
+            journaled(missing, journal(2, 3, 3)?),
+        ] {
+            let assessment = context.assess(observation);
+            assert_refused_everywhere(
+                &assessment,
+                ReasonCode::RebuildRequired,
+                Remedy::RebuildOnFreshPath,
+            );
+        }
+
+        let engine_name = match engine {
+            StoreEngine::RocksDb => "rocksdb",
+            StoreEngine::Postgres => "postgres",
+        };
+        for (journal_state, observation) in [
+            ("absent", StoreObservation::new(missing)),
+            (
+                "unreadable",
+                StoreObservation::new(missing).with_journal(JournalState::Unreadable),
+            ),
+        ] {
+            let status = json(&context.assess(observation))?;
+            let expected = [
+                r#"{"engine":""#,
+                engine_name,
+                r#"","identity":"canonical","network":"zcash-regtest","binary_schema":3,"#,
+                r#""store":{"state":"invalid_header","defect":{"kind":"missing_header"}},"#,
+                r#""journal":{"state":""#,
+                journal_state,
+                r#""},"rebuild":{"state":"absent"},"staged":null,"outcome":"refused","#,
+                r#""code":"REBUILD_REQUIRED","actor":null,"command":null,"work":null,"target":null,"#,
+                r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
+                r#""remedy":"rebuild_on_fresh_path","#,
+                r#""refusal":{"cause":{"kind":"invalid_header","defect":{"kind":"missing_header"}}}}"#,
+            ]
+            .concat();
+            assert_eq!(status, expected, "{engine:?}");
+        }
+    }
+    Ok(())
+}
+
 /// `zinder index`, `zinder run ingest`, and `zinder serve` with ingest all
 /// open the canonical `RocksDB` store as its writer.
 #[test]

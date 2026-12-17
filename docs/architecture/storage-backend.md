@@ -1052,6 +1052,14 @@ A materialized-view store with the wrong format returns
 
 ### Header admission
 
+Header admission is planned for 1.x. The 0.x runtime does not use it: the
+`zinder_store::schema_admission` model below exists as a pure decision,
+but no 0.x release provisions headers or journals, wires the decision
+into any engine open or runtime role, ships the `zinder migrate`
+command, or converts a 0.x store to 1.x. The engine and CLI behavior this section
+describes is the planned 1.x behavior. A 0.x store is admitted by the
+rules and remedies in [Schema admission](#schema-admission).
+
 `zinder_store::schema_admission` defines one admission decision for
 writers, readers, the schema owner, restore, readiness, health probes, and
 `zinder migrate` inspection on both engines. An engine reads only the frozen
@@ -1082,6 +1090,11 @@ the canonical schema and `wallet_control.network_id` as `INT4` in the
 wallet schema, which admission never reads as a header. Stores written
 before the 1.0 baseline never start with the magic or carry a header row,
 so a 0.x store is `PreBaseline` even where it recorded schema 1.
+A store that holds metadata only a 1.x store writes, such as a migration
+journal, but no header is missing a required record, not pre-baseline or
+empty: the engine reports `InvalidHeader` with the `missing_header`
+defect beside the journal state it observed, and every role refuses it
+with `rebuild_on_fresh_path`.
 
 An engine classifies the record with `StoreContents::from_encoded_header`
 or `StoreContents::from_postgres_header_row`. A record whose magic or length
