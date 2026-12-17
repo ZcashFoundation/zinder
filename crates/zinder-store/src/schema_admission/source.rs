@@ -708,11 +708,16 @@ impl SourceStanding {
 /// generation it was recorded beside, as the trigger does for the writer. A
 /// [`ReplacementReason::StagedSource`] request names only the stage, so it
 /// retires the active generation only when the stage has the active schema,
-/// which exists only to replace it. Beside a newer stage, such as a newer
-/// binary's upgrade, the active generation keeps opening for every binary
-/// it admits, and only an owner built for the stage's schema acts on the
-/// request. The engine also stops reporting a request once it observes the
-/// active generation's readiness again.
+/// which exists only to replace it. Beside a newer stage with a valid
+/// header, such as a newer binary's upgrade, the active generation keeps
+/// opening for every binary it admits, and only an owner built for the
+/// stage's schema acts on the request. Beside no stage, a stage without a
+/// valid header, or one below the active schema, the request names nothing
+/// any release stages: the writer and owner of every binary the READY
+/// active generation admits refuse, on the orphan request
+/// ([`RequestDefect::StagedSourceWithoutStage`]) or on the unusable stage,
+/// while its readers keep serving it. The engine also stops reporting a
+/// request once it observes the active generation's readiness again.
 ///
 /// A request is not evidence. It never changes the staged generation's
 /// [`SourceStanding`], never admits or promotes a generation, and grants
@@ -768,12 +773,6 @@ impl ReplacementRequest {
     pub const fn reason(self) -> ReplacementReason {
         self.reason
     }
-
-    /// Whether the request describes the staged generation, which it can
-    /// only do beside one.
-    pub(super) const fn names_staged_generation(self) -> bool {
-        matches!(self.reason, ReplacementReason::StagedSource(_))
-    }
 }
 
 /// Why a PostgreSQL derived writer asked for a fresh generation.
@@ -817,4 +816,9 @@ pub enum RequestDefect {
     /// below the READY active generation's floor. Promoting it would admit
     /// binaries the published generation refuses.
     FloorBelowActive,
+    /// A [`ReplacementReason::StagedSource`] request beside no staged
+    /// generation. A writer records one only against the stage it
+    /// validated, and the request is bound to that pair, so an orphan
+    /// describes a stage the store does not hold and nothing stages on it.
+    StagedSourceWithoutStage,
 }

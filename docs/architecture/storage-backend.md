@@ -1714,7 +1714,9 @@ Evidence describes only the pair it was validated against. The engine
 reports it after both generations, and observing a staged generation,
 even one with an identical header, or the active generation's readiness
 discards evidence reported before it. Evidence reported without a staged
-generation is dropped.
+generation is dropped. A replacement request is a recorded fact instead,
+and the decision keeps it even beside no staged generation
+([Writer requests to the schema owner](#writer-requests-to-the-schema-owner)).
 The decision classifies the evidence in this order:
 
 | Standing | Condition |
@@ -1834,26 +1836,35 @@ A `rebuild_trigger` request retires the READY active generation it was
 recorded beside, as the trigger does for the writer. A `staged_source`
 request names only the stage, so it retires the active generation only when
 the stage has the active schema, which exists only to replace it. Beside a
-newer stage, such as a newer binary's upgrade, the active generation keeps
-opening for the writer, owner, and readers of every binary it admits, and
-only an owner built for the stage's schema acts on the request. A binary
-newer than a same-schema stage replaces it through the ordinary path
-without a request, so no writer requests across versions. Observing the
-active generation's readiness discards a request reported before it, as it
-discards evidence.
+newer stage with a valid header, such as a newer binary's upgrade, the
+active generation keeps opening for the writer, owner, and readers of every
+binary it admits, and only an owner built for the stage's schema acts on
+the request. No newer binary can claim any other `staged_source` request,
+so the binaries the READY active generation admits settle it. Beside a
+stage with no valid header, or one below the active schema, their writer
+and owner refuse with `retire_staged_generation` for that stage, because
+retiring the stage also ends the request bound to it. Beside no stage at
+all the request is an orphan, and they refuse it as described below. Their
+readers keep serving in both cases, and no owner stages on such a request.
+A binary newer than a same-schema stage replaces it through the ordinary
+path without a request, so no writer requests across versions. Observing
+the active generation's readiness discards a request reported before it,
+as it discards evidence. The decision never drops any other request the
+engine reports, an orphan included.
 
 Before anything honors a request, the decision checks its target against
 the pair it is bound to. The target must name the store's identity and
 network. A `rebuild_trigger` request must be recorded beside no staged
 generation and target exactly the READY active header, F included. A
-`staged_source` request beside a stage at the active S must target exactly
-the active header, and beside a newer stage it must target that stage's
-S, at any F that is not below a READY active F. No release records a
-request that fails these checks, so nothing honors one. The writer and
-owner that would act on it refuse with `REBUILD_REQUIRED` and
-`clear_replacement_request`, and the refusal names the defect:
-`foreign_target`, `trigger_beside_stage`, `schema_differs`,
-`floor_differs`, or `floor_below_active`. Readers of a READY active generation that admits them keep
+`staged_source` request must be recorded beside a staged generation. Beside
+a stage at the active S it must target exactly the active header, and
+beside a newer stage it must target that stage's S, at any F that is not
+below a READY active F. No release records a request that fails these
+checks, so nothing honors one. The writer and owner that would act on it
+refuse with `REBUILD_REQUIRED` and `clear_replacement_request`, also when
+the writer observes a trigger, and the refusal names the defect:
+`foreign_target`, `trigger_beside_stage`, `staged_source_without_stage`,
+`schema_differs`, `floor_differs`, or `floor_below_active`. Readers of a READY active generation that admits them keep
 serving it. A request on a newer stage never concerns the binaries the
 active generation serves, so they keep opening it whether or not the
 request fits. A binary newer than both generations replaces them through

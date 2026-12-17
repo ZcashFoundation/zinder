@@ -21,6 +21,7 @@ mod off_branch_fence;
 mod owner_handoff;
 mod published_floor;
 mod rebuild_triggers;
+mod recorded_requests;
 mod replay_health;
 mod request_target;
 mod source_evidence;

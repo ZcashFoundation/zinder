@@ -261,9 +261,11 @@ impl From<GenerationObservation> for StoreObservation {
 /// generation, then the staged generation's [`SourceEvidence`] and any
 /// [`ReplacementRequest`]. Evidence and a request describe the pair they
 /// were recorded against, so adding or replacing the staged generation
-/// discards both, changing the active generation's readiness discards both,
-/// and evidence or a staged-source request attached without a staged
-/// generation is dropped.
+/// discards both, and changing the active generation's readiness discards
+/// both. Evidence attached without a staged generation describes nothing
+/// and is dropped. A request is a recorded fact, so it is kept even when it
+/// names a staged generation the snapshot does not hold, and the decision
+/// refuses it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreObservation {
     active: GenerationObservation,
@@ -377,19 +379,19 @@ impl StoreObservation {
     /// observed request is never overwritten.
     ///
     /// Call it after [`Self::with_staged_generation`]: a later stage
-    /// discards it, and a [`ReplacementReason::StagedSource`] request
-    /// attached without a staged generation describes nothing and is
-    /// dropped. A request is not evidence: it never changes the staged
-    /// standing and never promotes anything. Beside a READY active
-    /// generation, or a staged one, on PostgreSQL it asks the owner to stage
-    /// a fresh generation; beside a canonical store or an empty location it
-    /// is refused, and beside a `RocksDB` derived store, whose writer stages
-    /// its own replacements, it changes nothing.
+    /// discards it. The request is kept as recorded, whatever the pair: a
+    /// [`ReplacementReason::StagedSource`] request beside no staged
+    /// generation is an orphan that no release records, and the decision
+    /// refuses it ([`RequestDefect::StagedSourceWithoutStage`]) instead of
+    /// letting anything honor or ignore it. A request is not evidence: it
+    /// never changes the staged standing and never promotes anything.
+    /// Beside a READY active generation, or a staged one, on PostgreSQL it
+    /// asks the owner to stage a fresh generation; beside a canonical store
+    /// or an empty location it is refused, and beside a `RocksDB` derived
+    /// store, whose writer stages its own replacements, it changes nothing.
     #[must_use]
     pub const fn with_replacement_request(mut self, request: ReplacementRequest) -> Self {
-        if self.staged.is_some() || !request.names_staged_generation() {
-            self.request = Some(request);
-        }
+        self.request = Some(request);
         self
     }
 
@@ -856,10 +858,11 @@ impl AdmissionContext {
     ///
     /// The target names this store. A trigger's request is recorded beside
     /// no stage and replaces the READY active generation at its own header,
-    /// floor included. A staged-source request beside a newer stage targets
-    /// the stage's schema at whatever floor the writer built for it
-    /// declares, never below a READY active generation's floor, and beside
-    /// a stage at the active schema the active header.
+    /// floor included. A staged-source request is recorded beside the stage
+    /// it names. Beside a newer stage it targets the stage's schema at
+    /// whatever floor the writer built for it declares, never below a READY
+    /// active generation's floor, and beside a stage at the active schema
+    /// the active header.
     fn request_defect(
         &self,
         request: ReplacementRequest,
@@ -876,6 +879,11 @@ impl AdmissionContext {
         ) {
             (ReplacementReason::RebuildTrigger(_), Some(_)) => {
                 return Some(RequestDefect::TriggerBesideStage);
+            }
+            // No release records a staged-source request without the stage
+            // it names, so the owner never stages on an orphan.
+            (ReplacementReason::StagedSource(_), None) => {
+                return Some(RequestDefect::StagedSourceWithoutStage);
             }
             (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
                 if stage.schema() != active.schema() =>
@@ -906,18 +914,26 @@ impl AdmissionContext {
         }
     }
 
-    /// Why the READY `active` generation is retired, or `None` while it
-    /// keeps opening. A request that would retire it but does not fit the
-    /// pair is its [`RequestDefect`].
+    /// Why the READY `active` generation stops opening for the writer and
+    /// owner, or `None` while it keeps opening for every role. A request
+    /// that acts on it but does not fit the pair is its [`RequestDefect`].
     ///
     /// An observed trigger retires it. So does a recorded
     /// [`ReplacementReason::RebuildTrigger`] request on PostgreSQL. A
     /// [`ReplacementReason::StagedSource`] request names only the stage, so
-    /// it retires the active generation only when that stage has the active
-    /// schema, because such a stage exists only to replace it. A request
-    /// against a newer stage, such as a newer binary's upgrade, leaves the
-    /// active generation serving every binary it admits, valid or not,
-    /// because none of them acts on it.
+    /// it is left to the binaries built for that stage only when the stage
+    /// has a valid header above the active schema, such as a newer binary's
+    /// upgrade: the active generation keeps serving every binary it admits,
+    /// whether or not the request fits, because none of them acts on it.
+    /// Any other staged-source request is this binary's to settle. Beside a
+    /// stage at the active schema, which exists only to replace the active
+    /// generation, it retires it once its target fits. Beside no stage it
+    /// is an orphan, refused here so that no owner stages on it. Beside a
+    /// stage with no valid header, or one below the active schema, the
+    /// stage is unusable and is refused as such before the request
+    /// ([`Self::staged_decision`]), because retiring the stage also ends
+    /// the request bound to it. In each case readers keep serving the
+    /// active generation.
     fn retirement(
         &self,
         active: StoreHeader,
@@ -930,19 +946,27 @@ impl AdmissionContext {
             return None;
         }
         let request = observation.request?;
-        let retires = match request.reason() {
-            ReplacementReason::RebuildTrigger(_) => true,
-            ReplacementReason::StagedSource(_) => observation.staged.is_some_and(|staged| {
-                matches!(
-                    staged.contents,
-                    StoreContents::Header(stage) if stage.schema() == active.schema()
-                )
-            }),
-        };
-        retires.then(|| {
+        let stage = observation.staged.map(|staged| staged.contents);
+        let fitting = || {
             self.request_defect(request, active, observation)
                 .map_or_else(|| Ok(request.reason()), Err)
-        })
+        };
+        match (request.reason(), stage) {
+            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
+                if stage.schema() > active.schema() =>
+            {
+                None
+            }
+            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
+                if stage.schema() < active.schema() =>
+            {
+                Some(Ok(request.reason()))
+            }
+            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(_)) | None)
+            | (ReplacementReason::RebuildTrigger(_), _) => Some(fitting()),
+            // A stage with no valid header.
+            (ReplacementReason::StagedSource(_), Some(_)) => Some(Ok(request.reason())),
+        }
     }
 
     /// The work a trigger, or on PostgreSQL a writer's request, requires of
@@ -1369,7 +1393,10 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
 ///
 /// - A trigger or a fitting request retires it, and the replacement is
 ///   pending, blocked, or refused.
-/// - A request that does not fit the pair is refused.
+/// - A request that does not fit the pair is refused, an orphan
+///   staged-source request included.
+/// - A staged-source request names a stage with no valid header, or one
+///   below the active schema, and that stage is refused as unusable.
 struct Decided {
     decision: AdmissionDecision,
     serving: Option<AdmittedSchema>,
