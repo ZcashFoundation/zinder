@@ -201,7 +201,7 @@ async fn fetch_network_upgrade_activations(
     network: Network,
 ) -> Result<NetworkUpgradeActivations, Status> {
     let response = chain_client
-        .network_upgrade_activations(Request::new(NetworkUpgradeActivationsRequest {}))
+        .network_upgrade_activations(Request::new(NetworkUpgradeActivationsRequest::default()))
         .await?
         .into_inner();
     decode_network_upgrade_activations(network, response)

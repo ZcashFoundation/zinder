@@ -1287,6 +1287,23 @@ fn network_upgrade_activations_chain_view_uses_field_tag_two() {
     assert_eq!(with_view.first(), Some(&0x12));
 }
 
+/// A table-only request encodes as an empty message, as before the field
+/// existed, so older servers read it unchanged; a view request round-trips.
+#[test]
+fn network_upgrade_activations_request_round_trips_through_prost() -> eyre::Result<()> {
+    assert_eq!(
+        chain::NetworkUpgradeActivationsRequest::default().encode_to_vec(),
+        Vec::<u8>::new()
+    );
+    let request = chain::NetworkUpgradeActivationsRequest {
+        include_chain_view: true,
+    };
+    let decoded =
+        chain::NetworkUpgradeActivationsRequest::decode(request.encode_to_vec().as_slice())?;
+    assert_eq!(decoded, request);
+    Ok(())
+}
+
 #[test]
 fn chain_event_envelope_round_trips_through_prost() -> eyre::Result<()> {
     let response = chain::ChainEventEnvelope {

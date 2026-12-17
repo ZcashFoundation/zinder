@@ -179,8 +179,9 @@ pub const CHAIN_READ_SERVER_INFO_V2: &str = "chain.read.server_info_v2";
 /// Capability advertised for `ChainIndex.NetworkUpgradeActivations`.
 pub const CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1: &str =
     "chain.read.network_upgrade_activations_v1";
-/// Capability advertised when `ChainIndex.NetworkUpgradeActivations` carries
-/// `chain_view`, the view of the epoch its activations were read from.
+/// Capability advertised when `ChainIndex.NetworkUpgradeActivations` honors
+/// `include_chain_view` and returns `chain_view`, the view of the epoch its
+/// activations were read from.
 ///
 /// A field capability: a server without it answers with the activations
 /// alone.

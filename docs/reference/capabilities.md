@@ -256,7 +256,7 @@ does not advertise `chain.read.compact_block_range_v3`.
 | `chain.read.transaction_bytes_v2` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` currently passes verification against the served chain and reports archive storage, re-evaluated once per `[node.health].poll_interval` |
 | `chain.read.server_info_v2` | `ServerInfo` | Always |
 | `chain.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
-| `chain.read.network_upgrade_schedule_v1` | `chain_view` on `NetworkUpgradeActivations`, the epoch its activations were read from ([Network-upgrade schedule](../architecture/wallet-data-plane.md#network-upgrade-schedule)) | Always |
+| `chain.read.network_upgrade_schedule_v1` | `include_chain_view` on `NetworkUpgradeActivations`, which returns `chain_view`, the epoch its activations were read from ([Network-upgrade schedule](../architecture/wallet-data-plane.md#network-upgrade-schedule)) | Always |
 | `chain.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |
 | `chain.events.chain_v1` | `ChainEvents` | Always |
 | `chain.events.resume_point_v1` | `ChainEventsResumePoint` | Always |

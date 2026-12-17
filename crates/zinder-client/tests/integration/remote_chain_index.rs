@@ -1405,6 +1405,10 @@ struct CountingServerInfo {
     advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
     fail_next_standard_fee_unavailable: Arc<std::sync::atomic::AtomicBool>,
     fail_next_activations_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    /// `NetworkUpgradeActivations` requests that asked for the chain view.
+    view_requests: Arc<std::sync::atomic::AtomicU64>,
+    /// `NetworkUpgradeActivations` requests for the table alone.
+    table_only_requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CountingServerInfo {
@@ -1424,6 +1428,8 @@ impl CountingServerInfo {
             advertise_standard_fee: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_next_standard_fee_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_next_activations_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            view_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            table_only_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -1487,20 +1493,32 @@ impl UnaryService<chain::ServerInfoRequest> for CountingServerInfo {
     }
 }
 
-/// Answers the schedule with its chain view from contract revision 23, and
-/// without it before.
-#[derive(Clone, Copy)]
+/// Answers the schedule with its chain view from contract revision 23, when
+/// the request asks for it, and without it otherwise.
+#[derive(Clone)]
 struct StubActivationsRpc {
     with_chain_view: bool,
     fail_unavailable: bool,
+    view_requests: Arc<std::sync::atomic::AtomicU64>,
+    table_only_requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl UnaryService<chain::NetworkUpgradeActivationsRequest> for StubActivationsRpc {
     type Response = chain::NetworkUpgradeActivationsResponse;
     type Future = BoxFuture<Response<Self::Response>, Status>;
 
-    fn call(&mut self, _: tonic::Request<chain::NetworkUpgradeActivationsRequest>) -> Self::Future {
-        let with_chain_view = self.with_chain_view;
+    fn call(
+        &mut self,
+        request: tonic::Request<chain::NetworkUpgradeActivationsRequest>,
+    ) -> Self::Future {
+        let include_chain_view = request.into_inner().include_chain_view;
+        let counter = if include_chain_view {
+            &self.view_requests
+        } else {
+            &self.table_only_requests
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let with_chain_view = self.with_chain_view && include_chain_view;
         let fail_unavailable = self.fail_unavailable;
         Box::pin(async move {
             if fail_unavailable {
@@ -1595,6 +1613,8 @@ where
                     fail_unavailable: self
                         .fail_next_activations_unavailable
                         .swap(false, std::sync::atomic::Ordering::SeqCst),
+                    view_requests: Arc::clone(&self.view_requests),
+                    table_only_requests: Arc::clone(&self.table_only_requests),
                 };
                 Box::pin(async move {
                     Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
@@ -1694,6 +1714,45 @@ async fn a_cached_revision_22_descriptor_refreshes_when_the_server_upgrades() ->
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         cached_calls + 1
+    );
+    Ok(())
+}
+
+/// The table read asks for the table alone, so the server keeps no serving
+/// pair for it; only the schedule asks for the chain view.
+#[tokio::test]
+async fn only_the_schedule_asks_for_the_chain_view() -> eyre::Result<()> {
+    let service = CountingServerInfo::new();
+    let view_requests = Arc::clone(&service.view_requests);
+    let table_only_requests = Arc::clone(&service.table_only_requests);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    let _ = index.network_upgrade_activations().await?;
+    assert_eq!(
+        (
+            table_only_requests.load(std::sync::atomic::Ordering::SeqCst),
+            view_requests.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        (1, 0)
+    );
+    let _ = index.network_upgrade_schedule().await?;
+    assert_eq!(
+        (
+            table_only_requests.load(std::sync::atomic::Ordering::SeqCst),
+            view_requests.load(std::sync::atomic::Ordering::SeqCst),
+        ),
+        (1, 1)
     );
     Ok(())
 }

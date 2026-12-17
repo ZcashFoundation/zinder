@@ -2665,7 +2665,9 @@ async fn read_wallet_grpc_responses(
     .into_inner();
     let network_upgrade_activations = ChainIndexService::network_upgrade_activations(
         grpc_adapter,
-        Request::new(chain::NetworkUpgradeActivationsRequest {}),
+        Request::new(chain::NetworkUpgradeActivationsRequest {
+            include_chain_view: true,
+        }),
     )
     .await?
     .into_inner();

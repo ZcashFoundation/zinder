@@ -381,16 +381,23 @@ pub struct TransparentOutpointSpendStatuses {
 /// All three come from one server answer, so a caller decides whether each
 /// upgrade is active by comparing its activation height with
 /// `chain_epoch.visible_tip_height`, without a second request that could see
-/// another epoch. `freshness` says whether that tip is current or one the
-/// server holds, for example while its writer is parked on a block it cannot
-/// decode, so a caller can tell a held tip from a current one before it
-/// treats a difference from its own schedule as a divergence.
+/// another epoch.
+///
+/// `freshness` is the canonical writer's attestation as the reader relayed
+/// it, not a check of the returned tip: a reader can serve an older or
+/// replaced tip while its writer reports itself current or catching up.
+/// Treat the returned tip as current only when the state is
+/// [`ChainFreshnessState::Current`](crate::ChainFreshnessState::Current)
+/// and `freshness.confirmed_block` is that tip, before treating a difference
+/// from your own schedule as a divergence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkUpgradeSchedule {
     /// Chain epoch of the serving data the table was read from.
     pub chain_epoch: ChainEpoch,
-    /// Writer-attested freshness of `chain_epoch`'s tip, as the server
-    /// relayed it. [`ChainFreshness::unknown`] when the server sent none.
+    /// The canonical writer's freshness attestation, as the reader relayed
+    /// it with this answer. It does not attest `chain_epoch`'s tip; compare
+    /// `confirmed_block` with that tip. [`ChainFreshness::unknown`] when the
+    /// server sent none.
     pub freshness: ChainFreshness,
     /// Activation table the index's canonical writer admitted from its node.
     pub activations: NetworkUpgradeActivations,
@@ -989,18 +996,29 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// The table is the one the index's canonical writer admitted from its
     /// node. Callers discover it directly from the index instead of through
     /// a snapshot, and judge each upgrade against the returned epoch's
-    /// visible tip. The remote client requires
+    /// visible tip. The answer also relays the writer's freshness
+    /// attestation, which says nothing about the returned tip unless its
+    /// confirmed block is that tip. The remote client requires
     /// [`crate::Capability::NetworkUpgradeSchedule`] and refuses a server
     /// without it with [`IndexerError::FailedPrecondition`].
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{ChainFreshnessState, ChainIndex, IndexerError};
+    /// # use zinder_client::{BlockId, ChainFreshnessState, ChainIndex, IndexerError};
     /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let schedule = client.network_upgrade_schedule().await?;
-    /// if schedule.freshness.state != ChainFreshnessState::Current {
-    ///     // The tip may be held: judge activations again once it is current.
+    /// let returned_tip = BlockId::new(
+    ///     schedule.chain_epoch.visible_tip_height,
+    ///     schedule.chain_epoch.visible_tip_hash,
+    /// );
+    /// // The writer's attestation covers the returned tip only when the
+    /// // writer is current and confirmed exactly that block. Otherwise the
+    /// // reader may serve an older or held tip: ask again later.
+    /// if schedule.freshness.state != ChainFreshnessState::Current
+    ///     || schedule.freshness.confirmed_block != Some(returned_tip)
+    /// {
+    ///     return Ok(());
     /// }
     /// let tip = schedule.chain_epoch.visible_tip_height;
     /// let active = schedule

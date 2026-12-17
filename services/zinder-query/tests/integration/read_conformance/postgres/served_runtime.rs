@@ -493,7 +493,9 @@ async fn serves_settings(
         .ok_or_else(|| eyre!("ServerInfo omitted its information"))?
         .reorg_window_blocks;
     let response = client
-        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
+        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {
+            include_chain_view: true,
+        })
         .await?
         .into_inner();
     let schedule_view = response

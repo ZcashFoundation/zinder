@@ -1167,9 +1167,23 @@ where
 
     async fn network_upgrade_activations(
         &self,
-        _request: Request<chain::NetworkUpgradeActivationsRequest>,
+        request: Request<chain::NetworkUpgradeActivationsRequest>,
     ) -> Result<Response<chain::NetworkUpgradeActivationsResponse>, Status> {
         self.require_endpoint_capability(capabilities::CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1)?;
+        // The table alone names no epoch, so it is read without keeping the
+        // serving pair readable for pins. Only a request for the view takes
+        // the observing schedule read.
+        if !request.into_inner().include_chain_view {
+            let activations = self
+                .query_api
+                .network_upgrade_activations()
+                .await
+                .map_err(query_status)?;
+            return Ok(Response::new(build_network_upgrade_activations_response(
+                &activations,
+                None,
+            )));
+        }
         let outcome = self
             .query_api
             .network_upgrade_schedule()
@@ -1177,7 +1191,7 @@ where
             .map(|schedule| {
                 build_network_upgrade_activations_response(
                     &schedule.activations,
-                    self.chain_view(schedule.chain_epoch),
+                    Some(self.chain_view(schedule.chain_epoch)),
                 )
             });
         self.view_response(outcome).await

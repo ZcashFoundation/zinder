@@ -845,7 +845,9 @@ pub(crate) async fn every_stored_chain_read_answers_from_the_served_chain<H: Rea
     assert_block_reads(clients, &chain).await?;
     assert_tree_state_reads(clients, &chain).await?;
     let schedule = clients
-        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
+        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {
+            include_chain_view: true,
+        })
         .await?
         .into_inner();
     let visible_tip = clients
@@ -931,7 +933,9 @@ async fn served_schedule(
 ) -> eyre::Result<(Vec<(String, u32)>, chain::ChainView)> {
     let response = clients
         .chain
-        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
+        .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {
+            include_chain_view: true,
+        })
         .await?
         .into_inner();
     let chain_view = response

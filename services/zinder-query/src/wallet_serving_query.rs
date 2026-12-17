@@ -4365,6 +4365,43 @@ mod compact_block_stream_tests {
         })
     }
 
+    /// Only a gRPC request for the chain view observes the serving pair.
+    ///
+    /// A request for the table alone leaves it unobserved, so a client that
+    /// polls the table keeps no generation; a request for the chain view
+    /// observes the pair whose epoch it names.
+    #[tokio::test]
+    async fn only_a_chain_view_request_keeps_the_pair_pinnable() -> Result<(), Box<dyn Error>> {
+        let fixture = one_stream_adapter(usize::MAX).await?;
+        let request = |include_chain_view| {
+            Request::new(chain::NetworkUpgradeActivationsRequest { include_chain_view })
+        };
+
+        let table =
+            ChainIndexService::network_upgrade_activations(&fixture.adapter, request(false))
+                .await?
+                .into_inner();
+        assert_ne!(table.activations, Vec::new());
+        assert!(table.chain_view.is_none());
+        assert!(!fixture.pair.is_observed_for_epoch_pin());
+
+        let schedule =
+            ChainIndexService::network_upgrade_activations(&fixture.adapter, request(true))
+                .await?
+                .into_inner();
+        assert_eq!(schedule.activations, table.activations);
+        let served_epoch = schedule
+            .chain_view
+            .and_then(|view| view.chain_epoch)
+            .ok_or("a chain view request was answered without its epoch")?;
+        assert_eq!(
+            served_epoch.chain_epoch_id,
+            fixture.pair.chain_epoch().id.value()
+        );
+        assert!(fixture.pair.is_observed_for_epoch_pin());
+        Ok(())
+    }
+
     fn range_request(end_height: u32) -> Request<chain::CompactBlocksInRangeRequest> {
         Request::new(chain::CompactBlocksInRangeRequest {
             start_height: 1,

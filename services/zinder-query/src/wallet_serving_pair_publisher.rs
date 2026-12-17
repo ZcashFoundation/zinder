@@ -6735,7 +6735,7 @@ mod tests {
         assert!(empty_history.message().await?.is_none());
         let activation_response = wallet_client
             .chain
-            .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest {})
+            .network_upgrade_activations(chain::NetworkUpgradeActivationsRequest::default())
             .await?
             .into_inner();
         assert_ne!(

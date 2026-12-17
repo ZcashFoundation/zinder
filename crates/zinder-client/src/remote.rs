@@ -669,10 +669,12 @@ impl RemoteChainIndex {
     }
 
     /// Reads `NetworkUpgradeActivations` on a channel, including every retry
-    /// channel, whose endpoint advertises `required`.
+    /// channel, whose endpoint advertises `required`, asking for the chain
+    /// view only when `include_chain_view` is set.
     async fn read_network_upgrade_activations(
         &self,
         required: &[Capability],
+        include_chain_view: bool,
     ) -> Result<chain::NetworkUpgradeActivationsResponse, IndexerError> {
         let admitted = self.require_capabilities_channel(required).await?;
 
@@ -680,7 +682,7 @@ impl RemoteChainIndex {
             .read_rpc_on_admitted(
                 &admitted,
                 required,
-                chain::NetworkUpgradeActivationsRequest {},
+                chain::NetworkUpgradeActivationsRequest { include_chain_view },
                 async |mut client, request| client.chain.network_upgrade_activations(request).await,
             )
             .await
@@ -1265,15 +1267,19 @@ impl ChainIndex for RemoteChainIndex {
             Capability::NetworkUpgradeActivations,
             Capability::NetworkUpgradeSchedule,
         ];
-        let response = self.read_network_upgrade_activations(REQUIRED).await?;
+        let response = self
+            .read_network_upgrade_activations(REQUIRED, true)
+            .await?;
         network_upgrade_schedule_from_message(self.network, response)
     }
 
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, IndexerError> {
-        // A server without the schedule capability serves the table alone,
-        // so this read does not require one.
+        // The table-only request works on any server with the table, and
+        // lets the server read it without keeping its serving pair for pins.
         const REQUIRED: &[Capability] = &[Capability::NetworkUpgradeActivations];
-        let response = self.read_network_upgrade_activations(REQUIRED).await?;
+        let response = self
+            .read_network_upgrade_activations(REQUIRED, false)
+            .await?;
         network_upgrade_activations_from_message(self.network, response)
     }
 

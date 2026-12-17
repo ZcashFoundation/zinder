@@ -1225,7 +1225,18 @@ pub struct NetworkUpgradeActivation {
 /// Writer-admitted network-upgrade activation-table request.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct NetworkUpgradeActivationsRequest {}
+pub struct NetworkUpgradeActivationsRequest {
+    /// Asks for the table with the chain view of the serving pair it was read
+    /// from. The server then keeps that pair readable for pins once it is
+    /// replaced, because the response names its epoch.
+    ///
+    /// Unset, the server answers with the table alone and keeps no pair, so a
+    /// client that polls the table never holds a generation. A server that
+    /// advertises `chain.read.network_upgrade_schedule_v1` honors this field
+    /// from contract revision 23; an older server ignores it.
+    #[prost(bool, tag = "1")]
+    pub include_chain_view: bool,
+}
 /// Writer-admitted network-upgrade schedule served with the current serving
 /// pair.
 #[allow(clippy::all)]
@@ -1239,7 +1250,8 @@ pub struct NetworkUpgradeActivationsResponse {
     /// carried a view. `chain_view.chain_epoch` is the epoch of the serving pair
     /// the activations were read from, so a client decides whether each upgrade
     /// is active from `chain_view.chain_epoch.visible_tip.height` without a
-    /// second request. Set from contract revision 23.
+    /// second request. Set from contract revision 23 when the request sets
+    /// `include_chain_view`, and absent otherwise.
     #[prost(message, optional, tag = "2")]
     pub chain_view: ::core::option::Option<ChainView>,
 }
