@@ -1101,19 +1101,32 @@ writer opened that way could never recover a store a crash left mid-append.
 An observation alone therefore never authorizes destructive work. A future
 upgrade runner must durably sync the log and flush the `default` family's
 journal to a table file before it mutates data, then observe again while it
-holds writer exclusivity; no runtime provides that guarantee yet. It reads each key through a pinned RocksDB
-buffer, one key at a time, without filling the block cache, and copies none
-of them. A header longer than the 272 bytes its frozen
+holds writer exclusivity; no runtime provides that guarantee yet. It reads
+each key through a pinned RocksDB buffer, one key at a time, without filling
+the block cache, and copies none of them. A header longer than the 272 bytes its frozen
 shape allows takes the defect the decoder reports for it, the missing magic
 first and then the length, without being decoded. A journal longer than its
 63-byte maximum is `unreadable`, and only the identity and schema at the start
 of a `store_control` record are read. These bounds limit the probe's own
-work. They do not limit memory: RocksDB still loads every record it returns,
-and replays the `default` family's logged writes into memtables as it opens.
-A read-only open cannot flush, and RocksDB skips write-buffer enforcement
-during read-only recovery, so that memory follows the writer's unflushed
-`default` writes. Only a missing path
-and an empty directory are empty. A path is missing only when its last
+work, not its memory. The probe's 4 MiB budget limits the block cache only.
+RocksDB replays the `default` family's logged writes into memtables as it
+opens, and a read-only open cannot flush and skips write-buffer enforcement
+during recovery, so that memory follows the writer's unflushed `default`
+writes. RocksDB also allocates each whole record it returns and each whole
+table block it reads before the probe checks a length, so an oversized
+record or block is loaded in full before it is refused.
+
+The raw probe is therefore for trusted stores only. A process calls it on a
+store it is configured to open, as part of opening that store, or inside a
+process whose resource limits cover both the open and every read. Inspecting
+an arbitrary path, without opening it as a configured store, requires such a
+confined process, and without one the path is refused. No production code
+calls the probe directly today. The workspace `clippy.toml` lists it under
+`disallowed-methods`, so any new call fails the lint gate until it carries
+an `expect` whose reason names the condition it meets; only the probe's own
+behavior tests carry one today.
+
+Only a missing path and an empty directory are empty. A path is missing only when its last
 component is absent from a directory, or from a parent that is missing the
 same way. A RocksDB store is never empty, even one with no records, and
 neither is a directory holding anything else. The probe follows symbolic

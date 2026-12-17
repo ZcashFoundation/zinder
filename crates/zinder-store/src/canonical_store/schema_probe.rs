@@ -143,13 +143,32 @@ impl RocksDbCanonicalStore {
     /// authorize destructive work. A runner that mutates data on its
     /// strength must first durably sync the log and flush the `default`
     /// family's journal to a table file, then observe again while it holds
-    /// writer exclusivity; no runtime does this yet. The probe reads each record through a pinned `RocksDB` buffer, one
-    /// at a time, without filling the block cache, and never copies one: a
+    /// writer exclusivity; no runtime does this yet.
+    ///
+    /// The probe reads each record through a pinned `RocksDB` buffer, one at
+    /// a time, without filling the block cache, and never copies one: a
     /// header or journal longer than its frozen shape allows is a defect
     /// without being decoded, and only the identity and schema prefix of a
-    /// control record is read. `RocksDB` still loads each record it returns
-    /// and replays the `default` family's logged writes into memory, so these
-    /// bounds limit the probe's own work, not the memory `RocksDB` allocates.
+    /// control record is read. These limits bound the probe's own work, not
+    /// its memory. The 4 MiB budget of the bounded open limits the block
+    /// cache only. A read-only open cannot flush, so it replays the `default`
+    /// family's logged writes into memtables, and that memory follows the
+    /// writer's unflushed writes. `RocksDB` also allocates each whole record
+    /// it returns and each whole table block it reads before the probe sees
+    /// a length, so one oversized record or block is loaded in full before
+    /// it is refused.
+    ///
+    /// # Callers
+    ///
+    /// Call this only on a trusted store that the process is configured to
+    /// open, as part of opening it, or inside a process whose resource limits
+    /// cover both the open and every read. Inspecting an arbitrary path
+    /// without opening it as a configured store requires such a confined
+    /// process; without one, refuse the path. Nothing here bounds the
+    /// memory a direct call allocates, and no production code calls it yet.
+    /// The workspace `clippy.toml` disallows every direct call, so a new
+    /// caller must state, in an `expect` reason, which of these conditions
+    /// it meets.
     ///
     /// # Errors
     ///

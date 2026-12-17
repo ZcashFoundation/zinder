@@ -41,8 +41,16 @@ mod schema_probe;
 // The probe observes a `RocksDB` directory only where Unix file identity
 // exists, so its behavior suite runs there, and the refusal elsewhere.
 #[cfg(all(test, not(unix)))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probe behavior tests call the raw probe on throwaway stores they create"
+)]
 mod schema_probe_non_unix_tests;
 #[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probe behavior tests call the raw probe on throwaway stores they create"
+)]
 mod schema_probe_tests;
 mod secondary;
 #[cfg(test)]
