@@ -1384,7 +1384,12 @@ source checks through its commit:
   appends included, so none of them can commit while the switch holds it.
   An equivalent is a validation that commits atomically with the switch
   and fails when any canonical commit landed after the source checks.
-- On PostgreSQL, the switching transaction takes the fence.
+- On PostgreSQL, the switching transaction takes the fence. Taking a lock
+  does not refresh a snapshot taken before it, so the transaction runs at
+  `READ COMMITTED` and reads everything a fence protects, for both the
+  active generation's writer fence and the source fence, in statements that
+  start after it holds that fence. At `REPEATABLE READ`, a commit that
+  landed while it waited would stay invisible to the checks.
 - On RocksDB, another process writes the canonical store, so the
   canonical writer grants the fence.
 - A writer that cannot hold the fence, or finds that it moved, does not
