@@ -466,8 +466,7 @@ async fn a_call_after_the_comparison_deadline_reports_its_prefix_at_once() -> Re
 /// budget by enough to open the servers and log the report.
 #[test]
 fn the_ci_live_runner_outlasts_the_comparison_budget() -> Result<()> {
-    let config_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.config/nextest.toml");
+    let config_path = zinder_testkit::manifest_dir!().join("../../.config/nextest.toml");
     let config: toml::Table = std::fs::read_to_string(config_path)?.parse()?;
     let overrides = config
         .get("profile")
@@ -508,4 +507,24 @@ fn the_ci_live_runner_outlasts_the_comparison_budget() -> Result<()> {
         Some(0)
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_setup_step_after_the_comparison_deadline_fails_naming_the_step() {
+    let deadline = ComparisonDeadline::after(Duration::ZERO);
+    let started = std::time::Instant::now();
+    let outcome = deadline
+        .bound(
+            "seeding the mempool",
+            std::future::pending::<eyre::Result<()>>(),
+        )
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let message = outcome
+        .err()
+        .map_or_else(String::new, |error| error.to_string());
+    assert!(
+        message.contains("seeding the mempool did not finish"),
+        "{message}"
+    );
 }

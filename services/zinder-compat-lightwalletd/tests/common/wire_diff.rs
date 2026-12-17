@@ -51,6 +51,19 @@ impl ComparisonDeadline {
     pub(crate) fn expired(self) -> bool {
         Instant::now() >= self.0
     }
+
+    /// Runs one setup step, such as seeding the mempool, within the next
+    /// call's timeout, and names the step when it does not finish.
+    pub(crate) async fn bound<T>(
+        self,
+        step: &str,
+        future: impl Future<Output = eyre::Result<T>>,
+    ) -> eyre::Result<T> {
+        let timeout = self.call_timeout();
+        tokio::time::timeout(timeout, future)
+            .await
+            .map_err(|_| eyre::eyre!("{step} did not finish within {timeout:?}"))?
+    }
 }
 
 /// How a server-streaming call ended after its last message.

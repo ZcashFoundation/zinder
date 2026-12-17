@@ -1102,8 +1102,13 @@ async fn seed_mempool(env: &LiveTestEnv, servers: &Servers, fence: &Fence) -> Re
             .collect());
     }
     let mut zinder = servers.zinder.clone();
-    let (transaction_id, _) =
-        broadcast_parity_transparent_spend(env, &mut zinder, fence.tip + 1).await?;
+    let (transaction_id, _) = servers
+        .deadline
+        .bound(
+            "seeding the mempool with a parity transparent spend",
+            broadcast_parity_transparent_spend(env, &mut zinder, fence.tip + 1),
+        )
+        .await?;
     Ok(vec![transaction_id.as_bytes().to_vec()])
 }
 
