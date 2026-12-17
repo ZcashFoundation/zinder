@@ -186,6 +186,8 @@ const _: () = {
 
 /// Canonical tables that the least-privilege `wallet_writer` role reads.
 pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
+    "store_header",
+    "schema_migrations",
     "store_metadata",
     "canonical_writer_fence",
     "canonical_writer_park",
@@ -203,6 +205,8 @@ pub const WALLET_WRITER_CANONICAL_READ_TABLES: &[&str] = &[
 /// Canonical tables that the least-privilege `reader` role may read alongside
 /// wallet tables for admission and epoch verification.
 pub const WALLET_READER_CANONICAL_READ_TABLES: &[&str] = &[
+    "store_header",
+    "schema_migrations",
     "store_metadata",
     "canonical_writer_fence",
     "canonical_writer_park",

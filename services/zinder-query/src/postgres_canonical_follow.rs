@@ -119,7 +119,8 @@ pub async fn open_postgres_canonical(
             };
         match opened {
             Some(Ok(opened)) => return Ok(opened),
-            None | Some(Err(PostgresStoreError::StoreNotReady { .. })) => {}
+            None => {}
+            Some(Err(error)) if error.is_awaiting_store() => {}
             Some(Err(error @ PostgresStoreError::ReadDeadlineElapsed { .. })) => {
                 tracing::debug!(
                     target: "zinder::postgres_canonical",
@@ -246,7 +247,7 @@ where
                     ));
                     params.within_attestation(&readiness, probe).await;
                 }
-                Err(PostgresStoreError::StoreNotReady { .. }) => {
+                Err(error) if error.is_awaiting_store() => {
                     publish_storage(&readiness, ReadinessState::syncing(None, None, None));
                 }
                 Err(error) if error.is_fatal_for_reader() => {

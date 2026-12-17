@@ -301,12 +301,9 @@ async fn replay_during_window_refresh(
         Ok::<(), eyre::Report>(())
     };
     let refresh = async {
-        let stale_window = refresh_after_switch(reader).await;
-        eyre::ensure!(
-            matches!(stale_window, Err(PostgresStoreError::StoreNotReady { .. })),
-            "a stale window after replay must stay retryable: {:?}",
-            stale_window.err()
-        );
+        // The stale snapshot shows the window from before the raise. The
+        // refresh confirms it in a later snapshot instead of refusing.
+        refresh_after_switch(reader).await?;
         Ok(())
     };
     tokio::try_join!(advance, refresh)?;

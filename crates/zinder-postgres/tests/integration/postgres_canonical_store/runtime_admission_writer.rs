@@ -1,7 +1,7 @@
-//! A candidate writer's fence claim, and the mempool writer beside it,
+//! A writer's fence claim, and the mempool writer beside it,
 //! against a schema owner that ends the writer terms for blocking work.
 //!
-//! Each fixture provisions a candidate store as
+//! Each fixture provisions a store as
 //! [`super::runtime_admission`] does. The owner is the test's own SQL under
 //! the owner contract: one transaction takes the writer fence row, ends the
 //! canonical and mempool terms, takes the header table before a blocking
@@ -22,7 +22,7 @@ use zinder_store::schema_admission::ReasonCode;
 
 use super::runtime_admission::{
     END_LEASE_TERM, Expected, OwnerSession, assert_claim_rolled_back, assert_opens_fail_unchanged,
-    open_candidate_writer_with, schema_sql,
+    open_writer_with, schema_sql,
 };
 use super::{PostgresTestEnv, make_mempool_entry, wait_for_lock_waiter};
 
@@ -43,7 +43,7 @@ const END_CANONICAL_TERM_ONLY: &str = "UPDATE {schema}.canonical_writer_fence \
 const WAIT: Duration = Duration::from_secs(30);
 
 /// A READY store whose owner provisioned the header the binary admits.
-async fn candidate_store(slug: &str) -> Result<PostgresTestEnv> {
+async fn admitted_store(slug: &str) -> Result<PostgresTestEnv> {
     let env = PostgresTestEnv::setup(slug).await?;
     env.build_released().await?;
     env.provision_owner(Some(("canonical", "zcash-regtest", 1, 1)))
@@ -53,7 +53,7 @@ async fn candidate_store(slug: &str) -> Result<PostgresTestEnv> {
 
 fn spawn_open(config: PostgresWriterConfig) -> JoinHandle<Result<PostgresCanonicalWriter>> {
     tokio::spawn(async move {
-        open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
+        open_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
             .map_err(eyre::Report::from)
     })
@@ -104,7 +104,7 @@ enum ClaimStall {
     Recheck,
 }
 
-/// Starts a candidate open, drops it while it waits at `stall`, and then
+/// Starts an open, drops it while it waits at `stall`, and then
 /// releases what held it.
 async fn drop_open_stalled_at(
     env: &PostgresTestEnv,
@@ -181,20 +181,20 @@ async fn assert_fence_ended(
     Ok(())
 }
 
-/// A candidate claim dropped before it could commit binds no retry.
+/// A claim dropped before it could commit binds no retry.
 ///
 /// The caller drops the open after its claim observed the fence. The owner
 /// then ends the lease term, and the same configuration opens: the dropped
 /// claim saved no observation that binds the retry to the ended term.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_dropped_candidate_claim_leaves_the_same_configuration_retryable() -> Result<()> {
+async fn a_dropped_claim_leaves_the_same_configuration_retryable() -> Result<()> {
     for (slug, stall) in [
         ("rt_writer_cancel_write", ClaimStall::FenceWrite),
         ("rt_writer_cancel_recheck", ClaimStall::Recheck),
     ] {
-        let env = candidate_store(slug).await?;
-        let config = env.candidate_writer_config("candidate");
+        let env = admitted_store(slug).await?;
+        let config = env.admitted_writer_config("admitted");
         let term = fence_term(&env).await?;
         drop_open_stalled_at(&env, stall, config.clone()).await?;
 
@@ -205,7 +205,7 @@ async fn a_dropped_candidate_claim_leaves_the_same_configuration_retryable() -> 
         txn.commit().await?;
         assert_fence_ended(&env, "builder", term + 1, &format!("{stall:?}")).await?;
 
-        let writer = open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?)
+        let writer = open_writer_with(config, CanonicalReorgPolicy::new(10)?)
             .await
             .map_err(|error| eyre!("{stall:?}: the retry did not open: {error:?}"))?;
         writer.release_lease().await?;
@@ -213,6 +213,58 @@ async fn a_dropped_candidate_claim_leaves_the_same_configuration_retryable() -> 
         env.cleanup().await?;
     }
     Ok(())
+}
+
+/// A claim whose connection is lost during its recheck keeps the fence
+/// observation, so its retry cannot displace a replacement that claimed the
+/// fence in between.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_connection_lost_during_the_recheck_cannot_displace_a_replacement() -> Result<()> {
+    let env = admitted_store("rt_writer_lost_recheck").await?;
+    let original = env.admitted_writer_config("admitted");
+    let mut gate = OwnerSession::connect(&env).await?;
+    let mut blocker = OwnerSession::connect(&env).await?;
+    let (gate_txn, gate_pid) = gate
+        .begin("SELECT 1 FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE")
+        .await?;
+    let opening = spawn_open(original.clone());
+    wait_for_lock_waiter(&gate_txn, gate_pid).await?;
+    let (txn, pid) = blocker
+        .begin("LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    gate_txn.rollback().await?;
+    wait_for_lock_waiter(&txn, pid).await?;
+    let terminated: i64 = txn
+        .query_one(
+            "SELECT count(pg_terminate_backend(waiter.pid)) FROM (
+                 SELECT DISTINCT pid FROM pg_locks
+                 WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))) waiter",
+            &[&pid],
+        )
+        .await?
+        .get(0);
+    assert_eq!(terminated, 1);
+    match tokio::time::timeout(WAIT, opening).await?? {
+        Err(error) => assert!(
+            error
+                .downcast_ref::<PostgresStoreError>()
+                .is_some_and(PostgresStoreError::is_connection_failure),
+            "{error:?}"
+        ),
+        Ok(_) => return Err(eyre!("a claim without its connection opened the writer")),
+    }
+    txn.rollback().await?;
+
+    let policy = CanonicalReorgPolicy::new(10)?;
+    let replacement = open_writer_with(env.admitted_writer_config("admitted"), policy).await?;
+    let retried = open_writer_with(original, policy).await.map(drop);
+    assert!(is_fence_lost(&retried), "{retried:?}");
+    replacement.renew_lease().await?;
+    replacement.release_lease().await?;
+    gate.close();
+    blocker.close();
+    env.cleanup().await
 }
 
 /// A required table the owner moves after the preflight refuses the claim.
@@ -226,8 +278,8 @@ async fn a_dropped_candidate_claim_leaves_the_same_configuration_retryable() -> 
 async fn a_required_table_moved_after_preflight_rolls_back_the_claim() -> Result<()> {
     const MOVE_AWAY: &str = "ALTER TABLE {schema}.live_tail_block RENAME TO live_tail_block_moved";
     const MOVE_BACK: &str = "ALTER TABLE {schema}.live_tail_block_moved RENAME TO live_tail_block";
-    let env = candidate_store("rt_writer_inventory").await?;
-    let config = env.candidate_writer_config("candidate");
+    let env = admitted_store("rt_writer_inventory").await?;
+    let config = env.admitted_writer_config("admitted");
     let mut owner = OwnerSession::connect(&env).await?;
     let term = fence_term(&env).await?;
 
@@ -284,7 +336,7 @@ async fn a_required_table_moved_after_preflight_rolls_back_the_claim() -> Result
         ))
         .await?;
     txn.commit().await?;
-    let writer = open_candidate_writer_with(config, CanonicalReorgPolicy::new(10)?).await?;
+    let writer = open_writer_with(config, CanonicalReorgPolicy::new(10)?).await?;
     writer.release_lease().await?;
     owner.close();
     env.cleanup().await
@@ -312,14 +364,14 @@ async fn mempool_writer_term(env: &PostgresTestEnv) -> Result<i64> {
         .await
 }
 
-/// Opens a candidate writer and its mempool writer, which certifies a
+/// Opens a writer and its mempool writer, which certifies a
 /// snapshot of the transaction `seed` at the writer's tip.
 async fn open_active_mempool(
     env: &PostgresTestEnv,
     seed: u8,
 ) -> Result<(PostgresCanonicalWriter, PostgresMempoolWriter)> {
-    let writer = open_candidate_writer_with(
-        env.candidate_writer_config("candidate"),
+    let writer = open_writer_with(
+        env.admitted_writer_config("admitted"),
         CanonicalReorgPolicy::new(10)?,
     )
     .await?;
@@ -354,7 +406,7 @@ async fn certified_mempool_tips(env: &PostgresTestEnv) -> Result<i64> {
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn an_owner_ending_the_writer_terms_stops_the_active_mempool_writer() -> Result<()> {
-    let env = candidate_store("rt_writer_mempool").await?;
+    let env = admitted_store("rt_writer_mempool").await?;
     let mut owner = OwnerSession::connect(&env).await?;
     let (writer, mut mempool) = open_active_mempool(&env, 1).await?;
     let heartbeat = mempool.heartbeat();
@@ -400,7 +452,7 @@ async fn an_owner_ending_the_writer_terms_stops_the_active_mempool_writer() -> R
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn mempool_work_racing_the_owner_fails_after_it_commits() -> Result<()> {
-    let env = candidate_store("rt_writer_mempool_race").await?;
+    let env = admitted_store("rt_writer_mempool_race").await?;
     let mut owner = OwnerSession::connect(&env).await?;
     let (writer, mempool) = open_active_mempool(&env, 1).await?;
     let term_before = mempool_writer_term(&env).await?;
@@ -452,8 +504,8 @@ async fn the_owner_lock_order_never_deadlocks_with_a_claim_in_its_recheck() -> R
     const LOCK_HEADER: &str = "LOCK TABLE {schema}.store_header IN ACCESS EXCLUSIVE MODE";
     const HOLD_FENCE: &str =
         "SELECT 1 FROM {schema}.canonical_writer_fence WHERE id = 1 FOR UPDATE";
-    let env = candidate_store("rt_writer_lock_order").await?;
-    let config = env.candidate_writer_config("candidate");
+    let env = admitted_store("rt_writer_lock_order").await?;
+    let config = env.admitted_writer_config("admitted");
     let term = fence_term(&env).await?;
     let mut gate = OwnerSession::connect(&env).await?;
     let mut blocker = OwnerSession::connect(&env).await?;
@@ -488,7 +540,7 @@ async fn the_owner_lock_order_never_deadlocks_with_a_claim_in_its_recheck() -> R
     let writer = tokio::time::timeout(WAIT, opening)
         .await??
         .map_err(|error| eyre!("the claim ahead of the owner did not open: {error:?}"))?;
-    assert_fence_ended(&env, "candidate", term + 2, "the claim ahead of the owner").await?;
+    assert_fence_ended(&env, "admitted", term + 2, "the claim ahead of the owner").await?;
     drop(writer);
     assert_opens_fail_unchanged(
         &env,

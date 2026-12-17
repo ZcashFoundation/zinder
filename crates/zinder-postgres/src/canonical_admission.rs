@@ -1,22 +1,27 @@
-//! Candidate 1.x header admission for the PostgreSQL canonical runtime opens.
+//! Header admission for the PostgreSQL canonical store.
 //!
-//! The shipped 0.x opens never call this module. A writer opened with
-//! [`crate::PostgresCanonicalWriter::open_ready_with_candidate_header_admission`]
-//! and a reader opened with
-//! [`crate::PostgresCanonicalReader::open_with_candidate_header_admission`]
-//! inspect the schema with the same inspection as
-//! [`crate::inspect_canonical_store`], assess the observation with the shared
-//! [`zinder_store::schema_admission`] decision, and continue only on
-//! [`Disposition::Open`]. Every other disposition becomes a typed error
-//! before the open takes the writer lease or reads a layout-specific row.
+//! Every open of the writer, the builder, and the reader inspects the schema
+//! with the same inspection as [`crate::inspect_canonical_store`], assesses
+//! the observation with the shared [`zinder_store::schema_admission`]
+//! decision, and continues only on [`Disposition::Open`]. Every other
+//! disposition becomes a typed error before the open takes the writer lease
+//! or reads a layout-specific row. Only the builder creates a schema, and
+//! only in an empty location.
 //!
-//! A reader decides admission inside every repeatable-read transaction that
-//! reads its versioned state, before any other statement, so the admission
-//! and the state it serves come from one snapshot. Its first statement
-//! locks the header table `ACCESS SHARE`, which takes no snapshot, so the
-//! snapshot is taken only once any owner transaction holding the header
-//! table `ACCESS EXCLUSIVE` has ended, and no such transaction can start
-//! before this one ends. See [`admit_reader_in_txn`].
+//! A reader's open and each of its refreshes decide admission inside the
+//! repeatable-read transaction that reads the versioned state, before any
+//! other statement, so the admission and the state it serves come from one
+//! snapshot. The first statement locks the header table `ACCESS SHARE`,
+//! which takes no snapshot, so the snapshot is taken only once any owner
+//! transaction holding the header table `ACCESS EXCLUSIVE` has ended, and no
+//! such transaction can start before this one ends. See
+//! [`admit_reader_in_txn`].
+//!
+//! Inspection takes some twenty round trips, so a read of a retained
+//! snapshot does not repeat it. The read checks, under the same lock and in
+//! its own database snapshot, that the header is the one it was issued on
+//! and that no step fences it, and inspects again only when that check does
+//! not hold. See [`RetainedAdmission`].
 //!
 //! A writer's preflight inspection runs in its own snapshot, so the owner
 //! can overtake it. The writer therefore inspects and assesses again inside
@@ -29,17 +34,21 @@ use tokio_postgres::error::SqlState;
 use zinder_core::Network;
 use zinder_store::schema_admission::{
     AdmissionContext, AdmissionRole, AdmittedSchema, Disposition, ReasonCode, SchemaAssessment,
+    StoreContents, StoreObservation,
 };
 
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PreludeFuture, ReadPrelude};
+use crate::schema::provision_schema;
 use crate::schema_inspection::{
-    HEADER_TABLE, canonical_schema_support, inspect_canonical_store_in_txn,
+    HEADER_TABLE, LEDGER_TABLE, canonical_schema_support, inspect_canonical_store_in_txn,
     inspect_canonical_store_with_pool,
 };
 
 const RECHECK_OPERATION: &str = "rechecking postgres canonical admission under the writer fence";
 const READER_OPERATION: &str = "admitting a postgres canonical reader snapshot";
+/// A location with nothing in it, where a builder may create a store.
+const EMPTY: StoreObservation = StoreObservation::new(StoreContents::Empty);
 const HEADER_LOCK_SAVEPOINT: &str = "zinder_reader_header_lock";
 
 /// Inspects the pool's canonical schema in its own snapshot and returns the
@@ -60,7 +69,85 @@ pub(crate) async fn admit_writer(
     require_open(&assessment, assessment.disposition(AdmissionRole::Writer))
 }
 
-/// The admission a candidate reader asks of one snapshot.
+/// Like [`admit_writer`], and first creates the store's tables and header
+/// when the schema is missing or holds nothing.
+///
+/// A schema its owner created with [`crate::render_schema_ddl`] already has
+/// its header, so the writer role then needs no `CREATE` privilege.
+///
+/// # Errors
+///
+/// As [`admit_writer`], and the error that kept an empty schema from being
+/// created unless another builder created it first.
+pub(crate) async fn admit_builder(
+    pool: &PostgresClientPool,
+    network: Network,
+) -> Result<AdmittedSchema, PostgresStoreError> {
+    let observation = inspect_canonical_store_with_pool(pool).await?;
+    if observation != EMPTY {
+        return admit_writer(pool, network).await;
+    }
+    let provisioned = provision_schema(pool, network).await;
+    let admitted = admit_writer(pool, network).await;
+    if admitted.is_err() {
+        provisioned?;
+    }
+    admitted
+}
+
+/// Like [`admit_reader_in_txn`] for a new open, but returns `false` for a
+/// schema that is missing or holds nothing, and for one whose header appeared
+/// while the probe ran: its store is yet to be built.
+pub(crate) async fn probe_reader_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    network: Network,
+) -> Result<bool, PostgresStoreError> {
+    let locked = lock_header_in_txn(txn, schema).await?;
+    let observation = inspect_canonical_store_in_txn(txn, schema).await?;
+    probe_observation(schema, network, (locked, observation))
+}
+
+/// Decides a probe's `observation`, whose header it `locked` first.
+fn probe_observation(
+    schema: &str,
+    network: Network,
+    (locked, observation): (bool, StoreObservation),
+) -> Result<bool, PostgresStoreError> {
+    if observation == EMPTY {
+        return Ok(false);
+    }
+    match admit_observation(
+        schema,
+        network,
+        ReaderAdmission::Open,
+        (locked, observation),
+    ) {
+        Ok(_) => Ok(true),
+        Err(PostgresStoreError::StoreNotReady { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Requires the schema to hold nothing, as the last statements of `txn`
+/// before it creates the store.
+///
+/// The preflight's observation can be out of date by then. A conflicting
+/// relation still fails the creation, but any other object would not.
+pub(crate) async fn require_empty_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    if inspect_canonical_store_in_txn(txn, schema).await? == EMPTY {
+        return Ok(());
+    }
+    Err(PostgresStoreError::SerializationFailure {
+        operation: "creating postgres canonical schema",
+        detail: "the schema is no longer empty".to_owned(),
+    })
+}
+
+/// The admission a reader asks of one snapshot.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ReaderAdmission {
     /// A new open, under the reader disposition.
@@ -102,6 +189,16 @@ pub(crate) async fn admit_reader_in_txn(
 ) -> Result<AdmittedSchema, PostgresStoreError> {
     let locked = lock_header_in_txn(txn, schema).await?;
     let observation = inspect_canonical_store_in_txn(txn, schema).await?;
+    admit_observation(schema, network, admission, (locked, observation))
+}
+
+/// Decides a reader's `observation`, whose header it `locked` first.
+fn admit_observation(
+    schema: &str,
+    network: Network,
+    admission: ReaderAdmission,
+    (locked, observation): (bool, StoreObservation),
+) -> Result<AdmittedSchema, PostgresStoreError> {
     let assessment = AdmissionContext::new(canonical_schema_support(), network).assess(observation);
     let disposition = match admission {
         ReaderAdmission::Open => assessment.disposition(AdmissionRole::Reader),
@@ -133,6 +230,10 @@ pub(crate) async fn admit_reader_in_txn(
     Ok(admitted)
 }
 
+fn header_lock_sql(schema: &str) -> String {
+    format!("LOCK TABLE ONLY \"{schema}\".{HEADER_TABLE} IN ACCESS SHARE MODE")
+}
+
 /// Takes `ACCESS SHARE` on the header table as `txn`'s first statement,
 /// and returns whether the table existed to lock.
 ///
@@ -151,12 +252,7 @@ async fn lock_header_in_txn(
         SqlState::WRONG_OBJECT_TYPE,
     ];
     execute(txn, &format!("SAVEPOINT {HEADER_LOCK_SAVEPOINT}")).await?;
-    let locked = match txn
-        .batch_execute(&format!(
-            "LOCK TABLE ONLY \"{schema}\".{HEADER_TABLE} IN ACCESS SHARE MODE"
-        ))
-        .await
-    {
+    let locked = match txn.batch_execute(&header_lock_sql(schema)).await {
         Ok(()) => true,
         Err(error) if error.code().is_some_and(|code| NOT_LOCKABLE.contains(code)) => {
             execute(
@@ -178,8 +274,15 @@ async fn execute(txn: &Transaction<'_>, sql: &str) -> Result<(), PostgresStoreEr
         .map_err(|error| PostgresStoreError::sql(READER_OPERATION, &error))
 }
 
-/// The admission a candidate reader's snapshot was issued on, readmitted in
-/// every transaction that later reads its versioned state.
+/// The admission a reader's snapshot was issued on, which every transaction
+/// that later reads its versioned state proves still holds.
+///
+/// [`Self::unchanged_sql`] proves the common case in one boolean: the header
+/// is the admitted one, and no unfinished step fences it. It must run under
+/// the lock of [`Self::lock_sql`], in a database snapshot taken after that
+/// lock. When it does not hold, [`Self::readmit_in_txn`] inspects the store
+/// again and decides, because a newer header or step may still admit the
+/// snapshot.
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedAdmission {
     schema: String,
@@ -193,6 +296,80 @@ impl RetainedAdmission {
             schema: schema.to_owned(),
             network,
             held,
+        }
+    }
+
+    /// The statement that keeps the owner from recording a blocking step or
+    /// changing the header until the transaction ends. It takes no snapshot.
+    pub(crate) fn lock_sql(&self) -> String {
+        header_lock_sql(&self.schema)
+    }
+
+    /// A boolean subquery that holds while the admitted header is the
+    /// store's, no step is unfinished, and no finished step goes past the
+    /// header, which keeps the snapshot's data as it was admitted.
+    ///
+    /// An unfinished online step may still admit the snapshot, and only
+    /// inspection checks such a step against the header and this binary.
+    ///
+    /// A statement that names the header table locks it before a
+    /// `READ COMMITTED` transaction takes the statement's snapshot. A
+    /// `REPEATABLE READ` transaction takes its snapshot first, so it must
+    /// run [`Self::lock_sql`] before any statement.
+    pub(crate) fn unchanged_sql(&self) -> String {
+        let Self {
+            schema,
+            network,
+            held,
+        } = self;
+        let header = held.store();
+        let version = header.schema().get();
+        format!(
+            "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
+                         identity = '{}' AND network = '{}'
+                         AND schema_version = {version} AND compat_floor = {})
+              FROM ONLY \"{schema}\".{HEADER_TABLE})
+             AND NOT EXISTS (
+                 SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
+                 WHERE finished_at IS NULL OR to_schema > {version})
+             AND {}",
+            header.identity().as_str(),
+            zinder_core::wire::encode_zinder_native_chain_name(*network),
+            header.compat_floor().get(),
+            admission_tables_are_plain_sql(schema),
+        )
+    }
+
+    /// Locks the header table as the first statement of `txn` and returns
+    /// whether [`Self::unchanged_sql`] holds.
+    ///
+    /// A table that no longer resolves is `false`: the caller then ends
+    /// `txn`, which a failed statement has aborted, and reads again after
+    /// [`Self::readmit_in_txn`], which reports why.
+    ///
+    /// # Errors
+    ///
+    /// Returns any other failure, such as a lock the owner held past the
+    /// read's deadline, because it says nothing about the header.
+    pub(crate) async fn is_unchanged_in_txn(
+        &self,
+        txn: &Transaction<'_>,
+    ) -> Result<bool, PostgresStoreError> {
+        let lock = self.lock_sql();
+        let check = format!("SELECT {}", self.unchanged_sql());
+        // The lock is sent first, so the check's snapshot follows it.
+        let (locked, unchanged) = tokio::join!(
+            biased;
+            txn.batch_execute(&lock),
+            txn.query_typed_one(&check, &[]),
+        );
+        let checked = locked
+            .and(unchanged)
+            .and_then(|row| row.try_get::<_, Option<bool>>(0));
+        match checked.map_err(|error| PostgresStoreError::sql(READER_OPERATION, &error)) {
+            Ok(unchanged) => Ok(unchanged == Some(true)),
+            Err(error) if error.is_unresolved_name() => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -215,6 +392,47 @@ impl RetainedAdmission {
         .await
         .map(drop)
     }
+}
+
+/// A boolean that holds while the header and the ledger are tables that no
+/// row-level security policy can filter. A view or a policy could hide an
+/// unfinished step, and only inspection reports one.
+fn admission_tables_are_plain_sql(schema: &str) -> String {
+    format!(
+        "(SELECT pg_catalog.count(*) = 2 FROM pg_catalog.pg_class relation
+          WHERE relation.relnamespace = '\"{schema}\"'::pg_catalog.regnamespace
+            AND relation.relname IN ('{HEADER_TABLE}', '{LEDGER_TABLE}')
+            AND relation.relkind = 'r' AND NOT relation.relrowsecurity)"
+    )
+}
+
+/// The lock of [`store_admits_sql`], for a transaction that takes its
+/// snapshot with its first query.
+pub(crate) fn store_admission_lock_sql(schema: &str) -> String {
+    header_lock_sql(schema)
+}
+
+/// A boolean that holds while the store's header admits this binary and no
+/// blocking step is unfinished.
+///
+/// A read that holds no [`AdmittedSchema`] and decodes only rows it reads in
+/// the same statement or transaction carries it, such as a mempool read. The
+/// locking rule is that of [`RetainedAdmission::unchanged_sql`].
+pub(crate) fn store_admits_sql(schema: &str, network: Network) -> String {
+    let binary = canonical_schema_support().schema().get();
+    format!(
+        "(SELECT pg_catalog.count(*) = 1 AND pg_catalog.bool_and(
+                     identity = '{}' AND network = '{}'
+                     AND compat_floor <= {binary} AND schema_version >= {binary})
+          FROM ONLY \"{schema}\".{HEADER_TABLE})
+         AND NOT EXISTS (
+             SELECT 1 FROM ONLY \"{schema}\".{LEDGER_TABLE}
+             WHERE finished_at IS NULL AND step_compatibility IS DISTINCT FROM 'online')
+         AND {}",
+        zinder_store::schema_admission::StoreIdentity::Canonical.as_str(),
+        zinder_core::wire::encode_zinder_native_chain_name(network),
+        admission_tables_are_plain_sql(schema),
+    )
 }
 
 impl ReadPrelude for RetainedAdmission {
@@ -299,4 +517,39 @@ pub(crate) async fn recheck_writer_in_txn(
             "the store no longer opens the writer on its admitted header: {disposition:?}"
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::Network;
+    use zinder_store::schema_admission::{
+        StoreContents, StoreHeader, StoreIdentity, StoreObservation,
+    };
+
+    use super::{EMPTY, probe_observation};
+    use crate::{PostgresStoreError, canonical_schema_support};
+
+    const NETWORK: Network = Network::ZcashRegtest;
+
+    fn header_on(network: Network) -> Result<StoreObservation, PostgresStoreError> {
+        let schema = canonical_schema_support().schema();
+        let header = StoreHeader::new(StoreIdentity::Canonical, network, schema, schema)
+            .ok_or_else(|| PostgresStoreError::admission("invalid header"))?;
+        Ok(StoreObservation::new(StoreContents::Header(header)))
+    }
+
+    /// A builder can commit the store between the probe's lock, which finds
+    /// no header table, and the inspection that then reads the header.
+    #[test]
+    fn a_header_that_appears_during_a_probe_is_a_store_not_ready_yet()
+    -> Result<(), PostgresStoreError> {
+        let probe =
+            |locked, observation| probe_observation("store", NETWORK, (locked, observation));
+
+        assert!(!probe(false, EMPTY)?);
+        assert!(!probe(false, header_on(NETWORK)?)?);
+        assert!(probe(true, header_on(NETWORK)?)?);
+        assert!(probe(false, header_on(Network::ZcashTestnet)?).is_err());
+        Ok(())
+    }
 }

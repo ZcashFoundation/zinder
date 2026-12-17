@@ -1,13 +1,11 @@
-//! Candidate 1.x header admission in a retained snapshot's reads.
+//! Header admission in a retained snapshot's reads.
 //!
 //! The tests cover every SQL read path of a retained
 //! [`PostgresCanonicalSnapshot`], the owner synchronization it relies on,
 //! the inventory in the admitted snapshot, and refusals on a standby behind
 //! the reader's opening position.
 //!
-//! Each fixture builds a READY store with the real builder and adds the
-//! owner's header table and ledger with its own SQL, as 1.x owner
-//! provisioning would. An owner transaction that records a blocking step
+//! Each fixture builds a READY store with the real builder. An owner transaction that records a blocking step
 //! takes the writer fence row and the mempool writer row, ending both
 //! writer terms, and then the header table `ACCESS EXCLUSIVE`, in the order
 //! the storage architecture requires.
@@ -57,15 +55,7 @@ const RECORD_BLOCKING_STEP: &str = "INSERT INTO {schema}.schema_migrations \
      (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
      VALUES (1, 2, 1, decode(repeat('5a', 32), 'hex'), 'blocking')";
 
-/// Builds a READY store, releases its writer lease, and provisions the
-/// owner's header and ledger.
-async fn candidate_store(slug: &str) -> Result<PostgresTestEnv> {
-    let env = build_released(slug).await?;
-    env.execute_sql(OWNER_PROVISIONING).await?;
-    Ok(env)
-}
-
-/// Builds a READY 0.x store and releases its writer lease.
+/// Builds a READY store and releases its writer lease.
 async fn build_released(slug: &str) -> Result<PostgresTestEnv> {
     let env = PostgresTestEnv::setup(slug).await?;
     let writer = build_test_writer(
@@ -77,11 +67,10 @@ async fn build_released(slug: &str) -> Result<PostgresTestEnv> {
     Ok(env)
 }
 
-async fn open_candidate(
+async fn open_reader(
     config: PostgresReaderConfig,
 ) -> Result<(PostgresCanonicalReader, PostgresCanonicalSnapshot)> {
-    let (reader, snapshot, _) =
-        PostgresCanonicalReader::open_with_candidate_header_admission(config, None).await?;
+    let (reader, snapshot, _) = PostgresCanonicalReader::open(config).await?;
     Ok((reader, snapshot))
 }
 
@@ -177,8 +166,8 @@ impl Owner {
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_retained_snapshot_waits_on_a_blocking_step_recorded_after_it_was_issued() -> Result<()> {
-    let env = candidate_store("rs_admit_retained").await?;
-    let (reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_retained").await?;
+    let (reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     assert_reads_serve(&snapshot, "before the step").await?;
 
     env.execute_sql(&format!("{}; {RECORD_BLOCKING_STEP}", lock_header()))
@@ -213,14 +202,178 @@ async fn a_retained_snapshot_waits_on_a_blocking_step_recorded_after_it_was_issu
     env.cleanup().await
 }
 
+/// Requires every read path of `snapshot` to fail.
+async fn assert_reads_refuse(snapshot: &PostgresCanonicalSnapshot, case: &str) -> Result<()> {
+    for path in READ_PATHS {
+        let outcome = path.read(snapshot).await;
+        eyre::ensure!(outcome.is_err(), "{case}: {path:?} read served");
+    }
+    Ok(())
+}
+
+/// A retained snapshot does not trust a ledger that cannot show every step.
+///
+/// The unchanged header alone would pass the fast check in each case, so
+/// the read inspects the store, which refuses it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_retained_snapshot_refuses_a_ledger_it_cannot_trust() -> Result<()> {
+    for (slug, change) in [
+        (
+            "rs_admit_view",
+            "ALTER TABLE {schema}.schema_migrations RENAME TO hidden_migrations; \
+             CREATE VIEW {schema}.schema_migrations AS \
+                 SELECT * FROM {schema}.hidden_migrations WHERE false",
+        ),
+        (
+            "rs_admit_invalid_step",
+            "INSERT INTO {schema}.schema_migrations \
+                 (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (5, 6, 1, decode(repeat('5a', 32), 'hex'), 'online')",
+        ),
+    ] {
+        let env = build_released(slug).await?;
+        let (_reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
+        assert_reads_serve(&snapshot, slug).await?;
+        env.execute_sql(change).await?;
+        assert_reads_refuse(&snapshot, slug).await?;
+        env.cleanup().await?;
+    }
+    Ok(())
+}
+
+/// A row-level security policy that hides the owner's blocking step from
+/// the reader's role does not let a retained snapshot or a mempool reader
+/// keep serving.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_policy_that_hides_a_blocking_step_stops_retained_reads() -> Result<()> {
+    let env = build_released("rs_admit_policy").await?;
+    let role = format!("{}_reader", env.schema_name);
+    env.execute_sql(&format!(
+        "CREATE ROLE {role}; GRANT USAGE ON SCHEMA {{schema}} TO {role}; \
+         GRANT SELECT ON ALL TABLES IN SCHEMA {{schema}} TO {role}"
+    ))
+    .await?;
+    let checked = check_hidden_step(&env, &role).await;
+    env.execute_sql(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await?;
+    checked?;
+    env.cleanup().await
+}
+
+async fn check_hidden_step(env: &PostgresTestEnv, role: &str) -> Result<()> {
+    let mut url = url::Url::parse(env.write_url.expose_secret())?;
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-crole={role}"));
+    let mut config = env.reader_config(NETWORK, false);
+    config.pool.database_url = SecretString::from(url.to_string());
+    let (_reader, snapshot) = open_reader(config).await?;
+    assert_reads_serve(&snapshot, "before the policy").await?;
+    env.execute_sql(&format!(
+        "{}; {RECORD_BLOCKING_STEP}; \
+         ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY",
+        lock_header()
+    ))
+    .await?;
+    assert_reads_refuse(&snapshot, "hidden step").await
+}
+
+/// A mempool reader serves only while the header admits its binary.
+///
+/// The test leaves the mempool writer's lease live, so only the header
+/// decision can stop the reads. An online step keeps them serving; a
+/// blocking step, a raised floor, and a hidden ledger stop every one.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_mempool_reader_stops_when_the_header_no_longer_admits_it() -> Result<()> {
+    let env = PostgresTestEnv::setup("rs_admit_mempool").await?;
+    let writer = build_test_writer(
+        env.writer_config("builder", 2, Duration::from_secs(60)),
+        CanonicalReorgPolicy::new(10)?,
+    )
+    .await?;
+    publish_fixture_mempool(&writer).await?;
+    let (reader, _snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
+    let mempool = reader.mempool_reader();
+    assert_mempool_serves(&mempool, "before any step").await?;
+
+    for (case, change, undo) in [
+        (
+            "blocking step",
+            RECORD_BLOCKING_STEP,
+            "DELETE FROM {schema}.schema_migrations",
+        ),
+        (
+            "raised floor",
+            "UPDATE {schema}.store_header SET schema_version = 2, compat_floor = 2",
+            "UPDATE {schema}.store_header SET schema_version = 1, compat_floor = 1",
+        ),
+        (
+            "ledger policy",
+            "ALTER TABLE {schema}.schema_migrations ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY",
+        ),
+    ] {
+        env.execute_sql(change).await?;
+        assert_mempool_unavailable(&mempool, case).await?;
+        env.execute_sql(undo).await?;
+        assert_mempool_serves(&mempool, case).await?;
+    }
+    env.execute_sql(&RECORD_BLOCKING_STEP.replace("'blocking'", "'online'"))
+        .await?;
+    assert_mempool_serves(&mempool, "online step").await?;
+    drop(writer);
+    env.cleanup().await
+}
+
+async fn assert_mempool_serves(
+    mempool: &zinder_postgres::PostgresMempoolReader,
+    case: &str,
+) -> Result<()> {
+    let page = mempool
+        .snapshot_page(None, NonZeroU32::MIN, 4096)
+        .await
+        .map_err(|error| eyre!("{case}: the snapshot failed: {error:?}"))?;
+    eyre::ensure!(page.entries.len() == 1, "{case}: the entry is missing");
+    mempool.uncertified_for().await?;
+    mempool.latest_event_sequence().await?;
+    mempool.events_after(None, NonZeroU32::MIN).await?;
+    Ok(())
+}
+
+async fn assert_mempool_unavailable(
+    mempool: &zinder_postgres::PostgresMempoolReader,
+    case: &str,
+) -> Result<()> {
+    let txid = zinder_core::TransactionId::from_bytes([1; 32]);
+    let limit = NonZeroU32::MIN;
+    for (read, outcome) in [
+        (
+            "snapshot",
+            mempool.snapshot_page(None, limit, 4096).await.map(drop),
+        ),
+        ("loss", mempool.uncertified_for().await.map(drop)),
+        ("tail", mempool.latest_event_sequence().await.map(drop)),
+        ("events", mempool.events_after(None, limit).await.map(drop)),
+        ("lookup", mempool.transaction_lookup(txid).await.map(drop)),
+    ] {
+        eyre::ensure!(
+            matches!(outcome, Err(PostgresStoreError::MempoolUnavailable)),
+            "{case}: the mempool {read} read must be unavailable: {outcome:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A read that asks for the header lock while the owner records a blocking
 /// step under it takes its snapshot only after the owner commits, so it
 /// sees the step instead of the state before it.
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Result<()> {
-    let env = candidate_store("rs_admit_queued").await?;
-    let (reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_queued").await?;
+    let (reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     let reader = Arc::new(reader);
     let mut owner = Owner::connect(&env).await?;
     for path in READ_PATHS {
@@ -265,8 +418,8 @@ async fn a_read_queued_behind_the_owner_sees_the_step_the_owner_commits() -> Res
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn an_owner_waits_for_an_admitted_read_still_in_flight() -> Result<()> {
-    let env = candidate_store("rs_admit_inflight").await?;
-    let (_reader, snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_inflight").await?;
+    let (_reader, snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     let mut blocker = Owner::connect(&env).await?;
     let mut owner = Owner::connect(&env).await?;
 
@@ -318,12 +471,12 @@ async fn an_owner_waits_for_an_admitted_read_still_in_flight() -> Result<()> {
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn a_required_table_missing_from_the_admitted_snapshot_is_refused_by_the_inventory()
 -> Result<()> {
-    let env = candidate_store("rs_admit_inventory").await?;
-    let (reader, _snapshot) = open_candidate(env.reader_config(NETWORK, false)).await?;
+    let env = build_released("rs_admit_inventory").await?;
+    let (reader, _snapshot) = open_reader(env.reader_config(NETWORK, false)).await?;
     let mut owner = Owner::connect(&env).await?;
     let (txn, pid) = owner.begin(&lock_header()).await?;
     let config = env.reader_config(NETWORK, false);
-    let opening = tokio::spawn(async move { open_candidate(config).await.map(drop) });
+    let opening = tokio::spawn(async move { open_reader(config).await.map(drop) });
     wait_for_lock_waiter(&txn, pid).await?;
     txn.batch_execute(&format!(
         "ALTER TABLE {0}.canonical_writer_fence RENAME TO canonical_writer_fence_hidden",
@@ -371,6 +524,8 @@ async fn a_standby_behind_the_opening_position_never_latches_a_refusal() -> Resu
         return Ok(());
     };
     let env = build_released("rs_admit_standby").await?;
+    env.execute_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .await?;
     let (primary, primary_task) = connect(env.write_url.expose_secret()).await?;
     let (standby, standby_task) = connect(&standby_url).await?;
     eyre::ensure!(
@@ -401,7 +556,7 @@ async fn check_standby_lag(
     env.execute_sql(OWNER_PROVISIONING).await?;
     let proxy = ProxiedReader::start(env, standby_url).await?;
     let outcome = async {
-        let (reader, snapshot) = open_candidate(proxy.config.clone()).await?;
+        let (reader, snapshot) = open_reader(proxy.config.clone()).await?;
         assert_reads_serve(&snapshot, "primary").await?;
 
         proxy.backend.send_replace(proxy.standby_addr);

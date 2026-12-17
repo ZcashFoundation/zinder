@@ -1374,7 +1374,10 @@ async fn single_repeatable_read_transaction_and_settled_chunk_packing() -> Resul
     let (owner, writer, reader) = harness.create_disposable_roles("txn_chunks").await?;
     harness
         .client
-        .batch_execute(&render_schema_ddl(&harness.canonical_schema))
+        .batch_execute(&render_schema_ddl(
+            &harness.canonical_schema,
+            Network::ZcashRegtest,
+        ))
         .await?;
     let roles = WalletSchemaRoles::new(&owner, &writer, &reader)?;
     let grants =

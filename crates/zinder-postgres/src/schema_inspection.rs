@@ -112,7 +112,7 @@ pub(crate) const HEADER_TABLE: &str = "store_header";
 
 /// The owner's ledger of schema steps; a row with no `finished_at` is the
 /// unfinished step that fences every normal open.
-const LEDGER_TABLE: &str = "schema_migrations";
+pub(crate) const LEDGER_TABLE: &str = "schema_migrations";
 
 /// Columns the frozen header table must have, by name and catalog type.
 /// Further columns are a newer release's compatible additions and are kept.

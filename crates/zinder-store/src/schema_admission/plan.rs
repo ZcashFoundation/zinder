@@ -449,7 +449,9 @@ impl SchemaSupport {
         self.identity
     }
 
-    pub(super) const fn schema(&self) -> SchemaVersion {
+    /// Returns the schema this binary writes.
+    #[must_use]
+    pub const fn schema(&self) -> SchemaVersion {
         self.schema
     }
 

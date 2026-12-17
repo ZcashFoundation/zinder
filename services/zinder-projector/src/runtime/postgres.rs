@@ -399,11 +399,8 @@ async fn wait_for_postgres_canonical_ready(
 
 fn is_recoverable_canonical_probe_error(error: &PostgresStoreError) -> bool {
     (error.is_connection_failure()
-        || matches!(
-            error,
-            PostgresStoreError::ReadDeadlineElapsed { .. }
-                | PostgresStoreError::StoreNotReady { .. }
-        ))
+        || error.is_awaiting_store()
+        || matches!(error, PostgresStoreError::ReadDeadlineElapsed { .. }))
         && !error.is_fatal_for_writer()
 }
 

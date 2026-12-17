@@ -12,6 +12,7 @@ use tokio::{
 
 enum CommitFault {
     Withhold(oneshot::Sender<()>),
+    WithholdWrite(oneshot::Sender<()>),
     DisconnectAfterNotice(&'static str, oneshot::Sender<()>),
 }
 
@@ -83,6 +84,15 @@ impl CommitProxy {
         received
     }
 
+    /// Like [`Self::withhold_next_commit_response`], for the next transaction
+    /// that inserted, updated, or deleted rows.
+    #[must_use]
+    pub fn withhold_next_write_commit_response(&self) -> oneshot::Receiver<()> {
+        let (seen_commit, received) = oneshot::channel();
+        *self.intercept.lock() = Some(CommitFault::WithholdWrite(seen_commit));
+        received
+    }
+
     /// Disconnects before acknowledging the commit of a transaction that emitted
     /// the specified PostgreSQL notice. Unrelated connections continue normally.
     #[must_use]
@@ -108,6 +118,7 @@ async fn relay_responses(
     intercept: &Mutex<Option<CommitFault>>,
 ) -> io::Result<()> {
     let mut marked = false;
+    let mut wrote = false;
     loop {
         let tag = upstream.read_u8().await?;
         let length = upstream.read_u32().await?;
@@ -121,12 +132,21 @@ async fn relay_responses(
                 .split(|byte| *byte == 0)
                 .any(|field| field.strip_prefix(b"M") == Some(message.as_bytes()));
         }
+        if tag == b'C' {
+            wrote |= [&b"INSERT "[..], b"UPDATE ", b"DELETE "]
+                .iter()
+                .any(|command| payload.starts_with(command));
+        }
         if tag == b'C' && payload == b"COMMIT\0" {
-            let fault = intercept
-                .lock()
-                .take_if(|fault| marked || matches!(fault, CommitFault::Withhold(_)));
+            let fault = intercept.lock().take_if(|fault| match fault {
+                CommitFault::Withhold(_) => true,
+                CommitFault::WithholdWrite(_) => wrote,
+                CommitFault::DisconnectAfterNotice(..) => marked,
+            });
             match fault {
-                Some(CommitFault::Withhold(seen_commit)) => {
+                Some(
+                    CommitFault::Withhold(seen_commit) | CommitFault::WithholdWrite(seen_commit),
+                ) => {
                     let _ = seen_commit.send(());
                     return std::future::pending().await;
                 }
@@ -139,6 +159,7 @@ async fn relay_responses(
         }
         if tag == b'Z' && payload == b"I" {
             marked = false;
+            wrote = false;
         }
         client.write_u8(tag).await?;
         client.write_u32(length).await?;

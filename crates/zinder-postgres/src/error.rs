@@ -177,17 +177,17 @@ pub enum PostgresStoreError {
         reason: String,
     },
 
-    /// Candidate 1.x header admission found the store not yet open for
-    /// this role, such as an unfinished schema step. The open changed
-    /// nothing; open again after the code clears.
+    /// Header admission found the store not yet open for this role, such as
+    /// an unfinished schema step. The open changed nothing; open again after
+    /// the code clears.
     #[error("postgres canonical schema admission is waiting: {code}")]
     SchemaAdmissionWait {
         /// The store's stable reason code.
         code: ReasonCode,
     },
 
-    /// Candidate 1.x header admission refused the store for this role. The
-    /// open changed nothing, and retrying in this process cannot succeed.
+    /// Header admission refused the store for this role. The open changed
+    /// nothing, and retrying in this process cannot succeed.
     #[error("postgres canonical schema admission refused: {reason}")]
     SchemaAdmissionRefused {
         /// The refusal, with its code and remedy.
@@ -559,6 +559,25 @@ impl PostgresStoreError {
                 reason,
             } if reason == ACTIVE_WALLET_FENCE_HELD_REASON
         )
+    }
+
+    /// Returns whether the store is yet to open for this role: its baseline
+    /// is not READY, or its schema owner has unfinished work on it.
+    ///
+    /// A role waits on it, and opens or reads again once it clears.
+    #[must_use]
+    pub const fn is_awaiting_store(&self) -> bool {
+        matches!(
+            self,
+            Self::StoreNotReady { .. } | Self::SchemaAdmissionWait { .. }
+        )
+    }
+
+    /// Returns whether a statement named a relation or column the schema does
+    /// not hold as this binary reads it, or may not read.
+    pub(crate) fn is_unresolved_name(&self) -> bool {
+        matches!(self, Self::Sql { code: Some(code), .. }
+            if code.starts_with("42") || SqlState::from_code(code) == SqlState::INVALID_SCHEMA_NAME)
     }
 
     /// Returns whether PostgreSQL rejected the query with `SQLSTATE 42501`

@@ -245,7 +245,7 @@ pub(crate) async fn run_postgres_ingest(
                 }
             }
             Err(CanonicalWriterError::Cancelled) => break Ok(()),
-            Err(error) if connection_failed(&error) => error,
+            Err(error) if admission_can_retry(&error) => error,
             Err(error) => break Err(error),
         };
         if params
@@ -260,11 +260,25 @@ pub(crate) async fn run_postgres_ingest(
     (outcome, monitor_handle)
 }
 
-pub(crate) fn connection_failed(error: &CanonicalWriterError) -> bool {
+fn connection_failed(error: &CanonicalWriterError) -> bool {
     matches!(error,
         CanonicalWriterError::PostgresStore(source)
         | CanonicalWriterError::Follow(CanonicalFollowError::PostgresStore(source))
         if source.is_connection_failure())
+}
+
+/// Whether opening the store can succeed later: the connection failed, its
+/// schema owner has an unfinished step, or the store changed while the open
+/// checked it.
+pub(crate) fn admission_can_retry(error: &CanonicalWriterError) -> bool {
+    connection_failed(error)
+        || matches!(
+            error,
+            CanonicalWriterError::PostgresStore(
+                PostgresStoreError::SchemaAdmissionWait { .. }
+                    | PostgresStoreError::SerializationFailure { .. }
+            )
+        )
 }
 
 pub(crate) async fn wait_for_postgres(error: &CanonicalWriterError, readiness: &ComposedReadiness) {
@@ -275,7 +289,7 @@ pub(crate) async fn wait_for_postgres(error: &CanonicalWriterError, readiness: &
         target: "zinder::ingest",
         event = "postgres_writer_reconnecting",
         %error,
-        "PostgreSQL connection lost, retrying in one second"
+        "PostgreSQL store is unavailable, retrying in one second"
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
@@ -2717,6 +2731,29 @@ mod tests {
 
     use super::*;
     use crate::mempool::MAX_STAGED_MEMPOOL_REMOVALS;
+
+    #[test]
+    fn admission_retries_waits_but_not_refusals() {
+        let can_retry = |source| admission_can_retry(&CanonicalWriterError::PostgresStore(source));
+        assert!(can_retry(PostgresStoreError::SchemaAdmissionWait {
+            code: zinder_store::schema_admission::ReasonCode::MigrationInProgress,
+        }));
+        assert!(can_retry(PostgresStoreError::SerializationFailure {
+            operation: "acquiring writer fence",
+            detail: "40001".to_owned(),
+        }));
+        assert!(can_retry(PostgresStoreError::Connect {
+            operation: "acquiring writer fence",
+            detail: "connection closed".to_owned(),
+        }));
+        assert!(!can_retry(PostgresStoreError::AdmissionRefused {
+            reason: "raised floor".to_owned(),
+        }));
+        assert!(!can_retry(PostgresStoreError::WriterFenceLost {
+            expected_term: 1,
+            reason: "preempted".to_owned(),
+        }));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn follow_schedules_renewal_from_the_start_of_a_slow_postgres_append() -> eyre::Result<()>

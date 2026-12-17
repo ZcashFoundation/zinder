@@ -441,7 +441,7 @@ async fn verify_max_length_schemas(harness: &mut PgHarness) -> Result<()> {
 
     harness
         .client
-        .batch_execute(&render_schema_ddl(&max_canon))
+        .batch_execute(&render_schema_ddl(&max_canon, Network::ZcashRegtest))
         .await?;
     harness
         .client
@@ -1062,6 +1062,7 @@ async fn verify_reader_role(
     canonical_schema: &str,
     reader: &str,
 ) -> Result<()> {
+    verify_canonical_admission_reads(txn, canonical_schema, reader).await?;
     txn.batch_execute(&format!("SET LOCAL ROLE {reader}"))
         .await?;
     let _: i64 = txn
@@ -1127,12 +1128,30 @@ async fn verify_reader_role(
     outcome
 }
 
+/// Requires `role` to lock and read the tables every canonical open needs to
+/// admit the store.
+async fn verify_canonical_admission_reads(
+    txn: &Transaction<'_>,
+    canonical_schema: &str,
+    role: &str,
+) -> Result<()> {
+    txn.batch_execute(&format!(
+        "SET LOCAL ROLE {role};
+         LOCK TABLE ONLY {canonical_schema}.store_header IN ACCESS SHARE MODE;
+         SELECT 1 FROM {canonical_schema}.store_header;
+         SELECT 1 FROM {canonical_schema}.schema_migrations;"
+    ))
+    .await?;
+    Ok(())
+}
+
 async fn verify_writer_role(
     txn: &Transaction<'_>,
     wallet_schema: &str,
     canonical_schema: &str,
     writer: &str,
 ) -> Result<()> {
+    verify_canonical_admission_reads(txn, canonical_schema, writer).await?;
     txn.batch_execute(&format!("SET LOCAL ROLE {writer}"))
         .await?;
     txn.execute_typed(
@@ -1176,7 +1195,7 @@ async fn wallet_role_grants_enforce_least_privilege_and_reader_denies_insert() -
 
     harness
         .client
-        .batch_execute(&render_schema_ddl(&canonical_schema))
+        .batch_execute(&render_schema_ddl(&canonical_schema, Network::ZcashRegtest))
         .await?;
     harness
         .client

@@ -100,6 +100,9 @@ impl SilentProxy {
                         let silent = Arc::clone(&silenced);
                         connections.spawn(async move {
                             let server = TcpStream::connect(upstream).await?;
+                            // Each relayed message is several small writes.
+                            client.set_nodelay(true)?;
+                            server.set_nodelay(true)?;
                             let (mut client_read, client_write) = client.into_split();
                             let (server_read, mut server_write) = server.into_split();
                             tokio::select! {

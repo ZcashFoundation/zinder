@@ -303,6 +303,9 @@ async fn missing_schema_routes_initialization_to_the_schema_owner() -> Result<()
 async fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
     let inspection = Inspection::setup().await?;
     seed_canonical_store(&inspection.harness, &WalletFixture::build()?).await?;
+    inspection
+        .owner_sql("DROP TABLE {schema}.store_header, {schema}.schema_migrations")
+        .await?;
     inspection.grant_reader().await?;
     let inspected = inspection.inspect_unchanged().await?;
     let (status, plan) = (&inspected.json, &inspected.plan);

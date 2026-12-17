@@ -535,6 +535,7 @@ impl PostgresClientPool {
     }
 
     /// Executes a simple-protocol DDL or statement batch without prepared statements.
+    #[cfg(test)]
     pub(crate) async fn batch_execute(
         &self,
         operation: &'static str,
@@ -942,27 +943,33 @@ impl PostgresClientPool {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, PostgresStoreError> {
-        self.read_typed_with_cancel(operation, statement, params, None)
+        self.read_typed_with_cancel(operation, (statement, None), params, None)
             .await
     }
 
     /// Checks cancellation after checkout, before sending a queued statement.
+    ///
+    /// `lock` is a `LOCK TABLE` on a relation `statement` names. Every read
+    /// holds its relations' locks before it takes its snapshot: a
+    /// `READ COMMITTED` statement locks what it names first, and a
+    /// repeatable-read transaction, whose snapshot would come first, runs
+    /// `lock` before `statement`.
     pub(crate) async fn read_typed_with_cancel(
         &self,
         operation: &'static str,
-        statement: &str,
+        (statement, lock): (&str, Option<&str>),
         params: &[(&(dyn ToSql + Sync), Type)],
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<Row>, PostgresStoreError> {
         self.retry_read(operation, |deadline| {
-            self.read_typed_once(statement, params, deadline, cancel)
+            self.read_typed_once((statement, lock), params, deadline, cancel)
         })
         .await
     }
 
     async fn read_typed_once(
         &self,
-        statement: &str,
+        (statement, lock): (&str, Option<&str>),
         params: &[(&(dyn ToSql + Sync), Type)],
         deadline: ReadDeadline,
         cancel: Option<&AtomicBool>,
@@ -980,7 +987,8 @@ impl PostgresClientPool {
                 "SELECT payload.*, guard.active
                  FROM (
                     SELECT CASE
-                        WHEN backend.timeout BETWEEN INTERVAL '1ms' AND INTERVAL '{configured_ms}ms'
+                        WHEN pg_catalog.current_setting('transaction_isolation') = 'read committed'
+                             AND backend.timeout BETWEEN INTERVAL '1ms' AND INTERVAL '{configured_ms}ms'
                         THEN CASE WHEN backend.timeout <= INTERVAL '{remaining_ms}ms' THEN TRUE END
                         ELSE FALSE
                     END AS active
@@ -1005,10 +1013,10 @@ impl PostgresClientPool {
                     if self.inner.use_unnamed_reads.swap(false, Ordering::Relaxed) {
                         tracing::warn!(
                             target: "zinder::postgres",
-                            "postgres backend statement_timeout is missing or exceeds the configured limit; using pipelined read transactions"
+                            "postgres backend statement_timeout is missing or exceeds the configured limit, or default_transaction_isolation is not read committed; using pipelined read transactions"
                         );
                     }
-                    "backend_timeout"
+                    "backend_settings"
                 }
                 None => {
                     if !self
@@ -1025,7 +1033,7 @@ impl PostgresClientPool {
                 }
             }
         } else {
-            "backend_timeout"
+            "backend_settings"
         };
 
         check_read_cancellation(cancel)?;
@@ -1034,13 +1042,13 @@ impl PostgresClientPool {
             "zinder_postgres_read_transaction_fallbacks_total", "reason" => fallback_reason
         )
         .increment(1);
-        Self::read_typed_in_pipeline(conn, operation, statement, params, timeout_ms).await
+        Self::read_typed_in_pipeline(conn, operation, (statement, lock), params, timeout_ms).await
     }
 
     async fn read_typed_in_pipeline(
         mut conn: PooledConnection,
         operation: &'static str,
-        statement: &str,
+        (statement, lock): (&str, Option<&str>),
         params: &[(&(dyn ToSql + Sync), Type)],
         timeout_ms: u64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
@@ -1048,7 +1056,8 @@ impl PostgresClientPool {
         let client = conn.client()?;
         let begin_sql = format!(
             "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-             SET LOCAL statement_timeout = '{timeout_ms}ms'"
+             SET LOCAL statement_timeout = '{timeout_ms}ms'; {}",
+            lock.unwrap_or_default()
         );
         // First polls enqueue requests in server execution order. Drain COMMIT
         // even on query failure, when it rolls back the failed transaction.
@@ -1416,7 +1425,7 @@ mod tests {
         let rejected_setup = PostgresClientPool::read_typed_in_pipeline(
             pool.acquire().await?,
             "checking pipeline setup rejection",
-            "SELECT 1",
+            ("SELECT 1", None),
             &[],
             u64::from(u32::MAX),
         )
@@ -1449,7 +1458,7 @@ mod tests {
         // statement after checkout, PostgreSQL returns division by zero.
         let (outcome, ()) = tokio::join!(
             biased;
-            pool.read_typed_with_cancel("cancelled checkout", "SELECT 1 / 0", &[], Some(&cancel)),
+            pool.read_typed_with_cancel("cancelled checkout", ("SELECT 1 / 0", None), &[], Some(&cancel)),
             async {
                 cancel.store(true, Ordering::Relaxed);
                 drop(held);

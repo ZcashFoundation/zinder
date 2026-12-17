@@ -768,7 +768,7 @@ async fn postgres_projector_runtime_refuses_wrong_network() -> Result<()> {
     assert!(
         matches!(
             err,
-            ProjectorError::PostgresStore(PostgresStoreError::AdmissionRefused { .. })
+            ProjectorError::PostgresStore(PostgresStoreError::SchemaAdmissionRefused { .. })
         ),
         "unexpected error for wrong network: {err}"
     );

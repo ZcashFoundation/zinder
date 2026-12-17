@@ -236,17 +236,16 @@ the standby tests return without checking anything, and an empty value
 fails them. The test pauses and
 resumes WAL replay, so the standby connection must permit both operations.
 The reader refresh test holds a metadata read open while the standby
-replays a reorg window raise. The stale snapshot must return `StoreNotReady`.
-The next refresh on that standby must recover without losing the original
-pin. A later confirmed raise must still refuse the reader.
+replays a reorg window raise. That refresh must confirm the stale window in a
+later snapshot and recover without losing the original pin. A later confirmed raise must still refuse the reader.
 
 The same test switches between the primary and a paused standby during a
 deep-fork halt. Check that the halt survives a lease takeover at the same
 chain epoch, that the previous owner cannot clear it, and that the reader
 resumes on the standby only after it replays the successor's clear.
 
-The same variable runs the candidate reader standby test. It opens a
-candidate reader on the primary after the owner provisions the header, and
+The same variable runs the reader admission standby test. It opens a
+reader on the primary after the owner provisions the header, and
 then routes it to the standby, whose replay is paused before that header.
 Refreshes and every read of the opening snapshot must return
 `StoreNotReady`, never a latched refusal. After the standby catches up, they

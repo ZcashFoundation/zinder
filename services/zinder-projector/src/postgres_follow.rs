@@ -76,10 +76,12 @@ const MAX_REFRESH_RETRY: Duration = Duration::from_secs(5);
 
 /// Returns whether a canonical refresh failure can recover on retry.
 ///
-/// Connection loss and serialization failures retry. Fence loss, corruption,
+/// Connection loss, serialization failures, and a canonical store that is not
+/// ready or has an unfinished schema step retry. Fence loss, corruption,
 /// configuration and admission failures stay fatal.
 fn is_recoverable_refresh_failure(error: &PostgresStoreError) -> bool {
     (error.is_connection_failure()
+        || error.is_awaiting_store()
         || matches!(error, PostgresStoreError::SerializationFailure { .. }))
         && !error.is_fatal_for_writer()
 }
@@ -869,6 +871,11 @@ impl PostgresWalletFollowSession {
             }
             return Ok(PostgresWalletFollowStep::Reconverge);
         }
+        if source.is_awaiting_store() {
+            // The next step's refresh waits for the store with backoff.
+            self.publish_not_ready(wallet_pos, target_height);
+            return Ok(PostgresWalletFollowStep::Reconverge);
+        }
         Err(PostgresWalletFollowError::CanonicalStore { source })
     }
 
@@ -1570,6 +1577,21 @@ mod tests {
             &PostgresStoreError::SerializationFailure {
                 operation: "refreshing canonical snapshot",
                 detail: "40001".to_owned(),
+            }
+        ));
+        assert!(is_recoverable_refresh_failure(
+            &PostgresStoreError::StoreNotReady {
+                schema: "canonical".to_owned(),
+            }
+        ));
+        assert!(is_recoverable_refresh_failure(
+            &PostgresStoreError::SchemaAdmissionWait {
+                code: zinder_store::schema_admission::ReasonCode::MigrationInProgress,
+            }
+        ));
+        assert!(!is_recoverable_refresh_failure(
+            &PostgresStoreError::AdmissionRefused {
+                reason: "raised floor".to_owned(),
             }
         ));
         assert!(!is_recoverable_refresh_failure(
