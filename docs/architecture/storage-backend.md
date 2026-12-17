@@ -2159,7 +2159,7 @@ describes.
 
 Only with none of those keys does the probe ask the layout to recognize a
 0.x store. It makes an explicit listing of the store's column families, at
-most 1,024 names of at most 255 bytes, only when the layout's recognition
+most 1,024 names, `default` included, of at most 255 bytes each, only when the layout's recognition
 requires or reads a family besides `default`, and then once: the open of the
 families recognition reads reuses that listing instead of listing again,
 though the engine still reads the manifest as it opens. The canonical
@@ -2186,7 +2186,9 @@ store; open-time admission does.
 Each layout-specific read is bounded and in place. The probe reads point
 records through pinned buffers, inspects only the prefix it needs, and scans a
 key prefix only within a limit on entries, key and value lengths, and total
-bytes, checked before it decodes or allocates anything for an entry. A store
+bytes, checked before it decodes or allocates anything for an entry. The key
+length limit applies to the part after the prefix, and the total counts every
+whole key, prefix included, and every value. A store
 past a bound is not recognized, and an inventory past one is refused. It
 exposes no database handle to the layouts.
 
@@ -2200,7 +2202,7 @@ the same store whose observation produced it.
 column family and `default`. `MaterializedViewStore::admitted_view_schemas`
 requires `consumer_metadata` and both cursor families and reads the manifest
 within 256 entries, 128-byte view names, 64 families per entry, and 1 MiB in
-total. Every entry must have a nonzero schema, distinct nonempty UTF-8
+total, counting each full manifest key. Every entry must have a nonzero schema, distinct nonempty UTF-8
 family names, and no trailing bytes, and every family it names must exist.
 No family may belong to two views, or to a view and the container or
 `default`. In both stores a family that nothing explains is refused unless

@@ -262,11 +262,14 @@ pub enum ProbeRecord<T> {
 pub struct ProbeScanBounds {
     /// The most entries the prefix may hold.
     pub entries: usize,
-    /// The longest key suffix after the prefix.
+    /// The longest key suffix after the prefix, the part the visitor
+    /// receives.
     pub key_bytes: usize,
     /// The longest value.
     pub value_bytes: usize,
-    /// The most key and value bytes all entries may hold together.
+    /// The most bytes all entries may hold together, counting each whole
+    /// key, prefix included, and each value. A key equal to the prefix with
+    /// an empty value still counts the prefix's length.
     pub total_bytes: usize,
 }
 
@@ -423,8 +426,12 @@ impl RocksDbSchemaProbe {
     /// order, passing the key after the prefix and the value in place.
     ///
     /// The scan stops with [`ProbeScan::Exceeded`] before visiting an entry
-    /// past any of `bounds`, including one entry more than
-    /// [`ProbeScanBounds::entries`].
+    /// past any of `bounds`: one entry more than [`ProbeScanBounds::entries`],
+    /// a key suffix longer than [`ProbeScanBounds::key_bytes`], a value
+    /// longer than [`ProbeScanBounds::value_bytes`], or an entry that brings
+    /// the whole keys, `prefix` included, and values visited so far past
+    /// [`ProbeScanBounds::total_bytes`]. An entry that stops the scan is
+    /// never visited.
     ///
     /// # Errors
     ///
@@ -461,16 +468,21 @@ impl RocksDbSchemaProbe {
             let Some(suffix) = key.strip_prefix(prefix) else {
                 break;
             };
-            total_bytes = total_bytes
-                .saturating_add(suffix.len())
-                .saturating_add(record.len());
-            if entries >= bounds.entries
-                || suffix.len() > bounds.key_bytes
-                || record.len() > bounds.value_bytes
-                || total_bytes > bounds.total_bytes
-            {
-                exceeded = true;
-                break;
+            // The whole key counts toward the total, prefix included, and a
+            // sum past `usize::MAX` is past every bound.
+            let total = key
+                .len()
+                .checked_add(record.len())
+                .and_then(|entry_bytes| total_bytes.checked_add(entry_bytes));
+            let within = entries < bounds.entries
+                && suffix.len() <= bounds.key_bytes
+                && record.len() <= bounds.value_bytes;
+            match total {
+                Some(total) if within && total <= bounds.total_bytes => total_bytes = total,
+                _ => {
+                    exceeded = true;
+                    break;
+                }
             }
             visit(suffix, record);
             entries += 1;
@@ -1599,6 +1611,13 @@ fn decode_recorded_journal(encoded: &[u8]) -> Option<MigrationJournal> {
 
 // The guards observe a `RocksDB` directory only where Unix file identity
 // exists, so the behavior suites run there, and the refusal elsewhere.
+#[cfg(all(test, unix))]
+#[path = "rocksdb_schema_probe_bound_tests.rs"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probe bound tests call the raw probe and the family listing on throwaway stores they create"
+)]
+mod bound_tests;
 #[cfg(all(test, unix))]
 #[path = "rocksdb_schema_probe_manifest_tests.rs"]
 #[expect(

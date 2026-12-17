@@ -57,12 +57,15 @@ const MAXIMUM_VIEW_FAMILIES: usize = 64;
 /// The longest manifest entry: a schema, a count, and that many names of
 /// the longest length a store may list.
 const MAXIMUM_MANIFEST_ENTRY_BYTES: usize = 4 + MAXIMUM_VIEW_FAMILIES * (2 + 255);
+/// The most bytes the whole manifest may hold, counting each full key,
+/// [`CONSUMER_SCHEMA_KEY_PREFIX`] included, and each entry.
+const MAXIMUM_MANIFEST_BYTES: usize = 1 << 20;
 /// The scan bounds of the whole manifest.
 const MANIFEST_SCAN: ProbeScanBounds = ProbeScanBounds {
     entries: MAXIMUM_MANIFEST_VIEWS,
     key_bytes: MAXIMUM_VIEW_NAME_BYTES,
     value_bytes: MAXIMUM_MANIFEST_ENTRY_BYTES,
-    total_bytes: 1 << 20,
+    total_bytes: MAXIMUM_MANIFEST_BYTES,
 };
 
 /// How one view's recorded schema compares with this release's bundle.
@@ -343,7 +346,8 @@ fn read_manifest(
     if scan == ProbeScan::Exceeded {
         return Ok(Err(format!(
             "the consumer manifest exceeds {MAXIMUM_MANIFEST_VIEWS} entries, \
-             {MAXIMUM_VIEW_NAME_BYTES}-byte names, or {MAXIMUM_MANIFEST_ENTRY_BYTES}-byte entries"
+             {MAXIMUM_VIEW_NAME_BYTES}-byte names, {MAXIMUM_MANIFEST_ENTRY_BYTES}-byte entries, \
+             or {MAXIMUM_MANIFEST_BYTES} bytes in all"
         )));
     }
     Ok(defect.map_or(Ok(manifest), Err))
