@@ -40,7 +40,7 @@ the release claiming precision it does not have for native libraries.
    under `systemd/`.
    `deploy/release-images.json` lists the single OCI image (`zinder`).
    Benchmark (`zinder-bench`) and code-generation binaries are excluded.
-   For 1.x, the same executable carries `zinder migrate` and all adjacent
+   The same executable carries `zinder migrate` and all adjacent
    steps required by [ADR-0004](0004-storage-and-deployment-topologies.md)
    decision 9. The [upgrade class](../../.changes/README.md#upgrade-classes)
    in the release notes tells operators which action the release requires.

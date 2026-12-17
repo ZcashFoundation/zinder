@@ -35,13 +35,17 @@ apply to your deployment. A projection rebuild can accompany a migration.
 | Class | Upgrade and rollback |
 | --- | --- |
 | `compatible` | Both releases use the same schema and read and write each other's rows. Roll back by redeploying the previous binary. |
-| `additive-schema` | Apply the additive step. Both releases can read and write the expanded schema, so the previous binary can run against it. |
-| `store-migration` | Run `zinder migrate` to upgrade the canonical store. If the compatibility floor excludes the previous binary, restore the pre-migration generation or backup to roll back. |
+| `additive-schema` | State how the additive step runs for each affected engine. Both releases can read and write the expanded schema, so the previous binary can run against it. |
+| `store-migration` | Describe what happens on restart and any action required for the affected engine. If the compatibility floor excludes the previous binary, restore the pre-migration generation or backup to roll back. |
 | `projection-rebuild` | The wallet projection or affected materialized views rebuild from canonical data. For rollback, use a matching projection or rebuild it with the previous release. |
 | `canonical-rebuild` | Build a new canonical store and dependent projections. Keep the previous stores or a matching backup for rollback. |
 
 For a storage change, name the affected engine or projection in `body`.
-Explain the upgrade steps, any downtime, and how to roll back. For
+Explain the upgrade steps, any downtime, and how to roll back.
+For automatic upgrades, say what the writer does on restart. For PostgreSQL
+owner-only steps, distinguish the configured deployment job from the command
+the schema owner runs without that job. Give timing estimates only with
+measurements and distinguish time to readiness from background work. For
 `projection-rebuild`, the validator requires a projection name (`wallet`,
 `explorer`, or `materialized-view`) and rebuild or rollback guidance.
 

@@ -45,7 +45,7 @@ format_upgrade_class_line() {
       ;;
     store-migration)
       printf '%s\n' \
-        '**Upgrade class:** `store-migration` — Run `zinder migrate`. If the compatibility floor rises past the previous binary, restore the pre-migration generation or backup to roll back.'
+        '**Upgrade class:** `store-migration` — See the entries below for any action required by your storage engine. If the previous binary can no longer open the store, restore the previous generation or backup to roll back.'
       ;;
     projection-rebuild)
       printf '%s\n' \
@@ -285,7 +285,7 @@ requires_upgrade_class = requires_flag == "true"
 CANONICAL_LINES = {
     "compatible": "**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.",
     "additive-schema": "**Upgrade class:** `additive-schema` — Reversible by redeploying the previous release against the same store and schema.",
-    "store-migration": "**Upgrade class:** `store-migration` — Run `zinder migrate`. If the compatibility floor rises past the previous binary, restore the pre-migration generation or backup to roll back.",
+    "store-migration": "**Upgrade class:** `store-migration` — See the entries below for any action required by your storage engine. If the previous binary can no longer open the store, restore the previous generation or backup to roll back.",
     "projection-rebuild": "**Upgrade class:** `projection-rebuild` — Affected projections rebuild from canonical data. See the entries below for any required migrations and rollback steps.",
     "canonical-rebuild": "**Upgrade class:** `canonical-rebuild` — Rebuild the canonical store and dependent projections. Keep the previous stores or a matching backup for rollback.",
 }
