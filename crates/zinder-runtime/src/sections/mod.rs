@@ -47,10 +47,10 @@ pub use postgres_storage::{
     DEFAULT_SEGMENT_STORE_REQUEST_TIMEOUT_MS, DEFAULT_WALLET_POSTGRES_SCHEMA,
     PostgresSslModeSetting, PostgresStorageSection, ResolvedPostgresPoolSettings,
     ResolvedSegmentStoreSettings, S3AddressingStyleSetting, SegmentStoreSection, StorageEngine,
-    WalletPostgresSection, resolve_postgres_projector_canonical_reader_storage,
-    resolve_postgres_reader_storage, resolve_postgres_wallet_reader_storage,
-    resolve_postgres_wallet_writer_storage, resolve_postgres_writer_storage,
-    resolve_segment_store_settings,
+    WalletPostgresSection, resolve_postgres_owner_storage,
+    resolve_postgres_projector_canonical_reader_storage, resolve_postgres_reader_storage,
+    resolve_postgres_wallet_reader_storage, resolve_postgres_wallet_writer_storage,
+    resolve_postgres_writer_storage, resolve_segment_store_settings,
 };
 pub use security::{DEFAULT_ALLOW_PUBLIC_BIND, SecuritySection, resolve_allow_public_bind};
 pub use storage::{

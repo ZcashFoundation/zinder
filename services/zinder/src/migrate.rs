@@ -1,6 +1,8 @@
-//! Read-only `zinder migrate status` and `zinder migrate plan`.
+//! `zinder migrate status`, `zinder migrate plan`, and `zinder migrate apply`.
 //!
-//! Both commands resolve the canonical store from the same configuration
+//! `apply` runs the PostgreSQL schema owner's upgrade, and connects only
+//! through `storage.postgres.migrate_url*`. The other two are read-only. Both
+//! resolve the canonical store from the same configuration
 //! `zinder index` and the readers load, observe it with the engine's
 //! read-only inspection, and assess it with the shared
 //! [`zinder_store::schema_admission`] decision in the inspector role. They
@@ -25,9 +27,10 @@ use std::{
 use serde_json::Value as JsonDocument;
 use thiserror::Error;
 use zinder_core::Network;
-use zinder_postgres::{PostgresPoolConfig, PostgresStoreError};
+use zinder_postgres::{CanonicalSchemaUpgrade, PostgresPoolConfig, PostgresStoreError};
 use zinder_runtime::{
-    ConfigError, StorageEngine, resolve_postgres_reader_storage, validate_optional_data_dir,
+    ConfigError, PostgresStorageSection, ResolvedPostgresPoolSettings, StorageEngine,
+    resolve_postgres_owner_storage, resolve_postgres_reader_storage, validate_optional_data_dir,
     validate_optional_path,
 };
 use zinder_store::{
@@ -57,8 +60,12 @@ enum InspectionError {
     RocksDb(#[from] CanonicalStoreError),
     #[error("cannot read the canonical PostgreSQL schema: {0}")]
     Postgres(#[from] PostgresStoreError),
+    #[error("cannot upgrade the canonical PostgreSQL schema: {0}")]
+    Upgrade(#[source] PostgresStoreError),
     #[error("cannot render the status document: {0}")]
     Render(#[from] serde_json::Error),
+    #[error("a RocksDB store has nothing to apply: `zinder index` upgrades it when it starts")]
+    UpgradesOnStart,
 }
 
 impl From<ConfigError> for InspectionError {
@@ -86,10 +93,16 @@ enum Rendering {
     Plan,
 }
 
-/// Runs `zinder migrate <status|plan>`. Exits zero whenever it prints an
-/// assessment, whatever the outcome; the outcome is in the output.
+/// Runs one `zinder migrate` command.
+///
+/// `status` and `plan` exit zero whenever they print an assessment, whatever
+/// the outcome; the outcome is in the output. `apply` exits zero only when
+/// the store opens with this binary.
 pub(crate) async fn run(command: MigrateCommand) -> ExitCode {
     let (label, scope, rendering) = match command {
+        MigrateCommand::Apply(scope) => {
+            return finish("migrate apply", apply(scope).await);
+        }
         MigrateCommand::Status(args) => (
             "migrate status",
             args.scope,
@@ -101,7 +114,11 @@ pub(crate) async fn run(command: MigrateCommand) -> ExitCode {
         ),
         MigrateCommand::Plan(scope) => ("migrate plan", scope, Rendering::Plan),
     };
-    match inspect(scope, rendering).await {
+    finish(label, inspect(scope, rendering).await)
+}
+
+fn finish(label: &str, outcome: Result<String, InspectionError>) -> ExitCode {
+    match outcome {
         Ok(rendered) => {
             emit_stdout(&rendered);
             ExitCode::SUCCESS
@@ -111,7 +128,7 @@ pub(crate) async fn run(command: MigrateCommand) -> ExitCode {
 }
 
 async fn inspect(scope: MigrateScopeArgs, rendering: Rendering) -> Result<String, InspectionError> {
-    let target = resolve_target(scope)?;
+    let target = resolve_target(scope, resolve_postgres_reader_storage)?;
     let (printed, document) = target.assess().await?;
     Ok(match rendering {
         // The shared document, unchanged and in its own key order.
@@ -121,7 +138,28 @@ async fn inspect(scope: MigrateScopeArgs, rendering: Rendering) -> Result<String
     })
 }
 
-fn resolve_target(scope: MigrateScopeArgs) -> Result<InspectionTarget, InspectionError> {
+/// Upgrades the PostgreSQL store as its schema owner.
+async fn apply(scope: MigrateScopeArgs) -> Result<String, InspectionError> {
+    let target = resolve_target(scope, resolve_postgres_owner_storage)?;
+    let InspectionTarget::Postgres { pool, network } = target else {
+        return Err(InspectionError::UpgradesOnStart);
+    };
+    let outcome = zinder_postgres::upgrade_canonical_schema(&pool, network)
+        .await
+        .map_err(InspectionError::Upgrade)?;
+    if let CanonicalSchemaUpgrade::Finished(schema) = outcome {
+        return Ok(format!("Upgraded the canonical store to schema {schema}."));
+    }
+    Ok("The canonical store needs no upgrade.".to_owned())
+}
+
+type ResolvePool = fn(&PostgresStorageSection) -> Result<ResolvedPostgresPoolSettings, ConfigError>;
+
+/// Locates the store. `resolve_pool` picks the PostgreSQL role to connect as.
+fn resolve_target(
+    scope: MigrateScopeArgs,
+    resolve_pool: ResolvePool,
+) -> Result<InspectionTarget, InspectionError> {
     let config_scope = ConfigScope::index(ConfigScopeArgs {
         preset: None,
         readers_only: false,
@@ -138,7 +176,7 @@ fn resolve_target(scope: MigrateScopeArgs) -> Result<InspectionTarget, Inspectio
     let cli_data_dir = validate_optional_data_dir(config_scope.data_dir)?;
     let config_data_dir = validate_optional_data_dir(config.storage.data_dir.clone())?;
     if config.storage.engine.unwrap_or_default() == StorageEngine::Postgres {
-        let settings = resolve_postgres_reader_storage(&config.storage.postgres)?;
+        let settings = resolve_pool(&config.storage.postgres)?;
         return Ok(InspectionTarget::Postgres {
             pool: Box::new(zinder_query::build_postgres_pool_config(&settings)),
             network,

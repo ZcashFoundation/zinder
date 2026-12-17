@@ -168,6 +168,12 @@ pub struct PostgresStorageSection {
     /// File path containing the read-write PostgreSQL URL. Mutually exclusive with `write_url` and rejected in `--readers-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_url_path: Option<PathBuf>,
+    /// PostgreSQL URL (`postgres://...`) of the schema owner, read only by `zinder migrate apply`. Mutually exclusive with `migrate_url_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate_url: Option<SecretInput>,
+    /// File path containing the schema owner's PostgreSQL URL. Mutually exclusive with `migrate_url`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrate_url_path: Option<PathBuf>,
     /// Stable identifier for one ingest writer slot across restarts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writer_id: Option<String>,
@@ -202,6 +208,8 @@ impl PostgresStorageSection {
             && self.read_url_path.is_none()
             && self.write_url.is_none()
             && self.write_url_path.is_none()
+            && self.migrate_url.is_none()
+            && self.migrate_url_path.is_none()
             && self.writer_id.is_none()
             && self.schema.is_none()
             && self.ssl_mode.is_none()
@@ -522,6 +530,20 @@ pub fn resolve_postgres_reader_storage(
         section.read_url_path.as_deref(),
         "storage.postgres.read_url",
         "storage.postgres.read_url_path",
+    )?;
+    resolve_postgres_common(section, database_url)
+}
+
+/// Resolves the schema owner's PostgreSQL pool settings
+/// (`storage.postgres.migrate_url*`) for `zinder migrate apply`.
+pub fn resolve_postgres_owner_storage(
+    section: &PostgresStorageSection,
+) -> Result<ResolvedPostgresPoolSettings, ConfigError> {
+    let database_url = resolve_required_secret(
+        section.migrate_url.as_ref(),
+        section.migrate_url_path.as_deref(),
+        "storage.postgres.migrate_url",
+        "storage.postgres.migrate_url_path",
     )?;
     resolve_postgres_common(section, database_url)
 }

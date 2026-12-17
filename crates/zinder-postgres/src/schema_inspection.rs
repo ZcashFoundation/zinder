@@ -87,9 +87,8 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
-    HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion,
-    StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
-    StoreObservation,
+    HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaVersion, StepCompatibility,
+    StepProgress, StoreContents, StoreHeader, StoreIdentity, StoreObservation,
 };
 
 use crate::PostgresStoreError;
@@ -150,13 +149,6 @@ const HEADER_TEXT_LIMIT: i32 = 64;
 /// The longest step class inspection reads. Every known class is shorter,
 /// so a longer value still decodes as unknown.
 const STEP_CLASS_TEXT_LIMIT: i32 = 16;
-
-/// The schema support of this binary's PostgreSQL canonical store: the 1.x
-/// baseline, with no upgrade steps.
-#[must_use]
-pub fn canonical_schema_support() -> SchemaSupport {
-    SchemaSupport::baseline(StoreEngine::Postgres, StoreIdentity::Canonical)
-}
 
 /// Inspects the canonical schema `pool_config` names without changing it.
 ///

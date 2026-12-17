@@ -35,12 +35,15 @@ mod mempool_lifecycle_tests;
 mod note_commitment_trees_tests;
 mod publication;
 mod reader;
+#[cfg(zinder_migration_rehearsal)]
+mod rehearsal_step;
 mod replay_tail;
 mod rocksdb;
 mod schema_open;
 #[cfg(test)]
 mod schema_open_tests;
 mod schema_probe;
+mod schema_upgrade;
 mod secondary;
 #[cfg(test)]
 mod secondary_tests;
@@ -96,6 +99,7 @@ use zinder_testkit::process_crash::crash_point;
 const fn crash_point(_name: &str) {}
 
 pub use activation_schedule::{CanonicalActivationSchedule, InadmissibleActivationSchedule};
+pub use schema_upgrade::SchemaUpgrade;
 pub use stored_set::{CanonicalStoreRequirements, CanonicalStoredData, CanonicalStoredSet};
 
 pub use block_load::ConstructionTreeStateCheckpointPolicy;

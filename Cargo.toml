@@ -171,6 +171,8 @@ zinder-wallet-rocksdb = { path = "crates/zinder-wallet-rocksdb" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# scripts/rehearse-schema-migration.sh sets this cfg to compile a sample step.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(zinder_migration_rehearsal)"] }
 warnings = "deny"
 future_incompatible = { level = "deny", priority = -1 }
 nonstandard_style = { level = "deny", priority = -1 }

@@ -994,6 +994,12 @@ impl PreparedLiveBlockRows {
             height_key.clone(),
             encode_block_header(&facts.block_header).to_vec(),
         )];
+        #[cfg(zinder_migration_rehearsal)]
+        rows.push(PreparedLiveRow::new(
+            super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
+            height_key.clone(),
+            super::rehearsal_step::encode(&facts.block_header),
+        ));
         if let Some(split) = split_live_tail {
             rows.push(PreparedLiveRow::new(
                 LIVE_TAIL_BLOCK_COLUMN_FAMILY,

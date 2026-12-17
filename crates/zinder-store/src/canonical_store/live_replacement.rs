@@ -712,6 +712,8 @@ impl PreparedCanonicalDeletions {
                 LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
                 TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
                 BLOCK_SPENT_OUTPUTS_COLUMN_FAMILY,
+                #[cfg(zinder_migration_rehearsal)]
+                super::rehearsal_step::BLOCK_SUMMARY_COLUMN_FAMILY,
             ] {
                 rows.push((family, height_key.clone()));
             }

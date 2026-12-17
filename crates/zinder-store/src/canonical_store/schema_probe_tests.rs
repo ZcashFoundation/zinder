@@ -7,7 +7,7 @@ use crate::{
     canonical_store::live_replacement_tests::published_store,
     schema_admission::{
         AdmissionContext, AdmissionRole, Disposition, JournalState, MigrationJournal, ReasonCode,
-        SchemaVersion, StoreContents, StoreHeader,
+        SchemaVersion, StoreContents, StoreHeader, StoreIdentity,
     },
     store_header_file::{Rebuild, STORE_HEADER_FILE_NAME, replace},
 };

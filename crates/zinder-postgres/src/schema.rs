@@ -3,12 +3,13 @@
 use tokio_postgres::types::Type;
 use tokio_postgres::{Row, Transaction};
 use zinder_core::Network;
-use zinder_store::schema_admission::{SchemaVersion, StoreIdentity};
+use zinder_store::schema_admission::StoreIdentity;
 
 use crate::PostgresStoreError;
 use crate::canonical_admission::require_empty_in_txn;
 use crate::connection::PostgresClientPool;
 use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE};
+use crate::schema_upgrade::canonical_schema_support;
 
 /// Durable PostgreSQL physical schema version identifier.
 pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 13;
@@ -74,7 +75,14 @@ const REQUIRED_TABLES: &[&str] = &[
     "block_spent_output",
     "block_spent_output_script",
     "writer_freshness",
+    #[cfg(zinder_migration_rehearsal)]
+    REHEARSAL_TABLE,
 ];
+
+/// The table the migration rehearsal's sample step adds. It holds each block
+/// header's hash and its parent's hash.
+#[cfg(zinder_migration_rehearsal)]
+pub(crate) const REHEARSAL_TABLE: &str = "rehearsal_block_summary";
 
 /// Validates that a PostgreSQL schema identifier is a clean unquoted identifier (`^[a-z_][a-z0-9_]{0,62}$`).
 pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
@@ -257,7 +265,8 @@ fn render_tables_ddl(schema: &str, network: Network) -> String {
 /// ledger of a store created at its schema is empty.
 fn render_header_ddl(schema: &str, network: Network) -> String {
     let identity = StoreIdentity::Canonical.as_str();
-    let baseline = SchemaVersion::BASELINE.get();
+    let support = canonical_schema_support();
+    let (written, floor) = (support.schema().get(), support.compat_floor().get());
     let network = zinder_core::wire::encode_zinder_native_chain_name(network);
     format!(
         "CREATE TABLE {schema}.{HEADER_TABLE} (
@@ -282,7 +291,7 @@ fn render_header_ddl(schema: &str, network: Network) -> String {
         );
 
         INSERT INTO {schema}.{HEADER_TABLE} (id, identity, network, schema_version, compat_floor)
-            VALUES (1, '{identity}', '{network}', {baseline}, {baseline});"
+            VALUES (1, '{identity}', '{network}', {written}, {floor});"
     )
 }
 
