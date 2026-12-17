@@ -782,6 +782,9 @@ jobs:
             "${tempdir}/indexer.proto.local" \
             "${tempdir}/indexer.proto.upstream"
 
+      - name: Verify vendored rust-rocksdb
+        run: scripts/check-vendored-rust-rocksdb.sh
+
   coverage:
     name: coverage
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.extended)

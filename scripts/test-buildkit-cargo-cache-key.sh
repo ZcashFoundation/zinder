@@ -131,6 +131,19 @@ with tempfile.TemporaryDirectory() as directory:
         sys.exit("a source edit or first-party version bump invalidated the cache")
     if key(root, docker=dockerfile.replace("FROM base", "FROM other"))["restore-key"] == baseline["restore-key"]:
         sys.exit("a build-base change must invalidate the restore prefix")
+    unsourced = lock.replace('source = "registry+test"\n', "")
+    try:
+        key(root, packages=unsourced)
+    except subprocess.CalledProcessError:
+        pass
+    else:
+        sys.exit("a path package outside the workspace and its patches must be rejected")
+    patch = '[patch.crates-io]\nrust-rocksdb = { path = "vendor/rust-rocksdb" }\n'
+    patched = key(root, parent=manifest + patch, packages=unsourced)
+    if patched["key"] == baseline["key"] or patched["restore-key"] != baseline["restore-key"]:
+        sys.exit("a patched dependency must change only the exact key")
+    if key(root, parent=manifest + patch, packages=unsourced.replace("0.54.1", "0.54.2")) == patched:
+        sys.exit("a patched dependency's lock entry must stay in the key")
 PY
 
 action="${action_dir}/action.yml"

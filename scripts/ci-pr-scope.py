@@ -17,10 +17,11 @@ import tomllib
 
 JOBS = ("rust", "packaging", "nodes", "darkside", "cpu", "policy")
 
-# Every build reads these. The selector and the workflow it drives are here
-# too, so a change to either runs the broad path.
+# Every build reads these, including the vendored third-party crate. The
+# selector and the workflow it drives are here too, so a change to either runs
+# the broad path.
 BUILD = (
-    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**",
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "vendor/rust-rocksdb/**",
     ".github/actions/setup-rust/**", ".github/workflows/ci-pr.yml",
     "scripts/ci-pr-scope.py", "scripts/test-ci-pr-scope.py",
 )
@@ -64,7 +65,7 @@ NODES = (
     "scripts/load-nu8-regtest-chain.sh", "scripts/verify-nu8-regtest.sh",
 )
 DARKSIDE = (
-    "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "crates/zinder-proto/**",
+    "Cargo.lock", "rust-toolchain.toml", ".cargo/**", "vendor/rust-rocksdb/**", "crates/zinder-proto/**",
     "crates/zinder-testkit/src/grpc_web.rs", "services/zinder/src/darkside/**",
     "services/zinder/src/cli.rs", "services/zinder/tests/integration/darkside.rs",
     ".github/actions/setup-rust/**", ".github/workflows/darkside-macos.yml",
@@ -85,7 +86,10 @@ POLICY_ONLY = (
 
 # The docs-site workflow builds and link-checks the site on every PR.
 DOCS = ("docs/**", "site/**", "book-assets/**", "book.toml", "*.md", ".changes/README.md")
-NOT_DOCS = ("crates/**", "services/**", "tools/**", ".github/**", ".changes/**", "CHANGELOG.md")
+NOT_DOCS = (
+    "crates/**", "services/**", "tools/**", "vendor/rust-rocksdb/**", ".github/**", ".changes/**",
+    "CHANGELOG.md",
+)
 NOTES = ".changes/unreleased/*.yaml"
 # The archive fixture packages the real README without compiling Zinder.
 ROOT_DOCS = {"README.md": {"policy"}, "AGENTS.md": set(), "CLAUDE.md": set()}

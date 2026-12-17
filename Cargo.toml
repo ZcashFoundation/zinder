@@ -25,6 +25,8 @@ members = [
     "services/zinder-query",
     "tools/zinder-proto-codegen",
 ]
+# Built only through the `[patch.crates-io]` entry below; see vendor/README.md.
+exclude = ["vendor/rust-rocksdb"]
 resolver = "3"
 
 [workspace.package]
@@ -244,3 +246,8 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# rust-rocksdb builds from a local copy of its crates.io release.
+# vendor/README.md records its source, Zinder's change, and how to remove it.
+[patch.crates-io]
+rust-rocksdb = { path = "vendor/rust-rocksdb" }

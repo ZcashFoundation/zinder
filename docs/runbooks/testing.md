@@ -387,7 +387,7 @@ and their `ci gate` result alone.
 
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
-| `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and vendored protocol checks. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
+| `ci-pr` | Every pull request, pushes to `main`, and weekly | The selected Rust jobs below, dependency policy, and checks of the vendored protocol schemas and the vendored `rust-rocksdb` crate. On a ready PR, a missing release note or waiver stops the run before compilation. Coverage and mutation run weekly and by default on manual runs. Set `extended=false` for core CI alone. |
 | [`docs-site`](../../.github/workflows/docs-site.yml) | Every pull request, site changes on `main`, and manual runs | Builds the site, checks navigation and local links, and tests which files can be published. Only enrolled builds on `main` can request publication. |
 | `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, capability coverage, and the protobuf compatibility checks that [Protobuf breaking changes](#protobuf-breaking-changes) describes |
 | `live-tests` | Ready node-facing PRs, pushes to `main` changing `CHANGELOG.md`, nightly Regtest, weekly Testnet, and manual runs | Tests Zebra and Zakura on Regtest, including native systemd on Zebra, and runs the [NU8 Regtest verification](#nu8-regtest-verification) on Zebra 8.0.0 |
@@ -486,8 +486,10 @@ All workflows follow these rules:
   target cache mounts of `deploy/Dockerfile` through the Actions cache.
   The restore prefix covers the toolchain and the Dockerfile before the
   workspace copy. The exact key also covers third-party lockfile entries,
-  dependency and feature tables, the release profile, and the Cargo build
-  stages. Source edits and workspace version bumps reuse the key. After a
+  including the vendored `rust-rocksdb` and the `[patch]` entry that selects
+  it, dependency and feature tables, the release profile, and the Cargo build
+  stages. Source edits, vendored ones included, and workspace version bumps
+  reuse the key. After a
   feature change, a prefix match still seeds the build. Cached Linux CI
   builds use the Dockerfile's fixed `SOURCE_DATE_EPOCH` so a new commit
   timestamp does not force RocksDB and other native dependencies to rebuild.

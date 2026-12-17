@@ -49,9 +49,18 @@ def cargo_digest(root: pathlib.Path, build: str) -> str:
     if not members:
         raise SystemExit("Cargo.toml lists no workspace members")
 
+    # A third-party crate the workspace patches with a local copy has no
+    # source in Cargo.lock. Its lock entry still counts as a dependency.
+    patched = {
+        dep.get("package", name)
+        for table in manifest.get("patch", {}).values()
+        for name, dep in table.items()
+        if isinstance(dep, dict) and "path" in dep
+    }
     lock = tomllib.loads((root / "Cargo.lock").read_text())
-    external = [pkg for pkg in lock["package"] if "source" in pkg]
-    unknown = {pkg["name"] for pkg in lock["package"] if "source" not in pkg} - members.keys()
+    external = [pkg for pkg in lock["package"] if "source" in pkg or pkg["name"] in patched]
+    local = {pkg["name"] for pkg in lock["package"] if "source" not in pkg}
+    unknown = local - members.keys() - patched
     if unknown:
         raise SystemExit(f"Cargo.lock has path packages outside the workspace: {sorted(unknown)}")
     inputs = {
