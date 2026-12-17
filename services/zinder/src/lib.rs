@@ -20,28 +20,9 @@ use config::{ConfigScope, SupervisionPlan, render_combined_redacted_toml};
 use zinder_runtime::{TracingSubscriberError, install_tracing_subscriber};
 
 /// Entrypoint called by the `zinder` binary.
-///
-/// A `zinder migrate` inspection worker runs and exits here, before the
-/// Tokio runtime and its threads exist. Every other invocation parses the
-/// command line and runs on a multi-threaded runtime.
-pub fn main_from_env() -> ExitCode {
-    #[cfg(all(feature = "migrate", target_os = "linux"))]
-    {
-        let arguments: Vec<OsString> = std::env::args_os().collect();
-        if let Some(exit) = migrate::worker::run_if_selected(&arguments) {
-            return exit;
-        }
-    }
-    match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(async {
-            let cli = Cli::parse();
-            Box::pin(dispatch_cli(cli)).await
-        }),
-        Err(error) => emit_cli_error("runtime", &error.to_string()),
-    }
+pub async fn main_from_env() -> ExitCode {
+    let cli = Cli::parse();
+    Box::pin(dispatch_cli(cli)).await
 }
 
 async fn dispatch_cli(cli: Cli) -> ExitCode {

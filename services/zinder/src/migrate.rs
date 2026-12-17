@@ -9,17 +9,18 @@
 //! connect only through `storage.postgres.read_url*`, and inspection holds a
 //! transaction-scoped `ACCESS SHARE` lock on each metadata table it reads.
 //!
-//! On Linux, a `RocksDB` store is read only by a confined worker process,
-//! never by this one, because `RocksDB` cannot cap the memory its log replay
-//! and reads allocate. [`worker`] describes the worker's limits and
-//! [`launch`] the parent's. Other platforms cannot apply the address-space
-//! limit, so they refuse to inspect a `RocksDB` store.
+//! On `RocksDB` they read only the store's header file, never the database, so
+//! damage to the database or a running writer cannot affect them.
 //!
 //! `status --json` prints the shared status document unchanged. The text
 //! renderings are derived from that same document, so the two never
 //! disagree.
 
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 
 use serde_json::Value as JsonDocument;
 use thiserror::Error;
@@ -29,7 +30,10 @@ use zinder_runtime::{
     ConfigError, StorageEngine, resolve_postgres_reader_storage, validate_optional_data_dir,
     validate_optional_path,
 };
-use zinder_store::schema_admission::{AdmissionContext, StoreObservation};
+use zinder_store::{
+    CanonicalStoreError, RocksDbCanonicalStore,
+    schema_admission::{AdmissionContext, StoreObservation},
+};
 
 use crate::{
     cli::{ConfigScopeArgs, MigrateCommand, MigrateScopeArgs},
@@ -49,17 +53,8 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 enum InspectionError {
     #[error(transparent)]
     Config(#[from] UnifiedConfigError),
-    #[cfg(target_os = "linux")]
     #[error("cannot read the canonical RocksDB store: {0}")]
-    RocksDb(String),
-    #[cfg(target_os = "linux")]
-    #[error("cannot read the canonical RocksDB store: {0}")]
-    Worker(#[from] launch::WorkerError),
-    #[cfg(not(target_os = "linux"))]
-    #[error(
-        "cannot read the canonical RocksDB store: this platform cannot cap the inspection's address space"
-    )]
-    Unconfined,
+    RocksDb(#[from] CanonicalStoreError),
     #[error("cannot read the canonical PostgreSQL schema: {0}")]
     Postgres(#[from] PostgresStoreError),
     #[error("cannot render the status document: {0}")]
@@ -163,54 +158,38 @@ fn resolve_target(scope: MigrateScopeArgs) -> Result<InspectionTarget, Inspectio
 impl InspectionTarget {
     /// The status document as printed, and parsed for the text renderings.
     async fn assess(self) -> Result<(String, JsonDocument), InspectionError> {
-        match self {
-            Self::RocksDb { path, network } => assess_rocksdb(&path, network).await,
-            Self::Postgres { pool, network } => {
-                let observation = observe_postgres(&pool).await?;
-                let context =
-                    AdmissionContext::new(zinder_postgres::canonical_schema_support(), network);
-                let assessment = context.assess(observation);
-                Ok((
-                    serde_json::to_string_pretty(&assessment)?,
-                    serde_json::to_value(&assessment)?,
-                ))
-            }
-        }
+        let (support, network, observation) = match self {
+            Self::RocksDb { path, network } => (
+                RocksDbCanonicalStore::schema_support(),
+                network,
+                observe_rocksdb(&path).await?,
+            ),
+            Self::Postgres { pool, network } => (
+                zinder_postgres::canonical_schema_support(),
+                network,
+                observe_postgres(&pool).await?,
+            ),
+        };
+        let assessment = AdmissionContext::new(support, network).assess(observation);
+        Ok((
+            serde_json::to_string_pretty(&assessment)?,
+            serde_json::to_value(&assessment)?,
+        ))
     }
 }
 
-/// Assesses the `RocksDB` store in a confined worker, starting a fresh one
-/// for each retry of a transient read failure.
-#[cfg(target_os = "linux")]
-async fn assess_rocksdb(
-    path: &std::path::Path,
-    network: Network,
-) -> Result<(String, JsonDocument), InspectionError> {
+async fn observe_rocksdb(path: &Path) -> Result<StoreObservation, InspectionError> {
     let mut attempt = 1;
     loop {
-        match launch::inspect(path, network).await? {
-            launch::WorkerReport::Document(printed, document) => return Ok((printed, document)),
-            launch::WorkerReport::TransientRead(_) if attempt < READ_ATTEMPTS => {
+        match RocksDbCanonicalStore::observe_schema(path) {
+            Ok(observation) => return Ok(observation),
+            Err(error) if attempt < READ_ATTEMPTS && error.is_transient_read_failure() => {
                 attempt += 1;
                 tokio::time::sleep(RETRY_DELAY).await;
             }
-            launch::WorkerReport::TransientRead(message) => {
-                return Err(InspectionError::RocksDb(message));
-            }
+            Err(error) => return Err(error.into()),
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[expect(
-    clippy::unused_async,
-    reason = "matches the Linux signature, which awaits the worker"
-)]
-async fn assess_rocksdb(
-    _path: &std::path::Path,
-    _network: Network,
-) -> Result<(String, JsonDocument), InspectionError> {
-    Err(InspectionError::Unconfined)
 }
 
 async fn observe_postgres(pool: &PostgresPoolConfig) -> Result<StoreObservation, InspectionError> {
@@ -1658,9 +1637,5 @@ fn emit_stdout(rendered: &str) {
     println!("{rendered}");
 }
 
-#[cfg(target_os = "linux")]
-mod launch;
 #[cfg(test)]
 mod tests;
-#[cfg(target_os = "linux")]
-pub(crate) mod worker;

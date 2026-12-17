@@ -2,10 +2,8 @@
 //!
 //! Release builds leave the `migrate` feature off, so 0.x ships no `migrate`
 //! command; candidate builds enable it. The `RocksDB` fixtures write the
-//! frozen header and journal bytes with their own encoder, independent of the
-//! adapter, and every inspection must leave the store byte-for-byte
-//! unchanged. A confined worker reads `RocksDB` stores on Linux only, so the
-//! candidate tests run there.
+//! header file with their own encoder, independent of the adapter, and every
+//! inspection must leave the store byte-for-byte unchanged.
 
 #[cfg(not(feature = "migrate"))]
 #[test]
@@ -23,32 +21,8 @@ fn release_builds_do_not_ship_the_migrate_command() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Other platforms cannot cap the worker's address space, so they refuse to
-/// read a `RocksDB` store.
-#[cfg(all(feature = "migrate", not(target_os = "linux")))]
-#[test]
-fn rocksdb_inspection_needs_linux() -> eyre::Result<()> {
-    let data_dir = tempfile::tempdir()?;
-    let output = std::process::Command::new(zinder_testkit::bin_exe!("zinder"))
-        .env_clear()
-        .env("ZINDER_STORAGE__PATH", data_dir.path().join("canonical"))
-        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
-        .args(["migrate", "status", "--json"])
-        .output()?;
-    let stderr = String::from_utf8(output.stderr)?;
-    eyre::ensure!(!output.status.success(), "inspected without a ceiling");
-    eyre::ensure!(output.stdout.is_empty(), "printed a report");
-    eyre::ensure!(
-        stderr.contains("this platform cannot cap the inspection's address space"),
-        "unexpected stderr: {stderr}"
-    );
-    Ok(())
-}
-
-#[cfg(all(feature = "migrate", target_os = "linux"))]
+#[cfg(feature = "migrate")]
 mod candidate {
-    mod confinement;
-
     use std::{
         collections::BTreeMap,
         fs,
@@ -57,7 +31,6 @@ mod candidate {
     };
 
     use eyre::{Result, ensure, eyre};
-    use rust_rocksdb::{DB, Options};
     use serde_json::{Value as JsonDocument, json};
     use sha2::{Digest as _, Sha256};
     use zinder_store::RawBlobRetention;
@@ -180,6 +153,8 @@ mod candidate {
             encoded.extend_from_slice(&schema.to_be_bytes());
         }
         encoded.extend_from_slice(&CHECKSUM);
+        // The step is blocking.
+        encoded.push(0);
         match progress {
             None => encoded.push(0),
             Some((completed, total)) => {
@@ -191,17 +166,22 @@ mod candidate {
         encoded
     }
 
-    /// A `RocksDB` store at `<data_dir>/canonical` holding exactly `records`.
-    fn rocksdb_store(records: &[(&[u8], Vec<u8>)]) -> Result<tempfile::TempDir> {
+    /// A store at `<data_dir>/canonical` whose header file records `header`,
+    /// no unfinished rebuild, and `journal`, beside a damaged database that
+    /// no inspection may read.
+    fn rocksdb_store(header: &[u8], journal: &[u8]) -> Result<tempfile::TempDir> {
         let data_dir = tempfile::tempdir()?;
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        let db = DB::open(&options, data_dir.path().join("canonical"))?;
-        for (key, record) in records {
-            db.put(key, record)?;
-        }
-        db.flush()?;
-        drop(db);
+        let store = data_dir.path().join("canonical");
+        fs::create_dir(&store)?;
+        let mut encoded = header.to_vec();
+        encoded.push(0);
+        encoded.extend_from_slice(journal);
+        let mut checksum = Sha256::new();
+        checksum.update(b"zinder.store-header.file.v1\0");
+        checksum.update(&encoded);
+        encoded.extend_from_slice(&checksum.finalize());
+        fs::write(store.join("store-header.bin"), encoded)?;
+        fs::write(store.join("CURRENT"), b"damaged")?;
         Ok(data_dir)
     }
 
@@ -378,8 +358,7 @@ mod candidate {
 
     #[test]
     fn baseline_header_opens() -> Result<()> {
-        let data_dir =
-            rocksdb_store(&[(b"store_header", header_bytes(Network::ZcashRegtest, 1, 1))])?;
+        let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 1, 1), &[])?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let (status, plan) = (&inspected.json, &inspected.plan);
         assert_eq!(field(status, "/outcome")?, "open");
@@ -406,8 +385,7 @@ mod candidate {
 
     #[test]
     fn header_for_another_network_is_refused() -> Result<()> {
-        let data_dir =
-            rocksdb_store(&[(b"store_header", header_bytes(Network::ZcashTestnet, 1, 1))])?;
+        let data_dir = rocksdb_store(&header_bytes(Network::ZcashTestnet, 1, 1), &[])?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(field(status, "/code")?, "CHAIN_EPOCH_NETWORK_MISMATCH");
@@ -425,8 +403,7 @@ mod candidate {
 
     #[test]
     fn store_newer_than_binary_is_refused() -> Result<()> {
-        let data_dir =
-            rocksdb_store(&[(b"store_header", header_bytes(Network::ZcashRegtest, 3, 2))])?;
+        let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 3, 2), &[])?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(field(status, "/code")?, "STORE_NEWER_THAN_BINARY");
@@ -438,8 +415,7 @@ mod candidate {
 
     #[test]
     fn newer_schema_within_the_floor_opens() -> Result<()> {
-        let data_dir =
-            rocksdb_store(&[(b"store_header", header_bytes(Network::ZcashRegtest, 2, 1))])?;
+        let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 2, 1), &[])?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(field(status, "/outcome")?, "open");
@@ -449,10 +425,10 @@ mod candidate {
 
     #[test]
     fn recorded_step_routes_to_the_writer_and_names_no_command() -> Result<()> {
-        let data_dir = rocksdb_store(&[
-            (b"store_header", header_bytes(Network::ZcashRegtest, 1, 1)),
-            (b"migration_journal", journal_bytes(1, 2, 1, Some((3, 8)))),
-        ])?;
+        let data_dir = rocksdb_store(
+            &header_bytes(Network::ZcashRegtest, 1, 1),
+            &journal_bytes(1, 2, 1, Some((3, 8))),
+        )?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let (status, plan) = (&inspected.json, &inspected.plan);
         assert_eq!(field(status, "/outcome")?, "blocked");
@@ -492,10 +468,10 @@ mod candidate {
 
     #[test]
     fn recorded_step_that_raises_the_floor_refuses_this_binary() -> Result<()> {
-        let data_dir = rocksdb_store(&[
-            (b"store_header", header_bytes(Network::ZcashRegtest, 1, 1)),
-            (b"migration_journal", journal_bytes(1, 2, 2, None)),
-        ])?;
+        let data_dir = rocksdb_store(
+            &header_bytes(Network::ZcashRegtest, 1, 1),
+            &journal_bytes(1, 2, 2, None),
+        )?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(field(status, "/outcome")?, "refused");
@@ -519,10 +495,10 @@ mod candidate {
 
     #[test]
     fn unreadable_journal_is_refused_with_journal_recovery() -> Result<()> {
-        let data_dir = rocksdb_store(&[
-            (b"store_header", header_bytes(Network::ZcashRegtest, 1, 1)),
-            (b"migration_journal", b"ZNDRMJNL-truncated".to_vec()),
-        ])?;
+        let data_dir = rocksdb_store(
+            &header_bytes(Network::ZcashRegtest, 1, 1),
+            b"ZNDRMJNL-truncated",
+        )?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(
@@ -538,10 +514,10 @@ mod candidate {
 
     #[test]
     fn recorded_step_that_skips_a_schema_is_refused_with_journal_recovery() -> Result<()> {
-        let data_dir = rocksdb_store(&[
-            (b"store_header", header_bytes(Network::ZcashRegtest, 1, 1)),
-            (b"migration_journal", journal_bytes(1, 3, 1, Some((2, 5)))),
-        ])?;
+        let data_dir = rocksdb_store(
+            &header_bytes(Network::ZcashRegtest, 1, 1),
+            &journal_bytes(1, 3, 1, Some((2, 5))),
+        )?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(field(status, "/journal/state")?, "recorded");
@@ -562,40 +538,32 @@ mod candidate {
     }
 
     #[test]
-    fn journal_without_a_header_is_incomplete() -> Result<()> {
-        let data_dir = rocksdb_store(&[(b"migration_journal", journal_bytes(1, 2, 1, None))])?;
-        let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
+    fn damaged_header_file_requires_a_rebuild() -> Result<()> {
+        let data_dir = rocksdb_store(
+            &header_bytes(Network::ZcashRegtest, 1, 1),
+            &journal_bytes(1, 2, 1, None),
+        )?;
+        let store = data_dir.path().join("canonical");
+        let header = store.join("store-header.bin");
+        let mut encoded = fs::read(&header)?;
+        let last = encoded.last_mut().ok_or_else(|| eyre!("empty header"))?;
+        *last ^= 1;
+        fs::write(&header, encoded)?;
+        let inspected = inspect_unchanged(REGTEST, &store)?;
         let status = &inspected.json;
         assert_eq!(
             field(status, "/store")?,
-            &json!({ "state": "invalid_header", "defect": { "kind": "missing_header" } })
+            &json!({ "state": "invalid_header", "defect": { "kind": "checksum_mismatch" } })
         );
-        inspected.texts_contain_line("Reason:      the header cannot be read (missing_header)")?;
-        assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
-        assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
-        Ok(())
-    }
-
-    #[test]
-    fn journal_without_a_header_is_incomplete_beside_a_zero_x_control() -> Result<()> {
-        // A 0.x control record never makes a journaled store pre-baseline.
-        let mut control = b"canonical".to_vec();
-        control.extend_from_slice(&1_u16.to_le_bytes());
-        control.extend_from_slice(&[0; 16]);
-        let data_dir = rocksdb_store(&[
-            (b"migration_journal", journal_bytes(1, 2, 1, None)),
-            (b"store_control", control),
-        ])?;
-        let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
-        let status = &inspected.json;
-        assert_eq!(field(status, "/store/state")?, "invalid_header");
+        // The damaged record cannot show whether a step is unfinished.
         assert_eq!(
-            field(status, "/store/defect")?,
-            &json!({ "kind": "missing_header" })
+            field(status, "/journal")?,
+            &json!({ "state": "unreadable" })
         );
         assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
         assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
-        inspected.texts_contain_line("Reason:      the header cannot be read (missing_header)")?;
+        inspected
+            .texts_contain_line("Reason:      the header cannot be read (checksum_mismatch)")?;
         Ok(())
     }
 
@@ -624,10 +592,7 @@ mod candidate {
             ),
         ];
         for (header, code, refusal, reason) in cases {
-            let data_dir = rocksdb_store(&[
-                (b"store_header", header),
-                (b"migration_journal", journal_bytes(1, 2, 1, None)),
-            ])?;
+            let data_dir = rocksdb_store(&header, &journal_bytes(1, 2, 1, None))?;
             let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
             let status = &inspected.json;
             assert_eq!(field(status, "/store/state")?, "invalid_header", "{code}");
@@ -642,10 +607,10 @@ mod candidate {
 
     #[test]
     fn defective_own_header_requires_a_rebuild() -> Result<()> {
-        let data_dir = rocksdb_store(&[(
-            b"store_header",
-            framed_header("canonical", Network::ZcashRegtest.id(), 0, 1),
-        )])?;
+        let data_dir = rocksdb_store(
+            &framed_header("canonical", Network::ZcashRegtest.id(), 0, 1),
+            &[],
+        )?;
         let inspected = inspect_unchanged(REGTEST, &data_dir.path().join("canonical"))?;
         let status = &inspected.json;
         assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
@@ -654,37 +619,22 @@ mod candidate {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn store_without_write_ahead_logs_fails_closed() -> Result<()> {
-        // A writer keeps its current log whether it is open or closed, so a
-        // store with none lost the log any unflushed journal lived in.
-        let data_dir =
-            rocksdb_store(&[(b"store_header", header_bytes(Network::ZcashRegtest, 1, 1))])?;
+    fn unmounted_store_is_a_read_error_and_never_an_empty_store() -> Result<()> {
+        let data_dir = tempfile::tempdir()?;
         let store = data_dir.path().join("canonical");
-        let mut removed = 0_u32;
-        for entry in fs::read_dir(&store)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|extension| extension == "log") {
-                fs::remove_file(path)?;
-                removed += 1;
-            }
-        }
-        ensure!(removed > 0, "the fixture wrote no write-ahead log");
-        let before = fingerprint(&store)?;
+        std::os::unix::fs::symlink(data_dir.path().join("unmounted"), &store)?;
         for args in [&["status", "--json"][..], &["status"], &["plan"]] {
             let output = migrate(args, Some(REGTEST), &store)?;
             assert_eq!(output.status.code(), Some(1), "{args:?}");
             assert!(output.stdout.is_empty(), "{args:?}");
             let stderr = String::from_utf8(output.stderr)?;
             ensure!(
-                stderr.contains("Opening an existing DB with no WAL files"),
+                stderr.contains("cannot read the canonical RocksDB store"),
                 "{args:?}: {stderr}"
             );
         }
-        ensure!(
-            fingerprint(&store)? == before,
-            "inspection changed the store"
-        );
         Ok(())
     }
 
@@ -724,8 +674,7 @@ mod candidate {
 
     #[test]
     fn data_dir_flag_derives_the_canonical_path() -> Result<()> {
-        let data_dir =
-            rocksdb_store(&[(b"store_header", header_bytes(Network::ZcashRegtest, 1, 1))])?;
+        let data_dir = rocksdb_store(&header_bytes(Network::ZcashRegtest, 1, 1), &[])?;
         let output = Command::new(zinder_testkit::bin_exe!("zinder"))
             .env_clear()
             .env("ZINDER_NETWORK__NAME", REGTEST)

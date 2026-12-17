@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
-use zinder_store::{MempoolDecodeError, rocksdb_schema_probe::RocksDbSchemaProbeError};
+use zinder_store::MempoolDecodeError;
 
 use crate::consumer::MaterializedViewConsumerError;
 
@@ -303,23 +303,6 @@ pub enum MaterializedViewStoreError {
         "a materialized-view secondary catch-up is stalled; the views are withdrawn until it returns"
     )]
     CatchUpStalled,
-    /// A schema admission does not describe this view container.
-    #[error("materialized-view schema admission refused: {reason}")]
-    SchemaAdmission {
-        /// Why the admission does not apply.
-        reason: String,
-    },
-    /// The read-only schema probe could not read the store.
-    #[error("materialized-view schema probe failed: {source}")]
-    SchemaProbe {
-        /// Whether a bounded retry can clear the failure, as
-        /// [`RocksDbSchemaProbeError::is_transient_read_failure`] classified
-        /// it when the error was built.
-        transient: bool,
-        /// The probe failure.
-        #[source]
-        source: RocksDbSchemaProbeError,
-    },
     /// Canonical secondary storage operation failed.
     #[error("canonical secondary store failed during {operation}: {source}")]
     CanonicalSecondary {
@@ -334,11 +317,9 @@ pub enum MaterializedViewStoreError {
 impl MaterializedViewStoreError {
     /// Returns whether the failure can heal on retry: storage I/O, an open, or
     /// a canonical secondary read, rather than a refusal of the data itself.
-    /// A schema probe failure heals only when it is transient.
     #[must_use]
     pub const fn may_heal_on_retry(&self) -> bool {
         match self {
-            Self::SchemaProbe { transient, .. } => *transient,
             Self::Open { .. }
             | Self::Operation { .. }
             | Self::ConsumerOperation { .. }
@@ -361,8 +342,7 @@ impl MaterializedViewStoreError {
             | Self::ConsumerColumnFamilyMissing { .. }
             | Self::ConsumerCursorInvalid { .. }
             | Self::ConsumerPayloadDecode { .. }
-            | Self::CheckpointRequiresPrimary { .. }
-            | Self::SchemaAdmission { .. } => false,
+            | Self::CheckpointRequiresPrimary { .. } => false,
         }
     }
 }
@@ -392,15 +372,6 @@ impl MaterializedViewStoreColumnFamily {
             Self::ChainEventCursor => "chain_event_cursor",
             Self::MempoolEventCursor => "mempool_event_cursor",
             Self::ConsumerMetadata => "consumer_metadata",
-        }
-    }
-}
-
-impl From<RocksDbSchemaProbeError> for MaterializedViewStoreError {
-    fn from(source: RocksDbSchemaProbeError) -> Self {
-        Self::SchemaProbe {
-            transient: source.is_transient_read_failure(),
-            source,
         }
     }
 }
