@@ -21,7 +21,7 @@ use zinder_store::chain_value_pools_at_tip_message;
 
 use super::status_from_query_error;
 use crate::{
-    AdmittedIngestControl, WalletServingQuery,
+    AdmittedIngestControl, WalletServingQuery, WriterAttestation,
     ingest_control::{
         WALLET_INGEST_CONTROL_REQUEST_TIMEOUT, typed_ingest_control_status,
         wallet_ingest_control_request, wallet_mempool_events_request,
@@ -74,7 +74,13 @@ pub(super) trait WriterReads {
     ///
     /// A read that fails, or a composition without the writer, returns
     /// [`ChainFreshness::unknown`]. The caller applies its own age bound.
-    async fn writer_freshness(&self) -> ChainFreshness;
+    async fn writer_freshness(&self) -> ChainFreshness {
+        self.writer_attestation().await.freshness
+    }
+
+    /// Reads the writer's attestation as [`Self::writer_freshness`] does,
+    /// with the network-upgrade schedule revision it was made with.
+    async fn writer_attestation(&self) -> WriterAttestation;
 }
 
 #[async_trait]
@@ -147,8 +153,8 @@ where
             .map_err(typed_ingest_control_status)
     }
 
-    async fn writer_freshness(&self) -> ChainFreshness {
-        self.admitted_native_ingest().writer_freshness()
+    async fn writer_attestation(&self) -> WriterAttestation {
+        self.admitted_native_ingest().writer_attestation()
     }
 }
 
@@ -185,8 +191,8 @@ where
         Err(no_writer())
     }
 
-    async fn writer_freshness(&self) -> ChainFreshness {
-        ChainFreshness::unknown()
+    async fn writer_attestation(&self) -> WriterAttestation {
+        WriterAttestation::unknown()
     }
 }
 
@@ -238,8 +244,8 @@ where
             .map_err(|error| status_from_query_error(&error))
     }
 
-    async fn writer_freshness(&self) -> ChainFreshness {
-        self.postgres_live_mempool().writer_freshness().await
+    async fn writer_attestation(&self) -> WriterAttestation {
+        self.postgres_live_mempool().writer_attestation().await
     }
 }
 

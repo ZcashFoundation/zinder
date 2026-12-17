@@ -9,8 +9,8 @@ use zinder_proto::capabilities::{
     CHAIN_READ_COMPACT_BLOCK_WITNESSES_V1, CHAIN_READ_COMPACT_NULLIFIER_RANGE_V1,
     CHAIN_READ_CONSENSUS_HEADER_V1, CHAIN_READ_DATA_COVERAGE_V1, CHAIN_READ_FULL_BLOCK_AT_V1,
     CHAIN_READ_FULL_BLOCK_RANGE_V1, CHAIN_READ_HISTORY_PROOF_V1,
-    CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_SERVER_INFO_V2,
-    CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
+    CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
+    CHAIN_READ_SERVER_INFO_V2, CHAIN_READ_SETTLED_TIP_BLOCK_V1, CHAIN_READ_STANDARD_FEE_V1,
     CHAIN_READ_SUBTREE_ROOTS_IN_RANGE_V1, CHAIN_READ_SUBTREE_ROOTS_IRONWOOD_V1,
     CHAIN_READ_TRANSACTION_BY_ID_V3, CHAIN_READ_TRANSACTION_BYTES_V1,
     CHAIN_READ_TRANSACTION_BYTES_V2, CHAIN_READ_TRANSACTION_STATUS_V1,
@@ -113,6 +113,9 @@ pub enum Capability {
     FullBlockRange,
     /// Named network-upgrade activation heights and branch identifiers.
     NetworkUpgradeActivations,
+    /// The activation table answered with the chain view of the epoch it was
+    /// read from. [`crate::ChainIndex::network_upgrade_schedule`] requires it.
+    NetworkUpgradeSchedule,
     /// Descending or pool-filtered compact block ranges.
     CompactBlockScan,
     /// Compact block ranges of any width up to the visible tip in one call.
@@ -175,6 +178,7 @@ impl Capability {
             Self::FullBlock => CHAIN_READ_FULL_BLOCK_AT_V1,
             Self::FullBlockRange => CHAIN_READ_FULL_BLOCK_RANGE_V1,
             Self::NetworkUpgradeActivations => CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
+            Self::NetworkUpgradeSchedule => CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1,
             Self::CompactBlockScan => CHAIN_READ_COMPACT_BLOCK_RANGE_V3,
             Self::WideCompactBlockRange => CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             Self::VisibleTipPin => CHAIN_READ_VISIBLE_TIP_PIN_V1,
@@ -227,6 +231,7 @@ impl Capability {
             CHAIN_READ_FULL_BLOCK_AT_V1 => Self::FullBlock,
             CHAIN_READ_FULL_BLOCK_RANGE_V1 => Self::FullBlockRange,
             CHAIN_READ_NETWORK_UPGRADE_ACTIVATIONS_V1 => Self::NetworkUpgradeActivations,
+            CHAIN_READ_NETWORK_UPGRADE_SCHEDULE_V1 => Self::NetworkUpgradeSchedule,
             CHAIN_READ_COMPACT_BLOCK_RANGE_V3 => Self::CompactBlockScan,
             CHAIN_READ_WIDE_COMPACT_BLOCK_RANGE_V1 => Self::WideCompactBlockRange,
             CHAIN_READ_VISIBLE_TIP_PIN_V1 => Self::VisibleTipPin,

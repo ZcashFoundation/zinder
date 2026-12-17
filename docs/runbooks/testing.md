@@ -1808,6 +1808,7 @@ chain.read.transaction_bytes_v1
 chain.read.transaction_bytes_v2
 chain.read.server_info_v2
 chain.read.network_upgrade_activations_v1
+chain.read.network_upgrade_schedule_v1
 chain.broadcast.transaction_v1
 chain.events.chain_v1
 chain.events.resume_point_v1
