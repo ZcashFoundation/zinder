@@ -1793,7 +1793,10 @@ after it. Any difference, including a manifest or `CURRENT` that is gone,
 is `CanonicalStoreError::ChangedDuringOpen`, a transient error and never an
 observation, even when the open happened to read a consistent state. A failed
 open whose manifest changed, such as one that found a compacted table gone,
-which the engine reports as corruption, takes the same error. The check spans
+which the engine reports as corruption, takes the same error. A second read
+that fails permanently, such as a `CURRENT` that no longer names a manifest,
+is that permanent error whether the open failed or succeeded, even when the
+engine's own error is retryable. The check spans
 the direct-I/O attempt and its buffered retry, and it costs one bounded read
 of `CURRENT` and one metadata call. Any manifest edit during the open makes
 the probe retry, so a writer that flushes or compacts continuously can exhaust

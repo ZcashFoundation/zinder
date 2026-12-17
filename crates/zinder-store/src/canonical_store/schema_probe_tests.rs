@@ -3086,6 +3086,39 @@ fn an_open_without_a_manifest_before_it_is_retried() -> TestResult {
     Ok(())
 }
 
+/// A failed open whose manifest recheck fails permanently returns the
+/// recheck's error, not the engine's retryable one.
+///
+/// `CURRENT` pads the name of a manifest that does not exist with zeros past
+/// the longest manifest name. The engine accepts the padded number and fails
+/// to find the file, which is retryable; the recheck refuses the length,
+/// which is permanent.
+#[test]
+fn a_permanent_recheck_after_a_failed_open_is_not_retried() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = seeded_store(&temporary.path().join("canonical"))?;
+    let before = ManifestIdentity::read(&path)?;
+    let current = path.join("CURRENT");
+    std::fs::write(&current, format!("MANIFEST-{}999\n", "0".repeat(32)))?;
+    let engine_error = unchecked_header_and_journal(&path)
+        .err()
+        .ok_or("the open must fail without the manifest")?;
+    assert!(
+        is_transient_rocksdb_status(&engine_error.kind(), engine_error.as_ref()),
+        "{engine_error}"
+    );
+    let error = observe_rocksdb_store(&path, Some(&before))
+        .err()
+        .ok_or("a store whose open failed must not be observed")?;
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { path: failed, source }
+            if failed == &current && source.kind() == std::io::ErrorKind::InvalidData),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    Ok(())
+}
+
 /// A churning writer never makes the probe report its journal absent.
 ///
 /// The writer keeps rewriting the journal into its log and flushing, and so

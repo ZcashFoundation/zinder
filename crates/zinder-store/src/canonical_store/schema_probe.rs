@@ -368,8 +368,11 @@ impl RocksDbCanonicalStore {
 /// when the open happened to read a consistent state. A failed open of a
 /// store whose manifest changed meanwhile, such as one that found a table a
 /// compaction deleted, is that error too, instead of the engine's
-/// corruption report. The check spans both attempts of a direct-I/O open
-/// that falls back to buffered reads.
+/// corruption report. A recheck that fails permanently, such as a `CURRENT`
+/// that no longer names a manifest, returns that error after a failed open as
+/// after a successful one, even when the engine's error is retryable. The
+/// check spans both attempts of a direct-I/O open that falls back to buffered
+/// reads.
 pub(super) fn observe_rocksdb_store(
     path: &Path,
     before: Option<&ManifestIdentity>,
@@ -388,9 +391,7 @@ pub(super) fn observe_rocksdb_store(
         Ok(probe) => probe,
         // A failed open of a store whose manifest changed meanwhile, such
         // as one that found a compacted table gone, is the same race.
-        Err(_) if before.is_some() && manifest_changed(path, before).unwrap_or(false) => {
-            return Err(changed());
-        }
+        Err(_) if before.is_some() && manifest_changed(path, before)? => return Err(changed()),
         Err(source) => return Err(rocksdb_error("schema probe read-only open", source)),
     };
     let db = &probe.db;
