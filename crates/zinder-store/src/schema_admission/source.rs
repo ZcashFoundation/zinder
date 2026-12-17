@@ -181,9 +181,11 @@ pub enum TransitionProgress {
 /// [`SourceEvidence`] cursor says nothing about it.
 ///
 /// The engine compares the rows the active generation retains for each
-/// such consumer, and that consumer's cursor, with the stage's. It reports
-/// [`Self::Covered`], [`Self::Transferred`], or [`Self::Behind`] only on
-/// that comparison, and omits the proof when it could not make it. Only a
+/// such consumer with the stage's. When the engine verified the active
+/// cursor in the serving history, it also compares that consumer's cursor
+/// in the two generations. It reports [`Self::Covered`],
+/// [`Self::Transferred`], or [`Self::Behind`] only on that comparison, and
+/// omits the proof when it could not make it. Only a
 /// materialized-view stage beside a READY active generation needs the
 /// proof: a wallet engine reports none, and the decision ignores one there.
 ///
@@ -197,7 +199,9 @@ pub enum TransitionProgress {
 /// the stage's replay cannot rebuild rows the active generation recorded
 /// from the old history, so only [`Self::Transferred`] proves the history
 /// held, and [`Self::Covered`] or [`Self::Behind`] proves nothing. Nothing
-/// transfers it implicitly.
+/// transfers it implicitly. The active consumer's cursor numbers events of
+/// the old history, so the engine never copies it into the stage and never
+/// compares it with the stage's.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -209,7 +213,17 @@ pub enum ConsumerHistory {
     Covered,
     /// The stage holds a verified copy of every row the active generation
     /// retains for each such consumer that its own replay could not
-    /// rebuild, and each such cursor is at or past the active generation's.
+    /// rebuild, and its replay brought each such consumer through the
+    /// serving history up to the stage's position.
+    ///
+    /// Beside an active cursor verified in the serving history, each such
+    /// cursor in the stage is also at or past the active generation's.
+    /// Beside an active cursor from another history, the engine verifies
+    /// that the stage preserves every row the active generation retains,
+    /// and each such consumer keeps its own cursor in the serving history.
+    /// The engine copies no event number from the old history and compares
+    /// none with the stage's. In either case a consumer's cursor may still
+    /// lead the stage's shared replay cursor.
     Transferred,
     /// Such a consumer's cursor in the stage is behind the active
     /// generation's, and every row the stage lacks comes from an event the

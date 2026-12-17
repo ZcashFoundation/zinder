@@ -1772,8 +1772,11 @@ pub enum SchemaWork {
     /// behind ([`SourceStanding::FenceReorganized`]) is first unwound to the
     /// fork point with its undo data and then follows the current branch.
     /// A materialized-view stage partway through a multi-batch transition
-    /// ([`SourceStanding::TransitionUnfinished`]) finishes it first.
-    /// It reads the rebuild's sources but reserves no rebuild space, and it
+    /// ([`SourceStanding::TransitionUnfinished`]) finishes it first. A
+    /// materialized-view stage whose independently replayed consumer is
+    /// behind the READY active generation's within retained events
+    /// ([`SourceStanding::ConsumerHistoryBehind`]) replays that consumer
+    /// until it holds the active generation's history. It reads the rebuild's sources but reserves no rebuild space, and it
     /// never switches the pointer.
     CatchUpDerived(StoreHeader),
     /// `RocksDB` only: finish the promotion of a staged store that is already

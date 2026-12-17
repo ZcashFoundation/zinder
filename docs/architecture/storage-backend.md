@@ -1626,8 +1626,9 @@ staged generation may have the active generation's schema.
   schema above S replaces it as stale instead.
 - A staged generation at the active S that can never become current is
   replaced by a fresh one at the active header, F included.
-- A damaged staged generation, or one below the active schema, refuses the
-  writer and owner with `retire_staged_generation`.
+- A damaged staged generation, one below the active schema, or on
+  PostgreSQL one already marked READY, refuses the writer and owner with
+  `retire_staged_generation`.
 - An older binary that the active floor admits never replaces newer data
   at its own lower schema. Its actor refuses with `run_rebuild_schema`
   for the active S, and the status document reports the work the active
@@ -1753,15 +1754,23 @@ A replacement view generation replays only the events the source still
 retains, so it can lack incidents the READY active generation serves, which
 no replay can rebuild, and its shared cursor says nothing about them. The
 engine therefore compares the rows the active generation retains for each
-such consumer, and that consumer's cursor, with the stage's, in the same
-snapshot as both generations, and reports one of these:
+such consumer with the stage's, in the same snapshot as both generations.
+When the engine verified the active cursor in the serving history, it also
+compares that consumer's cursor in the two generations. It reports one of
+these:
 
 - `covered`: the stage's own replay covers that history. Every row the
   active generation retains is in the stage, and each such cursor in the
   stage is at or past the active generation's.
 - `transferred`: the stage holds a verified copy of every retained row its
-  replay could not rebuild, and each such cursor is at or past the active
-  generation's.
+  replay could not rebuild, and its replay brought each such consumer
+  through the serving history up to the stage's position. Beside an active
+  cursor verified in the serving history, each such cursor in the stage is
+  also at or past the active generation's. Beside an active cursor from
+  another history, the engine verifies only that the stage preserves every
+  retained row. Each consumer keeps its own cursor in the serving history,
+  and the engine neither copies nor compares event numbers from the old
+  history.
 - `behind`: such a cursor in the stage is behind the active generation's,
   and every row the stage lacks comes from an event the source still
   retains, so the stage's replay can still reach it.
