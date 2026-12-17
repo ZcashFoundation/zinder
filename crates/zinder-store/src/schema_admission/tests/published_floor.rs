@@ -310,8 +310,8 @@ fn the_owner_never_stages_a_target_below_the_published_floor() -> TestResult {
 /// stage at floor 1 whose cursor expired, a schema-3 binary the stage
 /// admits is blocked on its replacement. Without a request, the blocked
 /// work names the observed stage's identity, network, and schema with the
-/// floor raised to 2, a lower bound on the floor the schema-4 writer will
-/// build, never the stage's floor 1. A stage floor already at or above 2
+/// floor raised to 2, a provisional target the schema-4 writer may build
+/// differently, never the stage's floor 1. A stage floor already at or above 2
 /// is reported unchanged, and beside an unfinished active generation,
 /// which published nothing, floor 1 stays. Once a request is recorded, its
 /// exact target is reported instead, in either owner mode.
@@ -369,6 +369,55 @@ fn an_older_binary_never_proposes_a_target_below_the_published_floor() -> TestRe
                     "{label}: an unpublished floor binds nothing"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// An older binary's unrecorded target is provisional, not a lower bound.
+///
+/// Beside a READY schema-2 active generation at floor 1 and a schema-4
+/// stage at floor 3 whose cursor expired, a schema-3 binary the stage
+/// admits reports the observed stage header, floor 3, while the schema-4
+/// writer with fresh floor 1 replaces the stage at floor 1. Only the
+/// published floor bounds that writer's target from below.
+#[test]
+fn an_older_binary_target_can_exceed_the_writer_target() -> TestResult {
+    let expired = evidence(SourceBinding::Matches, 8, 10, Some(9))?;
+    let unmet = vec![RefusalReason::RebuildUnfinished {
+        rebuild_schema: schema(4),
+    }];
+    let replacement = |engine: StoreEngine, target: StoreHeader| -> TestResult<SchemaWork> {
+        Ok(match engine {
+            StoreEngine::RocksDb => SchemaWork::ReplaceDerived(target),
+            StoreEngine::Postgres => SchemaWork::RequestReplacement(expired_request(target)?),
+        })
+    };
+    for identity in DERIVED {
+        let stage = header(identity, 4, 3)?;
+        let failed =
+            staged_beside(header(identity, 2, 1)?, stage).with_staged_source_evidence(expired);
+        for engine in ENGINES {
+            let (actor, _) = data_writer(engine);
+            let label = format!("{identity:?} {engine:?}");
+            assert_eq!(
+                derived_context(engine, identity, 3, 1)?
+                    .assess(failed)
+                    .decision(),
+                &AdmissionDecision::Blocked {
+                    actor,
+                    work: replacement(engine, stage)?,
+                    unmet: unmet.clone(),
+                },
+                "{label} B3 reports the stage floor"
+            );
+            assert_eq!(
+                derived_context(engine, identity, 4, 1)?
+                    .assess(failed)
+                    .disposition(AdmissionRole::Writer),
+                Disposition::Perform(replacement(engine, header(identity, 4, 1)?)?),
+                "{label} B4 builds below the stage floor"
+            );
         }
     }
     Ok(())

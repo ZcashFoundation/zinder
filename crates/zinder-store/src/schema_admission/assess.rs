@@ -1076,9 +1076,10 @@ impl AdmissionContext {
                 // blocked work reports the observed stage header instead,
                 // its floor raised to a READY active generation's floor
                 // above it: that writer never builds below the published
-                // floor, so the reported floor is a lower bound, never the
-                // floor it will build. A recorded request already names the
-                // exact target and replaces both.
+                // floor. The reported target is provisional, and that
+                // writer's floor can be below the stage's; only the
+                // published floor bounds it. A recorded request already
+                // names the exact target and replaces both.
                 let fresh = if at_binary && target.schema() != active.schema() {
                     self.support
                         .fresh_header_keeping(self.network, observation.published_floor())
@@ -1169,10 +1170,10 @@ impl AdmissionContext {
     /// floor can differ from the stage's. Work an older binary is blocked on
     /// passes the observed stage header instead, its floor raised to a
     /// READY active generation's floor above it, so it never proposes a
-    /// target the published generation's floor rules out. It need not equal
-    /// the header the stage's own writer will build: its floor is only a
-    /// lower bound on that writer's. A recorded request overrides `target`:
-    /// its exact target is reported, blocked or not.
+    /// target the published generation's floor rules out. That target is
+    /// provisional: the stage's own writer can build a lower floor than the
+    /// stage's, and only the published floor bounds it. A recorded request
+    /// overrides `target`: its exact target is reported, blocked or not.
     ///
     /// The reason is a [`RebuildTrigger`] or [`SourceEvidence`], which the
     /// source-blind PostgreSQL owner learns of only from the writer's
@@ -1664,8 +1665,9 @@ pub enum SchemaWork {
     /// above it, so its floor can differ from the stage's. An older
     /// binary blocked on the replacement of a newer stage reports the
     /// observed stage header, its floor raised to a READY active
-    /// generation's floor above it. That floor is only a lower bound: it
-    /// need not equal the fresh header the stage's own writer will build.
+    /// generation's floor above it. That header is provisional: the fresh
+    /// header the stage's own writer builds can have a lower floor, bounded
+    /// only by the published floor.
     ///
     /// Only a binary built for exactly this header's schema performs it,
     /// after its [`RebuildRequirements`] pass; an older binary that this
