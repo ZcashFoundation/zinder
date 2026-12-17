@@ -3337,7 +3337,9 @@ which also checks that every table in `WALLET_REQUIRED_TABLES` exists.
 Any other schema is refused and left unchanged: a wallet without a header, at a
 schema this release does not read, or on another network. A wallet has no
 upgrade steps. To rebuild it, set `wallet.postgres.schema` to a new name and
-restart the projector, which builds the wallet from the canonical store.
+restart the projector, which builds the wallet from the canonical store. When
+the projector's role cannot create schemas, `SchemaOwner` first creates the new
+schema with its tables, header, and grants.
 The previous schema is untouched, so the previous projector and readers can keep
 running on it until the new wallet is ready. Drop it when nothing uses it.
 

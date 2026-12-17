@@ -1,5 +1,5 @@
 kind: changed
-body: '**Breaking:** The PostgreSQL wallet schema records its own store header, and a projector or reader refuses a wallet without one. To rebuild a wallet, set `wallet.postgres.schema` to a new name and restart the projector. With least-privilege roles, the schema owner grants the projector and readers `SELECT` on `store_header` and no write access.'
+body: '**Breaking:** The PostgreSQL wallet schema records its own store header, and a projector or reader refuses a wallet without one. To rebuild a wallet, set `wallet.postgres.schema` to a new name and restart the projector. With least-privilege roles, the schema owner first creates the new schema, its tables, and its grants, with only `SELECT` on `store_header` for the projector and readers.'
 time: 2026-12-17T23:30:00Z
 custom:
     Bump: minor
