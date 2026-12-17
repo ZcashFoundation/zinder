@@ -134,6 +134,7 @@ fn current_unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zinder_core::Network;
     use zinder_materialized_views::MaterializedViewStoreOptions;
     use zinder_store::RocksDbResourceBudget;
 
@@ -144,7 +145,7 @@ mod tests {
             directory.path(),
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..Default::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let stale = MempoolEventCountsConsumer::key_for_second(1);

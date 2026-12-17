@@ -40,8 +40,7 @@ mod tests {
     use zinder_core::Network;
     use zinder_store::{
         schema_admission::{
-            AdmissionContext, AdmissionRole, Disposition, ReasonCode, SchemaVersion, StoreHeader,
-            StoreIdentity,
+            AdmissionContext, AdmissionRole, Disposition, SchemaVersion, StoreHeader, StoreIdentity,
         },
         store_header_file::{Rebuild, replace},
     };
@@ -106,20 +105,16 @@ mod tests {
     }
 
     #[test]
-    fn a_store_this_release_writes_needs_a_rebuild() -> Result<(), Box<dyn Error>> {
+    fn a_created_store_opens_for_both_roles() -> Result<(), Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path();
         let _writer = MaterializedViewStore::open_explorer_views(
             path,
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
         for role in ROLES {
             let found = disposition(path, role)?;
-            assert!(
-                matches!(&found, Disposition::Refuse(refusal)
-                    if refusal.code() == ReasonCode::RebuildRequired),
-                "{role:?}: {found:?}"
-            );
+            assert!(matches!(found, Disposition::Open(_)), "{role:?}: {found:?}");
         }
         Ok(())
     }

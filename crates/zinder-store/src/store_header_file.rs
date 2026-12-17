@@ -168,7 +168,8 @@ pub fn holds_no_database(directory: &Path) -> Result<bool, StoreLocationError> {
 ///
 /// A wallet or view store is built under its final header, so its first record
 /// is [`Self::Unfinished`], and its writer records [`Self::Finished`] only
-/// after the built data is durable. A canonical store is never rebuilt and
+/// after the built data is durable. A view store is finished once its empty
+/// container exists, because each view records its own coverage. A canonical store is never rebuilt and
 /// always records [`Self::Finished`], whether or not it has reached READY.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rebuild {
@@ -185,7 +186,7 @@ pub enum Rebuild {
 /// own lock provides that. `RocksDB` has no lock yet when a fresh store records
 /// its first header. A builder that creates the directory, and fails if it
 /// exists, is the only writer. Any other builder needs a lock outside the
-/// directory, and observes the location again once it holds that lock. The
+/// directory or on the directory itself, and observes the location again once it holds that lock. The
 /// builder also syncs the parent of a directory it created.
 ///
 /// A writer records the header before `RocksDB` creates its first file,

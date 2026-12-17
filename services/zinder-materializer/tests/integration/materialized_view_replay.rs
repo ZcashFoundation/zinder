@@ -1312,6 +1312,7 @@ fn open_view_store(path: &Path) -> Result<MaterializedViewStore, Box<dyn Error>>
     Ok(MaterializedViewStore::open(
         path,
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -1327,6 +1328,7 @@ fn pruned_view_store() -> Result<(TempDir, MaterializedViewStore), Box<dyn Error
     let store = MaterializedViewStore::open(
         directory.path(),
         MaterializedViewStoreOptions {
+            network: Network::ZcashRegtest,
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
             rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

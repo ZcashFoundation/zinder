@@ -2261,7 +2261,7 @@ mod tests {
             tempdir.path(),
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings::default())
@@ -2317,6 +2317,7 @@ mod tests {
         let materialized_view_store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,
@@ -2406,7 +2407,7 @@ mod tests {
             tempdir.path(),
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let materialized_views_only =
@@ -2433,7 +2434,7 @@ mod tests {
             tempdir.path(),
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let expected_identity_count = materialized_view_store.consumer_identities().count();
@@ -2468,7 +2469,7 @@ mod tests {
             MaterializedViewStoreOptions {
                 consumers: &[TRANSPARENT_OUTPOINT_SPEND_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings::default())
@@ -2521,7 +2522,7 @@ mod tests {
             tempdir.path(),
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings::default())
@@ -2545,6 +2546,7 @@ mod tests {
         let materialized_view_store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[
                     CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA,
                     PAID_FEE_DISTRIBUTION_SCHEMA,
@@ -2578,6 +2580,7 @@ mod tests {
         let materialized_view_store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: MaterializedViewStore::bundled_consumers(),
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,
@@ -2649,8 +2652,10 @@ mod tests {
     fn a_store_attached_while_serving_reaches_every_clone_and_refuses_a_spanning_response()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempdir()?;
-        let store =
-            MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
+        let store = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let serving = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
             network: zinder_core::Network::ZcashRegtest,
         });
@@ -2681,12 +2686,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary =
-            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
         let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
             network: zinder_core::Network::ZcashRegtest,
@@ -2737,7 +2744,7 @@ mod tests {
         let primary_path = directory.path().join("primary");
         let options = || MaterializedViewStoreOptions {
             consumers: MaterializedViewStore::bundled_consumers(),
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
         };
         let primary = MaterializedViewStore::open(&primary_path, options())?;
         let secondary = MaterializedViewStore::open_secondary(
@@ -2767,12 +2774,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary =
-            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
+        )?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions::default(),
+            MaterializedViewStoreOptions::new(Network::ZcashRegtest),
         )?;
         let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
             network: zinder_core::Network::ZcashRegtest,

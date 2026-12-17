@@ -24,7 +24,9 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 use prost::Message as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use zinder_core::{BlockHeight, BlockHeightRange, BlockId, ChainEpoch, NetworkUpgradeActivations};
+use zinder_core::{
+    BlockHeight, BlockHeightRange, BlockId, ChainEpoch, Network, NetworkUpgradeActivations,
+};
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_PRODUCTION_TIME_CONSUMER_NAME, BLOCK_SUMMARY_COLUMN_FAMILY, BlockCommitContext,
@@ -319,6 +321,7 @@ fn effective_replay_batch_blocks(
 /// each height undo index only for that many of its newest heights.
 pub fn open_primary_materialized_view_store(
     canonical_path: &Path,
+    network: Network,
     rocksdb_resource_budget: RocksDbResourceBudget,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<MaterializedViewStore, zinder_materialized_views::MaterializedViewStoreError> {
@@ -328,7 +331,7 @@ pub fn open_primary_materialized_view_store(
             sync_writes: false,
             rocksdb_resource_budget,
             reorg_policy: Some(reorg_policy),
-            ..MaterializedViewStoreOptions::default()
+            ..MaterializedViewStoreOptions::new(network)
         },
     )
 }
@@ -3058,7 +3061,7 @@ mod tests {
             directory.path(),
             MaterializedViewStoreOptions {
                 consumers: MaterializedViewStore::bundled_consumers(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let chain_epoch = chain_epoch();

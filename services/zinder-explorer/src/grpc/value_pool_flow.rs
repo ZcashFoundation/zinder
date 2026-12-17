@@ -1249,6 +1249,7 @@ mod tests {
 
     use tempfile::tempdir;
     use tonic::Code;
+    use zinder_core::Network;
     use zinder_core::{BlockHeight, TransactionId, TransactionIntrinsicValueBalances};
     use zinder_materialized_views::{MaterializedViewStoreOptions, VALUE_POOL_FLOW_HISTORY_SCHEMA};
     use zinder_store::RocksDbResourceBudget;
@@ -1663,6 +1664,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             directory.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: &[VALUE_POOL_FLOW_HISTORY_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
@@ -1682,6 +1684,7 @@ mod tests {
         let unconfigured_store = MaterializedViewStore::open(
             unconfigured_directory.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 sync_writes: false,
                 consumers: &[],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),

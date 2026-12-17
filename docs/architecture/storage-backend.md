@@ -735,8 +735,8 @@ failed write, on every rollback, and on every reconciliation.
 
 `MaterializedViewStore` holds explorer view rows, consumer cursors, coverage,
 and schema metadata, separate from the canonical and wallet stores.
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the container, and each
-consumer versions its own rows through `MaterializedViewConsumerSchema`.
+The schema in its [header file](#rocksdb-header-file) versions the container,
+and each consumer versions its own rows through `MaterializedViewConsumerSchema`.
 `zinder-explorer` reads it as a secondary. See the
 [materialized-view plane](materialized-view-plane.md).
 
@@ -971,7 +971,7 @@ the [metrics reference](../reference/metrics.md) lists them.
 
 ## Schema admission
 
-A canonical or wallet RocksDB open first reads the store's
+Every RocksDB open first reads the store's
 [header file](#rocksdb-header-file). Every open then validates the store before it returns a handle. Existing canonical and materialized-view stores use a bounded
 read-only probe before a primary opens for writes. Their secondaries validate
 through the bounded secondary handle. The open fails without changing anything when any of these
@@ -1048,15 +1048,11 @@ below 9 at open, before reading those records. Rebuild the canonical store, the
 wallet projection, and any Explorer materialized views on fresh storage. Capture
 new state bundles and edge snapshots after the rebuild.
 
-A materialized-view store with the wrong format returns
-`SchemaMismatch` and is left on disk unchanged.
-
 ### Header admission
 
-Canonical and wallet RocksDB stores use header admission: every build records
-a [header file](#rocksdb-header-file), and every open requires one before it
+Every RocksDB store uses header admission: every build records a [header file](#rocksdb-header-file), and every open requires one before it
 applies the checks in [Schema admission](#schema-admission).
-Materialized views and PostgreSQL schemas do not record a header yet, and
+PostgreSQL schemas do not record a header yet, and
 no release has an upgrade step or ships the `zinder migrate` command. For
 those, this section describes the planned 1.x behavior.
 
@@ -1607,15 +1603,16 @@ affect it.
 | Part | Bytes |
 | --- | --- |
 | Header | The encoded `StoreHeader`, `ZNDRSTHD` first. |
-| Rebuild | One byte: `1` while a wallet or view store's data is still being built, otherwise `0`. A canonical store always records `0`. |
+| Rebuild | One byte: `1` while a wallet's data is still being built or a view store is still being created, otherwise `0`. A canonical store always records `0`. |
 | Journal, only while a step is unfinished | The magic `ZNDRMJNL`; the step's source, target, and floor as big-endian u16s; its 32-byte checksum; its class, `0` for `blocking` or `1` for `online`; and a progress tag, `0` for unknown progress or `1` followed by the completed and total units as big-endian u64s. |
 | Checksum | SHA-256 of `zinder.store-header.file.v1\0` followed by the parts above. |
 
 Only the store's exclusive writer replaces the file, always whole: it syncs
 a temporary file, renames it, then syncs the directory. RocksDB's own lock
 does not exist until RocksDB opens the store, so a fresh build must own the
-directory another way before its first header: either it creates the
-directory and fails if one exists, or it holds a lock outside it. A reader
+directory another way before its first header: it creates the directory and
+fails if one exists, or it holds a lock outside it or on the directory
+itself. A reader
 sees the old record or the new one, and its parts always belong
 together. The writer follows four rules, so a crash never leaves changed
 data beside a record that does not mention the change:
@@ -1643,8 +1640,8 @@ never changed. A symbolic link whose target is missing is a read error, never
 an empty location, because the volume may only be unmounted. `CanonicalStoreError::is_transient_read_failure` says
 whether a bounded retry can help.
 
-An observation describes the header, not the database beside it. The
-canonical and wallet opens apply it as follows, through
+An observation describes the header, not the database beside it. Every
+RocksDB open applies it as follows, through
 `zinder_store::header_admission`:
 
 1. Read the file and apply the shared decision for the role. Anything but
@@ -1652,7 +1649,8 @@ canonical and wallet opens apply it as follows, through
    `CanonicalStoreError::SchemaNotAdmitted`, whose `awaits_schema_admission`
    is true only for a wait. The wallet store returns
    `RocksDbWalletError::StoreNotReady` while its build is unfinished, and
-   `SchemaAdmission` for a refusal.
+   `SchemaAdmission` for a refusal. The view store returns the same two
+   variants of `MaterializedViewStoreError`.
 2. Read the file again: a writer once it holds RocksDB's lock, and a
    secondary after its first catch-up and every later one. A different
    header refuses the open or the catch-up. A journal makes a secondary wait.
@@ -1688,6 +1686,11 @@ file, and the projector discards a wallet whose rebuild byte is set, even when
 a crash in between left a durable `READY` record. A discard removes the header
 file last, so an interrupted one can be repeated. It never removes a finished
 wallet, or a directory without a header.
+
+The view store's writer creates it in place, under a lock on the store
+directory. Its rebuild byte is set only until the empty container exists, so it
+never says how far the views are built
+([Materialized-view plane](materialized-view-plane.md#schema-versions)).
 
 #### Rebuild triggers and source evidence
 

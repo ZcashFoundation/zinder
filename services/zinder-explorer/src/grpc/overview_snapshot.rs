@@ -531,6 +531,7 @@ const fn clamp(requested: u32, default: u32, min: u32, max: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use zinder_core::Network;
 
     use tonic_types::ErrorDetails;
     use zinder_core::BlockHash;
@@ -823,7 +824,9 @@ mod tests {
             tempdir.path(),
             zinder_materialized_views::MaterializedViewStoreOptions {
                 rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
-                ..zinder_materialized_views::MaterializedViewStoreOptions::default()
+                ..zinder_materialized_views::MaterializedViewStoreOptions::new(
+                    Network::ZcashRegtest,
+                )
             },
         )?;
         let height = BlockHeight::new(7);

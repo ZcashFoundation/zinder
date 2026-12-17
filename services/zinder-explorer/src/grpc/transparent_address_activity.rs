@@ -733,6 +733,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[TRANSPARENT_ADDRESS_ACTIVITY_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,
@@ -788,6 +789,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[TRANSPARENT_ADDRESS_ACTIVITY_SCHEMA],
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
                 sync_writes: false,
@@ -893,6 +895,7 @@ mod tests {
         let store = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
+                network: Network::ZcashRegtest,
                 consumers: &[
                     TRANSPARENT_ADDRESS_ACTIVITY_SCHEMA,
                     TRANSPARENT_ADDRESS_RANKING_SCHEMA,

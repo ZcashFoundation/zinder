@@ -718,8 +718,9 @@ mod tests {
                     let schema_mismatch = Arc::clone(&schema_mismatch);
                     move || {
                         Some(if schema_mismatch.load(Ordering::SeqCst) {
-                            Err(MaterializedViewStoreError::SchemaMismatch {
-                                persisted: 1,
+                            Err(MaterializedViewStoreError::ConsumerSchemaMismatch {
+                                consumer: "block_summary",
+                                persisted: Some(1),
                                 running: 2,
                             })
                         } else {
@@ -823,7 +824,7 @@ mod tests {
             &mv_primary_path,
             MaterializedViewStoreOptions {
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         let mv_secondary = MaterializedViewStore::open_explorer_views_secondary(
@@ -832,7 +833,7 @@ mod tests {
             MaterializedViewStoreOptions {
                 sync_writes: false,
                 rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
-                ..MaterializedViewStoreOptions::default()
+                ..MaterializedViewStoreOptions::new(Network::ZcashRegtest)
             },
         )?;
         drop(mv_primary);
