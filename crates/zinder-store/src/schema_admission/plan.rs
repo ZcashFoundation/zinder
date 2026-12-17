@@ -29,9 +29,11 @@ pub enum StoreEngine {
     Postgres,
 }
 
-/// A quantity measured for one store, or `Unknown` when nobody measured it.
-/// Unknown serializes as `null`, never becomes zero, and never changes who
-/// performs a step.
+/// A quantity measured for one store, or `Unknown` when it is not known.
+///
+/// It is unknown when nobody measured it, or when a sum of measured bounds
+/// exceeds `u64::MAX`. Unknown serializes as `null`, never becomes zero,
+/// and never changes who performs a step.
 ///
 /// A measured value is an upper bound, so a sum of them is a conservative
 /// reservation: the most the measured work can need, never the least it
@@ -40,16 +42,22 @@ pub enum StoreEngine {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Estimate {
-    /// Not measured.
+    /// Not measured, or a sum of measured bounds that exceeds `u64::MAX`.
     Unknown,
     /// A measured upper bound, never a minimum.
     AtMost(u64),
 }
 
 impl Estimate {
+    /// The sum of two bounds, unknown when either is or when the sum
+    /// exceeds `u64::MAX`, because a saturated sum would understate the
+    /// bound. Reservations that must stay exact sum in `u128` instead.
     const fn plus(self, other: Self) -> Self {
         match (self, other) {
-            (Self::AtMost(left), Self::AtMost(right)) => Self::AtMost(left.saturating_add(right)),
+            (Self::AtMost(left), Self::AtMost(right)) => match left.checked_add(right) {
+                Some(sum) => Self::AtMost(sum),
+                None => Self::Unknown,
+            },
             (Self::Unknown, Self::Unknown | Self::AtMost(_)) | (Self::AtMost(_), Self::Unknown) => {
                 Self::Unknown
             }
@@ -523,8 +531,9 @@ impl UpgradePlan {
     }
 
     /// Returns the conservative reservation for the whole plan: the sum of
-    /// every step's upper bound, unknown if any step's is. The plan may
-    /// consume less.
+    /// every step's upper bound, unknown if any step's is or if the sum
+    /// exceeds `u64::MAX`. The plan may consume less. The actor's own
+    /// reservation stays exact past `u64::MAX`.
     #[must_use]
     pub fn space_bytes(&self) -> Estimate {
         self.steps.iter().fold(Estimate::AtMost(0), |total, step| {

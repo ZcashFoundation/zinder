@@ -6,10 +6,11 @@
 
 use zinder_postgres::{canonical_schema_support, inspect_canonical_store};
 use zinder_store::schema_admission::{
-    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, HeaderDefect,
-    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildState,
-    RefusalReason, Remedy, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork,
-    StepProgress, StoreContents, StoreEngine, StoreIdentity, StoreObservation,
+    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
+    HeaderDefect, JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode,
+    RebuildState, RefusalReason, Remedy, SchemaAssessment, SchemaSupport, SchemaVersion,
+    SchemaWork, StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreIdentity,
+    StoreObservation,
 };
 
 use std::fmt::Write as _;
@@ -50,6 +51,7 @@ const OWNER_TABLES: &str = "CREATE SCHEMA {schema};
         to_schema INT4,
         compat_floor INT4,
         step_checksum BYTEA,
+        step_compatibility TEXT DEFAULT 'blocking',
         completed_units INT8,
         total_units INT8,
         started_at TIMESTAMPTZ DEFAULT now(),
@@ -100,6 +102,20 @@ impl PostgresTestEnv {
             "INSERT INTO {{schema}}.schema_migrations \
              (from_schema, to_schema, compat_floor, step_checksum, finished_at) \
              VALUES ({from}, {to}, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), {finished_at})"
+        ))
+        .await
+    }
+
+    /// Records one step from 1 to 2 whose compatibility class is the raw SQL
+    /// value `class`.
+    async fn record_classed(&self, floor: i32, class: &str, finished: bool) -> Result<()> {
+        let finished_at = if finished { "now()" } else { "NULL" };
+        self.execute_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
+              finished_at) \
+             VALUES (1, 2, {floor}, decode('{STEP_CHECKSUM_HEX}', 'hex'), {class}, \
+                     {finished_at})"
         ))
         .await
     }
@@ -235,12 +251,12 @@ fn canonical_header(schema: u16, floor: u16) -> Result<StoreHeader> {
 /// Asserts the ledger beside a valid canonical header is unreadable, which
 /// refuses every role with the journal recovery remedy.
 fn assert_unreadable_ledger(
-    observation: StoreObservation,
+    observation: &StoreObservation,
     header: StoreHeader,
     case: &str,
 ) -> Result<()> {
     assert_eq!(
-        observation,
+        *observation,
         StoreObservation::new(StoreContents::Header(header)).with_journal(JournalState::Unreadable),
         "{case}"
     );
@@ -258,8 +274,8 @@ fn assert_unreadable_ledger(
     Ok(())
 }
 
-fn assess(support: SchemaSupport, observation: StoreObservation) -> SchemaAssessment {
-    AdmissionContext::new(support, NETWORK).assess(observation)
+fn assess(support: SchemaSupport, observation: &StoreObservation) -> SchemaAssessment {
+    AdmissionContext::new(support, NETWORK).assess(*observation)
 }
 
 fn refusal_remedy(assessment: &SchemaAssessment) -> Option<Remedy> {
@@ -285,7 +301,7 @@ async fn a_missing_or_empty_schema_is_a_fresh_destination_only_the_owner_provisi
         StoreObservation::new(StoreContents::Empty)
     );
 
-    let assessment = assess(canonical_schema_support(), missing);
+    let assessment = assess(canonical_schema_support(), &missing);
     assert_eq!(assessment.code(), Some(ReasonCode::StoreUninitialized));
     assert_eq!(
         assessment.disposition(AdmissionRole::Writer),
@@ -331,7 +347,7 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
         observation,
         StoreObservation::new(StoreContents::PreBaseline)
     );
-    let assessment = assess(canonical_schema_support(), observation);
+    let assessment = assess(canonical_schema_support(), &observation);
     assert_eq!(assessment.code(), Some(ReasonCode::RebuildRequired));
     assert_eq!(
         refusal_remedy(&assessment),
@@ -393,7 +409,7 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
             "{case}"
         );
         assert_eq!(
-            refusal_remedy(&assess(canonical_schema_support(), observation)),
+            refusal_remedy(&assess(canonical_schema_support(), &observation)),
             Some(Remedy::RebuildOnFreshPath),
             "{case}"
         );
@@ -426,7 +442,7 @@ async fn assert_missing_beside_zero_x(env: &PostgresTestEnv) -> Result<()> {
     ];
     for (case, create, drop, journal) in missing {
         env.execute_sql(&create).await?;
-        assert_missing_header(env.inspect_unchanged().await?, journal, case)?;
+        assert_missing_header(&env.inspect_unchanged().await?, journal, case)?;
         env.execute_sql(drop).await?;
     }
     Ok(())
@@ -490,7 +506,7 @@ async fn unknown_and_incomplete_schemas_are_refused_without_mutation() -> Result
             StoreObservation::new(StoreContents::Unrecognized),
             "{slug}"
         );
-        let assessment = assess(canonical_schema_support(), observation);
+        let assessment = assess(canonical_schema_support(), &observation);
         assert_eq!(
             assessment.code(),
             Some(ReasonCode::RebuildRequired),
@@ -533,6 +549,7 @@ const LEDGER_ONLY: &str = "CREATE SCHEMA {schema};
         to_schema INT4,
         compat_floor INT4,
         step_checksum BYTEA,
+        step_compatibility TEXT DEFAULT 'blocking',
         completed_units INT8,
         total_units INT8,
         started_at TIMESTAMPTZ DEFAULT now(),
@@ -563,12 +580,12 @@ fn missing_header_status(journal_state: &str) -> String {
 /// with the exact status, and refused by every role but the inspector with
 /// a rebuild on a fresh path.
 fn assert_missing_header(
-    observation: StoreObservation,
+    observation: &StoreObservation,
     journal: JournalState,
     case: &str,
 ) -> Result<()> {
     assert_eq!(
-        observation,
+        *observation,
         StoreObservation::new(MISSING_HEADER).with_journal(journal),
         "{case}"
     );
@@ -649,7 +666,7 @@ async fn a_one_x_store_without_its_header_row_is_missing_its_header() -> Result<
             for sql in fixture {
                 env.execute_sql(sql).await?;
             }
-            assert_missing_header(env.inspect_unchanged().await?, journal, case)
+            assert_missing_header(&env.inspect_unchanged().await?, journal, case)
         }
         .await;
         env.cleanup().await?;
@@ -725,7 +742,7 @@ async fn a_missing_header_needs_no_ledger_grant() -> Result<()> {
         let observation = inspect_through_both(&config).await?;
         assert_eq!(env.fingerprint().await?, before, "empty header");
         assert_eq!(env.inspect().await?, observation, "empty header: owner");
-        assert_missing_header(observation, JournalState::Unreadable, "empty header")?;
+        assert_missing_header(&observation, JournalState::Unreadable, "empty header")?;
 
         // The header table's grant is still required to see it is empty.
         env.execute_sql(&format!(
@@ -739,7 +756,7 @@ async fn a_missing_header_needs_no_ledger_grant() -> Result<()> {
         let observation = inspect_through_both(&config).await?;
         assert_eq!(env.fingerprint().await?, before, "ledger only");
         assert_eq!(env.inspect().await?, observation, "ledger only: owner");
-        assert_missing_header(observation, JournalState::Unreadable, "ledger only")
+        assert_missing_header(&observation, JournalState::Unreadable, "ledger only")
     }
     .await;
     env.execute_sql("DROP SCHEMA IF EXISTS {schema} CASCADE")
@@ -1140,7 +1157,7 @@ async fn assert_defective_rows(
             row.observation(JournalState::Unreadable)?,
             "({case})"
         );
-        let assessment = assess(canonical_schema_support(), observation);
+        let assessment = assess(canonical_schema_support(), &observation);
         assert_eq!(assessment.code(), Some(code), "({case})");
         assert_eq!(
             assessment.disposition(AdmissionRole::Inspector),
@@ -1299,7 +1316,7 @@ async fn a_defective_header_reports_the_ledger_beside_it_without_reading_it() ->
                 .with_journal(journal),
                 "{case}"
             );
-            let assessment = assess(canonical_schema_support(), observation);
+            let assessment = assess(canonical_schema_support(), &observation);
             assert_eq!(
                 serde_json::to_string(&assessment)?,
                 defective_header_status(journal_state),
@@ -1351,7 +1368,7 @@ async fn a_defective_header_needs_no_ledger_grant() -> Result<()> {
                     row.observation(JournalState::Unreadable)?,
                     "({case})"
                 );
-                let assessment = assess(canonical_schema_support(), observation);
+                let assessment = assess(canonical_schema_support(), &observation);
                 assert_eq!(assessment.code(), Some(code), "({case})");
             }
         }
@@ -1381,7 +1398,7 @@ async fn identity_and_network_are_checked_before_the_journal_and_the_floor() -> 
     env.provision_header("wallet", regtest_name(), 9, 9).await?;
     env.record_step(9, 10, 9, false).await?;
     env.record_step(9, 11, 9, false).await?;
-    let assessment = assess(canonical_schema_support(), env.inspect_unchanged().await?);
+    let assessment = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
     assert_eq!(assessment.code(), Some(ReasonCode::StoreIdentityMismatch));
     assert_eq!(refusal_remedy(&assessment), Some(Remedy::CheckStorePath));
     env.cleanup().await?;
@@ -1391,7 +1408,7 @@ async fn identity_and_network_are_checked_before_the_journal_and_the_floor() -> 
         .await?;
     env.record_step(9, 10, 9, false).await?;
     env.record_step(9, 11, 9, false).await?;
-    let assessment = assess(canonical_schema_support(), env.inspect_unchanged().await?);
+    let assessment = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
     assert_eq!(
         assessment.code(),
         Some(ReasonCode::ChainEpochNetworkMismatch)
@@ -1428,7 +1445,7 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
         observation,
         StoreObservation::new(StoreContents::Header(wallet))
     );
-    let assessment = assess(canonical_schema_support(), observation);
+    let assessment = assess(canonical_schema_support(), &observation);
     assert_eq!(assessment.code(), Some(ReasonCode::StoreIdentityMismatch));
     assert_eq!(refusal_remedy(&assessment), Some(Remedy::CheckStorePath));
     env.cleanup().await?;
@@ -1441,7 +1458,7 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
         "INSERT INTO {schema}.store_header VALUES ('canonical', 'zcash-mainnet', 1, 1)",
     )
     .await?;
-    let assessment = assess(canonical_schema_support(), env.inspect_unchanged().await?);
+    let assessment = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
     assert_eq!(
         assessment.code(),
         Some(ReasonCode::ChainEpochNetworkMismatch)
@@ -1470,7 +1487,7 @@ async fn a_header_without_the_canonical_ledger_keeps_identity_and_network_first(
             env.execute_sql(ledger).await?;
         }
         assert_unreadable_ledger(
-            env.inspect_unchanged().await?,
+            &env.inspect_unchanged().await?,
             canonical_header(1, 1)?,
             case,
         )?;
@@ -1495,7 +1512,7 @@ async fn a_valid_multi_step_history_opens_and_its_next_step_resumes() -> Result<
         observation,
         StoreObservation::new(StoreContents::Header(canonical_header(3, 2)?))
     );
-    let pending = assess(schema_four_support()?, observation);
+    let pending = assess(schema_four_support()?, &observation);
     assert!(matches!(
         pending.decision(),
         AdmissionDecision::Pending { work: SchemaWork::Upgrade(plan), .. }
@@ -1515,7 +1532,7 @@ async fn a_valid_multi_step_history_opens_and_its_next_step_resumes() -> Result<
             .with_journal(JournalState::Recorded(journal))
             .with_rebuild(RebuildState::Absent)
     );
-    let resumed = assess(schema_four_support()?, observation);
+    let resumed = assess(schema_four_support()?, &observation);
     assert!(matches!(
         resumed.decision(),
         AdmissionDecision::Pending { work: SchemaWork::Upgrade(plan), .. }
@@ -1622,7 +1639,7 @@ async fn a_malformed_finished_or_unfinished_ledger_is_unreadable() -> Result<()>
             env.record_raw(&row).await?;
         }
         assert_unreadable_ledger(
-            env.inspect_unchanged().await?,
+            &env.inspect_unchanged().await?,
             canonical_header(2, 1)?,
             case,
         )?;
@@ -1650,7 +1667,7 @@ async fn progress_is_a_null_pair_or_a_positive_total_never_zero_of_zero() -> Res
         ))
         .await?;
         assert_unreadable_ledger(
-            env.inspect_unchanged().await?,
+            &env.inspect_unchanged().await?,
             canonical_header(2, 1)?,
             case,
         )?;
@@ -1715,7 +1732,7 @@ async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsiste
             env.record_step(*from, *to, *floor, true).await?;
         }
         assert_unreadable_ledger(
-            env.inspect_unchanged().await?,
+            &env.inspect_unchanged().await?,
             canonical_header(4, 1)?,
             case,
         )?;
@@ -1735,7 +1752,7 @@ async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsiste
         StoreObservation::new(StoreContents::Header(canonical_header(2, 1)?))
             .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
     );
-    let refused = assess(schema_four_support()?, observation);
+    let refused = assess(schema_four_support()?, &observation);
     assert!(matches!(
         refused.decision(),
         AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
@@ -1745,6 +1762,280 @@ async fn a_broken_finished_chain_is_unreadable_and_a_repeated_step_is_inconsiste
     ));
     assert_eq!(refusal_remedy(&refused), Some(Remedy::RecoverJournal));
     env.cleanup().await
+}
+
+/// A binary at schema 2 whose one step from the baseline is declared
+/// online, keeping the floor at 1.
+fn online_schema_two_support() -> Result<SchemaSupport> {
+    let (one, two) = (schema_version(1)?, schema_version(2)?);
+    let step = MigrationStep::new(one, two, one, STEP_CHECKSUM)
+        .ok_or_else(|| eyre!("invalid step"))?
+        .with_compatibility(StepCompatibility::Online);
+    SchemaSupport::new(
+        StoreEngine::Postgres,
+        StoreIdentity::Canonical,
+        two,
+        one,
+        vec![step],
+    )
+    .ok_or_else(|| eyre!("invalid support"))
+}
+
+/// Requires `assessment` to refuse the recorded step as a mismatch with
+/// this binary's own step from the same source.
+fn assert_step_mismatch(assessment: &SchemaAssessment, case: &str) {
+    assert!(
+        matches!(
+            assessment.decision(),
+            AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                cause: JournalConflict::StepMismatch,
+                ..
+            })
+        ),
+        "{case}"
+    );
+}
+
+/// The baseline reader's admission to a canonical store at schema 1, which
+/// the ledger holds no step for yet.
+async fn admitted_at_schema_one(env: &PostgresTestEnv) -> Result<AdmittedSchema> {
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    let assessment = assess(canonical_schema_support(), &env.inspect().await?);
+    if let Disposition::Open(admitted) = assessment.disposition(AdmissionRole::Reader) {
+        Ok(admitted)
+    } else {
+        Err(eyre!("the baseline reader did not open schema 1"))
+    }
+}
+
+/// The ledger records each step's compatibility class, so an older reader
+/// already serving the step's source keeps serving through an online step
+/// while new opens wait, and a blocking step stops it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_older_serving_reader_continues_only_through_a_recorded_online_step() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_online_step").await?;
+    let outcome = async {
+        let admitted = admitted_at_schema_one(&env).await?;
+        env.record_classed(1, "'online'", false).await?;
+        let observation = env.inspect_unchanged().await?;
+        let online = recorded_step(1, 2, 1)?.with_compatibility(StepCompatibility::Online);
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+                .with_journal(JournalState::Recorded(online))
+                .with_rebuild(RebuildState::Absent)
+        );
+        let older = assess(canonical_schema_support(), &observation);
+        assert!(matches!(
+            older.decision(),
+            AdmissionDecision::AwaitingRecordedStep { .. }
+        ));
+        assert_eq!(
+            older.serving_reader_disposition(admitted),
+            Disposition::Open(admitted)
+        );
+        assert_eq!(
+            older.disposition(AdmissionRole::Reader),
+            Disposition::Wait(ReasonCode::MigrationInProgress)
+        );
+        // The release that declares the step online resumes it; one that
+        // declares it blocking refuses the recorded class as a mismatch.
+        assert!(matches!(
+            assess(online_schema_two_support()?, &observation).decision(),
+            AdmissionDecision::Pending { work: SchemaWork::Upgrade(plan), .. }
+                if plan.resumes() == Some(online)
+        ));
+        assert_step_mismatch(
+            &assess(schema_two_support()?, &observation),
+            "declared blocking",
+        );
+
+        // A blocking step stops the serving reader too.
+        env.execute_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'blocking'")
+            .await?;
+        let blocking = env.inspect_unchanged().await?;
+        assert_eq!(
+            assess(canonical_schema_support(), &blocking).serving_reader_disposition(admitted),
+            Disposition::Wait(ReasonCode::MigrationInProgress)
+        );
+        assert_step_mismatch(
+            &assess(online_schema_two_support()?, &blocking),
+            "recorded blocking",
+        );
+        Ok(())
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+/// A checksum binds the declaring release; a raised floor binds every role.
+///
+/// An older reader cannot check a recorded online step's checksum, so it
+/// keeps serving, but the release that declares the step refuses another
+/// checksum. An online step that raises the floor contradicts its own
+/// class, so no role continues through it.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn an_online_checksum_binds_its_release_and_a_raised_floor_binds_every_role() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_online_conflict").await?;
+    let outcome = async {
+        let admitted = admitted_at_schema_one(&env).await?;
+        env.execute_sql(
+            "INSERT INTO {schema}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 2, 1, decode(repeat('a5', 32), 'hex'), 'online')",
+        )
+        .await?;
+        let foreign = env.inspect_unchanged().await?;
+        assert_eq!(
+            assess(canonical_schema_support(), &foreign).serving_reader_disposition(admitted),
+            Disposition::Open(admitted)
+        );
+        assert_step_mismatch(
+            &assess(online_schema_two_support()?, &foreign),
+            "another checksum",
+        );
+
+        env.execute_sql("UPDATE {schema}.schema_migrations SET compat_floor = 2")
+            .await?;
+        let raising = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
+        assert!(matches!(
+            raising.decision(),
+            AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
+                cause: JournalConflict::InconsistentWithHeader,
+                ..
+            })
+        ));
+        assert_eq!(refusal_remedy(&raising), Some(Remedy::RecoverJournal));
+        assert!(matches!(
+            raising.serving_reader_disposition(admitted),
+            Disposition::Refuse(_)
+        ));
+        Ok(())
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+/// The class is part of the frozen ledger: a missing column, a null, or a
+/// value other than `blocking` or `online` is never read as blocking.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_missing_or_unknown_step_class_is_unreadable() -> Result<()> {
+    let invalid = [
+        "NULL",
+        "''",
+        "'Online'",
+        "'online '",
+        "'contract'",
+        "'online' || repeat('x', 1048576)",
+    ];
+    for (index, class) in invalid.iter().enumerate() {
+        for (finished, header) in [(false, (1, 1)), (true, (2, 1))] {
+            let env = PostgresTestEnv::setup(&format!("inspect_class_{index}_{finished}")).await?;
+            let outcome = async {
+                env.provision_header("canonical", regtest_name(), header.0, header.1)
+                    .await?;
+                env.record_classed(1, class, finished).await?;
+                let case = format!("class {class}, finished {finished}");
+                let header = canonical_header(header.0.try_into()?, header.1.try_into()?)?;
+                assert_unreadable_ledger(&env.inspect_unchanged().await?, header, &case)
+            }
+            .await;
+            env.cleanup().await?;
+            outcome?;
+        }
+    }
+
+    // A ledger without the column lacks the frozen shape.
+    let env = PostgresTestEnv::setup("inspect_class_column").await?;
+    let outcome = async {
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.execute_sql("ALTER TABLE {schema}.schema_migrations DROP COLUMN step_compatibility")
+            .await?;
+        assert_unreadable_ledger(
+            &env.inspect_unchanged().await?,
+            canonical_header(1, 1)?,
+            "no class column",
+        )
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+/// A finished online step kept the floor it ran on, so finished history
+/// holds online steps to the same rule as declarations.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn finished_online_steps_keep_the_floor_they_ran_on() -> Result<()> {
+    type ClassedChain = &'static [(i32, i32, i32, &'static str)];
+    let consistent: [(&str, (u16, u16), ClassedChain); 2] = [
+        (
+            "online after blocking",
+            (3, 1),
+            &[(1, 2, 1, "blocking"), (2, 3, 1, "online")],
+        ),
+        ("first online", (3, 2), &[(2, 3, 2, "online")]),
+    ];
+    let contradictory: [(&str, (u16, u16), ClassedChain); 2] = [
+        (
+            "online raises its predecessor's floor",
+            (3, 2),
+            &[(1, 2, 1, "blocking"), (2, 3, 2, "online")],
+        ),
+        (
+            "first online floor above its source",
+            (3, 3),
+            &[(2, 3, 3, "online")],
+        ),
+    ];
+    for (index, (case, (schema, floor), chain)) in
+        consistent.iter().chain(contradictory.iter()).enumerate()
+    {
+        let env = PostgresTestEnv::setup(&format!("inspect_online_history_{index}")).await?;
+        let outcome = async {
+            env.provision_header(
+                "canonical",
+                regtest_name(),
+                i32::from(*schema),
+                i32::from(*floor),
+            )
+            .await?;
+            for (from, to, step_floor, class) in *chain {
+                env.execute_sql(&format!(
+                    "INSERT INTO {{schema}}.schema_migrations \
+                     (from_schema, to_schema, compat_floor, step_checksum, \
+                      step_compatibility, finished_at) \
+                     VALUES ({from}, {to}, {step_floor}, \
+                             decode('{STEP_CHECKSUM_HEX}', 'hex'), '{class}', now())"
+                ))
+                .await?;
+            }
+            env.inspect_unchanged().await
+        }
+        .await;
+        env.cleanup().await?;
+        let observation = outcome?;
+        let header = canonical_header(*schema, *floor)?;
+        if index < consistent.len() {
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::Header(header))
+                    .with_journal(JournalState::Absent)
+                    .with_rebuild(RebuildState::Absent),
+                "{case}"
+            );
+        } else {
+            assert_unreadable_ledger(&observation, header, case)?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1784,7 +2075,7 @@ async fn a_lone_unfinished_step_that_skips_a_schema_is_refused() -> Result<()> {
         schema_two_support()?,
         schema_four_support()?,
     ] {
-        let refused = assess(support, observation);
+        let refused = assess(support, &observation);
         assert!(matches!(
             refused.decision(),
             AdmissionDecision::Refused(RefusalReason::MigrationInProgress {
@@ -1806,14 +2097,14 @@ async fn an_older_store_needs_the_owner_and_names_the_command_only_without_a_job
     let observation = env.inspect_unchanged().await?;
 
     // The baseline binary opens it and names no owner.
-    let baseline = assess(canonical_schema_support(), observation);
+    let baseline = assess(canonical_schema_support(), &observation);
     assert!(matches!(baseline.decision(), AdmissionDecision::Open(_)));
     assert!(matches!(
         baseline.disposition(AdmissionRole::Writer),
         Disposition::Open(_)
     ));
 
-    let without_job = assess(schema_two_support()?, observation);
+    let without_job = assess(schema_two_support()?, &observation);
     assert_eq!(without_job.code(), Some(ReasonCode::MigrationRequired));
     let AdmissionDecision::Pending { actor, work } = without_job.decision() else {
         return Err(eyre!("expected pending owner work"));
@@ -1849,7 +2140,7 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
     env.execute_sql("UPDATE {schema}.schema_migrations SET completed_units = 3, total_units = 8")
         .await?;
     let observation = env.inspect_unchanged().await?;
-    let resumed = assess(schema_two_support()?, observation);
+    let resumed = assess(schema_two_support()?, &observation);
     assert_eq!(resumed.code(), Some(ReasonCode::MigrationInProgress));
     assert!(matches!(
         resumed.decision(),
@@ -1863,7 +2154,7 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
     );
 
     // The baseline binary cannot run the step, but it admits the result.
-    let baseline = assess(canonical_schema_support(), observation);
+    let baseline = assess(canonical_schema_support(), &observation);
     assert_eq!(baseline.code(), Some(ReasonCode::MigrationInProgress));
     assert!(matches!(
         baseline.decision(),
@@ -1886,7 +2177,7 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
         ))
         .with_journal(JournalState::Unreadable)
     );
-    let refused = assess(schema_two_support()?, observation);
+    let refused = assess(schema_two_support()?, &observation);
     assert_eq!(refused.code(), Some(ReasonCode::MigrationInProgress));
     assert_eq!(refusal_remedy(&refused), Some(Remedy::RecoverJournal));
     env.cleanup().await?;
@@ -1898,7 +2189,7 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
     env.execute_sql("ALTER TABLE {schema}.schema_migrations DROP COLUMN step_checksum")
         .await?;
     let observation = env.inspect_unchanged().await?;
-    let refused = assess(schema_two_support()?, observation);
+    let refused = assess(schema_two_support()?, &observation);
     assert_eq!(refused.code(), Some(ReasonCode::MigrationInProgress));
     assert_eq!(refusal_remedy(&refused), Some(Remedy::RecoverJournal));
     env.cleanup().await?;
@@ -1910,7 +2201,7 @@ async fn an_unfinished_ledger_step_fences_every_open() -> Result<()> {
     env.record_step(1, 2, 1, true).await?;
     let observation = env.inspect_unchanged().await?;
     assert!(matches!(
-        assess(schema_two_support()?, observation).decision(),
+        assess(schema_two_support()?, &observation).decision(),
         AdmissionDecision::Open(_)
     ));
     env.cleanup().await
@@ -1922,7 +2213,7 @@ async fn a_floor_above_the_binary_is_refused() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_newer").await?;
     env.provision_header("canonical", regtest_name(), 3, 2)
         .await?;
-    let assessment = assess(canonical_schema_support(), env.inspect_unchanged().await?);
+    let assessment = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
     assert_eq!(assessment.code(), Some(ReasonCode::StoreNewerThanBinary));
     assert_eq!(
         refusal_remedy(&assessment),
@@ -1949,7 +2240,7 @@ async fn a_compatible_newer_store_opens_and_keeps_its_additions() -> Result<()> 
          INSERT INTO {schema}.added_in_schema_two VALUES (7);",
     )
     .await?;
-    let assessment = assess(canonical_schema_support(), env.inspect_unchanged().await?);
+    let assessment = assess(canonical_schema_support(), &env.inspect_unchanged().await?);
     let AdmissionDecision::Open(admitted) = assessment.decision() else {
         return Err(eyre!("expected an open store"));
     };
@@ -2003,7 +2294,7 @@ async fn inspect_as(env: &PostgresTestEnv, role: &str, pass: &str) -> Result<()>
     let before = env.fingerprint().await?;
     let observation = inspect_canonical_store(&config).await?;
     assert!(matches!(
-        assess(canonical_schema_support(), observation).decision(),
+        assess(canonical_schema_support(), &observation).decision(),
         AdmissionDecision::Open(_)
     ));
     // The pooled probe reports the same observation, reusing its connections.
@@ -2654,8 +2945,8 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
     const HEADER_COLUMNS: &str =
         "(id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4)";
     const LEDGER_COLUMNS: &str = "(from_schema INT4, to_schema INT4, compat_floor INT4, \
-         step_checksum BYTEA, completed_units INT8, total_units INT8, \
-         started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)";
+         step_checksum BYTEA, step_compatibility TEXT DEFAULT 'blocking', \
+         completed_units INT8, total_units INT8, started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)";
     let regtest = regtest_name();
     let header_row = format!("(1, 'canonical', '{regtest}', 1, 1)");
     let unfinished = format!("(1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'))");
@@ -2729,9 +3020,111 @@ async fn partitioned_or_inherited_metadata_tables_are_refused() -> Result<()> {
         env.execute_sql(&sql).await?;
         let observation = env.inspect_unchanged().await;
         env.cleanup().await?;
-        assert_unreadable_ledger(observation?, canonical_header(1, 1)?, case)?;
+        assert_unreadable_ledger(&observation?, canonical_header(1, 1)?, case)?;
     }
     Ok(())
+}
+
+/// Neither metadata table proves a 1.x store or a finished history when it
+/// is `UNLOGGED`.
+///
+/// PostgreSQL empties an unlogged table after a crash, while a logged one
+/// keeps its rows. An unlogged header could vanish beside its store, and an
+/// unlogged ledger could lose an unfinished step while the header stays.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn unlogged_metadata_tables_never_open() -> Result<()> {
+    let unlogged_header = "ALTER TABLE {schema}.store_header SET UNLOGGED";
+    let unlogged_ledger = "ALTER TABLE {schema}.schema_migrations SET UNLOGGED";
+    let header = canonical_header(1, 1)?;
+
+    // An unlogged header table lacks the frozen shape, ahead of any ledger.
+    for (case, ledger) in [
+        ("unlogged header", None),
+        ("unlogged header and ledger", Some(unlogged_ledger)),
+    ] {
+        let env = PostgresTestEnv::setup("inspect_unlogged_header").await?;
+        let observation = async {
+            env.provision_header("canonical", regtest_name(), 1, 1)
+                .await?;
+            env.execute_sql(unlogged_header).await?;
+            if let Some(ledger) = ledger {
+                env.execute_sql(ledger).await?;
+            }
+            env.inspect_unchanged().await
+        }
+        .await;
+        env.cleanup().await?;
+        let observation = observation?;
+        assert_eq!(
+            observation,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "{case}"
+        );
+        for role in [AdmissionRole::Reader, AdmissionRole::Writer] {
+            assert!(
+                matches!(
+                    assess(canonical_schema_support(), &observation).disposition(role),
+                    Disposition::Refuse(_)
+                ),
+                "{case} {role:?}"
+            );
+        }
+    }
+
+    // An empty unlogged ledger beside a canonical header cannot show that
+    // no step is unfinished, so no role opens the store.
+    let env = PostgresTestEnv::setup("inspect_unlogged_ledger").await?;
+    let observation = async {
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.execute_sql(unlogged_ledger).await?;
+        env.inspect_unchanged().await
+    }
+    .await;
+    env.cleanup().await?;
+    let observation = observation?;
+    assert_unreadable_ledger(&observation, header, "empty unlogged ledger")?;
+    for role in [AdmissionRole::Reader, AdmissionRole::Writer] {
+        assert!(
+            matches!(
+                assess(canonical_schema_support(), &observation).disposition(role),
+                Disposition::Refuse(_)
+            ),
+            "empty unlogged ledger {role:?}"
+        );
+    }
+
+    // Without a header, an unlogged ledger proves no 1.x store; beside a
+    // missing header it is still reported, never read.
+    let env = PostgresTestEnv::setup("inspect_unlogged_ledger_only").await?;
+    let outcome = async {
+        env.execute_sql(LEDGER_ONLY).await?;
+        env.execute_sql(unlogged_ledger).await?;
+        assert_eq!(
+            env.inspect_unchanged().await?,
+            StoreObservation::new(StoreContents::Unrecognized),
+            "unlogged ledger only"
+        );
+        env.execute_sql(HEADER_ONLY).await?;
+        assert_missing_header(
+            &env.inspect_unchanged().await?,
+            JournalState::Unreadable,
+            "empty header beside an unlogged ledger",
+        )
+    }
+    .await;
+    env.cleanup().await?;
+    outcome?;
+
+    // A ledger made unlogged after the snapshot is rewritten, so the attempt
+    // is read again and sees the unlogged ledger.
+    let env = PostgresTestEnv::setup("inspect_unlogged_after_snapshot").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    let observation = inspect_during(&env, unlogged_ledger, "schema_migrations").await;
+    env.cleanup().await?;
+    assert_unreadable_ledger(&observation?, header, "ledger made unlogged")
 }
 
 #[tokio::test]
@@ -2799,7 +3192,7 @@ async fn a_read_column_must_be_stored_and_other_columns_may_be_computed() -> Res
                 StoreObservation::new(StoreContents::Unrecognized),
                 "{case}"
             ),
-            "virtual ledger column" => assert_unreadable_ledger(observation, header, case)?,
+            "virtual ledger column" => assert_unreadable_ledger(&observation, header, case)?,
             // The step ended at the header's schema, so the store opens.
             _ => assert_eq!(
                 observation,

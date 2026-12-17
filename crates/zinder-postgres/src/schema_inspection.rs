@@ -36,21 +36,45 @@
 //! a table rewrite, a rename or retype of the table or a column, a dropped
 //! column or table, and a changed generation expression. Inspection then
 //! confirms against the current catalog that the name leads to that OID
-//! with that storage and those columns. After the read, the transaction must
-//! hold relation locks only on the tables it has confirmed and on catalogs,
-//! which proves that the read's own name lookup found the same table, even
-//! when it returned no row. A read that fails with an error the relation it
-//! read could cause, such as a value that does not convert or a denied
-//! grant, is a change only when the current catalog confirms that the
-//! snapshot's table no longer has its schema and name. A name swapped back
-//! first, or a check that fails itself, leaves the read's own error. A
-//! change fails the attempt with a retryable serialization failure,
-//! never an empty ledger or a mixed observation, and so does a schema the
-//! snapshot lists that was dropped or renamed since, never a denied grant.
+//! with that storage and those columns. Renaming a schema takes no lock on
+//! the tables in it, so a schema renamed after that check can still lead the
+//! name to another table. After every read that completes, inspection
+//! therefore proves which table the read's own name lookup found: the
+//! transaction must hold relation locks only on the tables it has confirmed
+//! and on catalogs. That proof is its own statement, so it holds whatever
+//! plan the read got, and it fails the attempt even when the read returned
+//! no row. The read also carries the proof inside itself, as a subquery in
+//! its `WHERE` clause that refers to nothing the read scans, so that no row
+//! of another table is read. PostgreSQL does not promise where it runs such
+//! a subquery; on PostgreSQL 17 and 18 the planner runs it in these
+//! single-table reads as a one-time filter above the scan, before the scan
+//! begins, so another table's scan never starts and none of the read's
+//! casts or functions runs over its rows. Inspection's result does not
+//! depend on that placement. A read that fails with an error the relation
+//! it read could cause, such as a missing cast, a value planning cannot
+//! convert, or a denied grant, is a change only when the current catalog
+//! confirms that the snapshot's table no longer has its schema and name. A
+//! name swapped back first, or a check that fails itself, leaves the read's
+//! own error. A change fails the attempt with a retryable serialization
+//! failure, never an empty ledger or a mixed observation, and so does a
+//! schema the snapshot lists that was dropped or renamed since, never a
+//! denied grant.
 //! A read column must be stored: a PostgreSQL 18 virtual generated column is
 //! computed on every read from an expression that can change without
 //! changing anything a lock check sees, so a metadata table that reads one
 //! is not recognized.
+//!
+//! Neither proof can run before PostgreSQL parses and plans the read, which
+//! both work on whatever relation the name leads to at that moment, and SQL
+//! has no way to read a table by its OID. Parsing resolves the casts and
+//! functions the read names against that relation's column types without
+//! running them. Planning expands a view's definition and simplifies any of
+//! its expressions, or a partial index's predicate, whose arguments are all
+//! constants, which can call a function its owner declared immutable and
+//! can fail a built-in conversion of a view's constant. Only the owner of
+//! the store's schema, or a superuser, can rename it and lead the name
+//! elsewhere, so inspection trusts them: the proofs reject what such a swap
+//! leads the read to, but cannot undo what parsing and planning ran.
 //!
 //! Each lock is taken on its own, header first, and held until the
 //! transaction ends. A transaction that holds `ACCESS EXCLUSIVE` on a table
@@ -63,11 +87,12 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
     HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion,
-    StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
+    StoreObservation,
 };
 
 use crate::PostgresStoreError;
-use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool};
+use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool, ReadDeadline};
 use crate::schema::validate_schema_name;
 
 const OPERATION: &str = "inspecting postgres canonical schema admission";
@@ -100,6 +125,7 @@ const LEDGER_COLUMNS: &[(&str, &str)] = &[
     ("to_schema", "integer"),
     ("compat_floor", "integer"),
     ("step_checksum", "bytea"),
+    ("step_compatibility", "text"),
     ("completed_units", "bigint"),
     ("total_units", "bigint"),
     ("finished_at", "timestamp with time zone"),
@@ -124,6 +150,10 @@ const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
 /// The longest header text inspection reads. Every known identity and network
 /// name is shorter, so a longer value still decodes as unknown.
 const HEADER_TEXT_LIMIT: i32 = 64;
+
+/// The longest step class inspection reads. Every known class is shorter,
+/// so a longer value still decodes as unknown.
+const STEP_CLASS_TEXT_LIMIT: i32 = 16;
 
 /// The schema support of this binary's PostgreSQL canonical store: the 1.x
 /// baseline, with no upgrade steps.
@@ -157,11 +187,14 @@ pub fn canonical_schema_support() -> SchemaSupport {
 /// Inspection retries none of these three outcomes:
 ///
 /// - [`PostgresStoreError::ReadDeadlineElapsed`] is the client deadline. The
-///   whole inspection, retry included, has one budget equal to the statement
-///   timeout. The error is returned when the budget runs out while acquiring
-///   a connection or setting up the transaction, or when the whole operation
-///   exceeds the budget plus a short response grace. The statements inside
-///   the snapshot are not checked against the deadline one by one.
+///   whole inspection, pool initialization and retry included, has one budget
+///   equal to the statement timeout, measured from the call. The error is
+///   returned when the budget runs out while initializing the pool, acquiring
+///   a connection, or setting up the transaction, or when the whole operation
+///   exceeds the budget plus a short grace for the transaction's response.
+///   An initialization still queued behind a busy blocking pool is cancelled.
+///   The statements inside the snapshot are not checked against the deadline
+///   one by one.
 /// - [`PostgresStoreError::Sql`] with SQLSTATE `57014` (`query_canceled`) is
 ///   a query cancellation, such as the server's statement timeout or an
 ///   explicit cancel request.
@@ -174,8 +207,10 @@ pub fn canonical_schema_support() -> SchemaSupport {
 pub async fn inspect_canonical_store(
     pool_config: &PostgresPoolConfig,
 ) -> Result<StoreObservation, PostgresStoreError> {
-    let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-    inspect_canonical_store_with_pool(&pool).await
+    // Pool initialization spends from the inspection's own budget.
+    let deadline = ReadDeadline::start(OPERATION, pool_config.statement_timeout);
+    let pool = PostgresClientPool::new_async_within(pool_config.clone(), deadline).await?;
+    inspect_canonical_store_within(&pool, deadline).await
 }
 
 impl PostgresProbePool {
@@ -193,8 +228,16 @@ impl PostgresProbePool {
 async fn inspect_canonical_store_with_pool(
     pool: &PostgresClientPool,
 ) -> Result<StoreObservation, PostgresStoreError> {
+    let deadline = ReadDeadline::start(OPERATION, pool.statement_timeout());
+    inspect_canonical_store_within(pool, deadline).await
+}
+
+async fn inspect_canonical_store_within(
+    pool: &PostgresClientPool,
+    deadline: ReadDeadline,
+) -> Result<StoreObservation, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
-    pool.with_read_transaction(OPERATION, move |txn| {
+    pool.with_read_transaction_within(deadline, move |txn| {
         Box::pin(async move {
             // Transaction-local, and before the first query: catalog names
             // resolve only in `pg_catalog`, and a policy that would filter a
@@ -431,31 +474,60 @@ impl SnapshotTable {
         Ok(Some(table))
     }
 
-    /// Locks the table and reads it with `statement`, which names the table
-    /// as [`Self::qualified`] and reads only [`Self::columns`].
+    /// Locks the table and reads at most `row_limit` rows of `select_list`,
+    /// which reads only [`Self::columns`] and takes no parameters.
     ///
     /// `bound` holds every metadata table this transaction has read, this
-    /// one included. The statement resolves the table's name again, so after
-    /// it runs the transaction must still hold locks only on those tables and
-    /// on catalogs: a name that led to any other relation, even one that
-    /// returned no rows or that the name has since led back from, locked it.
+    /// one included. The read names the table as [`Self::qualified`], and a
+    /// schema renamed after [`Self::lock_unchanged`] can lead that name to
+    /// another table, and no lock inspection holds prevents that. The read
+    /// therefore proves which table its name led to. A statement locks every
+    /// relation its names resolve to while it is parsed, planned, or
+    /// replanned, and before it runs, and keeps those locks until the
+    /// transaction ends. The proof holds when the transaction has locks
+    /// only on `bound` and on catalogs.
     ///
-    /// A statement that fails never reaches that proof, and a name that led
-    /// elsewhere can fail it with that relation's error. The lock, its
-    /// checks, and the read run inside a savepoint, so
+    /// After the read, the proof runs on its own, over the same locks, and
+    /// that is the check inspection relies on: it runs whatever plan the
+    /// read got, and a name that led to any other relation, even one with
+    /// no rows, left that relation locked.
+    ///
+    /// The read's `WHERE` clause also carries the proof, as a subquery that
+    /// refers to nothing the read scans, so that the other relation's rows
+    /// are not read at all. PostgreSQL does not promise where it evaluates
+    /// such a subquery. On PostgreSQL 17 and 18 the planner places it in
+    /// this single-table read as an `InitPlan` that a one-time filter above
+    /// the scan evaluates before the scan begins, so when the proof fails
+    /// the scan never starts and none of the read's casts or functions runs
+    /// over the other relation's rows. A read the filter stopped returns no
+    /// row, which the proof after the read tells from an empty table.
+    ///
+    /// A statement that fails never reaches the proof after it, and a name
+    /// that led elsewhere can fail it with that relation's error while the
+    /// statement is parsed or planned, before the filter runs: a missing
+    /// cast, a denied grant, or a built-in conversion of a view's constant
+    /// that planning folds.
+    /// The lock, its checks, and the read run inside a savepoint, so
     /// [`Self::failed_statement`] can still ask whether the table kept its
     /// name.
     async fn read(
         &self,
         txn: &Transaction<'_>,
         bound: &[u32],
-        statement: &str,
-        params: &[(&(dyn ToSql + Sync), Type)],
+        select_list: &str,
+        row_limit: i64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
+        let statement = format!(
+            "SELECT {select_list} FROM ONLY {} WHERE (SELECT {}) LIMIT $2",
+            self.qualified,
+            locks_only_on("$1"),
+        );
         txn.batch_execute(&format!("SAVEPOINT {READ_SAVEPOINT}"))
             .await
             .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-        let rows = match self.lock_and_read(txn, bound, statement, params).await {
+        let params: [(&(dyn ToSql + Sync), Type); 2] =
+            [(&bound, Type::OID_ARRAY), (&row_limit, Type::INT8)];
+        let rows = match self.lock_and_read(txn, bound, &statement, &params).await {
             Ok(rows) => rows,
             Err(failure) => return Err(self.failed_statement(txn, failure).await),
         };
@@ -495,9 +567,11 @@ impl SnapshotTable {
     /// Classifies a statement of [`Self::read`] that failed.
     ///
     /// Only a data exception (SQLSTATE class `22`) or an access rule
-    /// violation (class `42`), such as a value that does not convert, a
-    /// missing cast, or a denied grant, can come from the relation a name
-    /// led to. For those, the savepoint is rolled back and the current
+    /// violation (class `42`) can come from the relation a name led to,
+    /// while the read is parsed or planned and before its proof runs: a
+    /// missing cast, a denied grant, or a value PostgreSQL computes from
+    /// that relation's definition while planning. For those, the savepoint
+    /// is rolled back and the current
     /// catalog is asked whether the snapshot's table still has its schema
     /// and name. When it does, the name led to this table and the error is
     /// its own; when it does not, or the table is gone, the attempt read a
@@ -778,6 +852,9 @@ struct Relation {
     filenode: u32,
     /// Whether another table inherits from it or is a partition of it.
     has_children: bool,
+    /// Whether `pg_class.relpersistence` is `p`: a permanent, WAL-logged
+    /// relation. PostgreSQL empties an `UNLOGGED` table after a crash.
+    permanent: bool,
 }
 
 impl Relation {
@@ -787,12 +864,19 @@ impl Relation {
         self.kind == b'r'.cast_signed() || self.kind == b'p'.cast_signed()
     }
 
-    /// Whether inspection can read the relation's rows as one snapshot: an
-    /// ordinary table with no children, so its own storage holds every row
-    /// and shows any rewrite. The owner provisions the header and ledger
-    /// this way; any other shape is an unrecognized layout.
+    /// Whether inspection can read the relation's rows as one snapshot that
+    /// survives a crash: a permanent ordinary table with no children, so its
+    /// own storage holds every row and shows any rewrite. The owner
+    /// provisions the header and ledger this way; any other shape is an
+    /// unrecognized layout.
+    ///
+    /// An `UNLOGGED` table is emptied after a crash while a logged one keeps
+    /// its rows, so an unlogged ledger could lose an unfinished step beside
+    /// a header that remains, and an unlogged header could lose the store's
+    /// identity. Switching a table between logged and unlogged rewrites it,
+    /// so the lock check sees that change after the snapshot.
     fn is_readable_table(self) -> bool {
-        self.kind == b'r'.cast_signed() && !self.has_children
+        self.kind == b'r'.cast_signed() && !self.has_children && self.permanent
     }
 }
 
@@ -827,7 +911,8 @@ impl Census {
         let relations = txn
             .query_typed(
                 "SELECT c.relname::text, c.relkind, c.oid, c.relfilenode, \
-                        EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid) \
+                        EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid), \
+                        c.relpersistence = 'p' \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = $1 AND c.relname = ANY ($2)",
                 &[(&schema, Type::TEXT), (&names.as_slice(), Type::TEXT_ARRAY)],
@@ -872,6 +957,7 @@ impl Census {
                 oid: catalog_field(found, 2)?,
                 filenode: catalog_field(found, 3)?,
                 has_children: catalog_field(found, 4)?,
+                permanent: catalog_field(found, 5)?,
             };
             let slot = match catalog_field::<&str>(found, 0)? {
                 HEADER_TABLE => &mut census.header,
@@ -910,12 +996,10 @@ async fn read_header(
             txn,
             &[table.relation.oid],
             &format!(
-                "SELECT left(identity, $1), left(network, $1), \
-                        schema_version::int4, compat_floor::int4 \
-                 FROM ONLY {} LIMIT 2",
-                table.qualified
+                "left(identity, {HEADER_TEXT_LIMIT}), left(network, {HEADER_TEXT_LIMIT}), \
+                 schema_version::int4, compat_floor::int4"
             ),
-            &[(&HEADER_TEXT_LIMIT, Type::INT4)],
+            2,
         )
         .await?;
     // The header is one row. The owner creates the frozen table only to
@@ -965,7 +1049,8 @@ struct LedgerStep {
 /// more row than that is enough to prove a ledger inconsistent. The read is
 /// unordered, so `LIMIT` stops the scan early: the count check needs no
 /// particular rows, and [`ledger_state`] sorts the history itself. Every
-/// value is a built-in type, as in [`read_header`].
+/// value is a built-in type, as in [`read_header`], and the step class is
+/// read up to [`STEP_CLASS_TEXT_LIMIT`] characters.
 async fn read_ledger(
     txn: &Transaction<'_>,
     table: &SnapshotTable,
@@ -978,14 +1063,12 @@ async fn read_ledger(
             txn,
             &[header_table.relation.oid, table.relation.oid],
             &format!(
-                "SELECT from_schema::int4, to_schema::int4, compat_floor::int4, \
-                        CASE WHEN octet_length(step_checksum) = 32 \
-                             THEN step_checksum::bytea END, \
-                        completed_units::int8, total_units::int8, finished_at IS NOT NULL \
-                 FROM ONLY {} LIMIT $1",
-                table.qualified
+                "from_schema::int4, to_schema::int4, compat_floor::int4, \
+                 CASE WHEN octet_length(step_checksum) = 32 THEN step_checksum::bytea END, \
+                 completed_units::int8, total_units::int8, \
+                 left(step_compatibility, {STEP_CLASS_TEXT_LIMIT}), finished_at IS NOT NULL"
             ),
-            &[(&row_limit, Type::INT8)],
+            row_limit,
         )
         .await?;
     if !i64::try_from(rows.len()).is_ok_and(|count| count < row_limit) {
@@ -1009,17 +1092,37 @@ fn ledger_step(row: &Row) -> Option<LedgerStep> {
         row.try_get(3).ok()?,
         (row.try_get(4).ok()?, row.try_get(5).ok()?),
     )?;
+    let compatibility = decode_step_compatibility(row.try_get(6).ok()?)?;
     Some(LedgerStep {
-        step,
-        finished: row.try_get(6).ok()?,
+        step: step.with_compatibility(compatibility),
+        finished: row.try_get(7).ok()?,
     })
+}
+
+/// Decodes a ledger row's `step_compatibility`, which the step's runner
+/// copies from its declaration.
+///
+/// The baseline ledger records the class of every step, so the column
+/// never stands for an engine that records none: a null, an empty value,
+/// or any value but `blocking` or `online` is undecodable, never read as
+/// blocking, and makes the journal unreadable. Reading an online step as
+/// blocking would hide a mismatch from the release that declared it.
+fn decode_step_compatibility(recorded: Option<&str>) -> Option<StepCompatibility> {
+    match recorded? {
+        "blocking" => Some(StepCompatibility::Blocking),
+        "online" => Some(StepCompatibility::Online),
+        _ => None,
+    }
 }
 
 /// The journal a decoded ledger yields for `header`.
 ///
 /// The finished steps must form one contiguous chain of adjacent steps, each
 /// raising the schema by exactly one, with non-decreasing floors and
-/// complete progress, ending at the header's schema and floor. A store the
+/// complete progress, ending at the header's schema and floor. A finished
+/// online step kept the floor it ran on: its predecessor's floor, or for the
+/// first finished step a floor no higher than its source schema, the
+/// highest floor a store at that schema can have. A store the
 /// owner provisioned directly at its schema has no finished steps, at any
 /// schema. Any contradiction, or more than one unfinished step, makes the
 /// journal unreadable. A single well-formed unfinished step is reported as
@@ -1054,10 +1157,17 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
     let chained = finished.windows(2).all(|pair| match pair {
         [earlier, later] => {
             let adjacent = earlier.to() == later.from();
-            let floor_holds = earlier.compat_floor() <= later.compat_floor();
+            let floor_holds = if later.compatibility() == StepCompatibility::Online {
+                earlier.compat_floor() == later.compat_floor()
+            } else {
+                earlier.compat_floor() <= later.compat_floor()
+            };
             adjacent && floor_holds
         }
         _ => false,
+    });
+    let first_floor_holds = finished.first().is_none_or(|first| {
+        first.compatibility() != StepCompatibility::Online || first.compat_floor() <= first.from()
     });
     let complete = finished.iter().all(|step| {
         let adjacent = step.from().get().checked_add(1) == Some(step.to().get());
@@ -1068,7 +1178,7 @@ fn finished_history_matches(header: StoreHeader, finished: &[MigrationJournal]) 
     });
     let reaches_header =
         (last.to(), last.compat_floor()) == (header.schema(), header.compat_floor());
-    chained && complete && reaches_header
+    chained && first_floor_holds && complete && reaches_header
 }
 
 fn decode_journal(
@@ -1105,17 +1215,23 @@ fn decode_journal(
 mod concurrent_change_tests;
 
 #[cfg(test)]
+mod deadline_tests;
+
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
 
     use secrecy::SecretString;
     use zinder_core::Network;
     use zinder_store::schema_admission::{
-        JournalState, MigrationJournal, SchemaVersion, StepProgress, StoreContents, StoreHeader,
-        StoreIdentity, StoreObservation,
+        JournalState, MigrationJournal, SchemaVersion, StepCompatibility, StepProgress,
+        StoreContents, StoreHeader, StoreIdentity, StoreObservation,
     };
 
-    use super::{LedgerStep, decode_journal, inspect_canonical_store_with_pool, ledger_state};
+    use super::{
+        LedgerStep, decode_journal, decode_step_compatibility, inspect_canonical_store_with_pool,
+        ledger_state,
+    };
     use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 
     const CHECKSUM: [u8; 32] = [7; 32];
@@ -1137,6 +1253,13 @@ mod tests {
         Some(LedgerStep {
             step: MigrationJournal::new(version(from)?, version(to)?, version(floor)?, CHECKSUM)?,
             finished,
+        })
+    }
+
+    fn online(from: u16, to: u16, floor: u16, finished: bool) -> Option<LedgerStep> {
+        step(from, to, floor, finished).map(|mut entry| {
+            entry.step = entry.step.with_compatibility(StepCompatibility::Online);
+            entry
         })
     }
 
@@ -1179,6 +1302,64 @@ mod tests {
         assert!(with_progress(Some(0), Some(0)).is_none());
         assert!(with_progress(Some(0), Some(1)).is_some());
         assert!(with_progress(Some(1), Some(1)).is_some());
+    }
+
+    #[test]
+    fn only_a_known_step_class_decodes() {
+        assert_eq!(
+            decode_step_compatibility(Some("blocking")),
+            Some(StepCompatibility::Blocking)
+        );
+        assert_eq!(
+            decode_step_compatibility(Some("online")),
+            Some(StepCompatibility::Online)
+        );
+        // A null is not an engine that records no class: the baseline
+        // ledger records every step's class.
+        for invalid in [
+            None,
+            Some(""),
+            Some("Online"),
+            Some("online "),
+            Some("contract"),
+        ] {
+            assert_eq!(decode_step_compatibility(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn a_finished_online_step_kept_the_floor_it_ran_on() {
+        // Online after blocking at the same floor, and a first online step
+        // whose floor is at most its source schema.
+        assert_eq!(
+            state(header(3, 1), &[step(1, 2, 1, true), online(2, 3, 1, true)]),
+            Some(JournalState::Absent)
+        );
+        assert_eq!(
+            state(header(3, 2), &[online(2, 3, 2, true)]),
+            Some(JournalState::Absent)
+        );
+        // An online step that raised its predecessor's floor, or a first
+        // online step whose floor is above its source schema.
+        assert_eq!(
+            state(header(3, 2), &[step(1, 2, 1, true), online(2, 3, 2, true)]),
+            Some(JournalState::Unreadable)
+        );
+        assert_eq!(
+            state(header(3, 3), &[online(2, 3, 3, true)]),
+            Some(JournalState::Unreadable)
+        );
+        // A blocking step may raise the floor, and an unfinished online step
+        // is reported as recorded with its class for the decision to judge.
+        assert_eq!(
+            state(header(3, 2), &[step(1, 2, 1, true), step(2, 3, 2, true)]),
+            Some(JournalState::Absent)
+        );
+        let pending = online(1, 2, 2, false);
+        assert_eq!(
+            state(header(1, 1), &[pending]),
+            pending.map(|entry| JournalState::Recorded(entry.step))
+        );
     }
 
     #[test]

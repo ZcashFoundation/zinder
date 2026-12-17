@@ -176,8 +176,8 @@
 //! On PostgreSQL only the derived writer reads the canonical source, so only
 //! it observes a trigger or source evidence. When either requires a fresh
 //! generation that only the source-blind schema owner can stage, the writer
-//! records a [`ReplacementRequest`] bound to the observed pair, and the owner
-//! stages on that request:
+//! records a [`ReplacementRequest`] bound to the observed pair, naming the
+//! exact header to stage, and the owner stages that header:
 //!
 //! ```
 //! use zinder_core::Network;
@@ -199,14 +199,12 @@
 //! let trigger = RebuildTrigger::ReplayContractChanged;
 //! // The writer observed the trigger and asks; the owner has nothing yet.
 //! let writer_view = owner_view.with_rebuild_trigger(trigger);
-//! // The work carries the exact request the writer records.
-//! let request = ReplacementRequest::for_trigger(trigger);
+//! // The work carries the exact request the writer records, with the
+//! // header the owner must stage.
+//! let request = ReplacementRequest::for_trigger(active, trigger);
 //! assert_eq!(
 //!     context.assess(writer_view).disposition(AdmissionRole::Writer),
-//!     Disposition::Perform(SchemaWork::RequestReplacement {
-//!         target: active,
-//!         request,
-//!     })
+//!     Disposition::Perform(SchemaWork::RequestReplacement(request))
 //! );
 //! // The recorded request is what the owner stages on, while readers keep
 //! // serving the active generation and the writer waits.
@@ -243,6 +241,6 @@ pub use plan::{
     StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
 };
 pub use source::{
-    ActiveCursor, CursorHistory, FenceOrder, RebuildTrigger, ReplacementRequest, SourceBinding,
-    SourceEvidence, SourceStanding,
+    ActiveCursor, CursorHistory, FenceOrder, RebuildTrigger, ReplacementReason, ReplacementRequest,
+    RequestDefect, SourceBinding, SourceEvidence, SourceStanding,
 };

@@ -1,0 +1,7 @@
+kind: fixed
+body: An unsupported `sslmode` in a PostgreSQL connection string is still rejected as a configuration error, but the error no longer repeats the supplied value, which a malformed connection string could fill with other connection details. The message still lists the supported modes.
+time: 2026-12-17T05:10:00Z
+custom:
+    Bump: patch
+    PR: "1392"
+    Upgrade: compatible
