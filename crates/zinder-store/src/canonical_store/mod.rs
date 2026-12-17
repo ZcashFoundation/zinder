@@ -43,13 +43,13 @@ mod schema_probe;
 #[cfg(all(test, not(unix)))]
 #[expect(
     clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe on throwaway stores they create"
+    reason = "probe behavior tests call the raw probe and inventory on throwaway stores they create"
 )]
 mod schema_probe_non_unix_tests;
 #[cfg(all(test, unix))]
 #[expect(
     clippy::disallowed_methods,
-    reason = "probe behavior tests call the raw probe on throwaway stores they create"
+    reason = "probe behavior tests call the raw probe and inventory on throwaway stores they create"
 )]
 mod schema_probe_tests;
 mod secondary;

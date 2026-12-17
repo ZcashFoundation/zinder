@@ -6,7 +6,10 @@ use rust_rocksdb::{DB, Options};
 use tempfile::TempDir;
 
 use super::{CanonicalStoreError, RocksDbCanonicalStore};
-use crate::schema_admission::{StoreContents, StoreObservation};
+use crate::schema_admission::{
+    AdmissionContext, AdmissionRole, Disposition, SchemaVersion, StoreContents, StoreHeader,
+    StoreIdentity, StoreObservation,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -86,4 +89,43 @@ fn a_numbered_table_without_current_is_a_read_error() -> TestResult {
         }
         other => Err(format!("expected a RocksDB error, found {other:?}").into()),
     }
+}
+
+#[test]
+fn the_inventory_of_a_rocksdb_store_is_refused_as_unsupported_before_listing() -> TestResult {
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("canonical");
+    seed_closed(&path)?;
+    let before = file_names(&path)?;
+    let header = StoreHeader::new(
+        StoreIdentity::Canonical,
+        zinder_core::Network::ZcashRegtest,
+        SchemaVersion::BASELINE,
+        SchemaVersion::BASELINE,
+    )
+    .ok_or("a baseline header")?;
+    let Disposition::Open(admitted) = AdmissionContext::new(
+        RocksDbCanonicalStore::schema_support(),
+        zinder_core::Network::ZcashRegtest,
+    )
+    .assess(StoreObservation::new(StoreContents::Header(header)))
+    .disposition(AdmissionRole::Reader) else {
+        return Err("a baseline header must open".into());
+    };
+    let error = match RocksDbCanonicalStore::admitted_inventory(&path, admitted) {
+        Err(error) => error,
+        Ok(inventory) => return Err(format!("listed {inventory:?}").into()),
+    };
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
+            if path.ends_with("CURRENT") && source.kind() == io::ErrorKind::Unsupported),
+        "{error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{error:?}");
+    assert_eq!(
+        file_names(&path)?,
+        before,
+        "the refused inventory changed the store"
+    );
+    Ok(())
 }

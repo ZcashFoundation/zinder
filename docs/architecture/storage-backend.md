@@ -1513,11 +1513,12 @@ The raw probe is therefore for trusted stores only. A process calls it on a
 store it is configured to open, as part of opening that store, or inside a
 process whose resource limits cover both the open and every read. Inspecting
 an arbitrary path, without opening it as a configured store, requires such a
-confined process, and without one the path is refused. No production code
-calls the probe directly today. The workspace `clippy.toml` lists it under
-`disallowed-methods`, so any new call fails the lint gate until it carries
-an `expect` whose reason names the condition it meets; only the probe's own
-behavior tests carry one today.
+confined process, and without one the path is refused. The same rules
+govern `RocksDbCanonicalStore::admitted_inventory`, whose family listing
+allocates before any bound. No production code calls either directly today.
+The workspace `clippy.toml` lists both under `disallowed-methods`, so any new
+call fails the lint gate until it carries an `expect` whose reason names the
+condition it meets; only the probe's own behavior tests carry one today.
 
 Only a missing path and an empty directory are empty. A path is missing only when its last
 component is absent from a directory, or from a parent that is missing the
@@ -1612,8 +1613,26 @@ identity and schema never lists a RocksDB store. An admission does not bind a
 location: the caller passes the path of the same store whose observation
 produced it. The inventory then requires every column family of the binary's
 schema and refuses any other family, unless the store's schema is newer, in
-which case it returns the extra families for the writer to open and keep. The 0.x runtime still admits
-stores by `store_control` alone and does not read these keys yet.
+which case it returns the extra families for the writer to open and keep.
+RocksDB lists the families by reading all of `CURRENT` and then every record
+of the manifest it names, each with a blocking open, so the inventory first
+applies the observation's guard: it reads `CURRENT` without blocking, up to
+the longest manifest name, requires it to be a regular file naming a
+`MANIFEST-<n>`, and requires that manifest to be a regular file, following
+links. It does so even in a directory that holds no other RocksDB file, so a
+FIFO `CURRENT` or manifest, directly or through a link, is a permanent error
+before the listing, and off Unix any `CURRENT` fails closed as unsupported. A
+`CURRENT` link whose target is missing, and a missing manifest, are the
+retryable not-found errors an observation reports. A location with nothing
+at `CURRENT` goes to the listing, which fails on it, permanently, before
+opening anything. The listing opens no log, table, or `IDENTITY`, so none is
+checked, and a file swapped for a special file after the check is not
+detected. The guard bounds what the listing opens, not what it allocates:
+RocksDB allocates each manifest record and every live family name before the
+inventory sees a length or a count, so its memory follows the manifest's
+size and has no hard bound. The caller passes the location the admission's
+observation came from, under the raw probe's caller rules above.
+The 0.x runtime still admits stores by `store_control` alone and does not read these keys yet.
 
 ## Checkpoints
 

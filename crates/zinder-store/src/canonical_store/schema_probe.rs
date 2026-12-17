@@ -213,8 +213,43 @@ impl RocksDbCanonicalStore {
     /// refused before the location is read, including one another engine's
     /// assessment granted for the same identity and schema, a required family
     /// is missing, or an unknown family appears at the binary's own schema.
+    /// Returns [`CanonicalStoreError::PathUnavailable`] when `CURRENT` or the
+    /// manifest it names is not a regular file, `CURRENT` names no manifest,
+    /// a `CURRENT` link's target or the manifest is missing, which
+    /// [`CanonicalStoreError::is_transient_read_failure`] reports as
+    /// retryable, or, outside Unix, a `CURRENT` exists at all.
     /// Returns [`CanonicalStoreError::RocksDbOperation`] when the families
-    /// cannot be listed.
+    /// cannot be listed, including a location with no `CURRENT`, not even a
+    /// link, which is permanent.
+    ///
+    /// # Callers
+    ///
+    /// `RocksDB` lists the families by reading all of `CURRENT` and then
+    /// every record of the manifest it names, each with a blocking open, so
+    /// this checks both first through the observation's own guard: `CURRENT`
+    /// is opened without blocking, read only up to the longest manifest name,
+    /// and checked as a regular file through the open handle, and the
+    /// manifest it names must be a regular file, following links. The check
+    /// does not depend on `admitted`, which binds no location, and runs even
+    /// in a directory that holds no other `RocksDB` file. Outside Unix the
+    /// non-blocking open is unavailable, so any `CURRENT`, regular or not,
+    /// fails closed with [`io::ErrorKind::Unsupported`] before the listing.
+    /// The listing opens no write-ahead log, table, or `IDENTITY`, so none is
+    /// checked. A `CURRENT` or manifest replaced by a special file after the
+    /// check is not detected.
+    ///
+    /// The check bounds what the listing opens, not what it allocates.
+    /// `RocksDB` allocates each manifest record it reads and the name of
+    /// every family the manifest creates and has not dropped before the
+    /// inventory sees a count or a length, so the listing's memory follows
+    /// the manifest's size, and nothing here sets a hard bound on it. The
+    /// listing is therefore a raw probe under [`Self::observe_schema`]'s
+    /// caller rules: pass the location the admission's observation came
+    /// from, of a trusted store the process is configured to open, as part
+    /// of opening it, or call this inside a process whose resource limits
+    /// cover the listing, never on an arbitrary path outside such a process.
+    /// The workspace `clippy.toml` disallows every direct call, so a new
+    /// caller must state, in an `expect` reason, which condition it meets.
     pub fn admitted_inventory(
         path: impl AsRef<Path>,
         admitted: AdmittedSchema,
@@ -233,6 +268,17 @@ impl RocksDbCanonicalStore {
                     admitted.store().identity().as_str()
                 ),
             ));
+        }
+        let current_path = path.join("CURRENT");
+        // With nothing at `CURRENT`, not even a link, the listing fails on it
+        // before opening anything, with the engine's permanent error. Any
+        // entry there, of any type, passes the guard first.
+        match std::fs::symlink_metadata(&current_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unavailable(&current_path)(error)),
+            Ok(_) => {
+                ManifestIdentity::read(path)?;
+            }
         }
         let mut column_families = DB::list_cf(&Options::default(), path)
             .map_err(|source| rocksdb_error("schema inventory family discovery", source))?;

@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use zinder_core::Network;
 
 use super::{
-    CANONICAL_STORE_IDENTITY, CanonicalStoreError, RocksDbCanonicalStore,
+    CANONICAL_STORE_IDENTITY, CanonicalSchemaInventory, CanonicalStoreError, RocksDbCanonicalStore,
     is_transient_rocksdb_status,
     light_client_proof_tests::published_proof_store,
     rocksdb::STORE_CONTROL_KEY,
@@ -23,10 +23,11 @@ use super::{
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
 use crate::schema_admission::{
-    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, Disposition, HeaderDefect,
-    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
-    RebuildState, RefusalReason, STORE_HEADER_MAGIC, SchemaSupport, SchemaVersion, SchemaWork,
-    StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
+    HeaderDefect, JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode,
+    RebuildCause, RebuildState, RefusalReason, STORE_HEADER_MAGIC, SchemaSupport, SchemaVersion,
+    SchemaWork, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
+    StoreObservation,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -2198,6 +2199,203 @@ fn observe_bounded(path: &Path) -> TestResult<Result<StoreObservation, Canonical
         .map_err(|_| format!("the schema probe of {} blocked", path.display()))?;
     assert_eq!(snapshot(path)?, before, "the probe changed the store");
     Ok(outcome)
+}
+
+/// Lists the baseline inventory of `path` with a ten-second bound.
+///
+/// The listing runs on its own thread, so one that blocks opening a FIFO
+/// fails instead of hanging. Requires that nothing under `root` changed.
+///
+/// When the listing blocks, each of `fifos` is opened for writing without
+/// blocking and closed again, which ends a blocked read at end of file, and
+/// the thread is joined, so a failing run leaves no blocked thread behind.
+fn inventory_bounded(
+    root: &Path,
+    path: &Path,
+    fifos: &[&Path],
+) -> TestResult<Result<CanonicalSchemaInventory, CanonicalStoreError>> {
+    let before = snapshot(root)?;
+    let admitted = baseline_admission()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let listing_path = path.to_path_buf();
+    let listing = std::thread::spawn(move || {
+        // The receiver is gone only when the test already failed.
+        let _ignored = sender.send(RocksDbCanonicalStore::admitted_inventory(
+            &listing_path,
+            admitted,
+        ));
+    });
+    let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    if outcome.is_err() {
+        for fifo in fifos {
+            // A FIFO with no blocked reader refuses the open; that is fine.
+            let _released = rustix::fs::open(
+                *fifo,
+                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            );
+        }
+        let _joined = listing.join();
+        return Err(format!("the inventory of {} blocked", path.display()).into());
+    }
+    let _joined = listing.join();
+    assert_eq!(snapshot(root)?, before, "the inventory changed the store");
+    Ok(outcome?)
+}
+
+fn baseline_admission() -> TestResult<AdmittedSchema> {
+    let Disposition::Open(admitted) = baseline_context()
+        .assess(baseline_header_observation()?)
+        .disposition(AdmissionRole::Reader)
+    else {
+        return Err("a baseline header must open".into());
+    };
+    Ok(admitted)
+}
+
+/// Requires a permanent path error of kind `InvalidData` naming `failed`.
+fn assert_permanent_invalid(
+    case: &str,
+    outcome: Result<CanonicalSchemaInventory, CanonicalStoreError>,
+    failed: &Path,
+) -> TestResult {
+    let error = outcome
+        .err()
+        .ok_or_else(|| format!("{case}: the inventory must be refused"))?;
+    assert!(
+        matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
+            if path == failed && source.kind() == std::io::ErrorKind::InvalidData),
+        "{case}: {error:?}"
+    );
+    assert!(!error.is_transient_read_failure(), "{case}: {error:?}");
+    Ok(())
+}
+
+/// The inventory checks `CURRENT` and its manifest before `RocksDB` lists the
+/// families, because the listing opens both with blocking opens.
+///
+/// A FIFO `CURRENT`, directly or through a link, is refused even in a
+/// directory that holds no other `RocksDB` file, which an observation would
+/// report as unrecognized without reading it. A FIFO manifest, directly or
+/// through a link, and a `CURRENT` that names no manifest are refused too.
+/// Every listing runs with a bounded wait, so a regression blocks no test.
+#[test]
+fn inventory_refuses_special_current_and_manifest_before_listing() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let elsewhere = temporary.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+
+    for (case, beside_store) in [("lone", false), ("in-store", true)] {
+        for linked in [false, true] {
+            let path = temporary.path().join(format!("current-{case}-{linked}"));
+            if beside_store {
+                seeded_store(&path)?;
+                std::fs::remove_file(path.join("CURRENT"))?;
+            } else {
+                std::fs::create_dir(&path)?;
+            }
+            let fifo = if linked {
+                let fifo = elsewhere.join(format!("current-{case}-fifo"));
+                symlink(&fifo, path.join("CURRENT"))?;
+                fifo
+            } else {
+                path.join("CURRENT")
+            };
+            make_fifo(&fifo)?;
+            let outcome = inventory_bounded(temporary.path(), &path, &[&fifo])?;
+            assert_permanent_invalid(
+                &format!("CURRENT {case} linked={linked}"),
+                outcome,
+                &path.join("CURRENT"),
+            )?;
+        }
+    }
+
+    for linked in [false, true] {
+        let path = seeded_store(&temporary.path().join(format!("manifest-{linked}")))?;
+        let manifest = current_manifest(&path)?;
+        std::fs::remove_file(&manifest)?;
+        let fifo = if linked {
+            let fifo = elsewhere.join(format!("manifest-fifo-{linked}"));
+            symlink(&fifo, &manifest)?;
+            fifo
+        } else {
+            manifest.clone()
+        };
+        make_fifo(&fifo)?;
+        let outcome = inventory_bounded(temporary.path(), &path, &[&fifo])?;
+        assert_permanent_invalid(&format!("manifest linked={linked}"), outcome, &manifest)?;
+    }
+
+    let path = seeded_store(&temporary.path().join("not-a-manifest"))?;
+    std::fs::write(path.join("CURRENT"), b"OPTIONS-000001\n")?;
+    let outcome = inventory_bounded(temporary.path(), &path, &[])?;
+    assert_permanent_invalid("CURRENT names no manifest", outcome, &path.join("CURRENT"))?;
+
+    // The listing still runs once both are regular files.
+    let path = seeded_store(&temporary.path().join("intact"))?;
+    let inventory = inventory_bounded(temporary.path(), &path, &[])??;
+    assert_eq!(inventory.preserved(), [] as [String; 0]);
+    Ok(())
+}
+
+/// Missing files keep the meaning they have for an observation.
+///
+/// A location with nothing at `CURRENT`, not even a link, goes to the
+/// listing, which fails on it before opening anything with the engine's
+/// permanent error, and is never created. A `CURRENT` link whose target is
+/// missing and a missing manifest are not-found path errors, which a caller
+/// retries a bounded number of times, because a volume may not be mounted
+/// yet and a live writer replaces its manifest.
+#[test]
+fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new()?;
+    let missing = temporary.path().join("missing");
+    let empty = temporary.path().join("empty");
+    std::fs::create_dir(&empty)?;
+    let without_current = seeded_store(&temporary.path().join("without-current"))?;
+    std::fs::remove_file(without_current.join("CURRENT"))?;
+    for path in [&missing, &empty, &without_current] {
+        let error = inventory_bounded(temporary.path(), path, &[])?
+            .err()
+            .ok_or_else(|| format!("{} must not be listed", path.display()))?;
+        assert!(
+            matches!(&error, CanonicalStoreError::RocksDbOperation { source, .. }
+                if source.as_ref().contains("CURRENT")),
+            "{error:?}"
+        );
+        assert!(!error.is_transient_read_failure(), "{error:?}");
+    }
+    assert!(!missing.exists());
+
+    let dangling_current = seeded_store(&temporary.path().join("dangling-current"))?;
+    std::fs::remove_file(dangling_current.join("CURRENT"))?;
+    symlink(
+        temporary.path().join("gone"),
+        dangling_current.join("CURRENT"),
+    )?;
+    let without_manifest = seeded_store(&temporary.path().join("without-manifest"))?;
+    let manifest = current_manifest(&without_manifest)?;
+    std::fs::remove_file(&manifest)?;
+    for (path, failed) in [
+        (&dangling_current, dangling_current.join("CURRENT")),
+        (&without_manifest, manifest),
+    ] {
+        let error = inventory_bounded(temporary.path(), path, &[])?
+            .err()
+            .ok_or_else(|| format!("{} must not be listed", path.display()))?;
+        assert!(
+            matches!(&error, CanonicalStoreError::PathUnavailable { path, source }
+                if path == &failed && source.kind() == std::io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        assert!(error.is_transient_read_failure(), "{error:?}");
+    }
+    Ok(())
 }
 
 /// Seeds a canonical store whose header is flushed and whose journal is
