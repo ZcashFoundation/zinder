@@ -8,6 +8,7 @@
 
 pub(crate) mod inspect;
 mod recovery;
+mod root;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -58,6 +59,7 @@ pub const STATE_BUNDLE_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
 
 pub(crate) use inspect::{JsonObject, ManifestBytes, inspect_manifest_bytes};
 pub use inspect::{StateBundleAttestation, StateBundleFacts, StateBundleInspection};
+pub(crate) use root::BundleRoot;
 
 const MANIFEST_TEMPORARY_FILE_NAME: &str = ".state-bundle.json.incomplete";
 
@@ -314,9 +316,9 @@ impl StateBundleManifest {
     }
 
     /// Admits manifest bytes a caller already read from `manifest_path`
-    /// inside the resolved `root`, without reading the manifest again.
+    /// inside the retained `root`, without reading the manifest again.
     pub(crate) fn admit_manifest_bytes(
-        root: &Path,
+        root: &BundleRoot,
         manifest_path: &Path,
         encoded: &[u8],
         expected_network: Network,
@@ -334,7 +336,7 @@ impl StateBundleManifest {
     /// Checks a decoded manifest and the bundle root layout, in admission order.
     fn validate_admission(
         &self,
-        root: &Path,
+        root: &BundleRoot,
         expected_network: Network,
         additional_root_entries: &[&str],
     ) -> Result<(), StateBundleError> {
@@ -457,38 +459,17 @@ impl StateBundleManifest {
     }
 }
 
-/// Resolves a bundle root and reads its manifest within the fixed byte limit.
+/// Opens a bundle root once and reads its manifest within the fixed byte limit.
 ///
 /// Both the bare reads ([`StateBundleManifest::read`] and
 /// [`StateBundleManifest::inspect`]) and the private-backup verification that
-/// admits an embedded bundle read through here. The manifest's own metadata,
-/// read without following a symlink, must name a regular file within the
-/// limit. The file is then opened with `O_NOFOLLOW` and `O_NONBLOCK` on Unix,
-/// so a symlink or FIFO swapped in after that check is refused or opened
-/// without waiting for a writer, and the opened descriptor is checked again
-/// before any byte is allocated or read.
-fn read_manifest_bytes(root: &Path) -> Result<(PathBuf, PathBuf, Vec<u8>), StateBundleError> {
-    let root = resolve_existing_directory(root, "state-bundle root")?;
-    let manifest_path = root.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
-    require_regular_file(&manifest_path, "state-bundle manifest")?;
-    let metadata = fs::symlink_metadata(&manifest_path)
-        .map_err(|source| StateBundleError::io(&manifest_path, source))?;
-    require_manifest_value(
-        metadata.len() <= STATE_BUNDLE_MANIFEST_MAX_BYTES,
-        "state-bundle manifest exceeds the fixed byte limit",
-    )?;
-    let file = open_read_nofollow_nonblocking(&manifest_path).map_err(|source| {
-        if is_symlink_refusal(&source) {
-            StateBundleError::UnsafePath {
-                path: manifest_path.clone(),
-                purpose: "state-bundle manifest",
-                reason: "path must be a regular file, not a symlink or another file type",
-            }
-        } else {
-            StateBundleError::io(&manifest_path, source)
-        }
-    })?;
-    let encoded = read_opened_manifest(&manifest_path, file)?;
+/// admits an embedded bundle read through here. [`BundleRoot::read_manifest`]
+/// reads the manifest, and the returned root is the one admission later
+/// checks, so the manifest and the layout come from the same directory on
+/// Unix.
+fn read_manifest_bytes(root: &Path) -> Result<(BundleRoot, PathBuf, Vec<u8>), StateBundleError> {
+    let root = BundleRoot::open(root, "state-bundle root")?;
+    let (manifest_path, encoded) = root.read_manifest()?;
     Ok((root, manifest_path, encoded))
 }
 
@@ -1817,25 +1798,21 @@ fn require_wallet_checkpoint_schema(schema_version: u16) -> Result<(), StateBund
     )))
 }
 
+/// Checks both checkpoint directories and the top-level entries through the
+/// retained root, so every check reads the directory the manifest came from.
 fn validate_complete_layout(
-    root: &Path,
+    root: &BundleRoot,
     additional_root_entries: &[&str],
 ) -> Result<(), StateBundleError> {
-    require_directory(
-        &root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
-        "canonical checkpoint",
-    )?;
-    require_directory(
-        &root.join(WALLET_CHECKPOINT_DIRECTORY_NAME),
-        "wallet checkpoint",
-    )?;
+    root.require_child_directory(CANONICAL_CHECKPOINT_DIRECTORY_NAME, "canonical checkpoint")?;
+    root.require_child_directory(WALLET_CHECKPOINT_DIRECTORY_NAME, "wallet checkpoint")?;
     let mut allowed = vec![
         CANONICAL_CHECKPOINT_DIRECTORY_NAME,
         WALLET_CHECKPOINT_DIRECTORY_NAME,
         STATE_BUNDLE_MANIFEST_FILE_NAME,
     ];
     allowed.extend_from_slice(additional_root_entries);
-    validate_root_entries(root, &allowed)
+    root.require_only_entries(&allowed)
 }
 
 fn validate_root_entries(root: &Path, allowed: &[&str]) -> Result<(), StateBundleError> {
@@ -1954,6 +1931,7 @@ fn require_directory(path: &Path, purpose: &'static str) -> Result<(), StateBund
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn require_regular_file(path: &Path, purpose: &'static str) -> Result<(), StateBundleError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|source| StateBundleError::io(path, source))?;

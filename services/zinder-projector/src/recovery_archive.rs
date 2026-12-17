@@ -410,12 +410,20 @@ fn read_archive_manifest_bytes(
         MAX_RECOVERY_ARCHIVE_MANIFEST_BYTES,
     )?;
     if let Some(expected) = expected_sha256 {
-        require_contract(
-            <[u8; 32]>::from(Sha256::digest(&encoded)) == *expected,
-            "recovery archive outer manifest SHA-256 differs from the trusted digest",
-        )?;
+        require_trusted_manifest_digest(&encoded, expected)?;
     }
     Ok((manifest_path, encoded))
+}
+
+/// Requires the exact outer manifest bytes to match the retained digest.
+fn require_trusted_manifest_digest(
+    encoded: &[u8],
+    expected_sha256: &[u8; 32],
+) -> Result<(), RecoveryArchiveError> {
+    require_contract(
+        <[u8; 32]>::from(Sha256::digest(encoded)) == *expected_sha256,
+        "recovery archive outer manifest SHA-256 differs from the trusted digest",
+    )
 }
 
 fn validate_decoded_manifest(
@@ -2075,7 +2083,7 @@ mod tests {
     /// Writes a backup of the sample bundle whose inner manifest commits
     /// `committed` as the construction sidecar, and places `placed` as the
     /// sidecar. Returns the trusted outer SHA-256.
-    fn backup_committing_sidecar(
+    pub(super) fn backup_committing_sidecar(
         archive: &Path,
         committed: &[u8],
         placed: &[u8],

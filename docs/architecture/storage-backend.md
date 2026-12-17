@@ -1074,12 +1074,13 @@ same bytes. When the outer manifest is refused and the inner one cannot be
 read, authenticated, or decoded, inspection reports the outer refusal and no
 inner facts. When no earlier check refuses the backup, inspection reads the
 canonical construction-manifest sidecar once, under the same file rules and
-the sidecar's 64 MiB limit. On Unix it opens the archive directory without
-following a symlink, opens the checkpoint directory relative to that handle
-the same way, and then closes the archive handle. Only the checkpoint handle
-stays open, and the sidecar is checked and opened relative to it, so
-renaming or replacing either directory's path after the checkpoint is opened
-cannot redirect the read. Inspection checks the sidecar's domain-separated
+the sidecar's 64 MiB limit. On Unix, inspection resolves the archive path
+once and holds the archive directory open, without following a symlink,
+until it returns. Both manifests are checked and opened relative to that
+handle, the checkpoint directories and top-level entries are checked through
+it, and the checkpoint directory holding the sidecar is opened relative to
+it, so renaming or replacing the archive path during inspection cannot
+redirect a read or mix two directories into one report. Inspection checks the sidecar's domain-separated
 SHA-256 against the digest the inner manifest commits before decoding those
 bytes, so a sidecar other than the committed one is refused on its digest
 whatever it holds. Verification decodes the sidecar before comparing digests,
@@ -1099,7 +1100,9 @@ Backup inspection and the standalone state-bundle reader check for a regular
 file within the byte limit before opening it and check the opened file again
 before allocating the read buffer. On Unix they use `O_NOFOLLOW` and
 `O_NONBLOCK` to reject a swapped symlink or FIFO without waiting for a
-writer. `StateBundleManifest::read` and `StateBundleManifest::inspect` do not
+writer. On Unix the standalone reader also holds the bundle directory open
+from the manifest read through the checkpoint and top-level entry checks.
+`StateBundleManifest::read` and `StateBundleManifest::inspect` do not
 check link counts. On non-Unix platforms their ordinary read-only open can
 follow a symlink substituted after the first check. Keep the artifact under
 exclusive control throughout the read.

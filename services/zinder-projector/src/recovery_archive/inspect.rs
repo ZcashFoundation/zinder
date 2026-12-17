@@ -8,19 +8,22 @@ use zinder_core::Network;
 use zinder_store::CanonicalConstructionManifestBinding;
 
 use crate::state_bundle::{
-    JsonObject, ManifestBytes, STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleAttestation,
+    BundleRoot, JsonObject, ManifestBytes, STATE_BUNDLE_MANIFEST_MAX_BYTES, StateBundleAttestation,
     StateBundleInspection, StateBundleManifest, inspect_manifest_bytes,
 };
 
 use super::{
-    CANONICAL_CHECKPOINT_DIRECTORY_NAME, RECOVERY_ARCHIVE_FORMAT_VERSION,
-    RECOVERY_ARCHIVE_IDENTITY, RECOVERY_ARCHIVE_MANIFEST_FILE_NAME, RecoveryArchiveError,
-    RecoveryArchiveManifest, STATE_BUNDLE_MANIFEST_FILE_NAME, bind_checkpoint_database_identities,
-    bind_inner_manifest, read_archive_manifest_bytes, read_bounded_regular_file,
+    CANONICAL_CHECKPOINT_DIRECTORY_NAME, MAX_RECOVERY_ARCHIVE_MANIFEST_BYTES,
+    RECOVERY_ARCHIVE_FORMAT_VERSION, RECOVERY_ARCHIVE_IDENTITY,
+    RECOVERY_ARCHIVE_MANIFEST_FILE_NAME, RecoveryArchiveError, RecoveryArchiveManifest,
+    STATE_BUNDLE_MANIFEST_FILE_NAME, bind_checkpoint_database_identities, bind_inner_manifest,
     require_construction_manifest_binding, require_construction_manifest_sha256,
-    require_inner_manifest_digest, resolve_existing_directory, validate_decoded_manifest,
+    require_inner_manifest_digest, require_trusted_manifest_digest, resolve_existing_directory,
+    validate_decoded_manifest,
 };
 
+const ARCHIVE_ROOT_PURPOSE: &str = "private backup";
+const OUTER_MANIFEST_PURPOSE: &str = "recovery archive manifest";
 const INNER_MANIFEST_PURPOSE: &str = "recovery archive inner state-bundle manifest";
 const CONSTRUCTION_MANIFEST_PURPOSE: &str = "canonical construction-manifest sidecar";
 /// Entries a backup places beside the inner state bundle.
@@ -131,6 +134,13 @@ struct ManifestFormatProbe {
 /// before decoding those bytes. Inspection reads only the two manifests and
 /// that sidecar, and never walks, copies, or opens the payload.
 ///
+/// On Unix, inspection resolves the archive path once and holds the resolved
+/// directory open until it returns. Both manifests are read relative to that
+/// handle, the checkpoint directories and top-level entries are checked
+/// through it, and the checkpoint directory that holds the sidecar is opened
+/// relative to it. Renaming or replacing the archive path during inspection
+/// therefore cannot redirect a read or mix two directories into one report.
+///
 /// # Errors
 ///
 /// Returns an error when the outer manifest is a symlink, a hard link, or
@@ -144,10 +154,42 @@ pub fn inspect_private_backup(
     network: Network,
     expected_sha256: &[u8; 32],
 ) -> Result<RecoveryArchiveInspection, RecoveryArchiveError> {
+    let archive = open_archive_root(archive)?;
+    inspect_opened_archive(&archive, network, expected_sha256)
+}
+
+/// Resolves the archive path once and, on Unix, opens the resolved directory
+/// without following a final symlink.
+///
+/// Symlinks in the path's ancestors, such as a symlinked temporary directory,
+/// are resolved before the open; the archive directory itself must not be one.
+fn open_archive_root(archive: &Path) -> Result<BundleRoot, RecoveryArchiveError> {
     let absolute =
         std::path::absolute(archive).map_err(|source| RecoveryArchiveError::io(archive, source))?;
-    let archive = resolve_existing_directory(&absolute, "private backup")?;
-    let (manifest_path, encoded) = read_archive_manifest_bytes(&archive, Some(expected_sha256))?;
+    let resolved = resolve_existing_directory(&absolute, ARCHIVE_ROOT_PURPOSE)?;
+    #[cfg(unix)]
+    {
+        let directory = super::open_directory_nofollow(&resolved, ARCHIVE_ROOT_PURPOSE)?;
+        Ok(BundleRoot::from_opened(resolved, directory))
+    }
+    #[cfg(not(unix))]
+    Ok(BundleRoot::from_resolved(resolved))
+}
+
+/// Inspects an archive whose root is already open, reading nothing through
+/// its path again.
+fn inspect_opened_archive(
+    archive: &BundleRoot,
+    network: Network,
+    expected_sha256: &[u8; 32],
+) -> Result<RecoveryArchiveInspection, RecoveryArchiveError> {
+    let (manifest_path, encoded) = read_archive_entry(
+        archive,
+        RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+        OUTER_MANIFEST_PURPOSE,
+        MAX_RECOVERY_ARCHIVE_MANIFEST_BYTES,
+    )?;
+    require_trusted_manifest_digest(&encoded, expected_sha256)?;
     let decode_error = |source| RecoveryArchiveError::ManifestDecode {
         path: manifest_path.clone(),
         source,
@@ -177,7 +219,7 @@ pub fn inspect_private_backup(
             },
         )))
     };
-    let inner = match inspect_inner_manifest(&archive, &manifest, network, expected_sha256) {
+    let inner = match inspect_inner_manifest(archive, &manifest, network, expected_sha256) {
         Ok(inner) => inner,
         Err(error) => {
             // The outer refusal comes first; the inner error stands alone.
@@ -186,7 +228,7 @@ pub fn inspect_private_backup(
     };
     let refusal = outer_refusal.or_else(|| {
         StateBundleManifest::admit_manifest_bytes(
-            &archive,
+            archive,
             &inner.path,
             &inner.encoded,
             network,
@@ -195,7 +237,7 @@ pub fn inspect_private_backup(
         .map_err(RecoveryArchiveError::from)
         .and_then(|admitted| {
             bind_inner_manifest(&manifest, &admitted)?;
-            bind_committed_construction_manifest(&archive, &admitted)?;
+            bind_committed_construction_manifest(archive, &admitted)?;
             bind_checkpoint_database_identities(&manifest, &admitted)
         })
         .err()
@@ -210,17 +252,42 @@ struct InnerManifest {
     inspection: StateBundleInspection,
 }
 
+/// Reads one fixed manifest `name` of the archive root as a regular file
+/// with exactly one link, within `maximum_bytes`.
+///
+/// On Unix the entry is checked and opened relative to the retained root
+/// handle. Outside Unix the hard-link check refuses it before it is opened.
+fn read_archive_entry(
+    archive: &BundleRoot,
+    name: &'static str,
+    purpose: &'static str,
+    maximum_bytes: u64,
+) -> Result<(PathBuf, Vec<u8>), RecoveryArchiveError> {
+    let path = archive.path().join(name);
+    #[cfg(unix)]
+    let encoded = super::read_bounded_regular_file_at(
+        archive.directory(),
+        &path,
+        name,
+        purpose,
+        maximum_bytes,
+    )?;
+    #[cfg(not(unix))]
+    let encoded = super::read_bounded_regular_file(&path, purpose, maximum_bytes)?;
+    Ok((path, encoded))
+}
+
 /// Reads the inner manifest once and checks it against the outer manifest's
 /// commitment before decoding it.
 fn inspect_inner_manifest(
-    archive: &Path,
+    archive: &BundleRoot,
     manifest: &RecoveryArchiveManifest,
     network: Network,
     outer_manifest_sha256: &[u8; 32],
 ) -> Result<InnerManifest, RecoveryArchiveError> {
-    let path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
-    let encoded = read_bounded_regular_file(
-        &path,
+    let (path, encoded) = read_archive_entry(
+        archive,
+        STATE_BUNDLE_MANIFEST_FILE_NAME,
         INNER_MANIFEST_PURPOSE,
         STATE_BUNDLE_MANIFEST_MAX_BYTES,
     )?;
@@ -255,7 +322,7 @@ fn inspect_inner_manifest(
 /// sidecar that differs from the committed one is refused on its digest
 /// whatever it holds.
 fn bind_committed_construction_manifest(
-    archive: &Path,
+    archive: &BundleRoot,
     state_bundle: &StateBundleManifest,
 ) -> Result<(), RecoveryArchiveError> {
     let encoded = read_committed_construction_manifest(archive)?;
@@ -270,45 +337,43 @@ fn bind_committed_construction_manifest(
 
 /// Reads the sidecar bytes through a checkpoint directory handle opened once.
 ///
-/// [`open_checkpoint_directory`] opens the archive directory and the
-/// checkpoint directory relative to it, both with `O_NOFOLLOW`, and returns
-/// only the checkpoint handle; the archive handle is closed once the
-/// checkpoint is open. The sidecar is checked and opened relative to the
-/// checkpoint handle, so renaming or replacing either directory's path after
-/// the checkpoint is opened cannot redirect the read.
+/// [`open_checkpoint_directory`] opens the checkpoint directory relative to
+/// the retained archive root with `O_NOFOLLOW`. The sidecar is checked and
+/// opened relative to the checkpoint handle, so renaming or replacing either
+/// directory's path cannot redirect the read.
 #[cfg(unix)]
-fn read_committed_construction_manifest(archive: &Path) -> Result<Vec<u8>, RecoveryArchiveError> {
+fn read_committed_construction_manifest(
+    archive: &BundleRoot,
+) -> Result<Vec<u8>, RecoveryArchiveError> {
     use rustix::fd::AsFd;
 
     let checkpoint = open_checkpoint_directory(archive)?;
-    read_construction_manifest_at(checkpoint.as_fd(), archive)
+    read_construction_manifest_at(checkpoint.as_fd(), archive.path())
 }
 
 /// The hard-link check refuses the sidecar before opening it on non-Unix platforms.
 #[cfg(not(unix))]
-fn read_committed_construction_manifest(archive: &Path) -> Result<Vec<u8>, RecoveryArchiveError> {
-    let checkpoint = archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+fn read_committed_construction_manifest(
+    archive: &BundleRoot,
+) -> Result<Vec<u8>, RecoveryArchiveError> {
+    let checkpoint = archive.path().join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
     super::verify_directory_nofollow(&checkpoint, "canonical checkpoint directory")?;
-    read_bounded_regular_file(
+    super::read_bounded_regular_file(
         &checkpoint.join(CanonicalConstructionManifestBinding::FILE_NAME),
         CONSTRUCTION_MANIFEST_PURPOSE,
         CanonicalConstructionManifestBinding::MAX_BYTES,
     )
 }
 
-/// Opens the archive directory, then its checkpoint directory relative to
-/// it, both without following a symlink.
-///
-/// Only the checkpoint handle is returned. The archive handle is dropped on
-/// return, and the checkpoint handle stays valid without it.
+/// Opens the checkpoint directory relative to the retained archive root,
+/// without following a symlink.
 #[cfg(unix)]
-fn open_checkpoint_directory(archive: &Path) -> Result<rustix::fd::OwnedFd, RecoveryArchiveError> {
-    use rustix::fd::AsFd;
-
-    let archive_directory = super::open_directory_nofollow(archive, "private backup")?;
+fn open_checkpoint_directory(
+    archive: &BundleRoot,
+) -> Result<rustix::fd::OwnedFd, RecoveryArchiveError> {
     super::open_child_directory_nofollow(
-        archive_directory.as_fd(),
-        &archive.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
+        archive.directory(),
+        &archive.path().join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
         CANONICAL_CHECKPOINT_DIRECTORY_NAME,
         "canonical checkpoint directory",
     )
@@ -333,12 +398,17 @@ fn read_construction_manifest_at(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{fs, path::Path, process::Command};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     use rustix::fd::AsFd;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::state_bundle::inspect::tests::tree_contents;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -376,7 +446,7 @@ mod tests {
         let archive = archive_with_sidecar(b"committed")?;
         let root = fs::canonicalize(archive.path())?;
         let checkpoint = root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
-        let retained = open_checkpoint_directory(&root)?;
+        let retained = open_checkpoint_directory(&open_archive_root(&root)?)?;
 
         // Replace the checkpoint path after its handle was opened: rename the
         // checked directory away and put a symlink to a forged one in its place.
@@ -390,7 +460,7 @@ mod tests {
             read_construction_manifest_at(retained.as_fd(), &root)?,
             b"committed"
         );
-        let error = read_committed_construction_manifest(&root)
+        let error = read_committed_construction_manifest(&open_archive_root(&root)?)
             .err()
             .ok_or("a fresh read must refuse the symlinked checkpoint directory")?;
         assert_unsafe_path(&error, "real directory");
@@ -405,7 +475,7 @@ mod tests {
         fs::remove_file(&sidecar)?;
         make_fifo(&sidecar)?;
 
-        let error = read_committed_construction_manifest(&root)
+        let error = read_committed_construction_manifest(&open_archive_root(&root)?)
             .err()
             .ok_or("a FIFO sidecar must be refused")?;
         assert_unsafe_path(&error, "regular file");
@@ -420,17 +490,240 @@ mod tests {
         let outside = root.join("outside");
         fs::rename(&sidecar, &outside)?;
         std::os::unix::fs::symlink(&outside, &sidecar)?;
-        let error = read_committed_construction_manifest(&root)
+        let error = read_committed_construction_manifest(&open_archive_root(&root)?)
             .err()
             .ok_or("a symlinked sidecar must be refused")?;
         assert_unsafe_path(&error, "regular file");
 
         fs::remove_file(&sidecar)?;
         fs::hard_link(&outside, &sidecar)?;
-        let error = read_committed_construction_manifest(&root)
+        let error = read_committed_construction_manifest(&open_archive_root(&root)?)
             .err()
             .ok_or("a hard-linked sidecar must be refused")?;
         assert_unsafe_path(&error, "hard-linked");
+        Ok(())
+    }
+
+    /// Committed sidecar bytes: authentic, but not a construction manifest,
+    /// so inspection refuses them only after their digest matches.
+    const COMMITTED_SIDECAR: &[u8] = br#"{"format_version":2}"#;
+    /// Entry only a decoy root holds; listing it would refuse the backup.
+    const DECOY_ENTRY: &str = "decoy-entry";
+
+    /// How a test replaces the inspected archive path after its root is open.
+    #[derive(Clone, Copy, Debug)]
+    enum Replacement {
+        /// A symlink to a decoy archive.
+        Symlink,
+        /// A real decoy directory.
+        Directory,
+    }
+
+    /// Writes a decoy archive: forged manifests and sidecar, an extra root
+    /// entry, and no wallet checkpoint.
+    fn write_decoy(decoy: &Path) -> TestResult {
+        fs::create_dir(decoy)?;
+        fs::create_dir(decoy.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
+        fs::write(
+            decoy.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME),
+            b"forged outer",
+        )?;
+        fs::write(decoy.join(STATE_BUNDLE_MANIFEST_FILE_NAME), b"forged inner")?;
+        fs::write(
+            decoy
+                .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
+                .join(SIDECAR),
+            b"forged sidecar",
+        )?;
+        fs::write(decoy.join(DECOY_ENTRY), b"")?;
+        Ok(())
+    }
+
+    /// Renames the archive at `root` away and puts a decoy at its path.
+    fn replace_archive(root: &Path, scratch: &Path, replacement: Replacement) -> TestResult {
+        fs::rename(root, scratch.join("moved"))?;
+        match replacement {
+            Replacement::Symlink => {
+                let decoy = scratch.join("decoy");
+                write_decoy(&decoy)?;
+                std::os::unix::fs::symlink(&decoy, root)?;
+            }
+            Replacement::Directory => write_decoy(root)?,
+        }
+        Ok(())
+    }
+
+    /// Writes an authentic backup under `scratch` whose sidecar is the
+    /// committed one and returns its path and trusted outer SHA-256.
+    fn committed_backup(scratch: &Path) -> TestResult<(PathBuf, [u8; 32])> {
+        let archive = scratch.join("backup");
+        let expected = super::super::tests::backup_committing_sidecar(
+            &archive,
+            COMMITTED_SIDECAR,
+            COMMITTED_SIDECAR,
+        )?;
+        Ok((archive, expected))
+    }
+
+    #[test]
+    fn inspection_reports_only_the_archive_root_opened_first() -> TestResult {
+        for replacement in [Replacement::Symlink, Replacement::Directory] {
+            let scratch = TempDir::new()?;
+            let (archive, expected) = committed_backup(scratch.path())?;
+            let baseline = inspect_private_backup(&archive, Network::ZcashRegtest, &expected)?;
+            // The committed sidecar was authenticated and then refused as
+            // undecodable; a forged one would be refused on its digest.
+            let RecoveryArchiveInspection::Decoded(facts) = &baseline else {
+                return Err("the authentic backup was not decoded".into());
+            };
+            assert!(
+                matches!(
+                    facts.refusal(),
+                    Some(RecoveryArchiveError::ConstructionManifest(_))
+                ),
+                "{facts:?}"
+            );
+
+            let root = open_archive_root(&archive)?;
+            replace_archive(&archive, scratch.path(), replacement)?;
+            let before = tree_contents(scratch.path())?;
+            let inspected = inspect_opened_archive(&root, Network::ZcashRegtest, &expected)?;
+            assert_eq!(
+                tree_contents(scratch.path())?,
+                before,
+                "inspection changed an archive"
+            );
+            assert_eq!(
+                format!("{inspected:?}"),
+                format!("{baseline:?}"),
+                "{replacement:?}"
+            );
+
+            // The replacement is effective: inspecting the path again refuses it.
+            let fresh = inspect_private_backup(&archive, Network::ZcashRegtest, &expected);
+            assert!(fresh.is_err(), "{replacement:?}: {fresh:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_inspection_read_after_a_replacement_stays_in_the_opened_root() -> TestResult {
+        // The archive path is replaced right after the root is opened, after
+        // the outer read, after the inner read, or after the layout checks.
+        for replace_after in 0..4 {
+            for replacement in [Replacement::Symlink, Replacement::Directory] {
+                let scratch = TempDir::new()?;
+                let (archive, _) = committed_backup(scratch.path())?;
+                let outer = fs::read(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?;
+                let inner = fs::read(archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME))?;
+                let root = open_archive_root(&archive)?;
+                let replace_at = |stage: usize| {
+                    if stage == replace_after {
+                        replace_archive(&archive, scratch.path(), replacement)
+                    } else {
+                        Ok(())
+                    }
+                };
+                let case = format!("{replacement:?} after stage {replace_after}");
+
+                replace_at(0)?;
+                let (_, read_outer) = read_archive_entry(
+                    &root,
+                    RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+                    OUTER_MANIFEST_PURPOSE,
+                    MAX_RECOVERY_ARCHIVE_MANIFEST_BYTES,
+                )?;
+                assert_eq!(read_outer, outer, "{case}");
+                replace_at(1)?;
+                let (inner_path, read_inner) = read_archive_entry(
+                    &root,
+                    STATE_BUNDLE_MANIFEST_FILE_NAME,
+                    INNER_MANIFEST_PURPOSE,
+                    STATE_BUNDLE_MANIFEST_MAX_BYTES,
+                )?;
+                assert_eq!(read_inner, inner, "{case}");
+                replace_at(2)?;
+                // The decoy's extra entry and missing wallet checkpoint are not seen.
+                let admitted = StateBundleManifest::admit_manifest_bytes(
+                    &root,
+                    &inner_path,
+                    &read_inner,
+                    Network::ZcashRegtest,
+                    &ROOT_ENTRIES,
+                )
+                .map_err(|error| format!("{case}: {error}"))?;
+                assert_eq!(
+                    admitted.canonical_construction_manifest_sha256(),
+                    hex::encode(CanonicalConstructionManifestBinding::sha256_of(
+                        COMMITTED_SIDECAR
+                    )),
+                    "{case}"
+                );
+                replace_at(3)?;
+                assert_eq!(
+                    read_committed_construction_manifest(&root)?,
+                    COMMITTED_SIDECAR,
+                    "{case}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layout_checks_through_the_opened_root_refuse_changes_inside_it() -> TestResult {
+        let scratch = TempDir::new()?;
+        let (archive, _) = committed_backup(scratch.path())?;
+        let root = open_archive_root(&archive)?;
+        let (inner_path, inner) = read_archive_entry(
+            &root,
+            STATE_BUNDLE_MANIFEST_FILE_NAME,
+            INNER_MANIFEST_PURPOSE,
+            STATE_BUNDLE_MANIFEST_MAX_BYTES,
+        )?;
+        let admit = || {
+            StateBundleManifest::admit_manifest_bytes(
+                &root,
+                &inner_path,
+                &inner,
+                Network::ZcashRegtest,
+                &ROOT_ENTRIES,
+            )
+        };
+        assert!(admit().is_ok());
+
+        // A symlinked wallet checkpoint inside the opened root is refused.
+        let wallet = root
+            .path()
+            .join(crate::state_bundle::WALLET_CHECKPOINT_DIRECTORY_NAME);
+        let moved = scratch.path().join("wallet-elsewhere");
+        fs::rename(&wallet, &moved)?;
+        std::os::unix::fs::symlink(&moved, &wallet)?;
+        let error = admit()
+            .err()
+            .ok_or("a symlinked wallet checkpoint was admitted")?;
+        assert!(
+            matches!(
+                &error,
+                crate::state_bundle::StateBundleError::UnsafePath { reason, .. }
+                    if reason.contains("real directory")
+            ),
+            "{error:?}"
+        );
+        fs::remove_file(&wallet)?;
+        fs::rename(&moved, &wallet)?;
+
+        // An extra entry inside the opened root is refused by name.
+        fs::write(root.path().join(DECOY_ENTRY), b"")?;
+        let error = admit().err().ok_or("an extra root entry was admitted")?;
+        assert!(
+            matches!(
+                &error,
+                crate::state_bundle::StateBundleError::UnexpectedEntry { entry, .. }
+                    if entry == DECOY_ENTRY
+            ),
+            "{error:?}"
+        );
         Ok(())
     }
 

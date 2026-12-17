@@ -17,8 +17,8 @@ use zinder_store::{
 use zinder_wallet_rocksdb::WALLET_ROCKSDB_SCHEMA_VERSION;
 
 use super::{
-    STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_IDENTITY, StateBundleError, StateBundleManifest,
-    parse_network, read_manifest_bytes,
+    BundleRoot, STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_IDENTITY, StateBundleError,
+    StateBundleManifest, parse_network, read_manifest_bytes,
 };
 
 /// What a state-bundle manifest records, before admission.
@@ -325,9 +325,9 @@ impl StateBundleManifest {
 }
 
 /// Manifest bytes a caller already read from `manifest_path` inside the
-/// resolved `root`, with what authenticated them.
+/// retained `root`, with what authenticated them.
 pub(crate) struct ManifestBytes<'a> {
-    pub(crate) root: &'a Path,
+    pub(crate) root: &'a BundleRoot,
     pub(crate) manifest_path: &'a Path,
     pub(crate) encoded: &'a [u8],
     pub(crate) attestation: StateBundleAttestation,
@@ -789,6 +789,99 @@ pub(crate) mod tests {
             .err()
             .ok_or("admission accepted an incomplete bundle")?;
         assert_eq!(refusal.to_string(), admitted.to_string());
+        Ok(())
+    }
+
+    /// Renames the bundle at `root` away and puts a decoy at its path: a
+    /// symlink to a decoy directory, or a real one. The decoy holds a forged
+    /// manifest, an extra root entry, and no wallet checkpoint.
+    #[cfg(unix)]
+    fn replace_bundle(root: &Path, scratch: &Path, symlink: bool) -> TestResult {
+        fs::rename(root, scratch.join("moved"))?;
+        let decoy = if symlink {
+            scratch.join("decoy")
+        } else {
+            root.to_path_buf()
+        };
+        fs::create_dir(&decoy)?;
+        fs::create_dir(decoy.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME))?;
+        fs::write(decoy.join(STATE_BUNDLE_MANIFEST_FILE_NAME), b"forged")?;
+        fs::write(decoy.join("decoy-entry"), b"")?;
+        if symlink {
+            std::os::unix::fs::symlink(&decoy, root)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_inspection_reports_only_the_root_opened_first() -> TestResult {
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        // The root is replaced before the manifest read or after it.
+        for replace_before_read in [true, false] {
+            for symlink in [true, false] {
+                let temporary = TempDir::new()?;
+                let root = bundle_with(&temporary, &manifest)?;
+                let baseline = StateBundleManifest::inspect(&root, Network::ZcashRegtest)?;
+                let StateBundleInspection::Decoded(facts) = &baseline else {
+                    return Err("a current manifest was not decoded".into());
+                };
+                assert!(facts.refusal().is_none(), "{facts:?}");
+                let case = format!("symlink {symlink}, before read {replace_before_read}");
+
+                let opened = BundleRoot::open(&root, "state-bundle root")?;
+                if replace_before_read {
+                    replace_bundle(&root, temporary.path(), symlink)?;
+                }
+                let (manifest_path, encoded) = opened.read_manifest()?;
+                if !replace_before_read {
+                    replace_bundle(&root, temporary.path(), symlink)?;
+                }
+                let before = tree_contents(temporary.path())?;
+                let bytes = ManifestBytes {
+                    root: &opened,
+                    manifest_path: &manifest_path,
+                    encoded: &encoded,
+                    attestation: StateBundleAttestation::Unattested,
+                };
+                let inspected = inspect_manifest_bytes(&bytes, Network::ZcashRegtest, &[])?;
+                StateBundleManifest::admit_manifest_bytes(
+                    &opened,
+                    &manifest_path,
+                    &encoded,
+                    Network::ZcashRegtest,
+                    &[],
+                )
+                .map_err(|error| format!("{case}: {error}"))?;
+                assert_eq!(tree_contents(temporary.path())?, before, "{case}");
+                assert_eq!(format!("{inspected:?}"), format!("{baseline:?}"), "{case}");
+                // The replacement is effective: reading the path again refuses it.
+                assert!(
+                    StateBundleManifest::read(&root, Network::ZcashRegtest).is_err(),
+                    "{case}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_reads_still_accept_a_hard_linked_manifest() -> TestResult {
+        let temporary = TempDir::new()?;
+        let manifest = serde_json::to_value(sample_manifest()?)?;
+        let root = bundle_with(&temporary, &manifest)?;
+        fs::hard_link(
+            root.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
+            temporary.path().join("manifest-alias"),
+        )?;
+        StateBundleManifest::read(&root, Network::ZcashRegtest)?;
+        let StateBundleInspection::Decoded(facts) =
+            StateBundleManifest::inspect(&root, Network::ZcashRegtest)?
+        else {
+            return Err("a current manifest was not decoded".into());
+        };
+        assert!(facts.refusal().is_none(), "{facts:?}");
         Ok(())
     }
 }
