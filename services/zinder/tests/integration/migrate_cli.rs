@@ -349,7 +349,10 @@ mod candidate {
             plan.contains("This binary: candidate 1.x canonical schema 1"),
             "{plan}"
         );
-        ensure!(plan.contains("Readiness:   not ready"), "{plan}");
+        ensure!(plan.contains("Readiness:   not admitted:"), "{plan}");
+        inspected.texts_contain_line(
+            "Remedy:      to run this candidate binary, build the store again at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty; the existing store stays untouched, and 0.x binaries, which do not read this assessment, keep using it",
+        )?;
         inspected.texts_contain_line(
             "Reason:      the store was written by 0.x, before the 1.x frozen header",
         )?;
@@ -382,7 +385,10 @@ mod candidate {
         assert_eq!(field(status, "/outcome")?, "open");
         assert_eq!(field(status, "/code")?, &JsonDocument::Null);
         assert_eq!(field(status, "/store/schema")?, 1);
-        ensure!(plan.contains("Readiness:   ready"), "{plan}");
+        ensure!(plan.contains("Readiness:   schema admitted:"), "{plan}");
+        inspected.texts_contain_line(
+            "Scope:       schema admission of this candidate binary only; the store's inventory and runtime readiness are not checked",
+        )?;
         ensure!(plan.contains("Downtime:    not applicable"), "{plan}");
         ensure!(
             plan.contains(

@@ -890,7 +890,7 @@ fn describe_work(work: &str) -> &'static str {
 fn describe_remedy(remedy: &str) -> &'static str {
     match remedy {
         "rebuild_on_fresh_path" => {
-            "build the store again on an empty path; the existing store stays untouched"
+            "to run this candidate binary, build the store again in an empty location; the existing store stays untouched"
         }
         "check_store_path" => "point the configuration at the store this process expects",
         "use_compatible_binary" => {
@@ -920,6 +920,43 @@ fn describe_remedy(remedy: &str) -> &'static str {
     }
 }
 
+/// The remedy `remedy` in `document`. A fresh build names the empty
+/// location the engine and store need: a PostgreSQL schema or a `RocksDB`
+/// path.
+fn describe_document_remedy(document: &JsonDocument, remedy: &str) -> String {
+    if remedy != "rebuild_on_fresh_path" {
+        return describe_remedy(remedy).to_owned();
+    }
+    let location = match (text(document, "engine"), text(document, "identity")) {
+        ("postgres", "canonical") => {
+            "in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty"
+        }
+        ("postgres", "wallet") => {
+            "in an empty PostgreSQL schema: set `wallet.postgres.schema` to a schema that is absent or empty"
+        }
+        ("postgres", _) => "in an empty PostgreSQL schema",
+        ("rocksdb", "canonical") => {
+            "at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty"
+        }
+        ("rocksdb", "wallet") => {
+            "at an empty RocksDB path: set `wallet.path`, or `storage.data_dir` whose `wallet` subdirectory the store uses, to a location that is absent or empty"
+        }
+        ("rocksdb", _) => "at an empty RocksDB path",
+        _ => return describe_remedy(remedy).to_owned(),
+    };
+    // A 0.x runtime never reads this assessment, so the refusal is this
+    // candidate binary's alone.
+    let existing = if document
+        .get("store")
+        .is_some_and(|store| text(store, "state") == "pre_baseline")
+    {
+        "the existing store stays untouched, and 0.x binaries, which do not read this assessment, keep using it"
+    } else {
+        "the existing store stays untouched"
+    };
+    format!("to run this candidate binary, build the store again {location}; {existing}")
+}
+
 /// The readiness effect, and for a retired READY active generation the
 /// readers that keep serving it.
 fn describe_readiness(document: &JsonDocument) -> String {
@@ -937,12 +974,18 @@ fn describe_readiness(document: &JsonDocument) -> String {
 
 fn readiness_effect(outcome: &str) -> &'static str {
     match outcome {
-        "open" => "ready: this binary opens the store and no work is pending",
-        "pending" => {
-            "not ready: affected roles stay unready until the actor finishes; completion is published only after verification"
+        "open" => {
+            "schema admitted: this candidate binary's schema admits the store and no schema work is pending; the store's inventory and runtime readiness are not checked"
         }
-        "blocked" => "not ready: the actor cannot proceed with this binary, and other roles wait",
-        "refused" => "not ready: assessing again cannot change this until an operator acts",
+        "pending" => {
+            "not admitted yet: roles of this candidate binary stay unready until the actor finishes; completion is published only after verification"
+        }
+        "blocked" => {
+            "not admitted: the actor cannot proceed with this candidate binary, and its other roles wait"
+        }
+        "refused" => {
+            "not admitted: this candidate binary refuses the store, and assessing again cannot change this until an operator acts"
+        }
         _ => "unknown",
     }
 }
@@ -1324,6 +1367,9 @@ fn describe_unplanned_inputs(document: &JsonDocument) -> &'static str {
     }
 }
 
+/// What both text forms assess, and what inspection never checks.
+const SCOPE_LINE: &str = "Scope:       schema admission of this candidate binary only; the store's inventory and runtime readiness are not checked";
+
 fn header_lines(document: &JsonDocument, lines: &mut Vec<String>) {
     lines.push(format!(
         "This binary: candidate 1.x {} schema {} ({}, {})",
@@ -1332,6 +1378,7 @@ fn header_lines(document: &JsonDocument, lines: &mut Vec<String>) {
         text(document, "engine"),
         text(document, "network"),
     ));
+    lines.push(SCOPE_LINE.to_owned());
     lines.push(format!(
         "Installed:   {}",
         document
@@ -1388,7 +1435,7 @@ fn header_lines(document: &JsonDocument, lines: &mut Vec<String>) {
                 lines.push(format!(
                     "Unmet:       {code}: {}; {}",
                     describe_reason(document, code, remedy, requirement),
-                    describe_remedy(remedy)
+                    describe_document_remedy(document, remedy)
                 ));
             }
         }
@@ -1435,7 +1482,10 @@ fn next_lines(document: &JsonDocument, lines: &mut Vec<String>) {
     }
     let remedy = text(document, "remedy");
     if !remedy.is_empty() {
-        lines.push(format!("Remedy:      {}", describe_remedy(remedy)));
+        lines.push(format!(
+            "Remedy:      {}",
+            describe_document_remedy(document, remedy)
+        ));
     }
 }
 

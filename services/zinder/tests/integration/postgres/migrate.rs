@@ -322,6 +322,9 @@ async fn current_store_is_pre_baseline_and_names_no_command() -> Result<()> {
     inspected.texts_contain_line(
         "Reason:      the store was written by 0.x, before the 1.x frozen header",
     )?;
+    inspected.texts_contain_line(
+        "Remedy:      to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty; the existing store stays untouched, and 0.x binaries, which do not read this assessment, keep using it",
+    )?;
     ensure!(!plan.contains("zinder migrate"), "{plan}");
     inspection.cleanup().await
 }

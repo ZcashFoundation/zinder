@@ -2335,7 +2335,17 @@ deployment runs an owner job yet, so a PostgreSQL report names the
 `owner_command` actor.
 
 `status --json` prints the status document above, unchanged and in its key
-order. `status` prints a short text summary. Both text forms print the
+order. `status` prints a short text summary. Both text forms describe only
+whether this candidate binary admits the store's schema. A `Scope` line in
+each says so, and says that inspection checks neither the store's inventory
+nor runtime readiness. The readiness effect in `plan` follows that scope:
+
+- An `open` outcome reads `schema admitted`, never ready, because a store
+  with a valid header can still lack the data a role needs.
+- A `pending`, `blocked`, or `refused` outcome reads `not admitted` by this
+  candidate binary.
+
+Both text forms print the
 `target` schema and compatibility floor of any pending or blocked work, and
 name the next actor; a RocksDB writer is named for the store it writes, so
 derived work never names the canonical writer. `plan` adds the steps, the
@@ -2487,7 +2497,21 @@ never appear in either output.
 
 This build's support is the 1.x baseline: schema 1 with no steps. A current
 0.x store therefore reports `pre_baseline` with `REBUILD_REQUIRED` and names
-no command. An empty PostgreSQL schema reports the 1.x initialization by the
+no command.
+
+For `rebuild_on_fresh_path`, the `Remedy` line of both text forms names the
+empty location that this candidate binary needs:
+
+- On PostgreSQL, set `storage.postgres.schema` to a schema that is absent or
+  empty. A wallet store uses `wallet.postgres.schema` instead.
+- On RocksDB, set `storage.path`, or the `storage.data_dir` whose
+  `canonical` subdirectory the store uses, to a location that is absent or
+  empty. A wallet store uses `wallet.path` or the `wallet` subdirectory
+  instead.
+
+The line also says that the existing store stays untouched. For a
+`pre_baseline` store, it adds that 0.x binaries keep using that store,
+because they do not read this assessment. An empty PostgreSQL schema reports the 1.x initialization by the
 schema owner. The text names `zinder migrate apply` there as a 1.x command
 that this build does not include. The 0.x runtime does not read this decision
 yet, and its writer still provisions an empty schema itself.

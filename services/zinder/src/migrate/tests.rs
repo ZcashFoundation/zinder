@@ -586,7 +586,7 @@ fn trigger_keeps_readers_serving_while_the_writer_replaces() -> TestResult {
     forbid_prefix(&renderings, "Handoff:")?;
     require_line(
         &renderings.1,
-        "Readiness:   not ready: affected roles stay unready until the actor finishes; completion is published only after verification; readers keep serving the READY active generation at schema 1, compatibility floor 1 until a replacement is promoted",
+        "Readiness:   not admitted yet: roles of this candidate binary stay unready until the actor finishes; completion is published only after verification; readers keep serving the READY active generation at schema 1, compatibility floor 1 until a replacement is promoted",
     )?;
     require_line(
         &renderings.1,
@@ -2142,4 +2142,105 @@ fn stopped_view_stage_is_the_reason_of_its_replacement_request() -> TestResult {
             "Request:     the derived writer asked the schema owner to stage a fresh materialized-views generation on zcash-regtest at schema 2, compatibility floor 1; {STOPPED_STANDING}"
         ),
     )
+}
+
+const SCOPE: &str = "Scope:       schema admission of this candidate binary only; the store's inventory and runtime readiness are not checked";
+
+/// A baseline binary for `identity` on `engine`.
+fn baseline_on(engine: StoreEngine, identity: StoreIdentity) -> AdmissionContext {
+    AdmissionContext::new(SchemaSupport::baseline(engine, identity), NETWORK)
+}
+
+#[test]
+fn admitted_header_claims_no_runtime_readiness() -> TestResult {
+    for engine in [StoreEngine::RocksDb, StoreEngine::Postgres] {
+        let renderings = render(
+            &baseline_on(engine, StoreIdentity::Canonical),
+            StoreObservation::new(header(StoreIdentity::Canonical, 1, 1)?),
+        )?;
+        require_in_both(&renderings, SCOPE)?;
+        require_line(
+            &renderings.1,
+            "Readiness:   schema admitted: this candidate binary's schema admits the store and no schema work is pending; the store's inventory and runtime readiness are not checked",
+        )?;
+        forbid_text(&renderings, "Readiness:   ready")?;
+        forbid_text(&renderings, "Readiness:   not ready")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_build_names_the_empty_location_of_each_engine() -> TestResult {
+    let untouched = "the existing store stays untouched";
+    let kept = "the existing store stays untouched, and 0.x binaries, which do not read this assessment, keep using it";
+    let postgres = "to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty";
+    let rocksdb = "to run this candidate binary, build the store again at an empty RocksDB path: set `storage.path`, or `storage.data_dir` whose `canonical` subdirectory the store uses, to a location that is absent or empty";
+    let cases = [
+        (
+            StoreEngine::Postgres,
+            StoreContents::PreBaseline,
+            postgres,
+            kept,
+        ),
+        (
+            StoreEngine::RocksDb,
+            StoreContents::PreBaseline,
+            rocksdb,
+            kept,
+        ),
+        (
+            StoreEngine::Postgres,
+            StoreContents::Unrecognized,
+            postgres,
+            untouched,
+        ),
+        (
+            StoreEngine::RocksDb,
+            StoreContents::Unrecognized,
+            rocksdb,
+            untouched,
+        ),
+    ];
+    for (engine, contents, location, existing) in cases {
+        let renderings = render(
+            &baseline_on(engine, StoreIdentity::Canonical),
+            StoreObservation::new(contents),
+        )?;
+        require_in_both(&renderings, SCOPE)?;
+        require_in_both(&renderings, &format!("Remedy:      {location}; {existing}"))?;
+        require_line(
+            &renderings.1,
+            "Readiness:   not admitted: this candidate binary refuses the store, and assessing again cannot change this until an operator acts",
+        )?;
+        forbid_text(&renderings, "empty path;")?;
+        forbid_text(&renderings, "not ready")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_wallet_build_names_the_wallet_location() -> TestResult {
+    let cases = [
+        (
+            StoreEngine::Postgres,
+            "in an empty PostgreSQL schema: set `wallet.postgres.schema` to a schema that is absent or empty",
+        ),
+        (
+            StoreEngine::RocksDb,
+            "at an empty RocksDB path: set `wallet.path`, or `storage.data_dir` whose `wallet` subdirectory the store uses, to a location that is absent or empty",
+        ),
+    ];
+    for (engine, location) in cases {
+        let renderings = render(
+            &baseline_on(engine, StoreIdentity::Wallet),
+            StoreObservation::new(StoreContents::Unrecognized),
+        )?;
+        require_in_both(
+            &renderings,
+            &format!(
+                "Remedy:      to run this candidate binary, build the store again {location}; the existing store stays untouched"
+            ),
+        )?;
+    }
+    Ok(())
 }
