@@ -10,7 +10,7 @@ use super::{
     SourceBinding, SourceEvidence, StoreIdentity, StoreObservation, TestResult, header,
     render_plan, render_status, require_in_both, schema,
 };
-use zinder_store::schema_admission::TransitionProgress;
+use zinder_store::schema_admission::{ConsumerHistory, TransitionProgress};
 
 const FINISHED: &str = ", transition finished, so its rows stop at its cursor";
 const UNFINISHED: &str = ", transition unfinished, so its rows lead its cursor into the next event";
@@ -55,6 +55,8 @@ fn views_pair(evidence: SourceEvidence) -> TestResult<StoreObservation> {
 /// Evidence for a view stage that applied `applied` with `staged` progress
 /// beside a verified active cursor at event 40 with `active` progress and
 /// fence order `order`, each only where the engine read it.
+///
+/// Its own replay covers the active generation's consumer history.
 fn view_evidence(
     applied: u64,
     staged: Option<TransitionProgress>,
@@ -75,7 +77,8 @@ fn view_evidence(
         applied,
         oldest,
     )
-    .with_active_cursor(cursor);
+    .with_active_cursor(cursor)
+    .with_consumer_history(ConsumerHistory::Covered);
     Ok(staged.map_or(found, |progress| found.with_transition_progress(progress)))
 }
 
@@ -84,7 +87,7 @@ fn view_evidence(
 /// order, and `standing`.
 fn evidence_line(applied: u64, staged: &str, active: &str, fence: &str, standing: &str) -> String {
     format!(
-        "Evidence:    cursor verified in the serving history, fence and replay contract match the source, applied source event {applied}{staged}, source retains events from 30, source tip committed by event unknown; active generation cursor verified in the serving history, applied event 40 of the history that numbered it{active}, {fence}; {standing}"
+        "Evidence:    cursor verified in the serving history, fence and replay contract match the source, applied source event {applied}{staged}, source retains events from 30, source tip committed by event unknown, consumer history covered by its own replay; active generation cursor verified in the serving history, applied event 40 of the history that numbered it{active}, {fence}; {standing}"
     )
 }
 
@@ -254,6 +257,52 @@ fn partial_or_behind_view_stage_catches_up() -> TestResult {
     for (evidence, line, work) in cases {
         let (_, renderings) = assess(evidence)?;
         require_in_both(&renderings, &line)?;
+        require_in_both(&renderings, work)?;
+    }
+    Ok(())
+}
+
+/// A view stage that is otherwise current switches only once it holds the
+/// history the active generation's independent consumers retain.
+#[test]
+fn view_stage_is_promoted_only_on_proof_of_consumer_history() -> TestResult {
+    const REPLAY_CONSUMER: &str = "Work:        replay the READY staged generation's lagging consumer from its canonical source until it holds the active generation's history; it switches nothing";
+    let finished = Some(TransitionProgress::Finished);
+    for (history, clause, standing, work) in [
+        (
+            ConsumerHistory::Transferred,
+            "consumer history transferred and verified",
+            "standing current: ",
+            PROMOTE,
+        ),
+        (
+            ConsumerHistory::Behind,
+            "consumer history behind the active generation's within retained events",
+            "standing consumer_history_behind: ",
+            REPLAY_CONSUMER,
+        ),
+        (
+            ConsumerHistory::Stale,
+            "consumer-history proof older than the active generation's state",
+            "standing consumer_history_unproven: ",
+            CHECK,
+        ),
+        (
+            ConsumerHistory::Incomplete,
+            "consumer history missing rows whose events the source pruned",
+            "standing consumer_history_unproven: ",
+            CHECK,
+        ),
+    ] {
+        let evidence = view_evidence(40, finished, finished, None)?.with_consumer_history(history);
+        let (_, renderings) = assess(evidence)?;
+        for rendered in [&renderings.0, &renderings.1] {
+            for expected in [clause, standing] {
+                if !rendered.contains(expected) {
+                    return Err(format!("missing {expected:?} in:\n{rendered}"));
+                }
+            }
+        }
         require_in_both(&renderings, work)?;
     }
     Ok(())

@@ -348,7 +348,7 @@ fn describe_standing(standing: &JsonDocument) -> String {
     let meaning = match standing.as_str() {
         Some("unknown") => "nothing switches until the writer validates it",
         Some("current") => {
-            "verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; a materialized-view stage, whose rows can lead its cursor, also finished its own transition, and level with or past a verified active cursor needs the active generation's finished transition, a published position compared at or ahead, or the source's tip when the active fence left the source's branch; the writer revalidates it under exclusivity before any switch"
+            "verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; a materialized-view stage, whose rows can lead its cursor, also finished its own transition, and level with or past a verified active cursor needs the active generation's finished transition, a published position compared at or ahead, or the source's tip when the active fence left the source's branch, and beside a READY active generation also proof that it holds the history that generation's independently replayed consumers retain; the writer revalidates it under exclusivity before any switch"
         }
         Some("behind_active") => {
             "behind the active generation by its cursor or published position, or level with a materialized-view active generation partway through a transition, so the writer catches it up before any switch"
@@ -368,6 +368,12 @@ fn describe_standing(standing: &JsonDocument) -> String {
         }
         Some("transition_unfinished") => {
             "the materialized-view stage is partway through a multi-batch transition, so its rows lead its cursor into an event it has not finished; the writer finishes the transition whatever its position, then checks its position again before any switch, and the unfinished transition alone never replaces it"
+        }
+        Some("consumer_history_behind") => {
+            "an independently replayed consumer of the materialized-view stage is behind the active generation's, and the source still retains every event it needs, so the writer catches that consumer up before any switch; the lag alone never replaces the stage"
+        }
+        Some("consumer_history_unproven") => {
+            "nothing proves that the materialized-view stage holds the history the active generation's independently replayed consumers retain, such as reorg incidents whose events the source pruned, so it never switches until the writer proves it; the active generation keeps serving"
         }
         Some("replay_contract_differs") => {
             "it binds another replay contract, so a fresh generation replaces it"
@@ -410,11 +416,12 @@ fn describe_evidence(evidence: Option<&JsonDocument>, standing: &JsonDocument) -
             let active = present(evidence, "active_cursor")
                 .map_or_else(|| "unknown".to_owned(), describe_active_cursor);
             format!(
-                "cursor {}, {binding}, applied source event {}{}, source retains events from {}, source tip committed by event {tip}; active generation cursor {active}",
+                "cursor {}, {binding}, applied source event {}{}, source retains events from {}, source tip committed by event {tip}{}; active generation cursor {active}",
                 describe_cursor_history(evidence),
                 number(evidence, "applied_event"),
                 describe_transition(evidence),
                 number(evidence, "oldest_retained_event"),
+                describe_consumer_history(evidence),
             )
         },
     );
@@ -467,6 +474,29 @@ fn describe_transition(cursor: &JsonDocument) -> String {
             ", transition unfinished, so its rows lead its cursor into the next event".to_owned()
         }
         _ => format!(", transition {transition}"),
+    })
+}
+
+/// Whether a materialized-view stage holds the history the active
+/// generation's independently replayed consumers retain, as a clause of its
+/// evidence. It is empty where the engine reported no proof.
+fn describe_consumer_history(evidence: &JsonDocument) -> String {
+    present(evidence, "consumer_history").map_or_else(String::new, |history| {
+        match history.as_str() {
+            Some("covered") => ", consumer history covered by its own replay".to_owned(),
+            Some("transferred") => ", consumer history transferred and verified".to_owned(),
+            Some("behind") => {
+                ", consumer history behind the active generation's within retained events"
+                    .to_owned()
+            }
+            Some("stale") => {
+                ", consumer-history proof older than the active generation's state".to_owned()
+            }
+            Some("incomplete") => {
+                ", consumer history missing rows whose events the source pruned".to_owned()
+            }
+            _ => format!(", consumer history {history}"),
+        }
     })
 }
 
@@ -706,6 +736,13 @@ fn describe_request_defect(defect: Option<&JsonDocument>) -> String {
             "it replaces the newer staged generation at a compatibility floor below the READY active generation's, which would admit binaries the published generation refuses"
                 .to_owned()
         }
+        Some("staged_source_without_stage") => {
+            "it asks to replace a staged generation, and the store holds none".to_owned()
+        }
+        Some("trigger_beside_unfinished") => {
+            "it asks for a trigger's replacement of an active generation that is not READY, where no writer records one"
+                .to_owned()
+        }
         _ => defect.to_string(),
     }
 }
@@ -927,6 +964,9 @@ fn describe_document_work(document: &JsonDocument) -> &'static str {
         }
         "catch_up_derived" if standing == Some("transition_unfinished") => {
             "finish the READY staged generation's unfinished view transition from its canonical source, then check its position again and extend it while it is behind the active generation, or behind the source's tip when the active fence left the source's branch; it switches nothing"
+        }
+        "catch_up_derived" if standing == Some("consumer_history_behind") => {
+            "replay the READY staged generation's lagging consumer from its canonical source until it holds the active generation's history; it switches nothing"
         }
         "rebuild_derived" if reorganized && resumes_stage => {
             "resume the unfinished staged generation: unwind it to the fork point of the reorg its fence is on, then build along the source's current branch"
