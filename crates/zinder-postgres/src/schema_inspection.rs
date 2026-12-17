@@ -225,7 +225,7 @@ impl PostgresProbePool {
     }
 }
 
-async fn inspect_canonical_store_with_pool(
+pub(crate) async fn inspect_canonical_store_with_pool(
     pool: &PostgresClientPool,
 ) -> Result<StoreObservation, PostgresStoreError> {
     let deadline = ReadDeadline::start(OPERATION, pool.statement_timeout());
@@ -248,19 +248,111 @@ async fn inspect_canonical_store_within(
             )
             .await
             .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-            let observation = observe(&txn, &schema).await?;
+            let observation = observe(&txn, &Scope::alone(&schema)).await?;
             Ok((txn, observation))
         })
     })
     .await
 }
 
-async fn observe(
+/// Inspects the canonical schema `schema` inside `txn`, a transaction the
+/// caller already holds, so the observation shares the caller's snapshot
+/// and the locks the caller holds afterwards.
+///
+/// The `search_path` and `row_security` settings of the standalone
+/// inspection apply to the inspection's own statements only: both are
+/// restored, still transaction-local, before this returns, so the caller's
+/// later statements resolve and filter as they did before. A failed
+/// inspection leaves the transaction aborted. Relations the transaction
+/// already locked, such as a writer fence row the caller claimed, pass the
+/// relation-binding proofs as the caller's own; any other relation a name
+/// leads to fails them as in [`inspect_canonical_store`].
+///
+/// In a repeatable-read transaction every fact comes from the caller's
+/// snapshot, which inspection must take with its first statement for the
+/// caller's later reads to share it. In a read-committed transaction each
+/// statement reads the latest committed state, so facts can come from
+/// different moments; the caller must only accept an observation that
+/// matches what it already admitted, and retry on any other.
+///
+/// # Errors
+///
+/// As [`inspect_canonical_store`], without its retry: a change after the
+/// snapshot returns [`PostgresStoreError::SerializationFailure`] and leaves
+/// any retry to the caller's transaction.
+pub(crate) async fn inspect_canonical_store_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<StoreObservation, PostgresStoreError> {
+    let schema = validate_schema_name(schema)?;
+    let saved = txn
+        .query_typed_one(
+            "SELECT pg_catalog.current_setting('search_path'), \
+                    pg_catalog.current_setting('row_security')",
+            &[],
+        )
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    let (search_path, row_security): (String, String) =
+        (catalog_field(&saved, 0)?, catalog_field(&saved, 1)?);
+    txn.batch_execute("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL row_security = off")
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    let held = txn
+        .query_typed_one(
+            &format!(
+                "SELECT coalesce(array_agg(DISTINCT l.relation), '{{}}')::oid[] FROM pg_locks l \
+                 WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' \
+                   AND l.relation >= '{FIRST_NORMAL_OBJECT_ID}'::oid"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    let held_before: Vec<u32> = catalog_field(&held, 0)?;
+    let observation = observe(
+        txn,
+        &Scope {
+            schema,
+            held_before: &held_before,
+        },
+    )
+    .await?;
+    txn.query_typed_one(
+        "SELECT pg_catalog.set_config('search_path', $1, true), \
+                pg_catalog.set_config('row_security', $2, true)",
+        &[(&search_path, Type::TEXT), (&row_security, Type::TEXT)],
+    )
+    .await
+    .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+    Ok(observation)
+}
+
+/// The schema one inspection reads, and the relations its transaction
+/// already held locks on when inspection began.
+struct Scope<'a> {
+    schema: &'a str,
+    /// Relations locked before inspection's first name lookup. A
+    /// standalone inspection's own transaction holds none.
+    held_before: &'a [u32],
+}
+
+impl<'a> Scope<'a> {
+    /// A standalone inspection of `schema` in its own transaction.
+    const fn alone(schema: &'a str) -> Self {
+        Self {
+            schema,
+            held_before: &[],
+        }
+    }
+}
+
+async fn observe(
+    txn: &Transaction<'_>,
+    scope: &Scope<'_>,
+) -> Result<StoreObservation, PostgresStoreError> {
     checkpoint("attempt").await;
-    let census = Census::read(txn, schema).await?;
+    let census = Census::read(txn, scope.schema).await?;
     if !census.namespace_exists || !census.holds_objects {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
@@ -274,7 +366,7 @@ async fn observe(
             // requires is missing. Any other relation under the ledger's
             // name proves no 1.x store.
             if ledger.is_readable_table()
-                && SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
+                && SnapshotTable::find(txn, scope, LEDGER_TABLE, ledger, LEDGER_COLUMNS)
                     .await?
                     .is_some()
             {
@@ -284,7 +376,7 @@ async fn observe(
         } else if let Some(pre_baseline) = census.pre_baseline.filter(|table| table.is_table())
             && SnapshotTable::find(
                 txn,
-                schema,
+                scope,
                 PRE_BASELINE_TABLE,
                 pre_baseline,
                 PRE_BASELINE_COLUMNS,
@@ -300,7 +392,7 @@ async fn observe(
     };
     // A header relation without the frozen shape proves no 1.x store.
     let header_table = if header_table.is_readable_table() {
-        SnapshotTable::find(txn, schema, HEADER_TABLE, header_table, HEADER_COLUMNS).await?
+        SnapshotTable::find(txn, scope, HEADER_TABLE, header_table, HEADER_COLUMNS).await?
     } else {
         None
     };
@@ -315,7 +407,7 @@ async fn observe(
         return Ok(StoreObservation::new(contents));
     };
     let journal = if header.identity() == StoreIdentity::Canonical {
-        read_canonical_ledger(txn, schema, &header_table, ledger_table, header).await?
+        read_canonical_ledger(txn, scope, &header_table, ledger_table, header).await?
     } else {
         // Only the canonical store keeps a ledger. The decision refuses the
         // identity before it looks at any journal; a ledger beside a derived
@@ -380,14 +472,14 @@ const fn ledger_journal(present: bool) -> JournalState {
 /// network checks ahead of it.
 async fn read_canonical_ledger(
     txn: &Transaction<'_>,
-    schema: &str,
+    scope: &Scope<'_>,
     header_table: &SnapshotTable,
     ledger: Option<Relation>,
     header: StoreHeader,
 ) -> Result<JournalState, PostgresStoreError> {
     let ledger = match ledger.filter(|ledger| ledger.is_readable_table()) {
         Some(ledger) => {
-            SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS).await?
+            SnapshotTable::find(txn, scope, LEDGER_TABLE, ledger, LEDGER_COLUMNS).await?
         }
         None => None,
     };
@@ -411,6 +503,8 @@ struct SnapshotTable {
     attnums: Vec<i16>,
     /// Each of those columns' type OID, in the same order.
     type_oids: Vec<u32>,
+    /// The relations the caller's transaction locked before inspection.
+    held_before: Vec<u32>,
 }
 
 impl SnapshotTable {
@@ -424,7 +518,7 @@ impl SnapshotTable {
     /// change. A read column must hold its values in the table's storage.
     async fn find(
         txn: &Transaction<'_>,
-        schema: &str,
+        scope: &Scope<'_>,
         name: &'static str,
         relation: Relation,
         columns: &'static [(&'static str, &'static str)],
@@ -449,6 +543,7 @@ impl SnapshotTable {
                 catalog_field::<bool>(row, 4)?,
             ));
         }
+        let schema = scope.schema;
         let mut table = Self {
             schema: schema.to_owned(),
             name,
@@ -457,6 +552,7 @@ impl SnapshotTable {
             columns,
             attnums: Vec::with_capacity(columns.len()),
             type_oids: Vec::with_capacity(columns.len()),
+            held_before: scope.held_before.to_vec(),
         };
         for (column, kind) in columns {
             let Some((_, _, attnum, type_oid, _)) =
@@ -510,6 +606,10 @@ impl SnapshotTable {
     /// The lock, its checks, and the read run inside a savepoint, so
     /// [`Self::failed_statement`] can still ask whether the table kept its
     /// name.
+    ///
+    /// Relations the caller's transaction locked before inspection began,
+    /// [`Scope::held_before`], also pass both proofs: their locks predate
+    /// every name lookup inspection makes.
     async fn read(
         &self,
         txn: &Transaction<'_>,
@@ -517,6 +617,8 @@ impl SnapshotTable {
         select_list: &str,
         row_limit: i64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
+        let bound: Vec<u32> = bound.iter().chain(&self.held_before).copied().collect();
+        let bound = bound.as_slice();
         let statement = format!(
             "SELECT {select_list} FROM ONLY {} WHERE (SELECT {}) LIMIT $2",
             self.qualified,

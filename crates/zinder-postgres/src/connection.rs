@@ -721,9 +721,14 @@ impl PostgresClientPool {
     }
 
     pub(crate) fn latch_admission_refusal(&self, error: &PostgresStoreError) {
-        if let PostgresStoreError::AdmissionRefused { reason } = error {
-            let _ = self.inner.admission_refusal.get_or_init(|| reason.clone());
-        }
+        let refusal = if let PostgresStoreError::AdmissionRefused { reason } = error {
+            reason.clone()
+        } else if let PostgresStoreError::SchemaAdmissionRefused { reason } = error {
+            reason.to_string()
+        } else {
+            return;
+        };
+        let _ = self.inner.admission_refusal.get_or_init(|| refusal);
     }
 
     pub(crate) fn check_admission(&self) -> Result<(), PostgresStoreError> {

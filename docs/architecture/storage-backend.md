@@ -1055,7 +1055,7 @@ A materialized-view store with the wrong format returns
 Header admission is planned for 1.x. The 0.x runtime does not use it: the
 `zinder_store::schema_admission` model below exists as a pure decision,
 but no 0.x release provisions headers or journals, wires the decision
-into any engine open or runtime role, ships the `zinder migrate`
+into any supported engine open or runtime role, ships the `zinder migrate`
 command, or converts a 0.x store to 1.x. The engine and CLI behavior this section
 describes is the planned 1.x behavior. A 0.x store is admitted by the
 rules and remedies in [Schema admission](#schema-admission).
@@ -1978,7 +1978,9 @@ bytes or the post-quantum format, scheme, and commitment.
 `canonical_schema_support()` gives this binary's support: the 1.x baseline,
 with no steps. Today no runtime, owner job, or CLI calls these functions, and
 no release provisions the header table or the ledger. The readers and writers
-above still check `store_metadata.schema_version`. The tables below are the
+above still check `store_metadata.schema_version`; only the internal
+[candidate runtime admission](#candidate-runtime-admission) opens call
+inspection. The tables below are the
 shape that 1.x owner provisioning must create and that inspection reads now.
 
 Inspection runs in one repeatable-read, read-only transaction. It reads the
@@ -2269,6 +2271,76 @@ granted role when the tables do not enable row-level security. A missing grant, 
 policy, or any other read failure is a `PostgresStoreError`, never an
 observation. A denied grant or policy reports SQLSTATE `42501`
 (`insufficient_privilege`).
+
+#### Candidate runtime admission
+
+The canonical writer and reader carry the 1.x admission path behind
+internal entry points that no runtime role, configuration field, or
+environment variable selects:
+`PostgresCanonicalWriter::open_ready_with_candidate_header_admission` and
+`PostgresCanonicalReader::open_with_candidate_header_admission`. The opt-in
+belongs to those opens alone, not to `PostgresWriterConfig`, so
+`PostgresCanonicalBuilder::begin_construction` and `open_ready` keep the
+0.x path with any configuration. Every other open keeps the 0.x checks
+above. The path never runs DDL, writes the header or the ledger, or
+initializes a schema.
+
+Both roles use the inspection above, with its pinned `search_path`,
+`row_security` off, quoted schema, `ONLY` reads, and relation-binding
+proofs, and assess its observation with the shared decision. Only
+`Disposition::Open` continues. A refusal returns
+`PostgresStoreError::SchemaAdmissionRefused` with its `RefusalReason`; a
+wait, such as an unfinished step, returns
+`PostgresStoreError::SchemaAdmissionWait` with its reason code. Either
+leaves every catalog fact and row unchanged, the writer fence included.
+
+A candidate writer inspects and assesses as `AdmissionRole::Writer` before
+it takes the writer lease or reads any control record. An admitted writer
+only checks that the required tables exist, then claims the fence. The
+preflight reads its own snapshot, so the owner can overtake it. The claim's
+first observation of the fence locks the row `FOR UPDATE`, so it waits for
+an owner transaction that holds the row and observes the term that
+transaction commits. After the claim, the same read-committed transaction
+inspects and assesses again. Relations the claim already locked pass the
+inspection's binding proofs. The claim commits only when that assessment
+opens the writer on exactly the preflight's admission. Each statement reads
+the latest committed state, so an owner transaction that commits between
+two of them can mix two states. A mixed or changed observation, a refusal
+or wait included, rolls the claim back with a retryable
+`SerializationFailure`. The next open assesses the store again and reports
+the typed refusal or wait itself. A rolled-back claim leaves the writer
+instance's saved fence observation as it was before the claim, so a retry
+with the same configuration observes the fence again. Then `open_ready`
+validates the 0.x inventory as the admitted format.
+
+This binds the admission to the fence only when the owner keeps one rule.
+A transaction that records a blocking step or changes the header first
+takes the fence row and ends the writer's lease term. It advances
+`lease_term` and expires the lease in the same transaction. An owner
+transaction that held the row before the claim is visible to the claim's
+observation and recheck. One that takes it afterwards ends the claimed
+term, so every later write fails with `WriterFenceLost`. Ending the term
+alone does not fail a waiting claim; another live writer holding the fence
+still does. An `online` step needs no fence: a writer admitted before it
+keeps writing, and new opens wait until the step finishes.
+
+A candidate reader inspects as the first statements of the repeatable-read
+transaction that captures its versioned state, so the admission and the
+state it serves come from one snapshot. It reads no canonical relation
+before inspection, and checks that `store_metadata` exists only after
+inspection admits the store. An open assesses as `AdmissionRole::Reader`.
+Every `refresh_snapshot` and `snapshot_at_epoch` assesses with
+`serving_reader_disposition` on the admission the reader holds, inside its
+own state snapshot. Refreshes are serialized, and the held admission is
+replaced only after the refresh's snapshot passes every check. A serving
+reader keeps serving through an `online` step on its header and adopts the
+header of a finished step that still admits it. A snapshot that admits an
+older header, lower in schema or floor than the held one, comes from a
+replica that has not replayed the held header or from a replaced store. It
+returns the retryable `StoreNotReady` and keeps the held admission. A
+reader returns `SchemaAdmissionWait` while a blocking step is unfinished,
+and latches a refusal such as a raised floor, so every later call returns
+`AdmissionRefused`.
 
 ### PostgreSQL spent outputs
 

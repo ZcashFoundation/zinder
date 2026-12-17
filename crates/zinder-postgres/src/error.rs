@@ -6,6 +6,7 @@ use url::Url;
 use zinder_core::{BlockHeight, ShieldedProtocol};
 use zinder_segment_store::SegmentBlobError;
 use zinder_store::ArtifactFamily;
+use zinder_store::schema_admission::{ReasonCode, RefusalReason};
 use zinder_wallet_projection::WalletProjectionContractError;
 
 /// Redacts credentials, passwords, and query strings from a PostgreSQL DSN before logging.
@@ -174,6 +175,23 @@ pub enum PostgresStoreError {
     AdmissionRefused {
         /// Exact mismatch reason.
         reason: String,
+    },
+
+    /// Candidate 1.x header admission found the store not yet open for
+    /// this role, such as an unfinished schema step. The open changed
+    /// nothing; open again after the code clears.
+    #[error("postgres canonical schema admission is waiting: {code}")]
+    SchemaAdmissionWait {
+        /// The store's stable reason code.
+        code: ReasonCode,
+    },
+
+    /// Candidate 1.x header admission refused the store for this role. The
+    /// open changed nothing, and retrying in this process cannot succeed.
+    #[error("postgres canonical schema admission refused: {reason}")]
+    SchemaAdmissionRefused {
+        /// The refusal, with its code and remedy.
+        reason: RefusalReason,
     },
 
     /// The node's activation table differs from the admitted schedule at or
@@ -507,6 +525,7 @@ impl PostgresStoreError {
             Self::Config { .. }
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
+                | Self::SchemaAdmissionRefused { .. }
                 | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::ArtifactCorrupt { .. }
                 | Self::WalletProjectionCorrupt { .. }
@@ -521,6 +540,7 @@ impl PostgresStoreError {
             Self::Config { .. }
                 | Self::Tls { .. }
                 | Self::AdmissionRefused { .. }
+                | Self::SchemaAdmissionRefused { .. }
                 | Self::NetworkUpgradeScheduleConflict { .. }
                 | Self::WriterFenceLost { .. }
                 | Self::ArtifactCorrupt { .. }

@@ -6,6 +6,7 @@
 //! immutable `.zseg` settled segments stored in [`zinder_segment_store::SegmentBlobStore`]
 //! (`S3`/`R2`, `HttpRange`, or `Fs`).
 
+mod canonical_admission;
 mod connection;
 mod encoding;
 mod error;

@@ -33,6 +33,7 @@ use zinder_store::{
     TreeStateReplayOutcome, decode_compact_block_artifact,
 };
 
+use crate::canonical_admission::{self, ReaderAdmission};
 use crate::connection::{
     PostgresClientPool, PostgresPoolConfig, PostgresProbePool, check_read_cancellation,
 };
@@ -69,6 +70,7 @@ use crate::tree_state_verification::{
     ObservedVerification, read_checkpoint_rows_in_txn, verified_final_roots_blocking,
 };
 use crate::{PostgresSnapshotInvalidation, PostgresStoreError};
+use zinder_store::schema_admission::AdmittedSchema;
 
 mod light_client_proofs;
 
@@ -286,7 +288,7 @@ pub async fn probe_ready_store_summary(
         pool.schema_name(),
         expected_network,
         CatalogRead::Skip,
-        None,
+        (None, None),
     )
     .await?;
     if !state.ready {
@@ -369,6 +371,10 @@ struct PostgresCanonicalShared {
     verification: parking_lot::Mutex<ObservedVerification>,
     /// Newest writer reorg halt record this reader has observed.
     reorg_halt: parking_lot::Mutex<ObservedReorgHalt>,
+    /// The candidate 1.x header admission this reader serves on, readmitted
+    /// in every refresh's snapshot and replaced only after that snapshot is
+    /// served, or `None` under the shipped 0.x checks.
+    header_admission: Option<parking_lot::Mutex<AdmittedSchema>>,
 }
 
 /// Admitted PostgreSQL + object-storage canonical reader issuing pinned [`PostgresCanonicalSnapshot`]s.
@@ -413,7 +419,25 @@ impl PostgresCanonicalReader {
         config: PostgresReaderConfig,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
-        Self::open_admitting(config, None, None).await
+        Self::open_admitting(config, None, None, false).await
+    }
+
+    /// Opens like [`Self::open`], or like [`Self::open_with_reorg_policy`]
+    /// when `reorg_policy` is set, but only when candidate 1.x header
+    /// admission opens the store for a reader, and readmits it the same way
+    /// in every refresh. Each admission is decided in the snapshot that
+    /// captures the state it admits.
+    ///
+    /// Not a supported deployment setting: no 0.x release provisions the
+    /// header table or ledger it reads. See the storage architecture's
+    /// candidate runtime admission.
+    #[doc(hidden)]
+    pub async fn open_with_candidate_header_admission(
+        config: PostgresReaderConfig,
+        reorg_policy: Option<zinder_store::CanonicalReorgPolicy>,
+    ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
+    {
+        Self::open_admitting(config, reorg_policy, None, true).await
     }
 
     /// Opens like [`Self::open`], but admits only a store whose reorg window
@@ -426,7 +450,7 @@ impl PostgresCanonicalReader {
         reorg_policy: zinder_store::CanonicalReorgPolicy,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
-        Self::open_admitting(config, Some(reorg_policy), None).await
+        Self::open_admitting(config, Some(reorg_policy), None, false).await
     }
 
     /// Opens the pool, verifies schema identity and READY admission, and captures
@@ -441,7 +465,7 @@ impl PostgresCanonicalReader {
         epoch_id: ChainEpochId,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
-        Self::open_admitting(config, None, Some(epoch_id)).await
+        Self::open_admitting(config, None, Some(epoch_id), false).await
     }
 
     /// Opens like [`Self::open_at_epoch`], admitting only a store whose reorg
@@ -452,25 +476,32 @@ impl PostgresCanonicalReader {
         epoch_id: ChainEpochId,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
-        Self::open_admitting(config, Some(reorg_policy), Some(epoch_id)).await
+        Self::open_admitting(config, Some(reorg_policy), Some(epoch_id), false).await
     }
 
     async fn open_admitting(
         config: PostgresReaderConfig,
         reorg_policy: Option<zinder_store::CanonicalReorgPolicy>,
         target_epoch: Option<ChainEpochId>,
+        header_admission: bool,
     ) -> Result<(Self, PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError>
     {
         let pool = PostgresClientPool::new_async(config.pool).await?;
         let schema = validate_schema_name(pool.schema_name())?.to_owned();
-        require_store_relation(&pool, &schema).await?;
+        // Candidate admission decides from the header and ledger alone, in
+        // the snapshot that captures the state, before that snapshot reads
+        // any layout-specific relation or row.
+        let header_admission = header_admission.then_some(ReaderAdmission::Open);
+        if header_admission.is_none() {
+            require_store_relation(&pool, &schema).await?;
+        }
 
         let init = load_admitted_state_at_epoch(
             &pool,
             &schema,
             config.expected_network,
             CatalogRead::Open,
-            target_epoch,
+            (target_epoch, header_admission),
         )
         .await?;
         verify_required_tables_present(&pool, &schema).await?;
@@ -510,6 +541,7 @@ impl PostgresCanonicalReader {
             })?,
             verification: parking_lot::Mutex::new(init.verification),
             reorg_halt: parking_lot::Mutex::new(init.reorg_halt),
+            header_admission: init.header_admission.map(parking_lot::Mutex::new),
         });
         let snapshot = PostgresCanonicalSnapshot {
             catalog: init.catalog,
@@ -569,13 +601,20 @@ impl PostgresCanonicalReader {
     ) -> Result<(PostgresCanonicalSnapshot, PostgresWriterFenceStatus), PostgresStoreError> {
         self.shared.pool.check_admission()?;
         let schema = self.shared.pool.schema_name().to_owned();
+        // The catalog lock serializes refreshes, so each one readmits the
+        // header the previous one stored.
         let mut catalog = self.shared.catalog.lock().await;
+        let header_admission = self
+            .shared
+            .header_admission
+            .as_ref()
+            .map(|held| ReaderAdmission::Serving(*held.lock()));
         let mut state = load_admitted_state_at_epoch(
             &self.shared.pool,
             &schema,
             self.shared.network,
             CatalogRead::Refresh(Arc::clone(&catalog), Arc::clone(&self.shared.admission)),
-            target_epoch,
+            (target_epoch, header_admission),
         )
         .await?;
         if !state.ready {
@@ -601,6 +640,12 @@ impl PostgresCanonicalReader {
             return Err(PostgresStoreError::admission(
                 "store cursor authentication key changed while the reader was open",
             ));
+        }
+        if let (Some(held), Some(admitted)) =
+            (&self.shared.header_admission, state.header_admission)
+        {
+            // The snapshot never admits an older header than the held one.
+            *held.lock() = admitted;
         }
         if target_epoch.is_none() || state.sealed_tip > catalog.sealed_tip {
             *catalog = Arc::clone(&state.catalog);
@@ -3172,6 +3217,9 @@ struct AdmittedStoreState {
     fence_status: PostgresWriterFenceStatus,
     verification: ObservedVerification,
     reorg_halt: ObservedReorgHalt,
+    /// The candidate header admission decided in the same snapshot, when
+    /// the read asked for one.
+    header_admission: Option<AdmittedSchema>,
 }
 
 #[derive(Clone)]
@@ -3451,7 +3499,7 @@ async fn load_admitted_state_at_epoch(
     schema: &str,
     expected_network: Network,
     catalog_read: CatalogRead,
-    target_epoch: Option<ChainEpochId>,
+    (target_epoch, header): (Option<ChainEpochId>, Option<ReaderAdmission>),
 ) -> Result<AdmittedStoreState, PostgresStoreError> {
     let schema_owned = schema.to_owned();
     let expected_net_name = zinder_core::wire::encode_zinder_native_chain_name(expected_network);
@@ -3464,6 +3512,8 @@ async fn load_admitted_state_at_epoch(
         .with_read_transaction("reading postgres canonical admission state", move |txn| {
             let catalog_read = catalog_read.clone();
             Box::pin(async move {
+                let admitted = admit_header_in_txn(&txn, &schema_owned, expected_network, header);
+                let admitted = admitted.await?;
                 let (row, fence, upgrade_park, verification, reorg_halt) =
                     read_admission_rows_in_txn(&txn, &schema_owned, &catalog_read).await?;
                 if matches!(
@@ -3515,6 +3565,7 @@ async fn load_admitted_state_at_epoch(
                     &mut state,
                 )
                 .await?;
+                state.header_admission = admitted;
                 Ok((txn, Some(state)))
             })
         })
@@ -4208,6 +4259,7 @@ fn build_admitted_store_state(
         },
         verification,
         reorg_halt,
+        header_admission: None,
     }
 }
 
@@ -4914,6 +4966,8 @@ async fn admit_settled_compact_sections(
 }
 
 /// Refuses a schema without the store's metadata relation.
+const STORE_RELATION_OPERATION: &str = "checking canonical store table presence";
+
 async fn require_store_relation(
     pool: &PostgresClientPool,
     schema: &str,
@@ -4921,14 +4975,52 @@ async fn require_store_relation(
     let probe_name = format!("{schema}.store_metadata");
     let exists: Option<String> = pool
         .read_typed(
-            "checking canonical store table presence",
+            STORE_RELATION_OPERATION,
             "SELECT to_regclass($1)::text",
             &[(&probe_name, Type::TEXT)],
         )
         .await?
         .first()
         .and_then(|row| row.get(0));
-    if exists.is_none() {
+    require_store_relation_found(exists.is_some(), &probe_name)
+}
+
+/// Decides candidate header admission as the first statements of `txn`,
+/// then requires the store relation, or does nothing without `admission`.
+///
+/// Inspection's first statement takes the repeatable-read snapshot that
+/// every later read of `txn` shares.
+async fn admit_header_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    network: Network,
+    admission: Option<ReaderAdmission>,
+) -> Result<Option<AdmittedSchema>, PostgresStoreError> {
+    let Some(admission) = admission else {
+        return Ok(None);
+    };
+    let admitted =
+        canonical_admission::admit_reader_in_txn(txn, schema, network, admission).await?;
+    require_store_relation_in_txn(txn, schema).await?;
+    Ok(Some(admitted))
+}
+
+/// [`require_store_relation`] inside a read transaction the caller holds.
+async fn require_store_relation_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+) -> Result<(), PostgresStoreError> {
+    let probe_name = format!("{schema}.store_metadata");
+    let exists: Option<String> = txn
+        .query_typed_one("SELECT to_regclass($1)::text", &[(&probe_name, Type::TEXT)])
+        .await
+        .map_err(|error| PostgresStoreError::sql(STORE_RELATION_OPERATION, &error))?
+        .get(0);
+    require_store_relation_found(exists.is_some(), &probe_name)
+}
+
+fn require_store_relation_found(exists: bool, probe_name: &str) -> Result<(), PostgresStoreError> {
+    if !exists {
         return Err(PostgresStoreError::admission(format!(
             "canonical store relation {probe_name} is missing"
         )));
