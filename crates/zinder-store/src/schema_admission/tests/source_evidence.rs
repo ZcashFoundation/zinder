@@ -30,6 +30,10 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
             SourceStanding::BehindActive,
         ),
         (
+            Some(off_branch_evidence(8, Some(9))?),
+            SourceStanding::BehindSource,
+        ),
+        (
             Some(evidence(SourceBinding::Matches, 8, 10, Some(9))?),
             SourceStanding::CursorExpired,
         ),
@@ -107,7 +111,9 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(staged),
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
-                SourceStanding::BehindActive => SchemaWork::CatchUpDerived(staged),
+                SourceStanding::BehindActive | SourceStanding::BehindSource => {
+                    SchemaWork::CatchUpDerived(staged)
+                }
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -247,7 +253,9 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(newer),
                 SourceStanding::Current => SchemaWork::PromoteDerived(newer),
-                SourceStanding::BehindActive => SchemaWork::CatchUpDerived(newer),
+                SourceStanding::BehindActive | SourceStanding::BehindSource => {
+                    SchemaWork::CatchUpDerived(newer)
+                }
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -286,7 +294,7 @@ fn staged_evidence_is_reported_as_observed() -> TestResult {
     assert!(
         document.contains(concat!(
             r#""rebuild":{"state":"absent"}},"staged_source":{"history":"verified","#,
-            r#""binding":"matches","applied_event":8,"oldest_retained_event":9,"#,
+            r#""binding":"matches","applied_event":8,"oldest_retained_event":9,"source_tip_event":null,"#,
             r#""active_cursor":{"history":"verified","applied_event":9,"fence_order":null}},"#,
             r#""staged_standing":"behind_active","replacement_request":null,"proposed_replacement_request":null,"outcome":"pending","code":"REBUILD_REQUIRED","#,
             r#""serving":null,"actor":"store_writer","command":null,"work":"catch_up_derived","#,

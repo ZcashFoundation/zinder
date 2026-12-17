@@ -1188,14 +1188,17 @@ enum StagedGeneration {
 /// rebuilds it, but its READY record and header alone never switch readers
 /// to it: the switch needs current source evidence. With none, the writer
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
-/// the READY active generation it catches up first
+/// the READY active generation, or behind the source's tip when the active
+/// fence left the source's branch, it catches up first
 /// ([`SchemaWork::CatchUpDerived`]); a stage that can never become current
 /// is replaced ([`SchemaWork::ReplaceDerived`]); and only current evidence
 /// promotes it.
 const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> SchemaWork {
     match standing {
         SourceStanding::Current => SchemaWork::PromoteDerived(target),
-        SourceStanding::BehindActive => SchemaWork::CatchUpDerived(target),
+        SourceStanding::BehindActive | SourceStanding::BehindSource => {
+            SchemaWork::CatchUpDerived(target)
+        }
         SourceStanding::Unknown => SchemaWork::CheckStagedSource(target),
         SourceStanding::CursorExpired
         | SourceStanding::CursorExhausted
@@ -1428,11 +1431,23 @@ pub enum SchemaWork {
     ///
     /// Building and switching are separate. Whatever the rebuild validated
     /// while it built, the switch revalidates under the writer's
-    /// exclusivity, in the switching transaction on PostgreSQL: the
-    /// canonical source's fence and replay contract, that the source still
-    /// retains the event after the generation's cursor, that the
-    /// generation is not behind the READY active generation, and the
-    /// pointer and fence guards above. Any failure switches nothing.
+    /// exclusivity, in the switching transaction on PostgreSQL:
+    ///
+    /// - that the generation's cursor resumes the serving canonical
+    ///   history, carrying its lineage with the event it numbers having
+    ///   committed the cursor's tip there (ADR-0013 decision 8);
+    /// - the canonical source's fence and replay contract;
+    /// - that the source still retains the event after the generation's
+    ///   cursor;
+    /// - the generation's position: not behind a READY active generation
+    ///   verified in the same history, at or ahead of its fence on the
+    ///   current branch when that history differs, or, when the active
+    ///   fence left the source's branch, at the event that committed the
+    ///   source's tip;
+    /// - the pointer and fence guards above.
+    ///
+    /// The same [`SourceEvidence`] rules decide each check, so any check
+    /// whose standing is not current switches nothing.
     RebuildDerived(StoreHeader),
     /// `RocksDB` only: build a fresh generation at this header beside the
     /// READY active store, discarding any staged store, where a generation
@@ -1453,21 +1468,26 @@ pub enum SchemaWork {
     CheckStagedSource(StoreHeader),
     /// `RocksDB` only: extend a READY staged store at this header from its
     /// canonical source until it is no longer behind the READY active
-    /// generation, then assess again. It reads the rebuild's sources but
+    /// generation, or, when the active fence left the source's branch,
+    /// until it applied the event that committed the source's tip, then
+    /// assess again. It reads the rebuild's sources but
     /// reserves no rebuild space, and it never switches the pointer.
     CatchUpDerived(StoreHeader),
     /// `RocksDB` only: finish the promotion of a staged store that is already
     /// READY at this header, which a crash interrupted after the writer
     /// durably marked it READY and before it switched the active-set
     /// pointer. It is decided only on current source evidence: the staged
-    /// store binds the canonical source's fence and replay contract, the
-    /// source still retains its next event, and it is not behind the READY
-    /// active generation.
+    /// store's cursor resumes the serving canonical history, it binds the
+    /// source's fence and replay contract, the source still retains its
+    /// next event, and it is not behind the READY active generation, or is
+    /// at the source's tip when the active fence left the source's branch.
     ///
     /// The decision is not the switch. The writer built for exactly this
     /// header's schema takes the store's exclusive writer ownership, then
     /// revalidates the staged store's header, READY record, identity,
-    /// network, schema, and floor, and the canonical source evidence, and
+    /// network, schema, and floor, and every source check listed under
+    /// [`Self::RebuildDerived`], including the cursor's lineage and the
+    /// event that committed its tip and its position, and
     /// switches the pointer only while it still names the same active and
     /// staged generations this assessment observed and the writer's fence is
     /// still the current one; otherwise it changes nothing and assesses

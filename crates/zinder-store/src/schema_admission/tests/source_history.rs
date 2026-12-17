@@ -305,7 +305,9 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
             assert_eq!(found.standing(true), standing, "{label}");
             let work = match standing {
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
-                SourceStanding::BehindActive => SchemaWork::CatchUpDerived(staged),
+                SourceStanding::BehindActive | SourceStanding::BehindSource => {
+                    SchemaWork::CatchUpDerived(staged)
+                }
                 SourceStanding::Unknown
                 | SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
@@ -402,7 +404,7 @@ fn the_status_document_reports_history_verdicts_only() -> TestResult {
     assert!(
         document.contains(concat!(
             r#""staged_source":{"history":"verified","binding":"matches","applied_event":50,"#,
-            r#""oldest_retained_event":1,"active_cursor":{"history":"lineage_differs","#,
+            r#""oldest_retained_event":1,"source_tip_event":null,"active_cursor":{"history":"lineage_differs","#,
             r#""applied_event":1000,"fence_order":"at_or_ahead"}},"staged_standing":"current","#
         )),
         "{document}"

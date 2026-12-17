@@ -37,11 +37,12 @@ pub enum RebuildTrigger {
     SourceCursorExpired,
     /// The active generation's cursor no longer resumes in the serving
     /// canonical store's event history: it carries another store's lineage,
-    /// or the event it numbers did not commit the cursor's tip there
-    /// ([`CursorHistory`]). The data was numbered by a history that is
-    /// gone, so it is replaced even when the replay contract matches, the
-    /// next event is retained, and the cursor's tip block is still on the
-    /// source's branch.
+    /// the event it numbers did not commit the cursor's tip there, or it
+    /// records no lineage or tip at all ([`CursorHistory`]). The data was
+    /// numbered by a history that is gone, or by one the engine can never
+    /// confirm, so it is replaced even when the replay contract matches,
+    /// the next event is retained, and the cursor's tip block is still on
+    /// the source's branch.
     SourceHistoryReplaced,
     /// The active generation's recorded fence left the source's branch and
     /// the source can no longer move it back: no retained transition leads
@@ -91,8 +92,14 @@ pub enum CursorHistory {
     /// numbers did not commit its tip there, as in a canonical store
     /// restored from a backup and then extended differently.
     EventDiffers,
-    /// The generation records no lineage or no tip for its cursor, so it
-    /// can never be verified.
+    /// The generation's cursor record lacks the lineage or the tip it was
+    /// committed with, so it can never be verified against any history.
+    ///
+    /// The engine reports it only when the record itself is missing those
+    /// fields, never because a lookup failed; evidence it could not read is
+    /// omitted instead. An unverifiable cursor is treated as one from a
+    /// replaced history: a staged one is replaced, and the READY active
+    /// one is retired by [`RebuildTrigger::SourceHistoryReplaced`].
     Unrecorded,
 }
 
@@ -112,6 +119,19 @@ pub enum FenceOrder {
     AtOrAhead,
     /// The staged fence is below the active fence.
     Behind,
+    /// The active fence is not on the source's current branch, so no
+    /// height on that branch orders it.
+    ///
+    /// An active generation built on a branch the restored or reorganized
+    /// source abandoned, such as one at block 105 of a fork while the
+    /// source now ends at block 104 of another, can never be overtaken by
+    /// height. The stage is then placed only against the serving source's
+    /// tip ([`SourceEvidence::with_source_tip_event`]): it is current once
+    /// it applied the event that committed that tip, even when it is
+    /// shorter than the abandoned fence, and catches up while it is
+    /// behind. Without the tip its position stays unknown, so divergence
+    /// alone never promotes a stage.
+    ActiveOffBranch,
 }
 
 /// The READY active generation's source cursor, read in the same snapshot
@@ -120,7 +140,10 @@ pub enum FenceOrder {
 /// Its event number compares with the stage's only when the engine
 /// verified the active cursor in the serving history too. Otherwise only a
 /// [`FenceOrder`] places the stage against it, and without one the
-/// position is unknown.
+/// position is unknown. When the active fence left the source's branch
+/// ([`FenceOrder::ActiveOffBranch`]), the serving source's tip places the
+/// stage instead, so a replacement shorter than an abandoned fork can
+/// still become current.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ActiveCursor {
     history: CursorHistory,
@@ -151,8 +174,17 @@ impl ActiveCursor {
     }
 
     /// The staged generation's standing against this one, for a stage that
-    /// applied `staged_applied_event` of the serving history.
-    const fn standing_of(self, staged_applied_event: u64) -> SourceStanding {
+    /// applied `staged_applied_event` of the serving history, beside a
+    /// source whose tip was committed by `source_tip_event` of that same
+    /// history, when the engine read it.
+    ///
+    /// Only numbers of one history are compared: the stage's with a
+    /// verified active cursor's, or with the serving source's tip.
+    const fn standing_of(
+        self,
+        staged_applied_event: u64,
+        source_tip_event: Option<u64>,
+    ) -> SourceStanding {
         match (self.history, self.fence_order) {
             (CursorHistory::Verified, _) if staged_applied_event < self.applied_event => {
                 SourceStanding::BehindActive
@@ -161,6 +193,13 @@ impl ActiveCursor {
                 SourceStanding::Current
             }
             (_, Some(FenceOrder::Behind)) => SourceStanding::BehindActive,
+            (_, Some(FenceOrder::ActiveOffBranch)) => match source_tip_event {
+                Some(tip) if staged_applied_event == tip => SourceStanding::Current,
+                Some(tip) if staged_applied_event < tip => SourceStanding::BehindSource,
+                // A tip below the stage's own applied event was read
+                // before the stage advanced: it proves nothing.
+                Some(_) | None => SourceStanding::Unknown,
+            },
             (_, None) => SourceStanding::Unknown,
         }
     }
@@ -193,8 +232,9 @@ pub enum SourceBinding {
 /// builds it only from a validated read of the source: the stage cursor's
 /// [`CursorHistory`], the binding of the generation's recorded fence and
 /// replay contract, the last source event the generation applied, the
-/// oldest event the source still retains, and the READY active
-/// generation's [`ActiveCursor`]. The cursor history is required, so no
+/// oldest event the source still retains, optionally the event that
+/// committed the source's tip, and the READY active generation's
+/// [`ActiveCursor`]. The cursor history is required, so no
 /// evidence exists without an explicit verdict on it. Evidence the engine
 /// could not validate is omitted, never guessed, and an omitted fact is
 /// unknown. A role that cannot read the source, such as a PostgreSQL schema
@@ -205,6 +245,7 @@ pub struct SourceEvidence {
     binding: SourceBinding,
     applied_event: u64,
     oldest_retained_event: NonZeroU64,
+    source_tip_event: Option<u64>,
     active_cursor: Option<ActiveCursor>,
 }
 
@@ -225,6 +266,7 @@ impl SourceEvidence {
             binding,
             applied_event,
             oldest_retained_event,
+            source_tip_event: None,
             active_cursor: None,
         }
     }
@@ -236,6 +278,20 @@ impl SourceEvidence {
     #[must_use]
     pub const fn with_active_cursor(mut self, active_cursor: ActiveCursor) -> Self {
         self.active_cursor = Some(active_cursor);
+        self
+    }
+
+    /// Adds the event that committed the serving source's tip, read in the
+    /// same snapshot and numbered by the serving history, like the stage's
+    /// applied event when its history is [`CursorHistory::Verified`].
+    ///
+    /// It decides only beside an active cursor whose history differs and
+    /// whose fence is [`FenceOrder::ActiveOffBranch`]: the stage is then
+    /// current exactly when it applied this event, and behind the source
+    /// while it applied less. Everywhere else it changes nothing.
+    #[must_use]
+    pub const fn with_source_tip_event(mut self, source_tip_event: u64) -> Self {
+        self.source_tip_event = Some(source_tip_event);
         self
     }
 
@@ -270,7 +326,7 @@ impl SourceEvidence {
         match (active_ready, self.active_cursor) {
             (false, _) => SourceStanding::Current,
             (true, None) => SourceStanding::Unknown,
-            (true, Some(active)) => active.standing_of(self.applied_event),
+            (true, Some(active)) => active.standing_of(self.applied_event, self.source_tip_event),
         }
     }
 }
@@ -282,17 +338,26 @@ impl SourceEvidence {
 pub enum SourceStanding {
     /// No validated evidence, or evidence that omits the READY active
     /// generation's position or cannot compare with it: an active cursor
-    /// from another history without a [`FenceOrder`]. Nothing switches on
-    /// it; the writer validates first.
+    /// from another history without a [`FenceOrder`], or with
+    /// [`FenceOrder::ActiveOffBranch`] but no source tip at or above the
+    /// stage's applied event. Nothing switches on it; the writer validates
+    /// first.
     Unknown,
     /// Verified in the serving history, bound to the source, its next event
-    /// retained, and at or past the READY active generation: the writer may
-    /// switch, after revalidating under exclusivity.
+    /// retained, and at or past the READY active generation, or at the
+    /// serving source's tip when the active fence left the source's branch:
+    /// the writer may switch, after revalidating under exclusivity.
     Current,
     /// Verified in the serving history, bound to the source, and its next
     /// event retained, but behind the READY active generation: switching
     /// would move readers backwards, so the writer catches it up first.
     BehindActive,
+    /// Verified in the serving history, bound to the source, and its next
+    /// event retained, but the READY active generation's fence left the
+    /// source's branch and the stage has not yet applied the event that
+    /// committed the source's tip. Switching now would serve a position
+    /// the source has already passed, so the writer catches it up first.
+    BehindSource,
     /// The source no longer retains the event after the generation's
     /// cursor: the oldest retained event is above the cursor plus one. It
     /// can never catch up, so a fresh generation replaces it.
@@ -330,7 +395,7 @@ impl SourceStanding {
             | Self::LineageDiffers
             | Self::CursorEventDiffers
             | Self::CursorUnrecorded => true,
-            Self::Unknown | Self::Current | Self::BehindActive => false,
+            Self::Unknown | Self::Current | Self::BehindActive | Self::BehindSource => false,
         }
     }
 }

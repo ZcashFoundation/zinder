@@ -16,6 +16,7 @@ use crate::schema_admission::{
 
 mod actor_inputs;
 mod defective_headers;
+mod off_branch_fence;
 mod owner_handoff;
 mod rebuild_triggers;
 mod source_evidence;
@@ -2740,6 +2741,26 @@ fn evidence_with_history(history: CursorHistory) -> TestResult<SourceEvidence> {
         SourceEvidence::new(history, SourceBinding::Matches, 9, floor)
             .with_active_cursor(ActiveCursor::new(CursorHistory::Verified, 9)),
     )
+}
+
+/// Verified evidence for a stage that applied through `applied`.
+///
+/// The READY active generation beside it is from a restored history, and
+/// its fence at event 9 of that history left the source's branch. When
+/// given, the serving history's event `tip` committed the source's tip.
+fn off_branch_evidence(applied: u64, tip: Option<u64>) -> TestResult<SourceEvidence> {
+    let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+    let evidence = SourceEvidence::new(
+        CursorHistory::Verified,
+        SourceBinding::Matches,
+        applied,
+        floor,
+    )
+    .with_active_cursor(
+        ActiveCursor::new(CursorHistory::EventDiffers, 9)
+            .with_fence_order(FenceOrder::ActiveOffBranch),
+    );
+    Ok(tip.map_or(evidence, |tip| evidence.with_source_tip_event(tip)))
 }
 
 /// A `RocksDB` writer finishes a promotion a crash interrupted.

@@ -1299,11 +1299,18 @@ and revalidates all of these:
 
 - the staged generation's header, READY record, identity, network, schema,
   and floor;
+- that the staged cursor resumes the serving canonical history: it carries
+  the serving store's lineage, and the event it numbers committed its tip
+  there ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8);
 - the canonical source's fence and replay contract against the ones the
   staged generation binds;
 - that the source still retains the event after the staged generation's
   cursor;
-- that the staged generation is not behind the READY active generation;
+- the staged generation's position against the READY active generation:
+  not behind it by event number when both cursors are verified in the
+  serving history, at or ahead of its fence when the active history
+  differs, or, when the active fence is off the source's branch, at the
+  event that committed the source's tip;
 - that the pointer still names the active and staged generations it
   assessed, and that its fence is still current.
 
@@ -1481,7 +1488,10 @@ beside the headers in the same snapshot, never a header field:
 - `source_history_replaced`: the active generation's cursor no longer
   resumes the serving canonical store's history. Its cursor carries another
   store's lineage, the event it numbers did not commit its tip in this
-  store, or it records neither. A cursor resumes only the history that
+  store, or its cursor record lacks the lineage or tip it was committed
+  with (`unrecorded`). An unrecorded cursor can never be verified, so the
+  engine treats it as one from a replaced history; a failed lookup is
+  omitted evidence, never `unrecorded`. A cursor resumes only the history that
   numbered it ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8),
   so this trigger applies even when the replay contract matches, the next
   event is retained, and the tip block is still on the source's branch.
@@ -1556,10 +1566,14 @@ as that generation. It records these facts:
   `matches`, `fence_diverged`, or `replay_contract_differs`;
 - the last source event the generation applied;
 - the oldest event the source retains, which is never zero;
+- optionally, the event that committed the source's tip
+  (`source_tip_event`);
 - the READY active generation's cursor (`active_cursor`): its own history
   verdict, the last event it applied in the history that numbered it, and,
-  optionally, a `fence_order` of `at_or_ahead` or `behind` that compares the
+  optionally, a `fence_order`. `at_or_ahead` and `behind` compare the
   staged fence with the active fence on the source's current branch.
+  `active_off_branch` states that the active fence is on no branch of the
+  source, so no height orders it.
 
 Event numbers compare only inside one history. The decision compares the
 stage's applied event with the retained floor only when the stage's
@@ -1568,7 +1582,19 @@ active generation's only when the active cursor is `verified` too, and
 then a fence order changes nothing. When the active cursor belongs to
 another history, only a fence order places the stage. For example, a
 replacement at event 50 of a new history can be current beside an active
-generation at event 1000 of the replaced one. The engine compares recorded
+generation at event 1000 of the replaced one.
+
+When that fence order is `active_off_branch`, the stage is placed against
+the source's tip instead, whose event the serving history numbered like the
+stage's own. Consider an active generation at block 105 of fork A, beside a
+canonical store restored from block 100 and extended on fork B through
+block 104. The replacement is current once it applied the event that
+committed block 104B, although it is shorter than the abandoned fence, and
+it catches up while it applied less. Without the source's tip, or with one
+below the stage's own event, its position stays unknown, so divergence
+alone never promotes a stage. A source tip changes nothing anywhere else:
+an irrecoverable fork inside one history leaves the active cursor
+`verified`, and the stage's later events already place it. The engine compares recorded
 identifiers to reach these verdicts. It does no cryptographic work, and the
 status document shows only the verdicts, never a lineage or a tip.
 
@@ -1587,8 +1613,9 @@ The decision classifies the evidence in this order:
 | `fence_diverged` or `replay_contract_differs` | The binding does not match. |
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
 | `cursor_expired` | The oldest retained event is above the applied event plus one. |
-| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order. |
+| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order, or whose fence order is `active_off_branch` without a source tip at or above the applied event. |
 | `behind_active` | The applied event is below the verified active cursor's, or the fence order is `behind`. |
+| `behind_source` | The fence order is `active_off_branch` and the applied event is below the source tip's. |
 | `current` | Every other case. |
 
 At exactly B, a stage whose standing is `lineage_differs`,
@@ -1611,8 +1638,9 @@ switches only on evidence:
 
 - `unknown`: the writer performs `check_staged_source`, which records
   evidence and switches nothing.
-- `behind_active`: the writer performs `catch_up_derived`, because
-  switching would move readers backwards.
+- `behind_active` or `behind_source`: the writer performs
+  `catch_up_derived`, because switching would move readers backwards or
+  serve a position the source has already passed.
 - `current`: the writer performs `promote_derived`, and revalidates under
   exclusivity before it switches.
 
