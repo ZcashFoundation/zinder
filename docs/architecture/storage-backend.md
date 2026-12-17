@@ -1908,10 +1908,14 @@ failure. Inspection retries none of these three outcomes:
 
 - `PostgresStoreError::ReadDeadlineElapsed` is the client deadline. The
   whole inspection, retry included, has one budget equal to the statement
-  timeout. The error is returned when the budget runs out while acquiring a
-  connection or setting up the transaction, or when the whole operation
-  exceeds the budget plus a short response grace. The statements inside the
-  snapshot are not checked against the deadline one by one.
+  timeout, measured from the call. The standalone `inspect_canonical_store`
+  also spends that budget initializing its pool, and cancels an
+  initialization still queued behind a busy blocking pool. The error is
+  returned when the budget runs out while initializing the pool, acquiring
+  a connection, or setting up the transaction, or when the whole operation
+  exceeds the budget plus a short grace for the transaction's response. The
+  statements inside the snapshot are not checked against the deadline one
+  by one.
 - `PostgresStoreError::Sql` with SQLSTATE `57014` (`query_canceled`) is a
   query cancellation, such as the server's statement timeout or an explicit
   cancel request.

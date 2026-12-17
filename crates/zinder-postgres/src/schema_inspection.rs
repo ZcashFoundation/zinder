@@ -67,7 +67,7 @@ use zinder_store::schema_admission::{
 };
 
 use crate::PostgresStoreError;
-use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool};
+use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool, ReadDeadline};
 use crate::schema::validate_schema_name;
 
 const OPERATION: &str = "inspecting postgres canonical schema admission";
@@ -157,11 +157,14 @@ pub fn canonical_schema_support() -> SchemaSupport {
 /// Inspection retries none of these three outcomes:
 ///
 /// - [`PostgresStoreError::ReadDeadlineElapsed`] is the client deadline. The
-///   whole inspection, retry included, has one budget equal to the statement
-///   timeout. The error is returned when the budget runs out while acquiring
-///   a connection or setting up the transaction, or when the whole operation
-///   exceeds the budget plus a short response grace. The statements inside
-///   the snapshot are not checked against the deadline one by one.
+///   whole inspection, pool initialization and retry included, has one budget
+///   equal to the statement timeout, measured from the call. The error is
+///   returned when the budget runs out while initializing the pool, acquiring
+///   a connection, or setting up the transaction, or when the whole operation
+///   exceeds the budget plus a short grace for the transaction's response.
+///   An initialization still queued behind a busy blocking pool is cancelled.
+///   The statements inside the snapshot are not checked against the deadline
+///   one by one.
 /// - [`PostgresStoreError::Sql`] with SQLSTATE `57014` (`query_canceled`) is
 ///   a query cancellation, such as the server's statement timeout or an
 ///   explicit cancel request.
@@ -174,8 +177,10 @@ pub fn canonical_schema_support() -> SchemaSupport {
 pub async fn inspect_canonical_store(
     pool_config: &PostgresPoolConfig,
 ) -> Result<StoreObservation, PostgresStoreError> {
-    let pool = PostgresClientPool::new_async(pool_config.clone()).await?;
-    inspect_canonical_store_with_pool(&pool).await
+    // Pool initialization spends from the inspection's own budget.
+    let deadline = ReadDeadline::start(OPERATION, pool_config.statement_timeout);
+    let pool = PostgresClientPool::new_async_within(pool_config.clone(), deadline).await?;
+    inspect_canonical_store_within(&pool, deadline).await
 }
 
 impl PostgresProbePool {
@@ -193,8 +198,16 @@ impl PostgresProbePool {
 async fn inspect_canonical_store_with_pool(
     pool: &PostgresClientPool,
 ) -> Result<StoreObservation, PostgresStoreError> {
+    let deadline = ReadDeadline::start(OPERATION, pool.statement_timeout());
+    inspect_canonical_store_within(pool, deadline).await
+}
+
+async fn inspect_canonical_store_within(
+    pool: &PostgresClientPool,
+    deadline: ReadDeadline,
+) -> Result<StoreObservation, PostgresStoreError> {
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
-    pool.with_read_transaction(OPERATION, move |txn| {
+    pool.with_read_transaction_within(deadline, move |txn| {
         Box::pin(async move {
             // Transaction-local, and before the first query: catalog names
             // resolve only in `pg_catalog`, and a policy that would filter a
@@ -1103,6 +1116,9 @@ fn decode_journal(
 
 #[cfg(test)]
 mod concurrent_change_tests;
+
+#[cfg(test)]
+mod deadline_tests;
 
 #[cfg(test)]
 mod tests {
