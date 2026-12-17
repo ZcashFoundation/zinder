@@ -1375,9 +1375,10 @@ network.
 The engine projects `rebuild` from each generation's persisted readiness
 record, never from a separate flag. For a derived store it is `absent`
 when the generation is READY and `unfinished` while it is not; for a
-canonical store it is always `absent`. An active readiness record that
-exists but cannot be decoded is `unreadable` on either kind of store and at
-any schema, including one older than the binary. Every role but inspection
+canonical store it is `absent` unless a readiness record contradicts its
+header. An active readiness record that exists but cannot be decoded, or any
+record beside a canonical header, is `unreadable` at any schema, including
+one older than the binary. Every role but inspection
 refuses it with `REBUILD_REQUIRED` and `rebuild_on_fresh_path` before any
 schema comparison or work, and inspection reports that refusal. It is never
 resumed as unfinished, because a writer would build over state it cannot
@@ -1811,28 +1812,43 @@ unmeasured estimate, or a sum of estimates above `u64::MAX`, is `null`.
 
 ### RocksDB schema admission probe
 
-On RocksDB the canonical store keeps the header in its `default` family under
-the key `store_header`, and an unfinished step's journal under
-`migration_journal`. The journal's byte form is the magic `ZNDRMJNL`, the
-step's source, target, and floor as big-endian u16s, its 32-byte checksum,
-and a progress tag: `0` for unknown progress, or `1` followed by the completed
-and total units as big-endian u64s. Any other journal record is `unreadable`.
-`RocksDbCanonicalStore::observe_schema` builds the observation from those two
-keys and opens only the `default` family through the bounded read-only
-admission probe, so it creates no file, writes no info log, takes no lock, and
-runs beside a live writer, reading that writer's unflushed records from its
-write-ahead log. Other bounded opens of an existing store list its column
-families with a separate call before they open it. The probe's open of a
-directory skips that call. An observation of any store, a foreign one
-included, therefore avoids the listing's extra manifest scan and its vector
-of every family name. The open itself still reads the manifest. The pinned
-RocksDB keeps the name of every family the manifest records, including
-families the probe does not open, so the probe's memory still follows the
-manifest's size and has no hard bound. A failed direct-I/O open that retries
-with buffered I/O can repeat that work. The open also reports a directory
-without a store or with a corrupt one. At a path that is not a directory, the
-probe still lists first, so the listing fails there without a direct-I/O
-fallback.
+On RocksDB every store, canonical, wallet, or view container, keeps the
+header in its `default` family under the key `store_header`, and an
+unfinished step's journal under `migration_journal`. The journal's byte form
+is the magic `ZNDRMJNL`, the step's source, target, and floor as big-endian
+u16s, its 32-byte checksum, and a progress tag: `0` for unknown progress, or
+`1` followed by the completed and total units as big-endian u64s. Any other
+journal record is `unreadable`. The record carries no compatibility class, so
+every RocksDB journal is observed as `blocking`. A wallet store or view
+container also keeps its build readiness under `store_readiness`. That record's byte form does
+not depend on the store's schema, so any binary reads any schema's
+readiness: the magic `ZNDRSRDY` and one state byte, `1` for `BUILDING` and
+`2` for READY. Every other record under that key is `unreadable`. It records
+only readiness; the layout's own control records hold the rest of the build.
+The record is 1.x metadata, so in a store without a header, or beside a
+canonical header, any record under that key, READY included, contradicts the
+store.
+`zinder_store::rocksdb_schema_probe::observe_rocksdb_schema` builds the
+observation for every layout, and `RocksDbCanonicalStore::observe_schema`,
+`RocksDbWalletStore::observe_schema`, and
+`MaterializedViewStore::observe_schema` call it with their own layouts. The
+probe first opens only the `default` family through the bounded read-only
+admission probe and reads the header, the journal, and the readiness record,
+so they classify the store before anything specific to a schema or layout is
+read. Every open the probe makes creates no file, writes no info log, takes
+no lock, and runs beside a live writer, reading that writer's unflushed
+records from its write-ahead log. Other bounded opens of an existing store
+list its column families with a separate call before they open it. The
+probe's open of a directory skips that call. An observation of any store, a
+foreign one included, therefore avoids the listing's extra manifest scan and
+its vector of every family name. The open itself still reads the manifest.
+The pinned RocksDB keeps the name of every family the manifest records,
+including families the probe does not open, so the probe's memory still
+follows the manifest's size and has no hard bound. A failed direct-I/O open
+that retries with buffered I/O can repeat that work. The open also reports a
+directory without a store or with a corrupt one. At a path that is not a
+directory, the probe still lists first, so the listing fails there without
+a direct-I/O fallback.
 
 The probe never creates a directory. The `rust-rocksdb` release creates the
 path it opens before every open, a read-only one included, so Zinder builds a
@@ -1840,26 +1856,31 @@ path it opens before every open, a read-only one included, so Zinder builds a
 and the engine's read-only open with `create_if_missing` off only reads. A
 store, or a parent of it, removed or renamed after the probe checks the path
 and before either open attempt therefore stays missing, and the open fails
-with the engine's missing-`CURRENT` error for that path, which an observation
-reports as `ChangedDuringOpen`. The probe reads the store by name and holds
-no handle on the directory it checked, so a path swap has limits. A store
-renamed into the path during the open is the one the engine reads, and the
-engine reads `CURRENT`, the manifest, the logs, and the tables by separate
-names, so swaps between those reads can mix two stores' files. The manifest
-identity check below refuses either case when `CURRENT` or the manifest at
-the path differs after the open, but not when the original store is back in
-place by then. Read-write and secondary opens still create the path they
+with the engine's missing-`CURRENT` error for that path. When the guards
+found a `CURRENT` there, an observation and the public
+`RocksDbSchemaProbe::open` then find it gone and report `ChangedDuringOpen`.
+A standalone `rocksdb_column_families` call compares nothing, so a listing of
+that path reports the engine's error. The probe reads the store by name and
+holds no handle on the directory it checked, so a path swap has limits. A
+store renamed into the path during the open is the one the engine reads, and
+the engine reads `CURRENT`, the manifest, the logs, and the tables by
+separate names, so swaps between those reads can mix two stores' files. The
+manifest identity check below refuses either case when `CURRENT` or the
+manifest at the path differs after a listing or open that an observation or
+`RocksDbSchemaProbe::open` compares. It misses a swap when the original store
+is back in place by then, and it never covers a standalone listing.
+Read-write and secondary opens still create the path they
 open, so an existing primary lists its families first, and a secondary opens
 only the directory of a writer's existing store.
 
-A damaged record in the middle of a log fails the open as
-corruption instead of ending the replay, as RocksDB's default point-in-time
-recovery would. A record cut short at the end of a log file, any log file and
-not only the newest, still ends that file's replay, because the writer may be
-appending it or an unclean stop may have torn it, so an unflushed journal cut
-short there appears absent beside a flushed header. The probe keeps this
-tail tolerance because absolute consistency would refuse the torn tail, and a
-writer opened that way could never recover a store a crash left mid-append.
+A damaged record in the middle of a log fails the open as corruption instead
+of ending the replay, as RocksDB's default point-in-time recovery would. A record cut short at the
+end of a log file, any log file and not only the newest, still ends that
+file's replay, because the writer may be appending it or an unclean stop may
+have torn it, so an unflushed journal or readiness record cut short there
+appears absent beside a flushed header. The probe keeps this tail tolerance
+because absolute consistency would refuse the torn tail, and a writer opened
+that way could never recover a store a crash left mid-append.
 The probe also checks the write-ahead logs it can. A store with no log file
 is permanent corruption, because a writer keeps its current log whether it
 is open or closed, and so does a checkpoint, so a journal whose only log was
@@ -1877,36 +1898,50 @@ see the loss of an untracked log, and a lost newest log looks like a writer
 that never wrote it.
 An observation alone therefore never authorizes destructive work. A future
 upgrade runner must durably sync the log and flush the `default` family's
-journal to a table file before it mutates data, then observe again while it
-holds writer exclusivity; no runtime provides that guarantee yet. It reads
-each key through a pinned RocksDB buffer, one key at a time, without filling
-the block cache, and copies none of them. It classifies a header record with
+records to a table file before it mutates data, then observe again while it
+holds writer exclusivity; no runtime provides that guarantee yet. It reads each key
+through a pinned RocksDB buffer, one key at a time, without filling the
+block cache, and copies none of them. It classifies a header record with
 `StoreContents::from_encoded_header`, so a record whose frame is intact but
 whose fields are defective keeps the identity and network it names and is
-refused as foreign when either names another lineage or network. A header
-longer than the 272 bytes its frozen shape allows cannot hold an intact frame:
-it is `InvalidHeader` with the defect the decoder reports for it, the missing
-magic first and then the length, without being decoded. A journal longer than its
-63-byte maximum is `unreadable`, and only the identity and schema at the start
-of a `store_control` record are read. These bounds limit the probe's own
-work, not its memory. The probe's 4 MiB budget limits the block cache only.
-RocksDB replays the `default` family's logged writes into memtables as it
-opens, and a read-only open cannot flush and skips write-buffer enforcement
-during recovery, so that memory follows the writer's unflushed `default`
-writes. RocksDB also allocates each whole record it returns and each whole
-table block it reads before the probe checks a length, so an oversized
-record or block is loaded in full before it is refused.
+refused as foreign when either names another lineage or network, whatever
+readiness record sits beside it. A header longer than the 272 bytes its
+frozen shape allows cannot hold an intact frame: it is `InvalidHeader` with
+the defect the decoder reports for it, the missing magic first and then the
+length, without being decoded. A journal longer than its 63-byte maximum is
+`unreadable`, and only the prefix a layout needs of a 0.x `store_control`
+record is read. These bounds limit the probe's own work, not its memory. The
+probe's 4 MiB budget limits the block cache only. RocksDB replays the logged
+writes of every family an open includes into memtables as it opens: `default`,
+and `consumer_metadata` when the view layout's 0.x recognition or the view
+inventory opens it. A read-only open cannot flush and skips write-buffer
+enforcement during recovery, so that memory follows the writer's unflushed
+writes to those families. RocksDB also
+allocates each whole record it returns and each whole table block it reads
+before the probe checks a length, so an oversized record or block is loaded
+in full before it is refused.
 
-The raw probe is therefore for trusted stores only. A process calls it on a
-store it is configured to open, as part of opening that store, or inside a
-process whose resource limits cover both the open and every read. Inspecting
-an arbitrary path, without opening it as a configured store, requires such a
-confined process, and without one the path is refused. The same rules
-govern `RocksDbCanonicalStore::admitted_inventory`, whose family listing
-allocates before any bound. No production code calls either directly today.
-The workspace `clippy.toml` lists both under `disallowed-methods`, so any new
-call fails the lint gate until it carries an `expect` whose reason names the
-condition it meets; only the probe's own behavior tests carry one today.
+The raw probes are therefore for trusted stores only. A raw probe is any
+public entry that opens a store and replays its logs:
+`observe_rocksdb_schema`, `RocksDbSchemaProbe::open`, the
+`observe_schema` of the canonical, wallet, and view-container stores, and
+`MaterializedViewStore::admitted_view_schemas`, which opens `default` and
+`consumer_metadata` to read its manifest. A process calls one on a store it is configured to open,
+as part of opening that store, or inside a process whose resource limits
+cover both the open and every read. Inspecting an arbitrary path, without
+opening it as a configured store, requires such a confined process, and
+without one the path is refused. The same rules govern
+`rocksdb_column_families` and the canonical and wallet `admitted_inventory`
+built on it. A listing never opens the store or replays a log, but RocksDB
+allocates each manifest record it reads and the name of every family the
+manifest creates and has not dropped before any count or length is checked,
+so its memory follows the manifest's size. No production code calls a raw
+probe or a listing today. The workspace `clippy.toml` lists each under
+`disallowed-methods`, so any new call fails the lint gate until it carries
+an `expect` whose reason names the condition it meets. The only such
+`expect`s mark the probes' own behavior tests and the public wrappers that
+forward to a raw probe or a listing, each of which is disallowed in turn so
+the obligation reaches its callers.
 
 Only a missing path and an empty directory are empty. A path is missing only when its last
 component is absent from a directory, or from a parent that is missing the
@@ -1920,7 +1955,9 @@ blocking and checked as a regular file through the open handle, and requires
 that it name a `MANIFEST-<n>` that is a regular file, following links. A
 `CURRENT` that names anything else, or a manifest that is not a regular file,
 is a permanent error, so the probe never opens a FIFO or device in their
-place. A missing manifest, or a link to one, is transient. The probe then
+place. On Unix, a missing manifest, or a link to one, is transient; on any
+other target the probe refuses a regular `CURRENT` before it looks for the
+manifest, as described below. The probe then
 requires every file the engine opens by a name in the store directory to be a
 regular file, following links. Those are the entries directly in the store
 directory that the pinned RocksDB parses as a write-ahead log `<n>.log`, a
@@ -1944,19 +1981,40 @@ then deletes the log that the manifest the open read still needs, so the
 open would replay none of that log's records and report no error. The engine
 deletes a log only after a manifest edit covers it, either an append or a new
 manifest that `CURRENT` names, so the probe records `CURRENT`'s bytes and the
-manifest's device, inode, and length before the open and reads them again
-after it. Any difference, including a manifest or `CURRENT` that is gone,
-is `CanonicalStoreError::ChangedDuringOpen`, a transient error and never an
-observation, even when the open happened to read a consistent state. A failed
-open whose manifest changed, such as one that found a compacted table gone,
-which the engine reports as corruption, takes the same error. A second read
-that fails permanently, such as a `CURRENT` that no longer names a manifest,
-is that permanent error whether the open failed or succeeded, even when the
-engine's own error is retryable. The check spans
+manifest's device, inode, and length before its first engine call and reads
+them again after every listing and open it makes. Each comparison uses the
+identity read before the first call, so an observation that opens `default`,
+lists the families, and opens the families its 0.x recognition reads joins no
+two manifest states, and neither does the public
+`RocksDbSchemaProbe::open` that a view container's admitted inventory uses
+to list and then open the store. A writer can also append records to its log
+without a manifest edit, so the open that recognizes a 0.x layout must still
+find no header, journal, or readiness record. Any difference, including a
+manifest or `CURRENT` that is gone, is
+`RocksDbSchemaProbeError::ChangedDuringOpen`, which the canonical store
+reports as `CanonicalStoreError::ChangedDuringOpen`, a transient error and
+never an observation, even when the open happened to read a consistent state.
+A failed listing or open is compared only when the guards recorded a
+manifest identity before it, which they do when the directory had a
+`CURRENT`. When that identity then differs, or `CURRENT` or the manifest is
+gone, the failure takes the same error. One example is an open that found a
+compacted table gone, which the engine reports as corruption. A failed call
+with no identity before it keeps the engine's error. A call that succeeds
+with no identity before it is `ChangedDuringOpen`, because the location had
+no `CURRENT` when the guards ran. A second read that fails permanently, such
+as a `CURRENT` that no longer names a manifest, takes precedence over the
+engine's outcome. The probe returns that permanent error whether the compared
+listing or open failed or succeeded, even when the engine's own error is
+retryable. The check spans
 the direct-I/O attempt and its buffered retry, and it costs one bounded read
-of `CURRENT` and one metadata call. Any manifest edit during the open makes
-the probe retry, so a writer that flushes or compacts continuously can exhaust
-a caller's bounded retries. A directory whose
+of `CURRENT` and one metadata call per engine call. Any
+manifest edit during an observation makes the probe retry, so a writer that
+flushes or compacts continuously can exhaust a caller's bounded retries.
+`rocksdb_column_families`, the standalone listing behind the canonical and
+wallet admitted inventories, reads only `CURRENT` and the manifest and
+replays no log. It records no identity and makes no second read. When the
+engine fails the listing, the call returns the engine's error, and a listing
+is never `ChangedDuringOpen`. A directory whose
 `CURRENT` file is gone but that still holds a numbered RocksDB file, a
 `MANIFEST-<n>`, `OPTIONS-<n>`, or a `<n>.sst`, `<n>.ldb`, `<n>.log`, or
 `<n>.blob` regular file, where `<n>` is any run of decimal digits, directly or
@@ -1965,24 +2023,34 @@ read-only open reports it as a permanent read error, never as unrecognized. A
 numbered link there whose target is missing is a transient read error naming
 the link. When `CURRENT` there is not a regular file, the probe stops with a
 permanent error before the open. The non-blocking open and the device and
-inode comparison exist only on Unix, so on any other target the probe refuses
-a directory with a `CURRENT` file before the open, as a permanent
-`PathUnavailable` error of kind `Unsupported` naming `CURRENT`, and never
-compares a weaker file identity instead. A missing path, an empty directory,
-and a location that holds no RocksDB file are observed, and an incomplete store
-refused, the same way on every target. A journal,
-readable or not, is 1.x metadata, so a journal without a header is the
-`missing_header` header defect and keeps its journal state, whatever
-`store_control` record the store also holds. With neither key, a
-`store_control` record that starts with the `canonical` identity and a
-nonzero schema is `PreBaseline`, whatever schema it recorded. Any other
-non-empty location, including a directory that holds no RocksDB file or a
-store whose 0.x build stopped before it wrote its control record, is
+inode comparison exist only on Unix, so on any other target the observation,
+the public `RocksDbSchemaProbe::open`, and `rocksdb_column_families` refuse a
+directory with a `CURRENT` file before the engine reads it, in canonical,
+wallet, and view stores alike, as a permanent `PathUnavailable` error of kind
+`Unsupported` naming `CURRENT`, and never compare a weaker file identity
+instead. A missing path, an empty directory, and a location that holds no
+RocksDB file are observed, and an incomplete store refused, the same way on
+every target. A journal or a
+readiness record, readable or not, is 1.x metadata, so either one without a
+header is the `missing_header` header defect, whatever `store_control`
+record, manifest, or other layout the store also holds, in canonical,
+wallet, and view stores alike. The store keeps its journal state, and a
+readiness record that no header explains is observed as `unreadable`. The
+decision refuses such a store as `REBUILD_REQUIRED` for its `missing_header`
+defect, which it checks before readiness, so the cause it reports is the
+missing header whatever the readiness record holds. With none of the
+three keys, the layout's 0.x recognition below decides between `PreBaseline`
+and unrecognized. Any
+other non-empty location, including a directory that holds no RocksDB file or
+a store whose 0.x build stopped before it wrote its control record, is
 unrecognized.
 A RocksDB store that cannot be opened or read, including a corrupt,
 incomplete, or unsupported one, is an error and never an observation;
-`CanonicalStoreError::is_transient_read_failure` tells the caller whether a
-bounded retry can help. Only a short list is transient: an interrupted,
+`RocksDbSchemaProbeError::is_transient_read_failure`, and
+`CanonicalStoreError::is_transient_read_failure` for the canonical store, tell
+the caller whether a bounded retry can help, and
+`MaterializedViewStoreError::may_heal_on_retry` keeps that answer for a view
+probe failure. Only a short list is transient: an interrupted,
 timed-out, would-block, or busy filesystem call, a symbolic link whose target
 is missing, a busy, timed-out, or try-again RocksDB status, a
 `MANIFEST-*`, `<n>.sst` or `<n>.ldb` table, or numbered `<n>.log` file
@@ -1996,49 +2064,153 @@ failure as permanent. Everything else stops the caller, including corruption,
 an invalid or unsupported format, a denied permission on the path or on
 `CURRENT` or the manifest, a filesystem loop, a path component of the wrong
 type, an uncategorized I/O failure, an unknown RocksDB status, and any other
-RocksDB I/O error. The canonical probe never reports a rebuild.
+RocksDB I/O error. The canonical probe reports a rebuild only as an
+`unreadable` readiness record beside its header.
 `RocksDbCanonicalStore::schema_support` declares the baseline schema with no
 steps. Once a decision opens the store, `RocksDbCanonicalStore::admitted_inventory`
-first refuses an admission that another engine, identity, or binary schema
-produced, before it reads the location, so a PostgreSQL admission of the same
-identity and schema never lists a RocksDB store. An admission does not bind a
-location: the caller passes the path of the same store whose observation
-produced it. The inventory then requires every column family of the binary's
-schema and refuses any other family, unless the store's schema is newer, in
-which case it returns the extra families for the writer to open and keep.
-RocksDB lists the families by reading all of `CURRENT` and then every record
-of the manifest it names, each with a blocking open, so the inventory first
-applies the observation's guard: it reads `CURRENT` without blocking, up to
-the longest manifest name, requires it to be a regular file naming a
-`MANIFEST-<n>`, and requires that manifest to be a regular file, following
-links. It does so even in a directory that holds no other RocksDB file. The
-guard classifies `CURRENT` the way an observation classifies the store path.
-A valid store passes the guard to the listing, and the guard separates these
-other cases:
+requires every column family of the binary's schema and refuses any other
+family unless the store's schema is newer, in which case it returns the
+extra families for the writer to open and keep. It also refuses a store that
+lists more families than the probe's bound. The 0.x runtime still admits
+stores by `store_control` alone and does not read these keys yet.
+
+A decoded header that names a wallet or view-container layout's own
+identity has its `store_readiness` record read, whatever its schema or
+network: `BUILDING` is `unfinished`, READY is `absent`, and a missing or
+malformed record is `unreadable`, never READY. Neither the 0.x wallet
+`store_control` record nor the view manifest is the readiness of a store
+that has a header. A canonical header has no readiness, so any record beside
+it, READY included, is `unreadable`, and a canonical store opens only without
+one. A header of another derived identity reports `absent`. The decision
+refuses a foreign lineage or network before it consults readiness, so
+neither changes that refusal. A defective header is refused as foreign when
+it names another lineage or network, and otherwise keeps its own defect, as
+a broken frame does, whatever readiness record sits beside it. The
+decision then applies the derived rebuild rules above at every schema
+relation: a READY store that admits the binary opens, an unfinished one
+resumes only in the writer of its own schema and blocks older writers, a
+store older than the binary is stale and rebuilt afresh whether finished or
+not, and an `unreadable` record refuses every role at any schema. The probe
+reads only headers and readiness, so it reports no rebuild trigger or
+source evidence. A READY staged store it observes beside the active one
+therefore never promotes on its readiness alone: the staged schema's writer
+validates the stage against the canonical store first
+(`check_staged_source`), as
+[Rebuild triggers and source evidence](#rebuild-triggers-and-source-evidence)
+describes.
+
+Only with none of those keys does the probe ask the layout to recognize a
+0.x store. It makes an explicit listing of the store's column families, at
+most 1,024 names of at most 255 bytes, only when the layout's recognition
+requires or reads a family besides `default`, and then once: the open of the
+families recognition reads reuses that listing instead of listing again,
+though the engine still reads the manifest as it opens. The canonical
+recognition reads only `default`, so it makes no explicit listing. A read of a family the probe did not open reports it absent
+only when the probe's listing lacks it. A probe without a listing, or one
+whose listing holds the family, fails that read with
+`RocksDbSchemaProbeError::FamilyNotOpened`, a permanent error, instead of
+reporting the family absent. A layout
+recognizes its 0.x store only from corroborating records, and every other
+location is unrecognized:
+
+| Store | 0.x store (`PreBaseline`) |
+| --- | --- |
+| Canonical | `default/store_control` starts with the `canonical` identity and a nonzero little-endian u16 schema. |
+| Wallet | The store holds `transparent_unspent_output`, `transparent_spent_output`, `transparent_address_balance`, and `reorg_undo`, which every 0.x wallet schema created. Its `default` family holds only `store_control`, and that record starts with the `wallet` identity, a nonzero big-endian u16 schema, a nonzero big-endian u16 value encoding version, and a big-endian u32 network identifier Zinder supports, whether it was building or READY. Nothing past that prefix is read. |
+| View container | The store holds `consumer_metadata`, `chain_event_cursor`, and `mempool_event_cursor`. `consumer_metadata` records the container version under `\x00\x01schema_version` as exactly two big-endian bytes, nonzero, and its consumer manifest holds at least one well-formed view entry whose column families all exist. |
+
+A version 1 in a 0.x record, such as wallet schema 1 or view container
+version 1, is pre-baseline because the store has no `store_header`; a v1
+store is told apart by its header, never by the number. The wallet probe
+never compares the control record's canonical binding with a canonical
+store; open-time admission does.
+
+Each layout-specific read is bounded and in place. The probe reads point
+records through pinned buffers, inspects only the prefix it needs, and scans a
+key prefix only within a limit on entries, key and value lengths, and total
+bytes, checked before it decodes or allocates anything for an entry. A store
+past a bound is not recognized, and an inventory past one is refused. It
+exposes no database handle to the layouts.
+
+Once a decision opens a store, its inventory is checked before any row is
+decoded. Each inventory, the canonical one included, first refuses an
+admission that another engine, identity, or binary schema produced, before it
+reads the location, so a PostgreSQL admission never lists or opens a RocksDB
+store. An admission does not bind a location: the caller passes the path of
+the same store whose observation produced it.
+`RocksDbWalletStore::admitted_inventory` requires every wallet
+column family and `default`. `MaterializedViewStore::admitted_view_schemas`
+requires `consumer_metadata` and both cursor families and reads the manifest
+within 256 entries, 128-byte view names, 64 families per entry, and 1 MiB in
+total. Every entry must have a nonzero schema, distinct nonempty UTF-8
+family names, and no trailing bytes, and every family it names must exist.
+No family may belong to two views, or to a view and the container or
+`default`. In both stores a family that nothing explains is refused unless
+the store's schema is newer than the binary's, in which case the inventory
+returns it for the writer to open and keep. The view inventory then compares
+each recorded view with the bundled registry and reports it as `current`,
+`schema_differs` (another schema or other column families), `not_recorded`,
+or `not_bundled`. A `not_bundled` view, one an earlier release retired or a
+newer one added, passed the same physical checks, so it is intact. The
+inventory decides nothing about rebuilding a view. The 0.x runtimes still
+admit wallet and view stores by their control record and manifest alone and
+do not read these keys, and no runtime writes `store_readiness` yet.
+
+The inventories read the store outside an observation, so the public entry
+points behind them apply the observation's location guards themselves.
+`rocksdb_column_families`, which the canonical and wallet inventories call,
+checks `CURRENT` and its manifest before RocksDB lists the families, because
+the listing reads both with blocking opens; it replays no log, so it checks
+none. `RocksDbSchemaProbe::open`, which the view inventory calls, also checks
+every file the engine opens by name, as an observation's open does, before
+it lists the families once and opens the store with that listing. Both read
+`CURRENT` without blocking, up to the longest manifest name, and require it
+to be a regular file naming a `MANIFEST-<n>` that is itself a regular file,
+following links, even in a directory that holds no other RocksDB file. A
+valid store passes the guard, and the guard separates these other cases:
 
 - Retryable not found: a link whose target is missing, whether it is
   `CURRENT`, the store path, or a parent such as `volume` in
-  `volume/canonical`, and, on Unix, a missing manifest. These are the
-  not-found errors an observation reports. Off Unix, the guard reports a
-  dangling link this way before it refuses `CURRENT` as unsupported.
+  `volume/canonical` or `volume/nested/canonical`, and, on Unix, a missing
+  manifest. These are the not-found errors an observation reports. Off Unix,
+  the guard reports a dangling link this way before it refuses `CURRENT` as
+  unsupported.
 - Permanent refusal before the listing: on Unix, a `CURRENT` or manifest that
   resolves to anything but a regular file, such as a FIFO or a directory,
   directly or through a link, and a `CURRENT` that names no manifest, are
   invalid data. Off Unix, any `CURRENT` that resolves to an existing entry, a
-  directory included, fails closed as unsupported.
+  directory included, fails closed as unsupported. A store path that is not
+  a directory fails the lookup of its `CURRENT`, such as with a
+  not-a-directory error, before anything is listed.
 - Permanent listing failure: a location with nothing at `CURRENT`, not even a
   link, which includes a missing path, an empty directory, and a store that
   lost `CURRENT`, passes the guard. The listing then fails on it before
   opening or creating anything.
 
-A location that passes the guard is listed once. The listing opens no log, table, or `IDENTITY`, so none is
-checked, and a file swapped for a special file after the check is not
-detected. The guard bounds what the listing opens, not what it allocates:
-RocksDB allocates each manifest record and every live family name before the
-inventory sees a length or a count, so its memory follows the manifest's
-size and has no hard bound. The caller passes the location the admission's
-observation came from, under the raw probe's caller rules above.
-The 0.x runtime still admits stores by `store_control` alone and does not read these keys yet.
+An observation classifies a `CURRENT` that is not a regular file differently,
+on every target: without numbered RocksDB files beside it the location is
+unrecognized and nothing is read, and with them it is refused as invalid
+data. When `CURRENT` is missing or not a regular file, the entry points do
+not scan the directory for numbered RocksDB files, as an observation does. A
+numbered file beside such a `CURRENT`, even a link whose target is missing,
+therefore changes neither the permanent listing failure nor the permanent
+refusal. A regular `CURRENT` still needs a manifest that is a regular file
+for both entry points, and `RocksDbSchemaProbe::open` also scans the
+directory for `IDENTITY` and the numbered files the engine reads.
+
+A location that passes the guard gets one explicit family listing from each
+inventory. The view inventory's open does not list again, but the engine still
+reads the manifest and allocates every family name it records while it opens,
+and a failed direct-I/O open that retries with buffered I/O can repeat that
+work. The listing opens no log, table, or `IDENTITY`, so
+`rocksdb_column_families` checks none, and a file swapped for a special file
+after a check is not detected. The guards bound what a listing or open opens,
+not what it allocates: RocksDB allocates each manifest record and every live
+family name before the inventory sees a length or a count, so its memory
+follows the manifest's size and has no hard bound, and the inventories follow
+the raw probes' caller rules above. Within one observation the guards scan
+the directory once, and the listing and opens that follow do not repeat
+them.
 
 ## Checkpoints
 

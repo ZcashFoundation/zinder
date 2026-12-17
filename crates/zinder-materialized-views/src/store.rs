@@ -11,6 +11,26 @@
 //! `RocksDB` defaults rather than the canonical store's specific layout,
 //! impossible to recur in the materialized-view plane.
 
+mod schema_probe;
+// The schema probe observes a `RocksDB` directory only where Unix file
+// identity exists, so its behavior suite runs there, and the refusal elsewhere.
+#[cfg(all(test, not(unix)))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probe behavior tests call the raw probe on throwaway stores they create"
+)]
+mod schema_probe_non_unix_tests;
+#[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probe behavior tests call the raw probe on throwaway stores they create"
+)]
+mod schema_probe_tests;
+
+pub use schema_probe::{
+    MaterializedViewSchemaEntry, MaterializedViewSchemaInventory, MaterializedViewSchemaState,
+};
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,

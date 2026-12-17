@@ -1257,30 +1257,41 @@ fn build_read_only_probe_db_options(
 thread_local! {
     /// How many explicit column-family listings this thread made through
     /// [`list_rocksdb_column_families`]. Only test builds count. Each thread
-    /// has its own counter.
-    static COLUMN_FAMILY_LISTINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// has its own counter, which a Unix test may share with another thread
+    /// through `column_family_listing_counter` to watch it.
+    static COLUMN_FAMILY_LISTINGS: Arc<std::sync::atomic::AtomicU64> =
+        Arc::new(std::sync::atomic::AtomicU64::new(0));
 }
 
 /// Lists the column families of the `RocksDB` store at `path`.
 ///
-/// The bounded open's explicit listing and the canonical schema inventory
-/// list through here, so test builds count each such listing. The count
-/// does not include the manifest reads a `RocksDB` open makes itself.
-/// `RocksDB` reads all of `CURRENT` and every record of the manifest it
-/// names to list the families.
+/// Every explicit listing the bounded open and the schema probe make goes
+/// through here, so test builds count each one. The count does not include
+/// the manifest reads a `RocksDB` open makes itself. `RocksDB` reads all of
+/// `CURRENT` and every record of the manifest it names to list the families.
 pub(crate) fn list_rocksdb_column_families(
     path: &Path,
 ) -> Result<Vec<String>, rust_rocksdb::Error> {
     #[cfg(test)]
-    COLUMN_FAMILY_LISTINGS.with(|listings| listings.set(listings.get() + 1));
+    COLUMN_FAMILY_LISTINGS.with(|listings| {
+        listings.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
     DB::list_cf(&Options::default(), path)
 }
 
-/// Returns how many times the current thread listed a store's column
-/// families through [`list_rocksdb_column_families`].
+/// Returns how many explicit column-family listings the current thread made
+/// through [`list_rocksdb_column_families`], not counting the manifest reads
+/// of a `RocksDB` open.
 #[cfg(test)]
 pub(crate) fn column_family_listings() -> u64 {
-    COLUMN_FAMILY_LISTINGS.with(std::cell::Cell::get)
+    COLUMN_FAMILY_LISTINGS.with(|listings| listings.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Returns the current thread's listing counter, so another thread can watch
+/// how many times this one listed a store's column families.
+#[cfg(all(test, unix))]
+pub(crate) fn column_family_listing_counter() -> Arc<std::sync::atomic::AtomicU64> {
+    COLUMN_FAMILY_LISTINGS.with(Arc::clone)
 }
 
 /// Allocates the bounded LRU block cache shared by every column family.
@@ -2453,14 +2464,18 @@ mod tests {
         )?);
         assert_eq!(column_family_listings() - before, 1);
 
-        // Neither probe creates anything at a missing path or a dangling
-        // link: the inspection lists there too, and the listing fails.
+        // Neither probe creates anything at a missing path, a dangling link,
+        // or a path below a dangling link, such as `volume/store` and
+        // `volume/nested/store` while `volume` is unmounted: the inspection
+        // lists there too, and the listing fails.
         let missing = temporary.path().join("missing");
         let dangling = temporary.path().join("dangling");
         let unmounted = temporary.path().join("unmounted");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&unmounted, &dangling)?;
-        for path in [&missing, &dangling] {
+        let below_dangling = dangling.join("store");
+        let nested_below_dangling = dangling.join("nested").join("store");
+        for path in [&missing, &dangling, &below_dangling, &nested_below_dangling] {
             for resources in [
                 RocksDbOpenResources::from(budget()),
                 RocksDbOpenResources::for_schema_inspection(budget()),

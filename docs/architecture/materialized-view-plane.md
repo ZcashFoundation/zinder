@@ -128,6 +128,8 @@ A fresh store records its complete manifest at creation. Every later open, prima
 - A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
 - A container or consumer version difference fails with a schema mismatch.
 
+[Header admission](storage-backend.md#header-admission) describes how a 1.x container is classified read-only, the readiness record it keeps beside its header, and how an admitted container's physical inventory is checked and each recorded view's schema compared with the bundled registry.
+
 No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
 
 Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and neither the materializer nor the Explorer reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.

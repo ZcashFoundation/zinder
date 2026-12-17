@@ -24,6 +24,13 @@ mod positional_source;
 mod proto_codec;
 mod raw_blob_retention;
 mod rocksdb_resource_budget;
+pub mod rocksdb_schema_probe;
+#[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probe behavior tests call the raw probe and the family listing on throwaway stores they create"
+)]
+mod rocksdb_schema_probe_guard_tests;
 pub mod schema_admission;
 mod segment_verity;
 mod settled_raw_block_segment;

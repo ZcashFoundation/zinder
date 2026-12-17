@@ -15,3 +15,6 @@ pub(crate) use rocksdb::{
     build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory,
     is_missing_rotated_file_status, list_rocksdb_column_families,
 };
+// Only the schema probe's Unix tests watch another thread's listings.
+#[cfg(all(test, unix))]
+pub(crate) use rocksdb::column_family_listing_counter;

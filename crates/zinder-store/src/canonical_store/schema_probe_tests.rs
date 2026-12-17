@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use zinder_core::Network;
 
+use super::schema_probe::read_current;
 use super::{
     CANONICAL_STORE_IDENTITY, CanonicalSchemaInventory, CanonicalStoreError, RocksDbCanonicalStore,
     is_transient_rocksdb_status,
@@ -18,11 +19,12 @@ use super::{
     rocksdb::STORE_CONTROL_KEY,
     schema_probe::{
         MIGRATION_JOURNAL_KEY, ManifestIdentity, STORE_HEADER_KEY, classify_header, decode_journal,
-        encode_journal, observe_rocksdb_store, read_current,
+        encode_journal, observe_rocksdb_store,
     },
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
 use crate::kv::column_family_listings;
+use crate::rocksdb_schema_probe::{DerivedStoreReadiness, STORE_READINESS_KEY};
 use crate::schema_admission::{
     Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
     HeaderDefect, JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode,
@@ -981,6 +983,157 @@ fn a_journal_without_a_header_is_a_missing_header_whatever_the_control() -> Test
                 assert_eq!(
                     status["refusal"]["cause"],
                     serde_json::json!({"kind": "invalid_header", "defect": {"kind": "missing_header"}})
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A record beside the readiness key, if any, and what the store is without
+/// readiness.
+type Control = (Option<(&'static [u8], Vec<u8>)>, StoreContents);
+
+/// Readiness records a canonical store never holds: both stable states, a
+/// corrupt record, and an empty one.
+fn stray_readiness_records() -> [Vec<u8>; 4] {
+    [
+        DerivedStoreReadiness::Building.encode().to_vec(),
+        DerivedStoreReadiness::Ready.encode().to_vec(),
+        b"corrupt".to_vec(),
+        Vec::new(),
+    ]
+}
+
+#[test]
+fn readiness_without_a_header_is_a_missing_header_whatever_the_control() -> TestResult {
+    let temporary = TempDir::new()?;
+    let controls: [Control; 4] = [
+        (None, StoreContents::Unrecognized),
+        (
+            Some((STORE_CONTROL_KEY, zero_x_control(1))),
+            StoreContents::PreBaseline,
+        ),
+        (
+            Some((STORE_CONTROL_KEY, zero_x_control(0))),
+            StoreContents::Unrecognized,
+        ),
+        (
+            Some((b"anything".as_slice(), b"else".to_vec())),
+            StoreContents::Unrecognized,
+        ),
+    ];
+    let mut case = 0_u8;
+    for (control, without_readiness) in controls {
+        let base = temporary.path().join(format!("base-{case}"));
+        seed_closed(&base, &CANONICAL_DATA_COLUMN_FAMILIES, control.as_slice())?;
+        assert_eq!(
+            observe_unchanged(&base)?,
+            StoreObservation::new(without_readiness)
+        );
+        for record in stray_readiness_records() {
+            case += 1;
+            let path = temporary.path().join(format!("case-{case}"));
+            let mut records: Vec<(&[u8], Vec<u8>)> = vec![(STORE_READINESS_KEY, record.clone())];
+            records.extend(control.clone());
+            seed_closed(&path, &CANONICAL_DATA_COLUMN_FAMILIES, &records)?;
+            let observation = observe_unchanged(&path)?;
+            assert_eq!(
+                observation,
+                StoreObservation::new(StoreContents::InvalidHeader {
+                    defect: HeaderDefect::MissingHeader,
+                })
+                .with_rebuild(RebuildState::Unreadable),
+                "{record:?}"
+            );
+            for context in [baseline_context(), upgrading_context()?] {
+                let assessment = context.assess(observation);
+                assert_eq!(
+                    assessment.decision(),
+                    &rebuild_required(RebuildCause::InvalidHeader {
+                        defect: HeaderDefect::MissingHeader,
+                    })
+                );
+                let status = serde_json::to_value(&assessment)?;
+                assert_eq!(
+                    status["rebuild"],
+                    serde_json::json!({"state": "unreadable"})
+                );
+                assert_eq!(status["outcome"], "refused");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn readiness_beside_a_canonical_header_is_unreadable_after_lineage_and_network() -> TestResult {
+    let temporary = TempDir::new()?;
+    let mut malformed = canonical_header(1, 1)?;
+    malformed[0] ^= 0xff;
+    for (record_index, record) in stray_readiness_records().into_iter().enumerate() {
+        let mut cases: Vec<(Vec<u8>, StoreObservation, AdmissionDecision)> = vec![
+            (
+                canonical_header(1, 1)?,
+                StoreObservation::new(StoreContents::Header(header(
+                    StoreIdentity::Canonical,
+                    NETWORK,
+                    1,
+                    1,
+                )?))
+                .with_rebuild(RebuildState::Unreadable),
+                rebuild_required(RebuildCause::UnreadableReadiness),
+            ),
+            (
+                header(StoreIdentity::Canonical, Network::ZcashTestnet, 1, 1)?.encode(),
+                StoreObservation::new(StoreContents::Header(header(
+                    StoreIdentity::Canonical,
+                    Network::ZcashTestnet,
+                    1,
+                    1,
+                )?))
+                .with_rebuild(RebuildState::Unreadable),
+                AdmissionDecision::Refused(RefusalReason::ChainEpochNetworkMismatch {
+                    found: Network::ZcashTestnet,
+                }),
+            ),
+            (
+                malformed.clone(),
+                StoreObservation::new(StoreContents::InvalidHeader {
+                    defect: HeaderDefect::MissingMagic,
+                }),
+                rebuild_required(RebuildCause::InvalidHeader {
+                    defect: HeaderDefect::MissingMagic,
+                }),
+            ),
+        ];
+        // Another lineage's readiness is not the canonical layout's to read.
+        let wallet = header(StoreIdentity::Wallet, NETWORK, 1, 1)?;
+        cases.push((
+            wallet.encode(),
+            StoreObservation::new(StoreContents::Header(wallet)),
+            AdmissionDecision::Refused(RefusalReason::StoreIdentityMismatch {
+                found: StoreIdentity::Wallet,
+            }),
+        ));
+        for (index, (encoded, expected, decision)) in cases.into_iter().enumerate() {
+            let path = temporary.path().join(format!("{record_index}-{index}"));
+            seed_closed(
+                &path,
+                &CANONICAL_DATA_COLUMN_FAMILIES,
+                &[
+                    (STORE_HEADER_KEY, encoded),
+                    (STORE_READINESS_KEY, record.clone()),
+                    (STORE_CONTROL_KEY, zero_x_control(1)),
+                ],
+            )?;
+            let observation = observe_unchanged(&path)?;
+            assert_eq!(observation, expected, "{record:?} case {index}");
+            for context in [baseline_context(), upgrading_context()?] {
+                assert_eq!(
+                    context.assess(observation).decision(),
+                    &decision,
+                    "{record:?} case {index}"
                 );
             }
         }
@@ -2403,6 +2556,36 @@ fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult 
     }
     assert!(!missing.exists());
 
+    // Numbered files beside a missing `CURRENT`, even dangling links, do
+    // not change that: the listing still reports the missing `CURRENT`.
+    let gone = temporary.path().join("gone");
+    for numbered in ["000001.log", "000001.sst"] {
+        let path = seeded_store(&temporary.path().join(format!("without-current-{numbered}")))?;
+        std::fs::remove_file(path.join("CURRENT"))?;
+        symlink(&gone, path.join(numbered))?;
+        let error = inventory_bounded(temporary.path(), &path, &[])?
+            .err()
+            .ok_or_else(|| format!("{} must not be listed", path.display()))?;
+        assert!(
+            matches!(&error, CanonicalStoreError::RocksDbOperation { source, .. }
+                if source.as_ref().contains("CURRENT")),
+            "{numbered}: {error:?}"
+        );
+        assert!(!error.is_transient_read_failure(), "{numbered}: {error:?}");
+
+        // Nor do they soften the refusal of a FIFO `CURRENT`.
+        let path = temporary.path().join(format!("fifo-current-{numbered}"));
+        std::fs::create_dir(&path)?;
+        make_fifo(&path.join("CURRENT"))?;
+        symlink(&gone, path.join(numbered))?;
+        let outcome = inventory_bounded(temporary.path(), &path, &[&path.join("CURRENT")])?;
+        assert_permanent_invalid(
+            &format!("FIFO CURRENT beside {numbered}"),
+            outcome,
+            &path.join("CURRENT"),
+        )?;
+    }
+
     let dangling_current = seeded_store(&temporary.path().join("dangling-current"))?;
     std::fs::remove_file(dangling_current.join("CURRENT"))?;
     symlink(
@@ -2412,25 +2595,21 @@ fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult 
     let without_manifest = seeded_store(&temporary.path().join("without-manifest"))?;
     let manifest = current_manifest(&without_manifest)?;
     std::fs::remove_file(&manifest)?;
-    // A store reached through a link whose target is missing, as the store
-    // itself or as a parent such as `volume` of `volume/canonical`, is a
-    // volume that may come back, not a location without `CURRENT`.
-    let unmounted = temporary.path().join("unmounted");
+    // A dangling link at the store path or in a parent, such as `volume` of
+    // `volume/canonical` or `volume/nested/canonical`, is a volume that may
+    // not be mounted yet, not a location without `CURRENT`.
+    let dangling_store = temporary.path().join("dangling-store");
+    symlink(&gone, &dangling_store)?;
     let volume = temporary.path().join("volume");
-    symlink(&unmounted, &volume)?;
-    let store_link = temporary.path().join("store-link");
-    symlink(temporary.path().join("unmounted-store"), &store_link)?;
-    let through_volume = volume.join("canonical");
-    let through_nested_volume = volume.join("nested").join("canonical");
+    symlink(&gone, &volume)?;
+    let volume_canonical = volume.join("canonical");
+    let nested_volume_canonical = volume.join("nested").join("canonical");
     for (path, failed) in [
         (&dangling_current, dangling_current.join("CURRENT")),
         (&without_manifest, manifest),
-        (&through_volume, through_volume.join("CURRENT")),
-        (
-            &through_nested_volume,
-            through_nested_volume.join("CURRENT"),
-        ),
-        (&store_link, store_link.join("CURRENT")),
+        (&dangling_store, dangling_store.clone()),
+        (&volume_canonical, volume_canonical.clone()),
+        (&nested_volume_canonical, nested_volume_canonical.clone()),
     ] {
         let error = inventory_bounded(temporary.path(), path, &[])?
             .err()
@@ -2442,7 +2621,7 @@ fn inventory_keeps_the_meaning_of_a_missing_current_or_manifest() -> TestResult 
         );
         assert!(error.is_transient_read_failure(), "{error:?}");
     }
-    assert!(!unmounted.exists(), "the inventory created the link target");
+    assert!(!gone.exists(), "the inventory created the link target");
     Ok(())
 }
 
@@ -3047,7 +3226,7 @@ fn a_manifest_change_during_the_open_is_retried_never_observed() -> TestResult {
     ] {
         let path = temporary.path().join(format!("{change:?}"));
         let (outcome, _) = change_during_open(&path, change, |path, before| {
-            observe_rocksdb_store(&path, Some(&before))
+            observe_rocksdb_store(&path, Some(before))
         })?;
         if matches!(change, WriterChange::Idle) {
             assert_eq!(outcome?, with_journal, "{change:?}");
@@ -3107,7 +3286,7 @@ fn a_permanent_recheck_after_a_failed_open_is_not_retried() -> TestResult {
         is_transient_rocksdb_status(&engine_error.kind(), engine_error.as_ref()),
         "{engine_error}"
     );
-    let error = observe_rocksdb_store(&path, Some(&before))
+    let error = observe_rocksdb_store(&path, Some(before))
         .err()
         .ok_or("a store whose open failed must not be observed")?;
     assert!(
@@ -3462,7 +3641,7 @@ fn observe_counting(path: &Path) -> TestResult<(StoreObservation, u64)> {
 /// The counter tracks those listings only, not the manifest reads or
 /// allocations of the open itself.
 #[test]
-fn observation_lists_no_family_and_the_inventory_lists_once() -> TestResult {
+fn canonical_observation_lists_no_family_and_the_inventory_lists_once() -> TestResult {
     let temporary = TempDir::new()?;
     let headed = seeded_store(&temporary.path().join("headed"))?;
     assert_eq!(
@@ -3479,22 +3658,28 @@ fn observation_lists_no_family_and_the_inventory_lists_once() -> TestResult {
         observe_counting(&zero_x)?,
         (StoreObservation::new(StoreContents::PreBaseline), 0)
     );
-    let journaled = temporary.path().join("journaled");
-    seed_closed(
-        &journaled,
-        &CANONICAL_DATA_COLUMN_FAMILIES,
-        &[(MIGRATION_JOURNAL_KEY, b"not a journal".to_vec())],
-    )?;
-    assert_eq!(
-        observe_counting(&journaled)?,
+    let missing_header = StoreObservation::new(StoreContents::InvalidHeader {
+        defect: HeaderDefect::MissingHeader,
+    });
+    for (case, record, expected) in [
         (
-            StoreObservation::new(StoreContents::InvalidHeader {
-                defect: HeaderDefect::MissingHeader,
-            })
-            .with_journal(JournalState::Unreadable),
-            0
-        )
-    );
+            "journaled",
+            (MIGRATION_JOURNAL_KEY, b"not a journal".to_vec()),
+            missing_header.with_journal(JournalState::Unreadable),
+        ),
+        (
+            "readied",
+            (
+                STORE_READINESS_KEY,
+                DerivedStoreReadiness::Ready.encode().to_vec(),
+            ),
+            missing_header.with_rebuild(RebuildState::Unreadable),
+        ),
+    ] {
+        let path = temporary.path().join(case);
+        seed_closed(&path, &CANONICAL_DATA_COLUMN_FAMILIES, &[record])?;
+        assert_eq!(observe_counting(&path)?, (expected, 0), "{case}");
+    }
     // A foreign store with many families of its own is observed by its
     // header without an explicit family listing.
     let foreign_families: Vec<String> = (0..64).map(|family| format!("wallet_{family}")).collect();
@@ -3547,7 +3732,7 @@ fn a_store_moved_after_its_manifest_is_read_is_retried_and_never_recreated() -> 
     let before = ManifestIdentity::read(&path)?;
     let files = snapshot(&path)?;
     std::fs::rename(&path, &moved)?;
-    let error = observe_rocksdb_store(&path, Some(&before))
+    let error = observe_rocksdb_store(&path, Some(before))
         .err()
         .ok_or("a moved store must not be observed")?;
     assert!(

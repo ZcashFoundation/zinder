@@ -68,7 +68,7 @@ impl StoreIdentity {
 
     /// Whether the store's writer rebuilds it from other stores instead of
     /// migrating it in place.
-    pub(super) const fn is_derived(self) -> bool {
+    pub(crate) const fn is_derived(self) -> bool {
         match self {
             Self::Canonical => false,
             Self::Wallet | Self::MaterializedViews => true,

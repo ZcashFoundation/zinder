@@ -97,6 +97,7 @@ use zinder_core::{
 };
 
 use crate::RawBlobRetention;
+use crate::rocksdb_schema_probe::{is_transient_path_failure, is_transient_rocksdb_status};
 
 #[cfg(test)]
 use zinder_testkit::process_crash::crash_point;
@@ -1368,31 +1369,6 @@ pub enum CanonicalStoreError {
         /// Last height the index covers, or `None` when it is empty.
         indexed_through: Option<BlockHeight>,
     },
-}
-
-/// The filesystem failures a bounded retry of a store read can clear. A
-/// missing path here is a symbolic link whose target is missing, since a
-/// location that does not exist at all observes as empty.
-const fn is_transient_path_failure(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::NotFound
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::TimedOut
-            | io::ErrorKind::WouldBlock
-            | io::ErrorKind::ResourceBusy
-    )
-}
-
-/// The `RocksDB` statuses a bounded retry of a store read can clear. See
-/// [`CanonicalStoreError::is_transient_read_failure`].
-fn is_transient_rocksdb_status(kind: &rust_rocksdb::ErrorKind, message: &str) -> bool {
-    matches!(
-        kind,
-        rust_rocksdb::ErrorKind::Busy
-            | rust_rocksdb::ErrorKind::TimedOut
-            | rust_rocksdb::ErrorKind::TryAgain
-    ) || crate::kv::is_missing_rotated_file_status(kind, message)
 }
 
 impl CanonicalStoreError {
