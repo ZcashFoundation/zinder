@@ -47,7 +47,10 @@ pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_FORMAT_VERSION_U16,
     CANONICAL_SCHEMA_REPLAY_CONTRACT, render_schema_ddl, validate_schema_name,
 };
-pub use schema_inspection::{canonical_schema_support, inspect_canonical_store};
+pub use schema_inspection::{
+    GenerationSlot, ObservedGeneration, WalletStoreInspection, canonical_schema_support,
+    inspect_canonical_store, inspect_wallet_store, wallet_schema_support,
+};
 
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.

@@ -148,62 +148,64 @@ impl PostgresTestEnv {
         Ok(observation)
     }
 
-    /// Every catalog fact and row of the schema, with each row's `xmin`, so
-    /// any DDL, grant, or row write, even one that rewrites equal values,
-    /// changes it.
+    /// Every catalog fact and row of the schema. See [`schema_fingerprint`].
     async fn fingerprint(&self) -> Result<String> {
-        let (client, connection) =
-            tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let catalog: String = client
+        schema_fingerprint(self.write_url.expose_secret(), &self.schema_name).await
+    }
+}
+
+/// Every catalog fact and row of `schema`, with each row's `xmin`, so any
+/// DDL, grant, or row write, even one that rewrites equal values, changes it.
+pub(super) async fn schema_fingerprint(url: &str, schema: &str) -> Result<String> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let catalog: String = client
+        .query_one(
+            "SELECT coalesce((SELECT 'namespace:' || coalesce(nspacl::text, '') \
+                              FROM pg_namespace WHERE nspname = $1), 'no namespace') \
+                 || '|' || coalesce((SELECT string_agg(c.relname || ':' || c.relkind::text \
+                     || ':' || c.relfilenode::text || ':' || coalesce(c.relacl::text, '') \
+                     || ':' || coalesce((SELECT string_agg(a.attname || ' ' \
+                         || format_type(a.atttypid, a.atttypmod), ',' ORDER BY a.attnum) \
+                       FROM pg_attribute a \
+                       WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), ''), \
+                     ';' ORDER BY c.relname) \
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   WHERE n.nspname = $1), '')",
+            &[&schema],
+        )
+        .await?
+        .get(0);
+    let tables: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relkind = 'r' ORDER BY c.relname",
+            &[&schema],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut fingerprint = catalog;
+    for table in tables {
+        let rows: String = client
             .query_one(
-                "SELECT coalesce((SELECT 'namespace:' || coalesce(nspacl::text, '') \
-                                  FROM pg_namespace WHERE nspname = $1), 'no namespace') \
-                     || '|' || coalesce((SELECT string_agg(c.relname || ':' || c.relkind::text \
-                         || ':' || c.relfilenode::text || ':' || coalesce(c.relacl::text, '') \
-                         || ':' || coalesce((SELECT string_agg(a.attname || ' ' \
-                             || format_type(a.atttypid, a.atttypmod), ',' ORDER BY a.attnum) \
-                           FROM pg_attribute a \
-                           WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), ''), \
-                         ';' ORDER BY c.relname) \
-                       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                       WHERE n.nspname = $1), '')",
-                &[&self.schema_name],
+                &format!(
+                    "SELECT coalesce(string_agg(t.xmin::text || t::text, '|' \
+                     ORDER BY t::text), '') FROM \"{schema}\".\"{table}\" t"
+                ),
+                &[],
             )
             .await?
             .get(0);
-        let tables: Vec<String> = client
-            .query(
-                "SELECT c.relname::text FROM pg_class c \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1 AND c.relkind = 'r' ORDER BY c.relname",
-                &[&self.schema_name],
-            )
-            .await?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let mut fingerprint = catalog;
-        for table in tables {
-            let rows: String = client
-                .query_one(
-                    &format!(
-                        "SELECT coalesce(string_agg(t.xmin::text || t::text, '|' \
-                         ORDER BY t::text), '') FROM \"{}\".\"{table}\" t",
-                        self.schema_name
-                    ),
-                    &[],
-                )
-                .await?
-                .get(0);
-            write!(fingerprint, "\n{table}={rows}")?;
-        }
-        drop(client);
-        driver.abort();
-        Ok(fingerprint)
+        write!(fingerprint, "\n{table}={rows}")?;
     }
+    drop(client);
+    driver.abort();
+    Ok(fingerprint)
 }
 
 /// A binary at schema 4 with steps 1 to 2 (floor 1), 2 to 3 (floor 2), and
@@ -2335,7 +2337,7 @@ async fn inspect_as(env: &PostgresTestEnv, role: &str, pass: &str) -> Result<()>
 
 /// Creates a login role with no privileges and returns a pool configuration
 /// that connects as it. [`drop_role`] removes it.
-async fn create_login_role(
+pub(super) async fn create_login_role(
     env: &PostgresTestEnv,
     slug: &str,
 ) -> Result<(String, PostgresPoolConfig)> {
@@ -2351,7 +2353,7 @@ async fn create_login_role(
     Ok((role, config))
 }
 
-async fn drop_role(env: &PostgresTestEnv, role: &str) -> Result<()> {
+pub(super) async fn drop_role(env: &PostgresTestEnv, role: &str) -> Result<()> {
     env.execute_sql(&format!(
         "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
            EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$"
@@ -2568,7 +2570,7 @@ async fn row_security_cases(
 
 /// Runs a counting query as the role behind `config`, with its default
 /// `row_security`.
-async fn count_as(config: &PostgresPoolConfig, sql_template: &str) -> Result<i64> {
+pub(super) async fn count_as(config: &PostgresPoolConfig, sql_template: &str) -> Result<i64> {
     let (client, connection) =
         tokio_postgres::connect(config.database_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(async move {

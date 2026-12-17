@@ -1,16 +1,19 @@
-//! Read-only schema admission inspection for a PostgreSQL canonical store.
+//! Read-only schema admission inspection for PostgreSQL stores.
 //!
-//! Inspection reports what a configured schema holds as a
-//! [`StoreObservation`] for the shared [`zinder_store::schema_admission`]
-//! decision. It reads only the system catalogs, the owner's single-row
-//! header table, and the owner's migration ledger, all in one repeatable-read,
-//! read-only transaction, so every fact comes from one snapshot. It never
-//! takes the writer lease, runs DDL, initializes, or repairs anything, and it
-//! never decodes the writer's control records or any layout-specific row.
-//! Every query is bounded: the header read returns at most two rows of
-//! length-capped text, and the ledger read returns at most one more row than
-//! a consistent ledger can hold, with each checksum fetched only when it is
-//! exactly 32 bytes.
+//! This module inspects the canonical store; [`inspect_wallet_store`]
+//! inspects a derived wallet store with the same census, transaction
+//! settings, and table binding. Inspection reports what a configured schema
+//! holds as a [`StoreObservation`] for the shared
+//! [`zinder_store::schema_admission`] decision. It reads only the system
+//! catalogs, the owner's single-row header table, and the owner's migration
+//! ledger, all in one repeatable-read, read-only transaction, so every fact
+//! comes from one snapshot. It never takes the writer lease, runs DDL,
+//! initializes, or repairs anything, and it never decodes the writer's
+//! control records or any layout-specific row. Every query is bounded: the
+//! header read returns at most two rows of length-capped text, the ledger
+//! read returns at most one more row than a consistent ledger can hold, with
+//! each checksum fetched only when it is exactly 32 bytes, and the check
+//! after a read that returns no row reads at most one row.
 //!
 //! A role that inspects needs `USAGE` on an existing schema and `SELECT` on
 //! the header table, and on the ledger table when the header is canonical:
@@ -50,15 +53,25 @@
 //! single-table reads as a one-time filter above the scan, before the scan
 //! begins, so another table's scan never starts and none of the read's
 //! casts or functions runs over its rows. Inspection's result does not
-//! depend on that placement. A read that fails with an error the relation
-//! it read could cause, such as a missing cast, a value planning cannot
-//! convert, or a denied grant, is a change only when the current catalog
-//! confirms that the snapshot's table no longer has its schema and name. A
-//! name swapped back first, or a check that fails itself, leaves the read's
-//! own error. A change fails the attempt with a retryable serialization
-//! failure, never an empty ledger or a mixed observation, and so does a
-//! schema the snapshot lists that was dropped or renamed since, never a
-//! denied grant.
+//! depend on that placement.
+//!
+//! The lock proof cannot tell the expected table from another confirmed
+//! table the transaction already holds, such as another generation's header
+//! after two generation schema names are swapped. Each row the read returns
+//! therefore carries its `tableoid`, which must be the expected table's OID.
+//! A read that returns no row is followed by a check whose result type is
+//! the row type of the relation its name now leads to, which must be the
+//! expected table's, with no row in it, and then by the lock proof again,
+//! as its own statement. Together they bind every read to the one expected
+//! table, even when the name has led to another and back since. A read that
+//! fails with an error the relation it read could cause, such as a missing
+//! cast, a value planning cannot convert, or a denied grant, is a change
+//! only when the current catalog confirms that the snapshot's table no
+//! longer has its schema and name. A name swapped back first, or a check
+//! that fails itself, leaves the read's own error. A change fails the
+//! attempt with a retryable serialization failure, never an empty ledger or
+//! a mixed observation, and so does a schema the snapshot lists that was
+//! dropped or renamed since, never a denied grant.
 //! A read column must be stored: a PostgreSQL 18 virtual generated column is
 //! computed on every read from an expression that can change without
 //! changing anything a lock check sees, so a metadata table that reads one
@@ -83,7 +96,7 @@
 //! (`deadlock_detected`), which inspection returns, never retries.
 
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::{FromSql, ToSql, Type};
+use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
     HeaderDefect, JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion,
@@ -95,7 +108,14 @@ use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool, ReadDeadline};
 use crate::schema::validate_schema_name;
 
-const OPERATION: &str = "inspecting postgres canonical schema admission";
+mod wallet;
+
+pub use wallet::{
+    GenerationSlot, ObservedGeneration, WalletStoreInspection, inspect_wallet_store,
+    wallet_schema_support,
+};
+
+const OPERATION: &str = "inspecting postgres schema admission";
 
 /// The owner-provisioned single-row table holding a 1.x store's frozen
 /// header, separate from the writer's control records.
@@ -104,6 +124,10 @@ const HEADER_TABLE: &str = "store_header";
 /// The owner's ledger of schema steps; a row with no `finished_at` is the
 /// unfinished step that fences every normal open.
 const LEDGER_TABLE: &str = "schema_migrations";
+
+/// The owner's single-row active-generation pointer of a 1.x derived store,
+/// which names the generation schema readers serve and any staged one.
+const GENERATION_POINTER_TABLE: &str = "generation_pointer";
 
 /// The 0.x canonical control table. Its presence without any 1.x metadata
 /// marks a store written before the 1.0 baseline, whatever schema it
@@ -239,15 +263,7 @@ async fn inspect_canonical_store_within(
     let schema = validate_schema_name(pool.schema_name())?.to_owned();
     pool.with_read_transaction_within(deadline, move |txn| {
         Box::pin(async move {
-            // Transaction-local, and before the first query: catalog names
-            // resolve only in `pg_catalog`, and a policy that would filter a
-            // header or ledger row raises `insufficient_privilege` rather
-            // than hiding an unfinished step or a second header.
-            txn.batch_execute(
-                "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL row_security = off",
-            )
-            .await
-            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+            begin_inspection(&txn).await?;
             let observation = observe(&txn, &schema).await?;
             Ok((txn, observation))
         })
@@ -255,20 +271,40 @@ async fn inspect_canonical_store_within(
     .await
 }
 
+/// Pins the inspection transaction's settings before its first query.
+///
+/// Catalog names resolve only in `pg_catalog`, so no table, function, or
+/// operator the role or session created stands in for one, and a row-level
+/// security policy that would filter a pointer, header, ledger, or
+/// readiness row raises `insufficient_privilege` rather than hiding an
+/// unfinished step or a second row. Both settings end with the transaction,
+/// which suits transaction-mode poolers.
+async fn begin_inspection(txn: &Transaction<'_>) -> Result<(), PostgresStoreError> {
+    txn.batch_execute("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL row_security = off")
+        .await
+        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))
+}
+
 async fn observe(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<StoreObservation, PostgresStoreError> {
     checkpoint("attempt").await;
-    let census = Census::read(txn, schema).await?;
-    if !census.namespace_exists || !census.holds_objects {
+    let census = Census::read(txn, schema, PRE_BASELINE_TABLE).await?;
+    if census.is_fresh() {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
     // A relation of any kind under a 1.x metadata name rules out the 0.x
     // layout. The name alone proves no 1.x store: only a table with the
-    // owner's frozen shape does, and any other relation is unrecognized.
-    let (Some(header_table), ledger_table) = (census.header, census.ledger) else {
-        let contents = if let Some(ledger) = census.ledger {
+    // owner's frozen shape does, and any other relation is unrecognized. A
+    // canonical schema never holds a derived store's generation pointer, so
+    // a header or ledger beside one cannot say which store it describes and
+    // is never read.
+    let (Some(header_table), ledger_table, None) = (census.header, census.ledger, census.pointer)
+    else {
+        let contents = if census.pointer.is_some() {
+            StoreContents::Unrecognized
+        } else if let Some(ledger) = census.ledger {
             // Without a header relation, a ledger with the owner's frozen
             // shape is a record only a 1.x store writes, so the header it
             // requires is missing. Any other relation under the ledger's
@@ -281,7 +317,7 @@ async fn observe(
                 return Ok(missing_header(census.ledger));
             }
             StoreContents::Unrecognized
-        } else if let Some(pre_baseline) = census.pre_baseline.filter(|table| table.is_table())
+        } else if let Some(pre_baseline) = census.control.filter(|table| table.is_table())
             && SnapshotTable::find(
                 txn,
                 schema,
@@ -307,7 +343,7 @@ async fn observe(
     let Some(header_table) = header_table else {
         return Ok(StoreObservation::new(StoreContents::Unrecognized));
     };
-    let contents = read_header(txn, &header_table).await?;
+    let contents = read_header(txn, &header_table, &[header_table.relation.oid]).await?;
     let StoreContents::Header(header) = contents else {
         if names_no_trusted_lineage(&contents) {
             return Ok(unread_ledger_behind(contents, ledger_table));
@@ -475,7 +511,9 @@ impl SnapshotTable {
     }
 
     /// Locks the table and reads at most `row_limit` rows of `select_list`,
-    /// which reads only [`Self::columns`] and takes no parameters.
+    /// proving that the rows, or their absence, are this table's.
+    /// `select_list` reads only [`Self::columns`], yields only built-in
+    /// types, and takes no parameters.
     ///
     /// `bound` holds every metadata table this transaction has read, this
     /// one included. The read names the table as [`Self::qualified`], and a
@@ -502,14 +540,35 @@ impl SnapshotTable {
     /// over the other relation's rows. A read the filter stopped returns no
     /// row, which the proof after the read tells from an empty table.
     ///
-    /// A statement that fails never reaches the proof after it, and a name
+    /// That proof cannot tell this table from another table in `bound`,
+    /// which the transaction already holds. A wallet holds a `store_header`
+    /// and a `wallet_control` in each generation, and swapping the two
+    /// generation schemas' names, which takes no table lock, leads this
+    /// table's name to the other generation's. The read therefore binds its
+    /// result to this table's OID:
+    ///
+    /// - Every row carries its `tableoid` after the selected columns, and
+    ///   each must be this table's OID. The statement scans one relation, so
+    ///   a single matching row proves which one.
+    /// - No row proves nothing, so [`Self::confirm_empty`] then shows, in one
+    ///   statement, that the name leads to this table and that it holds no
+    ///   row in the transaction's snapshot, and the lock proof runs again on
+    ///   its own after it. The snapshot fixes the table's rows and
+    ///   [`Self::lock_unchanged`] its storage, so that is what the read saw
+    ///   whatever its name led to.
+    ///
+    /// A statement that fails never reaches the proofs after it, and a name
     /// that led elsewhere can fail it with that relation's error while the
-    /// statement is parsed or planned, before the filter runs: a missing
+    /// statement is parsed or planned, before any filter runs: a missing
     /// cast, a denied grant, or a built-in conversion of a view's constant
-    /// that planning folds.
-    /// The lock, its checks, and the read run inside a savepoint, so
+    /// that planning folds. The lock, its checks, and the read run inside
+    /// one savepoint, and the empty check in another, so
     /// [`Self::failed_statement`] can still ask whether the table kept its
-    /// name.
+    /// name. Releasing a savepoint keeps every lock taken inside it, so the
+    /// lock proof after each statement still sees them.
+    ///
+    /// The callers index the selected columns from 0; the `tableoid` column
+    /// comes last so their indexes do not move.
     async fn read(
         &self,
         txn: &Transaction<'_>,
@@ -517,25 +576,41 @@ impl SnapshotTable {
         select_list: &str,
         row_limit: i64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
-        let statement = format!(
-            "SELECT {select_list} FROM ONLY {} WHERE (SELECT {}) LIMIT $2",
-            self.qualified,
-            locks_only_on("$1"),
-        );
-        txn.batch_execute(&format!("SAVEPOINT {READ_SAVEPOINT}"))
-            .await
-            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-        let params: [(&(dyn ToSql + Sync), Type); 2] =
-            [(&bound, Type::OID_ARRAY), (&row_limit, Type::INT8)];
-        let rows = match self.lock_and_read(txn, bound, &statement, &params).await {
-            Ok(rows) => rows,
-            Err(failure) => return Err(self.failed_statement(txn, failure).await),
-        };
-        // Releasing a savepoint keeps every lock taken since in the
-        // transaction, so the proof below sees them.
-        txn.batch_execute(&format!("RELEASE SAVEPOINT {READ_SAVEPOINT}"))
-            .await
-            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let rows = self
+            .within_savepoint(txn, self.lock_and_read(txn, bound, select_list, row_limit))
+            .await?;
+        self.confirm_bound_only(txn, bound).await?;
+        if rows.is_empty() {
+            checkpoint("empty_read").await;
+            self.within_savepoint(txn, self.confirm_empty(txn, bound))
+                .await?;
+            self.confirm_bound_only(txn, bound).await?;
+            return Ok(rows);
+        }
+        for row in &rows {
+            let table_oid = row
+                .len()
+                .checked_sub(1)
+                .map(|index| catalog_field::<u32>(row, index))
+                .transpose()?;
+            if table_oid != Some(self.relation.oid) {
+                return Err(changed_after_snapshot(&self.qualified));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Proves, in a statement of its own, that the transaction holds
+    /// relation locks only on `bound` and on catalogs.
+    ///
+    /// It runs after each statement of [`Self::read`] that resolves this
+    /// table's name, so the proof does not depend on where the planner
+    /// placed the guard inside that statement.
+    async fn confirm_bound_only(
+        &self,
+        txn: &Transaction<'_>,
+        bound: &[u32],
+    ) -> Result<(), PostgresStoreError> {
         let confirmed = txn
             .query_typed_one(
                 &format!("SELECT {}", locks_only_on("$1")),
@@ -544,7 +619,65 @@ impl SnapshotTable {
             .await
             .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
         if catalog_field::<bool>(&confirmed, 0)? {
-            Ok(rows)
+            Ok(())
+        } else {
+            Err(changed_after_snapshot(&self.qualified))
+        }
+    }
+
+    /// Runs `work`, statements of [`Self::read`] that resolve this table's
+    /// name, inside [`READ_SAVEPOINT`], and classifies a failure with
+    /// [`Self::failed_statement`].
+    async fn within_savepoint<T>(
+        &self,
+        txn: &Transaction<'_>,
+        work: impl Future<Output = Result<T, PostgresStoreError>>,
+    ) -> Result<T, PostgresStoreError> {
+        txn.batch_execute(&format!("SAVEPOINT {READ_SAVEPOINT}"))
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let outcome = match work.await {
+            Ok(outcome) => outcome,
+            Err(failure) => return Err(self.failed_statement(txn, failure).await),
+        };
+        txn.batch_execute(&format!("RELEASE SAVEPOINT {READ_SAVEPOINT}"))
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        Ok(outcome)
+    }
+
+    /// Proves that this table holds no row in the transaction's snapshot,
+    /// through a name that leads to it now.
+    ///
+    /// The subquery's [`BOUND_ROW`] column has the row type of the relation
+    /// its name resolves to, and each table has its own row type. The
+    /// subquery carries the same guard as [`Self::read`], which on
+    /// PostgreSQL 17 and 18 the planner runs before the scan begins, so it
+    /// scans no row of a relation outside `bound`; the result does not
+    /// depend on that placement. It reads at most one row and only its
+    /// `tableoid`, so a row it finds, which means the table is not empty, is
+    /// never formed or detoasted, and no virtual generated column is
+    /// computed. The same statement checks the transaction's locks again
+    /// after the subquery has resolved its name, and [`Self::read`] checks
+    /// them once more in a statement of its own.
+    async fn confirm_empty(
+        &self,
+        txn: &Transaction<'_>,
+        bound: &[u32],
+    ) -> Result<(), PostgresStoreError> {
+        let probe = txn
+            .query_typed_one(
+                &empty_check_statement(&self.qualified),
+                &[(&bound, Type::OID_ARRAY)],
+            )
+            .await
+            .map_err(|error| self.lookup_error(&error))?;
+        checkpoint("empty_checked").await;
+        let this_table = catalog_field::<u32>(&probe, 0)? == self.relation.row_type;
+        let empty = catalog_field::<Option<u32>>(&probe, 1)?.is_none();
+        let bound_only = catalog_field::<bool>(&probe, 2)?;
+        if this_table && empty && bound_only {
+            Ok(())
         } else {
             Err(changed_after_snapshot(&self.qualified))
         }
@@ -554,14 +687,21 @@ impl SnapshotTable {
         &self,
         txn: &Transaction<'_>,
         bound: &[u32],
-        statement: &str,
-        params: &[(&(dyn ToSql + Sync), Type)],
+        select_list: &str,
+        row_limit: i64,
     ) -> Result<Vec<Row>, PostgresStoreError> {
         self.lock_unchanged(txn, bound).await?;
         checkpoint(self.name).await;
-        txn.query_typed(statement, params)
-            .await
-            .map_err(|error| self.lookup_error(&error))
+        txn.query_typed(
+            &format!(
+                "SELECT {select_list}, b.tableoid FROM ONLY {} AS b WHERE (SELECT {}) LIMIT $2",
+                self.qualified,
+                locks_only_on("$1"),
+            ),
+            &[(&bound, Type::OID_ARRAY), (&row_limit, Type::INT8)],
+        )
+        .await
+        .map_err(|error| self.lookup_error(&error))
     }
 
     /// Classifies a statement of [`Self::read`] that failed.
@@ -644,13 +784,19 @@ impl SnapshotTable {
     ///   the snapshot's storage. A table renamed away and replaced keeps its
     ///   OID and storage but no longer owns the name; a truncated or
     ///   rewritten one keeps its name and OID but not its storage.
+    /// - The check's probe subquery, bound when the statement is parsed, has
+    ///   this table's row type. `to_regclass` resolves the name again when
+    ///   the statement runs, so only the row type shows that the probe's
+    ///   column types and lock are this table's.
     /// - Each column the snapshot found keeps its name at its `attnum`, and
     ///   the name resolves to the snapshot's type. A column renamed or
     ///   retyped without a rewrite keeps the table's storage, and the read
     ///   would otherwise take another column's values under the name.
-    /// - The transaction holds locks only on the tables in `bound` and on
-    ///   catalogs, so the lock itself, which resolved the name too, locked
-    ///   this table and no other.
+    /// - The transaction holds an `ACCESS SHARE` lock on this table, and
+    ///   locks only on the tables in `bound` and on catalogs. A name that
+    ///   led the `LOCK` statement to another table in `bound`, which the
+    ///   transaction already holds, did not lock this one; the probe locks
+    ///   it when its name leads here.
     ///
     /// Each lock is taken on its own, in read order, and held until the
     /// transaction ends. The lock needs only the `SELECT` grant the read
@@ -660,12 +806,14 @@ impl SnapshotTable {
         txn: &Transaction<'_>,
         bound: &[u32],
     ) -> Result<(), PostgresStoreError> {
+        checkpoint("lock").await;
         txn.batch_execute(&format!(
             "LOCK TABLE ONLY {} IN ACCESS SHARE MODE",
             self.qualified
         ))
         .await
         .map_err(|error| self.lookup_error(&error))?;
+        checkpoint("lock_probe").await;
         let probes = self
             .columns
             .iter()
@@ -688,9 +836,15 @@ impl SnapshotTable {
                                            'pg_class'::regclass, $2, u.attnum)).object_names[3] \
                                   FROM unnest($3::int2[]) WITH ORDINALITY AS u (attnum, ord) \
                                   ORDER BY u.ord), \
+                            pg_typeof(o.w)::oid, \
+                            EXISTS (SELECT 1 FROM pg_locks l \
+                                    WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' \
+                                      AND l.relation = $2 AND l.mode = 'AccessShareLock' \
+                                      AND l.granted), \
                             {} \
                      FROM (VALUES (1)) AS one (unit) \
-                     LEFT JOIN (SELECT {probes} FROM ONLY {} AS b LIMIT 0) AS o ON true",
+                     LEFT JOIN (SELECT {BOUND_ROW} AS w, {probes} FROM ONLY {} AS b LIMIT 0) AS o \
+                       ON true",
                     locks_only_on("$4"),
                     self.qualified,
                 ),
@@ -710,8 +864,11 @@ impl SnapshotTable {
             .iter()
             .map(Option::as_deref)
             .eq(self.columns.iter().map(|(name, _)| Some(*name)));
-        let bound_only = catalog_field::<bool>(&current, 4)?;
-        if resolves && unchanged && types_match && names_match && bound_only {
+        let this_table = catalog_field::<u32>(&current, 4)? == self.relation.row_type;
+        let locked = catalog_field::<bool>(&current, 5)?;
+        let bound_only = catalog_field::<bool>(&current, 6)?;
+        if resolves && this_table && unchanged && types_match && names_match && locked && bound_only
+        {
             Ok(())
         } else {
             Err(changed_after_snapshot(&self.qualified))
@@ -737,6 +894,36 @@ impl SnapshotTable {
             PostgresStoreError::sql(OPERATION, error)
         }
     }
+}
+
+/// A null of the row type of the relation a probe's name leads to, which
+/// `pg_typeof` reports even on the null row an outer join adds.
+///
+/// A whole-row reference `b` forms the row, detoasting every column and,
+/// on PostgreSQL 18, computing every virtual generated column, including
+/// ones inspection never reads. The planner folds the never-taken branch to
+/// a typed null, so the probe names the relation without reading or
+/// computing a column. Like `b`, it needs `SELECT` on every column,
+/// which the table-level `SELECT` grant inspection documents gives.
+const BOUND_ROW: &str = "CASE WHEN false THEN b END";
+
+/// The statement [`SnapshotTable::confirm_empty`] runs through `qualified`,
+/// with the OIDs of the tables the transaction may hold as `$1`.
+///
+/// It returns the row type the name leads to, the `tableoid` of at most one
+/// row, and whether the transaction holds locks only on those tables and on
+/// catalogs. The subquery carries the same guard as [`SnapshotTable::read`],
+/// which PostgreSQL 17 and 18 run before the scan begins, but nothing relies
+/// on that placement: the returned row type and lock check decide.
+fn empty_check_statement(qualified: &str) -> String {
+    format!(
+        "SELECT pg_typeof(o.w)::oid, o.t, {guard} \
+         FROM (VALUES (1)) AS one (unit) \
+         LEFT JOIN (SELECT {BOUND_ROW} AS w, b.tableoid AS t \
+                    FROM ONLY {qualified} AS b WHERE (SELECT {guard}) LIMIT 1) AS o \
+           ON true",
+        guard = locks_only_on("$1"),
+    )
 }
 
 /// Whether this transaction holds relation locks only on catalogs and on
@@ -780,7 +967,10 @@ tokio::task_local! {
 /// may commit a change.
 ///
 /// `attempt` comes before the attempt's snapshot, `snapshot` right after it
-/// is taken, and a metadata table's name just before that table is read.
+/// is taken, `lock` and `lock_probe` before and after each table's `LOCK`
+/// statement, a metadata table's name just before that table is read, and
+/// `empty_read` and `empty_checked` before and after the statement that
+/// confirms an empty read.
 #[cfg(test)]
 async fn checkpoint(label: &'static str) {
     if let Ok(hook) = CHECKPOINT.try_with(std::sync::Arc::clone) {
@@ -850,6 +1040,9 @@ struct Relation {
     /// `pg_class.relfilenode`, which `TRUNCATE` and every table rewrite
     /// replace.
     filenode: u32,
+    /// `pg_class.reltype`, the table's own row type, which no other
+    /// relation shares.
+    row_type: u32,
     /// Whether another table inherits from it or is a partition of it.
     has_children: bool,
     /// Whether `pg_class.relpersistence` is `p`: a permanent, WAL-logged
@@ -887,11 +1080,16 @@ struct Census {
     holds_objects: bool,
     header: Option<Relation>,
     ledger: Option<Relation>,
-    pre_baseline: Option<Relation>,
+    pointer: Option<Relation>,
+    /// The writer control table the caller names: the 0.x `store_metadata`
+    /// of a canonical schema, or a wallet's `wallet_control`.
+    control: Option<Relation>,
 }
 
 impl Census {
-    /// Reads the census of `schema` and requires `USAGE` on it when it exists.
+    /// Reads the census of `schema`, a canonical, root, or generation schema,
+    /// and requires `USAGE` on it when it exists. `control_table` names the
+    /// writer control table the caller classifies.
     ///
     /// The catalogs list a schema's objects to any role, but only a role that
     /// can use the schema may classify it; otherwise a missing grant would
@@ -905,12 +1103,21 @@ impl Census {
     /// grant at all and the check is null for any role but a superuser. That
     /// schema changed after the snapshot, a retryable serialization failure,
     /// never a denial.
-    async fn read(txn: &Transaction<'_>, schema: &str) -> Result<Self, PostgresStoreError> {
-        let names = [HEADER_TABLE, LEDGER_TABLE, PRE_BASELINE_TABLE];
+    async fn read(
+        txn: &Transaction<'_>,
+        schema: &str,
+        control_table: &str,
+    ) -> Result<Self, PostgresStoreError> {
+        let names = [
+            HEADER_TABLE,
+            LEDGER_TABLE,
+            GENERATION_POINTER_TABLE,
+            control_table,
+        ];
         // At most one row per name: a namespace holds one relation per name.
         let relations = txn
             .query_typed(
-                "SELECT c.relname::text, c.relkind, c.oid, c.relfilenode, \
+                "SELECT c.relname::text, c.relkind, c.oid, c.relfilenode, c.reltype, \
                         EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid), \
                         c.relpersistence = 'p' \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -949,25 +1156,41 @@ impl Census {
             holds_objects: catalog_field(&row, 2)?,
             header: None,
             ledger: None,
-            pre_baseline: None,
+            pointer: None,
+            control: None,
         };
         for found in &relations {
             let relation = Relation {
                 kind: catalog_field(found, 1)?,
                 oid: catalog_field(found, 2)?,
                 filenode: catalog_field(found, 3)?,
-                has_children: catalog_field(found, 4)?,
-                permanent: catalog_field(found, 5)?,
+                row_type: catalog_field(found, 4)?,
+                has_children: catalog_field(found, 5)?,
+                permanent: catalog_field(found, 6)?,
             };
-            let slot = match catalog_field::<&str>(found, 0)? {
+            let name = catalog_field::<&str>(found, 0)?;
+            let slot = match name {
                 HEADER_TABLE => &mut census.header,
                 LEDGER_TABLE => &mut census.ledger,
-                PRE_BASELINE_TABLE => &mut census.pre_baseline,
+                GENERATION_POINTER_TABLE => &mut census.pointer,
+                _ if name == control_table => &mut census.control,
                 _ => continue,
             };
             *slot = Some(relation);
         }
         Ok(census)
+    }
+
+    /// Whether the location is a fresh destination: no schema, or one that
+    /// holds no object at all.
+    const fn is_fresh(&self) -> bool {
+        !self.namespace_exists || !self.holds_objects
+    }
+
+    /// Whether the schema holds a relation of any kind under a 1.x metadata
+    /// name: a header, a ledger, or a derived store's generation pointer.
+    const fn has_v1_metadata(&self) -> bool {
+        self.header.is_some() || self.ledger.is_some() || self.pointer.is_some()
     }
 }
 
@@ -986,15 +1209,18 @@ fn catalog_field<'row, T: FromSql<'row>>(
 /// Every value is a built-in type, whatever the column it comes from, so a
 /// name that leads to another table's columns cannot make the client look
 /// up a custom type, which would prepare a named statement on the
-/// connection. Such a read fails its lock check before any value is used.
+/// connection. Such a read fails its binding checks before any value is
+/// used. `bound` holds every metadata table the transaction has read, this
+/// one included.
 async fn read_header(
     txn: &Transaction<'_>,
     table: &SnapshotTable,
+    bound: &[u32],
 ) -> Result<StoreContents, PostgresStoreError> {
     let rows = table
         .read(
             txn,
-            &[table.relation.oid],
+            bound,
             &format!(
                 "left(identity, {HEADER_TEXT_LIMIT}), left(network, {HEADER_TEXT_LIMIT}), \
                  schema_version::int4, compat_floor::int4"

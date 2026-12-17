@@ -1887,11 +1887,11 @@ dropped column or table, and a changed generation expression all take. The
 lock waits for such an operation in progress and blocks new ones, so the
 table's storage and read columns cannot change until inspection ends.
 Operations that take a weaker lock or none, such as `CREATE INDEX` or a
-grant, still proceed. It then checks the current catalog: the qualified name still resolves to
-the snapshot's OID, that relation still has the snapshot's `relfilenode`,
-which `ALTER TABLE ... SET LOGGED` and `SET UNLOGGED` also replace,
-each column the snapshot found still has its name at its `attnum`, and each
-name still resolves to the snapshot's type.
+grant, still proceed. It then checks the current catalog in one statement:
+the qualified name still resolves to the snapshot's OID, that relation still
+has the snapshot's `relfilenode`, which `ALTER TABLE ... SET LOGGED` and
+`SET UNLOGGED` also replace, each column the snapshot found still has its
+name at its `attnum`, and each name still resolves to the snapshot's type.
 
 `ALTER SCHEMA ... RENAME` takes no lock on the tables, so a schema can be
 renamed, replaced, and renamed back between those checks and the read.
@@ -1920,6 +1920,35 @@ runs over its rows. A test checks that no replacement table is scanned on
 each supported version. Inspection does not depend on that placement for
 its result, only for not reading the rows.
 
+The lock check cannot tell apart two metadata tables the transaction
+already holds. A [wallet inspection](#wallet-store-inspection) holds a
+header and a readiness table in each generation, and renaming one
+generation schema onto the other's name leads a name to the other
+generation's table. A `LOCK` statement led there locks nothing new, and the
+catalog check's subquery, bound when the statement is parsed, can see a
+different table than `to_regclass`, which resolves the name again when the
+statement runs. Each probe of a name therefore selects
+`CASE WHEN false THEN b END` from it in a subquery that an outer join keeps
+even when it finds nothing. The planner folds that expression to a typed
+null, so it reads no column, and `pg_typeof` of it is the row type of the
+relation the name led to, which no other relation shares. The catalog check
+requires the expected table's row type and an `ACCESS SHARE` lock the
+transaction holds on the expected table's OID; the subquery takes that lock
+itself whenever the name leads there.
+
+Every read also returns each row's `tableoid`, which must be the expected
+table's OID. The read scans one relation, so a matching row proves which
+one. A read that returns no row proves nothing, so one more statement
+reads, through the same name, at most one row's `tableoid` beside the same
+typed null. Its subquery carries the same lock guard as the read, with the
+same placement on PostgreSQL 17 and 18 and the same independence from it.
+It must find the expected table's row type and no row, and passes the same
+lock check, inside the statement and again in a statement of its own after
+it. It never forms or detoasts the row it finds, and never computes a
+virtual generated column. The snapshot fixes the table's rows and the lock
+fixes its storage, so an empty read is reported only when the expected
+table is empty, wherever the read's own name led.
+
 Neither proof can run before PostgreSQL parses and plans the read against
 the relation its name leads to at that moment, and SQL has no way to read a
 table by its OID. Parsing resolves the read's casts and functions against
@@ -1936,12 +1965,12 @@ A read whose name led to another relation can fail while it is parsed or
 planned, before either proof runs, with that relation's error: a type with
 no cast, a table the role may not read, or a value planning computes from
 the relation's definition. Once the lock is held, the snapshot's own table
-cannot fail a conversion. Each
-table's lock, checks, and read therefore run inside a savepoint. When one of
-them fails with a data exception (SQLSTATE class `22`) or an access rule
-violation (class `42`), inspection rolls back to the savepoint and asks the
-current catalog for the snapshot's table by OID, which needs no grant and
-takes no lock. A table that no longer has its schema and name, or no longer
+cannot fail a conversion. Each table's lock, checks, and read therefore run
+inside a savepoint, and so does the check after a read that returns no row.
+When one of them fails with a data exception (SQLSTATE class `22`) or an
+access rule violation (class `42`), inspection rolls back to the savepoint
+and asks the current catalog for the snapshot's table by OID, which needs no
+grant and takes no lock. A table that no longer has its schema and name, or no longer
 exists, makes the failure a change; otherwise the error is returned, such
 as a grant revoked after the lock. A deadlock, a statement timeout, a
 cancellation, or a lost connection is returned as it is, without another
@@ -1991,8 +2020,15 @@ failure. Inspection retries none of these three outcomes:
 - `PostgresStoreError::ReadDeadlineElapsed` is the client deadline. The
   whole inspection, retry included, has one budget equal to the statement
   timeout, measured from the call. The standalone `inspect_canonical_store`
-  also spends that budget initializing its pool, and cancels an
-  initialization still queued behind a busy blocking pool. The error is
+  and `inspect_wallet_store` also spend that budget initializing their
+  pool. They first validate the configuration in memory: the wallet's root
+  name, the schema name and timeouts, and the database URL and its
+  `sslmode`. That validation reads no file and no network and never waits
+  for the blocking pool, so an invalid configuration is reported as such,
+  without the URL's password, even when the budget is spent. Only the TLS
+  setup, which can read certificate material, runs on the blocking pool,
+  and an initialization still queued behind a busy blocking pool is
+  cancelled when the budget runs out. The error is
   returned when the budget runs out while initializing the pool, acquiring
   a connection, or setting up the transaction, or when the whole operation
   exceeds the budget plus a short grace for the transaction's response. The
@@ -2043,13 +2079,18 @@ Inspection classifies the schema in this order:
    counts, and so does any other object that records a dependency on the
    schema. Default privileges and a publication of the schema's tables only
    refer to it, so they leave it empty.
-3. A relation of any kind named `store_header` or `schema_migrations`
-   rules out `PreBaseline`, even beside a 0.x `store_metadata` table. The
-   name alone does not prove a 1.x store. A schema with neither name is
-   `PreBaseline` when it has a 0.x `store_metadata` table with
-   `canonical_identity`, `schema_version`, and `network` columns. Any other
-   schema with neither name is `Unrecognized`.
-4. Only a table with the owner's frozen shape proves a 1.x store. That
+3. A relation of any kind named `store_header`, `schema_migrations`, or
+   `generation_pointer` rules out `PreBaseline`, even beside a 0.x
+   `store_metadata` table. The name alone does not prove a 1.x store. A
+   schema with none of those names is `PreBaseline` when it has a 0.x
+   `store_metadata` table with `canonical_identity`, `schema_version`, and
+   `network` columns. Any other schema with none of those names is
+   `Unrecognized`.
+4. A schema holding a `generation_pointer` relation is `Unrecognized`,
+   whatever else it holds. That relation belongs only to a derived store's
+   root, so a header or ledger beside it cannot say which store it
+   describes, and inspection never reads either.
+5. Only a table with the owner's frozen shape proves a 1.x store. That
    shape is a permanent ordinary table, with `pg_class.relpersistence`
    `p`, and no inheriting or partition child. PostgreSQL empties an
    `UNLOGGED` table after a crash while a logged table keeps its rows, so
@@ -2062,7 +2103,7 @@ Inspection classifies the schema in this order:
    - It has no `store_header` relation, and its `schema_migrations`
      relation lacks the ledger shape.
    - Its header table holds more than one row.
-5. A store whose 1.x metadata proves it requires a header it lacks is
+6. A store whose 1.x metadata proves it requires a header it lacks is
    `InvalidHeader` with the `missing_header` defect. Either of these proves
    it:
    - A `store_header` table with the header shape holds zero rows.
@@ -2075,7 +2116,7 @@ Inspection classifies the schema in this order:
    The writer, the reader, and the schema owner each refuse the store with
    `REBUILD_REQUIRED` and `rebuild_on_fresh_path`. Inspection reports that
    refusal.
-6. A header row that fails `StoreHeader::from_postgres_row` is
+7. A header row that fails `StoreHeader::from_postgres_row` is
    `DefectiveHeader`, built by `StoreContents::from_postgres_header_row`,
    with its first defect and the identity and network it names on their
    own. A null text column reads as an empty name and a null number as
@@ -2087,12 +2128,12 @@ Inspection classifies the schema in this order:
    The decision refuses a defective header that names another lineage or
    network with `check_store_path` before it looks at the journal or the
    defect.
-7. A valid header is reported as `Header`, whatever its identity. The
+8. A valid header is reported as `Header`, whatever its identity. The
    decision then refuses a derived or foreign-network header with
    `check_store_path` before it reads any journal. A derived header reports
    no journal. If a ledger relation exists beside it, the journal is
    unreadable. Inspection never locks or reads that ledger.
-8. A canonical header without a permanent `schema_migrations` ordinary
+9. A canonical header without a permanent `schema_migrations` ordinary
    table that has the ledger columns, none of them virtual, and no
    inheriting or partition child has an unreadable journal, even when an
    unlogged ledger is empty. The store refuses with `MIGRATION_IN_PROGRESS` and
@@ -2149,6 +2190,185 @@ owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any
 granted role when the tables do not enable row-level security. A missing grant, an applicable
 policy, or any other read failure is a `PostgresStoreError`, never an
 observation. A denied grant or policy reports SQLSTATE `42501`
+(`insufficient_privilege`).
+
+#### Wallet store inspection
+
+`inspect_wallet_store(&PostgresPoolConfig)` and
+`PostgresProbePool::inspect_wallet_store()` report a wallet store as a
+`WalletStoreInspection`. `wallet_schema_support()` gives this
+binary's support: the 1.x baseline, with no steps. Like the canonical
+functions, nothing calls them yet, and no release provisions these tables.
+
+A 1.x wallet store is a root schema, the one the pool names, plus one
+generation schema per build. The root name must be a valid schema
+identifier that does not start with `pg_` and is not `information_schema`;
+any other name is a configuration error before any read, and before the
+standalone inspection initializes its pool. The root holds
+only the owner's [active-generation pointer](#header-admission), the
+single-row table `generation_pointer`. Each generation holds its own
+`store_header` table and the wallet writer's `wallet_control` table, whose
+`build_state` is the readiness record:
+
+| Table | Column | Type | Meaning |
+| --- | --- | --- | --- |
+| `generation_pointer` | `active_schema` | `text` | The generation readers serve. |
+| `generation_pointer` | `staged_schema` | `text` | The generation a rebuild fills, or null. |
+| `wallet_control` | `id`, `build_state` | `smallint` | `1` while building, `2` when READY. |
+
+Each name in the pointer must be a valid, non-reserved schema identifier. It
+must differ from the root, and the staged name must differ from the active
+one. Inspection reads nothing else from `wallet_control`. The wallet's
+canonical binding stays in the control record and is never read as a
+header.
+
+Inspection uses one repeatable-read, read-only transaction. The pointer, the
+active generation, and any staged generation all come from that one
+snapshot. Like canonical inspection, the transaction pins `search_path` and
+turns `row_security` off for itself only, and it reuses the catalog census,
+column checks, and header read. The pointer, each `store_header`, and each
+`wallet_control` must be a permanent ordinary table without children,
+read with `ONLY`; an `UNLOGGED` one is emptied after a crash, so it is
+treated as a damaged table. Inspection locks each one alone in
+`ACCESS SHARE` mode right before it reads it, checks that its qualified
+name still resolves to the snapshot's table, which the transaction holds
+locked, with the snapshot's storage and columns, requires after the read,
+in a statement of its own, that the transaction holds locks only on checked
+tables, and binds the read to that table's OID, as canonical inspection does
+for the header and ledger. A generation schema renamed
+onto the other generation's name, whose tables inspection may already hold,
+is therefore never read in its place. A replacement whose read fails, such
+as one holding a value that does not convert, is a change only when the
+current catalog shows that the snapshot's table lost its name, as canonical
+inspection decides. Each column inspection reads must be stored, and a
+virtual generated column it does not read is never computed. A table
+dropped, renamed away and replaced, truncated, or rewritten after the
+snapshot fails the attempt with a retryable
+`PostgresStoreError::SerializationFailure`. So does a generation schema
+dropped after the snapshot, such as the stage or the previous active
+generation the owner retires by moving the pointer off it and dropping the
+schema; the retry reads the new pointer. The locks follow the read order
+(pointer, active header, active readiness, staged header, staged
+readiness), each held until the transaction ends, so a deadlock is possible
+as canonical inspection describes, and its `40P01` error is returned, never
+retried. Its client deadline and single serialization retry are canonical
+inspection's. Inspection never locks or reads a table it does not need: a
+`schema_migrations` relation is only reported, and the `wallet_control`
+table beside a header of another identity is never read.
+
+Each generation is classified on its own first:
+
+1. A generation schema that does not exist in the snapshot is
+   `InvalidHeader` with `missing_header`. A generation is never `Empty`.
+2. An existing generation schema is classified only when the inspecting role
+   has `USAGE` on it. A role without it gets SQLSTATE `42501`. A schema the
+   snapshot lists but that was dropped since fails the attempt as a
+   retryable serialization failure, never `42501`.
+3. A generation that holds a `generation_pointer` relation of any kind is
+   `Unrecognized`, and its header is never read. Only the root holds the
+   pointer.
+4. A generation with no `store_header` relation is `InvalidHeader` with
+   `missing_header`. A header relation that is not a permanent ordinary
+   table without children, or lacks the header shape, is `Unrecognized`. Otherwise the
+   generation's header table is read by the same header read as a canonical
+   schema's: a header table with zero rows is `InvalidHeader` with
+   `missing_header`, two rows are `Unrecognized`, and a row that fails
+   decoding is `DefectiveHeader` with its first defect and the identity and
+   network it names on their own.
+5. A missing or defective header names no lineage inspection can trust, so
+   inspection never locks or reads the generation's `wallet_control` behind
+   it and needs no grant on it. The catalog census still reports what it
+   found beside the header: a `wallet_control` relation makes `rebuild`
+   unreadable and a `schema_migrations` relation in the root or the
+   generation makes the journal unreadable, while a missing relation is
+   absent. The decision checks a defective header's recognized identity and
+   network first, in either slot, and refuses the header itself before it
+   looks at either fact.
+6. A valid header is reported whatever its identity and network, so the
+   decision checks them before readiness. A `schema_migrations` relation in
+   the root or the generation makes the journal unreadable. The decision
+   refuses it with `REBUILD_REQUIRED`.
+7. For a wallet header, readiness is projected from `wallet_control`:
+
+   | Control rows | `rebuild` |
+   | --- | --- |
+   | None | `unfinished`. The owner provisions a generation without a control row. |
+   | One row, `id = 1`, `build_state = 1` | `unfinished` |
+   | One row, `id = 1`, `build_state = 2` | `absent` |
+   | Any other row set | `unreadable` |
+   | No permanent ordinary `wallet_control` table with these stored columns | `unreadable` |
+
+   The projection is the same in either slot. A READY staged generation is
+   reported as found, and the [header admission](#header-admission) decision
+   refuses it. The owner provisions the control table with the header, so a generation
+   without the table is damaged. A table without a row is a generation the
+   writer has not started. A header of another identity reports `absent`,
+   because its readiness is not a wallet record.
+
+The root is classified in this order:
+
+1. A missing root is `Empty`. An existing root is classified only when the
+   inspecting role has `USAGE` on it, even when it is empty.
+2. An existing root that holds no object is `Empty`, by the same object
+   census as a canonical schema. A root that holds only a collation,
+   operator, statistics object, or any other object is not empty.
+3. A root with no relation named `store_header`, `schema_migrations`, or
+   `generation_pointer` is `PreBaseline` when it has a 0.x `wallet_control`
+   table with `store_identity`, `schema_version`, and `network_id` columns.
+   Any other root is `Unrecognized`.
+4. A root without a pointer but with other 1.x metadata is classified as a
+   canonical schema is. A `schema_migrations` table with the ledger shape
+   and no `store_header` relation is `InvalidHeader` with `missing_header`,
+   and any other relation without a header is `Unrecognized`. A header
+   table that is not a permanent ordinary table without children, lacks a column, or
+   holds two rows is `Unrecognized`, and one with zero rows is
+   `InvalidHeader` with `missing_header`. A row that fails decoding is
+   `DefectiveHeader` with its first defect and the identity and network it
+   names. For a missing or defective header, wallet inspection reports
+   what canonical inspection reports: neither locks or reads the ledger
+   behind the header or needs a grant on it, a `schema_migrations`
+   relation of any shape makes the journal unreadable, and no such
+   relation leaves it absent. A valid header of another identity is
+   reported, so a canonical schema configured as the wallet root is
+   refused with `STORE_IDENTITY_MISMATCH`. Wallet inspection reports that
+   identity and never reads the ledger beside it: the journal is
+   unreadable when a `schema_migrations` relation exists and absent
+   otherwise. Canonical inspection of the same valid canonical header
+   reads a usable ledger instead, and needs `SELECT` on it. A valid wallet
+   header without a pointer is `Unrecognized`.
+5. A root that holds both a pointer and a header table is `Unrecognized`, in
+   either inspection. So is a pointer that is not a permanent ordinary
+   table without children, lacks a column or has a virtual one, has zero or two rows, or
+   names invalid generations.
+6. Otherwise the observation pairs the active generation with the staged
+   one, whenever the pointer names one.
+
+Every role assesses the same `observation()`: the active generation and,
+when the pointer names one, the staged generation beside it, as found. A
+missing, damaged, READY, or foreign staged generation is reported, never
+dropped. Inspection chooses no disposition. The
+[header admission](#header-admission) decision checks both generations'
+identity and network first, then decides what each role does. A
+compatible READY active generation keeps serving, and a damaged staged
+generation refuses only the roles whose decision depends on it.
+
+`active_generation()` and `staged_generation()` report each schema the
+pointer names, with its slot and its own `GenerationObservation`, even when
+the schema is missing or damaged. Both are `None` when the root holds no
+readable pointer.
+
+The pointer and readiness reads return at most two rows. Pointer names are
+read up to 64 characters, longer than any valid identifier.
+
+Inspection needs `USAGE` on the root and `SELECT` on `generation_pointer`.
+It also needs `USAGE` on each existing generation the pointer names, active
+and staged, and `SELECT` on its `store_header`, and on its `wallet_control`
+whenever that generation's header is valid and names the wallet lineage. The
+owner grants readers these on a staged generation when it provisions it.
+The `SELECT` grants also cover the `ACCESS SHARE` locks. A
+missing grant, a row-level security policy on any of these tables that
+applies to the role, or any other read failure is a `PostgresStoreError`,
+never an observation. A denied grant or policy reports SQLSTATE `42501`
 (`insufficient_privilege`).
 
 ### PostgreSQL spent outputs

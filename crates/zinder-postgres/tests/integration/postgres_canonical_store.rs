@@ -54,6 +54,7 @@ mod schema_inspection;
 mod spent_output_record;
 mod stalled_tree_state_verification;
 mod tree_state_replay;
+mod wallet_inspection;
 mod writer_freshness;
 mod writer_recovery;
 

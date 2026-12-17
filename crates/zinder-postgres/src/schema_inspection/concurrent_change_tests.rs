@@ -53,11 +53,11 @@ const SWAP_IN_DECOY: &str = "ALTER SCHEMA @schema@ RENAME TO @schema@_held;
 const RESTORE_SCHEMA: &str =
     "DROP SCHEMA @schema@ CASCADE; ALTER SCHEMA @schema@_held RENAME TO @schema@;";
 
-fn database_url() -> eyre::Result<String> {
+pub(super) fn database_url() -> eyre::Result<String> {
     Ok(std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?)
 }
 
-fn regtest() -> &'static str {
+pub(super) fn regtest() -> &'static str {
     zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
 }
 
@@ -71,7 +71,7 @@ fn render(sql: &str, schema: &str) -> String {
         .replace("@checksum@", CHECKSUM_HEX)
 }
 
-async fn execute(url: &str, sql: &str) -> eyre::Result<()> {
+pub(super) async fn execute(url: &str, sql: &str) -> eyre::Result<()> {
     let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
     let driver = tokio::spawn(connection);
     let executed = client.batch_execute(sql).await;
@@ -105,10 +105,10 @@ fn fenced() -> eyre::Result<StoreObservation> {
 
 /// One change the hook commits at the `occurrence`-th time inspection
 /// reaches `checkpoint`, counting retries.
-struct Change {
-    checkpoint: &'static str,
-    occurrence: usize,
-    sql: &'static str,
+pub(super) struct Change {
+    pub(super) checkpoint: &'static str,
+    pub(super) occurrence: usize,
+    pub(super) sql: &'static str,
 }
 
 /// What one hooked inspection returned, the changes that ran, and how many
@@ -150,11 +150,47 @@ async fn inspect_counting_on(
     schema: &str,
     changes: &'static [Change],
 ) -> eyre::Result<Hooked> {
+    let rendered = schema.to_owned();
+    let (hook, ran, reached) = counting_change_hook(changes, move |sql| render(sql, &rendered))?;
+    let observation = CHECKPOINT
+        .scope(hook, inspect_canonical_store_with_pool(pool))
+        .await;
+    let ran = ran.lock().clone();
+    let attempts = reached.lock().get("attempt").copied().unwrap_or_default();
+    Ok(Hooked {
+        observation,
+        ran,
+        attempts,
+    })
+}
+
+/// How many times inspection reached each checkpoint, counting retries.
+type Reached = Arc<Mutex<HashMap<&'static str, usize>>>;
+
+/// The changes that ran, as `checkpoint#occurrence`.
+type Ran = Arc<Mutex<Vec<String>>>;
+
+/// A hook that commits each change, as `render` gives its SQL, as the
+/// superuser at the `occurrence`-th time inspection reaches its checkpoint,
+/// counting retries, and the record of the changes that ran.
+pub(super) fn change_hook(
+    changes: &'static [Change],
+    render: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> eyre::Result<(CheckpointHook, Ran)> {
+    let (hook, ran, _) = counting_change_hook(changes, render)?;
+    Ok((hook, ran))
+}
+
+/// [`change_hook`], with how many times inspection reached each checkpoint.
+fn counting_change_hook(
+    changes: &'static [Change],
+    render: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> eyre::Result<(CheckpointHook, Ran, Reached)> {
     let admin = database_url()?;
-    let reached: Arc<Mutex<HashMap<&'static str, usize>>> = Arc::default();
-    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+    let reached: Reached = Arc::default();
+    let ran: Ran = Arc::default();
     let hook: CheckpointHook = {
-        let (reached, ran, schema) = (Arc::clone(&reached), Arc::clone(&ran), schema.to_owned());
+        let (reached, ran) = (Arc::clone(&reached), Arc::clone(&ran));
         Arc::new(move |label| {
             let occurrence = {
                 let mut reached = reached.lock();
@@ -167,28 +203,20 @@ async fn inspect_counting_on(
             let due = changes
                 .iter()
                 .find(|change| change.checkpoint == label && change.occurrence == occurrence);
-            let (admin, ran, schema) = (admin.clone(), Arc::clone(&ran), schema.clone());
+            let sql = due.map(|change| render(change.sql));
+            let (admin, ran) = (admin.clone(), Arc::clone(&ran));
             Box::pin(async move {
-                if let Some(change) = due {
-                    let outcome = execute(&admin, &render(change.sql, &schema)).await;
+                if let Some(sql) = sql {
+                    let outcome = execute(&admin, &sql).await;
                     ran.lock().push(match outcome {
                         Ok(()) => format!("{label}#{occurrence}"),
-                        Err(error) => format!("{label}#{occurrence} failed: {error}"),
+                        Err(error) => format!("{label}#{occurrence} failed: {error:#}"),
                     });
                 }
             })
         })
     };
-    let observation = CHECKPOINT
-        .scope(hook, inspect_canonical_store_with_pool(pool))
-        .await;
-    let ran = ran.lock().clone();
-    let attempts = reached.lock().get("attempt").copied().unwrap_or_default();
-    Ok(Hooked {
-        observation,
-        ran,
-        attempts,
-    })
+    Ok((hook, ran, reached))
 }
 
 fn pool_config(url: &str, schema: &str) -> PostgresPoolConfig {
@@ -209,7 +237,7 @@ async fn inspect_hooked(
 }
 
 /// The changes every case expects to have run, in order.
-fn labels(changes: &[Change]) -> Vec<String> {
+pub(super) fn labels(changes: &[Change]) -> Vec<String> {
     changes
         .iter()
         .map(|change| format!("{}#{}", change.checkpoint, change.occurrence))
@@ -490,7 +518,7 @@ async fn a_schema_gone_after_the_snapshot_is_read_again_as_empty() -> eyre::Resu
 }
 
 /// Creates a login role without any grant, and returns its URL.
-async fn create_role(admin: &str, role: &str) -> eyre::Result<String> {
+pub(super) async fn create_role(admin: &str, role: &str) -> eyre::Result<String> {
     let (url_scheme, rest) = admin
         .split_once("://")
         .ok_or_else(|| eyre::eyre!("database URL without a scheme"))?;
@@ -508,7 +536,7 @@ async fn create_role(admin: &str, role: &str) -> eyre::Result<String> {
 }
 
 /// The server's `server_version_num`.
-async fn server_version(url: &str) -> eyre::Result<i32> {
+pub(super) async fn server_version(url: &str) -> eyre::Result<i32> {
     let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
     let driver = tokio::spawn(connection);
     let row = client

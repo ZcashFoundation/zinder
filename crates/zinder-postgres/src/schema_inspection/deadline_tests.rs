@@ -1,8 +1,10 @@
-//! The standalone inspection's single budget covers pool initialization.
+//! Each standalone inspection's single budget covers pool initialization.
 //!
-//! Each test runs its own runtime with one blocking thread and occupies it,
-//! so the pool's off-thread initialization waits in the blocking queue for
-//! as long as the test chooses. No database is needed: the budget runs out
+//! The canonical and wallet inspections share one harness and run the same
+//! cases; the wallet cases live in [`wallet`]. Each test runs its own
+//! runtime with one blocking thread and occupies it, so the pool's
+//! off-thread initialization waits in the blocking queue for as long as the
+//! test chooses. No database is needed: the budget runs out
 //! before any query is sent.
 
 use std::future::pending;
@@ -13,7 +15,7 @@ use secrecy::SecretString;
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
 
-use super::inspect_canonical_store;
+use super::{inspect_canonical_store, inspect_wallet_store};
 use crate::PostgresSslMode;
 use crate::PostgresStoreError;
 use crate::connection::PostgresPoolConfig;
@@ -48,8 +50,33 @@ fn shut_down(runtime: Runtime, release: Option<mpsc::Sender<()>>) {
     runtime.shutdown_timeout(CLEANUP_BOUND);
 }
 
+/// A standalone inspection under test, reduced to whether it observed the
+/// store.
+#[derive(Clone, Copy)]
+enum Inspection {
+    Canonical,
+    Wallet,
+}
+
+impl Inspection {
+    async fn run(self, config: &PostgresPoolConfig) -> Result<(), PostgresStoreError> {
+        match self {
+            Self::Canonical => inspect_canonical_store(config).await.map(drop),
+            Self::Wallet => inspect_wallet_store(config).await.map(drop),
+        }
+    }
+}
+
 fn pool_config(database_url: String, statement_timeout: Duration) -> PostgresPoolConfig {
-    let mut config = PostgresPoolConfig::new(SecretString::from(database_url), "public");
+    pool_config_for(database_url, "public", statement_timeout)
+}
+
+fn pool_config_for(
+    database_url: String,
+    schema_name: &str,
+    statement_timeout: Duration,
+) -> PostgresPoolConfig {
+    let mut config = PostgresPoolConfig::new(SecretString::from(database_url), schema_name);
     config.ssl_mode = PostgresSslMode::Disable;
     config.connect_timeout = Duration::from_secs(30);
     config.acquire_timeout = Duration::from_secs(30);
@@ -59,6 +86,71 @@ fn pool_config(database_url: String, statement_timeout: Duration) -> PostgresPoo
 
 #[test]
 fn queued_initialization_cannot_outlast_the_inspection_budget() -> eyre::Result<()> {
+    assert_queued_initialization_cannot_outlast_the_budget(Inspection::Canonical)
+}
+
+#[test]
+fn reading_after_slow_initialization_gets_only_the_remaining_budget() -> eyre::Result<()> {
+    assert_reading_after_slow_initialization_gets_only_the_remaining_budget(Inspection::Canonical)
+}
+
+#[test]
+fn an_invalid_pool_configuration_outranks_the_deadline() -> eyre::Result<()> {
+    assert_an_invalid_configuration_outranks_the_deadline(
+        Inspection::Canonical,
+        &pool_config(
+            "postgres://postgres@127.0.0.1:1/postgres".to_owned(),
+            Duration::ZERO,
+        ),
+    )
+}
+
+/// The wallet inspection's cases, on the same harness.
+mod wallet {
+    use super::*;
+
+    #[test]
+    fn queued_initialization_cannot_outlast_the_inspection_budget() -> eyre::Result<()> {
+        assert_queued_initialization_cannot_outlast_the_budget(Inspection::Wallet)
+    }
+
+    #[test]
+    fn reading_after_slow_initialization_gets_only_the_remaining_budget() -> eyre::Result<()> {
+        assert_reading_after_slow_initialization_gets_only_the_remaining_budget(Inspection::Wallet)
+    }
+
+    #[test]
+    fn an_invalid_pool_configuration_outranks_the_deadline() -> eyre::Result<()> {
+        assert_an_invalid_configuration_outranks_the_deadline(
+            Inspection::Wallet,
+            &pool_config(
+                "postgres://postgres@127.0.0.1:1/postgres".to_owned(),
+                Duration::ZERO,
+            ),
+        )
+    }
+
+    #[test]
+    fn an_invalid_database_url_outranks_the_deadline_without_leaking_it() -> eyre::Result<()> {
+        assert_an_invalid_database_url_outranks_the_deadline_without_leaking_it(Inspection::Wallet)
+    }
+
+    #[test]
+    fn a_reserved_root_name_outranks_the_deadline() -> eyre::Result<()> {
+        assert_an_invalid_configuration_outranks_the_deadline(
+            Inspection::Wallet,
+            &pool_config_for(
+                "postgres://postgres@127.0.0.1:1/postgres".to_owned(),
+                "pg_wallet",
+                Duration::from_millis(300),
+            ),
+        )
+    }
+}
+
+fn assert_queued_initialization_cannot_outlast_the_budget(
+    inspection: Inspection,
+) -> eyre::Result<()> {
     let budget = Duration::from_millis(300);
     let config = pool_config(
         "postgres://postgres@127.0.0.1:1/postgres".to_owned(),
@@ -66,9 +158,8 @@ fn queued_initialization_cannot_outlast_the_inspection_budget() -> eyre::Result<
     );
     let (runtime, release) = saturated_runtime()?;
     let started = Instant::now();
-    let outcome = runtime.block_on(async {
-        tokio::time::timeout(INSPECTION_BOUND, inspect_canonical_store(&config)).await
-    });
+    let outcome = runtime
+        .block_on(async { tokio::time::timeout(INSPECTION_BOUND, inspection.run(&config)).await });
     let elapsed = started.elapsed();
     shut_down(runtime, Some(release));
 
@@ -89,8 +180,9 @@ fn queued_initialization_cannot_outlast_the_inspection_budget() -> eyre::Result<
     Ok(())
 }
 
-#[test]
-fn reading_after_slow_initialization_gets_only_the_remaining_budget() -> eyre::Result<()> {
+fn assert_reading_after_slow_initialization_gets_only_the_remaining_budget(
+    inspection: Inspection,
+) -> eyre::Result<()> {
     let budget = Duration::from_millis(1_500);
     let held_for = Duration::from_millis(1_000);
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -118,7 +210,7 @@ fn reading_after_slow_initialization_gets_only_the_remaining_budget() -> eyre::R
             drop(release);
         });
         Ok::<_, std::io::Error>(
-            tokio::time::timeout(INSPECTION_BOUND, inspect_canonical_store(&config)).await,
+            tokio::time::timeout(INSPECTION_BOUND, inspection.run(&config)).await,
         )
     });
     let elapsed = started.elapsed();
@@ -151,16 +243,13 @@ fn reading_after_slow_initialization_gets_only_the_remaining_budget() -> eyre::R
     Ok(())
 }
 
-#[test]
-fn an_invalid_pool_configuration_outranks_the_deadline() -> eyre::Result<()> {
-    let config = pool_config(
-        "postgres://postgres@127.0.0.1:1/postgres".to_owned(),
-        Duration::ZERO,
-    );
+fn assert_an_invalid_configuration_outranks_the_deadline(
+    inspection: Inspection,
+    config: &PostgresPoolConfig,
+) -> eyre::Result<()> {
     let (runtime, release) = saturated_runtime()?;
-    let outcome = runtime.block_on(async {
-        tokio::time::timeout(INSPECTION_BOUND, inspect_canonical_store(&config)).await
-    });
+    let outcome = runtime
+        .block_on(async { tokio::time::timeout(INSPECTION_BOUND, inspection.run(config)).await });
     shut_down(runtime, Some(release));
     let Ok(outcome) = outcome else {
         return Err(eyre::eyre!(
@@ -176,6 +265,12 @@ fn an_invalid_pool_configuration_outranks_the_deadline() -> eyre::Result<()> {
 
 #[test]
 fn an_invalid_database_url_outranks_the_deadline_without_leaking_it() -> eyre::Result<()> {
+    assert_an_invalid_database_url_outranks_the_deadline_without_leaking_it(Inspection::Canonical)
+}
+
+fn assert_an_invalid_database_url_outranks_the_deadline_without_leaking_it(
+    inspection: Inspection,
+) -> eyre::Result<()> {
     const PASSWORD: &str = "hunter2-deadline-secret";
     let cases = [
         format!("postgres://zinder:{PASSWORD}@[::1/zinder"),
@@ -187,7 +282,7 @@ fn an_invalid_database_url_outranks_the_deadline_without_leaking_it() -> eyre::R
         let config = pool_config(database_url, Duration::from_millis(300));
         let (runtime, release) = saturated_runtime()?;
         let outcome = runtime.block_on(async {
-            tokio::time::timeout(INSPECTION_BOUND, inspect_canonical_store(&config)).await
+            tokio::time::timeout(INSPECTION_BOUND, inspection.run(&config)).await
         });
         shut_down(runtime, Some(release));
         let Ok(outcome) = outcome else {
@@ -198,7 +293,7 @@ fn an_invalid_database_url_outranks_the_deadline_without_leaking_it() -> eyre::R
         let Err(error @ PostgresStoreError::Config { .. }) = outcome else {
             return Err(eyre::eyre!(
                 "expected a configuration error for a malformed database URL, got {:?}",
-                outcome.map(|_| "an observation")
+                outcome.map(|()| "an observation")
             ));
         };
         let reported = format!("{error} {error:?}");
