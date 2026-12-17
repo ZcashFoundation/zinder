@@ -1478,6 +1478,20 @@ beside the headers in the same snapshot, never a header field:
   one the active generation binds.
 - `source_cursor_expired`: the canonical store no longer retains the event
   after the active generation's cursor.
+- `source_history_replaced`: the active generation's cursor no longer
+  resumes the serving canonical store's history. Its cursor carries another
+  store's lineage, the event it numbers did not commit its tip in this
+  store, or it records neither. A cursor resumes only the history that
+  numbered it ([ADR-0013](../adrs/0013-chain-event-streams.md) decision 8),
+  so this trigger applies even when the replay contract matches, the next
+  event is retained, and the tip block is still on the source's branch.
+- `fence_diverged`: the active generation's recorded fence left the
+  source's branch, and no retained transition leads from it back to the
+  current branch.
+
+An ordinary reorg is no trigger. While the source retains the transitions
+from the active fence to the current branch, the writer follows them by
+unwinding to the fork point.
 
 The engine keeps reporting a trigger until a replacement is promoted. A
 trigger beside a canonical store or an empty location is refused with
@@ -1494,7 +1508,9 @@ The replacement then follows the rules above, with one difference: a
 staged generation may have the active generation's schema.
 
 - Without a staged generation, a binary built for exactly the active S
-  replaces it at its own header. On RocksDB the writer builds a fresh store
+  replaces it at the active header, F included, even when B's own fresh
+  header has a higher F. A replacement never changes which binaries the
+  store admits. On RocksDB the writer builds a fresh store
   beside the active one (`replace_derived`). On PostgreSQL the writer
   requests a fresh generation and the owner stages it, as described under
   [Writer requests to the schema owner](#writer-requests-to-the-schema-owner).
@@ -1510,6 +1526,13 @@ staged generation may have the active generation's schema.
   owner's `prepare_rebuild`, with no writer request. B's readers wait.
   Beside an active generation that is not READY, the same stage is refused
   with `retire_staged_generation`.
+- A staged generation at the active S whose F differs from the active F
+  is refused with `retire_staged_generation`
+  (`replacement_floor_differs`), unfinished or READY, because promoting it
+  would change which binaries the store admits. A binary built for a
+  schema above S replaces it as stale instead.
+- A staged generation at the active S that can never become current is
+  replaced by a fresh one at the active header, F included.
 - A damaged staged generation, or one below the active schema, refuses the
   writer and owner with `retire_staged_generation`.
 - An older binary that the active floor admits never replaces newer data
@@ -1525,11 +1548,29 @@ A staged generation's source evidence (`SourceEvidence`) is what the
 derived writer validated against the canonical store in the same snapshot
 as that generation. It records these facts:
 
+- the stage cursor's history (`history`), which the engine always states:
+  `verified` when the cursor carries the serving store's lineage and the
+  event it numbers committed the cursor's tip there, and otherwise
+  `lineage_differs`, `event_differs`, or `unrecorded`;
 - the binding of the generation's recorded fence and replay contract:
   `matches`, `fence_diverged`, or `replay_contract_differs`;
 - the last source event the generation applied;
 - the oldest event the source retains, which is never zero;
-- the last event the READY active generation applied.
+- the READY active generation's cursor (`active_cursor`): its own history
+  verdict, the last event it applied in the history that numbered it, and,
+  optionally, a `fence_order` of `at_or_ahead` or `behind` that compares the
+  staged fence with the active fence on the source's current branch.
+
+Event numbers compare only inside one history. The decision compares the
+stage's applied event with the retained floor only when the stage's
+history is `verified`. It compares the stage's applied event with the
+active generation's only when the active cursor is `verified` too, and
+then a fence order changes nothing. When the active cursor belongs to
+another history, only a fence order places the stage. For example, a
+replacement at event 50 of a new history can be current beside an active
+generation at event 1000 of the replaced one. The engine compares recorded
+identifiers to reach these verdicts. It does no cryptographic work, and the
+status document shows only the verdicts, never a lineage or a tip.
 
 The engine omits evidence it could not validate. A role that cannot read
 the canonical store, such as a PostgreSQL schema owner, omits all of it.
@@ -1542,16 +1583,19 @@ The decision classifies the evidence in this order:
 
 | Standing | Condition |
 | --- | --- |
+| `lineage_differs`, `cursor_event_differs`, or `cursor_unrecorded` | The stage cursor's history is not `verified`. |
 | `fence_diverged` or `replay_contract_differs` | The binding does not match. |
 | `cursor_exhausted` | The applied event is the largest event sequence, so the cursor cannot advance. |
 | `cursor_expired` | The oldest retained event is above the applied event plus one. |
-| `unknown` | No evidence, or evidence beside a READY active generation that omits its position. |
-| `behind_active` | The applied event is below the READY active generation's. |
+| `unknown` | No evidence, or evidence beside a READY active generation that omits its cursor, or whose cursor is from another history and has no fence order. |
+| `behind_active` | The applied event is below the verified active cursor's, or the fence order is `behind`. |
 | `current` | Every other case. |
 
-At exactly B, a stage whose standing is `fence_diverged`,
+At exactly B, a stage whose standing is `lineage_differs`,
+`cursor_event_differs`, `cursor_unrecorded`, `fence_diverged`,
 `replay_contract_differs`, `cursor_exhausted`, or `cursor_expired` can
 never become current. It is replaced by a fresh generation at B's header,
+or at the active header when the stage has the active S,
 whether it is finished or not: on RocksDB by `replace_derived`, with its
 rebuild requirements checked, and on PostgreSQL by the owner's
 `prepare_rebuild`, which fences off the stale stage's writer. The active
@@ -1589,8 +1633,14 @@ only the owner can stage, the two hand off through a replacement request
 
 1. The writer performs `request_replacement`. With DML on the pointer, and
    only while the pointer still names the active and staged generations it
-   assessed, it records the request and why: `rebuild_trigger` with the
-   trigger, or `staged_source` with the standing that rules the stage out.
+   assessed, it records exactly the request its work carries, beside the
+   target header the owner stages. The request is `staged_source`, with
+   the standing that rules the stage out, whenever a staged generation can
+   never become current, even while the writer also observes a trigger.
+   It is `rebuild_trigger`, with the trigger, when a trigger retires the
+   READY active generation and no stage exists. A newer stage's request
+   therefore never retires the active generation that older binaries
+   still serve.
    The owner has no work until then and gets `NoOwnerWork`. Readers keep
    serving a READY active generation the request retires, and otherwise
    wait.
@@ -1649,7 +1699,7 @@ unknown non-empty location is never treated as a fresh destination.
 The status document has the same keys in every outcome, each once:
 `engine`, `identity`, `network`, `binary_schema`, `store`, `journal`,
 `rebuild`, `rebuild_trigger`, `staged`, `staged_source`, `staged_standing`,
-`replacement_request`, `outcome`, `code`, `serving`, `actor`, `command`, `work`, `target`, `plan`,
+`replacement_request`, `proposed_replacement_request`, `outcome`, `code`, `serving`, `actor`, `command`, `work`, `target`, `plan`,
 `rebuild_requirements`, `unmet`, `remedy`, and `refusal`. `store`,
 `journal`, and `rebuild` describe the active generation, and
 `rebuild_trigger` is its observed trigger. `staged` holds the staged
@@ -1660,7 +1710,11 @@ generation both are `null`. Inspection reports the standing it can
 observe, so a process that cannot read the canonical store reports
 `unknown`. `replacement_request` is the PostgreSQL writer's request recorded
 against the observed pair, `{"rebuild_trigger": ...}` or
-`{"staged_source": ...}`, and `null` when there is none. `serving` is the schema and floor of the READY active generation
+`{"staged_source": ...}`, and `null` when there is none.
+`proposed_replacement_request` is the request that pending or blocked
+`request_replacement` work would record, in the same form. It is `null`
+for any other work. The status document never reports a proposed request
+as a recorded one. `serving` is the schema and floor of the READY active generation
 readers keep serving while a trigger's or request's replacement is
 decided. In that
 case `outcome`, `code`, `actor`, and `work` describe the replacement.

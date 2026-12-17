@@ -35,6 +35,135 @@ pub enum RebuildTrigger {
     /// The canonical source no longer retains the event after the active
     /// generation's cursor, so its writer cannot follow it again.
     SourceCursorExpired,
+    /// The active generation's cursor no longer resumes in the serving
+    /// canonical store's event history: it carries another store's lineage,
+    /// or the event it numbers did not commit the cursor's tip there
+    /// ([`CursorHistory`]). The data was numbered by a history that is
+    /// gone, so it is replaced even when the replay contract matches, the
+    /// next event is retained, and the cursor's tip block is still on the
+    /// source's branch.
+    SourceHistoryReplaced,
+    /// The active generation's recorded fence left the source's branch and
+    /// the source can no longer move it back: no retained transition leads
+    /// from that fence to the current branch.
+    ///
+    /// An ordinary reorg is no trigger. While the source retains the
+    /// transitions from the fence to the current branch, the writer follows
+    /// them, unwinding to the fork point, and the engine reports nothing.
+    FenceDiverged,
+}
+
+impl RebuildTrigger {
+    /// The trigger the active generation's validated cursor history
+    /// requires, or `None` for a cursor verified in the serving history.
+    #[must_use]
+    pub const fn for_cursor_history(history: CursorHistory) -> Option<Self> {
+        match history {
+            CursorHistory::Verified => None,
+            CursorHistory::LineageDiffers
+            | CursorHistory::EventDiffers
+            | CursorHistory::Unrecorded => Some(Self::SourceHistoryReplaced),
+        }
+    }
+}
+
+/// Whether a generation's source cursor resumes the serving canonical
+/// store's event history, as the engine verified it.
+///
+/// A cursor resumes only the history that numbered it (ADR-0013 decision
+/// 8): it must carry the serving store's lineage, and the event it numbers
+/// must have committed the cursor's tip in that store. Only then do its
+/// event sequence numbers mean anything beside the source's, so every
+/// comparison of raw event numbers waits on [`Self::Verified`]. The engine
+/// compares recorded identifiers and does no cryptographic work; it reports
+/// only the outcome, never the lineage or the tip itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CursorHistory {
+    /// The cursor carries the serving store's lineage, and the event it
+    /// numbers committed its tip there.
+    Verified,
+    /// The cursor carries another store's lineage: the canonical store was
+    /// replaced or rebuilt since the generation recorded it.
+    LineageDiffers,
+    /// The cursor carries the serving store's lineage, but the event it
+    /// numbers did not commit its tip there, as in a canonical store
+    /// restored from a backup and then extended differently.
+    EventDiffers,
+    /// The generation records no lineage or no tip for its cursor, so it
+    /// can never be verified.
+    Unrecorded,
+}
+
+/// How the staged generation's chain fence compares with the READY active
+/// generation's on the source's current branch, as the engine verified it.
+///
+/// It orders generations whose cursors belong to different histories, where
+/// event numbers do not compare, such as a replacement of an active
+/// generation whose source history was replaced: a stage at event 50 of the
+/// new history may already be past an active generation at event 1000 of
+/// the old one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FenceOrder {
+    /// The staged fence is at or above the active fence.
+    AtOrAhead,
+    /// The staged fence is below the active fence.
+    Behind,
+}
+
+/// The READY active generation's source cursor, read in the same snapshot
+/// as the staged generation it is compared with.
+///
+/// Its event number compares with the stage's only when the engine
+/// verified the active cursor in the serving history too. Otherwise only a
+/// [`FenceOrder`] places the stage against it, and without one the
+/// position is unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ActiveCursor {
+    history: CursorHistory,
+    applied_event: u64,
+    fence_order: Option<FenceOrder>,
+}
+
+impl ActiveCursor {
+    /// Describes an active generation whose cursor has `history` and that
+    /// applied source events through `applied_event` of the history that
+    /// numbered it.
+    #[must_use]
+    pub const fn new(history: CursorHistory, applied_event: u64) -> Self {
+        Self {
+            history,
+            applied_event,
+            fence_order: None,
+        }
+    }
+
+    /// Adds how the staged fence compares with this generation's fence on
+    /// the source's current branch. It decides only when the active cursor
+    /// belongs to another history; event numbers decide otherwise.
+    #[must_use]
+    pub const fn with_fence_order(mut self, fence_order: FenceOrder) -> Self {
+        self.fence_order = Some(fence_order);
+        self
+    }
+
+    /// The staged generation's standing against this one, for a stage that
+    /// applied `staged_applied_event` of the serving history.
+    const fn standing_of(self, staged_applied_event: u64) -> SourceStanding {
+        match (self.history, self.fence_order) {
+            (CursorHistory::Verified, _) if staged_applied_event < self.applied_event => {
+                SourceStanding::BehindActive
+            }
+            (CursorHistory::Verified, _) | (_, Some(FenceOrder::AtOrAhead)) => {
+                SourceStanding::Current
+            }
+            (_, Some(FenceOrder::Behind)) => SourceStanding::BehindActive,
+            (_, None) => SourceStanding::Unknown,
+        }
+    }
 }
 
 /// How a generation's recorded source fence and replay binding compare with
@@ -61,47 +190,52 @@ pub enum SourceBinding {
 /// [`super::StoreObservation::with_staged_source_evidence`] beside the
 /// staged generation it read in the same snapshot, so it describes exactly
 /// that observed generation and is never carried to another one. The engine
-/// builds it only from a validated read of the source: the binding of the
-/// generation's recorded fence and replay contract, the last source event
-/// the generation applied, the oldest event the source still retains, and
-/// the last event the READY active generation applied. Evidence the engine
+/// builds it only from a validated read of the source: the stage cursor's
+/// [`CursorHistory`], the binding of the generation's recorded fence and
+/// replay contract, the last source event the generation applied, the
+/// oldest event the source still retains, and the READY active
+/// generation's [`ActiveCursor`]. The cursor history is required, so no
+/// evidence exists without an explicit verdict on it. Evidence the engine
 /// could not validate is omitted, never guessed, and an omitted fact is
 /// unknown. A role that cannot read the source, such as a PostgreSQL schema
 /// owner, omits it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct SourceEvidence {
+    history: CursorHistory,
     binding: SourceBinding,
     applied_event: u64,
     oldest_retained_event: NonZeroU64,
-    active_applied_event: Option<u64>,
+    active_cursor: Option<ActiveCursor>,
 }
 
 impl SourceEvidence {
-    /// Describes a generation with `binding` that applied source events
-    /// through `applied_event`, beside a source whose oldest retained event
-    /// is `oldest_retained_event`. A source always retains at least one
-    /// event sequence, so the floor is nonzero.
+    /// Describes a generation whose cursor has `history` and `binding`, and
+    /// that applied source events through `applied_event`, beside a source
+    /// whose oldest retained event is `oldest_retained_event`. A source
+    /// always retains at least one event sequence, so the floor is nonzero.
     #[must_use]
     pub const fn new(
+        history: CursorHistory,
         binding: SourceBinding,
         applied_event: u64,
         oldest_retained_event: NonZeroU64,
     ) -> Self {
         Self {
+            history,
             binding,
             applied_event,
             oldest_retained_event,
-            active_applied_event: None,
+            active_cursor: None,
         }
     }
 
-    /// Adds the last source event the READY active generation applied,
-    /// read in the same snapshot. Without it, promotion beside a READY
-    /// active generation is never safe, because the switch could move
-    /// readers backwards.
+    /// Adds the READY active generation's cursor, read in the same
+    /// snapshot. Without it, or without a comparable position in it,
+    /// promotion beside a READY active generation is never safe, because the
+    /// switch could move readers backwards.
     #[must_use]
-    pub const fn with_active_applied_event(mut self, active_applied_event: u64) -> Self {
-        self.active_applied_event = Some(active_applied_event);
+    pub const fn with_active_cursor(mut self, active_cursor: ActiveCursor) -> Self {
+        self.active_cursor = Some(active_cursor);
         self
     }
 
@@ -109,10 +243,19 @@ impl SourceEvidence {
     /// generation beside it is READY and therefore serving a position the
     /// staged generation must not fall behind.
     ///
-    /// The binding decides first, then whether the source still retains the
-    /// next event, then the position against the READY active generation.
+    /// The cursor history decides first, because no event number means
+    /// anything outside the history that numbered it. The binding decides
+    /// next, then whether the cursor can advance and the source still
+    /// retains its next event, then the position against the READY active
+    /// generation.
     #[must_use]
     pub const fn standing(self, active_ready: bool) -> SourceStanding {
+        match self.history {
+            CursorHistory::LineageDiffers => return SourceStanding::LineageDiffers,
+            CursorHistory::EventDiffers => return SourceStanding::CursorEventDiffers,
+            CursorHistory::Unrecorded => return SourceStanding::CursorUnrecorded,
+            CursorHistory::Verified => {}
+        }
         match self.binding {
             SourceBinding::FenceDiverged => return SourceStanding::FenceDiverged,
             SourceBinding::ReplayContractDiffers => return SourceStanding::ReplayContractDiffers,
@@ -124,10 +267,10 @@ impl SourceEvidence {
         if self.oldest_retained_event.get() > next_event {
             return SourceStanding::CursorExpired;
         }
-        match (active_ready, self.active_applied_event) {
+        match (active_ready, self.active_cursor) {
+            (false, _) => SourceStanding::Current,
             (true, None) => SourceStanding::Unknown,
-            (true, Some(active)) if self.applied_event < active => SourceStanding::BehindActive,
-            (false, _) | (true, Some(_)) => SourceStanding::Current,
+            (true, Some(active)) => active.standing_of(self.applied_event),
         }
     }
 }
@@ -138,16 +281,17 @@ impl SourceEvidence {
 #[non_exhaustive]
 pub enum SourceStanding {
     /// No validated evidence, or evidence that omits the READY active
-    /// generation's position. Nothing switches on it; the writer validates
-    /// first.
+    /// generation's position or cannot compare with it: an active cursor
+    /// from another history without a [`FenceOrder`]. Nothing switches on
+    /// it; the writer validates first.
     Unknown,
-    /// Bound to the source, its next event retained, and at or past the
-    /// READY active generation: the writer may switch, after revalidating
-    /// under exclusivity.
+    /// Verified in the serving history, bound to the source, its next event
+    /// retained, and at or past the READY active generation: the writer may
+    /// switch, after revalidating under exclusivity.
     Current,
-    /// Bound to the source and its next event retained, but behind the
-    /// READY active generation: switching would move readers backwards, so
-    /// the writer catches it up first.
+    /// Verified in the serving history, bound to the source, and its next
+    /// event retained, but behind the READY active generation: switching
+    /// would move readers backwards, so the writer catches it up first.
     BehindActive,
     /// The source no longer retains the event after the generation's
     /// cursor: the oldest retained event is above the cursor plus one. It
@@ -162,6 +306,15 @@ pub enum SourceStanding {
     /// The generation binds another replay contract. A fresh generation
     /// replaces it.
     ReplayContractDiffers,
+    /// The generation's cursor carries another canonical store's lineage.
+    /// A fresh generation replaces it.
+    LineageDiffers,
+    /// The event the generation's cursor numbers did not commit its tip in
+    /// the serving canonical store. A fresh generation replaces it.
+    CursorEventDiffers,
+    /// The generation records no lineage or tip for its cursor, so it can
+    /// never be verified. A fresh generation replaces it.
+    CursorUnrecorded,
 }
 
 impl SourceStanding {
@@ -173,7 +326,10 @@ impl SourceStanding {
             Self::CursorExpired
             | Self::CursorExhausted
             | Self::FenceDiverged
-            | Self::ReplayContractDiffers => true,
+            | Self::ReplayContractDiffers
+            | Self::LineageDiffers
+            | Self::CursorEventDiffers
+            | Self::CursorUnrecorded => true,
             Self::Unknown | Self::Current | Self::BehindActive => false,
         }
     }

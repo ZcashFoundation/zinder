@@ -11,11 +11,14 @@
 
 use super::*;
 
-const FRESH_STANDINGS: [SourceStanding; 4] = [
+const FRESH_STANDINGS: [SourceStanding; 7] = [
     SourceStanding::CursorExpired,
     SourceStanding::CursorExhausted,
     SourceStanding::FenceDiverged,
     SourceStanding::ReplayContractDiffers,
+    SourceStanding::LineageDiffers,
+    SourceStanding::CursorEventDiffers,
+    SourceStanding::CursorUnrecorded,
 ];
 
 /// Evidence with `standing` for a stage beside a READY active generation
@@ -31,6 +34,9 @@ fn evidence_for(standing: SourceStanding) -> TestResult<SourceEvidence> {
         SourceStanding::Current => evidence(SourceBinding::Matches, 9, 1, Some(9)),
         SourceStanding::BehindActive => evidence(SourceBinding::Matches, 8, 1, Some(9)),
         SourceStanding::Unknown => evidence(SourceBinding::Matches, 9, 1, None),
+        SourceStanding::LineageDiffers => evidence_with_history(CursorHistory::LineageDiffers),
+        SourceStanding::CursorEventDiffers => evidence_with_history(CursorHistory::EventDiffers),
+        SourceStanding::CursorUnrecorded => evidence_with_history(CursorHistory::Unrecorded),
     }
 }
 
@@ -73,7 +79,10 @@ fn a_triggered_replacement_hands_off_from_writer_to_owner() -> TestResult {
             let writer_view = owner_view.with_rebuild_trigger(trigger);
             assert_eq!(
                 on(&context, writer_view, AdmissionRole::Writer),
-                Disposition::Perform(SchemaWork::RequestReplacement(active)),
+                Disposition::Perform(SchemaWork::RequestReplacement {
+                    target: active,
+                    request: ReplacementRequest::for_trigger(trigger),
+                }),
                 "{label}"
             );
             assert_eq!(
@@ -117,7 +126,7 @@ fn a_triggered_replacement_hands_off_from_writer_to_owner() -> TestResult {
                 document.contains(concat!(
                     r#""rebuild_trigger":null,"staged":null,"staged_source":null,"#,
                     r#""staged_standing":null,"#,
-                    r#""replacement_request":{"rebuild_trigger":"source_cursor_expired"},"#,
+                    r#""replacement_request":{"rebuild_trigger":"source_cursor_expired"},"proposed_replacement_request":null,"#,
                     r#""outcome":"pending","code":"REBUILD_REQUIRED","#,
                     r#""serving":{"schema":2,"compat_floor":2},"#
                 )) && document.contains(r#""work":"prepare_rebuild","#),
@@ -166,7 +175,10 @@ fn assert_fresh_stage_resumes(
         let failed = staged_writer.with_staged_source_evidence(evidence_for(standing)?);
         assert_eq!(
             on(context, failed, AdmissionRole::Writer),
-            Disposition::Perform(SchemaWork::RequestReplacement(active)),
+            Disposition::Perform(SchemaWork::RequestReplacement {
+                target: active,
+                request: staged_request(standing)?,
+            }),
             "{label} {standing:?}"
         );
         let request = staged_request(standing)?;
@@ -219,7 +231,10 @@ fn a_stage_that_can_never_become_current_hands_off_to_the_owner() -> TestResult 
                 let writer_view = owner_view.with_staged_source_evidence(evidence_for(standing)?);
                 assert_eq!(
                     on(&context, writer_view, AdmissionRole::Writer),
-                    Disposition::Perform(SchemaWork::RequestReplacement(staged)),
+                    Disposition::Perform(SchemaWork::RequestReplacement {
+                        target: staged,
+                        request: staged_request(standing)?,
+                    }),
                     "{label}"
                 );
                 assert_eq!(
@@ -507,7 +522,10 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
                 let label = format!("{identity:?} F{floor} {context:?}");
                 assert_eq!(
                     on(&context, writer_view, AdmissionRole::Writer),
-                    Disposition::Perform(SchemaWork::RequestReplacement(fresh)),
+                    Disposition::Perform(SchemaWork::RequestReplacement {
+                        target: fresh,
+                        request,
+                    }),
                     "{label}"
                 );
                 assert_eq!(

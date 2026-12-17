@@ -9,9 +9,11 @@
 
 use super::*;
 
-const TRIGGERS: [RebuildTrigger; 2] = [
+const TRIGGERS: [RebuildTrigger; 4] = [
     RebuildTrigger::ReplayContractChanged,
     RebuildTrigger::SourceCursorExpired,
+    RebuildTrigger::SourceHistoryReplaced,
+    RebuildTrigger::FenceDiverged,
 ];
 
 fn ready_active(header: StoreHeader) -> StoreObservation {
@@ -118,7 +120,10 @@ fn a_trigger_replaces_a_ready_generation_side_by_side_at_its_schema() -> TestRes
                         StoreEngine::Postgres => {
                             assert_eq!(
                                 assessment.disposition(AdmissionRole::Writer),
-                                Disposition::Perform(SchemaWork::RequestReplacement(active)),
+                                Disposition::Perform(SchemaWork::RequestReplacement {
+                                    target: active,
+                                    request: ReplacementRequest::for_trigger(trigger),
+                                }),
                                 "{label}: the writer asks the source-blind owner"
                             );
                             assert_eq!(
@@ -136,6 +141,8 @@ fn a_trigger_replaces_a_ready_generation_side_by_side_at_its_schema() -> TestRes
                     let trigger_name = match trigger {
                         RebuildTrigger::ReplayContractChanged => "replay_contract_changed",
                         RebuildTrigger::SourceCursorExpired => "source_cursor_expired",
+                        RebuildTrigger::SourceHistoryReplaced => "source_history_replaced",
+                        RebuildTrigger::FenceDiverged => "fence_diverged",
                     };
                     assert!(
                         document.contains(&format!(r#""rebuild_trigger":"{trigger_name}","#))
@@ -299,7 +306,12 @@ fn an_older_binary_never_replaces_newer_data() -> TestResult {
                         ),
                         StoreEngine::Postgres => (
                             Actor::DerivedWriter,
-                            SchemaWork::RequestReplacement(active),
+                            SchemaWork::RequestReplacement {
+                                target: active,
+                                request: ReplacementRequest::for_trigger(
+                                    RebuildTrigger::ReplayContractChanged,
+                                ),
+                            },
                             vec![AdmissionRole::Writer],
                         ),
                     },

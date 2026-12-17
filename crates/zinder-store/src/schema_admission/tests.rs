@@ -5,13 +5,13 @@ use std::num::NonZeroU64;
 use zinder_core::Network;
 
 use crate::schema_admission::{
-    Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
-    Estimate, GenerationObservation, HeaderDefect, JournalConflict, JournalState, MigrationJournal,
-    MigrationStep, ReasonCode, RebuildCause, RebuildRequirements, RebuildState, RebuildTrigger,
-    RefusalReason, Remedy, ReplacementRequest, RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment,
-    SchemaSupport, SchemaVersion, SchemaWork, SourceBinding, SourceEvidence, SourceStanding,
-    StepCompatibility, StepProgress, StoreContents, StoreEngine, StoreHeader, StoreIdentity,
-    StoreObservation, UpgradePlan,
+    ActiveCursor, Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema,
+    CursorHistory, Disposition, Estimate, FenceOrder, GenerationObservation, HeaderDefect,
+    JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode, RebuildCause,
+    RebuildRequirements, RebuildState, RebuildTrigger, RefusalReason, Remedy, ReplacementRequest,
+    RequiredInput, STORE_HEADER_MAGIC, SchemaAssessment, SchemaSupport, SchemaVersion, SchemaWork,
+    SourceBinding, SourceEvidence, SourceStanding, StepCompatibility, StepProgress, StoreContents,
+    StoreEngine, StoreHeader, StoreIdentity, StoreObservation, UpgradePlan,
 };
 
 mod actor_inputs;
@@ -19,6 +19,7 @@ mod defective_headers;
 mod owner_handoff;
 mod rebuild_triggers;
 mod source_evidence;
+mod source_history;
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -457,7 +458,7 @@ fn missing_required_header_is_refused_on_both_engines() -> TestResult {
                 r#""store":{"state":"invalid_header","defect":{"kind":"missing_header"}},"#,
                 r#""journal":"#,
                 expected_journal,
-                r#","rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"outcome":"refused","#,
+                r#","rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"proposed_replacement_request":null,"outcome":"refused","#,
                 r#""code":"REBUILD_REQUIRED","serving":null,"actor":null,"command":null,"work":null,"target":null,"#,
                 r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
                 r#""remedy":"rebuild_on_fresh_path","#,
@@ -733,7 +734,7 @@ fn assert_postgres_derived_rebuild(
         "the owner has nothing left to do and is admitted to nothing"
     );
     assert!(json(&prepared)?.contains(concat!(
-        r#""rebuild":{"state":"unfinished"}},"staged_source":null,"staged_standing":"unknown","replacement_request":null,"outcome":"pending","#,
+        r#""rebuild":{"state":"unfinished"}},"staged_source":null,"staged_standing":"unknown","replacement_request":null,"proposed_replacement_request":null,"outcome":"pending","#,
         r#""code":"REBUILD_REQUIRED","serving":null,"actor":"derived_writer","command":null,"#,
         r#""work":"rebuild_derived""#
     )));
@@ -984,7 +985,7 @@ fn unreadable_readiness_is_refused_at_every_schema() -> TestResult {
                     let document = json(&assessment)?;
                     assert!(
                         document.contains(
-                            r#""rebuild":{"state":"unreadable"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"outcome":"refused""#
+                            r#""rebuild":{"state":"unreadable"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"proposed_replacement_request":null,"outcome":"refused""#
                         ),
                         "{document}"
                     );
@@ -1479,7 +1480,7 @@ fn reason_codes_serialize_as_their_stable_strings() -> TestResult {
 const FROZEN_V1_STORE: &str = concat!(
     r#""store":{"state":"header","identity":"canonical","network":"zcash-regtest","#,
     r#""schema":1,"compat_floor":1},"journal":{"state":"absent"},"#,
-    r#""rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"#
+    r#""rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"proposed_replacement_request":null,"#
 );
 
 #[test]
@@ -1520,7 +1521,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
     let expected = concat!(
         r#"{"engine":"postgres","identity":"canonical","network":"zcash-regtest","#,
         r#""binary_schema":3,"store":{"state":"empty"},"journal":{"state":"absent"},"#,
-        r#""rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"outcome":"pending","#,
+        r#""rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"proposed_replacement_request":null,"outcome":"pending","#,
         r#""code":"STORE_UNINITIALIZED","#,
         r#""serving":null,"actor":"owner_command","command":"zinder migrate apply","work":"initialize","#,
         r#""target":{"schema":3,"compat_floor":3},"plan":null,"rebuild_requirements":null,"unmet":null,"remedy":null,"#,
@@ -1557,7 +1558,7 @@ fn status_documents_have_one_key_per_field_and_stable_text() -> TestResult {
     let expected = [
         rocksdb_prefix,
         r#""store":{"state":"invalid_header","defect":{"kind":"length","found":3}},"#,
-        r#""journal":{"state":"absent"},"rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"#,
+        r#""journal":{"state":"absent"},"rebuild":{"state":"absent"},"rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"proposed_replacement_request":null,"#,
         r#""outcome":"refused","#,
         r#""code":"REBUILD_REQUIRED","serving":null,"actor":null,"command":null,"work":null,"target":null,"#,
         r#""plan":null,"rebuild_requirements":null,"unmet":null,"#,
@@ -1838,7 +1839,7 @@ fn readers_beside_a_staged_generation_wait_on_its_writer() -> TestResult {
                     concat!(
                         r#""rebuild":{{"state":"absent"}},"rebuild_trigger":null,"staged":{{"store":{{"state":"header","#,
                         r#""identity":"{}","network":"zcash-regtest","schema":2,"compat_floor":2}},"#,
-                        r#""journal":{{"state":"absent"}},"rebuild":{{"state":"unfinished"}}}},"staged_source":null,"staged_standing":"unknown","replacement_request":null,"#,
+                        r#""journal":{{"state":"absent"}},"rebuild":{{"state":"unfinished"}}}},"staged_source":null,"staged_standing":"unknown","replacement_request":null,"proposed_replacement_request":null,"#,
                         r#""outcome":"pending","code":"REBUILD_REQUIRED","serving":null,"actor":"{}","#,
                         r#""command":null,"work":"rebuild_derived","#,
                         r#""target":{{"schema":2,"compat_floor":2}},"plan":null,{}"#,
@@ -2289,7 +2290,7 @@ fn damaged_staged_generations_refuse_only_the_roles_that_depend_on_them() -> Tes
     )?;
     assert!(
         document.contains(concat!(
-            r#""journal":{"state":"unreadable"},"rebuild":{"state":"unfinished"}},"staged_source":null,"staged_standing":"unknown","replacement_request":null,"#,
+            r#""journal":{"state":"unreadable"},"rebuild":{"state":"unfinished"}},"staged_source":null,"staged_standing":"unknown","replacement_request":null,"proposed_replacement_request":null,"#,
             r#""outcome":"refused","code":"REBUILD_REQUIRED","#
         )),
         "{document}"
@@ -2664,7 +2665,7 @@ fn an_unreadable_journal_refuses_before_any_open_or_plan() -> TestResult {
                 assert!(
                     document.contains(concat!(
                         r#""journal":{"state":"unreadable"},"rebuild":{"state":"absent"},"#,
-                        r#""rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"outcome":"refused","code":"MIGRATION_IN_PROGRESS","#,
+                        r#""rebuild_trigger":null,"staged":null,"staged_source":null,"staged_standing":null,"replacement_request":null,"proposed_replacement_request":null,"outcome":"refused","code":"MIGRATION_IN_PROGRESS","#,
                         r#""serving":null,"actor":null,"command":null,"work":null,"target":null,"plan":null,"#
                     )),
                     "{document}"
@@ -2714,9 +2715,10 @@ fn staged_with(
 
 /// Source evidence for a staged generation.
 ///
-/// The stage applied events through `applied`, beside a source retaining
-/// events from `oldest_retained`, and, when given, a READY active
-/// generation that applied through `active`.
+/// The stage's cursor is verified in the serving history. It applied events
+/// through `applied`, beside a source retaining events from
+/// `oldest_retained`, and, when given, a READY active generation whose
+/// cursor is verified in the same history applied through `active`.
 fn evidence(
     binding: SourceBinding,
     applied: u64,
@@ -2724,10 +2726,20 @@ fn evidence(
     active: Option<u64>,
 ) -> TestResult<SourceEvidence> {
     let floor = NonZeroU64::new(oldest_retained).ok_or("a source retains a nonzero floor")?;
-    let evidence = SourceEvidence::new(binding, applied, floor);
+    let evidence = SourceEvidence::new(CursorHistory::Verified, binding, applied, floor);
     Ok(active.map_or(evidence, |active| {
-        evidence.with_active_applied_event(active)
+        evidence.with_active_cursor(ActiveCursor::new(CursorHistory::Verified, active))
     }))
+}
+
+/// Source evidence whose stage cursor has `history`, and is otherwise
+/// current beside a READY active generation that applied through event 9.
+fn evidence_with_history(history: CursorHistory) -> TestResult<SourceEvidence> {
+    let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+    Ok(
+        SourceEvidence::new(history, SourceBinding::Matches, 9, floor)
+            .with_active_cursor(ActiveCursor::new(CursorHistory::Verified, 9)),
+    )
 }
 
 /// A `RocksDB` writer finishes a promotion a crash interrupted.
