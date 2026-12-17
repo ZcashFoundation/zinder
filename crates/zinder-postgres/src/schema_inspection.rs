@@ -20,8 +20,9 @@
 //! table, function, or operator the role or session can create shadows a
 //! catalog lookup, and turns `row_security` off for itself only, so a
 //! row-level security policy that would hide a header or ledger row fails
-//! the read instead of changing the observation. Both settings end with the
-//! transaction.
+//! the read instead of changing the observation. It also turns
+//! `quote_all_identifiers` off, so type names compare unquoted. All three
+//! settings end with the transaction.
 //!
 //! DDL is not MVCC-safe: a statement resolves schema, table, and column
 //! names against the current catalog and reads the storage there now, so a
@@ -96,6 +97,14 @@ use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePoo
 use crate::schema::validate_schema_name;
 
 const OPERATION: &str = "inspecting postgres canonical schema admission";
+
+/// Pins every session setting that can change what inspection observes.
+///
+/// `quote_all_identifiers` makes `format_type` quote the type names that
+/// the frozen columns are compared with.
+const PIN_INSPECTION_SETTINGS: &str = "SET LOCAL search_path = pg_catalog, pg_temp; \
+     SET LOCAL row_security = off; \
+     SET LOCAL quote_all_identifiers = off";
 
 /// The owner-provisioned single-row table holding a 1.x store's frozen
 /// header, separate from the writer's control records.
@@ -243,11 +252,9 @@ async fn inspect_canonical_store_within(
             // resolve only in `pg_catalog`, and a policy that would filter a
             // header or ledger row raises `insufficient_privilege` rather
             // than hiding an unfinished step or a second header.
-            txn.batch_execute(
-                "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL row_security = off",
-            )
-            .await
-            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+            txn.batch_execute(PIN_INSPECTION_SETTINGS)
+                .await
+                .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
             let observation = observe(&txn, &Scope::alone(&schema)).await?;
             Ok((txn, observation))
         })
@@ -259,10 +266,10 @@ async fn inspect_canonical_store_within(
 /// caller already holds, so the observation shares the caller's snapshot
 /// and the locks the caller holds afterwards.
 ///
-/// The `search_path` and `row_security` settings of the standalone
-/// inspection apply to the inspection's own statements only: both are
-/// restored, still transaction-local, before this returns, so the caller's
-/// later statements resolve and filter as they did before. A failed
+/// The settings the standalone inspection pins apply to the inspection's
+/// own statements only: the caller's values are restored, still
+/// transaction-local, before this returns, so the caller's later statements
+/// resolve and filter as they did before. A failed
 /// inspection leaves the transaction aborted. Relations the transaction
 /// already locked, such as a writer fence row the caller claimed, pass the
 /// relation-binding proofs as the caller's own; any other relation a name
@@ -288,14 +295,16 @@ pub(crate) async fn inspect_canonical_store_in_txn(
     let saved = txn
         .query_typed_one(
             "SELECT pg_catalog.current_setting('search_path'), \
-                    pg_catalog.current_setting('row_security')",
+                    pg_catalog.current_setting('row_security'), \
+                    pg_catalog.current_setting('quote_all_identifiers')",
             &[],
         )
         .await
         .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-    let (search_path, row_security): (String, String) =
-        (catalog_field(&saved, 0)?, catalog_field(&saved, 1)?);
-    txn.batch_execute("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL row_security = off")
+    let search_path: String = catalog_field(&saved, 0)?;
+    let row_security: String = catalog_field(&saved, 1)?;
+    let quote_all_identifiers: String = catalog_field(&saved, 2)?;
+    txn.batch_execute(PIN_INSPECTION_SETTINGS)
         .await
         .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
     let held = txn
@@ -320,8 +329,13 @@ pub(crate) async fn inspect_canonical_store_in_txn(
     .await?;
     txn.query_typed_one(
         "SELECT pg_catalog.set_config('search_path', $1, true), \
-                pg_catalog.set_config('row_security', $2, true)",
-        &[(&search_path, Type::TEXT), (&row_security, Type::TEXT)],
+                pg_catalog.set_config('row_security', $2, true), \
+                pg_catalog.set_config('quote_all_identifiers', $3, true)",
+        &[
+            (&search_path, Type::TEXT),
+            (&row_security, Type::TEXT),
+            (&quote_all_identifiers, Type::TEXT),
+        ],
     )
     .await
     .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
@@ -1360,11 +1374,11 @@ mod tests {
     };
 
     use super::{
-        LedgerStep, decode_journal, decode_step_compatibility, inspect_canonical_store_with_pool,
-        ledger_state,
+        LedgerStep, OPERATION, catalog_field, decode_journal, decode_step_compatibility,
+        inspect_canonical_store_in_txn, inspect_canonical_store_with_pool, ledger_state,
     };
     use crate::PostgresStoreError;
-    use crate::connection::{PostgresClientPool, PostgresPoolConfig};
+    use crate::connection::{PostgresClientPool, PostgresPoolConfig, ReadDeadline};
 
     const CHECKSUM: [u8; 32] = [7; 32];
 
@@ -1625,6 +1639,108 @@ mod tests {
         assert_eq!(row.try_get::<_, &str>(0)?, "public");
         assert_eq!(row.try_get::<_, &str>(1)?, "on");
         assert_eq!(row.try_get::<_, i64>(2)?, 0);
+        Ok(())
+    }
+
+    /// An inspection inside the caller's transaction pins its settings for
+    /// its own statements and puts the caller's back before it returns.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn inspecting_in_a_callers_transaction_restores_its_settings() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_inspect_caller_{}", std::process::id());
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+        config.max_connections = NonZeroU16::MIN;
+        let pool = PostgresClientPool::new(config)?;
+        pool.batch_execute(
+            "setting the caller's session",
+            "SET search_path = public; SET row_security = on; SET quote_all_identifiers = on",
+        )
+        .await?;
+        let deadline = ReadDeadline::start(OPERATION, pool.statement_timeout());
+        let (observation, settings) = pool
+            .with_read_transaction_within(deadline, move |txn| {
+                Box::pin(async move {
+                    let observation = inspect_canonical_store_in_txn(&txn, &schema).await?;
+                    let row = txn
+                        .query_typed_one(
+                            "SELECT current_setting('search_path'), \
+                                    current_setting('row_security'), \
+                                    current_setting('quote_all_identifiers')",
+                            &[],
+                        )
+                        .await
+                        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+                    let settings: [String; 3] = [
+                        catalog_field(&row, 0)?,
+                        catalog_field(&row, 1)?,
+                        catalog_field(&row, 2)?,
+                    ];
+                    Ok((txn, (observation, settings)))
+                })
+            })
+            .await?;
+        assert_eq!(observation, StoreObservation::new(StoreContents::Empty));
+        assert_eq!(settings, ["public", "on", "on"]);
+        Ok(())
+    }
+
+    /// `quote_all_identifiers` makes `format_type` quote a type's name, so a
+    /// role or database default of `on` must not turn a valid store into an
+    /// unrecognized one, which would recommend a rebuild.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn quoted_identifiers_do_not_hide_a_valid_store() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_inspect_quoted_{}", std::process::id());
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+        config.max_connections = NonZeroU16::MIN;
+        let pool = PostgresClientPool::new(config)?;
+        let network = zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest);
+        pool.batch_execute(
+            "creating a store in a session that quotes identifiers",
+            &format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE;
+                 CREATE SCHEMA {schema};
+                 CREATE TABLE {schema}.store_header (
+                     id SMALLINT, identity TEXT, network TEXT,
+                     schema_version INT4, compat_floor INT4
+                 );
+                 CREATE TABLE {schema}.schema_migrations (
+                     from_schema INT4, to_schema INT4, step_compatibility TEXT,
+                     finished_at TIMESTAMPTZ, compat_floor INT4,
+                     step_checksum BYTEA, completed_units INT8, total_units INT8
+                 );
+                 INSERT INTO {schema}.store_header VALUES (1, 'canonical', '{network}', 1, 1);
+                 SET quote_all_identifiers = on;"
+            ),
+        )
+        .await?;
+        let observation = inspect_canonical_store_with_pool(&pool).await;
+        let session = pool
+            .query_typed(
+                "reading the session setting",
+                "SELECT current_setting('quote_all_identifiers')",
+                &[],
+            )
+            .await;
+        pool.batch_execute(
+            "dropping the quoted schema",
+            &format!("DROP SCHEMA {schema} CASCADE"),
+        )
+        .await?;
+        let store_header = header(1, 1).ok_or_else(|| eyre::eyre!("invalid header"))?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Header(store_header))
+                .with_journal(JournalState::Absent)
+                .with_rebuild(RebuildState::Absent)
+        );
+        let session = session?;
+        let [row] = session.as_slice() else {
+            return Err(eyre::eyre!("expected one settings row"));
+        };
+        assert_eq!(row.try_get::<_, &str>(0)?, "on");
         Ok(())
     }
 
