@@ -1782,7 +1782,7 @@ switches only on evidence:
   or past the active generation's, or no active generation is READY,
   because until it follows the reorg it has no position on the current
   branch. A stage partway through a transition finishes it first, under
-  the same rule.
+  the same rule, and its position is then checked again.
 - `current`: the writer performs `promote_derived`, and revalidates under
   exclusivity before it switches.
 
@@ -2429,15 +2429,29 @@ reports them as `null`:
 - `rebuild_trigger` as a `Trigger` line naming the observed trigger,
   including `source_history_replaced` and `fence_diverged`.
 - `staged` as a `Staged` line, and an unusable stage's cause, including a
-  replacement whose floor differs from the active generation's.
+  replacement whose floor differs from the active generation's and a newer
+  stage whose floor is below the READY active floor
+  (`staged_floor_below_active`).
 - `staged_source` and `staged_standing` as one `Evidence` line: the stage
   cursor's history verdict, the binding, the applied and oldest retained
   events, the event that committed the source's tip, the active cursor's
   history verdict, applied event, and fence order, and what the standing
-  permits, including `behind_source`, `fence_reorganized`, and the history
-  standings. A `fence_diverged` binding reads as a fence the stage cannot
-  follow back, and a `fence_reorganized` one as a fence on a branch the
-  source abandoned in a reorg the writer can follow. Without evidence it
+  permits, including `behind_source`, `fence_reorganized`,
+  `transition_unfinished`, and the history standings. A `fence_diverged`
+  binding reads as a fence the stage cannot follow back, and a
+  `fence_reorganized` one as a fence on a branch the source abandoned in a
+  reorg the writer can follow. The `at_or_ahead` and `behind` fence orders
+  read as the stage's published position against the active one. Each
+  cursor's `transition` progress follows its applied event only where the
+  document carries it: `finished` reads as rows that stop at the cursor,
+  and `unfinished` as rows that lead it into the next event. The `current`
+  meaning says that a materialized-view stage also needs its own finished
+  transition and, level with or past the verified active cursor, the
+  active generation's finished transition, a published position at or
+  ahead, or the source's tip when the active fence left the source's
+  branch, and the
+  `behind_active` meaning includes a level active generation partway
+  through a transition. Without evidence it
   reads `none observed` with the `unknown` standing, on which nothing
   switches.
 - `replacement_request` as a `Request` line naming the exact target the
@@ -2457,7 +2471,9 @@ generation's header, `check_staged_source`, `catch_up_derived`, and `request_rep
 says that `promote_derived` switches only on current evidence the writer
 revalidates under exclusivity, and that `catch_up_derived` extends a stage
 behind the active generation, or behind the source's tip when the active
-fence left the source's branch. For a `fence_reorganized` stage, the line
+fence left the source's branch. For a `transition_unfinished` stage, the
+line says that `catch_up_derived` first finishes the stage's view
+transition, then checks its position again. For a `fence_reorganized` stage, the line
 says that the writer unwinds the stage to the fork point and follows the
 source's current branch: `catch_up_derived` for a READY stage, and
 `rebuild_derived` at the stage's schema for an unfinished one, which the
@@ -2486,19 +2502,25 @@ replaced. A binary blocked on `request_replacement` names the generation its
 proposed request replaces, so a trigger beside a newer stage that can never
 become current names the staged generation. Such a binary, and an older
 RocksDB writer blocked on `replace_derived` of a newer stage, reports the
-observed stage header as `target`. The writer built for the stage's schema
-may declare another floor. The `Target` and `Proposed` lines therefore name
-only the schema, and the `Target` line gives the stage's floor as observed.
+observed stage header as `target`, its floor raised to a READY active
+generation's floor. That floor is provisional: the writer built for the
+stage's schema may declare another floor, which it raises to the READY
+active floor, so only the active floor bounds it, and the stage's own floor
+can be above or below it. The `Target` and `Proposed` lines therefore name
+only the schema and, when the active generation is READY, that bound. The
+`Target` line also gives the provisional target's floor and the floor the
+stage's own header records.
 Once the writer has recorded its request, a binary blocked on the owner's
 `prepare_rebuild` reports the recorded target exactly, floor included,
 because the owner stages that header.
 
 A request that does not fit the pair it is bound to prints a `Reason` line
 naming its defect: `foreign_target`, `trigger_beside_stage`,
-`schema_differs`, or `floor_differs`. The `Remedy` line says that the
-schema owner clears the request, which changes no generation. The `Request`
-line still shows the recorded target, and the `Serving` line names the
-READY active generation that readers keep serving.
+`schema_differs`, `floor_differs`, or `floor_below_active`. The `Remedy`
+line says that the schema owner clears the request, which changes no
+generation. The `Request` line still shows the recorded target. When the
+request would retire the READY active generation, the `Serving` line names
+it; a request on a newer stage never does.
 
 `plan` labels each step `blocking` or `online` with its own elapsed
 estimate. An online step lets readers that hold an admission at its own

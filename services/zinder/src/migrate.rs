@@ -369,10 +369,10 @@ fn describe_standing(standing: &JsonDocument) -> String {
     let meaning = match standing.as_str() {
         Some("unknown") => "nothing switches until the writer validates it",
         Some("current") => {
-            "verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; the writer revalidates it under exclusivity before any switch"
+            "verified in the serving history, bound to the source, its next event retained, and not behind the active generation, or at the source's tip when the active fence left the source's branch; a materialized-view stage, whose rows can lead its cursor, also finished its own transition, and level with or past a verified active cursor needs the active generation's finished transition, a published position compared at or ahead, or the source's tip when the active fence left the source's branch; the writer revalidates it under exclusivity before any switch"
         }
         Some("behind_active") => {
-            "behind the active generation, so the writer catches it up before any switch"
+            "behind the active generation by its cursor or published position, or level with a materialized-view active generation partway through a transition, so the writer catches it up before any switch"
         }
         Some("behind_source") => {
             "the active fence left the source's branch and it has not applied the event that committed the source's tip, so the writer catches it up before any switch"
@@ -386,6 +386,9 @@ fn describe_standing(standing: &JsonDocument) -> String {
         }
         Some("fence_reorganized") => {
             "its recorded fence is on a branch the source abandoned in a reorg its writer can follow, so the writer unwinds it to the fork point and follows the current branch before any switch, even when its applied event is level with or past the active generation's; the reorg alone never replaces it"
+        }
+        Some("transition_unfinished") => {
+            "the materialized-view stage is partway through a multi-batch transition, so its rows lead its cursor into an event it has not finished; the writer finishes the transition whatever its position, then checks its position again before any switch, and the unfinished transition alone never replaces it"
         }
         Some("replay_contract_differs") => {
             "it binds another replay contract, so a fresh generation replaces it"
@@ -428,9 +431,10 @@ fn describe_evidence(evidence: Option<&JsonDocument>, standing: &JsonDocument) -
             let active = present(evidence, "active_cursor")
                 .map_or_else(|| "unknown".to_owned(), describe_active_cursor);
             format!(
-                "cursor {}, {binding}, applied source event {}, source retains events from {}, source tip committed by event {tip}; active generation cursor {active}",
+                "cursor {}, {binding}, applied source event {}{}, source retains events from {}, source tip committed by event {tip}; active generation cursor {active}",
                 describe_cursor_history(evidence),
                 number(evidence, "applied_event"),
+                describe_transition(evidence),
                 number(evidence, "oldest_retained_event"),
             )
         },
@@ -451,19 +455,40 @@ fn describe_cursor_history(cursor: &JsonDocument) -> &'static str {
 }
 
 /// The READY active generation's cursor, as read beside the staged one.
+///
+/// The engine orders the two by published position, which for a
+/// materialized-view generation partway through a transition is past the
+/// fence its cursor records.
 fn describe_active_cursor(cursor: &JsonDocument) -> String {
     let fence = match cursor.get("fence_order").and_then(JsonDocument::as_str) {
-        Some("at_or_ahead") => "staged fence at or ahead of the active fence",
-        Some("behind") => "staged fence below the active fence",
+        Some("at_or_ahead") => "staged published position at or ahead of the active one",
+        Some("behind") => "staged published position below the active one",
         Some("active_off_branch") => "active fence off the source's branch",
         Some(_) => "fence order unknown",
         None => "fence order not observed",
     };
     format!(
-        "{}, applied event {} of the history that numbered it, {fence}",
+        "{}, applied event {} of the history that numbered it{}, {fence}",
         describe_cursor_history(cursor),
         number(cursor, "applied_event"),
+        describe_transition(cursor),
     )
+}
+
+/// A materialized-view generation's transition progress, as a clause that
+/// follows its applied event.
+///
+/// It is empty where the engine read none: a wallet generation reports
+/// none, because its cursor is its position, and an unreadable record is
+/// omitted.
+fn describe_transition(cursor: &JsonDocument) -> String {
+    present(cursor, "transition").map_or_else(String::new, |transition| match transition.as_str() {
+        Some("finished") => ", transition finished, so its rows stop at its cursor".to_owned(),
+        Some("unfinished") => {
+            ", transition unfinished, so its rows lead its cursor into the next event".to_owned()
+        }
+        _ => format!(", transition {transition}"),
+    })
 }
 
 /// Whether a request names the staged generation it rules out, rather than
@@ -520,9 +545,10 @@ fn describe_request(request: &JsonDocument) -> String {
 /// The request the pending or blocked `request_replacement` work records,
 /// which is never one already recorded.
 ///
-/// A binary blocked on a newer stage's replacement reports the observed
-/// stage header, whose floor the stage's own writer may not record, so only
-/// the schema is named then.
+/// A binary blocked on a newer stage's replacement reports a provisional
+/// target from the observed stage header, whose floor the stage's own
+/// writer may not record, so only the schema and the READY active floor
+/// that bounds that writer are named then.
 fn describe_proposed_request(document: &JsonDocument, request: &JsonDocument) -> String {
     let generation = if requests_stage(request) {
         "staged"
@@ -531,17 +557,21 @@ fn describe_proposed_request(document: &JsonDocument, request: &JsonDocument) ->
     };
     let target = if provisional_floor(document) {
         format!(
-            "a fresh generation at schema {} and the compatibility floor that schema's writer declares",
+            "a fresh generation at schema {} in place of the {generation} one, at {}",
             number(
                 request.get("target").unwrap_or(&JsonDocument::Null),
                 "schema"
-            )
+            ),
+            declared_floor(document)
         )
     } else {
-        describe_request_target(request)
+        format!(
+            "{} in place of the {generation} one",
+            describe_request_target(request)
+        )
     };
     format!(
-        "not yet recorded; the derived writer's request asks the schema owner to stage {target} in place of the {generation} one; {}",
+        "not yet recorded; the derived writer's request asks the schema owner to stage {target}; {}",
         describe_request_reason(request)
     )
 }
@@ -554,13 +584,14 @@ fn staged_schema(document: &JsonDocument) -> Option<u64> {
         .and_then(JsonDocument::as_u64)
 }
 
-/// Whether the work's `target` floor is only the observed stage's.
+/// Whether the work's `target` floor is only provisional.
 ///
 /// A binary older than a staged generation that can never become current
 /// is blocked on its replacement, which only a writer built for the stage's
 /// schema performs, at that writer's own fresh header. The document reports
-/// the observed stage header as the target, but that writer may declare
-/// another floor, so the floor is not the replacement's.
+/// the observed stage header as the target, its floor raised to a READY
+/// active generation's, but that writer may declare another floor, so the
+/// floor is not the replacement's.
 ///
 /// A binary built for the stage's schema is that writer: its target is its
 /// own fresh header, exact even when the work is blocked on space or inputs.
@@ -579,6 +610,60 @@ fn provisional_floor(document: &JsonDocument) -> bool {
         && binary
             .zip(target)
             .is_some_and(|(binary, target)| binary < target)
+}
+
+/// The floor of the fresh generation a writer built for the stage's schema
+/// builds in a provisional target's place.
+///
+/// It is the floor that writer declares, raised to a READY active
+/// generation's published floor when that is higher, so only the published
+/// floor bounds it. An unfinished active generation never served, so its
+/// floor binds nothing.
+fn declared_floor(document: &JsonDocument) -> String {
+    let published = (state_text(document, "store") == "header"
+        && state_text(document, "rebuild") == "absent")
+        .then(|| state_number(document, "store", "compat_floor"))
+        .flatten();
+    published.map_or_else(
+        || "the compatibility floor that schema's writer declares".to_owned(),
+        |floor| {
+            format!(
+                "the compatibility floor that schema's writer declares, raised to the READY active generation's floor {floor} when it declares a lower one"
+            )
+        },
+    )
+}
+
+/// The provisional target's floor and the observed stage's, neither of which
+/// need be the floor the stage's writer builds.
+///
+/// The observed floor comes from the staged generation's own header, never
+/// from the target: beside a READY active generation at a higher floor the
+/// document raises the target's floor above the stage's. The stage's floor
+/// can be above or below the one that writer builds, which only the READY
+/// active floor bounds.
+fn provisional_floors(document: &JsonDocument, target: &JsonDocument) -> String {
+    let provisional = number(target, "compat_floor");
+    let observed = present(document, "staged")
+        .and_then(|staged| staged.get("store"))
+        .map_or_else(
+            || "unknown".to_owned(),
+            |store| number(store, "compat_floor"),
+        );
+    if provisional == observed {
+        format!(
+            "the provisional target and the observed stage record floor {observed}, which can differ from the floor that writer builds"
+        )
+    } else {
+        format!(
+            "the provisional target records floor {provisional} and the observed stage floor {observed}, and either can differ from the floor that writer builds"
+        )
+    }
+}
+
+/// The `state` tag of the `key` entry in `document`.
+fn state_text<'a>(document: &'a JsonDocument, key: &str) -> &'a str {
+    document.get(key).map_or("", |entry| text(entry, "state"))
 }
 
 /// How the PostgreSQL derived writer and the source-blind schema owner hand
@@ -638,6 +723,10 @@ fn describe_request_defect(defect: Option<&JsonDocument>) -> String {
             "it replaces the active generation at another compatibility floor, which would change which binaries the store admits"
                 .to_owned()
         }
+        Some("floor_below_active") => {
+            "it replaces the newer staged generation at a compatibility floor below the READY active generation's, which would admit binaries the published generation refuses"
+                .to_owned()
+        }
         _ => defect.to_string(),
     }
 }
@@ -666,6 +755,10 @@ fn describe_rebuild_cause(cause: Option<&JsonDocument>) -> String {
         }
         "replacement_floor_differs" => {
             "it has the active generation's schema but another compatibility floor, and a replacement keeps the active header"
+                .to_owned()
+        }
+        "staged_floor_below_active" => {
+            "it is newer than the READY active generation but its compatibility floor is below the active one's, so promoting it would admit binaries the published generation refuses"
                 .to_owned()
         }
         _ => cause.to_string(),
@@ -839,19 +932,22 @@ fn describe_actor(document: &JsonDocument) -> String {
 /// The work in `document`.
 ///
 /// A staged generation whose fence is on a branch the source abandoned is
-/// unwound before it is resumed or caught up. A rebuild at a schema above
-/// the stage's supersedes the stage with a fresh generation, so it resumes
-/// nothing.
+/// unwound before it is resumed or caught up, and one partway through a
+/// view transition finishes it, and its position is checked again, before
+/// it catches up. A rebuild at a schema above the stage's supersedes the
+/// stage with a fresh generation, so it resumes nothing.
 fn describe_document_work(document: &JsonDocument) -> &'static str {
     let work = text(document, "work");
-    let reorganized = present(document, "staged_standing")
-        .and_then(JsonDocument::as_str)
-        .is_some_and(|standing| standing == "fence_reorganized");
+    let standing = present(document, "staged_standing").and_then(JsonDocument::as_str);
+    let reorganized = standing == Some("fence_reorganized");
     let resumes_stage = state_number(document, "target", "schema")
         .is_some_and(|target| Some(target) == staged_schema(document));
     match work {
         "catch_up_derived" if reorganized => {
             "unwind the READY staged generation to the fork point of the reorg its fence is on, then extend it along the source's current branch; it switches nothing"
+        }
+        "catch_up_derived" if standing == Some("transition_unfinished") => {
+            "finish the READY staged generation's unfinished view transition from its canonical source, then check its position again and extend it while it is behind the active generation, or behind the source's tip when the active fence left the source's branch; it switches nothing"
         }
         "rebuild_derived" if reorganized && resumes_stage => {
             "resume the unfinished staged generation: unwind it to the fork point of the reorg its fence is on, then build along the source's current branch"
@@ -1458,9 +1554,10 @@ fn next_lines(document: &JsonDocument, lines: &mut Vec<String>) {
     if let Some(target) = present(document, "target") {
         let described = if provisional_floor(document) {
             format!(
-                "schema {}, at the compatibility floor that schema's writer declares; the observed stage records floor {}",
+                "schema {}, at {}; {}",
                 number(target, "schema"),
-                number(target, "compat_floor")
+                declared_floor(document),
+                provisional_floors(document, target)
             )
         } else {
             describe_target(target)
