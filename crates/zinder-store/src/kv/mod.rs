@@ -1,5 +1,7 @@
 mod rocksdb;
 
+#[cfg(test)]
+pub(crate) use rocksdb::column_family_listings;
 pub use rocksdb::{
     BoundedRocksDbOpen, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,
     RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceGaugeInputs, SharedBlockCache,
@@ -11,5 +13,5 @@ pub use rocksdb::{
 };
 pub(crate) use rocksdb::{
     build_partitioned_block_based_table_factory, build_uncached_block_based_table_factory,
-    is_missing_rotated_file_status,
+    is_missing_rotated_file_status, list_rocksdb_column_families,
 };

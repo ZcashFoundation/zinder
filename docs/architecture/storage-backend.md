@@ -1479,7 +1479,18 @@ and total units as big-endian u64s. Any other journal record is `unreadable`.
 keys and opens only the `default` family through the bounded read-only
 admission probe, so it creates no file, writes no info log, takes no lock, and
 runs beside a live writer, reading that writer's unflushed records from its
-write-ahead log. A damaged record in the middle of a log fails the open as
+write-ahead log. Other bounded opens of an existing store list its column
+families with a separate call before they open it. The probe's open of a
+directory skips that call. An observation of any store, a foreign one
+included, therefore avoids the listing's extra manifest scan and its vector
+of every family name. The open itself still reads the manifest. The pinned
+RocksDB keeps the name of every family the manifest records, including
+families the probe does not open, so the probe's memory still follows the
+manifest's size and has no hard bound. A failed direct-I/O open that retries
+with buffered I/O can repeat that work. The open also reports a directory
+without a store or with a corrupt one. At a path that is not a directory, the
+probe still lists first, so the listing fails there before `rust-rocksdb`
+could create the directory. A damaged record in the middle of a log fails the open as
 corruption instead of ending the replay, as RocksDB's default point-in-time
 recovery would. A record cut short at the end of a log file, any log file and
 not only the newest, still ends that file's replay, because the writer may be
@@ -1635,13 +1646,27 @@ of the manifest it names, each with a blocking open, so the inventory first
 applies the observation's guard: it reads `CURRENT` without blocking, up to
 the longest manifest name, requires it to be a regular file naming a
 `MANIFEST-<n>`, and requires that manifest to be a regular file, following
-links. It does so even in a directory that holds no other RocksDB file, so a
-FIFO `CURRENT` or manifest, directly or through a link, is a permanent error
-before the listing, and off Unix any `CURRENT` fails closed as unsupported. A
-`CURRENT` link whose target is missing, and a missing manifest, are the
-retryable not-found errors an observation reports. A location with nothing
-at `CURRENT` goes to the listing, which fails on it, permanently, before
-opening anything. The listing opens no log, table, or `IDENTITY`, so none is
+links. It does so even in a directory that holds no other RocksDB file. The
+guard classifies `CURRENT` the way an observation classifies the store path.
+A valid store passes the guard to the listing, and the guard separates these
+other cases:
+
+- Retryable not found: a link whose target is missing, whether it is
+  `CURRENT`, the store path, or a parent such as `volume` in
+  `volume/canonical`, and, on Unix, a missing manifest. These are the
+  not-found errors an observation reports. Off Unix, the guard reports a
+  dangling link this way before it refuses `CURRENT` as unsupported.
+- Permanent refusal before the listing: on Unix, a `CURRENT` or manifest that
+  resolves to anything but a regular file, such as a FIFO or a directory,
+  directly or through a link, and a `CURRENT` that names no manifest, are
+  invalid data. Off Unix, any `CURRENT` that resolves to an existing entry, a
+  directory included, fails closed as unsupported.
+- Permanent listing failure: a location with nothing at `CURRENT`, not even a
+  link, which includes a missing path, an empty directory, and a store that
+  lost `CURRENT`, passes the guard. The listing then fails on it before
+  opening or creating anything.
+
+A location that passes the guard is listed once. The listing opens no log, table, or `IDENTITY`, so none is
 checked, and a file swapped for a special file after the check is not
 detected. The guard bounds what the listing opens, not what it allocates:
 RocksDB allocates each manifest record and every live family name before the

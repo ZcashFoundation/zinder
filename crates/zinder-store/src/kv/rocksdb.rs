@@ -273,8 +273,21 @@ impl RocksDbOpenResources {
     /// writers record neither, and no writer setting records the newest
     /// log, so while another log file remains, the loss of an untracked log
     /// is not detected. The open skips loading table-file properties for
-    /// compaction statistics, which a probe never uses. Other opens ignore
-    /// this setting.
+    /// compaction statistics, which a probe never uses.
+    ///
+    /// Other bounded opens of an existing store list its column families
+    /// with a separate call before the open. A read-only probe of a
+    /// directory with these resources skips that call, with its extra
+    /// manifest scan and its vector of every family name. The open itself
+    /// still reads the manifest, and the pinned `RocksDB` keeps the name of
+    /// every family the manifest records, including families the probe does
+    /// not open, so the probe's memory still follows the manifest's size. A
+    /// failed direct open that retries with buffered I/O can repeat that
+    /// work. The open reports a directory that holds no store or a corrupt
+    /// one itself. At a path that is not a directory, including a missing
+    /// one, the probe still lists first, so the listing fails before
+    /// `rust-rocksdb` could create a directory there. Other opens ignore this
+    /// setting.
     #[must_use]
     pub(crate) fn for_schema_inspection(budget: RocksDbResourceBudget) -> Self {
         Self {
@@ -583,11 +596,25 @@ pub fn open_bounded_rocksdb(
         settled_segment_readers: _,
         schema_inspection,
     } = resources.into();
+    // `rust-rocksdb` creates the store directory before every open, even a
+    // read-only one. Listing the families first fails on a path that holds
+    // no store, so such an open never creates a directory there and never
+    // logs a direct-I/O fallback for it. A schema inspection's read-only
+    // probe lists only when the path is not a directory: its caller already
+    // found a `RocksDB` directory there, and skipping the listing saves its
+    // extra manifest scan and its vector of family names. The open still
+    // reads the manifest and reports a missing or corrupt store itself, so a
+    // directory without a usable store can log a direct-I/O fallback before
+    // the buffered attempt fails too.
+    let schema_inspection_of_a_directory = schema_inspection
+        && matches!(role, RocksDbOpenRole::ReadOnlyProbe { .. })
+        && role.store_path().is_dir();
     if matches!(
         role,
         RocksDbOpenRole::ExistingPrimary { .. } | RocksDbOpenRole::ReadOnlyProbe { .. }
-    ) {
-        DB::list_cf(&Options::default(), role.store_path())?;
+    ) && !schema_inspection_of_a_directory
+    {
+        list_rocksdb_column_families(role.store_path())?;
     }
     let capacity_bytes = role.effective_block_cache_bytes(rocksdb_resource_budget);
     let block_cache = match block_cache {
@@ -1218,6 +1245,36 @@ fn build_read_only_probe_db_options(
         options.set_track_and_verify_wals_in_manifest(true);
     }
     options
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many explicit column-family listings this thread made through
+    /// [`list_rocksdb_column_families`]. Only test builds count. Each thread
+    /// has its own counter.
+    static COLUMN_FAMILY_LISTINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Lists the column families of the `RocksDB` store at `path`.
+///
+/// The bounded open's explicit listing and the canonical schema inventory
+/// list through here, so test builds count each such listing. The count
+/// does not include the manifest reads a `RocksDB` open makes itself.
+/// `RocksDB` reads all of `CURRENT` and every record of the manifest it
+/// names to list the families.
+pub(crate) fn list_rocksdb_column_families(
+    path: &Path,
+) -> Result<Vec<String>, rust_rocksdb::Error> {
+    #[cfg(test)]
+    COLUMN_FAMILY_LISTINGS.with(|listings| listings.set(listings.get() + 1));
+    DB::list_cf(&Options::default(), path)
+}
+
+/// Returns how many times the current thread listed a store's column
+/// families through [`list_rocksdb_column_families`].
+#[cfg(test)]
+pub(crate) fn column_family_listings() -> u64 {
+    COLUMN_FAMILY_LISTINGS.with(std::cell::Cell::get)
 }
 
 /// Allocates the bounded LRU block cache shared by every column family.
@@ -2353,6 +2410,116 @@ mod tests {
         );
         assert!(outcome.is_err());
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_schema_inspection_of_a_directory_skips_the_listing_before_a_probe_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempfile::tempdir()?;
+        let store = temporary.path().join("store");
+        drop(open_rows_primary(&store)?);
+        let budget = RocksDbResourceBudget::read_only_probe_defaults;
+
+        let before = column_family_listings();
+        drop(open_bounded_rocksdb_read_only_probe(
+            &store,
+            &[DEFAULT_COLUMN_FAMILY_NAME],
+            budget(),
+        )?);
+        assert_eq!(column_family_listings() - before, 1);
+        let before = column_family_listings();
+        drop(open_bounded_rocksdb_read_only_probe(
+            &store,
+            &[DEFAULT_COLUMN_FAMILY_NAME],
+            RocksDbOpenResources::for_schema_inspection(budget()),
+        )?);
+        assert_eq!(column_family_listings() - before, 0);
+
+        // An existing primary open lists even with these resources.
+        let before = column_family_listings();
+        drop(open_bounded_rocksdb(
+            RocksDbOpenRole::ExistingPrimary { path: &store },
+            RocksDbOpenResources::for_schema_inspection(RocksDbResourceBudget::for_local_tests()),
+            rows_family,
+        )?);
+        assert_eq!(column_family_listings() - before, 1);
+
+        // Neither probe creates anything at a missing path or a dangling
+        // link: the inspection lists there too, and the listing fails.
+        let missing = temporary.path().join("missing");
+        let dangling = temporary.path().join("dangling");
+        let unmounted = temporary.path().join("unmounted");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&unmounted, &dangling)?;
+        for path in [&missing, &dangling] {
+            for resources in [
+                RocksDbOpenResources::from(budget()),
+                RocksDbOpenResources::for_schema_inspection(budget()),
+            ] {
+                let before = column_family_listings();
+                assert!(
+                    open_bounded_rocksdb_read_only_probe(
+                        path,
+                        &[DEFAULT_COLUMN_FAMILY_NAME],
+                        resources
+                    )
+                    .is_err()
+                );
+                assert_eq!(column_family_listings() - before, 1);
+                assert!(!missing.exists());
+                assert!(!unmounted.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_schema_inspection_of_a_directory_without_a_store_fails_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempfile::tempdir()?;
+        let empty = temporary.path().join("empty");
+        fs::create_dir(&empty)?;
+        let without_current = temporary.path().join("without-current");
+        drop(open_rows_primary(&without_current)?);
+        fs::remove_file(without_current.join("CURRENT"))?;
+        let garbled_current = temporary.path().join("garbled-current");
+        drop(open_rows_primary(&garbled_current)?);
+        fs::write(garbled_current.join("CURRENT"), b"not a manifest name\n")?;
+        for path in [&empty, &without_current, &garbled_current] {
+            let entries = |path: &Path| -> std::io::Result<Vec<(std::ffi::OsString, u64)>> {
+                let mut entries = fs::read_dir(path)?
+                    .map(|entry| {
+                        let entry = entry?;
+                        Ok((entry.file_name(), entry.metadata()?.len()))
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                entries.sort_unstable();
+                Ok(entries)
+            };
+            let before = entries(path)?;
+            let listings = column_family_listings();
+            let outcome = open_bounded_rocksdb_read_only_probe(
+                path,
+                &[DEFAULT_COLUMN_FAMILY_NAME],
+                RocksDbOpenResources::for_schema_inspection(
+                    RocksDbResourceBudget::read_only_probe_defaults(),
+                ),
+            );
+            let error = outcome
+                .err()
+                .ok_or_else(|| format!("{} must not open", path.display()))?;
+            assert_eq!(column_family_listings() - listings, 0);
+            assert!(
+                matches!(
+                    error.kind(),
+                    rust_rocksdb::ErrorKind::IOError | rust_rocksdb::ErrorKind::Corruption
+                ),
+                "{}: {error}",
+                path.display()
+            );
+            assert_eq!(entries(path)?, before, "{} changed", path.display());
+        }
         Ok(())
     }
 

@@ -22,6 +22,7 @@ use super::{
     },
     stored_set::CANONICAL_DATA_COLUMN_FAMILIES,
 };
+use crate::kv::column_family_listings;
 use crate::schema_admission::{
     Actor, AdmissionContext, AdmissionDecision, AdmissionRole, AdmittedSchema, Disposition,
     HeaderDefect, JournalConflict, JournalState, MigrationJournal, MigrationStep, ReasonCode,
@@ -3409,5 +3410,96 @@ fn closed_tracked_and_checkpointed_stores_keep_a_log_and_are_observed() -> TestR
         );
         assert_eq!(observe_unchanged(path)?, with_journal, "{}", path.display());
     }
+    Ok(())
+}
+
+/// Observes `path` and returns the observation with how many explicit
+/// `RocksDB` column-family listings this thread made, the bounded open's
+/// included. The open's own manifest reads are not counted.
+fn observe_counting(path: &Path) -> TestResult<(StoreObservation, u64)> {
+    let before = column_family_listings();
+    let observation = observe_unchanged(path)?;
+    Ok((observation, column_family_listings() - before))
+}
+
+/// A schema observation opens the store without an explicit family listing,
+/// for the store's own identity and a foreign one alike, while the inventory
+/// makes exactly one, after its `CURRENT` guard.
+///
+/// The counter tracks those listings only, not the manifest reads or
+/// allocations of the open itself.
+#[test]
+fn observation_lists_no_family_and_the_inventory_lists_once() -> TestResult {
+    let temporary = TempDir::new()?;
+    let headed = seeded_store(&temporary.path().join("headed"))?;
+    assert_eq!(
+        observe_counting(&headed)?,
+        (baseline_header_observation()?, 0)
+    );
+    let zero_x = temporary.path().join("zero-x");
+    seed_closed(
+        &zero_x,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(STORE_CONTROL_KEY, zero_x_control(3))],
+    )?;
+    assert_eq!(
+        observe_counting(&zero_x)?,
+        (StoreObservation::new(StoreContents::PreBaseline), 0)
+    );
+    let journaled = temporary.path().join("journaled");
+    seed_closed(
+        &journaled,
+        &CANONICAL_DATA_COLUMN_FAMILIES,
+        &[(MIGRATION_JOURNAL_KEY, b"not a journal".to_vec())],
+    )?;
+    assert_eq!(
+        observe_counting(&journaled)?,
+        (
+            StoreObservation::new(StoreContents::InvalidHeader {
+                defect: HeaderDefect::MissingHeader,
+            })
+            .with_journal(JournalState::Unreadable),
+            0
+        )
+    );
+    // A foreign store with many families of its own is observed by its
+    // header without an explicit family listing.
+    let foreign_families: Vec<String> = (0..64).map(|family| format!("wallet_{family}")).collect();
+    let foreign_family_names: Vec<&str> = foreign_families.iter().map(String::as_str).collect();
+    let foreign = temporary.path().join("foreign");
+    let wallet_header = header(StoreIdentity::Wallet, NETWORK, 1, 1)?;
+    seed_closed(
+        &foreign,
+        &foreign_family_names,
+        &[(STORE_HEADER_KEY, wallet_header.encode())],
+    )?;
+    assert_eq!(
+        observe_counting(&foreign)?,
+        (
+            StoreObservation::new(StoreContents::Header(wallet_header)),
+            0
+        )
+    );
+    let unrecognized = temporary.path().join("unrecognized");
+    seed_closed(&unrecognized, &foreign_family_names, &[])?;
+    assert_eq!(
+        observe_counting(&unrecognized)?,
+        (StoreObservation::new(StoreContents::Unrecognized), 0)
+    );
+
+    let before = column_family_listings();
+    let inventory = RocksDbCanonicalStore::admitted_inventory(&headed, baseline_admission()?)?;
+    assert_eq!(column_family_listings() - before, 1);
+    assert_eq!(inventory.preserved(), Vec::<String>::new());
+    // A guard refusal stops before the listing.
+    let refused = seeded_store(&temporary.path().join("refused"))?;
+    std::fs::remove_file(refused.join("CURRENT"))?;
+    std::os::unix::fs::symlink(temporary.path().join("gone"), refused.join("CURRENT"))?;
+    let before = column_family_listings();
+    let error = RocksDbCanonicalStore::admitted_inventory(&refused, baseline_admission()?)
+        .err()
+        .ok_or("a dangling CURRENT must not be listed")?;
+    assert!(error.is_transient_read_failure(), "{error:?}");
+    assert_eq!(column_family_listings() - before, 0);
     Ok(())
 }
