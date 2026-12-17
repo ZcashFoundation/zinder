@@ -30,6 +30,10 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
             SourceStanding::BehindActive,
         ),
         (
+            Some(off_branch_evidence(8, Some(9))?),
+            SourceStanding::BehindSource,
+        ),
+        (
             Some(evidence(SourceBinding::Matches, 8, 10, Some(9))?),
             SourceStanding::CursorExpired,
         ),
@@ -49,6 +53,18 @@ fn standings() -> TestResult<Vec<(Option<SourceEvidence>, SourceStanding)>> {
                 Some(9),
             )?),
             SourceStanding::ReplayContractDiffers,
+        ),
+        (
+            Some(evidence_with_history(CursorHistory::LineageDiffers)?),
+            SourceStanding::LineageDiffers,
+        ),
+        (
+            Some(evidence_with_history(CursorHistory::EventDiffers)?),
+            SourceStanding::CursorEventDiffers,
+        ),
+        (
+            Some(evidence_with_history(CursorHistory::Unrecorded)?),
+            SourceStanding::CursorUnrecorded,
         ),
     ])
 }
@@ -95,11 +111,16 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(staged),
                 SourceStanding::Current => SchemaWork::PromoteDerived(staged),
-                SourceStanding::BehindActive => SchemaWork::CatchUpDerived(staged),
+                SourceStanding::BehindActive | SourceStanding::BehindSource => {
+                    SchemaWork::CatchUpDerived(staged)
+                }
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
-                | SourceStanding::ReplayContractDiffers => SchemaWork::ReplaceDerived(staged),
+                | SourceStanding::ReplayContractDiffers
+                | SourceStanding::LineageDiffers
+                | SourceStanding::CursorEventDiffers
+                | SourceStanding::CursorUnrecorded => SchemaWork::ReplaceDerived(staged),
             };
             let label = format!("{identity:?} {standing:?}");
             assert_eq!(
@@ -194,7 +215,11 @@ fn an_unfinished_stage_resumes_unless_evidence_rules_it_out() -> TestResult {
                     if standing.requires_fresh_generation() {
                         let expected = match engine {
                             StoreEngine::RocksDb => SchemaWork::ReplaceDerived(staged),
-                            StoreEngine::Postgres => SchemaWork::RequestReplacement(staged),
+                            StoreEngine::Postgres => SchemaWork::RequestReplacement {
+                                target: staged,
+                                request: ReplacementRequest::for_staged_source(standing)
+                                    .ok_or("a fresh standing yields a request")?,
+                            },
                         };
                         assert_eq!(work, &expected, "{label}");
                     } else {
@@ -228,11 +253,16 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
             let work = match standing {
                 SourceStanding::Unknown => SchemaWork::CheckStagedSource(newer),
                 SourceStanding::Current => SchemaWork::PromoteDerived(newer),
-                SourceStanding::BehindActive => SchemaWork::CatchUpDerived(newer),
+                SourceStanding::BehindActive | SourceStanding::BehindSource => {
+                    SchemaWork::CatchUpDerived(newer)
+                }
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
-                | SourceStanding::ReplayContractDiffers => SchemaWork::ReplaceDerived(newer),
+                | SourceStanding::ReplayContractDiffers
+                | SourceStanding::LineageDiffers
+                | SourceStanding::CursorEventDiffers
+                | SourceStanding::CursorUnrecorded => SchemaWork::ReplaceDerived(newer),
             };
             assert_eq!(
                 assessment.decision(),
@@ -263,9 +293,10 @@ fn staged_evidence_is_reported_as_observed() -> TestResult {
     let document = json(&assessment)?;
     assert!(
         document.contains(concat!(
-            r#""rebuild":{"state":"absent"}},"staged_source":{"binding":"matches","#,
-            r#""applied_event":8,"oldest_retained_event":9,"active_applied_event":9},"#,
-            r#""staged_standing":"behind_active","replacement_request":null,"outcome":"pending","code":"REBUILD_REQUIRED","#,
+            r#""rebuild":{"state":"absent"}},"staged_source":{"history":"verified","#,
+            r#""binding":"matches","applied_event":8,"oldest_retained_event":9,"source_tip_event":null,"#,
+            r#""active_cursor":{"history":"verified","applied_event":9,"fence_order":null}},"#,
+            r#""staged_standing":"behind_active","replacement_request":null,"proposed_replacement_request":null,"outcome":"pending","code":"REBUILD_REQUIRED","#,
             r#""serving":null,"actor":"store_writer","command":null,"work":"catch_up_derived","#,
             r#""target":{"schema":2,"compat_floor":2},"plan":null,"#,
             r#""rebuild_requirements":{"space_bytes":null,"required_inputs":["canonical_store"]},"#

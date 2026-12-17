@@ -114,9 +114,10 @@
 //!
 //! use zinder_core::Network;
 //! use zinder_store::schema_admission::{
-//!     AdmissionContext, AdmissionRole, Disposition, GenerationObservation, RebuildTrigger,
-//!     RequiredInput, SchemaSupport, SchemaVersion, SchemaWork, SourceBinding, SourceEvidence,
-//!     StoreContents, StoreEngine, StoreHeader, StoreIdentity, StoreObservation,
+//!     ActiveCursor, AdmissionContext, AdmissionRole, CursorHistory, Disposition,
+//!     GenerationObservation, RebuildTrigger, RequiredInput, SchemaSupport, SchemaVersion,
+//!     SchemaWork, SourceBinding, SourceEvidence, StoreContents, StoreEngine, StoreHeader,
+//!     StoreIdentity, StoreObservation,
 //! };
 //!
 //! let baseline = SchemaVersion::BASELINE;
@@ -149,14 +150,21 @@
 //!     context.assess(finished).disposition(AdmissionRole::Writer),
 //!     Disposition::Perform(SchemaWork::CheckStagedSource(active))
 //! );
-//! // Bound to the source, its next event retained, and not behind the
-//! // active generation, it may be promoted; the writer revalidates all of
-//! // this under exclusivity before it switches.
+//! // Its cursor verified in the serving source's history, bound to the
+//! // source, its next event retained, and not behind the active
+//! // generation, whose cursor is verified in the same history, it may be
+//! // promoted; the writer revalidates all of this under exclusivity before
+//! // it switches.
 //! let Some(oldest_retained) = NonZeroU64::new(30) else {
 //!     return;
 //! };
-//! let current = SourceEvidence::new(SourceBinding::Matches, 42, oldest_retained)
-//!     .with_active_applied_event(40);
+//! let current = SourceEvidence::new(
+//!     CursorHistory::Verified,
+//!     SourceBinding::Matches,
+//!     42,
+//!     oldest_retained,
+//! )
+//! .with_active_cursor(ActiveCursor::new(CursorHistory::Verified, 40));
 //! assert_eq!(
 //!     context
 //!         .assess(finished.with_staged_source_evidence(current))
@@ -191,13 +199,17 @@
 //! let trigger = RebuildTrigger::ReplayContractChanged;
 //! // The writer observed the trigger and asks; the owner has nothing yet.
 //! let writer_view = owner_view.with_rebuild_trigger(trigger);
+//! // The work carries the exact request the writer records.
+//! let request = ReplacementRequest::for_trigger(trigger);
 //! assert_eq!(
 //!     context.assess(writer_view).disposition(AdmissionRole::Writer),
-//!     Disposition::Perform(SchemaWork::RequestReplacement(active))
+//!     Disposition::Perform(SchemaWork::RequestReplacement {
+//!         target: active,
+//!         request,
+//!     })
 //! );
 //! // The recorded request is what the owner stages on, while readers keep
 //! // serving the active generation and the writer waits.
-//! let request = ReplacementRequest::for_trigger(trigger);
 //! let requested = context.assess(owner_view.with_replacement_request(request));
 //! assert_eq!(
 //!     requested.disposition(AdmissionRole::SchemaOwner),
@@ -231,5 +243,6 @@ pub use plan::{
     StepCompatibility, StepProgress, StoreEngine, UpgradePlan,
 };
 pub use source::{
-    RebuildTrigger, ReplacementRequest, SourceBinding, SourceEvidence, SourceStanding,
+    ActiveCursor, CursorHistory, FenceOrder, RebuildTrigger, ReplacementRequest, SourceBinding,
+    SourceEvidence, SourceStanding,
 };
