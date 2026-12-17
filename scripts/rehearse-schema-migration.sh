@@ -17,6 +17,9 @@
 #   5. follows new blocks and a reorg with the upgraded store;
 #   6. checks that the released binary refuses the upgraded store.
 #
+# On RocksDB it then upgrades a second store under a separate released reader,
+# and checks that the reader never returns a changed read.
+#
 # Needs docker, cargo, curl, grpcurl, jq, and psql, and ports 26067-26432 on
 # loopback. Logs stay in .tmp/rehearsal.
 set -euo pipefail
@@ -296,6 +299,49 @@ rehearse() {
   say "PASSED: $engine"
 }
 
+# Upgrades a RocksDB store while a reader process of the released binary serves
+# it, as in a split deployment where the writer restarts first.
+upgrade_under_a_running_reader() {
+  say "== rocksdb: upgrade the store under a running released reader"
+  configure
+  export ZINDER_INGEST_CONTROL__ADDR=http://127.0.0.1:26103 \
+    ZINDER_INGEST_CONTROL__BEARER_TOKEN=rehearsal-control-token-for-loopback-only
+  start_index "$old" 6-old-index
+  local writer=$! tip partway=0
+  setsid "$old" serve --readers-only --preset explorer >"$work/rocksdb-6-old-reader.log" 2>&1 &
+  pids=("$writer" "$!")
+  await_running 120 both_ready || fail "the released writer and reader did not become ready"
+  await_running 60 serves_node_tip || fail "the released reader did not reach the node's tip"
+  tip=$(served_tip)
+  capture_reads "$tip" >"$work/rocksdb-reads-before.json"
+
+  kill -TERM -- "-$writer"
+  wait "$writer" 2>/dev/null || true
+  start_index "$new" 6-new-index
+  pids[0]=$!
+  canonical=$data/canonical
+  until curl -sf "$index_ops/readyz" >/dev/null; do
+    all_running || fail "a process exited during the upgrade"
+    capture_reads "$tip" >"$work/rocksdb-reads-during.json" || fail "the released reader refused a read during the upgrade"
+    cmp "$work/rocksdb-reads-before.json" "$work/rocksdb-reads-during.json" || fail "a read changed during the upgrade"
+    ! step_is_partway || partway=$((partway + 1))
+  done
+  ((partway > 0)) || fail "no read landed while the step was partway"
+  say "the running reader returned the same bytes during the upgrade ($partway reads partway)"
+
+  rpc generate '[3]' >/dev/null
+  await 30 reader_unready || fail "the released reader stayed ready behind the upgraded store"
+  ! lwd GetLatestBlock '{}' >/dev/null 2>&1 || fail "the unready reader still answers"
+  say "the released reader stopped serving once the store moved on"
+  stop_zinder TERM
+  say "PASSED: rocksdb under a running reader"
+}
+start_index() {
+  ZINDER_OPS__LISTEN_ADDR=127.0.0.1:26105 setsid "$1" index --preset explorer >"$work/rocksdb-$2.log" 2>&1 &
+}
+both_ready() { curl -sf "$ops/readyz" && curl -sf "$index_ops/readyz"; }
+reader_unready() { ! curl -sf "$ops/readyz"; }
+
 # Identifies the wallet and view stores: a rebuild replaces their directories.
 derived_headers() {
   find "$data" -name store-header.bin -not -path '*canonical*' -printf '%p %i %T@\n' | sort
@@ -324,5 +370,6 @@ scripts/mine-live-regtest.sh "$node" 1500
 for engine in "${engines[@]}"; do
   # A subshell keeps one engine's settings out of the next run.
   (trap 'stop_zinder KILL' EXIT; rehearse)
+  [[ "$engine" != rocksdb ]] || (trap 'stop_zinder KILL' EXIT; upgrade_under_a_running_reader)
 done
 say "the schema migration rehearsal passed: ${engines[*]}"

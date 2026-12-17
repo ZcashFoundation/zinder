@@ -2235,6 +2235,11 @@ becomes ready, holding the database's exclusive lock:
 4. Check that the new family holds one row for each source row.
 5. Replace the header with one that records the new schema and no journal.
 
+A reader process of the earlier release that is already serving keeps
+answering from its last view while the step runs. It stops serving when it next
+catches up with the upgraded store, and refuses to start on it. Restart readers
+on the new release once the writer is ready.
+
 The construction manifest keeps the column families the store was built with.
 Admission accepts the family set of any schema in this binary's chain of
 steps there, and requires the current set in the database itself.
