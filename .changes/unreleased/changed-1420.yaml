@@ -4,4 +4,4 @@ time: 2026-12-17T23:30:00Z
 custom:
     Bump: minor
     PR: "1420"
-    Upgrade: wallet-rebuild
+    Upgrade: projection-rebuild
