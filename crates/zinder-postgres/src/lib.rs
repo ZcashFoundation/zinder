@@ -61,8 +61,8 @@ pub(crate) use schema::verify_required_tables_present_in_txn;
 // ADR-0028 decision 6 requires reviewing both versions when shared records
 // change. An engine-specific table can advance just one version.
 const _: () = {
-    assert!(zinder_store::CANONICAL_STORE_SCHEMA_VERSION == 9);
-    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 13);
+    assert!(zinder_store::CANONICAL_STORE_SCHEMA_VERSION == 1);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 1);
 };
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use spent_outputs::{PostgresSpentOutputSource, PostgresSpentOutputWriter};

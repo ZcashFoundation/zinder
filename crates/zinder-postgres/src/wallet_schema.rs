@@ -71,7 +71,7 @@ use crate::connection::PostgresClientPool;
 use crate::schema::{schema_has_non_fence_rows, validate_schema_name};
 
 /// Durable PostgreSQL physical wallet schema version identifier.
-pub const WALLET_SCHEMA_FORMAT_VERSION: i32 = 6;
+pub const WALLET_SCHEMA_FORMAT_VERSION: i32 = 1;
 
 /// [`WALLET_SCHEMA_FORMAT_VERSION`] as `u16`, matching
 /// [`WALLET_PROJECTION_SCHEMA_VERSION`].
@@ -120,8 +120,8 @@ const fn const_bytes_eq(left: &[u8], right: &[u8]) -> bool {
 
 const _: () = {
     assert!(WALLET_SCHEMA_FORMAT_VERSION == WALLET_PROJECTION_SCHEMA_VERSION as i32);
-    assert!(WALLET_SCHEMA_FORMAT_VERSION_U16 == 6);
-    assert!(WALLET_VALUE_ENCODING_VERSION == 4);
+    assert!(WALLET_SCHEMA_FORMAT_VERSION_U16 == 1);
+    assert!(WALLET_VALUE_ENCODING_VERSION == 1);
     assert!(const_bytes_eq(
         WALLET_STORE_IDENTITY_STR.as_bytes(),
         WALLET_PROJECTION_STORE_IDENTITY,
@@ -1548,8 +1548,8 @@ mod tests {
     fn control_ddl_contains_head_check_constraints() -> Result<(), PostgresStoreError> {
         let ddl = render_wallet_schema_ddl("w_s", "c_s")?;
         for required_fragment in [
-            "schema_version = 6",
-            "value_encoding_version = 4",
+            "schema_version = 1",
+            "value_encoding_version = 1",
             "store_identity = 'wallet'",
             "canonical_contract_identity = 'canonical'",
             "required_canonical_replay_format_version = 5",

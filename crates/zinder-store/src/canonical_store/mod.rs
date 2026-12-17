@@ -172,32 +172,18 @@ pub use tree_state_verification::{
 
 /// Exact persisted identity of the clean canonical store.
 pub const CANONICAL_STORE_IDENTITY: &str = "canonical";
-/// Exact physical schema accepted by this canonical store implementation.
+/// Version of the canonical control record and of the row encodings it covers.
 ///
-/// The schema binds the initial activation schedule, effective reorg window,
-/// and construction manifest in the control record, persisting settled history
-/// in external segment files (`settled_segment_index`) and unsealed tail blocks
-/// in `live_tail_block` and `live_tail_raw_block`. Schema 4 adopts replay
-/// format version 3 and block facts digest version 3 to persist and authenticate
-/// version 7 ZIP 233 NSM removal amounts (`zip233_amount_zat`), which schema 3
-/// readers cannot decode. Schema 5 adds the `block_spent_outputs` family,
-/// which records the outputs each block's inputs spend. Schema 6 requires
-/// fee facts in the live tail and settled supplements,
-/// replay format 4, and block facts digest version 4. Schema 7 bumps
-/// replay format version to 5, block facts digest version to 5, supplement
-/// Tag 2 to v2, and live tail records to v2 for disjoint legacy/PQ transparent
-/// input byte counts (`ZIP 317 Revision 3`). Schema 8 bumps supplement Tag 1 to
-/// v2 (adding `ROW_FLAG_HAS_PQ_TRANSPARENT = 0x08`) and live tail records to v3
-/// (adding `LIVE_TAIL_FLAG_HAS_PQ_TRANSPARENT = 1 << 3`) for compact
-/// post-quantum transparent inputs and outputs. Schema 9 adds the `light_client_proof`
-/// family and records proof retention in the control record and construction
-/// manifest.
-pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 9;
+/// The store's schema is the one in its header, which
+/// [`crate::schema_admission`] checks. A schema step never changes an existing
+/// row, so it leaves this version alone: raising it makes every existing store
+/// unreadable, and no step can upgrade one.
+pub const CANONICAL_STORE_SCHEMA_VERSION: u16 = 1;
 
 // Independent compile-time pin binding `RocksDB`'s physical schema version
 // to the canonical replay contract versions it can hold.
 const _: () = {
-    assert!(CANONICAL_STORE_SCHEMA_VERSION == 9);
+    assert!(CANONICAL_STORE_SCHEMA_VERSION == 1);
     assert!(CanonicalBlockReplayFormatVersion::CURRENT.value() == 5);
     assert!(CanonicalBlockFactsDigestVersion::CURRENT.value() == 5);
     assert!(CanonicalBlockFactsSequenceDigestVersion::CURRENT.value() == 1);

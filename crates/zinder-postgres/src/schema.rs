@@ -11,8 +11,11 @@ use crate::connection::PostgresClientPool;
 use crate::schema_inspection::{HEADER_TABLE, LEDGER_TABLE};
 use crate::schema_upgrade::canonical_schema_support;
 
-/// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 13;
+/// Version of the PostgreSQL canonical row encodings, as event fences report it.
+///
+/// The store's schema is the one in `store_header`. A schema step never changes
+/// an existing row, so it leaves this version alone.
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 1;
 
 /// [`CANONICAL_SCHEMA_FORMAT_VERSION`] as `u16` for engine fence construction.
 #[allow(
@@ -36,7 +39,7 @@ pub const CANONICAL_SCHEMA_REPLAY_CONTRACT: zinder_core::CanonicalReplayContract
     zinder_core::CanonicalReplayContract::new(zinder_core::CANONICAL_CONTRACT_IDENTITY, 5, 5, 1);
 
 const _: () = {
-    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 13);
+    assert!(CANONICAL_SCHEMA_FORMAT_VERSION == 1);
     assert!(
         CANONICAL_SCHEMA_REPLAY_CONTRACT.replay_format_version()
             == zinder_core::CanonicalBlockReplayFormatVersion::CURRENT.value()

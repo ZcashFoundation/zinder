@@ -2000,12 +2000,9 @@ mod tests {
             canonical.chain_epoch()
         );
 
-        let postgres_schema_version =
-            u16::try_from(zinder_postgres::CANONICAL_SCHEMA_FORMAT_VERSION)?;
-        assert_ne!(
-            postgres_schema_version,
-            zinder_store::CANONICAL_STORE_SCHEMA_VERSION
-        );
+        // The engines version their stores separately, so the pair must accept a
+        // fence whose schema differs from the RocksDB one.
+        let postgres_schema_version = zinder_store::CANONICAL_STORE_SCHEMA_VERSION + 1;
         let postgres_fence = CanonicalEventFence::new(
             postgres_schema_version,
             rocksdb_fence.chain_epoch_id(),

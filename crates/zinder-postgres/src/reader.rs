@@ -6184,8 +6184,8 @@ mod tests {
 
     #[test]
     fn canonical_schema_version_pins_its_replay_contract() {
-        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION, 13);
-        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 13);
+        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION, 1);
+        assert_eq!(crate::schema::CANONICAL_SCHEMA_FORMAT_VERSION_U16, 1);
         let contract = crate::schema::CANONICAL_SCHEMA_REPLAY_CONTRACT;
         assert_eq!(
             contract.contract_identity(),

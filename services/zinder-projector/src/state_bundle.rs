@@ -2328,8 +2328,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn genuine_v1_manifest_without_block_hash_row_count_reports_schema_mismatch_and_v2_requires_it()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn manifest_requires_the_block_hash_row_count() -> Result<(), Box<dyn std::error::Error>> {
         let manifest = StateBundleManifest::from_admitted(
             "bundle-a",
             &sample_canonical_admission(7),
@@ -2337,58 +2336,22 @@ pub(crate) mod tests {
         )?;
         let valid = serde_json::to_value(manifest)?;
 
-        let temporary = TempDir::new()?;
-        let paths = prepare_state_bundle_capture(temporary.path(), "bundle-a")?;
-        fs::create_dir(paths.canonical_checkpoint())?;
-        fs::create_dir(paths.wallet_checkpoint())?;
-        let mut v1_manifest = valid.clone();
-        *v1_manifest
-            .pointer_mut("/wallet_checkpoint/schema_version")
-            .ok_or("wallet schema_version pointer must resolve")? = Value::from(1_u16);
-        v1_manifest
+        let mut missing = valid.clone();
+        missing
             .pointer_mut("/wallet_checkpoint/row_counts")
             .and_then(Value::as_object_mut)
             .ok_or("wallet row_counts pointer must resolve")?
             .remove("block_hash_by_height");
-        fs::write(paths.manifest(), serde_json::to_vec_pretty(&v1_manifest)?)?;
-
-        let v1_error = StateBundleManifest::read(paths.root(), Network::ZcashRegtest)
-            .err()
-            .ok_or("genuine v1 manifest without block_hash_by_height was admitted")?;
-        assert!(
-            matches!(v1_error, StateBundleError::ManifestContract { .. }),
-            "{v1_error}"
-        );
-        let v1_message = v1_error.to_string();
-        assert!(
-            v1_message.contains("wallet schema version 1"),
-            "{v1_message}"
-        );
-        assert!(
-            v1_message.contains("this release reads only"),
-            "{v1_message}"
-        );
-        assert!(
-            v1_message.contains("rebuild the wallet store"),
-            "{v1_message}"
-        );
-
-        let mut v2_missing = valid.clone();
-        v2_missing
-            .pointer_mut("/wallet_checkpoint/row_counts")
-            .and_then(Value::as_object_mut)
-            .ok_or("wallet row_counts pointer must resolve")?
-            .remove("block_hash_by_height");
-        let mut v2_null = valid;
-        *v2_null
+        let mut null = valid;
+        *null
             .pointer_mut("/wallet_checkpoint/row_counts/block_hash_by_height")
             .ok_or("wallet block_hash_by_height pointer must resolve")? = Value::Null;
-        for invalid_v2 in [v2_missing, v2_null] {
-            let decoded = serde_json::from_value::<StateBundleManifest>(invalid_v2)?;
+        for invalid in [missing, null] {
+            let decoded = serde_json::from_value::<StateBundleManifest>(invalid)?;
             let error = decoded
                 .validate(Network::ZcashRegtest)
                 .err()
-                .ok_or("v2 manifest without block_hash_by_height was admitted")?;
+                .ok_or("manifest without block_hash_by_height was admitted")?;
             assert!(
                 matches!(error, StateBundleError::ManifestContract { .. }),
                 "{error}"
