@@ -101,7 +101,11 @@ pub(super) struct Report<'a> {
     staged: Option<&'a GenerationObservation>,
     staged_source: Option<SourceEvidence>,
     staged_standing: Option<SourceStanding>,
+    /// The request recorded on the pointer, as observed.
     replacement_request: Option<ReplacementRequest>,
+    /// The request the pending or blocked `request_replacement` work would
+    /// record; never one already recorded.
+    proposed_replacement_request: Option<ReplacementRequest>,
     outcome: Outcome,
     code: Option<ReasonCode>,
     /// The READY active generation readers keep serving while the work
@@ -137,6 +141,7 @@ impl<'a> Report<'a> {
             staged_source: observation.staged_source(),
             staged_standing: observation.staged_standing(),
             replacement_request: observation.request(),
+            proposed_replacement_request: None,
             outcome: Outcome::Open,
             code: assessment.code(),
             serving: assessment
@@ -207,15 +212,16 @@ impl<'a> Report<'a> {
             }),
             SchemaWork::Initialize(_)
             | SchemaWork::PrepareRebuild(_)
-            | SchemaWork::RequestReplacement(_)
+            | SchemaWork::RequestReplacement { .. }
             | SchemaWork::RebuildDerived(_)
             | SchemaWork::ReplaceDerived(_) => requirements.map(Cow::Borrowed),
         };
         let (kind, target) = match work {
             SchemaWork::Initialize(header) => (Work::Initialize, Target::from(*header)),
             SchemaWork::PrepareRebuild(header) => (Work::PrepareRebuild, Target::from(*header)),
-            SchemaWork::RequestReplacement(header) => {
-                (Work::RequestReplacement, Target::from(*header))
+            SchemaWork::RequestReplacement { target, request } => {
+                self.proposed_replacement_request = Some(*request);
+                (Work::RequestReplacement, Target::from(*target))
             }
             SchemaWork::RebuildDerived(header) => (Work::RebuildDerived, Target::from(*header)),
             SchemaWork::ReplaceDerived(header) => (Work::ReplaceDerived, Target::from(*header)),
