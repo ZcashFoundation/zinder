@@ -8,8 +8,8 @@ use serde::Serialize;
 use zinder_core::Network;
 
 use super::assess::{
-    Actor, AdmissionDecision, GenerationObservation, JournalState, ReasonCode, RebuildState,
-    RefusalReason, Remedy, SchemaAssessment, SchemaWork, StoreContents,
+    Actor, AdmissionDecision, AdmissionRole, Disposition, GenerationObservation, JournalState,
+    ReasonCode, RebuildState, RefusalReason, Remedy, SchemaAssessment, SchemaWork, StoreContents,
 };
 use super::header::{SchemaVersion, StoreHeader, StoreIdentity, serialize_network};
 use super::plan::{
@@ -114,6 +114,8 @@ pub(super) struct Report<'a> {
     /// pair.
     serving: Option<Target>,
     actor: Option<Actor>,
+    /// The owner command an operator runs, only while the schema owner's
+    /// disposition on this assessment is to perform the pending work.
     command: Option<&'static str>,
     work: Option<Work>,
     target: Option<Target>,
@@ -164,7 +166,18 @@ impl<'a> Report<'a> {
             AdmissionDecision::Pending { actor, work } => {
                 report.outcome = Outcome::Pending;
                 report.actor = Some(*actor);
-                report.command = actor.command();
+                // Running the command performs the work only when the owner
+                // would perform it here, not while it still has to check
+                // inputs this process never observed.
+                report.command = match assessment.disposition(AdmissionRole::SchemaOwner) {
+                    Disposition::Perform(_) => actor.command(),
+                    Disposition::Open(_)
+                    | Disposition::CheckInputs(_)
+                    | Disposition::NoOwnerWork
+                    | Disposition::Wait(_)
+                    | Disposition::Refuse(_)
+                    | Disposition::Report => None,
+                };
                 report.describe(work, requirements);
             }
             AdmissionDecision::Blocked { actor, work, unmet } => {
