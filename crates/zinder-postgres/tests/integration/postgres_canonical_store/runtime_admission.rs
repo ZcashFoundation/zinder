@@ -261,7 +261,7 @@ async fn the_shipped_opens_ignore_candidate_admission() -> Result<()> {
     .await?;
     PostgresCanonicalReader::open(env.reader_config(NETWORK, false)).await?;
     writer.release_lease().await?;
-    // The candidate opens refuse the same store as pre-baseline.
+    // The candidate opens refuse the same store: it has no 1.x header.
     assert_opens_fail_unchanged(
         &env,
         Expected::Refused(ReasonCode::RebuildRequired),

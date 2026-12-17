@@ -38,8 +38,8 @@ pub const POSTGRES_OWNER_COMMAND: &str = "zinder migrate apply";
 /// A header record that exists but whose magic or length is wrong is
 /// malformed framing: [`Self::InvalidHeader`] with
 /// [`HeaderDefect::MissingMagic`] or [`HeaderDefect::Length`]. A location
-/// with nothing in it is [`Self::Empty`], and a recognized store with no
-/// 1.x metadata at all is [`Self::PreBaseline`]. Of these headerless
+/// with nothing in it is [`Self::Empty`], and one that holds anything else,
+/// a 0.x store included, is [`Self::Unrecognized`]. Of these headerless
 /// cases, only [`Self::Empty`] can become a fresh store; the decision
 /// refuses the others with a rebuild.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -66,11 +66,7 @@ pub enum StoreContents {
     /// when not recognized.
     #[serde(rename = "invalid_header")]
     DefectiveHeader(DefectiveHeader),
-    /// A recognized store written before the 1.0 baseline, which has no
-    /// frozen header.
-    PreBaseline,
-    /// Something non-empty that is neither a Zinder header nor a recognized
-    /// earlier store.
+    /// Something non-empty without any 1.x metadata, such as a 0.x store.
     Unrecognized,
 }
 
@@ -630,7 +626,6 @@ impl AdmissionContext {
                     )
                     .into();
             }
-            StoreContents::PreBaseline => return rebuild(RebuildCause::PreBaseline).into(),
             StoreContents::Unrecognized => return rebuild(RebuildCause::Unrecognized).into(),
             StoreContents::InvalidHeader { defect } => {
                 return rebuild(RebuildCause::InvalidHeader { defect }).into();
@@ -672,7 +667,6 @@ impl AdmissionContext {
             }
             StoreContents::Empty
             | StoreContents::InvalidHeader { .. }
-            | StoreContents::PreBaseline
             | StoreContents::Unrecognized => return None,
         };
         if let Some(found) = identity.filter(|found| *found != self.support.identity()) {
@@ -710,7 +704,6 @@ impl AdmissionContext {
         let header = match staged.contents {
             StoreContents::Header(header) => header,
             StoreContents::Empty => return Err(RebuildCause::MissingHeader),
-            StoreContents::PreBaseline => return Err(RebuildCause::PreBaseline),
             StoreContents::Unrecognized => return Err(RebuildCause::Unrecognized),
             StoreContents::InvalidHeader { defect } => {
                 return Err(RebuildCause::InvalidHeader { defect });
@@ -1652,14 +1645,16 @@ pub enum SchemaWork {
     /// exactly this header's schema performs it, and only after its
     /// [`RebuildRequirements`] pass.
     ///
-    /// On PostgreSQL promotion is one transaction, guarded twice: the
+    /// On PostgreSQL promotion is one transaction with three guards: the
     /// active-generation pointer must still name, as its staged generation,
     /// exactly the generation this writer built, with the identity,
-    /// network, schema, and floor of this header, and the writer's fence
-    /// must still be the current one. The transaction marks the generation READY and updates
-    /// the pointer to make it active together; if either guard fails it
-    /// rolls both back, so a superseded writer neither marks its generation
-    /// READY nor switches readers to it. The first population of a first
+    /// network, schema, and floor of this header; the pointer must record
+    /// no [`ReplacementRequest`], which the switch would orphan; and the
+    /// writer's fence must still be the current one. The transaction marks
+    /// the generation READY and updates the pointer to make it active
+    /// together; if any guard fails it rolls both back, so a superseded
+    /// writer neither marks its generation READY nor switches readers to
+    /// it. The first population of a first
     /// generation is fenced the same way: it marks the generation READY only
     /// while the pointer still names it as active with no staged generation
     /// beside it, records no [`ReplacementRequest`], and the writer's fence
@@ -1670,8 +1665,9 @@ pub enum SchemaWork {
     /// readiness guard, and its next assessment keeps the published floor.
     ///
     /// On PostgreSQL the writer holds no schema privileges and runs no DDL;
-    /// that pointer `UPDATE` is the only DML it is granted outside the
-    /// generation's tables. On `RocksDB` the writer first marks the verified
+    /// that pointer `UPDATE`, and one on the active generation's writer
+    /// fence row, are the only DML it is granted outside the generation's
+    /// tables. On `RocksDB` the writer first marks the verified
     /// store READY durably and then swaps it in through the same guarded
     /// compare-and-switch on its separate active-set pointer; a crash between
     /// the two leaves [`Self::PromoteDerived`] to finish. The previous
@@ -1685,7 +1681,8 @@ pub enum SchemaWork {
     ///
     /// - that the generation's cursor resumes the serving canonical
     ///   history, carrying its lineage with the event it numbers having
-    ///   committed the cursor's tip there (ADR-0013 decision 8);
+    ///   committed the cursor's tip there (ADR-0013 decision 8), and for
+    ///   materialized views every independent consumer's cursor too;
     /// - the canonical source's fence and replay contract;
     /// - that the source still retains the event after the generation's
     ///   cursor;
@@ -1712,9 +1709,15 @@ pub enum SchemaWork {
     /// On PostgreSQL another writer can still commit to the READY active
     /// generation, so the switching transaction takes that generation's
     /// writer fence before it reads its position or rows, and holds it
-    /// through its commit. It compares retained consumer history under that
+    /// through its commit. It advances that fence's token in the same
+    /// transaction, so a writer that was waiting for it finds its term
+    /// ended and never changes the previous generation. It compares retained consumer history under that
     /// fence, before it takes the source fence below, so the source fence
-    /// covers only checks of bounded size.
+    /// covers only checks of bounded size. Under the source fence it then
+    /// verifies every cursor of both generations again, each independent
+    /// consumer's included, because a restored canonical store can
+    /// invalidate one after the comparison. A changed verdict switches
+    /// nothing.
     ///
     /// The derived writer's own guards do not protect the source checks:
     /// the canonical writer can commit between those checks and the
@@ -2012,9 +2015,7 @@ pub enum Remedy {
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[non_exhaustive]
 pub enum RebuildCause {
-    /// A store written before the 1.0 baseline.
-    PreBaseline,
-    /// A non-empty location that is not a Zinder store.
+    /// A non-empty location without any 1.x metadata.
     Unrecognized,
     /// A header record that cannot be read.
     InvalidHeader {
