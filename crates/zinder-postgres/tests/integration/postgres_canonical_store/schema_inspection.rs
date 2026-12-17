@@ -335,7 +335,7 @@ async fn a_missing_or_empty_schema_is_a_fresh_destination_only_the_owner_provisi
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> Result<()> {
+async fn a_store_this_release_writes_is_unrecognized_without_a_header() -> Result<()> {
     let env = PostgresTestEnv::setup("inspect_zero_x").await?;
     let writer = build_test_writer(
         env.writer_config("inspect-zero-x", 2, Duration::from_secs(60)),
@@ -347,7 +347,7 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
     let observation = env.inspect_unchanged().await?;
     assert_eq!(
         observation,
-        StoreObservation::new(StoreContents::PreBaseline)
+        StoreObservation::new(StoreContents::Unrecognized)
     );
     let assessment = assess(canonical_schema_support(), &observation);
     assert_eq!(assessment.code(), Some(ReasonCode::RebuildRequired));
@@ -355,19 +355,11 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
         refusal_remedy(&assessment),
         Some(Remedy::RebuildOnFreshPath)
     );
-    // The current 0.x readiness path still admits the same store.
+    // The current readiness path still admits the same store.
     assert!(probe_ready_store(&env.read_pool_config(), NETWORK).await?);
 
-    // An early 0.x store that recorded schema 1 has no header either.
-    env.execute_sql("UPDATE {schema}.store_metadata SET schema_version = 1")
-        .await?;
-    assert_eq!(
-        env.inspect_unchanged().await?,
-        StoreObservation::new(StoreContents::PreBaseline)
-    );
-
-    // Any relation under a 1.x metadata name, of any kind, marks a damaged
-    // v1 store, never a 0.x one, even beside the real 0.x control table.
+    // A relation under a 1.x metadata name without the frozen shape proves
+    // no 1.x store.
     let v1_relations = [
         (
             "ledger table",
@@ -417,17 +409,17 @@ async fn a_zero_x_store_is_pre_baseline_even_where_it_recorded_schema_one() -> R
         );
         env.execute_sql(drop).await?;
     }
-    assert_missing_beside_zero_x(&env).await?;
+    assert_missing_beside_runtime_tables(&env).await?;
     assert_eq!(
         env.inspect_unchanged().await?,
-        StoreObservation::new(StoreContents::PreBaseline)
+        StoreObservation::new(StoreContents::Unrecognized)
     );
     env.cleanup().await
 }
 
-/// Requires a frozen ledger or an empty frozen header table beside the real
-/// 0.x control table to be a 1.x store missing its header, and removes each.
-async fn assert_missing_beside_zero_x(env: &PostgresTestEnv) -> Result<()> {
+/// Requires a frozen ledger or an empty frozen header table beside the
+/// runtime tables to be a 1.x store missing its header, and removes each.
+async fn assert_missing_beside_runtime_tables(env: &PostgresTestEnv) -> Result<()> {
     let missing = [
         (
             "frozen ledger",
@@ -633,7 +625,7 @@ fn assert_missing_header(
 
 /// A store with 1.x metadata but no header row is missing its header.
 ///
-/// It is never empty, pre-baseline, or unrecognized. The ledger behind a
+/// It is never empty or unrecognized. The ledger behind a
 /// missing header is never read, so a ledger no header could explain does
 /// not change the observation.
 #[tokio::test]
@@ -2568,12 +2560,6 @@ async fn a_role_without_usage_cannot_classify_an_existing_schema() -> Result<()>
             "foreign",
             "CREATE SCHEMA {schema}; CREATE TABLE {schema}.accounts (id INT8)",
             StoreContents::Unrecognized,
-        ),
-        (
-            "pre_baseline",
-            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.store_metadata \
-             (canonical_identity TEXT, schema_version INT4, network TEXT)",
-            StoreContents::PreBaseline,
         ),
     ];
     for (slug, sql, granted) in fixtures {

@@ -55,19 +55,14 @@ use zinder_store::schema_admission::{
 };
 
 use super::{
-    Census, GENERATION_POINTER_TABLE, HEADER_COLUMNS, HEADER_TABLE, HEADER_TEXT_LIMIT,
-    LEDGER_COLUMNS, LEDGER_TABLE, OPERATION, Relation, SnapshotTable, begin_inspection,
-    catalog_field, checkpoint, ledger_journal, missing_header, names_no_trusted_lineage,
-    read_header, unread_ledger_behind,
+    CONTROL_TABLE, Census, GENERATION_POINTER_TABLE, HEADER_COLUMNS, HEADER_TABLE,
+    HEADER_TEXT_LIMIT, LEDGER_COLUMNS, LEDGER_TABLE, OPERATION, Relation, SnapshotTable,
+    begin_inspection, catalog_field, checkpoint, ledger_journal, missing_header,
+    names_no_trusted_lineage, read_header, unread_ledger_behind,
 };
 use crate::PostgresStoreError;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePool, ReadDeadline};
 use crate::wallet_schema::{BUILD_STATE_BUILDING, BUILD_STATE_READY, validate_postgres_identifier};
-
-/// The wallet writer's control table. In a 1.x generation its `build_state`
-/// is the readiness record; in a 0.x wallet schema it marks the earlier
-/// layout.
-const CONTROL_TABLE: &str = "wallet_control";
 
 /// Columns of the generation pointer that inspection reads.
 ///
@@ -120,14 +115,6 @@ const REQUEST_STANDINGS: [SourceStanding; 16] = [
 
 /// Columns of the readiness record that inspection reads.
 const READINESS_COLUMNS: &[(&str, &str)] = &[("id", "smallint"), ("build_state", "smallint")];
-
-/// Columns every 0.x wallet `wallet_control` table has had, from the first
-/// release that provisioned a PostgreSQL wallet schema.
-const PRE_BASELINE_COLUMNS: &[(&str, &str)] = &[
-    ("store_identity", "text"),
-    ("schema_version", "integer"),
-    ("network_id", "integer"),
-];
 
 /// The schema support of this binary's PostgreSQL wallet store: the 1.x
 /// baseline. A derived store has no upgrade steps; its writer rebuilds it.
@@ -307,7 +294,7 @@ async fn observe(
     root: &str,
 ) -> Result<WalletStoreInspection, PostgresStoreError> {
     checkpoint("attempt").await;
-    let census = Census::read(txn, root, CONTROL_TABLE).await?;
+    let census = Census::read(txn, root).await?;
     if census.is_fresh() {
         return Ok(WalletStoreInspection::without_generation(
             &StoreObservation::new(StoreContents::Empty),
@@ -381,22 +368,6 @@ async fn observe_without_pointer(
     census: &Census,
     bound: &mut BoundTables,
 ) -> Result<StoreObservation, PostgresStoreError> {
-    if !census.has_v1_metadata() {
-        let pre_baseline = match census.control.filter(|control| control.is_table()) {
-            Some(control) => {
-                SnapshotTable::find(txn, root, CONTROL_TABLE, control, PRE_BASELINE_COLUMNS)
-                    .await?
-                    .is_some()
-            }
-            None => false,
-        };
-        let contents = if pre_baseline {
-            StoreContents::PreBaseline
-        } else {
-            StoreContents::Unrecognized
-        };
-        return Ok(StoreObservation::new(contents));
-    }
     let Some(header) = census.header else {
         // As in canonical inspection, a ledger with the owner's frozen shape
         // and no header relation is a 1.x store missing its required header,
@@ -468,7 +439,7 @@ async fn observe_generation_schema(
 ) -> Result<GenerationObservation, PostgresStoreError> {
     // A missing generation has no census and no grant to check; an existing
     // one without `USAGE` is an error, never a missing header.
-    let census = Census::read(txn, schema, CONTROL_TABLE).await?;
+    let census = Census::read(txn, schema).await?;
     // Only the root holds the generation pointer. A generation that holds
     // one, of any relation kind, cannot say which store its header
     // describes, as in the root and canonical checks.

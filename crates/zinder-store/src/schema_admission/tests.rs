@@ -185,8 +185,7 @@ fn header_round_trips_its_frozen_shape() -> TestResult {
 }
 
 #[test]
-fn header_decoding_rejects_pre_baseline_and_damaged_records() -> TestResult {
-    // A 0.x canonical control record: identity, then a little-endian schema 1.
+fn header_decoding_rejects_damaged_records() -> TestResult {
     assert_eq!(
         StoreHeader::decode(b"canonical\x01\x00\x03\x00\x00\x00"),
         Err(HeaderDefect::MissingMagic)
@@ -391,7 +390,6 @@ fn unusable_contents_are_refused_and_never_become_a_fresh_destination() -> TestR
     for engine in ENGINES {
         let context = AdmissionContext::new(canonical_v3(engine)?, NETWORK);
         for observation in [
-            StoreObservation::new(StoreContents::PreBaseline),
             StoreObservation::new(StoreContents::Unrecognized),
             StoreObservation::new(StoreContents::InvalidHeader {
                 defect: HeaderDefect::MissingMagic,
@@ -414,7 +412,7 @@ fn unusable_contents_are_refused_and_never_become_a_fresh_destination() -> TestR
 /// required record.
 ///
 /// Such a store, for example one holding a journal, is never empty or
-/// pre-baseline. On either engine the writer, the reader, and the schema
+/// unrecognized. On either engine the writer, the reader, and the schema
 /// owner refuse it as an invalid header, inspection reports that refusal,
 /// and the status keeps the journal state the engine observed.
 #[test]
@@ -1483,7 +1481,7 @@ fn the_four_admission_refusals_hold_on_both_engines() -> TestResult {
                 ReasonCode::MigrationRequired,
             ),
             (
-                StoreObservation::new(StoreContents::PreBaseline),
+                StoreObservation::new(StoreContents::Unrecognized),
                 ReasonCode::RebuildRequired,
             ),
             (
@@ -2291,10 +2289,6 @@ fn damaged_stages(
             (
                 GenerationObservation::new(StoreContents::InvalidHeader { defect }),
                 RebuildCause::InvalidHeader { defect },
-            ),
-            (
-                GenerationObservation::new(StoreContents::PreBaseline),
-                RebuildCause::PreBaseline,
             ),
             (
                 GenerationObservation::new(StoreContents::Unrecognized),

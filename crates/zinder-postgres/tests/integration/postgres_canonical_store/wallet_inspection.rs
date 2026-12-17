@@ -519,44 +519,24 @@ async fn a_missing_or_empty_root_is_a_fresh_destination_only_the_owner_provision
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
-async fn a_zero_x_wallet_schema_is_pre_baseline_until_any_v1_metadata_appears() -> Result<()> {
+async fn a_zero_x_wallet_schema_is_unrecognized() -> Result<()> {
     let fixture = WalletFixture::setup("winspect_zero_x").await?;
     let ddl = render_wallet_schema_ddl(fixture.root(), "zero_x_canonical")?;
     fixture.env.execute_sql(&ddl).await?;
-    let pre_baseline = fixture.observe().await?;
+    let observed = fixture.observe().await?;
+    assert_eq!(observed, StoreObservation::new(StoreContents::Unrecognized));
     assert_eq!(
-        pre_baseline,
-        StoreObservation::new(StoreContents::PreBaseline)
+        rebuild_cause(&assess(wallet_schema_support(), &observed)),
+        Some(RebuildCause::Unrecognized)
     );
-    assert_eq!(
-        rebuild_cause(&assess(wallet_schema_support(), &pre_baseline)),
-        Some(RebuildCause::PreBaseline)
-    );
+    fixture.cleanup().await
+}
 
-    // A relation of any kind under the pointer's name is 1.x metadata, so
-    // the same schema is no longer taken for the earlier layout.
-    fixture
-        .sql("CREATE VIEW {root}.generation_pointer AS SELECT 1 AS id")
-        .await?;
-    assert_eq!(
-        fixture.observe().await?,
-        StoreObservation::new(StoreContents::Unrecognized)
-    );
-    fixture.reset().await?;
-
-    // The canonical inspection recognizes the pointer as 1.x metadata too.
-    fixture
-        .sql(
-            "CREATE SCHEMA {root};
-             CREATE TABLE {root}.store_metadata (
-                 canonical_identity TEXT, schema_version INT4, network TEXT);",
-        )
-        .await?;
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn canonical_inspection_never_reads_a_wallet_root() -> Result<()> {
+    let fixture = WalletFixture::setup("winspect_canonical").await?;
     let config = fixture.env.read_pool_config();
-    assert_eq!(
-        inspect_canonical_store(&config).await?,
-        StoreObservation::new(StoreContents::PreBaseline)
-    );
     fixture.point(&fixture.first, None).await?;
     let before = fixture.fingerprint().await?;
     let canonical = inspect_canonical_store(&config).await?;
