@@ -23,7 +23,8 @@ if [[ -n "$extracted" ]]; then
   nextest_list=("$PWD/.github/actions/extract-nextest/archived-nextest" list)
 else
   cargo metadata --locked --format-version=1 > "$scratch/cargo.json"
-  cargo nextest list --locked --workspace \
+  # List the all-features build, like the CI archive, so feature-gated tests exist.
+  cargo nextest list --locked --workspace --all-features \
     --list-type=binaries-only --message-format=json > "$scratch/binaries.json"
   nextest_list=(cargo nextest list --cargo-metadata "$scratch/cargo.json" --binaries-metadata "$scratch/binaries.json")
 fi
@@ -103,3 +104,54 @@ expect_conformance_failure "No test for postgres::canonical_cases::${removed##*:
 grep -v '^zinder-query::' "$scratch/ci-postgres" > "$scratch/ci-postgres-without-query" || true
 expect_conformance_failure "ci-postgres omits postgres::canonical_cases::${removed##*::}" \
   "$scratch/inventory" "$scratch/ci" "$scratch/ci-postgres-without-query"
+
+# The PostgreSQL 18 step must also run the `zinder migrate` inspection tests,
+# which exist only in the all-features build, and no other `zinder` test.
+# One pass reads the whole listing: an early-exiting reader in a pipeline
+# would end its writer with SIGPIPE, which pipefail reports as a failure.
+migrate_prefix='zinder::acceptance integration::postgres::migrate::'
+check_migrate_lane() {
+  awk -v prefix="$migrate_prefix" '
+    index($0, prefix) { migrate = 1; next }
+    /^zinder::/ { other = 1 }
+    END {
+      if (!migrate) {
+        print "ci-postgres runs no zinder migrate inspection test" > "/dev/stderr"
+        exit 1
+      }
+      if (other) {
+        print "ci-postgres runs zinder tests other than migrate inspection" > "/dev/stderr"
+        exit 1
+      }
+    }' "$1"
+}
+check_migrate_lane "$scratch/ci-postgres"
+printf 'ci-postgres: runs %s zinder migrate inspection tests\n' \
+  "$(grep -Fc "$migrate_prefix" "$scratch/ci-postgres")"
+grep -Fv "$migrate_prefix" "$scratch/ci-postgres" > "$scratch/ci-postgres-without-migrate" || true
+printf '%s\n' 'zinder::acceptance integration::postgres::wallet_index_end_to_end' \
+  >> "$scratch/ci-postgres-with-end-to-end"
+cat "$scratch/ci-postgres" >> "$scratch/ci-postgres-with-end-to-end"
+# A listing far larger than a pipe buffer is read in full: it is accepted
+# with only migrate tests, and rejected when a forbidden test leads it.
+awk -v prefix="$migrate_prefix" \
+  'BEGIN { for (row = 0; row < 200000; row++) print prefix "case_" row }' \
+  > "$scratch/ci-postgres-large"
+check_migrate_lane "$scratch/ci-postgres-large"
+printf '%s\n' 'zinder::acceptance integration::postgres::wallet_index_end_to_end' \
+  > "$scratch/ci-postgres-large-with-end-to-end"
+cat "$scratch/ci-postgres-large" >> "$scratch/ci-postgres-large-with-end-to-end"
+if check_migrate_lane "$scratch/ci-postgres-large-with-end-to-end" 2> "$scratch/error"; then
+  echo "Accepted a large ci-postgres listing led by another zinder test" >&2
+  exit 1
+fi
+if ! grep -Fxq "ci-postgres runs zinder tests other than migrate inspection" "$scratch/error"; then
+  cat "$scratch/error" >&2
+  exit 1
+fi
+for listing in without-migrate with-end-to-end; do
+  if check_migrate_lane "$scratch/ci-postgres-$listing" 2> /dev/null; then
+    echo "Accepted a ci-postgres listing $listing" >&2
+    exit 1
+  fi
+done

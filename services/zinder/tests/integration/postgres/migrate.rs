@@ -1,0 +1,726 @@
+//! `zinder migrate status` and `zinder migrate plan` against a disposable
+//! PostgreSQL database, through the real binary and a least-privilege reader
+//! role.
+//!
+//! The configured write URL names an unreachable owner, so a passing test
+//! also proves inspection never connects with writer or owner credentials.
+//! The fixtures write the owner's header table and ledger with their own
+//! SQL, and every inspection leaves the schema's catalog, grants, and rows
+//! unchanged.
+
+use std::{
+    fmt::Write as _,
+    process::{Command, Output},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use eyre::{Result, ensure, eyre};
+use serde_json::{Value as JsonDocument, json};
+use tokio_postgres::NoTls;
+
+use super::{PgE2eHarness, WalletFixture, seed_canonical_store};
+
+const REGTEST: &str = "zcash-regtest";
+const READER_SECRET: &str = "reader-secret-do-not-print-7f3a";
+const WRITER_SECRET: &str = "owner-secret-do-not-print-c41e";
+const UNREACHABLE_OWNER_URL: &str =
+    "postgresql://owner:owner-secret-do-not-print-c41e@127.0.0.1:1/unreachable";
+const STEP_CHECKSUM_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+/// The owner's header table and ledger, without constraints so fixtures can
+/// record values a correct owner never writes.
+const OWNER_TABLES: &str = "CREATE SCHEMA {schema};
+    CREATE TABLE {schema}.store_header (
+        id SMALLINT, identity TEXT, network TEXT, schema_version INT4, compat_floor INT4
+    );
+    CREATE TABLE {schema}.schema_migrations (
+        from_schema INT4, to_schema INT4, compat_floor INT4, step_checksum BYTEA,
+        step_compatibility TEXT, completed_units INT8, total_units INT8,
+        started_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ
+    );";
+
+static NEXT_ROLE: AtomicU32 = AtomicU32::new(0);
+
+/// A schema, a reader role, and the owner connection that provisions both.
+struct Inspection {
+    harness: PgE2eHarness,
+    reader_role: String,
+    reader_url: String,
+}
+
+impl Inspection {
+    async fn setup() -> Result<Self> {
+        let harness = PgE2eHarness::setup().await?;
+        let reader_role = format!(
+            "zinder_migrate_reader_{}_{}",
+            std::process::id(),
+            NEXT_ROLE.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut reader_url = reqwest::Url::parse(&harness.database_url)?;
+        reader_url
+            .set_username(&reader_role)
+            .map_err(|()| eyre!("cannot set the reader user"))?;
+        reader_url
+            .set_password(Some(READER_SECRET))
+            .map_err(|()| eyre!("cannot set the reader password"))?;
+        let inspection = Self {
+            harness,
+            reader_url: reader_url.into(),
+            reader_role,
+        };
+        inspection
+            .owner_sql(&format!(
+                "DROP ROLE IF EXISTS {role}; \
+                 CREATE ROLE {role} LOGIN PASSWORD '{READER_SECRET}' \
+                 NOSUPERUSER NOCREATEDB NOCREATEROLE",
+                role = inspection.reader_role
+            ))
+            .await?;
+        Ok(inspection)
+    }
+
+    fn schema(&self) -> &str {
+        &self.harness.canonical_schema
+    }
+
+    async fn owner_sql(&self, template: &str) -> Result<()> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.harness.database_url, NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let executed = client
+            .batch_execute(&template.replace("{schema}", self.schema()))
+            .await;
+        drop(client);
+        driver.abort();
+        Ok(executed?)
+    }
+
+    async fn grant_reader(&self) -> Result<()> {
+        self.owner_sql(&format!(
+            "GRANT USAGE ON SCHEMA {{schema}} TO {role}; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {{schema}} TO {role};",
+            role = self.reader_role
+        ))
+        .await
+    }
+
+    async fn provision_header(&self, network: &str, schema: i32, floor: i32) -> Result<()> {
+        self.owner_sql(OWNER_TABLES).await?;
+        self.owner_sql(&format!(
+            "INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{network}', {schema}, {floor})"
+        ))
+        .await?;
+        self.grant_reader().await
+    }
+
+    fn migrate(&self, args: &[&str], read_url: &str) -> Result<Output> {
+        let output = Command::new(zinder_testkit::bin_exe!("zinder"))
+            .env_clear()
+            .env("ZINDER_NETWORK__NAME", REGTEST)
+            .env("ZINDER_STORAGE__ENGINE", "postgres")
+            .env("ZINDER_STORAGE__POSTGRES__READ_URL", read_url)
+            .env("ZINDER_STORAGE__POSTGRES__WRITE_URL", UNREACHABLE_OWNER_URL)
+            .env("ZINDER_STORAGE__POSTGRES__SCHEMA", self.schema())
+            .env("ZINDER_STORAGE__POSTGRES__SSL_MODE", "disable")
+            .env("ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS", "2000")
+            .arg("migrate")
+            .args(args)
+            .output()?;
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ensure!(
+            !printed.contains(READER_SECRET) && !printed.contains(WRITER_SECRET),
+            "zinder migrate printed a credential: {printed}"
+        );
+        Ok(output)
+    }
+
+    /// Runs `status --json`, `status`, and `plan` as the reader, proving
+    /// none changed the schema.
+    async fn inspect_unchanged(&self) -> Result<Inspected> {
+        let before = self.fingerprint().await?;
+        let json = succeeded(self.migrate(&["status", "--json"], &self.reader_url)?)?;
+        let status = succeeded(self.migrate(&["status"], &self.reader_url)?)?;
+        let plan = succeeded(self.migrate(&["plan"], &self.reader_url)?)?;
+        ensure!(
+            self.fingerprint().await? == before,
+            "inspection changed the schema"
+        );
+        Ok(Inspected {
+            json: serde_json::from_slice(&json)?,
+            status: String::from_utf8(status)?,
+            plan: String::from_utf8(plan)?,
+        })
+    }
+
+    /// The schema's relations, columns, grants, and every row with its
+    /// `xmin`, so any DDL, grant, or row write changes it.
+    async fn fingerprint(&self) -> Result<String> {
+        let (client, connection) =
+            tokio_postgres::connect(&self.harness.database_url, NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let schema = self.schema();
+        let mut fingerprint: String = client
+            .query_one(
+                "SELECT coalesce((SELECT 'acl:' || coalesce(nspacl::text, '') \
+                                  FROM pg_namespace WHERE nspname = $1), 'no schema') \
+                     || '|' || coalesce((SELECT string_agg(c.relname || ':' || c.relkind::text \
+                         || ':' || c.relfilenode::text || ':' || coalesce(c.relacl::text, ''), \
+                         ';' ORDER BY c.relname) \
+                       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                       WHERE n.nspname = $1), '')",
+                &[&schema],
+            )
+            .await?
+            .get(0);
+        let tables: Vec<String> = client
+            .query(
+                "SELECT c.relname::text FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind = 'r' ORDER BY c.relname",
+                &[&schema],
+            )
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for table in tables {
+            let rows: String = client
+                .query_one(
+                    &format!(
+                        "SELECT coalesce(string_agg(t.xmin::text || t::text, '|' \
+                         ORDER BY t::text), '') FROM \"{schema}\".\"{table}\" t"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            write!(fingerprint, "\n{table}={rows}")?;
+        }
+        drop(client);
+        driver.abort();
+        Ok(fingerprint)
+    }
+
+    async fn cleanup(self) -> Result<()> {
+        let role = self.reader_role.clone();
+        let harness_owner = self.harness.database_url.clone();
+        self.harness.cleanup().await?;
+        let (client, connection) = tokio_postgres::connect(&harness_owner, NoTls).await?;
+        let driver = tokio::spawn(connection);
+        let dropped = client
+            .batch_execute(&format!("DROP ROLE IF EXISTS {role}"))
+            .await;
+        drop(client);
+        driver.abort();
+        Ok(dropped?)
+    }
+}
+
+/// The three renderings of one inspection.
+struct Inspected {
+    json: JsonDocument,
+    status: String,
+    plan: String,
+}
+
+impl Inspected {
+    /// Both text renderings carry `line` exactly.
+    fn texts_contain_line(&self, line: &str) -> Result<()> {
+        for text in [&self.status, &self.plan] {
+            ensure!(
+                text.lines().any(|candidate| candidate == line),
+                "missing {line:?}:\n{text}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn succeeded(output: Output) -> Result<Vec<u8>> {
+    ensure!(
+        output.status.success(),
+        "zinder migrate failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output.stdout)
+}
+
+fn field<'a>(document: &'a JsonDocument, pointer: &str) -> Result<&'a JsonDocument> {
+    document
+        .pointer(pointer)
+        .ok_or_else(|| eyre!("status document has no {pointer}: {document}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn missing_schema_routes_initialization_to_the_schema_owner() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let (status, plan) = (&inspected.json, &inspected.plan);
+    assert_eq!(field(status, "/engine")?, "postgres");
+    assert_eq!(field(status, "/store")?, &json!({ "state": "empty" }));
+    assert_eq!(field(status, "/outcome")?, "pending");
+    assert_eq!(field(status, "/code")?, "STORE_UNINITIALIZED");
+    assert_eq!(field(status, "/actor")?, "owner_command");
+    assert_eq!(field(status, "/command")?, "zinder migrate apply");
+    // A canonical schema has no derived generation to replace or serve.
+    for key in [
+        "rebuild_trigger",
+        "staged_source",
+        "staged_standing",
+        "replacement_request",
+        "proposed_replacement_request",
+        "serving",
+    ] {
+        assert_eq!(field(status, &format!("/{key}"))?, &JsonDocument::Null);
+    }
+    ensure!(!plan.contains("Handoff:"), "{plan}");
+    ensure!(
+        plan.contains(
+            "Owner runs:  `zinder migrate apply`, a 1.x command this build does not include"
+        ),
+        "{plan}"
+    );
+    ensure!(
+        plan.contains("Next actor:  the PostgreSQL schema owner"),
+        "{plan}"
+    );
+    ensure!(
+        plan.contains(
+            "Node:        not contacted by inspection; not applicable, this work runs no migration step"
+        ),
+        "{plan}"
+    );
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn store_without_a_header_is_refused_and_names_no_command() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    seed_canonical_store(&inspection.harness, &WalletFixture::build()?).await?;
+    inspection.grant_reader().await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let (status, plan) = (&inspected.json, &inspected.plan);
+    assert_eq!(
+        field(status, "/store")?,
+        &json!({ "state": "unrecognized" })
+    );
+    assert_eq!(field(status, "/outcome")?, "refused");
+    assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
+    assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
+    assert_eq!(field(status, "/command")?, &JsonDocument::Null);
+    assert_eq!(field(status, "/actor")?, &JsonDocument::Null);
+    ensure!(
+        plan.contains("Installed:   unrecognized: no 1.x store header"),
+        "{plan}"
+    );
+    inspected.texts_contain_line(
+        "Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it",
+    )?;
+    inspected.texts_contain_line(
+        "Remedy:      to run this candidate binary, build the store again in an empty PostgreSQL schema: set `storage.postgres.schema` to a schema that is absent or empty; the existing store stays untouched",
+    )?;
+    ensure!(!plan.contains("zinder migrate"), "{plan}");
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn recorded_step_routes_to_the_owner_and_names_no_command() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
+        ))
+        .await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let (status, plan) = (&inspected.json, &inspected.plan);
+    assert_eq!(field(status, "/outcome")?, "blocked");
+    assert_eq!(field(status, "/code")?, "MIGRATION_IN_PROGRESS");
+    assert_eq!(field(status, "/actor")?, "owner_command");
+    assert_eq!(field(status, "/work")?, "finish_recorded_step");
+    inspected.texts_contain_line(
+        "Reason:      this binary has no step from the recorded schema; unfinished blocking step from schema 1 to 2 (floor 1), progress unknown",
+    )?;
+    ensure!(
+        plan.contains(
+            "Node:        not contacted by inspection; unknown, only the release that recorded the step declares its inputs"
+        ),
+        "{plan}"
+    );
+    ensure!(
+        plan.lines().any(|line| line
+            == "Downtime:    for the recorded blocking step only: unknown (not measured); readers built for schema 1 or later wait while it runs; new opens built for schema 1 or later wait at least until it finishes; later steps, if any, are unknown to this binary"),
+        "{plan}"
+    );
+    assert_eq!(field(status, "/command")?, &JsonDocument::Null);
+    assert_eq!(field(status, "/remedy")?, "resolve_recorded_step");
+    ensure!(!plan.contains("zinder migrate"), "{plan}");
+
+    // The same step recorded as online lets readers admitted at its source
+    // keep serving.
+    inspection
+        .owner_sql("UPDATE {schema}.schema_migrations SET step_compatibility = 'online'")
+        .await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let (status, plan) = (&inspected.json, &inspected.plan);
+    assert_eq!(field(status, "/journal/compatibility")?, "online");
+    assert_eq!(field(status, "/work")?, "finish_recorded_step");
+    inspected.texts_contain_line(
+        "Reason:      this binary has no step from the recorded schema; unfinished online step from schema 1 to 2 (floor 1), progress unknown",
+    )?;
+    ensure!(
+        plan.lines().any(|line| line
+            == "Downtime:    for the recorded online step only: readers holding an admission at its source, schema 1, keep serving while it runs, and other readers built for schema 1 or later wait; new opens built for schema 1 or later wait at least until it finishes; later steps, if any, are unknown to this binary"),
+        "{plan}"
+    );
+
+    // A missing or unknown class is never read as blocking.
+    for class in ["NULL", "'Online'"] {
+        inspection
+            .owner_sql(&format!(
+                "UPDATE {{schema}}.schema_migrations SET step_compatibility = {class}"
+            ))
+            .await?;
+        let inspected = inspection.inspect_unchanged().await?;
+        let status = &inspected.json;
+        assert_eq!(field(status, "/journal/state")?, "unreadable", "{class}");
+        assert_eq!(field(status, "/outcome")?, "refused", "{class}");
+        assert_eq!(field(status, "/code")?, "MIGRATION_IN_PROGRESS", "{class}");
+        assert_eq!(field(status, "/remedy")?, "recover_journal", "{class}");
+        inspected.texts_contain_line("Reason:      the recorded journal cannot be read")?;
+    }
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn baseline_header_opens_and_other_networks_are_refused() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(field(status, "/outcome")?, "open");
+
+    inspection
+        .owner_sql("UPDATE {schema}.store_header SET network = 'zcash-testnet'")
+        .await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(field(status, "/code")?, "CHAIN_EPOCH_NETWORK_MISMATCH");
+    inspected.texts_contain_line("Reason:      the store belongs to zcash-testnet")?;
+    assert_eq!(field(status, "/remedy")?, "check_store_path");
+
+    inspection
+        .owner_sql(&format!(
+            "UPDATE {{schema}}.store_header SET network = '{REGTEST}', \
+             schema_version = 3, compat_floor = 2"
+        ))
+        .await?;
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility, \
+              finished_at) VALUES \
+             (1, 2, 2, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', now()), \
+             (2, 3, 2, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking', now())"
+        ))
+        .await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(field(status, "/code")?, "STORE_NEWER_THAN_BINARY");
+    inspected.texts_contain_line("Reason:      the store requires binary schema 2 or newer")?;
+    assert_eq!(field(status, "/remedy")?, "use_compatible_binary");
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn unrecognized_schema_is_refused() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection
+        .owner_sql("CREATE SCHEMA {schema}; CREATE TABLE {schema}.unrelated (id INT4)")
+        .await?;
+    inspection.grant_reader().await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(field(status, "/store/state")?, "unrecognized");
+    inspected
+        .texts_contain_line("Reason:      the location holds data without a 1.x store header: it is not a Zinder store, or a release before 1.0 wrote it")?;
+    assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn read_failures_exit_nonzero_without_printing_credentials() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    // A header table the reader may not read: a permanent failure.
+    inspection.owner_sql(OWNER_TABLES).await?;
+    inspection
+        .owner_sql(&format!(
+            "GRANT USAGE ON SCHEMA {{schema}} TO {role}",
+            role = inspection.reader_role
+        ))
+        .await?;
+    let denied = inspection.migrate(&["status", "--json"], &inspection.reader_url)?;
+    ensure!(!denied.status.success(), "status succeeded without SELECT");
+    ensure!(denied.stdout.is_empty(), "status printed a document");
+    let stderr = String::from_utf8(denied.stderr)?;
+    ensure!(
+        stderr.starts_with("zinder migrate status: cannot read the canonical PostgreSQL schema:"),
+        "{stderr}"
+    );
+
+    // An unreachable reader endpoint carrying a password.
+    let unreachable = format!(
+        "postgresql://{}:{READER_SECRET}@127.0.0.1:1/unreachable",
+        inspection.reader_role
+    );
+    let refused = inspection.migrate(&["plan"], &unreachable)?;
+    ensure!(
+        !refused.status.success(),
+        "plan reached an unreachable host"
+    );
+    ensure!(refused.stdout.is_empty(), "plan printed a report");
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn blank_or_placeholder_data_dir_is_rejected_before_connecting() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    let before = inspection.fingerprint().await?;
+    for (data_dir, message) in [
+        (" ", "storage.data_dir must not be empty"),
+        ("[REDACTED]", "storage.data_dir must not be `[REDACTED]`"),
+    ] {
+        for rendering in [&["status", "--json"][..], &["status"], &["plan"]] {
+            let mut args = rendering.to_vec();
+            args.extend(["--data-dir", data_dir]);
+            let output = inspection.migrate(&args, &inspection.reader_url)?;
+            ensure!(!output.status.success(), "{args:?} succeeded");
+            ensure!(output.stdout.is_empty(), "{args:?} printed a report");
+            let stderr = String::from_utf8(output.stderr)?;
+            ensure!(stderr.contains(message), "{stderr}");
+        }
+    }
+    ensure!(
+        inspection.fingerprint().await? == before,
+        "a rejected inspection changed the schema"
+    );
+    // The same reader inspects the schema once the flag is valid.
+    let inspected = inspection.inspect_unchanged().await?;
+    assert_eq!(field(&inspected.json, "/outcome")?, "open");
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn recorded_step_that_skips_a_schema_is_refused_with_journal_recovery() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 3, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
+        ))
+        .await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(field(status, "/outcome")?, "refused");
+    assert_eq!(field(status, "/code")?, "MIGRATION_IN_PROGRESS");
+    assert_eq!(field(status, "/refusal/cause")?, "not_adjacent");
+    assert_eq!(field(status, "/remedy")?, "recover_journal");
+    assert_eq!(field(status, "/actor")?, &JsonDocument::Null);
+    assert_eq!(field(status, "/command")?, &JsonDocument::Null);
+    inspected.texts_contain_line(
+        "Reason:      the recorded step skips a schema, so no release can finish it; unfinished blocking step from schema 1 to 3 (floor 1), progress unknown",
+    )?;
+    ensure!(
+        !inspected.plan.contains("zinder migrate"),
+        "{}",
+        inspected.plan
+    );
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn defective_header_naming_another_lineage_or_network_is_refused_as_foreign() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    // An unfinished step: the foreign refusal comes before the journal.
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
+        ))
+        .await?;
+    let cases = [
+        (
+            "UPDATE {schema}.store_header SET identity = 'wallet', schema_version = 0",
+            "STORE_IDENTITY_MISMATCH",
+            json!({ "found": "wallet" }),
+            "Reason:      the store is a wallet store",
+        ),
+        (
+            "UPDATE {schema}.store_header SET identity = 'canonical', schema_version = 1, \
+             network = 'zcash-testnet', compat_floor = 2",
+            "CHAIN_EPOCH_NETWORK_MISMATCH",
+            json!({ "found": "zcash-testnet" }),
+            "Reason:      the store belongs to zcash-testnet",
+        ),
+    ];
+    for (update, code, refusal, reason) in cases {
+        inspection.owner_sql(update).await?;
+        let inspected = inspection.inspect_unchanged().await?;
+        let status = &inspected.json;
+        assert_eq!(field(status, "/store/state")?, "invalid_header", "{code}");
+        assert_eq!(field(status, "/outcome")?, "refused", "{code}");
+        assert_eq!(field(status, "/code")?, code);
+        assert_eq!(field(status, "/refusal")?, &refusal, "{code}");
+        assert_eq!(field(status, "/remedy")?, "check_store_path", "{code}");
+        inspected.texts_contain_line(reason)?;
+    }
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn defective_own_header_reports_the_ledger_beside_it_as_unreadable() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 0, 1).await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(
+        field(status, "/store")?,
+        &json!({
+            "state": "invalid_header",
+            "defect": { "kind": "invalid_schema", "schema": 0 },
+            "identity": "canonical",
+            "network": REGTEST,
+        })
+    );
+    assert_eq!(field(status, "/journal/state")?, "unreadable");
+    assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
+    assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
+    inspected.texts_contain_line("Reason:      the header cannot be read (invalid_schema)")?;
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn one_x_schema_without_its_header_row_is_missing_its_header() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.owner_sql(OWNER_TABLES).await?;
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking')"
+        ))
+        .await?;
+    inspection.grant_reader().await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    let status = &inspected.json;
+    assert_eq!(
+        field(status, "/store")?,
+        &json!({ "state": "invalid_header", "defect": { "kind": "missing_header" } })
+    );
+    assert_eq!(field(status, "/journal/state")?, "unreadable");
+    assert_eq!(field(status, "/code")?, "REBUILD_REQUIRED");
+    assert_eq!(field(status, "/remedy")?, "rebuild_on_fresh_path");
+    inspected.texts_contain_line("Reason:      the header cannot be read (missing_header)")?;
+    inspection.cleanup().await
+}
+
+/// Runs every rendering as the reader and requires a read failure that
+/// printed nothing on stdout and left the schema unchanged.
+async fn fails_closed(inspection: &Inspection) -> Result<()> {
+    let before = inspection.fingerprint().await?;
+    for (label, rendering) in [
+        ("status", &["status", "--json"][..]),
+        ("status", &["status"]),
+        ("plan", &["plan"]),
+    ] {
+        let output = inspection.migrate(rendering, &inspection.reader_url)?;
+        ensure!(!output.status.success(), "{rendering:?} succeeded");
+        ensure!(output.stdout.is_empty(), "{rendering:?} printed a report");
+        let stderr = String::from_utf8(output.stderr)?;
+        ensure!(
+            stderr.starts_with(&format!(
+                "zinder migrate {label}: cannot read the canonical PostgreSQL schema:"
+            )),
+            "{stderr}"
+        );
+    }
+    ensure!(
+        inspection.fingerprint().await? == before,
+        "a failed inspection changed the schema"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn existing_schema_without_usage_fails_closed() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    // An existing empty schema is not a fresh destination for a reader
+    // that cannot see into it.
+    inspection.owner_sql("CREATE SCHEMA {schema}").await?;
+    fails_closed(&inspection).await?;
+    inspection.owner_sql("DROP SCHEMA {schema}").await?;
+    // A header the reader may select but whose schema it may not use.
+    inspection.owner_sql(OWNER_TABLES).await?;
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.store_header VALUES (1, 'canonical', '{REGTEST}', 1, 1); \
+             GRANT SELECT ON ALL TABLES IN SCHEMA {{schema}} TO {role}",
+            role = inspection.reader_role
+        ))
+        .await?;
+    fails_closed(&inspection).await?;
+    // The same reader inspects the schema once it has USAGE.
+    inspection.grant_reader().await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    assert_eq!(field(&inspected.json, "/outcome")?, "open");
+    inspection.cleanup().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn row_level_security_on_the_reader_fails_closed() -> Result<()> {
+    let inspection = Inspection::setup().await?;
+    inspection.provision_header(REGTEST, 1, 1).await?;
+    inspection
+        .owner_sql(&format!(
+            "INSERT INTO {{schema}}.schema_migrations \
+             (from_schema, to_schema, compat_floor, step_checksum, step_compatibility) \
+             VALUES (1, 2, 1, decode('{STEP_CHECKSUM_HEX}', 'hex'), 'blocking'); \
+             ALTER TABLE {{schema}}.schema_migrations ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY finished_only ON {{schema}}.schema_migrations \
+             FOR SELECT TO {role} USING (finished_at IS NOT NULL)",
+            role = inspection.reader_role
+        ))
+        .await?;
+    // The policy would hide the unfinished step and report the store open.
+    fails_closed(&inspection).await?;
+    inspection
+        .owner_sql("ALTER TABLE {schema}.schema_migrations DISABLE ROW LEVEL SECURITY")
+        .await?;
+    let inspected = inspection.inspect_unchanged().await?;
+    assert_eq!(field(&inspected.json, "/code")?, "MIGRATION_IN_PROGRESS");
+    inspection.cleanup().await
+}

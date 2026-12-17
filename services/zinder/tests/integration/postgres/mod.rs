@@ -4,6 +4,9 @@
 //! (`zinder run query`) processes sharing one PostgreSQL database and segment
 //! store.
 
+#[cfg(feature = "migrate")]
+mod migrate;
+
 use std::{
     collections::BTreeSet,
     fs::File,

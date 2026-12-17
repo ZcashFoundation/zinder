@@ -7,6 +7,7 @@ mod compat_lightwalletd_light_wallet;
 mod darkside;
 mod explorer_cli;
 mod ingest_cli;
+mod migrate_cli;
 mod ops_and_supervision;
 mod postgres;
 mod projector_cli;

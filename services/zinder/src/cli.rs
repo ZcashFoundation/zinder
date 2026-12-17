@@ -50,12 +50,61 @@ pub enum Command {
     Config(ConfigArgs),
     /// Probe the operational `/healthz` or `/readyz` HTTP endpoint.
     Healthcheck(HealthcheckArgs),
+    /// Inspect canonical store schema admission without changing the store.
+    ///
+    /// Built only with the `migrate` feature: 0.x releases do not ship it.
+    #[cfg(feature = "migrate")]
+    #[command(subcommand)]
+    Migrate(MigrateCommand),
     /// Inspect a private information retrieval (PIR) service alongside Zinder.
     #[command(subcommand)]
     Pir(PirCommand),
     /// Run standalone developer test tools.
     #[command(subcommand)]
     Dev(DevCommand),
+}
+
+/// Read-only canonical schema inspection under `zinder migrate`.
+///
+/// Neither command creates, repairs, or migrates a store, takes its exclusive
+/// lock or writer lease, or contacts the node. On PostgreSQL, inspection holds
+/// a transaction-scoped `ACCESS SHARE` lock on each metadata table it reads.
+/// A 1.x build adds the commands that change a store.
+#[cfg(feature = "migrate")]
+#[derive(Debug, Subcommand)]
+pub enum MigrateCommand {
+    /// Report the canonical store's schema admission for this binary.
+    Status(MigrateStatusArgs),
+    /// Explain who acts next, what they do, and what is still unknown.
+    Plan(MigrateScopeArgs),
+}
+
+/// Store selection shared by `zinder migrate status` and `zinder migrate plan`.
+///
+/// The store, engine, and network come from the same configuration
+/// `zinder index` and the readers load. PostgreSQL is inspected through
+/// `storage.postgres.read_url*` only.
+#[cfg(feature = "migrate")]
+#[derive(Clone, Debug, Args)]
+pub struct MigrateScopeArgs {
+    /// Base data directory from which the canonical store path derives.
+    #[arg(long = "data-dir")]
+    pub data_dir: Option<PathBuf>,
+    /// TOML configuration file loaded before `ZINDER_*` environment variables.
+    #[arg(long = "config")]
+    pub config_path: Option<PathBuf>,
+}
+
+/// Options for `zinder migrate status`.
+#[cfg(feature = "migrate")]
+#[derive(Clone, Debug, Args)]
+pub struct MigrateStatusArgs {
+    /// Store selection.
+    #[command(flatten)]
+    pub scope: MigrateScopeArgs,
+    /// Print the status document as JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Read-only checks for an independently operated PIR service.

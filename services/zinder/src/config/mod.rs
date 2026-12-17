@@ -1,6 +1,6 @@
 //! Unified configuration loading, supervision planning, validation, and redacted rendering.
 
-mod plan;
+pub(crate) mod plan;
 pub(crate) mod role_wiring;
 mod validate;
 
