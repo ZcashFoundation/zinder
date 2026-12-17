@@ -909,4 +909,10 @@ pub enum RequestDefect {
     /// validated, and the request is bound to that pair, so an orphan
     /// describes a stage the store does not hold and nothing stages on it.
     StagedSourceWithoutStage,
+    /// A [`ReplacementReason::RebuildTrigger`] request beside an active
+    /// generation that is not READY and no staged generation. A trigger
+    /// retires only a READY active generation, so no writer records one
+    /// there; left in place, it would retire the first generation as soon
+    /// as its population marked it READY.
+    TriggerBesideUnfinished,
 }

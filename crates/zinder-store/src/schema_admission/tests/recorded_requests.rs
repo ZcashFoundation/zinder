@@ -7,8 +7,11 @@
 //! settled by the binaries the active generation admits. Their writer and
 //! owner refuse an orphan request, or the unusable stage it names, and
 //! never stage on it, while their readers keep serving the active
-//! generation. A binary newer than both generations supersedes the request
-//! through the ordinary path.
+//! generation. A stage beside a retired active generation is validated
+//! before any request, so a damaged stage gets one remedy whatever retires
+//! the generation. A request beside an unfinished first generation and no
+//! stage is refused before the population. A binary newer than both
+//! generations supersedes the request through the ordinary path.
 
 use super::*;
 
@@ -294,6 +297,193 @@ fn supersession_ends_a_request_without_honoring_it() -> TestResult {
             ReasonCode::RebuildRequired,
             Remedy::RebuildOnFreshPath,
         );
+    }
+    Ok(())
+}
+
+/// A request beside an unfinished first generation is refused before its
+/// population.
+///
+/// An unfinished schema-2 first generation at floor 1 has no stage, and the
+/// pointer records a trigger's request for it, a staged-source request, or
+/// a request for another store. No release records any of them there. The
+/// schema-2 writer, which would populate the generation, and the older
+/// schema-1 binary its floor admits, refuse with `clear_replacement_request`
+/// and the defect, observed trigger or not, so no population marks the
+/// generation READY beside a request. Once READY, the same trigger request
+/// would retire it at once, which is why the population's READY mark also
+/// requires the pointer to record no request. Without a request the
+/// population proceeds, and a schema-3 binary still supersedes the
+/// generation through the ordinary path.
+#[test]
+fn a_request_beside_an_unfinished_first_generation_is_refused() -> TestResult {
+    for identity in DERIVED {
+        let active = header(identity, 2, 1)?;
+        let building = StoreObservation::from(unfinished(active));
+        let requests = [
+            (
+                ReplacementRequest::for_trigger(active, RebuildTrigger::ReplayContractChanged),
+                RequestDefect::TriggerBesideUnfinished,
+            ),
+            (
+                expired_request(active)?,
+                RequestDefect::StagedSourceWithoutStage,
+            ),
+            (
+                ReplacementRequest::for_trigger(
+                    header(StoreIdentity::Canonical, 2, 1)?,
+                    RebuildTrigger::ReplayContractChanged,
+                ),
+                RequestDefect::ForeignTarget,
+            ),
+        ];
+        for (request, request_defect) in requests {
+            let refusal = RefusalReason::ReplacementRequestInvalid { request_defect };
+            let recorded = building.with_replacement_request(request);
+            for (binary, floor) in [(2, 1), (1, 1)] {
+                for context in postgres_contexts(identity, binary, floor)? {
+                    let label = format!("{identity:?} {request_defect:?} B{binary} {context:?}");
+                    for observation in [
+                        recorded,
+                        recorded.with_rebuild_trigger(RebuildTrigger::ReplayContractChanged),
+                    ] {
+                        let assessment = context.assess(observation);
+                        assert_eq!(
+                            assessment.decision(),
+                            &AdmissionDecision::Refused(refusal.clone()),
+                            "{label}"
+                        );
+                        for role in SERVING_ROLES {
+                            assert_eq!(
+                                assessment.disposition(role),
+                                Disposition::Refuse(refusal.clone()),
+                                "{label}: {role:?}"
+                            );
+                        }
+                        assert_eq!(refusal.remedy(), Remedy::ClearReplacementRequest);
+                    }
+                }
+            }
+            for context in postgres_contexts(identity, 3, 1)? {
+                assert_eq!(
+                    context
+                        .assess(recorded)
+                        .disposition(AdmissionRole::SchemaOwner),
+                    Disposition::Perform(SchemaWork::PrepareRebuild(header(identity, 3, 1)?)),
+                    "{identity:?} {request_defect:?}: a newer binary supersedes the generation"
+                );
+            }
+        }
+        for context in postgres_contexts(identity, 2, 1)? {
+            let label = format!("{identity:?} {context:?}");
+            assert_eq!(
+                context.assess(building).disposition(AdmissionRole::Writer),
+                Disposition::Perform(SchemaWork::RebuildDerived(active)),
+                "{label}: without a request the population proceeds"
+            );
+            let published =
+                StoreObservation::new(StoreContents::Header(active)).with_replacement_request(
+                    ReplacementRequest::for_trigger(active, RebuildTrigger::ReplayContractChanged),
+                );
+            assert_eq!(
+                context
+                    .assess(published)
+                    .disposition(AdmissionRole::SchemaOwner),
+                Disposition::Perform(SchemaWork::PrepareRebuild(active)),
+                "{label}: a request beside the READY generation retires it at once"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A damaged stage beside a retired active generation gets one remedy.
+///
+/// Beside a READY schema-2 active generation at floor 2, the stage has the
+/// active schema at floor 1, an unreadable journal, an unreadable readiness
+/// record, or, on PostgreSQL, a READY record; or it has no header, a
+/// malformed one, or a schema below the active one. The pointer records a
+/// staged-source request that does not fit, or a trigger's request, which
+/// no stage should sit beside. Whether the request, an observed trigger, or
+/// both retire the active generation, the schema-2 writer and owner refuse
+/// with `retire_staged_generation` for the stage's own cause, never with
+/// `clear_replacement_request`, and readers keep serving. A damaged newer
+/// stage with a staged-source request still concerns only its own
+/// binaries.
+#[test]
+fn a_damaged_stage_is_refused_before_any_request() -> TestResult {
+    let defect = HeaderDefect::Length { found: 3 };
+    for identity in DERIVED {
+        let active = header(identity, 2, 2)?;
+        let same = header(identity, 2, 2)?;
+        let stages = [
+            (
+                unfinished(header(identity, 2, 1)?),
+                RebuildCause::ReplacementFloorDiffers,
+            ),
+            (
+                unfinished(same).with_journal(JournalState::Unreadable),
+                RebuildCause::UnexpectedJournal,
+            ),
+            (
+                GenerationObservation::new(StoreContents::Header(same))
+                    .with_rebuild(RebuildState::Unreadable),
+                RebuildCause::UnreadableReadiness,
+            ),
+            (ready(same), RebuildCause::ReadyStagedGeneration),
+            (
+                GenerationObservation::new(StoreContents::Empty)
+                    .with_rebuild(RebuildState::Unfinished),
+                RebuildCause::MissingHeader,
+            ),
+            (
+                GenerationObservation::new(StoreContents::InvalidHeader { defect }),
+                RebuildCause::InvalidHeader { defect },
+            ),
+            (
+                unfinished(header(identity, 1, 1)?),
+                RebuildCause::StagedNotNewer,
+            ),
+        ];
+        let requests = [
+            expired_request(header(identity, 2, 1)?)?,
+            expired_request(header(identity, 3, 2)?)?,
+            ReplacementRequest::for_trigger(active, RebuildTrigger::ReplayContractChanged),
+        ];
+        for (stage, cause) in stages {
+            let unusable = RefusalReason::StagedGenerationUnusable { cause };
+            let beside =
+                StoreObservation::new(StoreContents::Header(active)).with_staged_generation(stage);
+            for request in requests {
+                let recorded = beside.with_replacement_request(request);
+                for context in postgres_contexts(identity, 2, 2)? {
+                    let label = format!("{identity:?} {cause:?} {request:?} {context:?}");
+                    assert_settled_by_refusal(&context.assess(recorded), active, &unusable, &label);
+                    assert_settled_by_refusal(
+                        &context.assess(
+                            recorded.with_rebuild_trigger(RebuildTrigger::ReplayContractChanged),
+                        ),
+                        active,
+                        &unusable,
+                        &format!("{label} with a trigger"),
+                    );
+                }
+            }
+        }
+        let damaged_newer = StoreObservation::new(StoreContents::Header(active))
+            .with_staged_generation(
+                unfinished(header(identity, 3, 2)?).with_journal(JournalState::Unreadable),
+            )
+            .with_replacement_request(expired_request(header(identity, 3, 2)?)?);
+        for context in postgres_contexts(identity, 2, 2)? {
+            for role in SERVING_ROLES {
+                assert_serving(
+                    &context.assess(damaged_newer).disposition(role),
+                    active,
+                    &format!("{identity:?} {context:?} damaged newer stage"),
+                );
+            }
+        }
     }
     Ok(())
 }

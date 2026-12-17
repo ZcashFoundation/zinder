@@ -1276,7 +1276,12 @@ nothing:
   guard fails, the transaction rolls back both changes.
 - The first population of an initialized derived store marks it READY only
   while the pointer still names it as active with no staged generation
-  beside it and the writer's fence holds.
+  beside it, records no replacement request, and the writer's fence holds.
+  No release records a request there, and the decision refuses one before
+  the population starts
+  ([Writer requests to the schema owner](#writer-requests-to-the-schema-owner)),
+  so a request that appears afterwards fails the guard instead of retiring
+  the generation the moment it is published.
 - The owner's `PrepareRebuild` updates the pointer only while it still
   names the active and staged generations the owner assessed, records
   exactly the replacement request the owner observed, or none when it
@@ -1898,12 +1903,35 @@ newer stage with a valid header, such as a newer binary's upgrade, the
 active generation keeps opening for the writer, owner, and readers of every
 binary it admits, and only an owner built for the stage's schema acts on
 the request. No newer binary can claim any other `staged_source` request,
-so the binaries the READY active generation admits settle it. Beside a
-stage with no valid header, or one below the active schema, their writer
-and owner refuse with `retire_staged_generation` for that stage, because
-retiring the stage also ends the request bound to it. Beside no stage at
-all the request is an orphan, and they refuse it as described below. Their
-readers keep serving in both cases, and no owner stages on such a request.
+so the binaries the READY active generation admits settle it. Beside no
+stage at all the request is an orphan, and they refuse it as described
+below. Their readers keep serving, and no owner stages on such a request.
+
+Whenever a trigger or a request retires the READY active generation beside
+a stage, the decision validates the stage before it weighs the request,
+because retiring the stage also ends every request bound to it. A stage
+with no valid header, an unexpected journal, an unreadable readiness
+record, a schema below the active S, or, at the active S, an F that
+differs from the active F, is refused with `retire_staged_generation` for
+that stage. The remedy is the same whether a trigger, a request, or both
+retire the active generation, and whether or not the request fits. For
+example, beside a READY S2/F2 active generation and an S2/F1 stage, a
+`staged_source` request for S2/F1 leaves the schema-2 writer and owner
+refusing with `replacement_floor_differs`, as a trigger alone would, and a
+`rebuild_trigger` request beside a stage with no header, or below the
+active S, refuses on the stage rather than as `trigger_beside_stage`.
+Beside a valid stage the request is then checked against it, as described
+below.
+
+A request beside an unfinished active generation and no staged generation
+is never recorded by any release. The decision refuses it before the
+first population starts, as `staged_source_without_stage`,
+`trigger_beside_unfinished`, or `foreign_target`, so the writer never
+populates a generation that the request would retire the moment it is
+marked READY. Readers, who have nothing to serve yet, refuse with the same
+reason. A binary newer than that generation still supersedes it through the
+ordinary path, and a newer staged generation beside it still decides as
+usual.
 A binary newer than a same-schema stage replaces it through the ordinary
 path without a request, so no writer requests across versions. Observing
 the active generation's readiness discards a request reported before it,
@@ -1912,8 +1940,9 @@ engine reports, an orphan included.
 
 Before anything honors a request, the decision checks its target against
 the pair it is bound to. The target must name the store's identity and
-network. A `rebuild_trigger` request must be recorded beside no staged
-generation and target exactly the READY active header, F included. A
+network. A `rebuild_trigger` request must be recorded beside a READY
+active generation and no staged generation, and target exactly the active
+header, F included. A
 `staged_source` request must be recorded beside a staged generation. Beside
 a stage at the active S it must target exactly the active header, and
 beside a newer stage it must target that stage's S, at any F that is not
@@ -1921,8 +1950,9 @@ below a READY active F. No release records a request that fails these
 checks, so nothing honors one. The writer and owner that would act on it
 refuse with `REBUILD_REQUIRED` and `clear_replacement_request`, also when
 the writer observes a trigger, and the refusal names the defect:
-`foreign_target`, `trigger_beside_stage`, `staged_source_without_stage`,
-`schema_differs`, `floor_differs`, or `floor_below_active`. Readers of a READY active generation that admits them keep
+`foreign_target`, `trigger_beside_stage`, `trigger_beside_unfinished`,
+`staged_source_without_stage`, `schema_differs`, `floor_differs`, or
+`floor_below_active`. Readers of a READY active generation that admits them keep
 serving it. A request on a newer stage never concerns the binaries the
 active generation serves, so they keep opening it whether or not the
 request fits. A binary newer than both generations replaces them through

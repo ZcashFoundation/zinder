@@ -636,6 +636,8 @@ fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> Test
 /// Observing the active generation's readiness again discards a request
 /// attached earlier, as it discards evidence, and a request never weakens
 /// the active floor or makes an unfinished active generation serve.
+/// Beside an unfinished active generation and no stage, a trigger's request
+/// is refused instead of being left for the first population's READY mark.
 #[test]
 fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
     for identity in DERIVED {
@@ -671,10 +673,11 @@ fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
         let context = derived_context(StoreEngine::Postgres, identity, 2, 2)?;
         assert_eq!(
             context.assess(building).decision(),
-            context
-                .assess(StoreObservation::from(unfinished(active)))
-                .decision(),
-            "{identity:?}: a request never retires an unfinished active generation"
+            &AdmissionDecision::Refused(RefusalReason::ReplacementRequestInvalid {
+                request_defect: RequestDefect::TriggerBesideUnfinished,
+            }),
+            "{identity:?}: a request never retires an unfinished active generation, \
+             and is refused before its first population"
         );
     }
     Ok(())

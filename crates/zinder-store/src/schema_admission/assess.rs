@@ -386,9 +386,10 @@ impl StoreObservation {
     /// letting anything honor or ignore it. A request is not evidence: it
     /// never changes the staged standing and never promotes anything.
     /// Beside a READY active generation, or a staged one, on PostgreSQL it
-    /// asks the owner to stage a fresh generation; beside a canonical store
-    /// or an empty location it is refused, and beside a `RocksDB` derived
-    /// store, whose writer stages its own replacements, it changes nothing.
+    /// asks the owner to stage a fresh generation; beside an unfinished
+    /// active generation and no stage, a canonical store, or an empty
+    /// location it is refused, and beside a `RocksDB` derived store, whose
+    /// writer stages its own replacements, it changes nothing.
     #[must_use]
     pub const fn with_replacement_request(mut self, request: ReplacementRequest) -> Self {
         self.request = Some(request);
@@ -778,6 +779,10 @@ impl AdmissionContext {
     /// [`SchemaWork::RebuildDerived`]: the owner's [`SchemaWork::Initialize`]
     /// leaves the first generation active and unfinished, and the derived
     /// writer builds it unless a newer staged generation has superseded it.
+    /// A request beside that generation and no stage is refused before the
+    /// population ([`RequestDefect::StagedSourceWithoutStage`],
+    /// [`RequestDefect::TriggerBesideUnfinished`], or a foreign target),
+    /// because no release records one there.
     fn derived(&self, header: StoreHeader, observation: &StoreObservation) -> Decided {
         let active = observation.active;
         if active.journal != JournalState::Absent {
@@ -800,12 +805,19 @@ impl AdmissionContext {
                 store: header,
                 binary_schema: binary,
             };
-            let decision = match self.retirement(header, observation) {
-                None => return AdmissionDecision::Open(admitted).into(),
-                Some(Ok(reason)) => self.triggered(header, observation, reason),
+            let decision = match (self.retirement(header, observation), observation.staged) {
+                (None, _) => return AdmissionDecision::Open(admitted).into(),
+                // A stage beside a retired generation is validated before
+                // any request is weighed, because retiring the stage also
+                // ends every request bound to it. A damaged stage therefore
+                // gets the same remedy whether a trigger, a request, or
+                // both retire the active generation, and a valid one
+                // validates the request against itself.
+                (Some(_), Some(staged)) => self.staged_decision(header, observation, staged, true),
+                (Some(Ok(reason)), None) => self.triggered(header, observation, reason),
                 // Nothing honors a request that does not fit the pair, and
                 // readers keep serving the generation it would retire.
-                Some(Err(defect)) => invalid_request(defect),
+                (Some(Err(defect)), None) => invalid_request(defect),
             };
             return Decided {
                 decision,
@@ -823,7 +835,14 @@ impl AdmissionContext {
                 .into();
         }
         if header.admits(binary) {
-            // The active generation is unfinished: its first population.
+            // The active generation is unfinished: its first population. No
+            // release records a request beside it without a stage, so one
+            // is refused before the population starts. Left in place, it
+            // would retire the generation as soon as the population marked
+            // it READY.
+            if let Err(defect) = self.recorded_request(header, observation) {
+                return invalid_request(defect).into();
+            }
             return self.unfinished(header).into();
         }
         if binary < header.compat_floor() {
@@ -880,6 +899,12 @@ impl AdmissionContext {
             (ReplacementReason::RebuildTrigger(_), Some(_)) => {
                 return Some(RequestDefect::TriggerBesideStage);
             }
+            // A trigger retires only a READY active generation.
+            (ReplacementReason::RebuildTrigger(_), None)
+                if observation.active.rebuild != RebuildState::Absent =>
+            {
+                return Some(RequestDefect::TriggerBesideUnfinished);
+            }
             // No release records a staged-source request without the stage
             // it names, so the owner never stages on an orphan.
             (ReplacementReason::StagedSource(_), None) => {
@@ -928,12 +953,16 @@ impl AdmissionContext {
     /// Any other staged-source request is this binary's to settle. Beside a
     /// stage at the active schema, which exists only to replace the active
     /// generation, it retires it once its target fits. Beside no stage it
-    /// is an orphan, refused here so that no owner stages on it. Beside a
-    /// stage with no valid header, or one below the active schema, the
-    /// stage is unusable and is refused as such before the request
-    /// ([`Self::staged_decision`]), because retiring the stage also ends
-    /// the request bound to it. In each case readers keep serving the
-    /// active generation.
+    /// is an orphan, refused here so that no owner stages on it.
+    ///
+    /// Whenever a stage exists beside a retired generation, the caller
+    /// validates the stage before the request ([`Self::staged_decision`]):
+    /// a stage with no valid header, a damaged journal or readiness record,
+    /// a schema below the active one, or a floor that differs from the
+    /// active floor at the active schema is refused as unusable, whatever
+    /// retired the generation and whether or not the request fits, because
+    /// retiring the stage also ends the request bound to it. In each case
+    /// readers keep serving the active generation.
     fn retirement(
         &self,
         active: StoreHeader,
@@ -946,27 +975,17 @@ impl AdmissionContext {
             return None;
         }
         let request = observation.request?;
-        let stage = observation.staged.map(|staged| staged.contents);
-        let fitting = || {
-            self.request_defect(request, active, observation)
-                .map_or_else(|| Ok(request.reason()), Err)
-        };
-        match (request.reason(), stage) {
-            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
-                if stage.schema() > active.schema() =>
-            {
-                None
-            }
-            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage)))
-                if stage.schema() < active.schema() =>
-            {
-                Some(Ok(request.reason()))
-            }
-            (ReplacementReason::StagedSource(_), Some(StoreContents::Header(_)) | None)
-            | (ReplacementReason::RebuildTrigger(_), _) => Some(fitting()),
-            // A stage with no valid header.
-            (ReplacementReason::StagedSource(_), Some(_)) => Some(Ok(request.reason())),
+        if let (ReplacementReason::StagedSource(_), Some(StoreContents::Header(stage))) = (
+            request.reason(),
+            observation.staged.map(|staged| staged.contents),
+        ) && stage.schema() > active.schema()
+        {
+            return None;
         }
+        Some(
+            self.request_defect(request, active, observation)
+                .map_or_else(|| Ok(request.reason()), Err),
+        )
     }
 
     /// The work a trigger, or on PostgreSQL a writer's request, requires of
@@ -1400,8 +1419,9 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
 ///   pending, blocked, or refused.
 /// - A request that does not fit the pair is refused, an orphan
 ///   staged-source request included.
-/// - A staged-source request names a stage with no valid header, or one
-///   below the active schema, and that stage is refused as unusable.
+/// - A trigger or a request that is this binary's to settle retires it
+///   beside an unusable stage, and that stage is refused before the
+///   request.
 struct Decided {
     decision: AdmissionDecision,
     serving: Option<AdmittedSchema>,
@@ -1639,7 +1659,8 @@ pub enum SchemaWork {
     /// READY nor switches readers to it. The first population of a first
     /// generation is fenced the same way: it marks the generation READY only
     /// while the pointer still names it as active with no staged generation
-    /// beside it and the writer's fence holds, serialized with the owner's
+    /// beside it, records no [`ReplacementRequest`], and the writer's fence
+    /// holds, serialized with the owner's
     /// [`Self::PrepareRebuild`] under a guard both take. If the owner staged
     /// first, the superseded population never marks READY; if the
     /// population marked READY first, the owner's staging fails its
