@@ -2193,6 +2193,36 @@ fn damaged_stages(
     .concat())
 }
 
+/// A stage at the READY active generation's schema is an interrupted
+/// replacement of it, which a schema-2 binary replaces at its own header
+/// through the ordinary path instead of refusing it as damaged.
+fn assert_stale_for_newer_binary(
+    assessment: &SchemaAssessment,
+    engine: StoreEngine,
+    identity: StoreIdentity,
+    pair: &StoreObservation,
+) -> TestResult {
+    let fresh = header(identity, 2, 2)?;
+    let (role, work) = match engine {
+        StoreEngine::RocksDb => (AdmissionRole::Writer, SchemaWork::RebuildDerived(fresh)),
+        StoreEngine::Postgres => (
+            AdmissionRole::SchemaOwner,
+            SchemaWork::PrepareRebuild(fresh),
+        ),
+    };
+    assert_eq!(
+        assessment.disposition(role),
+        Disposition::Perform(work),
+        "{engine:?} {identity:?} {pair:?}"
+    );
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::RebuildRequired),
+        "{engine:?} {identity:?} {pair:?}"
+    );
+    Ok(())
+}
+
 /// A damaged staged generation refuses only the roles that depend on it.
 ///
 /// Those roles include readers, and they refuse before any actor builds or
@@ -2219,6 +2249,10 @@ fn damaged_staged_generations_refuse_only_the_roles_that_depend_on_them() -> Tes
                         engine,
                     ) {
                         let dependent = context.assess(pair);
+                        if cause == RebuildCause::StagedNotNewer && pair == beside_ready {
+                            assert_stale_for_newer_binary(&dependent, engine, identity, &pair)?;
+                            continue;
+                        }
                         assert_eq!(
                             dependent.decision(),
                             &AdmissionDecision::Refused(reason.clone()),

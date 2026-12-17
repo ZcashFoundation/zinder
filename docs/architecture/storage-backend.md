@@ -1503,10 +1503,13 @@ staged generation may have the active generation's schema.
 - A READY staged generation at B is validated, caught up, or promoted on
   RocksDB as described below. On PostgreSQL it is refused with
   `retire_staged_generation`.
-- A staged generation at the active S, below B, is stale: a binary built
-  for B replaces it at B's header, on RocksDB by `rebuild_derived` and on
-  PostgreSQL through a writer request. Without a trigger or a request the
-  same stage is still refused with `retire_staged_generation`.
+- A staged generation at the active S, below B, is an interrupted
+  replacement and stale for B, whether or not the role observes the trigger
+  or a request. A binary built for B replaces it at B's header through the
+  ordinary path: on RocksDB by `rebuild_derived`, and on PostgreSQL by the
+  owner's `prepare_rebuild`, with no writer request. B's readers wait.
+  Beside an active generation that is not READY, the same stage is refused
+  with `retire_staged_generation`.
 - A damaged staged generation, or one below the active schema, refuses the
   writer and owner with `retire_staged_generation`.
 - An older binary that the active floor admits never replaces newer data
@@ -1599,10 +1602,17 @@ only the owner can stage, the two hand off through a replacement request
    with `rebuild_derived`. A later trigger or failed source check on that
    stage starts a new request, bound to the new pair.
 
-The same handoff carries a newer binary's replacement of a stale stage at
-the active schema, because only a trigger, or a request, makes that stage
-valid. Until the request is recorded, a role that observes neither refuses
-it as `staged_not_newer`.
+A `rebuild_trigger` request retires the READY active generation it was
+recorded beside, as the trigger does for the writer. A `staged_source`
+request names only the stage, so it retires the active generation only when
+the stage has the active schema, which exists only to replace it. Beside a
+newer stage, such as a newer binary's upgrade, the active generation keeps
+opening for the writer, owner, and readers of every binary it admits, and
+only an owner built for the stage's schema acts on the request. A binary
+newer than a same-schema stage replaces it through the ordinary path
+without a request, so no writer requests across versions. Observing the
+active generation's readiness discards a request reported before it, as it
+discards evidence.
 
 A request is not evidence. It never changes `staged_standing`, never admits
 or promotes a generation, and grants the owner no access to the source. A

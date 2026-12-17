@@ -194,6 +194,16 @@ impl SourceStanding {
 /// request in the same transaction. The engine reports a request only while
 /// the pointer still names the pair it was recorded against.
 ///
+/// A [`Self::RebuildTrigger`] request retires the READY active generation
+/// it was recorded beside, as the trigger does for the writer. A
+/// [`Self::StagedSource`] request names only the stage, so it retires the
+/// active generation only when the stage has the active schema, which
+/// exists only to replace it. Beside a newer stage, such as a newer
+/// binary's upgrade, the active generation keeps opening for every binary
+/// it admits, and only an owner built for the stage's schema acts on the
+/// request. The engine also stops reporting a request once it observes the
+/// active generation's readiness again.
+///
 /// A request is not evidence. It never changes the staged generation's
 /// [`SourceStanding`], never admits or promotes a generation, and grants
 /// the owner no access to the source: it only names the fresh generation

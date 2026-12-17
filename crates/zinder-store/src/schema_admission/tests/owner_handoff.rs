@@ -330,74 +330,278 @@ fn a_request_only_ever_stages_a_fresh_generation() -> TestResult {
     Ok(())
 }
 
-/// A newer binary replaces a triggered same-schema stage at its own header.
+/// A newer binary replaces an interrupted same-schema replacement at its
+/// own header, through the ordinary upgrade path.
 ///
-/// The stage was replacing a READY active generation a trigger retired. On
-/// both engines a newer binary replaces both at its own header. Without a
-/// trigger or request the same-schema stage is still refused, and an older
-/// or excluded binary never acts.
+/// The stage was replacing a READY active generation that a trigger
+/// retired, and the owner's `PrepareRebuild` cleared the writer's request.
+/// A binary newer than both treats the stage as stale whether or not it
+/// observes the trigger or a request: on PostgreSQL its owner, in either
+/// mode, stages at its own header without a writer request, and on `RocksDB`
+/// its writer rebuilds. Readers wait. The newer writer never records a
+/// request against the older pair, whether it starts before or after its
+/// owner, and an older or excluded binary never acts.
 #[test]
-fn a_newer_binary_replaces_a_triggered_same_schema_stage() -> TestResult {
+fn a_newer_binary_replaces_an_interrupted_same_schema_replacement() -> TestResult {
     let trigger = RebuildTrigger::ReplayContractChanged;
     for engine in ENGINES {
         for identity in DERIVED {
             let active = header(identity, 2, 2)?;
             let fresh = header(identity, 3, 3)?;
-            let context = derived_context(engine, identity, 3, 3)?;
             let mut stages = vec![unfinished(active)];
             if engine == StoreEngine::RocksDb {
                 stages.push(ready(active));
             }
-            for stage in stages {
-                let label = format!("{engine:?} {identity:?} {stage:?}");
-                let untriggered = StoreObservation::new(StoreContents::Header(active))
-                    .with_staged_generation(stage);
-                let triggered = untriggered.with_rebuild_trigger(trigger);
-                let expected = match engine {
-                    StoreEngine::RocksDb => SchemaWork::RebuildDerived(fresh),
-                    StoreEngine::Postgres => SchemaWork::RequestReplacement(fresh),
-                };
-                assert_eq!(
-                    on(&context, triggered, AdmissionRole::Writer),
-                    Disposition::Perform(expected),
-                    "{label}"
-                );
-                assert_eq!(
-                    on(&context, triggered, AdmissionRole::Reader),
-                    Disposition::Wait(ReasonCode::RebuildRequired),
-                    "{label}"
-                );
-                assert_eq!(
-                    context.assess(untriggered).decision(),
-                    &AdmissionDecision::Refused(RefusalReason::StagedGenerationUnusable {
-                        cause: RebuildCause::StagedNotNewer,
-                    }),
-                    "{label}: the stage needs a trigger or a request"
-                );
-                if engine == StoreEngine::Postgres {
-                    let request = ReplacementRequest::for_trigger(trigger);
-                    assert_eq!(
-                        on(
-                            &context,
-                            untriggered.with_replacement_request(request),
-                            AdmissionRole::SchemaOwner
-                        ),
-                        Disposition::Perform(SchemaWork::PrepareRebuild(fresh)),
-                        "{label}"
-                    );
-                    assert_eq!(
-                        on(
-                            &context,
-                            triggered.with_replacement_request(request),
-                            AdmissionRole::Writer
-                        ),
-                        Disposition::Wait(ReasonCode::RebuildRequired),
-                        "{label}"
-                    );
+            for context in engine_contexts(&support(engine, identity, 3, 3, Vec::new())?, engine) {
+                for stage in &stages {
+                    let label = format!("{engine:?} {identity:?} {stage:?} {context:?}");
+                    let interrupted = StoreObservation::new(StoreContents::Header(active))
+                        .with_staged_generation(*stage);
+                    let triggered = interrupted.with_rebuild_trigger(trigger);
+                    for view in same_schema_views(engine, interrupted, trigger)? {
+                        assert_replaced_at_own_header(&context, engine, view, fresh, &label);
+                    }
+                    if engine == StoreEngine::Postgres {
+                        assert_newer_stage_handed_back(identity, triggered, fresh, &label)?;
+                    }
+                    assert_older_binaries_never_replace(engine, identity, triggered, &label)?;
                 }
-                assert_older_binaries_never_replace(engine, identity, triggered, &label)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// What any role can observe of an interrupted same-schema replacement.
+///
+/// That is nothing beside the stage, the writer's trigger, and on
+/// PostgreSQL a request the same-schema writer recorded before the newer
+/// binary started.
+fn same_schema_views(
+    engine: StoreEngine,
+    interrupted: StoreObservation,
+    trigger: RebuildTrigger,
+) -> TestResult<Vec<StoreObservation>> {
+    let triggered = interrupted.with_rebuild_trigger(trigger);
+    let mut views = vec![interrupted, triggered];
+    if engine == StoreEngine::Postgres {
+        for request in [
+            ReplacementRequest::for_trigger(trigger),
+            staged_request(SourceStanding::CursorExpired)?,
+        ] {
+            views.push(interrupted.with_replacement_request(request));
+            views.push(triggered.with_replacement_request(request));
+        }
+    }
+    Ok(views)
+}
+
+/// The newer binary's actor replaces the stage at its own header, its
+/// writer never requests, and its readers wait.
+fn assert_replaced_at_own_header(
+    context: &AdmissionContext,
+    engine: StoreEngine,
+    view: StoreObservation,
+    fresh: StoreHeader,
+    label: &str,
+) {
+    let assessment = context.assess(view);
+    match engine {
+        StoreEngine::RocksDb => assert_eq!(
+            assessment.disposition(AdmissionRole::Writer),
+            Disposition::Perform(SchemaWork::RebuildDerived(fresh)),
+            "{label} {view:?}"
+        ),
+        StoreEngine::Postgres => {
+            assert_eq!(
+                assessment.disposition(AdmissionRole::SchemaOwner),
+                Disposition::Perform(SchemaWork::PrepareRebuild(fresh)),
+                "{label} {view:?}: the owner stages without a writer request"
+            );
+            assert_eq!(
+                assessment.disposition(AdmissionRole::Writer),
+                Disposition::Wait(ReasonCode::RebuildRequired),
+                "{label} {view:?}: the writer waits for its owner"
+            );
+        }
+    }
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Reader),
+        Disposition::Wait(ReasonCode::RebuildRequired),
+        "{label} {view:?}"
+    );
+}
+
+/// The newer PostgreSQL writer fills the stage its owner prepared.
+///
+/// The same-schema binaries step aside: their readers keep serving the
+/// READY active generation, their owner is not handed the newer stage, and
+/// their writer is excluded from it.
+fn assert_newer_stage_handed_back(
+    identity: StoreIdentity,
+    triggered: StoreObservation,
+    fresh: StoreHeader,
+    label: &str,
+) -> TestResult {
+    let active = header(identity, 2, 2)?;
+    let newer = support(StoreEngine::Postgres, identity, 3, 3, Vec::new())?;
+    let same = support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?;
+    let restaged = StoreObservation::new(StoreContents::Header(active))
+        .with_staged_generation(unfinished(fresh));
+    for context in engine_contexts(&newer, StoreEngine::Postgres) {
+        assert_eq!(
+            on(&context, restaged, AdmissionRole::Writer),
+            Disposition::Perform(SchemaWork::RebuildDerived(fresh)),
+            "{label}: the newer writer fills its own stage"
+        );
+        assert_eq!(
+            on(&context, restaged, AdmissionRole::SchemaOwner),
+            Disposition::NoOwnerWork,
+            "{label}"
+        );
+    }
+    for context in engine_contexts(&same, StoreEngine::Postgres) {
+        for role in SERVING_ROLES {
+            assert_serving(&on(&context, restaged, role), active, label);
+        }
+        let writer = context.assess(triggered.with_staged_generation(unfinished(fresh)));
+        assert_eq!(
+            writer.disposition(AdmissionRole::Writer),
+            Disposition::Refuse(RefusalReason::StoreNewerThanBinary {
+                minimum_schema: schema(3)
+            }),
+            "{label}: the same-schema writer never rebuilds the newer stage"
+        );
+        assert_serving(&writer.disposition(AdmissionRole::Reader), active, label);
+    }
+    Ok(())
+}
+
+/// A request against a newer stage leaves the READY active generation
+/// serving the binaries it admits.
+///
+/// A schema-2 binary upgraded a schema-1 store: its owner staged schema 2,
+/// at floor 1 or 2, and its writer found the stage's source expired and
+/// requested a fresh one. The schema-2 owner, in either mode, stages it.
+/// The schema-1 writer, owner, and readers keep opening the READY schema-1
+/// generation, beside that request and beside a damaged stage, and the
+/// schema-1 owner never restages at its own lower schema. A request against
+/// a stage at the active schema still retires the active generation, so the
+/// same-schema handoff keeps working.
+#[test]
+fn a_request_against_a_newer_stage_never_retires_the_active_generation() -> TestResult {
+    let standing = SourceStanding::CursorExpired;
+    let request = staged_request(standing)?;
+    for identity in DERIVED {
+        let active = header(identity, 1, 1)?;
+        let fresh = header(identity, 2, 2)?;
+        let upgrade = support(StoreEngine::Postgres, identity, 2, 2, Vec::new())?;
+        let older = support(StoreEngine::Postgres, identity, 1, 1, Vec::new())?;
+        for floor in [1, 2] {
+            let staged = header(identity, 2, floor)?;
+            let owner_view = StoreObservation::new(StoreContents::Header(active))
+                .with_staged_generation(unfinished(staged));
+            let writer_view = owner_view.with_staged_source_evidence(evidence_for(standing)?);
+            let requested = owner_view.with_replacement_request(request);
+            for context in engine_contexts(&upgrade, StoreEngine::Postgres) {
+                let label = format!("{identity:?} F{floor} {context:?}");
+                assert_eq!(
+                    on(&context, writer_view, AdmissionRole::Writer),
+                    Disposition::Perform(SchemaWork::RequestReplacement(fresh)),
+                    "{label}"
+                );
+                assert_eq!(
+                    on(&context, requested, AdmissionRole::SchemaOwner),
+                    Disposition::Perform(SchemaWork::PrepareRebuild(fresh)),
+                    "{label}: the upgrade's owner replaces its stage"
+                );
+            }
+            for context in engine_contexts(&older, StoreEngine::Postgres) {
+                let label = format!("{identity:?} F{floor} {context:?}");
+                for view in [requested, writer_view.with_replacement_request(request)] {
+                    for role in SERVING_ROLES {
+                        assert_serving(&on(&context, view, role), active, &label);
+                    }
+                }
+            }
+        }
+        for context in engine_contexts(&older, StoreEngine::Postgres) {
+            for (stage, cause) in damaged_stages(StoreEngine::Postgres, identity)? {
+                if cause == RebuildCause::StagedNotNewer {
+                    // A stage at the active schema is the same-schema
+                    // handoff below, not damage.
+                    continue;
+                }
+                let label = format!("{identity:?} {cause:?} {context:?}");
+                let damaged = StoreObservation::new(StoreContents::Header(active))
+                    .with_staged_generation(stage)
+                    .with_replacement_request(request);
+                for role in SERVING_ROLES {
+                    assert_serving(&on(&context, damaged, role), active, &label);
+                }
+            }
+            let same_schema = StoreObservation::new(StoreContents::Header(active))
+                .with_staged_generation(unfinished(active))
+                .with_replacement_request(request);
+            assert_eq!(
+                on(&context, same_schema, AdmissionRole::SchemaOwner),
+                Disposition::Perform(SchemaWork::PrepareRebuild(active)),
+                "{identity:?} {context:?}: the same-schema handoff still works"
+            );
+            assert_serving(
+                &on(&context, same_schema, AdmissionRole::Reader),
+                active,
+                &format!("{identity:?} {context:?}"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A request is bound to the active readiness it was recorded beside.
+///
+/// Observing the active generation's readiness again discards a request
+/// attached earlier, as it discards evidence, and a request never weakens
+/// the active floor or makes an unfinished active generation serve.
+#[test]
+fn a_request_is_bound_to_the_observed_active_readiness() -> TestResult {
+    let trigger = ReplacementRequest::for_trigger(RebuildTrigger::ReplayContractChanged);
+    let staged_source = staged_request(SourceStanding::FenceDiverged)?;
+    for identity in DERIVED {
+        let active = header(identity, 2, 2)?;
+        let alone = StoreObservation::new(StoreContents::Header(active));
+        let beside = alone.with_staged_generation(unfinished(active));
+        for (observation, request) in [(alone, trigger), (beside, staged_source)] {
+            let requested = observation.with_replacement_request(request);
+            assert_ne!(requested, observation, "{identity:?} {request:?}");
+            for rebuild in [RebuildState::Absent, RebuildState::Unfinished] {
+                assert_eq!(
+                    requested.with_rebuild(rebuild),
+                    observation.with_rebuild(rebuild),
+                    "{identity:?} {request:?} {rebuild:?}: a readiness edit drops the request"
+                );
+            }
+        }
+        let excluded = derived_context(StoreEngine::Postgres, identity, 1, 1)?;
+        for observation in [
+            alone.with_replacement_request(trigger),
+            beside.with_replacement_request(staged_source),
+        ] {
+            assert_refused_everywhere(
+                &excluded.assess(observation),
+                ReasonCode::StoreNewerThanBinary,
+                Remedy::UseCompatibleBinary,
+            );
+        }
+        let building = StoreObservation::from(unfinished(active)).with_replacement_request(trigger);
+        let context = derived_context(StoreEngine::Postgres, identity, 2, 2)?;
+        assert_eq!(
+            context.assess(building).decision(),
+            context
+                .assess(StoreObservation::from(unfinished(active)))
+                .decision(),
+            "{identity:?}: a request never retires an unfinished active generation"
+        );
     }
     Ok(())
 }
