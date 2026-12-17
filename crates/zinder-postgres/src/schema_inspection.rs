@@ -20,8 +20,9 @@
 //! table, function, or operator the role or session can create shadows a
 //! catalog lookup, and turns `row_security` off for itself only, so a
 //! row-level security policy that would hide a header or ledger row fails
-//! the read instead of changing the observation. Both settings end with the
-//! transaction.
+//! the read instead of changing the observation. It also turns
+//! `quote_all_identifiers` off, so type names compare unquoted. All three
+//! settings end with the transaction.
 //!
 //! DDL is not MVCC-safe: a statement resolves schema, table, and column
 //! names against the current catalog and reads the storage there now, so a
@@ -96,6 +97,14 @@ use crate::connection::{PostgresClientPool, PostgresPoolConfig, PostgresProbePoo
 use crate::schema::validate_schema_name;
 
 const OPERATION: &str = "inspecting postgres canonical schema admission";
+
+/// Pins every session setting that can change what inspection observes.
+///
+/// `quote_all_identifiers` makes `format_type` quote the type names that
+/// the frozen columns are compared with.
+const PIN_INSPECTION_SETTINGS: &str = "SET LOCAL search_path = pg_catalog, pg_temp; \
+     SET LOCAL row_security = off; \
+     SET LOCAL quote_all_identifiers = off";
 
 /// The owner-provisioned single-row table holding a 1.x store's frozen
 /// header, separate from the writer's control records.
@@ -243,11 +252,9 @@ async fn inspect_canonical_store_within(
             // resolve only in `pg_catalog`, and a policy that would filter a
             // header or ledger row raises `insufficient_privilege` rather
             // than hiding an unfinished step or a second header.
-            txn.batch_execute(
-                "SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL row_security = off",
-            )
-            .await
-            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+            txn.batch_execute(PIN_INSPECTION_SETTINGS)
+                .await
+                .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
             let observation = observe(&txn, &schema).await?;
             Ok((txn, observation))
         })
@@ -1523,6 +1530,65 @@ mod tests {
         assert_eq!(row.try_get::<_, &str>(0)?, "public");
         assert_eq!(row.try_get::<_, &str>(1)?, "on");
         assert_eq!(row.try_get::<_, i64>(2)?, 0);
+        Ok(())
+    }
+
+    /// `quote_all_identifiers` makes `format_type` quote a type's name, so a
+    /// role or database default of `on` must not turn a valid store into an
+    /// unrecognized one, which would recommend a rebuild.
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn quoted_identifiers_do_not_hide_a_valid_store() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let schema = format!("zpg_inspect_quoted_{}", std::process::id());
+        let mut config = PostgresPoolConfig::new(SecretString::from(url), &schema);
+        config.max_connections = NonZeroU16::MIN;
+        let pool = PostgresClientPool::new(config)?;
+        let network = zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest);
+        pool.batch_execute(
+            "creating a store in a session that quotes identifiers",
+            &format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE;
+                 CREATE SCHEMA {schema};
+                 CREATE TABLE {schema}.store_header (
+                     id SMALLINT, identity TEXT, network TEXT,
+                     schema_version INT4, compat_floor INT4
+                 );
+                 CREATE TABLE {schema}.schema_migrations (
+                     from_schema INT4, to_schema INT4, step_compatibility TEXT,
+                     finished_at TIMESTAMPTZ, compat_floor INT4,
+                     step_checksum BYTEA, completed_units INT8, total_units INT8
+                 );
+                 INSERT INTO {schema}.store_header VALUES (1, 'canonical', '{network}', 1, 1);
+                 SET quote_all_identifiers = on;"
+            ),
+        )
+        .await?;
+        let observation = inspect_canonical_store_with_pool(&pool).await;
+        let session = pool
+            .query_typed(
+                "reading the session setting",
+                "SELECT current_setting('quote_all_identifiers')",
+                &[],
+            )
+            .await;
+        pool.batch_execute(
+            "dropping the quoted schema",
+            &format!("DROP SCHEMA {schema} CASCADE"),
+        )
+        .await?;
+        let store_header = header(1, 1).ok_or_else(|| eyre::eyre!("invalid header"))?;
+        assert_eq!(
+            observation?,
+            StoreObservation::new(StoreContents::Header(store_header))
+                .with_journal(JournalState::Absent)
+                .with_rebuild(RebuildState::Absent)
+        );
+        let session = session?;
+        let [row] = session.as_slice() else {
+            return Err(eyre::eyre!("expected one settings row"));
+        };
+        assert_eq!(row.try_get::<_, &str>(0)?, "on");
         Ok(())
     }
 
