@@ -21,7 +21,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::{PostgresTestEnv, build_test_writer, wait_for_lock_waiter};
 
-const NETWORK: Network = Network::ZcashRegtest;
+pub(super) const NETWORK: Network = Network::ZcashRegtest;
 const STEP_CHECKSUM_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
 /// The owner's header table and ledger beside the runtime tables.
@@ -46,14 +46,14 @@ const OWNER_TABLES: &str = "CREATE TABLE {schema}.store_header (
 
 /// What a candidate open must do on a fixture.
 #[derive(Clone, Copy, Debug)]
-enum Expected {
+pub(super) enum Expected {
     Refused(ReasonCode),
     Waits(ReasonCode),
 }
 
 impl PostgresTestEnv {
     /// Builds a READY store and releases its writer lease.
-    async fn build_released(&self) -> Result<()> {
+    pub(super) async fn build_released(&self) -> Result<()> {
         let writer = build_test_writer(
             self.writer_config("builder", 2, Duration::from_secs(60)),
             CanonicalReorgPolicy::new(10)?,
@@ -64,7 +64,10 @@ impl PostgresTestEnv {
     }
 
     /// Adds the owner's tables and, unless `header` is `None`, its header row.
-    async fn provision_owner(&self, header: Option<(&str, &str, i32, i32)>) -> Result<()> {
+    pub(super) async fn provision_owner(
+        &self,
+        header: Option<(&str, &str, i32, i32)>,
+    ) -> Result<()> {
         self.execute_sql(OWNER_TABLES).await?;
         if let Some((identity, network, schema, floor)) = header {
             self.execute_sql(&format!(
@@ -76,7 +79,7 @@ impl PostgresTestEnv {
         Ok(())
     }
 
-    async fn record_ledger_step(
+    pub(super) async fn record_ledger_step(
         &self,
         (from, to, floor): (i32, i32, i32),
         class: &str,
@@ -93,7 +96,7 @@ impl PostgresTestEnv {
         .await
     }
 
-    fn candidate_writer_config(&self, owner: &str) -> PostgresWriterConfig {
+    pub(super) fn candidate_writer_config(&self, owner: &str) -> PostgresWriterConfig {
         self.writer_config(owner, 2, Duration::from_secs(60))
     }
 
@@ -121,7 +124,7 @@ impl PostgresTestEnv {
     }
 
     /// The writer fence row as text, so any claim or renewal changes it.
-    async fn fence_row(&self) -> Result<String> {
+    pub(super) async fn fence_row(&self) -> Result<String> {
         let (client, connection) =
             tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
         let driver = tokio::spawn(async move {
@@ -145,7 +148,7 @@ impl PostgresTestEnv {
 }
 
 /// Opens a candidate writer with `config`, whose writer instance clones share.
-async fn open_candidate_writer_with(
+pub(super) async fn open_candidate_writer_with(
     config: PostgresWriterConfig,
     reorg_policy: CanonicalReorgPolicy,
 ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
@@ -182,7 +185,7 @@ fn assert_admission_error(
 
 /// Opens a candidate writer and reader on the fixture, requires both to fail
 /// with `expected`, and proves neither changed anything.
-async fn assert_opens_fail_unchanged(
+pub(super) async fn assert_opens_fail_unchanged(
     env: &PostgresTestEnv,
     expected: Expected,
     case: &str,
@@ -471,20 +474,20 @@ async fn a_step_recorded_under_the_fence_after_preflight_rolls_back_the_claim() 
 
 /// What a schema owner's transaction runs first, under the contract: it
 /// takes the writer fence row and ends the writer's lease term.
-const END_LEASE_TERM: &str = "UPDATE {schema}.canonical_writer_fence \
+pub(super) const END_LEASE_TERM: &str = "UPDATE {schema}.canonical_writer_fence \
      SET lease_term = lease_term + 1, \
          lease_expires_at = clock_timestamp() - interval '1 millisecond' \
      WHERE id = 1";
 
 /// A schema owner's session.
-struct OwnerSession {
+pub(super) struct OwnerSession {
     client: tokio_postgres::Client,
     driver: tokio::task::JoinHandle<()>,
     schema: String,
 }
 
 impl OwnerSession {
-    async fn connect(env: &PostgresTestEnv) -> Result<Self> {
+    pub(super) async fn connect(env: &PostgresTestEnv) -> Result<Self> {
         let (client, connection) =
             tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
         let driver = tokio::spawn(async move {
@@ -499,7 +502,10 @@ impl OwnerSession {
 
     /// Starts an owner transaction that runs `sql` first and returns it
     /// with its backend pid.
-    async fn begin(&mut self, sql: &str) -> Result<(tokio_postgres::Transaction<'_>, i32)> {
+    pub(super) async fn begin(
+        &mut self,
+        sql: &str,
+    ) -> Result<(tokio_postgres::Transaction<'_>, i32)> {
         let sql = sql.replace("{schema}", &self.schema);
         let txn = self.client.transaction().await?;
         let pid: i32 = txn.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
@@ -507,20 +513,20 @@ impl OwnerSession {
         Ok((txn, pid))
     }
 
-    fn close(self) {
+    pub(super) fn close(self) {
         drop(self.client);
         self.driver.abort();
     }
 }
 
 /// `sql` with the fixture's schema in place of `{schema}`.
-fn schema_sql(env: &PostgresTestEnv, sql: &str) -> String {
+pub(super) fn schema_sql(env: &PostgresTestEnv, sql: &str) -> String {
     sql.replace("{schema}", &env.schema_name)
 }
 
 /// Requires a candidate writer open to have rolled back its claim with a
 /// retryable serialization failure, never a lost fence.
-fn assert_claim_rolled_back(opened: Result<()>) -> Result<()> {
+pub(super) fn assert_claim_rolled_back(opened: Result<()>) -> Result<()> {
     let Err(error) = opened else {
         return Err(eyre!("a stale preflight opened the writer"));
     };

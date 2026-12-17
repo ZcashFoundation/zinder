@@ -23,7 +23,6 @@ use zinder_store::{
     DEFAULT_SETTLED_SEGMENT_BLOCKS, RawBlobRetention,
 };
 
-use crate::PostgresStoreError;
 use crate::canonical_admission;
 use crate::connection::{PostgresClientPool, PostgresPoolConfig};
 use crate::encoding::{
@@ -38,7 +37,7 @@ use crate::reader::PostgresWriterUpgradePark;
 use crate::reorg_halt::{PostgresWriterReorgHalt, ReorgHaltFence};
 use crate::schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, ensure_schema_initialized, require_empty_store,
-    validate_schema_name, verify_required_tables_present,
+    validate_schema_name,
 };
 use crate::segment_sealer::{
     DEFAULT_MAX_SETTLED_SEGMENT_BYTES, SealBatchParams, SealedSegmentBundle, SettledSegmentBlock,
@@ -50,6 +49,7 @@ use crate::writer_sql::{
     insert_prepared_block_batches, insert_prepared_block_batches_staging_above,
     insert_settled_segment_bundles, prepare_build_block, seal_live_tail_range,
 };
+use crate::{PostgresStoreError, verify_required_tables_present_in_txn};
 
 mod construction_seal;
 mod light_client_proofs;
@@ -146,9 +146,10 @@ impl PostgresWriterConfig {
     /// Opens the pool and claims the writer fence.
     ///
     /// With `header_admission_network`, candidate header admission must open
-    /// the store for the writer first. The schema is then only checked, never
-    /// initialized, and the claim commits only while the same assessment,
-    /// repeated under the fence, still opens the writer on that admission.
+    /// the store for the writer first. The schema is then never initialized,
+    /// and the claim commits only while the same assessment, repeated under
+    /// the fence, still opens the writer on that admission and every required
+    /// table exists.
     async fn acquire(
         &self,
         header_admission_network: Option<Network>,
@@ -156,8 +157,6 @@ impl PostgresWriterConfig {
         let pool = PostgresClientPool::new_async(self.pool.clone()).await?;
         let admitted = if let Some(network) = header_admission_network {
             let admitted = canonical_admission::admit_writer(&pool, network).await?;
-            verify_required_tables_present(&pool, validate_schema_name(pool.schema_name())?)
-                .await?;
             Some((network, admitted))
         } else {
             ensure_schema_initialized(&pool).await?;
@@ -2822,7 +2821,7 @@ async fn delete_suffix_from_height_txn(
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct WriterInstance {
     id: Option<String>,
     claim: FenceClaim,
@@ -2955,23 +2954,30 @@ async fn acquire_writer_fence(
         .with_write_transaction("acquiring canonical_writer_fence lease", move |txn| {
             Box::pin(async move {
                 let mut instance = instance;
-                let before = instance.claim.clone();
-                let term = instance
-                    .claim_fence(&txn, &schema, (&owner, ttl_secs), admitted.is_some())
+                let Some((network, admitted)) = admitted else {
+                    let term = instance
+                        .claim_fence(&txn, &schema, (&owner, ttl_secs), false)
+                        .await?;
+                    return Ok((txn, (term, instance)));
+                };
+                // Stage the claim until the transaction is ready to commit.
+                // A recheck that refuses, or a caller that drops the open
+                // while a statement runs, ends a transaction that never
+                // commits, so its observation describes no write of this
+                // instance. Saving it would bind the next open to a term the
+                // owner may end since.
+                let mut staged = (*instance).clone();
+                let term = staged
+                    .claim_fence(&txn, &schema, (&owner, ttl_secs), true)
                     .await?;
                 // The claim holds the fence row, so every statement here
                 // sees each owner step that took the fence before it.
-                if let Some((network, admitted)) = admitted
-                    && let Err(error) =
-                        canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
-                            .await
-                {
-                    // This transaction never commits, so the observation it
-                    // saved describes no write of this instance. Keeping it
-                    // would bind the next open to a term the owner may end.
-                    instance.claim = before;
-                    return Err(error);
-                }
+                canonical_admission::recheck_writer_in_txn(&txn, &schema, network, admitted)
+                    .await?;
+                verify_required_tables_present_in_txn(&txn, &schema).await?;
+                // Only the commit remains, and its outcome can be lost after
+                // the server applies it, so a retry keeps this observation.
+                *instance = staged;
                 Ok((txn, (term, instance)))
             })
         })

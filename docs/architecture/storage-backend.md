@@ -2302,22 +2302,26 @@ leaves every catalog fact and row unchanged, the writer fence included.
 
 A candidate writer inspects and assesses as `AdmissionRole::Writer` before
 it takes the writer lease or reads any control record. An admitted writer
-only checks that the required tables exist, then claims the fence. The
-preflight reads its own snapshot, so the owner can overtake it. The claim's
-first observation of the fence locks the row `FOR UPDATE`, so it waits for
-an owner transaction that holds the row and observes the term that
-transaction commits. After the claim, the same read-committed transaction
-inspects and assesses again. Relations the claim already locked pass the
-inspection's binding proofs. The claim commits only when that assessment
-opens the writer on exactly the preflight's admission. Each statement reads
-the latest committed state, so an owner transaction that commits between
-two of them can mix two states. A mixed or changed observation, a refusal
-or wait included, rolls the claim back with a retryable
-`SerializationFailure`. The next open assesses the store again and reports
-the typed refusal or wait itself. A rolled-back claim leaves the writer
-instance's saved fence observation as it was before the claim, so a retry
-with the same configuration observes the fence again. Then `open_ready`
-validates the 0.x inventory as the admitted format.
+then claims the fence. The preflight reads its own snapshot, so the owner
+can overtake it. The claim's first observation of the fence locks the row
+`FOR UPDATE`, so it waits for an owner transaction that holds the row and
+observes the term that transaction commits. After the claim, the same
+read-committed transaction inspects and assesses again. Relations the claim
+already locked pass the inspection's binding proofs. The claim commits only
+when that assessment opens the writer on exactly the preflight's admission
+and a later statement of the claim finds every required canonical table.
+Each statement reads the latest committed state, so an owner transaction
+that commits between two of them can mix two states. A mixed or changed
+observation, a refusal or wait included, rolls the claim back with a
+retryable `SerializationFailure`. The next open assesses the store again and
+reports the typed refusal or wait itself. A required table missing in the
+claim's transaction refuses the claim with `AdmissionRefused`. The claim
+keeps its fence observation to itself until only the commit remains, and
+then saves it to the writer instance, because from that point the commit can
+apply without its acknowledgement. A claim that rolls back, or an open its
+caller drops before that point, leaves the saved observation as it was, so a
+retry with the same configuration observes the fence again. Then
+`open_ready` validates the 0.x inventory as the admitted format.
 
 This binds the admission to the fence only when the owner keeps one rule.
 A transaction that records a blocking step or changes the header first

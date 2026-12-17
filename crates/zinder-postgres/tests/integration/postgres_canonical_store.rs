@@ -52,6 +52,7 @@ mod reorg_window_admission;
 mod replay_facts_batch;
 mod replica_admission;
 mod runtime_admission;
+mod runtime_admission_writer;
 mod schema_inspection;
 mod spent_output_record;
 mod stalled_tree_state_verification;
