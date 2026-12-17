@@ -899,13 +899,14 @@ impl SnapshotTable {
 /// A null of the row type of the relation a probe's name leads to, which
 /// `pg_typeof` reports even on the null row an outer join adds.
 ///
-/// A whole-row reference `b` forms the row, detoasting every column and,
+/// A whole-row reference `b.*` forms the row, detoasting every column and,
 /// on PostgreSQL 18, computing every virtual generated column, including
 /// ones inspection never reads. The planner folds the never-taken branch to
 /// a typed null, so the probe names the relation without reading or
-/// computing a column. Like `b`, it needs `SELECT` on every column,
-/// which the table-level `SELECT` grant inspection documents gives.
-const BOUND_ROW: &str = "CASE WHEN false THEN b END";
+/// computing a column. A bare `b` would name a column called `b` before the
+/// alias, so the reference is starred. Like `b.*`, it needs `SELECT` on every
+/// column, which the table-level `SELECT` grant inspection documents gives.
+const BOUND_ROW: &str = "CASE WHEN false THEN b.* END";
 
 /// The statement [`SnapshotTable::confirm_empty`] runs through `qualified`,
 /// with the OIDs of the tables the transaction may hold as `$1`.

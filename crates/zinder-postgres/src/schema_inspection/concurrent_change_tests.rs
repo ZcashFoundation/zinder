@@ -547,6 +547,45 @@ pub(super) async fn server_version(url: &str) -> eyre::Result<i32> {
     Ok(row?.try_get(0)?)
 }
 
+/// A column named `b`, the alias inspection gives each table it reads,
+/// changes no observation.
+///
+/// PostgreSQL resolves a bare `b` to such a column before the table alias,
+/// so a lock check or empty check that named the table's row as `b` would
+/// see the column's type and read every attempt as a change. The fenced
+/// store passes both tables' lock checks, and the empty tables pass the
+/// header's empty check.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_column_named_like_the_read_alias_changes_no_observation() -> eyre::Result<()> {
+    const ALIAS_COLUMNS: &str = "ALTER TABLE @schema@.store_header ADD COLUMN b TEXT;
+        ALTER TABLE @schema@.schema_migrations ADD COLUMN b TEXT;";
+    let admin = database_url()?;
+    let schema = format!("zpg_inspect_alias_{}", std::process::id());
+    let mut failures = Vec::new();
+    for (case, rows) in [("fenced store", FENCED_STORE), ("empty tables", "")] {
+        reset(&admin, &schema).await?;
+        let outcome = async {
+            execute(&admin, &render(&format!("{OWNER_TABLES} {rows}"), &schema)).await?;
+            let (without, _) = inspect_with(&admin, &schema, &[]).await?;
+            execute(&admin, &render(ALIAS_COLUMNS, &schema)).await?;
+            let (with, _) = inspect_with(&admin, &schema, &[]).await?;
+            Ok::<_, eyre::Report>((without?, with))
+        }
+        .await;
+        reset(&admin, &schema).await?;
+        let (without, with) = outcome?;
+        if !matches!(&with, Ok(with) if *with == without) {
+            failures.push(format!("{case}: inspected {with:?}, expected {without:?}"));
+        }
+        if case == "fenced store" {
+            assert_eq!(without, fenced()?, "{case}");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
 /// A required column that PostgreSQL 18 computes on read is never read.
 ///
 /// `SET EXPRESSION AS` on a virtual column keeps the table's storage and its

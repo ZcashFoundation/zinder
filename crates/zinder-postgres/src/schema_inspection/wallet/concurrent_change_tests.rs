@@ -531,6 +531,48 @@ async fn confirming_an_empty_read_never_forms_the_row_it_finds() -> eyre::Result
     .await
 }
 
+/// A column named `b`, the alias inspection gives each table it reads,
+/// changes no inspection.
+///
+/// PostgreSQL resolves a bare `b` to such a column before the table alias.
+/// The serving store passes every table's lock check, and the headerless and
+/// unstarted active generations pass the empty checks of their header and
+/// readiness tables.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_column_named_like_the_read_alias_changes_no_inspection() -> eyre::Result<()> {
+    const ALIAS_COLUMNS: &str = "ALTER TABLE @root@.generation_pointer ADD COLUMN b TEXT;
+        ALTER TABLE @active@.store_header ADD COLUMN b TEXT;
+        ALTER TABLE @active@.wallet_control ADD COLUMN b TEXT;
+        ALTER TABLE @staged@.store_header ADD COLUMN b TEXT;
+        ALTER TABLE @staged@.wallet_control ADD COLUMN b TEXT;";
+    let admin = database_url()?;
+    let root = format!("zpg_wallet_alias_{}", std::process::id());
+    let mut failures = Vec::new();
+    for (case, rows) in [
+        ("serving and building", SERVING_AND_BUILDING),
+        ("headerless active", HEADERLESS_AND_BUILDING),
+        ("unstarted active", UNSTARTED_AND_READY),
+    ] {
+        reset(&admin, &root).await?;
+        let outcome = async {
+            execute(&admin, &render(&format!("{STORE} {rows}"), &root)).await?;
+            let (without, _) = inspect(&admin, &root, &[]).await?;
+            execute(&admin, &render(ALIAS_COLUMNS, &root)).await?;
+            let (with, _) = inspect(&admin, &root, &[]).await?;
+            Ok::<_, eyre::Report>((without?, with))
+        }
+        .await;
+        reset(&admin, &root).await?;
+        let (without, with) = outcome?;
+        if !matches!(&with, Ok(with) if *with == without) {
+            failures.push(format!("{case}: inspected {with:?}, expected {without:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
 /// A generation replaced by one whose values the read cannot convert is read
 /// again.
 ///
@@ -795,6 +837,59 @@ async fn the_empty_check_reads_and_computes_no_column_of_the_row_it_finds() -> e
             "{failed:?}"
         );
     }
+    Ok(())
+}
+
+/// The empty check reports the table's own row type beside a column named
+/// `b`, the alias it gives the table, whether or not it finds a row.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn the_empty_check_names_the_row_type_beside_a_column_named_like_its_alias()
+-> eyre::Result<()> {
+    let admin = database_url()?;
+    let schema = format!("zpg_wallet_alias_check_{}", std::process::id());
+    let qualified = format!("\"{schema}\".wallet_control");
+    let statement = empty_check_statement(&qualified);
+    let (client, connection) = tokio_postgres::connect(&admin, NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let run = async {
+        client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE;
+                 CREATE SCHEMA {schema};
+                 CREATE TABLE {qualified} (id SMALLINT, build_state SMALLINT, b TEXT);"
+            ))
+            .await?;
+        let catalog = client
+            .query_one(
+                "SELECT c.oid, c.reltype FROM pg_class c WHERE c.oid = $1::text::regclass",
+                &[&qualified],
+            )
+            .await?;
+        let (table, row_type): (u32, u32) = (catalog.try_get(0)?, catalog.try_get(1)?);
+        let bound: &[u32] = &[table];
+        let mut checked = Vec::new();
+        for fill in ["", "INSERT INTO @table@ VALUES (1, 2, 'b');"] {
+            client
+                .batch_execute(&fill.replace("@table@", &qualified))
+                .await?;
+            let probe = client.query_one(&statement, &[&bound]).await?;
+            checked.push((
+                probe.try_get::<_, u32>(0)?,
+                probe.try_get::<_, Option<u32>>(1)?,
+            ));
+        }
+        Ok::<_, eyre::Report>((table, row_type, checked))
+    }
+    .await;
+    let dropped = client
+        .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .await;
+    drop(client);
+    driver.await??;
+    let (table, row_type, checked) = run?;
+    dropped?;
+    assert_eq!(checked, [(row_type, None), (row_type, Some(table))]);
     Ok(())
 }
 
