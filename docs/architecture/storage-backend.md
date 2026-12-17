@@ -7,8 +7,10 @@ contributors and for operators who size or recover a deployment.
 
 Each store has one writer process, which opens it as the RocksDB primary.
 Every other process opens it read-only as a RocksDB secondary on the same
-filesystem. Stores never upgrade themselves in place: a store whose identity
-or layout does not match the binary is refused, and you rebuild it.
+filesystem. A canonical store at an older schema upgrades in place when the
+binary has the [schema steps](#running-a-schema-step) for it. Any other store
+whose identity or layout does not match the binary is refused, and you
+rebuild it.
 [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) records the
 two topologies: `rocksdb` on one host, and `postgres`, which keeps the
 canonical catalog (`canonical_settled_segment`), live tail, and active mempool
