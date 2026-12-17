@@ -162,9 +162,11 @@ fn an_unfinished_stopped_stage_is_replaced_through_each_engines_actor() -> TestR
             );
             assert_eq!(
                 context
-                    .assess(owner_view.with_staged_source_evidence(level_with_active(
-                        SourceBinding::Matches
-                    )?))
+                    .assess(
+                        owner_view.with_staged_source_evidence(level_with_active(
+                            SourceBinding::Matches
+                        )?)
+                    )
                     .disposition(AdmissionRole::Writer),
                 Disposition::Perform(SchemaWork::RebuildDerived(staged)),
                 "{label}: a healthy stage resumes"
@@ -266,7 +268,8 @@ fn an_older_binary_is_blocked_on_replacing_a_stopped_stage() -> TestResult {
     assert!(
         document.contains(r#""staged_standing":"replay_stopped","#)
             && document.contains(r#""outcome":"blocked","#)
-            && document.contains(r#""work":"replace_derived","target":{"schema":3,"compat_floor":2},"#),
+            && document
+                .contains(r#""work":"replace_derived","target":{"schema":3,"compat_floor":2},"#),
         "{document}"
     );
     Ok(())

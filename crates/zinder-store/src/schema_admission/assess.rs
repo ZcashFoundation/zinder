@@ -1949,9 +1949,13 @@ pub enum RefusalReason {
         /// The smallest binary schema the store admits.
         minimum_schema: SchemaVersion,
     },
-    /// The store is older than the binary and this binary has no steps from
-    /// its schema.
-    #[error("MIGRATION_REQUIRED: no steps from schema {from} to {to}")]
+    /// The store is older than the binary and this binary has no admissible
+    /// upgrade path from it: no declared steps lead from the store's schema,
+    /// or the first of them would lower the store's floor or change it
+    /// while online.
+    #[error(
+        "MIGRATION_REQUIRED: no admissible upgrade path from schema {from} to {to}: a step is missing, or the first step would lower the store's floor or change it while online"
+    )]
     MigrationRequired {
         /// The store's schema.
         from: SchemaVersion,
