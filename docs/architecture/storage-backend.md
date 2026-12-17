@@ -1661,7 +1661,13 @@ Inspection classifies the schema in this order:
    inheriting or partition child, lacks a header column or has a virtual
    one, or holds zero or two rows.
 5. A header row that fails `StoreHeader::from_postgres_row` is
-   `InvalidHeader` with its first defect.
+   `DefectiveHeader`, built by `StoreContents::from_postgres_header_row`,
+   with its first defect and the identity and network it names on their
+   own. A null text column reads as an empty name and a null number as
+   schema 0, so a null is a defect, never a known value. Inspection reads
+   no journal behind it, and the decision refuses one that names another
+   lineage or network with `check_store_path` before it looks at the
+   defect.
 6. A valid header is reported as `Header`, whatever its identity. The
    decision then refuses a derived or foreign-network header with
    `check_store_path` before it reads any journal. A derived header reports

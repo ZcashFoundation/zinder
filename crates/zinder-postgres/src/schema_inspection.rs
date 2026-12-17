@@ -870,17 +870,15 @@ async fn read_header(
     let Some((identity, network, schema_version, compat_floor)) = header_fields(row) else {
         return Ok(StoreContents::Unrecognized);
     };
-    Ok(
-        match StoreHeader::from_postgres_row(
-            identity.as_deref().unwrap_or_default(),
-            network.as_deref().unwrap_or_default(),
-            schema_version.unwrap_or_default(),
-            compat_floor.unwrap_or_default(),
-        ) {
-            Ok(header) => StoreContents::Header(header),
-            Err(defect) => StoreContents::InvalidHeader { defect },
-        },
-    )
+    // A null reads as an empty name or as schema 0, so it is a defect, and
+    // a defective row keeps the identity and network it names on their own:
+    // the decision refuses a foreign one as foreign before the defect.
+    Ok(StoreContents::from_postgres_header_row(
+        identity.as_deref().unwrap_or_default(),
+        network.as_deref().unwrap_or_default(),
+        schema_version.unwrap_or_default(),
+        compat_floor.unwrap_or_default(),
+    ))
 }
 
 type HeaderFields = (Option<String>, Option<String>, Option<i32>, Option<i32>);
