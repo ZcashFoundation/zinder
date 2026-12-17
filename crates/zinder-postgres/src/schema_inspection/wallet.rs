@@ -97,7 +97,7 @@ const REQUEST_TRIGGERS: [RebuildTrigger; 4] = [
 /// Only those that require a fresh generation yield a request
 /// ([`ReplacementRequest::for_staged_source`]), and only for a target whose
 /// store can report the standing ([`records_standing`]).
-const REQUEST_STANDINGS: [SourceStanding; 13] = [
+const REQUEST_STANDINGS: [SourceStanding; 14] = [
     SourceStanding::Unknown,
     SourceStanding::Current,
     SourceStanding::BehindActive,
@@ -106,6 +106,7 @@ const REQUEST_STANDINGS: [SourceStanding; 13] = [
     SourceStanding::CursorExhausted,
     SourceStanding::FenceDiverged,
     SourceStanding::FenceReorganized,
+    SourceStanding::TransitionUnfinished,
     SourceStanding::ReplayStopped,
     SourceStanding::ReplayContractDiffers,
     SourceStanding::LineageDiffers,
@@ -1156,7 +1157,7 @@ mod tests {
         let mut cases = partial_requests();
         cases.extend(unrepresentable_requests());
         cases.extend(unreported_standings());
-        assert_eq!(cases.len(), 8 + 14 + 5 + 2);
+        assert_eq!(cases.len(), 8 + 15 + 5 + 2);
         for (case, fields) in cases {
             assert_eq!(decoded_request(fields).map(|_| ()), Err(()), "{case}");
         }
