@@ -6,6 +6,8 @@ use std::{
 };
 
 use thiserror::Error;
+
+use crate::{NetworkUpgradeScheduleIdentity, WriterAttestation};
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
@@ -53,7 +55,7 @@ pub struct AdmittedIngestControl {
     network_name: &'static str,
     /// The writer's latest freshness attestation, as its last `WriterStatus`
     /// carried it, shared by every clone.
-    writer_freshness: Arc<parking_lot::Mutex<Option<ChainFreshness>>>,
+    writer_freshness: Arc<parking_lot::Mutex<Option<WriterAttestation>>>,
 }
 
 impl std::fmt::Debug for AdmittedIngestControl {
@@ -130,31 +132,61 @@ impl AdmittedIngestControl {
     /// reads as an age of zero.
     #[must_use]
     pub fn writer_freshness(&self) -> ChainFreshness {
-        let Some(mut freshness) = *self.writer_freshness.lock() else {
-            return ChainFreshness::unknown();
+        self.writer_attestation().freshness
+    }
+
+    /// Returns the writer's latest attestation, aged as
+    /// [`Self::writer_freshness`] ages it, with the schedule the same
+    /// `WriterStatus` response reported.
+    #[must_use]
+    pub fn writer_attestation(&self) -> WriterAttestation {
+        let Some(mut attestation) = *self.writer_freshness.lock() else {
+            return WriterAttestation::unknown();
         };
-        freshness.age = freshness.observed_at.map(|observed_at| {
+        attestation.freshness.age = attestation.freshness.observed_at.map(|observed_at| {
             SystemTime::now()
                 .duration_since(observed_at)
                 .unwrap_or(Duration::ZERO)
         });
-        freshness
+        attestation
     }
 
-    /// Records the attestation a `WriterStatus` response carried. A response
-    /// without one, from a writer that has not observed its node yet, keeps
-    /// the last attestation, which ages on its own.
+    /// Records the attestation a `WriterStatus` response carried.
+    ///
+    /// A response without a usable attestation, from a writer that has not
+    /// observed its node yet, keeps the last one, which ages on its own, only
+    /// while the writer still reports the schedule that attestation was made
+    /// with. A writer that reports another revision or table, such as one
+    /// restarted onto a revised schedule or a rebuilt store, has superseded
+    /// it, so the reader forgets it rather than let it vouch for the older
+    /// table.
     fn record_writer_freshness(&self, writer_status: &WriterStatusResponse) {
-        let Some(message) = writer_status.freshness.as_ref() else {
-            return;
-        };
-        match decode_chain_freshness(message) {
-            Ok(freshness) if freshness.observed_at.is_some() => {
-                *self.writer_freshness.lock() = Some(freshness);
+        let schedule = NetworkUpgradeScheduleIdentity::from_writer_status(
+            writer_status.network_upgrade_schedule_revision,
+            &writer_status.network_upgrade_schedule_fingerprint,
+        );
+        let observed = writer_status.freshness.as_ref().and_then(|message| {
+            match decode_chain_freshness(message) {
+                Ok(freshness) if freshness.observed_at.is_some() => Some(freshness),
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::debug!(%error, "ignored a malformed writer freshness attestation");
+                    None
+                }
             }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::debug!(%error, "ignored a malformed writer freshness attestation");
+        });
+        let mut cached = self.writer_freshness.lock();
+        match observed {
+            Some(freshness) => {
+                *cached = Some(WriterAttestation {
+                    freshness,
+                    network_upgrade_schedule: schedule,
+                });
+            }
+            None => {
+                if cached.is_some_and(|last| last.network_upgrade_schedule != schedule) {
+                    *cached = None;
+                }
             }
         }
     }
@@ -803,6 +835,95 @@ mod tests {
         assert_eq!(reason_of(&untyped_miss), None);
     }
 
+    fn current_attestation_message() -> chain::ChainFreshness {
+        zinder_proto::wire::chain_freshness_message(&zinder_core::ChainFreshness::observed(
+            zinder_core::ChainFreshnessState::Current,
+            std::time::SystemTime::now(),
+            Duration::ZERO,
+            Some(zinder_core::BlockId::new(
+                zinder_core::BlockHeight::new(3),
+                zinder_core::BlockHash::from_bytes([3; 32]),
+            )),
+            zinder_core::UpstreamHeights::default(),
+        ))
+    }
+
+    /// A writer that reports another schedule without a usable attestation,
+    /// absent or malformed, has superseded the one the reader kept.
+    ///
+    /// The schedule may differ by revision or, after a rebuilt store, only by
+    /// table at the same revision. The kept attestation then vouches for
+    /// nothing.
+    #[tokio::test]
+    async fn a_new_schedule_revision_without_an_attestation_forgets_the_last_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut malformed = current_attestation_message();
+        if let Some(block) = malformed.confirmed_block.as_mut() {
+            block.block_hash = "not-a-hash".to_owned();
+        }
+        let cases = [(5, [5; 32]), (4, [9; 32])]
+            .into_iter()
+            .flat_map(|next| [(next, None), (next, Some(malformed.clone()))]);
+        for (next, unusable) in cases {
+            let fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+            let admitted =
+                AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest)
+                    .await?;
+            fixture.set_freshness(Some(current_attestation_message()));
+            fixture.set_network_upgrade_schedule(Some((4, [4; 32])));
+            admitted.probe_health().await?;
+            let kept = admitted.writer_attestation();
+            assert_eq!(
+                kept.freshness.state,
+                zinder_core::ChainFreshnessState::Current
+            );
+            assert_eq!(
+                kept.network_upgrade_schedule,
+                crate::NetworkUpgradeScheduleIdentity::from_writer_status(Some(4), &[4; 32])
+            );
+
+            fixture.set_freshness(unusable);
+            fixture.set_network_upgrade_schedule(Some(next));
+            admitted.probe_health().await?;
+            let forgotten = admitted.writer_attestation();
+            assert_eq!(forgotten, crate::WriterAttestation::unknown());
+            assert_eq!(
+                forgotten
+                    .for_network_upgrade_schedule(kept.network_upgrade_schedule)
+                    .confirmed_block,
+                None
+            );
+            fixture.shutdown().await?;
+        }
+        Ok(())
+    }
+
+    /// A writer still on the same schedule revision that has not observed its
+    /// node keeps the reader's last attestation, which ages on its own.
+    #[tokio::test]
+    async fn the_same_schedule_revision_without_an_attestation_keeps_the_last_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        let admitted =
+            AdmittedIngestControl::connect(fixture.endpoint(), None, Network::ZcashRegtest).await?;
+        fixture.set_freshness(Some(current_attestation_message()));
+        fixture.set_network_upgrade_schedule(Some((4, [4; 32])));
+        admitted.probe_health().await?;
+        fixture.set_freshness(None);
+        admitted.probe_health().await?;
+        let kept = admitted.writer_attestation();
+        assert_eq!(
+            kept.freshness.state,
+            zinder_core::ChainFreshnessState::Current
+        );
+        assert_eq!(
+            kept.network_upgrade_schedule,
+            crate::NetworkUpgradeScheduleIdentity::from_writer_status(Some(4), &[4; 32])
+        );
+        fixture.shutdown().await?;
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stalled_health_handler_is_bounded_by_the_internal_request_timeout()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -880,6 +1001,8 @@ mod tests {
             upstream_not_ready: None,
             reorg_window_exceeded: None,
             freshness: None,
+            network_upgrade_schedule_revision: None,
+            network_upgrade_schedule_fingerprint: Vec::new(),
         }
     }
 

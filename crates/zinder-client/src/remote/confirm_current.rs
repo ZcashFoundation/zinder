@@ -275,7 +275,7 @@ fn attestation_deadline(freshness: ChainFreshness, sent_at: Instant) -> Option<I
 
 /// The writer attestation a chain view carries. A server that predates
 /// freshness sends none, which attests nothing.
-fn chain_view_freshness(
+pub(super) fn chain_view_freshness(
     chain_view: Option<&chain::ChainView>,
 ) -> Result<ChainFreshness, IndexerError> {
     chain_view.and_then(|view| view.freshness.as_ref()).map_or(

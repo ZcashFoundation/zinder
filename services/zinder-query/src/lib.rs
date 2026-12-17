@@ -63,6 +63,7 @@ mod tree_state_replay_limit;
 mod wallet_serving_pair;
 mod wallet_serving_pair_publisher;
 mod wallet_serving_query;
+mod writer_attestation;
 
 pub use broadcast_byte_budget::BROADCAST_BYTE_BUDGET;
 pub use data_coverage::{
@@ -142,6 +143,7 @@ pub use wallet_serving_pair_publisher::{
     spawn_wallet_ingest_control_readiness_probe,
 };
 pub use wallet_serving_query::WalletServingQuery;
+pub use writer_attestation::{NetworkUpgradeScheduleIdentity, WriterAttestation};
 pub use zinder_store::{
     EncodedCompactBlockLink as CanonicalEncodedCompactBlockLink,
     EncodedCompactBlockOutput as CanonicalEncodedCompactBlockOutput,
@@ -258,7 +260,19 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 
     /// Returns the network-upgrade activation table the canonical writer
-    /// admitted with the current serving pair.
+    /// admitted with the current serving pair, and that pair's chain epoch.
+    ///
+    /// Both come from one pair, so a client decides whether each upgrade is
+    /// active at the epoch's visible tip without a second read.
+    async fn network_upgrade_schedule(&self) -> Result<NetworkUpgradeSchedule, QueryError>;
+
+    /// Returns the network-upgrade activation table the canonical writer
+    /// admitted with the current serving pair, without its epoch.
+    ///
+    /// The table names no epoch, so an implementation reads it without
+    /// keeping the pair readable for pins, unlike
+    /// [`Self::network_upgrade_schedule`]. There is no default: a wrapper
+    /// delegates both methods, so it keeps the wrapped query's retention.
     async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
 
     /// Reads the visible-tip block identity.
@@ -1046,6 +1060,20 @@ pub struct VisibleTipBlock {
     pub height: BlockHeight,
     /// Visible-tip block hash.
     pub block_hash: zinder_core::BlockHash,
+}
+
+/// The writer-admitted network-upgrade activation table and the chain epoch
+/// of the serving pair it was read from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NetworkUpgradeSchedule {
+    /// The admitted schedule the serving pair holds, or `None` when its
+    /// reader exposes none. A writer attestation speaks for this answer only
+    /// when it was made with the same revision of the same table.
+    pub schedule_identity: Option<NetworkUpgradeScheduleIdentity>,
+    /// Chain epoch of the pair that answered.
+    pub chain_epoch: ChainEpoch,
+    /// Activation table the canonical writer admitted with that pair.
+    pub activations: NetworkUpgradeActivations,
 }
 
 /// The visible tip and the Unix time in its header, read from one pair for a

@@ -54,13 +54,13 @@ use zinder_testkit::{
 use zinder_store::{SpentOutputResolver, next_spent_output_run_range};
 
 use super::{
-    ReaderHarness, ReplacedFence, WalletReaderHarness,
+    ReaderHarness, ReplacedFence, ScheduleRevisionHarness, WalletReaderHarness,
     follow_blocks::{
         FollowEndpoint, FollowHarness, WriterAttestation, canonical_only_pair, pin_retention,
     },
     follow_blocks_conformance,
     rocksdb::RocksDbReaderHarness,
-    shared_reader_conformance, spent_output_conformance,
+    schedule_revision_conformance, shared_reader_conformance, spent_output_conformance,
     spent_outputs::SpentOutputHarness,
     store_lineage_conformance, wallet_reader_conformance,
 };
@@ -613,6 +613,9 @@ impl WriterAttestation for PostgresWriterFreshnessPublisher {
         ensure!(published, "the writer's lease refused its attestation");
         Ok(())
     }
+
+    /// The store reports the schedule it holds with each attestation read.
+    fn report_schedule(&self, _schedule: Option<zinder_query::NetworkUpgradeScheduleIdentity>) {}
 }
 
 impl FollowHarness for PostgresReaderHarness {
@@ -836,6 +839,22 @@ shared_reader_conformance!(
     #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
     PostgresReaderHarness
 );
+
+impl ScheduleRevisionHarness for PostgresReaderHarness {
+    fn admit_upgrade_schedule(
+        &mut self,
+        activations: &NetworkUpgradeActivations,
+    ) -> eyre::Result<()> {
+        self.admit_network_upgrade_schedule(activations)
+    }
+}
+
+mod schedule_revision_cases {
+    super::schedule_revision_conformance!(
+        #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+        super::PostgresReaderHarness
+    );
+}
 
 mod store_lineage_cases {
     super::store_lineage_conformance!(
