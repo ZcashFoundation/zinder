@@ -23,18 +23,31 @@
 //! the read instead of changing the observation. Both settings end with the
 //! transaction.
 //!
-//! `TRUNCATE`, table-rewriting `ALTER TABLE`, and a table renamed away and
-//! replaced under its name are not MVCC-safe: the read resolves the name and
-//! storage as they are now, so a snapshot taken before the change commits
-//! reads an empty table. The table names are only known from the snapshot's
-//! catalogs, so inspection records each metadata table's OID and storage in
-//! the snapshot, and immediately before reading a table takes an
-//! `ACCESS SHARE` lock on it and confirms that its name still resolves to
-//! that OID with that storage. A table that changed fails the attempt with a
-//! retryable serialization failure, never an empty ledger.
+//! DDL is not MVCC-safe: a statement resolves schema, table, and column
+//! names against the current catalog and reads the storage there now, so a
+//! snapshot taken before a `TRUNCATE`, a rewriting or renaming
+//! `ALTER TABLE`, or a renamed schema commits could read an empty table, a
+//! replacement table, or another column under the snapshot's name. The table
+//! names are only known from the snapshot's catalogs, so inspection records
+//! each metadata table's OID, storage, and column numbers and types in the
+//! snapshot. Immediately before reading a table it takes an `ACCESS SHARE`
+//! lock on it, which freezes its storage and columns, and confirms against
+//! the current catalog that the name leads to that OID with that storage and
+//! those columns. After the read, the transaction must hold relation locks
+//! only on the tables it has confirmed and on catalogs, which proves that the
+//! read's own name lookup found the same table, even when it returned no row.
+//! A change fails the attempt with a retryable serialization failure, never
+//! an empty ledger or a mixed observation, and so does a schema the snapshot
+//! lists that was dropped or renamed since, never a denied grant.
+//!
+//! Each lock is taken on its own, header first, and held until the
+//! transaction ends. A transaction that holds `ACCESS EXCLUSIVE` on a table
+//! inspection locks later while it waits for one inspection already holds
+//! can deadlock with it. PostgreSQL cancels one of them with `40P01`
+//! (`deadlock_detected`), which inspection returns, never retries.
 
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::{FromSql, Type};
+use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Row, Transaction};
 use zinder_store::schema_admission::{
     JournalState, MigrationJournal, RebuildState, SchemaSupport, SchemaVersion, StepProgress,
@@ -88,6 +101,11 @@ const PRE_BASELINE_COLUMNS: &[(&str, &str)] = &[
     ("network", "text"),
 ];
 
+/// PostgreSQL's `FirstNormalObjectId`: every catalog, catalog index and
+/// TOAST table, and system view has a lower OID, and every user relation a
+/// higher one, even after OID wraparound.
+const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
+
 /// The longest header text inspection reads. Every known identity and network
 /// name is shorter, so a longer value still decodes as unknown.
 const HEADER_TEXT_LIMIT: i32 = 64;
@@ -110,11 +128,13 @@ pub fn canonical_schema_support() -> SchemaSupport {
 /// database cannot be read, including a role that lacks `USAGE` on an
 /// existing schema, `SELECT` on the header table, or `SELECT` on the ledger
 /// table beside a canonical header, or that row-level security on a table it
-/// reads applies to. A metadata table dropped, replaced, or rewritten after
-/// the snapshot is retried once with a fresh snapshot when the read budget
-/// allows; a second change returns
-/// [`PostgresStoreError::SerializationFailure`]. These are never reported as
-/// an observation; the caller retries or stops.
+/// reads applies to. A metadata table dropped, replaced, rewritten, or with
+/// a column renamed or retyped after the snapshot, or whose schema was
+/// dropped or renamed, is retried once with a fresh snapshot when the read
+/// budget allows; a second change returns
+/// [`PostgresStoreError::SerializationFailure`]. A deadlock with another
+/// transaction's locks returns SQLSTATE `40P01` and is not retried. These
+/// are never reported as an observation; the caller retries or stops.
 pub async fn inspect_canonical_store(
     pool_config: &PostgresPoolConfig,
 ) -> Result<StoreObservation, PostgresStoreError> {
@@ -160,21 +180,9 @@ async fn observe(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<StoreObservation, PostgresStoreError> {
+    checkpoint("attempt").await;
     let census = Census::read(txn, schema).await?;
-    if !census.namespace_exists {
-        return Ok(StoreObservation::new(StoreContents::Empty));
-    }
-    // The catalogs list a schema's objects to any role, but only a role that
-    // can use the schema may classify it; otherwise a missing grant would
-    // become an empty, pre-baseline, or unrecognized observation.
-    if !census.usage_granted {
-        return Err(PostgresStoreError::Sql {
-            operation: OPERATION,
-            code: Some(SqlState::INSUFFICIENT_PRIVILEGE.code().to_owned()),
-            detail: format!("permission denied for schema {schema}"),
-        });
-    }
-    if !census.holds_objects {
+    if !census.namespace_exists || !census.holds_objects {
         return Ok(StoreObservation::new(StoreContents::Empty));
     }
     // A relation of any kind under a 1.x metadata name marks a v1 store, so
@@ -183,8 +191,16 @@ async fn observe(
         let contents = if census.ledger.is_some() {
             // A v1 store without its header table is incomplete.
             StoreContents::Unrecognized
-        } else if census.pre_baseline.is_some_and(Relation::is_table)
-            && has_columns(txn, schema, PRE_BASELINE_TABLE, PRE_BASELINE_COLUMNS).await?
+        } else if let Some(pre_baseline) = census.pre_baseline.filter(|table| table.is_table())
+            && SnapshotTable::find(
+                txn,
+                schema,
+                PRE_BASELINE_TABLE,
+                pre_baseline,
+                PRE_BASELINE_COLUMNS,
+            )
+            .await?
+            .is_some()
         {
             StoreContents::PreBaseline
         } else {
@@ -193,18 +209,20 @@ async fn observe(
         return Ok(StoreObservation::new(contents));
     };
     // A v1 store without a readable header table is incomplete.
-    if !header_table.is_readable_table()
-        || !has_columns(txn, schema, HEADER_TABLE, HEADER_COLUMNS).await?
-    {
+    let header_table = if header_table.is_readable_table() {
+        SnapshotTable::find(txn, schema, HEADER_TABLE, header_table, HEADER_COLUMNS).await?
+    } else {
+        None
+    };
+    let Some(header_table) = header_table else {
         return Ok(StoreObservation::new(StoreContents::Unrecognized));
-    }
-    lock_unchanged(txn, schema, HEADER_TABLE, header_table).await?;
-    let contents = read_header(txn, schema).await?;
+    };
+    let contents = read_header(txn, &header_table).await?;
     let StoreContents::Header(header) = contents else {
         return Ok(StoreObservation::new(contents));
     };
     let journal = if header.identity() == StoreIdentity::Canonical {
-        read_canonical_ledger(txn, schema, ledger_table, header).await?
+        read_canonical_ledger(txn, schema, &header_table, ledger_table, header).await?
     } else if ledger_table.is_some() {
         // Only the canonical store keeps a ledger. The decision refuses the
         // identity before it looks at any journal; a ledger beside a derived
@@ -219,7 +237,8 @@ async fn observe(
 }
 
 /// Reads the ledger of a store whose header is canonical, locking it only
-/// now, immediately before the read.
+/// now, immediately before the read, and after the header, which stays
+/// locked.
 ///
 /// A canonical header without a readable ledger cannot show that no step is
 /// unfinished. Reporting the journal as unreadable keeps the identity and
@@ -227,73 +246,293 @@ async fn observe(
 async fn read_canonical_ledger(
     txn: &Transaction<'_>,
     schema: &str,
+    header_table: &SnapshotTable,
     ledger: Option<Relation>,
     header: StoreHeader,
 ) -> Result<JournalState, PostgresStoreError> {
-    let Some(ledger) = ledger.filter(|ledger| ledger.is_readable_table()) else {
+    let ledger = match ledger.filter(|ledger| ledger.is_readable_table()) {
+        Some(ledger) => {
+            SnapshotTable::find(txn, schema, LEDGER_TABLE, ledger, LEDGER_COLUMNS).await?
+        }
+        None => None,
+    };
+    let Some(ledger) = ledger else {
         return Ok(JournalState::Unreadable);
     };
-    if !has_columns(txn, schema, LEDGER_TABLE, LEDGER_COLUMNS).await? {
-        return Ok(JournalState::Unreadable);
-    }
-    lock_unchanged(txn, schema, LEDGER_TABLE, ledger).await?;
-    read_ledger(txn, schema, header).await
+    read_ledger(txn, &ledger, header_table, header).await
 }
 
-/// Locks one metadata table inspection is about to read and proves that the
-/// table its name resolves to now is the one the snapshot found, with the
-/// same storage.
-///
-/// The snapshot's catalogs give the table's identity and storage as the
-/// snapshot sees them. `ACCESS SHARE` waits for any `TRUNCATE`, rewriting
-/// `ALTER TABLE`, rename, or drop holding the table to finish and then blocks
-/// new ones until the transaction ends. `to_regclass` and
-/// `pg_relation_filenode` read the current catalog rather than the snapshot,
-/// so the name must still resolve to the snapshot's OID, and that relation
-/// must still have the snapshot's storage. A table renamed away and replaced
-/// keeps its OID and storage but no longer owns the name the read uses; a
-/// truncated or rewritten one keeps its name and OID but not its storage.
-/// Either way the read would see rows other than the snapshot's. The lock
-/// needs only the `SELECT` grant the read needs anyway, and is allowed in a
-/// read-only transaction.
-async fn lock_unchanged(
-    txn: &Transaction<'_>,
-    schema: &str,
-    name: &str,
+/// A metadata table inspection reads, as the snapshot's catalogs record it.
+struct SnapshotTable {
+    name: &'static str,
+    /// The schema-qualified name every statement uses for the table.
+    qualified: String,
     relation: Relation,
-) -> Result<(), PostgresStoreError> {
-    let qualified = format!("\"{schema}\".{name}");
-    txn.batch_execute(&format!("LOCK TABLE ONLY {qualified} IN ACCESS SHARE MODE"))
+    /// The columns inspection reads, by name and catalog type.
+    columns: &'static [(&'static str, &'static str)],
+    /// Each of those columns' `attnum`, in the same order.
+    attnums: Vec<i16>,
+    /// Each of those columns' type OID, in the same order.
+    type_oids: Vec<u32>,
+}
+
+impl SnapshotTable {
+    /// The snapshot's record of `relation`, or `None` when it lacks one of
+    /// `columns`. Added columns are ignored.
+    async fn find(
+        txn: &Transaction<'_>,
+        schema: &str,
+        name: &'static str,
+        relation: Relation,
+        columns: &'static [(&'static str, &'static str)],
+    ) -> Result<Option<Self>, PostgresStoreError> {
+        let rows = txn
+            .query_typed(
+                "SELECT a.attname::text, format_type(a.atttypid, NULL), a.attnum, a.atttypid \
+                 FROM pg_attribute a \
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped",
+                &[(&relation.oid, Type::OID)],
+            )
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let mut found = Vec::with_capacity(rows.len());
+        for row in &rows {
+            found.push((
+                catalog_field::<String>(row, 0)?,
+                catalog_field::<String>(row, 1)?,
+                catalog_field::<i16>(row, 2)?,
+                catalog_field::<u32>(row, 3)?,
+            ));
+        }
+        let mut table = Self {
+            name,
+            qualified: format!("\"{schema}\".{name}"),
+            relation,
+            columns,
+            attnums: Vec::with_capacity(columns.len()),
+            type_oids: Vec::with_capacity(columns.len()),
+        };
+        for (column, kind) in columns {
+            let Some((_, _, attnum, type_oid)) = found
+                .iter()
+                .find(|(found_name, found_kind, ..)| found_name == column && found_kind == kind)
+            else {
+                return Ok(None);
+            };
+            table.attnums.push(*attnum);
+            table.type_oids.push(*type_oid);
+        }
+        Ok(Some(table))
+    }
+
+    /// Locks the table and reads it with `statement`, which names the table
+    /// as [`Self::qualified`] and reads only [`Self::columns`].
+    ///
+    /// `bound` holds every metadata table this transaction has read, this
+    /// one included. The statement resolves the table's name again, so after
+    /// it runs the transaction must still hold locks only on those tables and
+    /// on catalogs: a name that led to any other relation, even one that
+    /// returned no rows or that the name has since led back from, locked it.
+    async fn read(
+        &self,
+        txn: &Transaction<'_>,
+        bound: &[u32],
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        self.lock_unchanged(txn, bound).await?;
+        checkpoint(self.name).await;
+        let rows = txn
+            .query_typed(statement, params)
+            .await
+            .map_err(|error| self.lookup_error(&error))?;
+        let confirmed = txn
+            .query_typed_one(
+                &format!("SELECT {}", locks_only_on("$1")),
+                &[(&bound, Type::OID_ARRAY)],
+            )
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        if catalog_field::<bool>(&confirmed, 0)? {
+            Ok(rows)
+        } else {
+            Err(changed_after_snapshot(&self.qualified))
+        }
+    }
+
+    /// Locks the table and proves that its name still leads to the
+    /// snapshot's table, with the snapshot's storage and columns.
+    ///
+    /// The snapshot's catalogs give the table's identity, storage, and
+    /// columns as the snapshot sees them, but a statement resolves names
+    /// against the current catalog. `ACCESS SHARE` waits for any
+    /// `TRUNCATE`, `ALTER TABLE`, rename, or drop holding the table to finish
+    /// and then blocks new ones until the transaction ends, so once it is
+    /// held the table's storage and columns cannot change. The check then
+    /// compares the current catalog with the snapshot:
+    ///
+    /// - The name resolves to the snapshot's OID, and that relation keeps
+    ///   the snapshot's storage. A table renamed away and replaced keeps its
+    ///   OID and storage but no longer owns the name; a truncated or
+    ///   rewritten one keeps its name and OID but not its storage.
+    /// - Each column the snapshot found keeps its name at its `attnum`, and
+    ///   the name resolves to the snapshot's type. A column renamed or
+    ///   retyped without a rewrite keeps the table's storage, and the read
+    ///   would otherwise take another column's values under the name.
+    /// - The transaction holds locks only on the tables in `bound` and on
+    ///   catalogs, so the lock itself, which resolved the name too, locked
+    ///   this table and no other.
+    ///
+    /// Each lock is taken on its own, in read order, and held until the
+    /// transaction ends. The lock needs only the `SELECT` grant the read
+    /// needs anyway, and is allowed in a read-only transaction.
+    async fn lock_unchanged(
+        &self,
+        txn: &Transaction<'_>,
+        bound: &[u32],
+    ) -> Result<(), PostgresStoreError> {
+        txn.batch_execute(&format!(
+            "LOCK TABLE ONLY {} IN ACCESS SHARE MODE",
+            self.qualified
+        ))
         .await
-        .map_err(|error| {
-            if error.code() == Some(&SqlState::UNDEFINED_TABLE) {
-                changed_after_snapshot(&qualified)
-            } else {
-                PostgresStoreError::sql(OPERATION, &error)
-            }
-        })?;
-    let current = txn
-        .query_typed_one(
-            "SELECT to_regclass($1)::oid, pg_relation_filenode($2)",
-            &[(&qualified, Type::TEXT), (&relation.oid, Type::OID)],
-        )
-        .await
-        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-    let resolves = catalog_field::<Option<u32>>(&current, 0)? == Some(relation.oid);
-    let unchanged = catalog_field::<Option<u32>>(&current, 1)? == Some(relation.filenode);
-    if resolves && unchanged {
-        Ok(())
-    } else {
-        Err(changed_after_snapshot(&qualified))
+        .map_err(|error| self.lookup_error(&error))?;
+        let probes = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| format!("b.{name} AS c{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let probed_types = (0..self.columns.len())
+            .map(|index| format!("pg_typeof(o.c{index})::oid"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // `pg_identify_object_as_address` reads the current catalog, and
+        // `pg_typeof` gives the type the name resolves to now; the probe
+        // subquery reads no row.
+        let current = txn
+            .query_typed_one(
+                &format!(
+                    "SELECT to_regclass($1)::oid, pg_relation_filenode($2), ARRAY[{probed_types}], \
+                            ARRAY(SELECT (pg_identify_object_as_address( \
+                                           'pg_class'::regclass, $2, u.attnum)).object_names[3] \
+                                  FROM unnest($3::int2[]) WITH ORDINALITY AS u (attnum, ord) \
+                                  ORDER BY u.ord), \
+                            {} \
+                     FROM (VALUES (1)) AS one (unit) \
+                     LEFT JOIN (SELECT {probes} FROM ONLY {} AS b LIMIT 0) AS o ON true",
+                    locks_only_on("$4"),
+                    self.qualified,
+                ),
+                &[
+                    (&self.qualified, Type::TEXT),
+                    (&self.relation.oid, Type::OID),
+                    (&self.attnums, Type::INT2_ARRAY),
+                    (&bound, Type::OID_ARRAY),
+                ],
+            )
+            .await
+            .map_err(|error| self.lookup_error(&error))?;
+        let resolves = catalog_field::<Option<u32>>(&current, 0)? == Some(self.relation.oid);
+        let unchanged = catalog_field::<Option<u32>>(&current, 1)? == Some(self.relation.filenode);
+        let types_match = catalog_field::<Vec<u32>>(&current, 2)? == self.type_oids;
+        let names_match = catalog_field::<Vec<Option<String>>>(&current, 3)?
+            .iter()
+            .map(Option::as_deref)
+            .eq(self.columns.iter().map(|(name, _)| Some(*name)));
+        let bound_only = catalog_field::<bool>(&current, 4)?;
+        if resolves && unchanged && types_match && names_match && bound_only {
+            Ok(())
+        } else {
+            Err(changed_after_snapshot(&self.qualified))
+        }
+    }
+
+    /// Maps an error resolving the table's name or columns.
+    ///
+    /// The snapshot found the table, with its columns, in an existing schema,
+    /// so a schema, table, column, or function over a column's type missing
+    /// now means the name leads somewhere else since the snapshot.
+    fn lookup_error(&self, error: &tokio_postgres::Error) -> PostgresStoreError {
+        const MOVED: [SqlState; 5] = [
+            SqlState::INVALID_SCHEMA_NAME,
+            SqlState::UNDEFINED_TABLE,
+            SqlState::WRONG_OBJECT_TYPE,
+            SqlState::UNDEFINED_COLUMN,
+            SqlState::UNDEFINED_FUNCTION,
+        ];
+        if error.code().is_some_and(|code| MOVED.contains(code)) {
+            changed_after_snapshot(&self.qualified)
+        } else {
+            PostgresStoreError::sql(OPERATION, error)
+        }
     }
 }
 
-/// A metadata table changed between the snapshot and its lock. Retrying
-/// takes a snapshot that sees the change.
-fn changed_after_snapshot(table: &str) -> PostgresStoreError {
+/// Whether this transaction holds relation locks only on catalogs and on
+/// the tables whose OIDs `param` holds, with their indexes, TOAST tables,
+/// and TOAST indexes.
+///
+/// Locks are held until the transaction ends, and a statement locks every
+/// relation its names resolve to before it reads any, so a statement that
+/// read any other relation leaves its lock behind. A relation's index,
+/// created after the snapshot, is not in the snapshot's catalogs and fails
+/// the check like any other relation. Catalogs, their indexes and TOAST
+/// tables, and the system views have OIDs below `FirstNormalObjectId`, and
+/// no user relation does.
+fn locks_only_on(param: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM pg_locks l \
+                     WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' \
+                       AND l.relation >= '{FIRST_NORMAL_OBJECT_ID}'::oid \
+                       AND NOT EXISTS (SELECT 1 FROM pg_class c \
+                         WHERE c.oid = ANY ({param}::oid[]) \
+                           AND (l.relation IN (c.oid, c.reltoastrelid) \
+                                OR EXISTS (SELECT 1 FROM pg_index i \
+                                  WHERE i.indexrelid = l.relation \
+                                    AND i.indrelid IN (c.oid, c.reltoastrelid)))))"
+    )
+}
+
+#[cfg(test)]
+type CheckpointHook = std::sync::Arc<
+    dyn Fn(&'static str) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Runs at each checkpoint of an inspection in this task, so a test can
+    /// commit a change at an exact point between two inspection statements.
+    static CHECKPOINT: CheckpointHook;
+}
+
+/// A point between two statements of an inspection attempt, where a test
+/// may commit a change.
+///
+/// `attempt` comes before the attempt's snapshot, `snapshot` right after it
+/// is taken, and a metadata table's name just before that table is read.
+#[cfg(test)]
+async fn checkpoint(label: &'static str) {
+    if let Ok(hook) = CHECKPOINT.try_with(std::sync::Arc::clone) {
+        hook(label).await;
+    }
+}
+
+/// Outside tests, a checkpoint does nothing.
+#[cfg(not(test))]
+#[allow(
+    clippy::unused_async,
+    reason = "the test build awaits a hook at the same call sites"
+)]
+async fn checkpoint(_label: &'static str) {}
+
+/// A metadata table or its schema changed between the snapshot and the
+/// current catalog. Retrying takes a snapshot that sees the change.
+fn changed_after_snapshot(object: &str) -> PostgresStoreError {
     PostgresStoreError::SerializationFailure {
         operation: OPERATION,
-        detail: format!("{table} changed after the inspection snapshot"),
+        detail: format!("{object} changed after the inspection snapshot"),
     }
 }
 
@@ -366,7 +605,6 @@ impl Relation {
 /// the catalogs in two bounded queries of one snapshot.
 struct Census {
     namespace_exists: bool,
-    usage_granted: bool,
     holds_objects: bool,
     header: Option<Relation>,
     ledger: Option<Relation>,
@@ -374,19 +612,21 @@ struct Census {
 }
 
 impl Census {
+    /// Reads the census of `schema` and requires `USAGE` on it when it exists.
+    ///
+    /// The catalogs list a schema's objects to any role, but only a role that
+    /// can use the schema may classify it; otherwise a missing grant would
+    /// become an empty, pre-baseline, or unrecognized observation. An
+    /// existing schema without `USAGE` is therefore an
+    /// `insufficient_privilege` error. A missing schema has no grant to
+    /// check.
+    ///
+    /// The snapshot lists the namespace, but `has_schema_privilege` reads the
+    /// current catalog, where a schema dropped since the snapshot has no
+    /// grant at all and the check is null for any role but a superuser. That
+    /// schema changed after the snapshot, a retryable serialization failure,
+    /// never a denial.
     async fn read(txn: &Transaction<'_>, schema: &str) -> Result<Self, PostgresStoreError> {
-        let row = txn
-            .query_typed_one(
-                &format!(
-                    "WITH ns AS (SELECT oid FROM pg_namespace WHERE nspname = $1) \
-                 SELECT EXISTS (SELECT 1 FROM ns), \
-                        coalesce((SELECT has_schema_privilege(ns.oid, 'USAGE') FROM ns), false), \
-                        {NAMESPACE_OBJECTS}"
-                ),
-                &[(&schema, Type::TEXT)],
-            )
-            .await
-            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
         let names = [HEADER_TABLE, LEDGER_TABLE, PRE_BASELINE_TABLE];
         // At most one row per name: a namespace holds one relation per name.
         let relations = txn
@@ -399,9 +639,33 @@ impl Census {
             )
             .await
             .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        checkpoint("snapshot").await;
+        let row = txn
+            .query_typed_one(
+                &format!(
+                    "WITH ns AS (SELECT oid FROM pg_namespace WHERE nspname = $1) \
+                 SELECT EXISTS (SELECT 1 FROM ns), \
+                        (SELECT has_schema_privilege(ns.oid, 'USAGE') FROM ns), \
+                        {NAMESPACE_OBJECTS}"
+                ),
+                &[(&schema, Type::TEXT)],
+            )
+            .await
+            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        let namespace_exists: bool = catalog_field(&row, 0)?;
+        match (namespace_exists, catalog_field::<Option<bool>>(&row, 1)?) {
+            (false, _) | (true, Some(true)) => {}
+            (true, Some(false)) => {
+                return Err(PostgresStoreError::Sql {
+                    operation: OPERATION,
+                    code: Some(SqlState::INSUFFICIENT_PRIVILEGE.code().to_owned()),
+                    detail: format!("permission denied for schema {schema}"),
+                });
+            }
+            (true, None) => return Err(changed_after_snapshot(&format!("schema \"{schema}\""))),
+        }
         let mut census = Self {
-            namespace_exists: catalog_field(&row, 0)?,
-            usage_granted: catalog_field(&row, 1)?,
+            namespace_exists,
             holds_objects: catalog_field(&row, 2)?,
             header: None,
             ledger: None,
@@ -436,52 +700,29 @@ fn catalog_field<'row, T: FromSql<'row>>(
         .map_err(|error| PostgresStoreError::sql(OPERATION, &error))
 }
 
-/// Whether `table` has every `(name, type)` column, ignoring added columns.
-async fn has_columns(
-    txn: &Transaction<'_>,
-    schema: &str,
-    table: &str,
-    required: &[(&str, &str)],
-) -> Result<bool, PostgresStoreError> {
-    let rows = txn
-        .query_typed(
-            "SELECT a.attname::text, format_type(a.atttypid, NULL) \
-             FROM pg_attribute a \
-             JOIN pg_class c ON c.oid = a.attrelid \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
-            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-        )
-        .await
-        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-    let mut found = Vec::with_capacity(rows.len());
-    for row in &rows {
-        found.push((
-            catalog_field::<String>(row, 0)?,
-            catalog_field::<String>(row, 1)?,
-        ));
-    }
-    Ok(required.iter().all(|(name, kind)| {
-        found
-            .iter()
-            .any(|(found_name, found_kind)| found_name == name && found_kind == kind)
-    }))
-}
-
+/// Reads the header table.
+///
+/// Every value is a built-in type, whatever the column it comes from, so a
+/// name that leads to another table's columns cannot make the client look
+/// up a custom type, which would prepare a named statement on the
+/// connection. Such a read fails its lock check before any value is used.
 async fn read_header(
     txn: &Transaction<'_>,
-    schema: &str,
+    table: &SnapshotTable,
 ) -> Result<StoreContents, PostgresStoreError> {
-    let rows = txn
-        .query_typed(
+    let rows = table
+        .read(
+            txn,
+            &[table.relation.oid],
             &format!(
-                "SELECT left(identity, $1), left(network, $1), schema_version, compat_floor \
-                 FROM ONLY \"{schema}\".{HEADER_TABLE} LIMIT 2"
+                "SELECT left(identity, $1), left(network, $1), \
+                        schema_version::int4, compat_floor::int4 \
+                 FROM ONLY {} LIMIT 2",
+                table.qualified
             ),
             &[(&HEADER_TEXT_LIMIT, Type::INT4)],
         )
-        .await
-        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        .await?;
     // The header is one row. None means provisioning never finished, and
     // more than one cannot name a single store.
     let [row] = rows.as_slice() else {
@@ -527,25 +768,30 @@ struct LedgerStep {
 /// holds at most `S - 1` finished steps and one unfinished step. Reading one
 /// more row than that is enough to prove a ledger inconsistent. The read is
 /// unordered, so `LIMIT` stops the scan early: the count check needs no
-/// particular rows, and [`ledger_state`] sorts the history itself.
+/// particular rows, and [`ledger_state`] sorts the history itself. Every
+/// value is a built-in type, as in [`read_header`].
 async fn read_ledger(
     txn: &Transaction<'_>,
-    schema: &str,
+    table: &SnapshotTable,
+    header_table: &SnapshotTable,
     header: StoreHeader,
 ) -> Result<JournalState, PostgresStoreError> {
     let row_limit = i64::from(header.schema().get()) + 1;
-    let rows = txn
-        .query_typed(
+    let rows = table
+        .read(
+            txn,
+            &[header_table.relation.oid, table.relation.oid],
             &format!(
-                "SELECT from_schema, to_schema, compat_floor, \
-                        CASE WHEN octet_length(step_checksum) = 32 THEN step_checksum END, \
-                        completed_units, total_units, finished_at IS NOT NULL \
-                 FROM ONLY \"{schema}\".{LEDGER_TABLE} LIMIT $1"
+                "SELECT from_schema::int4, to_schema::int4, compat_floor::int4, \
+                        CASE WHEN octet_length(step_checksum) = 32 \
+                             THEN step_checksum::bytea END, \
+                        completed_units::int8, total_units::int8, finished_at IS NOT NULL \
+                 FROM ONLY {} LIMIT $1",
+                table.qualified
             ),
             &[(&row_limit, Type::INT8)],
         )
-        .await
-        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+        .await?;
     if !i64::try_from(rows.len()).is_ok_and(|count| count < row_limit) {
         return Ok(JournalState::Unreadable);
     }
@@ -658,6 +904,9 @@ fn decode_journal(
         (Some(_), None) | (None, Some(_)) => None,
     }
 }
+
+#[cfg(test)]
+mod concurrent_change_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1302,24 +1302,53 @@ and a row-level security policy cannot hide a header or ledger row. Both
 settings end with the transaction, so they hold behind a transaction-pooling
 PgBouncer and never reach the next user of the connection.
 
-`TRUNCATE`, table-rewriting `ALTER TABLE`, and a table renamed away with a
-new one created under its name are not MVCC-safe. A read resolves the name
-and storage as they are now, so a snapshot taken before such a change
-commits reads an empty table. Inspection learns the table names from its own
-snapshot, so it cannot lock them first. It records each table's OID and
-`relfilenode` in the snapshot. Immediately before it reads a table, it takes
-an `ACCESS SHARE` lock on that table alone and checks that the qualified
-name still resolves to the snapshot's OID and that the relation still has
-the snapshot's `relfilenode`. The header is locked and checked before it is
-read; the ledger only when the header is canonical, just before the ledger
-read. Each lock waits for a rewrite, rename, or drop in progress and blocks
-new ones until inspection ends. A table that was dropped, renamed away,
-replaced, or rewritten after the snapshot fails the attempt with a
-retryable `PostgresStoreError::SerializationFailure`. The read retries once
-with a fresh snapshot when its statement-timeout budget still allows the
-retry delay; a second failure, or one with no budget left, returns the
-`SerializationFailure` to the caller, which may inspect again. A ledger is
-never reported empty because of a concurrent change.
+DDL is not MVCC-safe. A statement resolves schema, table, and column names
+against the current catalog and reads the storage there now. A snapshot
+taken before a `TRUNCATE`, a rewriting `ALTER TABLE`, a table renamed away
+and replaced, a column renamed or retyped without a rewrite, or a renamed
+schema commits could read an empty table, a replacement table, or another
+column under the snapshot's name. Inspection learns the table names from its
+own snapshot, so it cannot lock them first. It records each table's OID,
+`relfilenode`, and each read column's `attnum` and type in the snapshot.
+Immediately before it reads a table, it takes an `ACCESS SHARE` lock on that
+table alone, which waits for any DDL in progress on it and then blocks new
+DDL, so the table's storage and columns cannot change until inspection ends.
+It then checks the current catalog: the qualified name still resolves to
+the snapshot's OID, that relation still has the snapshot's `relfilenode`,
+each column the snapshot found still has its name at its `attnum`, and each
+name still resolves to the snapshot's type.
+
+`ALTER SCHEMA ... RENAME` takes no lock on the tables, so a schema can be
+renamed, replaced, and renamed back between those checks and the read.
+PostgreSQL keeps every relation lock a statement takes until the transaction
+ends, and a statement locks each relation its names resolve to before it
+reads one. After the check and again after the read, inspection requires its
+transaction to hold relation locks only on catalogs and on the metadata
+tables it has checked, with their indexes and TOAST tables. A read whose
+name led to any other relation therefore fails, even when it returned no row
+or the name leads back by then. An index created on a metadata table after
+the snapshot fails the check the same way. The row description of a read
+does not serve as this proof: a computed column names no table, and the
+client does not expose it when the read returns no row.
+
+The header is locked, checked, and read first; the ledger only when the
+header is canonical, just before the ledger read. Each lock is held until
+inspection ends. A table that was dropped, renamed away, replaced, or
+rewritten, a read column renamed or retyped, or a schema dropped or renamed
+after the snapshot fails the attempt with a retryable
+`PostgresStoreError::SerializationFailure`, and so does a schema, table,
+column, or function over a column's type that a statement no longer finds.
+The read retries once with a fresh snapshot when its statement-timeout
+budget still allows the retry delay; a second failure, or one with no budget
+left, returns the `SerializationFailure` to the caller, which may inspect
+again. Each attempt reads every fact from its own snapshot, so a retry never
+combines the header of one schema with the ledger of another, and a ledger
+is never reported empty because of a concurrent change.
+
+A transaction that holds `ACCESS EXCLUSIVE` on the ledger while it waits
+for the header, which inspection already holds, deadlocks with inspection.
+PostgreSQL cancels one of them with SQLSTATE `40P01`
+(`deadlock_detected`); inspection returns that error and never retries it.
 
 The header table `store_header` holds one row. The ledger
 `schema_migrations` holds one row per schema step. Inspection matches each
@@ -1340,7 +1369,10 @@ column by name and catalog type and ignores added columns:
 Inspection classifies the schema in this order:
 
 1. A missing schema is `Empty`. An existing schema is classified only when
-   the inspecting role has `USAGE` on it, even when it is empty.
+   the inspecting role has `USAGE` on it, even when it is empty. The grant
+   is checked in the current catalog, where a schema the snapshot lists but
+   that was dropped since has no grant at all. That is a retryable change,
+   and the retry sees the schema missing, never a denied grant.
 2. An existing schema that holds no object is `Empty`. Any relation,
    function, type, collation, operator, operator class or family,
    conversion, extension, statistics object, or text search object in it
@@ -1392,14 +1424,17 @@ longer than every known name. The ledger read returns at most S + 1 rows,
 because a consistent ledger holds at most S − 1 finished rows and one
 unfinished row. The read is unordered, so it stops after those rows;
 inspection orders the history itself. A checksum is fetched only when it is
-exactly 32 bytes.
+exactly 32 bytes. Every value is read as a built-in type, so a name that
+leads to another table cannot make the client look up a custom type, which
+would prepare a named statement that outlives the transaction.
 
 The inspecting role needs `USAGE` on the schema and `SELECT` on
 `store_header`. It needs `SELECT` on `schema_migrations` only when the
 header is canonical, because only then is the ledger locked and read; a
 derived, malformed, missing, or duplicated header is classified without
 it. The `SELECT` grant also covers the `ACCESS SHARE` locks, which a
-read-only transaction may take. Every role can read the catalogs.
+read-only transaction may take. Every role can read the catalogs and
+`pg_locks`.
 Inspection also fails when row-level security on a table it reads applies
 to the inspecting role. Inspect as a role it does not apply to: the table
 owner without `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, or any

@@ -1464,7 +1464,7 @@ async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty(
         env.provision_header("canonical", regtest_name(), 1, 1)
             .await?;
         env.record_step(1, 2, 1, false).await?;
-        let observation = inspect_during(&env, rewrite).await;
+        let observation = inspect_during(&env, rewrite, "schema_migrations").await;
         env.cleanup().await?;
         assert_eq!(
             observation?,
@@ -1477,10 +1477,69 @@ async fn a_ledger_rewritten_after_the_snapshot_is_read_again_not_taken_as_empty(
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn a_schema_dropped_after_the_snapshot_is_read_again_not_an_error() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_dropped_schema").await?;
+    env.provision_header("canonical", regtest_name(), 1, 1)
+        .await?;
+    env.record_step(1, 2, 1, false).await?;
+    // The snapshot lists the schema; once the drop commits, locking the
+    // header finds no schema under its name.
+    let observation = inspect_during(&env, "DROP SCHEMA {schema} CASCADE", "store_header").await;
+    env.cleanup().await?;
+    assert_eq!(observation?, StoreObservation::new(StoreContents::Empty));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn indexed_tables_and_out_of_line_values_are_read_as_the_snapshot_found_them() -> Result<()> {
+    // Planning a read locks the table's indexes until the transaction ends,
+    // and fetching an out-of-line value locks its TOAST table and index;
+    // none of them is another relation the name led to.
+    let indexes = "ALTER TABLE {schema}.store_header ADD PRIMARY KEY (id);
+         CREATE INDEX ON {schema}.schema_migrations (from_schema, to_schema);
+         ALTER TABLE {schema}.store_header ALTER COLUMN identity SET STORAGE EXTERNAL;";
+    let env = PostgresTestEnv::setup("inspect_indexed").await?;
+    let outcome = async {
+        env.provision_header("canonical", regtest_name(), 1, 1)
+            .await?;
+        env.execute_sql(indexes).await?;
+        env.record_step(1, 2, 1, false).await?;
+        let fenced = env.inspect_unchanged().await?;
+        // An identity stored out of line in the TOAST table.
+        env.execute_sql("UPDATE {schema}.store_header SET identity = repeat('canonical', 1000)")
+            .await?;
+        let toasted = env.inspect_unchanged().await?;
+        Ok::<_, eyre::Report>((fenced, toasted))
+    }
+    .await;
+    env.cleanup().await?;
+    let (fenced, toasted) = outcome?;
+    assert_eq!(
+        fenced,
+        StoreObservation::new(StoreContents::Header(canonical_header(1, 1)?))
+            .with_journal(JournalState::Recorded(recorded_step(1, 2, 1)?))
+            .with_rebuild(RebuildState::Absent)
+    );
+    assert_eq!(
+        toasted,
+        StoreObservation::new(StoreContents::InvalidHeader {
+            defect: HeaderDefect::UnknownIdentity
+        })
+    );
+    Ok(())
+}
+
 /// Runs `rewrite` in a second connection's open transaction, starts an
 /// inspection, and commits the rewrite only once the inspection, past its
-/// snapshot, waits for the ledger.
-async fn inspect_during(env: &PostgresTestEnv, rewrite: &str) -> Result<StoreObservation> {
+/// snapshot, waits for `table`.
+async fn inspect_during(
+    env: &PostgresTestEnv,
+    rewrite: &str,
+    table: &str,
+) -> Result<StoreObservation> {
     let (client, connection) =
         tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
     let driver = tokio::spawn(async move {
@@ -1495,14 +1554,16 @@ async fn inspect_during(env: &PostgresTestEnv, rewrite: &str) -> Result<StoreObs
             .await?;
         let config = env.read_pool_config();
         let inspection = tokio::spawn(async move { inspect_canonical_store(&config).await });
-        let waiting = "SELECT count(*) FROM pg_locks \
-                       WHERE relation = '{schema}.schema_migrations'::regclass AND NOT granted";
+        let waiting = format!(
+            "SELECT count(*) FROM pg_locks \
+             WHERE relation = '{{schema}}.{table}'::regclass AND NOT granted"
+        );
         let mut polls = 0;
-        while count_as(&env.write_pool_config(), waiting).await? == 0 {
+        while count_as(&env.write_pool_config(), &waiting).await? == 0 {
             polls += 1;
             if polls > 500 || inspection.is_finished() {
                 client.batch_execute("ROLLBACK").await?;
-                return Err(eyre!("inspection never waited for the ledger"));
+                return Err(eyre!("inspection never waited for {table}"));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
