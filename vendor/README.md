@@ -35,11 +35,14 @@ crates.io.
 every open, a read-only one included. A read-only open of a path that holds
 no database therefore creates that directory and every missing parent, and
 then fails because `CURRENT` is missing. The patch skips the call for
-read-only opens. RocksDB itself reports the missing database, and it already
-creates the directory when `create_if_missing` is set. Read-write, secondary,
-TTL, and trim-history opens keep the call. Zinder's bounded read-only probes
-rely on this so they never recreate a store moved or removed while they open
-it; [Storage backend](../docs/architecture/storage-backend.md) describes that
+read-only opens. RocksDB's read-only open then fails on the missing database
+by itself and never creates one. With `create_if_missing` set, it still
+creates the last component of the path when that component's parent exists,
+so an empty directory can remain there; Zinder's probes leave
+`create_if_missing` off. Read-write, secondary, TTL, and trim-history opens
+keep the call. Zinder's bounded read-only probes rely on this so they never
+recreate a store moved or removed while they open it;
+[Storage backend](../docs/architecture/storage-backend.md) describes that
 contract and its limits.
 
 ### Check, update, or remove the copy
@@ -53,15 +56,29 @@ its SHA-256, extracts the vendored files, applies `rust-rocksdb.patch`, and
 requires the result to match `rust-rocksdb/` exactly.
 
 When an upstream release skips the directory for read-only opens, remove the
-copy: delete `vendor/`, the `[patch.crates-io]` and `exclude`
-entries in the root `Cargo.toml`, the check script and its CI step, and the
-`vendor/rust-rocksdb/**` patterns in `scripts/ci-pr-scope.py`, raise the
-`rust-rocksdb` requirement to that release, and run `cargo update -p
-rust-rocksdb`. The read-only open tests in
-`crates/zinder-store/src/kv/rocksdb/tests/read_only_open.rs` must still pass.
+copy in one change:
+
+1. Delete `vendor/`, the `[patch.crates-io]` and `exclude` entries in the
+   root `Cargo.toml`, the check script, and its `Verify vendored
+   rust-rocksdb` step in `.github/workflows/ci-pr.yml`.
+2. Raise the `rust-rocksdb` requirement in the root `Cargo.toml` to that
+   release and run `cargo update -p rust-rocksdb`, so `Cargo.lock` records
+   the crate's registry source and checksum again.
+3. Remove the `vendor/rust-rocksdb/**` patterns in `scripts/ci-pr-scope.py`
+   and the vendored paths in `scripts/test-ci-pr-scope.py`.
+4. Keep the tests in
+   `crates/zinder-store/src/kv/rocksdb/tests/read_only_open.rs`. They must
+   pass against the release unchanged.
+5. Update the text that names the copy: the comment above the family
+   listing in `crates/zinder-store/src/kv/rocksdb.rs`, the probe section of
+   [Storage backend](../docs/architecture/storage-backend.md), the vendored
+   `rust-rocksdb` mentions in the
+   [Testing runbook](../docs/runbooks/testing.md), and the rust-rocksdb bump
+   rule in `AGENTS.md`.
 
 To move to another release before then, extract the new archive's
 `Cargo.toml`, `LICENSE`, and `src/` into `rust-rocksdb/`, apply the patch,
-regenerate `rust-rocksdb.patch` from the crate root with `diff -u
---suppress-blank-empty --label a/src/db.rs --label b/src/db.rs`, and update the version, archive
-URL, checksum, and commit above and in the check script.
+regenerate `rust-rocksdb.patch` from the crate root with
+`diff -u --suppress-blank-empty --label a/src/db.rs --label b/src/db.rs`,
+and update the version, archive URL, checksum, and commit above and in the
+check script.

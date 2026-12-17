@@ -1,5 +1,6 @@
-//! A read-only open never creates the directory it opens, whatever happens
-//! to the store or its parent while a bounded probe runs.
+//! A read-only open never creates a database, and a bounded probe never
+//! creates the directory it opens, whatever happens to the store or its
+//! parent while the probe runs.
 
 use std::{cell::Cell, path::PathBuf};
 
@@ -233,6 +234,35 @@ fn a_read_only_open_creates_no_directory() -> TestResult {
             assert_eq!(
                 tree(root.path())?,
                 Vec::<PathBuf>::new(),
+                "{name}, create_if_missing {create_if_missing}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A read-only open never creates a database.
+///
+/// Under an existing parent it creates nothing with `create_if_missing` off,
+/// and with it set the engine creates only the empty last path component
+/// before the open fails.
+#[test]
+fn a_read_only_open_creates_no_database() -> TestResult {
+    for create_if_missing in [false, true] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("db");
+        let mut options = Options::default();
+        options.create_if_missing(create_if_missing);
+        for (name, open) in READ_ONLY_OPENS {
+            assert!(open(&options, &path).is_err(), "{name} opened");
+            let expected = if create_if_missing {
+                vec![PathBuf::from("db")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                tree(root.path())?,
+                expected,
                 "{name}, create_if_missing {create_if_missing}"
             );
         }

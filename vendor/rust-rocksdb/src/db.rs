@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Modified by the Zinder project: a read-only open does not create the
-// database directory. See vendor/README.md in the Zinder repository.
+// Modified by the Zinder project: this crate no longer creates the database
+// directory before a read-only open. See vendor/README.md in the Zinder
+// repository.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -1079,9 +1080,10 @@ impl<T: ThreadMode> DBWithThreadMode<T> {
 
         let cpath = to_cpath(&path)?;
 
-        // A read-only open never needs the directory: RocksDB reports a
-        // missing database itself, and creates the directory when
-        // `create_if_missing` is set.
+        // A read-only open does not create the directory here. RocksDB's
+        // read-only open fails on a missing database by itself. With
+        // `create_if_missing` set, it creates the last path component when
+        // its parent exists, but never a database, so the open still fails.
         if !matches!(access_type, AccessType::ReadOnly { .. })
             && let Err(e) = fs::create_dir_all(&path)
         {
