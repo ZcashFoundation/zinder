@@ -1230,6 +1230,107 @@ async fn a_defective_header_naming_another_lineage_or_network_is_refused_as_fore
     outcome
 }
 
+/// Undecodable header text is a read error, never an observation.
+///
+/// Even beside a foreign identity or network that reads on its own,
+/// reporting the row as unrecognized would recommend a rebuild instead of
+/// checking the store path.
+///
+/// Only a `SQL_ASCII` database stores text that is not UTF-8, so the test
+/// returns early on any other server. PostgreSQL refuses to send such text
+/// to the client's UTF-8 connection, and the client refuses any text it
+/// cannot decode: either way inspection fails with an error that is not
+/// retried, inspects nothing, and names neither column's value.
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL on a SQL_ASCII database"]
+async fn undecodable_header_text_is_a_read_error_beside_a_readable_foreign_field() -> Result<()> {
+    let env = PostgresTestEnv::setup("inspect_undecodable").await?;
+    if env.server_encoding().await? != "SQL_ASCII" {
+        return env.cleanup().await;
+    }
+    env.execute_sql(OWNER_TABLES).await?;
+    let outcome = async {
+        let undecodable = r"E'undecodable\xffmarker'";
+        let rows = [
+            // A foreign network beside an undecodable identity.
+            format!("{undecodable}, 'zcash-mainnet', 1, 1"),
+            // A foreign identity beside an undecodable network.
+            format!("'wallet', {undecodable}, 1, 1"),
+        ];
+        for row in rows {
+            env.execute_sql(&format!(
+                "DELETE FROM {{schema}}.store_header; \
+                 INSERT INTO {{schema}}.store_header VALUES (1, {row})"
+            ))
+            .await?;
+            let before = env.header_rows().await?;
+            let direct = inspect_canonical_store(&env.read_pool_config()).await;
+            let probe = PostgresProbePool::new_async(env.read_pool_config()).await?;
+            let pooled = probe.inspect_canonical_store().await;
+            for (entry, inspected) in [("direct", direct), ("pooled", pooled)] {
+                let error = match inspected {
+                    Err(error @ PostgresStoreError::Sql { .. }) => error,
+                    other => return Err(eyre!("({row}) {entry}: {other:?}")),
+                };
+                assert!(!error.is_connection_failure(), "({row}) {entry}");
+                for shown in [error.to_string(), format!("{error:?}")] {
+                    assert!(
+                        !shown.contains("marker"),
+                        "({row}) {entry} leaked a header value: {shown}"
+                    );
+                }
+            }
+            assert_eq!(env.header_rows().await?, before, "({row})");
+        }
+        Ok(())
+    }
+    .await;
+    env.cleanup().await?;
+    outcome
+}
+
+impl PostgresTestEnv {
+    /// Each header and ledger row with its `xmin`, hashed so a row holding
+    /// text that is not UTF-8 can be read.
+    async fn header_rows(&self) -> Result<String> {
+        let (client, connection) =
+            tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut rows = String::new();
+        for table in ["store_header", "schema_migrations"] {
+            let hashed: String = client
+                .query_one(
+                    &format!(
+                        "SELECT coalesce(string_agg(t.xmin::text || md5(t::text), '|' \
+                         ORDER BY md5(t::text)), '') FROM \"{}\".\"{table}\" t",
+                        self.schema_name
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            write!(rows, "\n{table}={hashed}")?;
+        }
+        drop(client);
+        driver.abort();
+        Ok(rows)
+    }
+
+    async fn server_encoding(&self) -> Result<String> {
+        let (client, connection) =
+            tokio_postgres::connect(self.write_url.expose_secret(), NoTls).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let encoding: String = client.query_one("SHOW server_encoding", &[]).await?.get(0);
+        drop(client);
+        driver.abort();
+        Ok(encoding)
+    }
+}
+
 /// The canonical regtest inspector's exact status for a canonical regtest
 /// header row with schema 0 beside a journal in `journal_state`.
 fn defective_header_status(journal_state: &str) -> String {
