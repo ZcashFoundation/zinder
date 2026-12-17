@@ -83,8 +83,8 @@ fn zero_x_control(schema: u16) -> Vec<u8> {
     control
 }
 
-fn baseline_decision(observation: StoreObservation) -> AdmissionDecision {
-    baseline_context().assess(observation).decision().clone()
+fn baseline_decision(observation: &StoreObservation) -> AdmissionDecision {
+    baseline_context().assess(*observation).decision().clone()
 }
 
 fn rebuild_required(cause: RebuildCause) -> AdmissionDecision {
@@ -289,7 +289,7 @@ fn an_initialized_rocksdb_store_is_never_fresh() -> TestResult {
         StoreObservation::new(StoreContents::Unrecognized)
     );
     assert_eq!(
-        baseline_decision(observation),
+        baseline_decision(&observation),
         rebuild_required(RebuildCause::Unrecognized)
     );
 
