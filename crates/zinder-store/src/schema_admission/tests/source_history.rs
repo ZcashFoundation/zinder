@@ -261,7 +261,8 @@ const fn placed_work(standing: SourceStanding, staged: StoreHeader) -> SchemaWor
         SourceStanding::BehindActive
         | SourceStanding::BehindSource
         | SourceStanding::FenceReorganized
-        | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
+        | SourceStanding::TransitionUnfinished
+        | SourceStanding::ConsumerHistoryBehind => SchemaWork::CatchUpDerived(staged),
         SourceStanding::Unknown
         | SourceStanding::ConsumerHistoryUnproven
         | SourceStanding::CursorExpired
@@ -326,7 +327,7 @@ fn event_numbers_compare_only_on_a_shared_history() -> TestResult {
         let staged = header(identity, 2, 2)?;
         let context = derived_context(StoreEngine::RocksDb, identity, 2, 2)?;
         for (cursor, standing, label) in cases {
-            let found = reported_by(identity, verified_evidence(50, cursor)?);
+            let found = transferred_by(identity, verified_evidence(50, cursor)?);
             assert_eq!(
                 found.standing(StoreIdentity::Wallet, true),
                 standing,

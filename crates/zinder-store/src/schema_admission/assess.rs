@@ -1381,7 +1381,9 @@ enum StagedGeneration {
 /// validates the source first ([`SchemaWork::CheckStagedSource`]); behind
 /// the READY active generation, behind the source's tip when the active
 /// fence left the source's branch, on a branch a recoverable reorg
-/// abandoned, or partway through a materialized-view transition, it
+/// abandoned, partway through a materialized-view transition, or with an
+/// independently replayed consumer behind the READY active generation's
+/// within retained events ([`SourceStanding::ConsumerHistoryBehind`]), it
 /// catches up first ([`SchemaWork::CatchUpDerived`]); a materialized-view
 /// stage without proof that it holds the READY active generation's
 /// independently replayed consumer history is validated again and never
@@ -1395,7 +1397,8 @@ const fn promotion_work(target: StoreHeader, standing: SourceStanding) -> Schema
         SourceStanding::BehindActive
         | SourceStanding::BehindSource
         | SourceStanding::FenceReorganized
-        | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(target),
+        | SourceStanding::TransitionUnfinished
+        | SourceStanding::ConsumerHistoryBehind => SchemaWork::CatchUpDerived(target),
         SourceStanding::Unknown | SourceStanding::ConsumerHistoryUnproven => {
             SchemaWork::CheckStagedSource(target)
         }

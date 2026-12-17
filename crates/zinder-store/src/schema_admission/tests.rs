@@ -2884,6 +2884,22 @@ fn reported_by(identity: StoreIdentity, evidence: SourceEvidence) -> SourceEvide
     }
 }
 
+/// `evidence` as an engine of `identity` reports it for a finished stage
+/// beside an active generation whose cursor may belong to another history.
+///
+/// Replay never rebuilds rows the active generation recorded from another
+/// history, so a materialized-view engine proves the consumer history only
+/// by a verified transfer.
+fn transferred_by(identity: StoreIdentity, evidence: SourceEvidence) -> SourceEvidence {
+    if matches!(identity, StoreIdentity::MaterializedViews) {
+        evidence
+            .with_transition_progress(TransitionProgress::Finished)
+            .with_consumer_history(ConsumerHistory::Transferred)
+    } else {
+        evidence
+    }
+}
+
 /// Source evidence whose stage cursor has `history`, and is otherwise
 /// current beside a READY active generation that applied through event 9.
 fn evidence_with_history(history: CursorHistory) -> TestResult<SourceEvidence> {

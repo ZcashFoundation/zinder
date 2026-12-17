@@ -8,10 +8,13 @@
 //! generation, a view stage that every other verdict places current is
 //! current only when its engine proved that the stage covers that history
 //! itself or holds a verified transfer of it, with each such consumer's
-//! cursor. A missing, stale, or incomplete proof holds the stage, and the
-//! writer validates again. The proof decides nothing else: every earlier
-//! verdict keeps its precedence, a wallet never needs it, and a stage beside
-//! no READY active generation replaces nothing that serves.
+//! cursor at or past the active generation's. A consumer that lags within
+//! retained events is caught up. A missing, stale, or incomplete proof
+//! holds the stage, and the writer validates again. Across histories only a
+//! verified transfer proves anything, because replay never rebuilds rows
+//! recorded from another history. The proof decides nothing else: every
+//! earlier verdict keeps its precedence, a wallet never needs it, and a
+//! stage beside no READY active generation replaces nothing that serves.
 
 use super::*;
 
@@ -31,28 +34,37 @@ fn current_with(proof: Option<ConsumerHistory>) -> TestResult<SourceEvidence> {
     Ok(proof.map_or(evidence, |proof| evidence.with_consumer_history(proof)))
 }
 
-/// Each proof the engine can report, or none, and whether it lets a view
-/// stage switch.
-const PROOFS: [(Option<ConsumerHistory>, bool); 5] = [
-    (None, false),
-    (Some(ConsumerHistory::Stale), false),
-    (Some(ConsumerHistory::Incomplete), false),
-    (Some(ConsumerHistory::Covered), true),
-    (Some(ConsumerHistory::Transferred), true),
+const BEHIND: SourceStanding = SourceStanding::ConsumerHistoryBehind;
+
+/// Each proof the engine can report, or none, and the standing it gives a
+/// placed view stage beside a READY active generation on a shared history.
+const PROOFS: [(Option<ConsumerHistory>, SourceStanding); 6] = [
+    (None, UNPROVEN),
+    (Some(ConsumerHistory::Stale), UNPROVEN),
+    (Some(ConsumerHistory::Incomplete), UNPROVEN),
+    (Some(ConsumerHistory::Behind), BEHIND),
+    (Some(ConsumerHistory::Covered), SourceStanding::Current),
+    (Some(ConsumerHistory::Transferred), SourceStanding::Current),
 ];
+
+/// The work a READY view stage at `staged` gets for a proof's standing.
+const fn proof_work(standing: SourceStanding, staged: StoreHeader) -> SchemaWork {
+    if matches!(standing, SourceStanding::Current) {
+        SchemaWork::PromoteDerived(staged)
+    } else if matches!(standing, SourceStanding::ConsumerHistoryBehind) {
+        SchemaWork::CatchUpDerived(staged)
+    } else {
+        SchemaWork::CheckStagedSource(staged)
+    }
+}
 
 /// Only a covered or transferred history makes a placed view stage current
 /// beside a READY active generation; a wallet stage and a view stage beside
 /// no READY active generation never need it.
 #[test]
 fn a_view_stage_is_current_only_on_proven_consumer_history() -> TestResult {
-    for (proof, proven) in PROOFS {
+    for (proof, expected) in PROOFS {
         let found = current_with(proof)?;
-        let expected = if proven {
-            SourceStanding::Current
-        } else {
-            UNPROVEN
-        };
         assert_eq!(found.standing(VIEWS, true), expected, "{proof:?}");
         assert_eq!(
             found.standing(VIEWS, false),
@@ -66,6 +78,7 @@ fn a_view_stage_is_current_only_on_proven_consumer_history() -> TestResult {
         );
     }
     assert!(!UNPROVEN.requires_fresh_generation());
+    assert!(!BEHIND.requires_fresh_generation());
     let target = header(VIEWS, 2, 2)?;
     assert_eq!(
         ReplacementRequest::for_staged_source(target, UNPROVEN),
@@ -159,7 +172,7 @@ fn a_ready_view_stage_without_proof_is_validated_again() -> TestResult {
     let replacing = derived_context(StoreEngine::RocksDb, VIEWS, 1, 1)?;
     let older = derived_context(StoreEngine::RocksDb, VIEWS, 2, 2)?;
     let newer = header(VIEWS, 3, 2)?;
-    for (proof, proven) in PROOFS {
+    for (proof, standing) in PROOFS {
         let found = current_with(proof)?;
         let label = format!("{proof:?}");
         let upgraded = upgrade.assess(
@@ -167,13 +180,7 @@ fn a_ready_view_stage_without_proof_is_validated_again() -> TestResult {
                 .with_staged_generation(ready(staged))
                 .with_staged_source_evidence(found),
         );
-        let work = |header| {
-            if proven {
-                SchemaWork::PromoteDerived(header)
-            } else {
-                SchemaWork::CheckStagedSource(header)
-            }
-        };
+        let work = |header| proof_work(standing, header);
         assert_eq!(
             upgraded.disposition(AdmissionRole::Writer),
             Disposition::Perform(work(staged)),
@@ -268,6 +275,92 @@ fn the_status_document_reports_the_consumer_history_proof() -> TestResult {
         transferred.contains(r#""consumer_history":"transferred"},"staged_standing":"current","#)
             && transferred.contains(r#""work":"promote_derived","#),
         "{transferred}"
+    );
+    Ok(())
+}
+
+/// Replay proves consumer history only within one history.
+///
+/// A READY view generation whose cursor belongs to a replaced, restored, or
+/// unrecorded history is replaced by a stage that replays the serving
+/// history, which the fence order places at or past it. Replay never
+/// rebuilds rows recorded from the old history, so `covered` and `behind`
+/// prove nothing there, and nothing transfers the history implicitly: only
+/// a verified `transferred` proof promotes the stage. Every other proof
+/// holds it for validation, never for a catch-up that could not restore
+/// the history, while readers keep serving the retired generation.
+#[test]
+fn across_histories_only_a_verified_transfer_proves_consumer_history() -> TestResult {
+    let floor = NonZeroU64::new(1).ok_or("a source retains a nonzero floor")?;
+    let active = header(VIEWS, 1, 1)?;
+    let context = derived_context(StoreEngine::RocksDb, VIEWS, 1, 1)?;
+    for history in [
+        CursorHistory::LineageDiffers,
+        CursorHistory::EventDiffers,
+        CursorHistory::Unrecorded,
+    ] {
+        let trigger = RebuildTrigger::for_cursor_history(history)
+            .ok_or("an unverified active cursor retires its generation")?;
+        let placed =
+            SourceEvidence::new(CursorHistory::Verified, SourceBinding::Matches, 50, floor)
+                .with_transition_progress(TransitionProgress::Finished)
+                .with_active_cursor(
+                    ActiveCursor::new(history, 1000).with_fence_order(FenceOrder::AtOrAhead),
+                );
+        for (proof, _) in PROOFS {
+            let found = proof.map_or(placed, |proof| placed.with_consumer_history(proof));
+            let expected = if matches!(proof, Some(ConsumerHistory::Transferred)) {
+                SourceStanding::Current
+            } else {
+                UNPROVEN
+            };
+            let label = format!("{history:?} {proof:?}");
+            assert_eq!(found.standing(VIEWS, true), expected, "{label}");
+            let assessment = context.assess(
+                StoreObservation::new(StoreContents::Header(active))
+                    .with_rebuild_trigger(trigger)
+                    .with_staged_generation(ready(active))
+                    .with_staged_source_evidence(found),
+            );
+            assert_eq!(
+                assessment.disposition(AdmissionRole::Writer),
+                Disposition::Perform(proof_work(expected, active)),
+                "{label}"
+            );
+            assert!(
+                matches!(
+                    assessment.disposition(AdmissionRole::Reader),
+                    Disposition::Open(admitted) if admitted.store() == active
+                ),
+                "{label}: readers keep serving the retired generation"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A consumer that lags within retained events is caught up, not held for
+/// validation, and its standing is reported.
+#[test]
+fn a_replayable_consumer_lag_is_caught_up() -> TestResult {
+    let active = header(VIEWS, 1, 1)?;
+    let staged = header(VIEWS, 2, 2)?;
+    let context = derived_context(StoreEngine::RocksDb, VIEWS, 2, 2)?;
+    let assessment = context.assess(
+        StoreObservation::new(StoreContents::Header(active))
+            .with_staged_generation(ready(staged))
+            .with_staged_source_evidence(current_with(Some(ConsumerHistory::Behind))?),
+    );
+    assert_eq!(
+        assessment.disposition(AdmissionRole::Writer),
+        Disposition::Perform(SchemaWork::CatchUpDerived(staged))
+    );
+    let document = json(&assessment)?;
+    assert!(
+        document.contains(
+            r#""consumer_history":"behind"},"staged_standing":"consumer_history_behind","#
+        ) && document.contains(r#""work":"catch_up_derived","#),
+        "{document}"
     );
     Ok(())
 }

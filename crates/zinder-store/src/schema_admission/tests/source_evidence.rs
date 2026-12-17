@@ -145,7 +145,8 @@ fn a_finished_stage_switches_only_on_current_evidence() -> TestResult {
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
                 | SourceStanding::FenceReorganized
-                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(staged),
+                | SourceStanding::TransitionUnfinished
+                | SourceStanding::ConsumerHistoryBehind => SchemaWork::CatchUpDerived(staged),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
@@ -290,7 +291,8 @@ fn evidence_never_lets_another_schema_switch_or_replace() -> TestResult {
                 SourceStanding::BehindActive
                 | SourceStanding::BehindSource
                 | SourceStanding::FenceReorganized
-                | SourceStanding::TransitionUnfinished => SchemaWork::CatchUpDerived(newer),
+                | SourceStanding::TransitionUnfinished
+                | SourceStanding::ConsumerHistoryBehind => SchemaWork::CatchUpDerived(newer),
                 SourceStanding::CursorExpired
                 | SourceStanding::CursorExhausted
                 | SourceStanding::FenceDiverged
