@@ -463,11 +463,11 @@ jq -e \
           "wallet_value_encoding_version"
         ])
       and .canonical_store_identity == "canonical"
-      and .canonical_store_schema_version == 9
+      and .canonical_store_schema_version == 1
       and .wallet_store_identity == "wallet"
-      and .wallet_store_schema_version == 6
-      and .wallet_projection_schema_version == 6
-      and .wallet_value_encoding_version == 4)
+      and .wallet_store_schema_version == 1
+      and .wallet_projection_schema_version == 1
+      and .wallet_value_encoding_version == 1)
     and ((.resource_limits
       | exact_keys(
           [

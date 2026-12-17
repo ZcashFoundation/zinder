@@ -44,17 +44,12 @@ pub use transition::{
 
 /// Physical wallet schema version under the clean `wallet` identity.
 ///
-/// Version 6 replaces the RocksDB-specific canonical store schema binding in
-/// the wallet control record with the engine-neutral canonical contract
-/// identity and replay contract versions. Version 5 tracked script and
-/// post-quantum outputs alike, keyed every transparent address row by its
-/// [`zinder_core::TransparentLockHash`], stored spend positions, and kept
-/// displaced UTXOs in reorg undo.
-pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 6;
+/// A wallet store at any other version rebuilds from canonical history.
+pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 1;
 
 /// Wallet row-value encoding version with post-quantum locks and spending
 /// inputs, compact spends, and self-contained undo.
-pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 4;
+pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 1;
 
 /// Engine-neutral canonical contract identity admitted by this projection
 /// schema.

@@ -795,10 +795,10 @@ mod tests {
                 hex::encode(builder.finish().as_bytes()),
             ),
             (
-                "cf4ea1f1c6cfde313f3a87c8e8c4c493".to_owned(),
-                "97c8f2ea124f9818fd9fb35cffedbbe3".to_owned(),
-                "3783d1396d7fa032b536dafc1b6cbd32".to_owned(),
-                "22888511a8f435efc9c212427528fdaedf0fb5effa081b93c722abecbef1d209".to_owned(),
+                "3be984c9c4f369b7dc2b3d53c84b9fa6".to_owned(),
+                "4f7e73809f7032cc6551c64669316ffa".to_owned(),
+                "9afd073471ddd25a36a4b39de02cbf39".to_owned(),
+                "9f99774e261e23cbe9084fb4f0499eb372d54748e7ee4f15a761ad4061405477".to_owned(),
             )
         );
         Ok(())

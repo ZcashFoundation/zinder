@@ -71,13 +71,12 @@ are optional explorer aggregates. Use `canonical`, `wallet projection`, and
 
 Native services advertise network contract revision 23. Store admission checks
 the [canonical schema](storage-backend.md#schema-admission) independently.
-RocksDB requires `CANONICAL_STORE_SCHEMA_VERSION = 9`, and PostgreSQL requires
-`CANONICAL_SCHEMA_FORMAT_VERSION = 13`.
+Every store schema starts at 1 and only increases.
 The canonical replay format (`CanonicalBlockReplayFormatVersion`, currently 5)
 and the facts digest (`CanonicalBlockFactsDigestVersion`, currently 5) have
 their own versions.
-In 0.x, schema cutovers require fresh canonical, wallet, and materialized-view
-stores. Capture state bundles and recovery archives again after rebuilding.
+They keep their numbers when store schemas reset, because digests and exported
+artifacts carry them and a retired number is never reused.
 
 ### Serving
 

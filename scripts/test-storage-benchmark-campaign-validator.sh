@@ -514,7 +514,7 @@ expect_lifecycle_rejected() {
     fail "lifecycle report $name was accepted"
   fi
 }
-expect_lifecycle_rejected wrong-canonical-store-schema '.contracts.canonical_store_schema_version = 1'
+expect_lifecycle_rejected wrong-canonical-store-schema '.contracts.canonical_store_schema_version = 2'
 expect_lifecycle_rejected wrong-store-schema '.contracts.wallet_store_schema_version = 3'
 expect_lifecycle_rejected wrong-commitment-scheme '.wallet_storage_ready.utxo_summary.commitment_scheme = "lthash16"'
 expect_lifecycle_rejected wrong-projection-schema '.contracts.wallet_projection_schema_version = 3'
